@@ -6,7 +6,7 @@ projection would drop new runtime fields and turn unknown accounting into zeros.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from local_operator.session.frontend_state import FrontendSync, SlashResult
 from local_operator.session.runtime.types import reported_subagent_count
@@ -852,6 +852,113 @@ class RunFacts(BaseModel):
     cross_session_worked_seconds: float | None = None
 
 
+class CollapsedSegmentMedia(BaseModel):
+    """Attachment-backed picture media ref hydrated for a collapsed segment's FoldMedia strip.
+
+    Base64 data URLs are never stored in SQLite or emitted here — legacy inline
+    base64 media rows stay pinned verbatim in ``HistoryPage.entries``.
+    """
+
+    id: str
+    attachment: str | None = None
+    mime_type: str
+    kind: str | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int | None = None
+    duration_s: float | None = None
+    name: str | None = None
+    source_url: str | None = None
+
+
+class CollapsedSegmentActionBucket(BaseModel):
+    """Language-neutral tool-op histogram for client-side i18n foldSummary/foldCountSegments."""
+
+    name: str
+    op: str | None = None
+    count: int
+
+
+class CollapsedSegmentQuietGroup(BaseModel):
+    """Structured quiet-group summary matching desktop ``QuietGroup`` (without rowIds)."""
+
+    key: str
+    family: Literal["peer", "wake", "monitor", "job", "mixed"]
+    count: int
+    first_ts: float | None = None
+    last_ts: float | None = None
+    senders: list[dict[str, Any]] = Field(default_factory=list)
+    actions: int
+    failed: int
+    open: bool
+    reply_requested: int | None = None
+    steered: int | None = None
+
+
+class CollapsedSegment(BaseModel):
+    """One collapsed work/quiet segment within a condensed history page.
+
+    ``first_id`` is the first PAINTING record key (TurnSummary anchorRecordId),
+    while ``[span_start_id..span_end_id]`` is the inclusive raw journal span
+    (including any leading empty tool-call-only assistant row so lazy expand
+    restores ``argsByCall`` without an extra lookup).
+    """
+
+    id: str
+    run_key: str
+    segment_key: str
+    first_id: str
+    span_start_id: str
+    span_end_id: str
+    first_seq: int | None = None
+    last_seq: int | None = None
+    first_ts: float
+    last_ts: float
+    row_count: int
+    paintable_count: int
+    saw_work: bool
+    is_step: bool
+    closes_quietly: bool = False
+    quiet_close_id: str | None = None
+    after_answer: bool = False
+    completed: bool = False
+    has_narration_rows: bool = False
+    all_cross_session: bool = False
+    label_kind: dict[str, str] | None = None
+    action_count: int
+    failed_count: int
+    worked_seconds: float | None = None
+    partial: bool = False
+    complete: bool = True
+    cross_session_action_count: int = 0
+    cross_session_worked_seconds: float | None = None
+    action_buckets: list[CollapsedSegmentActionBucket] = Field(default_factory=list)
+    intents: list[str] = Field(default_factory=list)
+    group: CollapsedSegmentQuietGroup | None = None
+    internal: dict[str, Any] | None = None
+    media: list[CollapsedSegmentMedia] = Field(default_factory=list)
+    media_count: int = 0
+    stamp_ts: float | None = None
+    carries_turn_head: bool = False
+    has_internal_origin: bool = False
+    exits_receipt_context: bool = False
+    receipt_sender: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class HistorySpanPage(BaseModel):
+    """One bounded forward chunk of raw rows for ``GET .../history/span`` lazy bar expand."""
+
+    entries: list[HistoryEntry]
+    has_more_in_span: bool
+    next_after_id: str | None = None
+    remaining_rows: int = 0
+    journal_generation: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    journal_order_state: Literal["ready", "building", "unsupported", "unavailable"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    inline_ui: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class HistoryPage(BaseModel):
     #: THE COMPLETE PEER-SOURCE FACTS (docs/DESKTOP_API.md "Complete peer-source
     #: contract"), each ABSENT unless the request declared
@@ -952,6 +1059,16 @@ class HistoryPage(BaseModel):
     #: row — an anchored page reports True as soon as a cap dropped rows from it,
     #: because a jump window never claims its oldest run is whole.
     head_cut: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Condensed transcript loading fields — ABSENT unless the request carried
+    #: ``condensed=1`` so ``condensed=0`` legacy responses stay byte-identical.
+    condensed: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    condensed_state: Literal["indexed", "streaming", "unsupported"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    collapsed_segments: list[CollapsedSegment] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    next_before_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 #: How a child's transcript read ended, when the absence of rows needs naming.
@@ -1762,3 +1879,15 @@ class StoredFile(BaseModel):
     bytes: int
     path: str | None = None
     stored_path: str
+    width: int | None = None
+    height: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_dimensions(self, handler: Any, info: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            if data.get("width") is None:
+                data.pop("width", None)
+            if data.get("height") is None:
+                data.pop("height", None)
+        return data

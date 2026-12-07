@@ -14,7 +14,9 @@ import json
 import os
 import re
 import tempfile
+import threading
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -26,6 +28,12 @@ from local_operator.hub_sync.provenance import now_iso
 
 SCHEMA = 1
 MAX_RECORD_BYTES = 8 * 1024 * 1024
+_PENDING_CACHE_MAX = 64
+_DirStamp = tuple[int, int, int]
+_FileStamp = tuple[tuple[str, int, int, int], ...]
+_PendingCacheEntry = tuple[_DirStamp, _FileStamp, tuple["LocalTransaction", ...]]
+_PENDING_CACHE: "OrderedDict[str, _PendingCacheEntry]" = OrderedDict()
+_PENDING_CACHE_LOCK = threading.Lock()
 _ID = re.compile(r"^[a-f0-9]{32}$")
 _FINGERPRINT = re.compile(r"^[a-f0-9]{64}$")
 Phase = Literal["prepared", "content-committed", "complete", "aborted", "blocked"]
@@ -277,19 +285,59 @@ class TransactionJournal:
         self, *, kind: Kind | None = None, local_id: str | None = None
     ) -> list[LocalTransaction]:
         directory = _directory(self.config_dir)
-        if not directory.exists():
+        cache_key = os.fspath(directory)
+        try:
+            dir_st = os.stat(directory)
+        except OSError:
+            with _PENDING_CACHE_LOCK:
+                _PENDING_CACHE.pop(cache_key, None)
             return []
-        records = []
-        for path in sorted(directory.glob("*.json")):
-            record = self.read(path.stem)
-            if record is None or record.phase in ("complete", "aborted"):
-                continue
-            if (
-                kind is not None
-                and record.kind != kind
-                or local_id is not None
-                and record.local_id != local_id
-            ):
-                continue
-            records.append(record)
-        return records
+        dir_stamp = (dir_st.st_ino, dir_st.st_size, dir_st.st_mtime_ns)
+        file_entries: list[tuple[str, int, int, int]] = []
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    file_entries.append((name, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            return []
+        file_entries.sort(key=lambda item: item[0])
+        file_stamp = tuple(file_entries)
+        can_cache = type(self).read is _DEFAULT_JOURNAL_READ and "read" not in self.__dict__
+        all_pending: tuple[LocalTransaction, ...] | None = None
+        if can_cache:
+            with _PENDING_CACHE_LOCK:
+                cached = _PENDING_CACHE.get(cache_key)
+                if cached is not None and cached[0] == dir_stamp and cached[1] == file_stamp:
+                    _PENDING_CACHE.move_to_end(cache_key)
+                    all_pending = cached[2]
+        if all_pending is None:
+            loaded: list[LocalTransaction] = []
+            for name, _ino, _size, _mtime_ns in file_entries:
+                record = self.read(name[: -len(".json")])
+                if record is None or record.phase in ("complete", "aborted"):
+                    continue
+                loaded.append(record)
+            all_pending = tuple(loaded)
+            if can_cache:
+                with _PENDING_CACHE_LOCK:
+                    _PENDING_CACHE[cache_key] = (dir_stamp, file_stamp, all_pending)
+                    _PENDING_CACHE.move_to_end(cache_key)
+                    while len(_PENDING_CACHE) > _PENDING_CACHE_MAX:
+                        _PENDING_CACHE.popitem(last=False)
+        return [
+            record
+            for record in all_pending
+            if (kind is None or record.kind == kind)
+            and (local_id is None or record.local_id == local_id)
+        ]
+
+
+# Frozen at import time so class-level monkeypatches bypass ``_PENDING_CACHE``.
+_DEFAULT_JOURNAL_READ = TransactionJournal.read

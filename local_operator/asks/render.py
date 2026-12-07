@@ -195,13 +195,11 @@ def receipt_text(record: Mapping[str, Any], reach: str | None) -> str:
     ``"desktop"``), or ``None`` when nothing is attached. It is a claim about a
     surface, never about a person: see the module docstring.
 
-    The receipt now also says HOW to refer to this ask — ``Refer to it as the
-    "<few words>" ask (a-xxxx)`` — because Ben (2026-11-23) found ids alone hard
-    to match to their asks in the UIs, and the few words a person recognises are
-    cut from the question by ``harness.rows.ask_name`` (the same helper every
-    human receipt names its ask with). A secret ask gets the generic word from
-    there, never its question or key. This text is MODEL-facing, so it stays
-    English: the default label is the English one.
+    If a reference is needed, give both the human label and ID: IDs alone are
+    hard to match to cards. This is not a request to mention the ask in every
+    status. Use the same ``harness.rows.ask_name`` label as the human receipt;
+    for secrets this is generic, never the question or key. This receipt is
+    model-facing, so use the default English label.
     """
     # Lazy: ``harness.rows`` is below every host, and this module is imported by
     # the queue and the tool before any host exists.
@@ -210,7 +208,7 @@ def receipt_text(record: Mapping[str, Any], reach: str | None) -> str:
     questions = record.get("questions") or []
     ask_id = record.get("ask_id", "")
     name = ask_name(record)
-    refer = f'Refer to it as the "{name}" ask ({ask_id}), your words and its id. ' if name else ""
+    refer = f'If you need to refer to it, use the "{name}" ask ({ask_id}). ' if name else ""
     template = RECEIPT_REACHABLE if reach else RECEIPT_UNREACHABLE
     return template.format(
         ask_id=ask_id,

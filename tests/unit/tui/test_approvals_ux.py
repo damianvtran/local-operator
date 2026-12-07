@@ -239,7 +239,8 @@ def _saved_mode(config_dir: Path) -> str | None:
 
 @pytest.fixture()
 def config_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Point the config at a temp dir — these tests WRITE one."""
+    """Exercise the Ask flows on an existing config with no saved mode."""
+    (tmp_path / "config.yml").write_text("values: {conversation_length: 12}\n", encoding="utf-8")
     monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
     return tmp_path
 
@@ -295,7 +296,8 @@ async def test_the_session_switch_stops_offering_a_save_the_file_already_has(
         receipt = _notices(app)[-1]
         assert receipt == (
             "tool approvals: auto — every tool runs without asking, except account "
-            "profile saves and community posts (this session)"
+            "profile saves, community posts, local-secret Vault shares and Radient Guard "
+            "sharing consent (this session)"
         ), receipt
         assert app._approve_all is True
 
@@ -949,6 +951,10 @@ def test_the_registry_states_which_commands_offer_values() -> None:
         # with the current sound, on/off and volume, and the space opens the
         # verb vocabulary (`SOUND_SUBCOMMANDS`), then ids for use/preview.
         "sound": ArgumentMode.OPTIONAL,
+        # OPTIONAL: bare `/guard` opens the Guard consent/status screen, and the
+        # space begins `/guard work ...` work-session subcommands (work, finish,
+        # private, start, pause, resume, toggle, report).
+        "guard": ArgumentMode.OPTIONAL,
         # NEWLY OPTIONAL, and that is the whole change: the space after `/new`
         # used to offer nothing. It now offers `remote` and every peer this
         # device knows, which is the one path to a session on another device —
@@ -1117,7 +1123,7 @@ async def test_the_allow_all_key_reports_and_paints_like_the_command(
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_session_settles_its_live_approval() -> None:
+async def test_a_stopped_session_settles_its_live_approval(config_dir: Path) -> None:
     """A stop must not leave a gate live enough to eat the next keystroke.
 
     Round-5 MAJOR-4: the viewer's stop handler retired the band and the tool
@@ -1218,7 +1224,9 @@ class RemoteGatedSession(GatedSession):
 
 
 @pytest.mark.asyncio
-async def test_a_remote_gate_card_names_the_device_and_a_local_one_does_not() -> None:
+async def test_a_remote_gate_card_names_the_device_and_a_local_one_does_not(
+    config_dir: Path,
+) -> None:
     """The dock card's remote hint, both halves of the condition.
 
     An allow pressed in the origin viewer is refused by the OWNER's runtime by

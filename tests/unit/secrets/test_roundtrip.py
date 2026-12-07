@@ -10,6 +10,7 @@ NULs and a value large enough to cross buffer boundaries.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -70,7 +71,7 @@ def test_every_update_uses_a_fresh_nonce(store: SecretStore) -> None:
     ciphertexts: set[bytes] = set()
     for _ in range(20):
         store.update("TOKEN", b"identical-value")
-        with sqlite3.connect(store.path) as connection:
+        with closing(sqlite3.connect(store.path)) as connection, connection:
             nonce, ciphertext = connection.execute(
                 "SELECT nonce, ciphertext FROM secrets"
             ).fetchone()

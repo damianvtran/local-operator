@@ -99,8 +99,11 @@ const Prose = memo(function Prose({ text, from }: { text: string; from?: number 
 		const reveal: ProseReveal = {
 			node: null, settled: false,
 			attach(node) {
+				const detached = reveal.node;
 				reveal.node = node;
-				if (node) revealText(node, () => {
+				// A rewrite can drop the span before the row's layout effect runs.
+				if (!node) settleReveals(detached, { subtree: false });
+				else revealText(node, () => {
 					if (reveal.node !== node) return;
 					reveal.settled = true;
 					retire();
@@ -793,6 +796,10 @@ function diagramOwner(block: Block) {
 	return owner;
 }
 
+/** Render the entire received string, even in the first and final commits.
+ * `live` enables opacity effects on an append; the parser (not a clock) handles
+ * incomplete Markdown. A final render starts no new effects, and Transcript
+ * decides whether the ones already running survived the snapshot boundary. */
 export const Markdown = memo(function Markdown({ text, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
 	const root = useRef<HTMLDivElement>(null);
 	const committed = useRef<ParsedMarkdown | null>(null);
@@ -802,9 +809,14 @@ export const Markdown = memo(function Markdown({ text, live = false, askChips = 
 	const grew = !!append && previous.text.length < text.length;
 	const from = live && grew && allowsReveal() ? previous.text.length : undefined;
 	useLayoutEffect(() => {
-		if (!live || (previous && !append)) settleReveals(root.current);
+		// A sidecar can replace a prose segment independently of the row text.
+		if (previous && !append) settleReveals(root.current);
 		committed.current = { text, blocks };
-	}, [text, live, blocks, previous, append]);
+	}, [text, blocks, previous, append]);
+	useLayoutEffect(() => {
+		const node = root.current;
+		return () => settleReveals(node);
+	}, []);
 	const diagramSeen = new Map<string, number>();
 	return <div ref={root} className="flex min-w-0 flex-col gap-1.5 break-words">
 		<SelectionGuard scope={() => grew ? root.current : null}>

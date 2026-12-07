@@ -7,9 +7,12 @@
   "wire.team_integrations.ask.details.credential_token": "Credential: an app token, saved in this computer’s secret store as {secret_name} (never shown in chat).",
   "wire.team_integrations.ask.details.none": "none",
   "wire.team_integrations.ask.details.permissions": "Permissions: {permissions}",
+  "wire.team_integrations.ask.details.settings": "Settings: {settings}",
+  "wire.team_integrations.ask.enable_hook.question": "Turn on {source} automation “{hook_name}” for “{app_name}” in {org_name}?",
   "wire.team_integrations.ask.mint_token.question": "Create an app token for “{app_name}” in {org_name}?",
   "wire.team_integrations.ask.publish.question": "Publish integration app “{app_name}” in {org_name}?",
   "wire.team_integrations.ask.rotate_token.question": "Replace app token {token_id} of “{app_name}” in {org_name}?",
+  "wire.team_integrations.ask.update_channel.question": "Update {channel} settings for “{app_name}” in {org_name}?",
   "wire.team_integrations.option.approve": "Approve",
   "wire.team_integrations.option.approve.description": "Makes exactly this change, once. Any credential is saved to the secret store, never shown.",
   "wire.team_integrations.option.approve_publish": "Approve and publish",
@@ -19,6 +22,7 @@
   "wire.team_integrations.option.cancel.description": "Changes nothing; creates no credentials.",
   "wire.team_integrations.option.cancel_draft.description": "Leaves the draft inactive; creates no credentials.",
   "wire.team_integrations.scope.alerts_ingest": "post alert cards that can wake responders",
+  "wire.team_integrations.scope.chat_history": "read recent messages in its channels (read-only; cannot post)",
   "wire.team_integrations.scope.chat_write": "post messages",
   "wire.team_integrations.scope.chat_write_thread": "reply in its own threads"
 }

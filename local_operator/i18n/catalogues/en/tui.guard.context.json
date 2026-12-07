@@ -1,0 +1,472 @@
+{
+  "tui.guard.notice_org_on": {
+    "role": "One-line host notice in the transcript (RFC §15.4' C6)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. /guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.indicator_sharing": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.indicator_sharing_pending": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.indicator_paused": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{reason} is one of the reason_* strings (already localized), lower-case continuation."
+  },
+  "tui.guard.indicator_waiting": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. /guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.indicator_not_sharing": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.badge_waiting": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "/guard is a slash command; keep it verbatim. Status-bar segment: keep short (maxCells 28)."
+  },
+  "tui.guard.badge_sharing": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Status-bar segment: keep short (maxCells 28)."
+  },
+  "tui.guard.reason_entitlement_lapsed": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Continues 'Guard: paused, …' so starts lower-case."
+  },
+  "tui.guard.reason_org_off": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. Continues 'Guard: paused, …' so starts lower-case."
+  },
+  "tui.guard.reason_membership_ended": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. Continues 'Guard: paused, …' so starts lower-case."
+  },
+  "tui.guard.reason_scope_revoked": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Continues 'Guard: paused, …' so starts lower-case."
+  },
+  "tui.guard.reason_revoke_pending": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Continues 'Guard: paused, …' so starts lower-case."
+  },
+  "tui.guard.prompt_title": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.prompt_reason_new_org": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.prompt_reason_widened": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. {scopes} is a comma-separated list of already-localized scope names."
+  },
+  "tui.guard.prompt_reason_reactivated": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.prompt_reason_plan_gap": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.prompt_reason_new_device": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.prompt_reason_rejoined": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.prompt_would_send": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_decisions": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_posture": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_task_time": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_review_cycles": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_reports": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. Sentence 3 is the named-event disclosure: 'they' = the {org} admins; what they see = the fact that a report was sent, as an event carrying the sender's name, email and exact time (when Radient received it). 'The report' = the report the member sends, in the same sense as sentence 2 ('a report of that kind'). They never see the report's contents (sentence 4 stays true), and the sentence is not about the timing: 'the admin view of your timing' names the separate admin-view item. 'Exact time' is the time of the send, to the second, and is shown only with the admin view; without it admins see the day only (sentence 2). 'Kind' = suspected exposed key, too much blocking, or something else. 'Open your report' = read its contents, which stay sealed. Do not use a pronoun for 'the report' if the target language would let it refer to the timing. Keep sentences 4 and 5 identical to the current translation. The old 'only how many of each kind ... at least 5 people' is false: report events are listed one by one without a name even when the admin view is off."
+  },
+  "tui.guard.scope_trace_detail": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.scope_admin_share": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Bullet under 'From this computer, Guard would send:'. {org} is the display name, verbatim. Safety-critical consent text: keep every fact and the order (who sees what, identified by name and email, then the extra fields, then exact time). 'Security event' is the Console glossary term; the parenthesis defines it, keep all three items: a guardrail warning, a block or an error, and a report the member sends. 'Warning' = the guardrail let the call run with a warning attached (do not translate as 'asking for approval'). 'App' = the coding-agent app (Local Operator, Claude Code and similar), not a phone app. 'Exact time' is when Radient receives the event; timing shows the day only. Do not add reassurance the English does not make."
+  },
+  "tui.guard.prompt_never_sent": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.prompt_visibility": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Footer when the admin view is NOT offered. Replaces 'Admins see totals only… never your own numbers', which the inventory contradicts: anonymous event rows have no minimum group size. Keep 'listed one by one' and 'no minimum group size'."
+  },
+  "tui.guard.prompt_visibility_posture": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Same as tui.guard.prompt_visibility plus the setup-check threshold. Rarely reachable in work-only mode; keep it true."
+  },
+  "tui.guard.prompt_visibility_admin_share": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Footer under the 'Never sent' line when the admin view is offered. Four facts in this order: (1) per-person pages and what they list; (2) named views have NO minimum group size, only group-total charts hide groups under 5; (3) an admin's connected AI assistant can read the same named data; (4) retention. Keep 'MCP' Latin. '5', '14', '90', '180' are literal numbers: inflect the nouns directly, do not turn them into placeholders. 'About 90 days' is deliberate (expiry is 90 days after the UTC day ends). Do not translate 'minimum group size' as 'anonymity' and do not add 'only you' or 'deleted'."
+  },
+  "tui.guard.prompt_visibility_admin_share_posture": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Same as tui.guard.prompt_visibility_admin_share, shown when setup checks are also offered; the second sentence adds the setup-check threshold (at least 20). Translate the shared sentences identically to the sibling key. Work-only mode disables setup checks today, so this variant is rarely reachable, but keep it true."
+  },
+  "tui.guard.prompt_background": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "/guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.button_dont_share": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_decide_later": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_share": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_keep_current": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_share_new": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.answered_on": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{surface} is one of the surface_* strings (already localized), e.g. 'the desktop app'."
+  },
+  "tui.guard.surface_tui": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Completes 'Answered on {surface}'."
+  },
+  "tui.guard.surface_desktop": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Completes 'Answered on {surface}'."
+  },
+  "tui.guard.surface_mobile": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Completes 'Answered on {surface}'."
+  },
+  "tui.guard.screen_title": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.screen_none": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.screen_close": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_stop_sharing": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_share_again": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.revoke_title": {
+    "role": "TUI revoke confirmation (RFC §15.4' C2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.revoke_body": {
+    "role": "TUI revoke confirmation (RFC §15.4' C2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.revoke_body_trace": {
+    "role": "TUI revoke confirmation (RFC §15.4' C2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{backup_days} is a whole number of days (RFC §5.4 X). Not rendered until X is measured."
+  },
+  "tui.guard.revoke_retained": {
+    "role": "TUI revoke confirmation (RFC §15.4' C2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.revoke_totals": {
+    "role": "TUI revoke confirmation (RFC §15.4' C2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_keep_sharing": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.report_title": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.report_kind_credential_exposure": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.report_kind_excessive_guardrail": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.report_kind_other": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.report_body": {
+    "role": "TUI agent-drafted report card on /guard, shown where the member decides whether to send. Wording corrected 2026-12-06 (Guard admin-visibility disclosure); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Shown on the card where the member decides to send an agent-drafted report. {org} verbatim. Sentences 3 and 4 must be translated identically to sentences 2 and 3 of `tui.guard.scope_reports` (same facts, same words); sentence 4 pins the referent: 'they' = the {org} admins; what they see = who sent the report (name, email, exact time of the send), never the report's contents and never the timing. 'Kind' = suspected exposed key, too much blocking, or something else. 'No minimum group size' must not become 'anonymous'. Replaces 'admins see only how many of each kind were sent', which is false."
+  },
+  "tui.guard.button_send_report": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.button_discard": {
+    "role": "TUI button label",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.report_confirmed": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{kind} is one of the report_kind_* strings (already localized) and leads the sentence; {org} is the organization's display name. Must not promise an automatic send: the person is asked again before any report leaves this computer."
+  },
+  "tui.guard.report_discarded": {
+    "role": "TUI agent-drafted report card on /guard",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{kind} is one of the report_kind_* strings (already localized)."
+  },
+  "tui.guard.card_title": {
+    "role": "TUI non-Team card (RFC §15.4' C1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.card_body": {
+    "role": "TUI non-Team card (RFC §15.4' C1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.card_cta_trial": {
+    "role": "TUI non-Team card (RFC §15.4' C1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{trial_days} is a whole number of days from the server (e.g. 30); never a literal."
+  },
+  "tui.guard.card_cta_see": {
+    "role": "TUI non-Team card (RFC §15.4' C1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.card_footer": {
+    "role": "TUI non-Team card (RFC §15.4' C1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the display name of the organization this card is about (one that is not on Radient Team). The line is scoped to that org on purpose: the same account may share with a different Team org from this computer."
+  },
+  "tui.guard.scope_label_decisions": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_posture": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_task_time": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_review_cycles": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_reports": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_trace_detail": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4, copy-reviewer approved verbatim)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": " Lower-case list item inside a sentence."
+  },
+  "tui.guard.scope_label_admin_share": {
+    "role": "TUI /guard consent card text (RFC §15.4' C4). Wording corrected 2026-12-06 (Guard admin-visibility disclosure: copy-reviewer final wording on the security-reviewer inventory of what admins see); safety-critical consent disclosure, keep every disclosed fact",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Lower-case list item inside a sentence ('{org} wants to collect more: <labels>', also the receipt list). Labels are joined with commas by code, so do NOT put a comma inside this phrase (Urdu: no ، inside). Keep both nouns and 'with your name and email'."
+  },
+  "tui.guard.screen_working": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": ""
+  },
+  "tui.guard.screen_failed": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "No placeholders."
+  },
+  "tui.guard.screen_shared": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.screen_declined": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.screen_later": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "/guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.screen_revoked": {
+    "role": "TUI /guard screen text",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.badge_sharing_pending": {
+    "role": "TUI passive Guard indicator / status-bar badge (RFC §5.3, §13.3')",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Status-bar segment: keep short (maxCells 28)."
+  },
+  "tui.guard.slash_description": {
+    "role": "command description line in /help and the completion picker",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Slash-command picker description; shown to every account, Team or not (UX U8)."
+  },
+  "tui.guard.readonly_agent": {
+    "role": "Line on a read-only Guard decision card when /guard runs inside an agent's shell or a desktop console pane (security S-1)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "No placeholders. 'lop' is the command name and /guard a slash command; keep both verbatim. Shown in the person's OWN desktop console pane too, so it must not say the terminal IS an agent's."
+  },
+  "tui.guard.indicator_paused_plain": {
+    "role": "TUI passive Guard indicator for an unknown pause reason (copy C3)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "No placeholders; never name a cause."
+  },
+  "tui.guard.indicator_will_ask": {
+    "role": "TUI passive Guard indicator after Share again, before the org's next prompt arrives (UX U2)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim."
+  },
+  "tui.guard.screen_share_again": {
+    "role": "Result line on /guard after Share again (copy C4)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name, verbatim. The quoted text is tui.guard.badge_waiting; keep it identical to that string in this language."
+  },
+  "tui.guard.reason_console_revoked": {
+    "role": "Pause reason after a Console revoke (RFC §15.4' C10), continues 'Guard: paused, '",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{date} is an ISO date (YYYY-MM-DD). Lower-case continuation."
+  },
+  "tui.guard.badge_report_waiting": {
+    "role": "Status-bar badge when an agent-drafted Guard report waits for the person (UX U6)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "/guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.card_cta_loading": {
+    "role": "Placeholder label on the non-Team card's CTA while trial eligibility loads (design D4)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Short; fits the same button as 'Start 30-day free trial'."
+  },
+  "tui.guard.screen_unavailable": {
+    "role": "Guard screen body when the local consent or report store can't be read (review R1-3)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "No placeholders. Says only what this screen did not do; a local stop may already have been saved."
+  },
+  "tui.guard.receipt_grant": {
+    "role": "One-line grant receipt in the transcript (RFC §15.4' C3)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name; {device} this computer's name; {time} a local time: HH:MM for today, YYYY-MM-DD HH:MM for an earlier day. /guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.receipt_widen": {
+    "role": "One-line widening receipt in the transcript (RFC §15.4' C3)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name; {device} this computer's name; {time} a local time: HH:MM for today, YYYY-MM-DD HH:MM for an earlier day. /guard is a slash command; keep it verbatim."
+  },
+  "tui.guard.screen_prompt_changed": {
+    "role": "TUI /guard prompt card line when the org replaced the request between showing it and the answer (review R2-3)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the organization's display name. The new request is rendered directly below this line."
+  }
+}

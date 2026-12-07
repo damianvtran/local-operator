@@ -49,6 +49,7 @@ from typing import Any, Iterator
 
 from local_operator.procstate import O_BINARY
 from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable, WakeWriteLock
+from local_operator.wakes.spooled import SOURCE_HELD_JOB_RESULT
 
 logger = logging.getLogger(__name__)
 
@@ -264,8 +265,8 @@ class InboxLine:
     #: the successor's delivery is idempotent against a row that reached the
     #: spool twice (a crash between the write and the ack). Additive and
     #: defaulted: a row an older build wrote has no key, reads as ``""``, and
-    #: the drain then delivers it exactly as it always did. It only ever rides a
-    #: peer row — the owner-prompt paths own no message id.
+    #: the drain then delivers it exactly as it always did. It rides a peer
+    #: row or a local held-job reference; owner prompts own no message id.
     message_id: str = ""
     #: The PEER sender's declared PROVENANCE kind (H4e-render), carried so a
     #: wake that raced an update window keeps its own card instead of being
@@ -302,6 +303,11 @@ class InboxLine:
     wake_fires: int = 1
     #: See the class docstring: an OWNER row's mesh origin stamp, else ``None``.
     mesh_origin: dict[str, Any] | None = None
+    #: Optional pre-staged ``AttachmentStore`` image/file references carried on
+    #: ``SOURCE_USER`` rows so busy image/file sends spool in ~300 B instead of
+    #: returning ``503 runtime_busy`` (``inbox-image-refs-v1``).
+    image_refs: tuple[dict[str, Any], ...] = ()
+    file_refs: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def from_json(cls, payload: dict[str, Any]) -> "InboxLine":
@@ -334,6 +340,8 @@ class InboxLine:
             wake_fires=_fire_count(payload.get("wake_fires", 1)),
             mesh_origin=_owner_mesh_origin(payload),
             inline_ui=(payload.get("source") == SOURCE_USER and payload.get("inline_ui") is True),
+            image_refs=_owner_attachment_refs(payload, "image_refs"),
+            file_refs=_owner_attachment_refs(payload, "file_refs"),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -357,7 +365,27 @@ class InboxLine:
             # ABSENT, never null, when there is no stamp: every peer and local row
             # keeps the exact bytes older builds wrote.
             **({"mesh_origin": self.mesh_origin} if self.mesh_origin is not None else {}),
+            **(
+                {"image_refs": [dict(ref) for ref in self.image_refs]}
+                if self.source == SOURCE_USER and self.image_refs
+                else {}
+            ),
+            **(
+                {"file_refs": [dict(ref) for ref in self.file_refs]}
+                if self.source == SOURCE_USER and self.file_refs
+                else {}
+            ),
         }
+
+
+def _owner_attachment_refs(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], ...]:
+    """Attachment digest refs on a spooled row, honoured on ``SOURCE_USER`` rows only."""
+    if _known_source(payload.get("source")) != SOURCE_USER:
+        return ()
+    raw = payload.get(key)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(dict(item) for item in raw if isinstance(item, dict))
 
 
 def _owner_mesh_origin(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -370,7 +398,7 @@ def _owner_mesh_origin(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 #: Every ``source`` value this build writes, so a reader can tell one of ours
 #: from a value a NEWER build invented (which is read as a peer's row).
-_KNOWN_SOURCES = frozenset({SOURCE_PEER, SOURCE_USER, SOURCE_RECALL})
+_KNOWN_SOURCES = frozenset({SOURCE_PEER, SOURCE_USER, SOURCE_RECALL, SOURCE_HELD_JOB_RESULT})
 
 
 def _known_source(raw: Any) -> str:
@@ -876,7 +904,7 @@ def append_for_successor(
         _session_lock,
     )
 
-    owes = line.source == SOURCE_USER or line.wake
+    owes = line.wake or line.source in {SOURCE_USER, SOURCE_HELD_JOB_RESULT}
     with _session_lock(root, session_dir.name):
         if owes and not _note_locked(root, session_dir.name, cwd=cwd):
             raise SpoolWriteError("could not persist successor obligation")
@@ -898,6 +926,7 @@ def settle_owed_turn(session_dir: Path, *, cwd: str = "") -> None:
         SpoolWriteError,
         _note_locked,
         _raise_reader,
+        _raw_read,
         _session_lock,
         clear_if_no_owed_turn,
         read_spooled_turn,
@@ -911,7 +940,9 @@ def settle_owed_turn(session_dir: Path, *, cwd: str = "") -> None:
     # both drain owners. Clear separately reacquires NB and rechecks authority.
     with _session_lock(root, session_id):
         if spool_owes_turn(session_dir):
-            if not _note_locked(root, session_id, cwd=cwd):
+            # Rereading a retained row is not fresh work. Rewriting an existing
+            # record here would shorten its backoff on every no-op drain.
+            if _raw_read(root, session_id) is None and not _note_locked(root, session_id, cwd=cwd):
                 raise SpoolWriteError("could not rearm owed turn")
             raised = True
     if raised:

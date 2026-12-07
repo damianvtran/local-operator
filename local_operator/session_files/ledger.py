@@ -45,6 +45,7 @@ multi-megabyte cache.
 from __future__ import annotations
 
 import contextvars
+import gzip
 import hashlib
 import json
 import logging
@@ -52,7 +53,9 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Final
@@ -329,6 +332,41 @@ def _verify_tail(path: Path, end: int, tail: Any) -> bool:
     return _line_digest(raw) == tail
 
 
+def _read_handle_into(
+    scan: FileScan, handle: Any, offset: int, deadline: float | None
+) -> tuple[int, list[Any] | None, bool]:
+    """Feed journal lines from an open binary reader into ``scan``.
+
+    Computes the SHA-1 tail digest **once** after the loop exits instead of on
+    every line read.
+    """
+    last_line: bytes | None = None
+    complete = True
+    yield_to = YIELD_TO.get()
+    count = 0
+    for line in iter(handle.readline, b""):
+        if not line.endswith(b"\n"):
+            break
+        if yield_to is not None:
+            # Per line, not per stride: one dict ``len`` when nothing is
+            # held, and a journal row can be ~900 KB, so a stride would let
+            # a paint wait out dozens of megabytes.
+            yield_to()
+        scan.feed(scan.rows, line)
+        offset += len(line)
+        last_line = line
+        count += 1
+        if deadline is not None and count % _DEADLINE_STRIDE == 0 and time.monotonic() > deadline:
+            complete = False
+            break
+    tail = (
+        (_line_digest(last_line) if len(last_line) <= _MAX_TAIL_LINE else [0, ""])
+        if last_line is not None
+        else None
+    )
+    return offset, tail, complete
+
+
 def _read_into(
     scan: FileScan, path: Path, offset: int, deadline: float | None
 ) -> tuple[int, list[Any] | None, bool]:
@@ -338,32 +376,18 @@ def _read_into(
     read (``None`` when no line was read). A final fragment without ``\\n`` is a row being
     written: it is left for the next pass, so the saved offset always ends on a row boundary.
     """
-    tail: list[Any] | None = None
-    complete = True
-    yield_to = YIELD_TO.get()
     with path.open("rb") as handle:
-        handle.seek(offset)
-        count = 0
-        for line in iter(handle.readline, b""):
-            if not line.endswith(b"\n"):
-                break
-            if yield_to is not None:
-                # Per line, not per stride: one dict ``len`` when nothing is
-                # held, and a journal row can be ~900 KB, so a stride would let
-                # a paint wait out dozens of megabytes.
-                yield_to()
-            scan.feed(scan.rows, line)
-            offset += len(line)
-            tail = _line_digest(line) if len(line) <= _MAX_TAIL_LINE else [0, ""]
-            count += 1
-            if (
-                deadline is not None
-                and count % _DEADLINE_STRIDE == 0
-                and time.monotonic() > deadline
-            ):
-                complete = False
-                break
-    return offset, tail, complete
+        if offset:
+            handle.seek(offset)
+        return _read_handle_into(scan, handle, offset, deadline)
+
+
+def _same_stat(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_ino == right.st_ino
+        and left.st_size == right.st_size
+        and left.st_mtime == right.st_mtime
+    )
 
 
 def refresh(
@@ -385,11 +409,25 @@ def refresh(
     outputs resolve against it, so a session that changed directory is rescanned rather than
     served rows resolved against the old one.
     """
-    path = transcript_path(session_dir)
+    from local_operator.session import compression
+
+    session_root = Path(session_dir)
+    # Observe the physical plain/archive file BEFORE materialising: a warm
+    # archived session matches the archive's (size, mtime, inode) with zero
+    # decompression, matching ``library.index._signature()`` and preventing
+    # bounded-LRU cache eviction / inode-churn loops.
     try:
-        stat = path.stat()
+        observed = compression.observe_transcript_source(session_root)
     except OSError:
         return None
+    if observed is None:
+        return None
+    source_name, stat = observed
+    source_path = session_root / source_name
+    codec = (
+        None if source_name == compression.PLAIN_FILENAME else compression._codec_for(source_path)
+    )
+
     key = _key(config_dir, session_id)
     # A cold burst must not queue worker threads behind another reader's entire budget.
     # Published scans are immutable: a loser can safely serve the last partial snapshot.
@@ -419,7 +457,164 @@ def refresh(
             _remember(key, cached)
             return cached
 
-        base: FileScan | None = None
+        previous = cached.updated_at if cached is not None else 0.0
+        if codec is not None and budget_s is None:
+            # Unbudgeted archive scan: stream straight through the codec reader
+            # without populating ``cache/decompressed/`` (zero LRU thrash).
+            # Match ``compression.read_head`` / ``_materialise``: OS access
+            # errors return ``cached``, ``ArchiveError`` propagates, and decoder
+            # errors (including ``gzip.BadGzipFile``, which subclasses
+            # ``OSError``) raise ``ArchiveCorrupt`` before any generic ``OSError``
+            # handler so callers never mistake corruption for a vanished file.
+            scan = FileScan(cwd=cwd, home=home, deny=deny)
+            zstd_mod = compression.zstd_decoder()
+            zstd_err = getattr(zstd_mod, "ZstdError", None)
+            corrupt_types: tuple[type[BaseException], ...] = (
+                (gzip.BadGzipFile, EOFError, zlib.error, zstd_err)
+                if isinstance(zstd_err, type) and issubclass(zstd_err, BaseException)
+                else (gzip.BadGzipFile, EOFError, zlib.error)
+            )
+            try:
+                reader = compression._open_archive_reader(source_path, codec)
+            except compression.ArchiveError:
+                raise
+            except corrupt_types as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
+            except OSError:
+                logger.warning("session-files: could not read %s", source_path, exc_info=True)
+                return cached
+            try:
+                with closing(reader) as handle:
+                    _end, tail, _complete = _read_handle_into(scan, handle, 0, None)
+            except compression.ArchiveError:
+                raise
+            except corrupt_types as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
+            except (FileNotFoundError, IsADirectoryError, PermissionError):
+                logger.warning("session-files: could not read %s", source_path, exc_info=True)
+                return cached
+            except OSError as exc:
+                raise compression.ArchiveCorrupt(f"{source_path.name}: {exc}") from exc
+            try:
+                after = compression.observe_transcript_source(session_root)
+            except OSError:
+                return cached
+            if after is None:
+                return cached
+            after_name, final = after
+            if after_name != source_name or not _same_stat(final, stat):
+                return Snapshot(
+                    FileScan(cwd=cwd, home=home, deny=deny),
+                    {},
+                    False,
+                    0.0,
+                    cwd,
+                    home,
+                    total_bytes=final.st_size,
+                )
+            snapshot = Snapshot(
+                scan=scan,
+                sig={
+                    "size": final.st_size,
+                    "mtime": final.st_mtime,
+                    "inode": final.st_ino,
+                    "offset": final.st_size,
+                    "tail": tail,
+                },
+                complete=True,
+                updated_at=max(time.time(), previous + 0.001),
+                cwd=cwd,
+                home=home,
+                covered_bytes=final.st_size,
+                total_bytes=final.st_size,
+            )
+            _store(config_dir, session_id, snapshot)
+            _remember(key, snapshot)
+            return snapshot
+
+        if codec is not None:
+            # Budgeted archive scan: materialise a seekable copy so partial scans
+            # resume cleanly across polls, while certifying completed scans under
+            # the physical archive's signature.
+            path = transcript_path(session_root)
+            try:
+                mat_stat = path.stat()
+            except OSError:
+                return None
+            base: FileScan | None = None
+            offset = 0
+            if cached is not None and _exact(cached.sig, stat):
+                sig = cached.sig
+                saved = int(sig.get("offset") or 0)
+                if (
+                    sig.get("mat_inode") == mat_stat.st_ino
+                    and sig.get("mat_size") == mat_stat.st_size
+                    and sig.get("mat_mtime") == mat_stat.st_mtime
+                    and 0 < saved <= mat_stat.st_size
+                ):
+                    base = cached.scan.clone()
+                    offset = saved
+            scan = base if base is not None else FileScan(cwd=cwd, home=home, deny=deny)
+            assert budget_s is not None
+            deadline = time.monotonic() + budget_s
+            try:
+                end, tail, complete = _read_into(scan, path, offset, deadline)
+            except OSError:
+                logger.warning("session-files: could not read %s", path, exc_info=True)
+                return cached
+            if tail is None and cached is not None and base is not None:
+                tail = cached.sig.get("tail")
+            try:
+                after = compression.observe_transcript_source(session_root)
+                final_mat = path.stat()
+            except OSError:
+                return cached
+            if after is None:
+                return cached
+            after_name, final = after
+            if (
+                after_name != source_name
+                or not _same_stat(final, stat)
+                or final_mat.st_ino != mat_stat.st_ino
+                or final_mat.st_size < end
+            ):
+                return Snapshot(
+                    FileScan(cwd=cwd, home=home, deny=deny),
+                    {},
+                    False,
+                    0.0,
+                    cwd,
+                    home,
+                    total_bytes=final.st_size,
+                )
+            done = complete and end == final_mat.st_size
+            snap_sig: dict[str, Any] = {
+                "size": final.st_size,
+                "mtime": final.st_mtime,
+                "inode": final.st_ino,
+                "offset": final.st_size if done else end,
+                "tail": tail,
+            }
+            if not done:
+                snap_sig["mat_size"] = final_mat.st_size
+                snap_sig["mat_mtime"] = final_mat.st_mtime
+                snap_sig["mat_inode"] = final_mat.st_ino
+            snapshot = Snapshot(
+                scan=scan,
+                sig=snap_sig,
+                complete=done,
+                updated_at=max(time.time(), previous + 0.001),
+                cwd=cwd,
+                home=home,
+                covered_bytes=final.st_size if done else end,
+                total_bytes=final.st_size if done else final_mat.st_size,
+            )
+            _store(config_dir, session_id, snapshot)
+            _remember(key, snapshot)
+            return snapshot
+
+        path = source_path
+        base = None
         offset = 0
         if cached is not None:
             sig = cached.sig
@@ -470,7 +665,6 @@ def refresh(
                 total_bytes=final.st_size,
             )
         complete = complete and end == final.st_size
-        previous = cached.updated_at if cached is not None else 0.0
         snapshot = Snapshot(
             scan=scan,
             sig={

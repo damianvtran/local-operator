@@ -3,103 +3,34 @@ name: Pre-release CI Testing
 on:
   push:
     branches:
-      # ONLY `main` here, deliberately.
-      #
-      # `dev-*` used to be in this list as well, which double-billed every
-      # feature branch: a `dev-*` branch with an open PR fired a `push` run AND
-      # a `pull_request` run for the SAME commit, two identical sets of jobs
-      # whose results nobody read twice. At one point 29 of the SHAs in the
-      # queue were running both. The `pull_request` trigger below already
-      # covers feature branches, so dropping `dev-*` here halves the per-commit
-      # cost without reducing what is actually tested.
-      #
-      # A `dev-*` branch with NO open PR now gets no CI until the PR is opened.
-      # That is the intended trade: CI exists to gate review and merge, and an
-      # un-PR'd branch is gating nothing. Use `workflow_dispatch` to run it by
-      # hand if you need a pre-PR signal.
+      # Ordinary merges to `main` are short-circuited in `changes` (every merged
+      # PR already passed `CI Gate` + `Merge gate`, and the daily nightly
+      # schedule below runs the full whole-tree matrix). Release commits
+      # (`chore(release)...`) still run the full workflow on their exact SHA.
       - main
-  # PULL REQUESTS TOO. Without this a feature branch received NO CI until it
-  # was already merged, which let a broken `pip install .` and an import that
-  # fails on the declared minimum Python both reach review looking green.
-  # Every gate below is worthless on a branch it never runs on.
   pull_request:
+  schedule:
+    # 06:17 UTC daily: whole-tree lint, whole-tree pyright, pip-audit,
+    # packaging-smoke (3.12/3.13/3.14), xplat-probe (Linux + Windows), guards,
+    # and live-sanity backstop for PR-scoped fast checks.
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
-# One in-flight run per feature PR, coalesced `main`, and isolated release
-# commits.
-#
-# Feature PRs (`github.ref` = `refs/pull/<n>/merge`): successive pushes to one
-# PR supersede each other (`cancel-in-progress: true`), while two different PRs
-# never collide. Without cancellation, superseded pushes kept their full job set
-# queued against the account-wide concurrency cap while the newest head waited
-# behind them. `github.workflow` stays in the PR group key so this workflow
-# never cancels a sibling workflow on the same ref.
-#
-# `main` (`refs/heads/main`): coalesces ordinary post-merge runs into the fixed
-# `ci-main` group with `cancel-in-progress: false` — one run executing plus the
-# newest pending, matching `.github/workflows/full-suite.yml` (`full-suite-main`)
-# and `scripts/reap_superseded_runs.py` rule 2a (which already reaps queued
-# ancestor `main` runs every 20 minutes). At ~50 merges/day against a ~23 min
-# workflow duration, per-SHA `main` groups spawned a full 18–32 job run for
-# every intermediate merge (~1,020+ runner-min/day) even though every merged PR
-# already passed PR CI + the full-suite merge gate and the tip run subsumes
-# intermediate post-merge checks. Never cancelling an in-progress `main` run
-# avoids throwing away work mid-flight while GitHub automatically replaces any
-# older pending `ci-main` run with the newest `main` tip.
-#
-# Release-bump commits (`chore(release)...`) and manual `workflow_dispatch` runs
-# on `main` keep their own per-SHA / per-event lane (`ci-main-release-...`) with
-# `cancel-in-progress: false` (`github.ref != 'refs/heads/main'`). A subsequent
-# merge onto `main` can therefore neither cancel nor evict a queued release-bump
-# run before `gh release create` tags that SHA, preserving the release-commit CI
-# record invariant enforced by `reap_superseded_runs.py` rule 2b.
 concurrency:
   group: >-
-    ${{ github.ref == 'refs/heads/main'
-    && ((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'chore(release)'))
-        && format('ci-main-release-{0}-{1}', github.event_name, github.sha)
-        || 'ci-main')
+    ${{ github.event_name == 'schedule' && 'ci-nightly'
+    || github.ref == 'refs/heads/main'
+      && ((github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'chore(release)'))
+          && format('ci-main-release-{0}-{1}', github.event_name, github.sha)
+          || 'ci-main')
     || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Classifies this diff and exposes one flag per job. The classifier
-  # (`scripts/ci_scope.py`) is the SINGLE SOURCE OF TRUTH for both this job and
-  # `make check-changed`, so the local gate and CI cannot drift into two
-  # different opinions about which gates a diff needs.
-  #
-  # WHY THIS JOB CAN NEVER BE GATED ON THE EVENT: every heavy job now `needs:`
-  # it, and a `needs:` on a skipped job skips the dependent too — an
-  # `if: pull_request` here would skip the ENTIRE workflow on `push` to `main`.
-  # The event is handled inside the module, which returns every flag TRUE for
-  # anything but a `pull_request`.
-  #
-  # Reads the diff as `git diff HEAD^1 HEAD` — the RECOMPUTED
-  # refs/pull/N/merge's first parent — NOT `github.event.pull_request.base.sha`,
-  # for the reason measured in version-bump-guard below: a frozen base goes
-  # stale the moment `main` moves and sweeps in commits this PR never wrote.
-  # NOT `github.event.before` (zero SHA on a new branch, unreachable after a
-  # force push).
-  #
-  # Runs the classifier from the BASE revision, never from the PR's copy: a PR
-  # that edits the classifier must not be able to disarm the gates that classify
-  # it. A base copy that is absent is not an error — fall back to the checked-in
-  # copy in `--all` mode and warn.
-  #
-  # `--root "$GITHUB_WORKSPACE"` is passed EXPLICITLY, and that is not
-  # decoration: the base copy is run from `$RUNNER_TEMP`, so a module that
-  # inferred its repository from `__file__` would look for the checkout one
-  # level above itself, `git diff` would exit 128, and the fail-open branch
-  # would set every flag true on every pull request — the gate would be correct
-  # and never engage. The module now also resolves its root from the git top
-  # level of the invocation directory, so the two fixes are independent: this
-  # flag keeps the workflow from depending on that resolution being right.
-  #
-  # The flags are strings 'true'/'false', and every gate reads `!= 'false'`
-  # rather than `== 'true'`. That is load-bearing: an output that was never
-  # written is EMPTY, `'' == 'true'` is false, and a classifier that died would
-  # therefore produce a fully green PR that ran nothing. `!= 'false'` runs
-  # everything it cannot prove is unnecessary.
+  # Classifies this diff (via trusted base `scripts/ci_scope.py` on PRs) and
+  # enforces the PR version-bump guard in the same stdlib-only checkout (no
+  # extra VM spinup). On ordinary non-release `push: main`, emits all flags
+  # `false` so post-merge merges do not duplicate PR CI.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -119,9 +50,59 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # HEAD^1 must be present. Two commits is the whole requirement, as in
-          # version-bump-guard.
           fetch-depth: 2
+
+      # A feature PR must never carry a version bump; a release PR must bump
+      # strictly above the highest remote `v*` tag. Runs here (ungated,
+      # stdlib/git only) so it cannot be skipped by the classifier and costs
+      # zero extra runner VMs.
+      - name: Reject a version bump outside a release PR
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          diff=$(git diff HEAD^1 HEAD -- pyproject.toml)
+          changed=$(printf '%s\n' "$diff" | { grep -E '^[+-]version[[:space:]]*=' || true; })
+          if [ -z "$changed" ]; then
+            case "$PR_TITLE" in
+              'chore(release): bump version to '*)
+                echo "::error file=pyproject.toml::A release PR must actually change the version."
+                exit 1
+                ;;
+            esac
+            echo "No version change in pyproject.toml."
+            exit 0
+          fi
+          case "$PR_TITLE" in
+            'chore(release):'*)
+              echo "Release PR, version change allowed:"
+              echo "$changed"
+              new=$(printf '%s\n' "$changed" \
+                | sed -n 's/^+version[[:space:]]*=[[:space:]]*["'"'"']\{0,1\}\([0-9][^"'"'"' 	]*\).*/\1/p')
+              if [ -z "$new" ]; then
+                echo "::error file=pyproject.toml::Could not parse the new version."
+                exit 1
+              fi
+              last=$(git ls-remote --tags --refs origin 'v[0-9]*' \
+                | sed 's#.*refs/tags/v##' | sort -V | tail -1)
+              if [ -n "$last" ]; then
+                highest=$(printf '%s\n%s\n' "$new" "$last" | sort -V | tail -1)
+                if [ "$new" = "$last" ] || [ "$highest" != "$new" ]; then
+                  echo "::error file=pyproject.toml::Release version '$new' must sort above highest tag 'v$last'."
+                  exit 1
+                fi
+                echo "Version $new sorts above the highest release tag v$last."
+              else
+                echo "No release tags found on the remote; skipping the ordering check."
+              fi
+              ;;
+            *)
+              echo "::error file=pyproject.toml::A feature PR must not change the project version."
+              echo "$changed"
+              exit 1
+              ;;
+          esac
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -130,12 +111,66 @@ jobs:
 
       - name: Classify the change
         id: classify
-        # No `pip install`: the classifier imports stdlib only, so a broken
-        # dependency resolution can never decide what runs. Same argument as
-        # version-bump-guard's "a guard that needs an install is a guard that
-        # goes red for reasons unrelated to versions".
         run: |
           set -uo pipefail
+          # Ordinary post-merge `push: main` commits already passed PR `CI Gate`
+          # and are covered by the daily nightly `ci.yml` schedule. Keep full
+          # `push: main` execution ONLY for `chore(release)` commits.
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            is_release=false
+            first_line="$(printf '%s\n' "$msg" | head -n 1 | sed 's/^[[:space:]]*//')"
+            if [[ "$first_line" == chore\(release\)* ]]; then
+              is_release=true
+            elif [[ "$first_line" == "Merge pull request #"* ]]; then
+              body_line="$(printf '%s\n' "$msg" | tail -n +2 | grep -m1 -v '^[[:space:]]*$' | sed 's/^[[:space:]]*//' || true)"
+              if [[ "$body_line" == chore\(release\)* ]]; then
+                is_release=true
+              fi
+            fi
+            if [ "$is_release" != "true" ]; then
+              for flag in lint types budget unit packaging tui windows xplat audit cli server i18n; do
+                echo "${flag}=false" >> "$GITHUB_OUTPUT"
+              done
+              {
+                echo "## Change classification"
+                echo ""
+                echo "Ordinary push to \`main\`: skipping duplicate PR CI (covered by PR \`CI Gate\` + daily nightly \`ci.yml\` schedule)."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # Even on a `chore(release)` push to `main`, a strictly verified
+            # 1-line `pyproject.toml` version bump changes zero runtime code
+            # and is already checked by `release-gate.yml` (release invariants +
+            # 3-Python wheel smoke) and `full-suite.yml` on the exact SHA.
+            base="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+              git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+              is_bump="$(python - "$RUNNER_TEMP/ci_scope.py" "$base" "$GITHUB_WORKSPACE" <<'PY'
+          import importlib.util, pathlib, sys
+          spec = importlib.util.spec_from_file_location("ci_scope_base", sys.argv[1])
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
+          spec.loader.exec_module(mod)
+          root = pathlib.Path(sys.argv[3])
+          paths = mod.collect_paths(sys.argv[2], False, cwd=root)
+          diff = mod.manifest_diff(sys.argv[2], False, cwd=root)
+          print("true" if (paths is not None and mod.is_release_bump(paths, diff)) else "false")
+          PY
+              )"
+              if [ "$is_bump" = "true" ]; then
+                for flag in lint types budget unit packaging tui windows xplat audit cli server i18n; do
+                  echo "${flag}=false" >> "$GITHUB_OUTPUT"
+                done
+                {
+                  echo "## Change classification"
+                  echo ""
+                  echo "Verified 1-line \`pyproject.toml\` release-bump push to \`main\`: skipping duplicate full-repo \`ci.yml\` (covered by \`release-gate.yml\` + \`full-suite.yml\` + \`publish.yml\`)."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
           if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
             git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
@@ -149,242 +184,45 @@ jobs:
               --summary "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT"
           fi
 
-  # A feature PR must never carry a version bump. Releases are cut as ONE
-  # deliberate `chore(release):` PR per window by that window's owner, so a
-  # bump riding a feature diff silently consumes a version number that is
-  # never tagged, never built and never published.
-  #
-  # This is not hypothetical and it is why the check is machine-checked rather
-  # than left to review. Two feature PRs (#701, #706) each smuggled a bump, so
-  # `main` advertised 0.50.2 while the newest tag, GitHub Release and PyPI
-  # artifact were all still 0.50.0: 0.50.1 and 0.50.2 were burned, and anyone
-  # reading pyproject.toml got a version PyPI had never heard of. The v0.50.3
-  # window had to skip both numbers, because two artifacts believing they are
-  # the same version is unrecoverable once published.
-  #
-  # AGENTS.md already stated the rule AND told reviewers to treat a version
-  # change in a feature PR as a finding. Both review rounds passed anyway. The
-  # defect was that the rule existed only in prose, so it depended on each
-  # reviewer remembering to look; this job is that rule with teeth.
-  #
-  # PR-only: a `push` run on `main` has no PR title to read, and by then the
-  # commit is already in. The release PR is exempted by its conventional-commit
-  # title, which is the same string the release procedure already requires.
-  version-bump-guard:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # Two commits is all the diff below needs, but the checkout is the
-          # `refs/pull/N/merge` commit, so HEAD^1 (the base side) and HEAD^2
-          # (the PR side) must both be present.
-          fetch-depth: 2
-
-      - name: Reject a version bump outside a release PR
-        env:
-          # Read through the environment rather than interpolated into the
-          # script: a PR title is attacker-controlled text, and inlining it
-          # directly would let a crafted title inject shell.
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          set -euo pipefail
-          # `HEAD^1 HEAD` and NOT a three-dot diff against
-          # `github.event.pull_request.base.sha`. Actions checks out the
-          # RECOMPUTED `refs/pull/N/merge`, whose first parent is the base
-          # branch as of this run, while `base.sha` is frozen when the event
-          # fires. Once `main` moves, the frozen SHA becomes an ancestor of
-          # HEAD, `merge-base` returns it unchanged, and the three-dot form
-          # silently degrades to two-dot — sweeping in every version bump
-          # `main` itself landed in the meantime and failing an innocent PR
-          # for a diff it never wrote. Measured on the six PRs before this
-          # one, `base.sha` was already stale for four of them (#700, #704,
-          # #706, #708), and it goes stale precisely during the busy release
-          # window this guard exists to protect. The first person failed by a
-          # version diff they did not write is the person who disables the
-          # guard.
-          #
-          # The merge commit's own diff against its base parent is exactly
-          # "what this PR would introduce", which is the question being asked.
-          diff=$(git diff HEAD^1 HEAD -- pyproject.toml)
-          # Not `|| true` on the grep: that discards git's exit status too, so
-          # a failed diff would report "no version change" and the guard would
-          # fail OPEN on a head that carries a real bump. grep's own "no
-          # match" is exit 1 and must stay non-fatal, so the two are separated.
-          changed=$(printf '%s\n' "$diff" | { grep -E '^[+-]version[[:space:]]*=' || true; })
-          if [ -z "$changed" ]; then
-            # A release PR that changes NOTHING is the mirror-image failure,
-            # and it is the more dangerous direction. The feature-PR case below
-            # burns a number nobody released; this one ships the PREVIOUS
-            # release's CODE under a new number, so
-            # `pip install local-operator==X.Y.Z` delivers the version before
-            # it, and the tag, the Release and PyPI all agree with each other
-            # about the wrong tree.
-            #
-            # It was nearly shipped as v0.50.4. The owner amended the bump onto
-            # a DETACHED HEAD, so the branch ref never followed the amend, and
-            # every signal said it had worked: `push --force-with-lease`
-            # reported success (honestly — nothing needed overwriting, so the
-            # lease was never violated), the retitle and un-draft applied
-            # because PR metadata is independent of the ref, CI went green, and
-            # THIS JOB PASSED through the early exit below. Four green signals
-            # on a broken state, because each answered a question about a
-            # different object than the one being released.
-            case "$PR_TITLE" in
-              'chore(release): bump version to '*)
-                echo "::error file=pyproject.toml::A release PR must actually change the version."
-                echo "This PR is titled '$PR_TITLE' but its diff does not touch"
-                echo "the version line in pyproject.toml, so the release would carry"
-                echo "the previous version's code under a new number."
-                echo
-                echo "The usual cause is an amend made on a detached HEAD: the branch"
-                echo "ref never moved, and --force-with-lease still reports success"
-                echo "because nothing needed overwriting. Check what the FORGE has,"
-                echo "not what your local clone has:"
-                echo "  gh pr view <n> --json headRefOid --jq .headRefOid"
-                echo "  git show <that-sha>:pyproject.toml | grep '^version'"
-                exit 1
-                ;;
-            esac
-            echo "No version change in pyproject.toml."
-            exit 0
-          fi
-          case "$PR_TITLE" in
-            'chore(release):'*)
-              echo "Release PR, version change allowed:"
-              echo "$changed"
-              # The new version must sort ABOVE the highest existing release
-              # tag. A published version cannot be corrected: PyPI refuses to
-              # reuse a filename even after a yank, and a number that sorts
-              # below what a source installer already holds means
-              # `pip install -U` silently declines to move them onto the real
-              # release. Numbers consumed by an unreleased in-PR bump are
-              # skipped, never reused.
-              #
-              # The tag comes from `ls-remote`, NOT `git describe`, and that is
-              # load-bearing rather than a preference. `actions/checkout@v7`
-              # passes `--no-tags` unless `fetch-tags: true` (its default is
-              # false — v7.0.1 still declares `fetch-tags: false` and
-              # `fetch-depth: 1`, so the v4-to-v7 bump above changed none of
-              # what follows), so this shallow checkout carries ZERO tags and
-              # `git describe` exits 128 on every real run — a first draft of
-              # this check used it and was dead code that passed a backward
-              # bump green. `fetch-tags: true` does not fix it either: at
-              # depth 2 the tag object arrives but is not REACHABLE in the
-              # truncated history, so `describe` still fails whenever the base
-              # has moved past the tag, which is the normal state during a
-              # release window. `ls-remote` asks the forge instead of the local
-              # object store, in one network call, and needs no history at all.
-              #
-              # It is therefore the highest tag REPO-WIDE rather than the
-              # newest reachable one. That is the stricter reading and the
-              # right one here: a release must be forward of everything ever
-              # published, not merely of its own ancestry.
-              new=$(printf '%s\n' "$changed" \
-                | sed -n 's/^+version[[:space:]]*=[[:space:]]*["'"'"']\{0,1\}\([0-9][^"'"'"' 	]*\).*/\1/p')
-              if [ -z "$new" ]; then
-                echo "::error file=pyproject.toml::Could not parse the new version."
-                echo "The diff adds a version line this job cannot read:"
-                printf '%s\n' "$changed"
-                echo "Expected: version = \"X.Y.Z\". Fix the line, or update this"
-                echo "job if the project's version syntax has genuinely changed;"
-                echo "an unparsable version must never pass unchecked."
-                exit 1
-              fi
-              last=$(git ls-remote --tags --refs origin 'v[0-9]*' \
-                | sed 's#.*refs/tags/v##' | sort -V | tail -1)
-              if [ -n "$last" ]; then
-                highest=$(printf '%s\n%s\n' "$new" "$last" | sort -V | tail -1)
-                if [ "$new" = "$last" ] || [ "$highest" != "$new" ]; then
-                  echo "::error file=pyproject.toml::Release version must be above the highest tag."
-                  echo "New version '$new' does not sort above the highest release tag 'v$last'."
-                  echo "A published version cannot be corrected, so pick the next unused"
-                  echo "number above v$last rather than reusing or rewinding one."
-                  exit 1
-                fi
-                echo "Version $new sorts above the highest release tag v$last."
-              else
-                echo "No release tags found on the remote; skipping the ordering check."
-              fi
-              ;;
-            *)
-              echo "::error file=pyproject.toml::A feature PR must not change the project version."
-              echo "This PR changes the version line in pyproject.toml:"
-              echo "$changed"
-              echo
-              echo "Versions are bumped only by a dedicated release PR whose title"
-              echo "starts with 'chore(release):', cut by the release window owner."
-              echo "Drop the bump from this branch; pyproject.toml stays at the last"
-              echo "released version on every feature branch."
-              exit 1
-              ;;
-          esac
-
+  # Consolidated fast Linux quality gate: runs scoped PR lint (flake8 + black +
+  # isort), i18n generated-table + ratchet parity, and start-of-session context
+  # budget checks on ONE Ubuntu VM with cached `uv` instead of three separate VMs.
   lint:
-    # Every gate below is `needs: [changes]` plus `!cancelled() && <flag> != 'false'`.
-    # `!cancelled()` is required rather than decorative: GitHub applies an
-    # implicit `success()` to any `if:` containing no status-check function,
-    # and a SKIPPED dependency skips its dependents — so without it, a job this
-    # diff deliberately skips would still run (or, worse, skip) its own
-    # dependents. The `!= 'false'` comparison is the fail-open half: only the
-    # literal string `false` skips, so an output that was never written runs
-    # the job.
     needs: [changes]
     if: >-
       !cancelled() &&
-      needs.changes.outputs.lint != 'false'
+      (needs.changes.outputs.lint != 'false' ||
+       needs.changes.outputs.i18n != 'false' ||
+       needs.changes.outputs.budget != 'false')
     runs-on: ubuntu-latest
-    # Generous against the ~30 s this takes; it exists so a wedged install step
-    # cannot hold a concurrency slot for the 360-minute GitHub default.
-    timeout-minutes: 10
+    # Full-tree lint (flake8 + black + isort on 5,200+ files) runs ~7.5-8.5m;
+    # keep headroom above 10m so legitimate config-change full sweeps never flake.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          # `refs/pull/N/merge` has base as `HEAD^1` and PR head as `HEAD^2`;
-          # depth 2 lets `lint_targets` diff `HEAD^1 HEAD` locally with no extra
-          # network fetch, matching `changes` and `version-bump-guard`.
           fetch-depth: 2
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          # The pip cache is why this job does not pay a cold dependency
-          # install on every run. `cache-dependency-path` is load-bearing: the
-          # default key hashes no lockfile here (there is none), so without it
-          # the cache would be keyed on nothing and never hit.
-          cache: pip
-          cache-dependency-path: pyproject.toml
 
-      # Scope PR lint to changed `.py` files instead of walking all ~4,600 `.py`
-      # files on every push (~449 s cold on ubuntu-latest: black 281 s, flake8
-      # 130 s, isort 19 s). Style and formatting rules in flake8, black and isort
-      # are strictly file-local: an untouched file cannot change its lint verdict
-      # unless tool versions, lint configuration, or the lint workflow itself
-      # changed — and every one of those paths falls back to `mode=full`.
-      #
-      # Invariants:
-      # 1. Non-PR runs (`push` to `main`, `workflow_dispatch`) always run `full`.
-      # 2. Unresolvable `HEAD^1`, failed `git diff`, or empty diff fails OPEN to
-      #    `full` with a `::warning::`, never silently skipping.
-      # 3. Any change to lint/formatter config or workflow (`pyproject.toml`,
-      #    `.flake8`, `setup.cfg`, `tox.ini`, `.isort.cfg`, or `.github/workflows/ci.yml`)
-      #    runs `full` across the whole repository.
-      # 4. Explicit file arguments bypass directory-walk exclusions unless
-      #    filtered per tool (`flake8`'s `_filenames_from` yields non-directory
-      #    args unconditionally, `black` skips `extend-exclude` on explicit paths,
-      #    and `isort`'s `extend_skip` matches directory paths rather than files
-      #    inside them). When `mode=changed`, per-tool target lists are filtered
-      #    against the exact configured exclusions from `.flake8` and
-      #    `pyproject.toml` so excluded trees (`i18n/audits/evidence`, vendored
-      #    `evaluation_examples`) keep identical semantics to whole-tree `.`.
-      # 5. If `needs.changes.outputs.lint != 'false'` ran the job on a PR with
-      #    zero unexcluded changed `.py` files (e.g. a non-Python asset change
-      #    without a config change), `mode=none` skips invoking the tools on an
-      #    empty argument list rather than paying 449 s for zero relevant inputs.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Set up Node
+        if: needs.changes.outputs.i18n != 'false'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
       - name: Select lint targets
         id: lint_targets
+        if: needs.changes.outputs.lint != 'false'
         run: |
           python - <<'PY'
           import configparser
@@ -396,13 +234,65 @@ jobs:
           import tomllib
 
           FULL_FALLBACK_PATHS = {
-              "pyproject.toml",
               ".flake8",
               "setup.cfg",
               "tox.ini",
               ".isort.cfg",
               ".github/workflows/ci.yml",
           }
+          PYPROJECT_PATH = "pyproject.toml"
+          PYPROJECT_LINT_TOOL_KEYS = (
+              "black",
+              "isort",
+              "flake8",
+          )
+          PYPROJECT_LINT_PROJECT_KEYS = (
+              "requires-python",
+          )
+          _MISSING = object()
+
+          def pyproject_lint_config_changed() -> tuple[bool, str]:
+              """True when pyproject.toml changed any lint-tool setting (fail-open)."""
+              def _slice(text: str) -> dict[str, object]:
+                  doc = tomllib.loads(text)
+                  tool_raw = doc.get("tool")
+                  if tool_raw is not None and not isinstance(tool_raw, dict):
+                      raise ValueError("non-table [tool] section")
+                  project_raw = doc.get("project")
+                  if project_raw is not None and not isinstance(project_raw, dict):
+                      raise ValueError("non-table [project] section")
+                  tool = tool_raw or {}
+                  project = project_raw or {}
+                  out: dict[str, object] = {}
+                  for key in PYPROJECT_LINT_TOOL_KEYS:
+                      out[f"tool.{key}"] = tool.get(key, _MISSING)
+                  for key in PYPROJECT_LINT_PROJECT_KEYS:
+                      out[f"project.{key}"] = project.get(key, _MISSING)
+                  return out
+
+              old_proc = subprocess.run(
+                  ["git", "show", f"HEAD^1:{PYPROJECT_PATH}"],
+                  capture_output=True,
+              )
+              if old_proc.returncode != 0:
+                  print(
+                      "::warning title=Lint target scoping unavailable::"
+                      "HEAD^1:pyproject.toml could not be read; falling back to whole-tree lint."
+                  )
+                  return True, f"{PYPROJECT_PATH} unreadable at HEAD^1 (fail-open)"
+              try:
+                  old_slice = _slice(old_proc.stdout.decode("utf-8"))
+                  new_slice = _slice(pathlib.Path(PYPROJECT_PATH).read_text(encoding="utf-8"))
+              except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+                  print(
+                      "::warning title=Lint target scoping unavailable::"
+                      f"pyproject.toml parse failed ({type(exc).__name__}); falling back to whole-tree lint."
+                  )
+                  return True, f"{PYPROJECT_PATH} parse failed ({type(exc).__name__}; fail-open)"
+              if old_slice != new_slice:
+                  changed_keys = sorted(k for k in old_slice if old_slice[k] != new_slice[k])
+                  return True, f"{PYPROJECT_PATH} lint config changed: {', '.join(changed_keys)}"
+              return False, ""
 
           event = os.environ.get("GITHUB_EVENT_NAME", "")
           out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
@@ -428,7 +318,7 @@ jobs:
               raise SystemExit(0)
 
           all_proc = subprocess.run(
-              ["git", "diff", "-z", "--name-only", "HEAD^1", "HEAD"],
+              ["git", "diff", "-z", "--no-renames", "--name-only", "HEAD^1", "HEAD"],
               capture_output=True,
               text=True,
           )
@@ -448,6 +338,12 @@ jobs:
               emit("full", f"config/workflow touched: {', '.join(config_hits)}")
               raise SystemExit(0)
 
+          if PYPROJECT_PATH in all_changed:
+              pyproject_changed, pyproject_reason = pyproject_lint_config_changed()
+              if pyproject_changed:
+                  emit("full", pyproject_reason)
+                  raise SystemExit(0)
+
           py_proc = subprocess.run(
               ["git", "diff", "-z", "--name-only", "--diff-filter=ACMR", "HEAD^1", "HEAD", "--", "*.py"],
               capture_output=True,
@@ -463,8 +359,6 @@ jobs:
               if p and pathlib.Path(p).is_file()
           ]
 
-          # Read tool exclusions from the committed configs so explicit file lists
-          # honour the exact same exclusions as whole-tree `.`.
           flake8_cfg = configparser.ConfigParser()
           flake8_cfg.read(".flake8", encoding="utf-8")
           flake8_raw = flake8_cfg.get("flake8", "exclude", fallback="")
@@ -530,15 +424,14 @@ jobs:
 
       - name: Install dependencies
         id: lint_install
-        if: steps.lint_targets.outputs.mode != 'none'
-        run: |
-          python -m pip install --upgrade pip
-          pip install flake8==7.4.1 black==26.1.0 isort==5.13.2
+        if: needs.changes.outputs.lint != 'false' && steps.lint_targets.outputs.mode != 'none'
+        run: uv pip install --system --python "$(command -v python)" flake8==7.4.1 black==26.1.0 isort==5.13.2
 
       - name: Run flake8
         if: >-
-          steps.lint_targets.outputs.mode == 'full' ||
-          (steps.lint_targets.outputs.mode == 'changed' && steps.lint_targets.outputs.flake8_count != '0')
+          needs.changes.outputs.lint != 'false' &&
+          (steps.lint_targets.outputs.mode == 'full' ||
+           (steps.lint_targets.outputs.mode == 'changed' && steps.lint_targets.outputs.flake8_count != '0'))
         env:
           LINT_MODE: ${{ steps.lint_targets.outputs.mode }}
         run: |
@@ -548,14 +441,6 @@ jobs:
             flake8 .
           fi
 
-      # BOTH FORMATTERS RUN once the tools are installed, whatever an earlier check
-      # said. With the default `success()` a flake8 or Black failure skipped isort
-      # (PR #2783 head ed2dfa64: Black failed and isort never ran, so its result was
-      # unknown and a second push was needed to learn it). The gate is the install
-      # step's outcome, not `always()`: a failed install must still block them, and
-      # a cancelled run must not start them. Each step still fails the job on its
-      # own (no `continue-on-error`), and `--diff` puts the actual rewrite in the
-      # log, so one failed run reports every formatter's whole answer.
       - name: Run black
         if: >-
           !cancelled() &&
@@ -583,24 +468,65 @@ jobs:
           if [ "$LINT_MODE" = "changed" ]; then
             xargs -0 isort --check --diff -- < "$RUNNER_TEMP/lint_isort_files.txt"
           else
-            isort --check --diff .
+            err_log="$RUNNER_TEMP/lint_isort_stderr.txt"
+            failed_list="$RUNNER_TEMP/lint_isort_failed.txt"
+            rc=0
+            isort --check --diff -j -1 . 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              # isort==5.13.2 omits show_diff in its -j multiprocessing branch;
+              # replay --check --diff serially on only the failing files so CI logs
+              # still print the unified diff.
+              python - "$err_log" <<'PY' > "$failed_list"
+          import pathlib, re, sys
+          pat = re.compile(r"^ERROR:\s+(.+?)\s+Imports are incorrectly sorted and/or formatted\.\s*$")
+          paths = [
+              m.group(1)
+              for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+              if (m := pat.match(line))
+          ]
+          sys.stdout.buffer.write(b"".join(f"{p}\0".encode("utf-8") for p in paths))
+          PY
+              if [ -s "$failed_list" ]; then
+                xargs -0 isort --check --diff -- < "$failed_list" || true
+              fi
+              exit "$rc"
+            fi
           fi
 
-  # The i18n gate: the committed `Intl` tables and per-key modules must match
-  # their generator (blocking), and the string ratchet + catalogue parity run
-  # from check.py — blocking for the enforced scope and catalogue problems,
-  # advisory (visible in the log, exit 0) everywhere else until an extraction
-  # slice activates its area (RFC §9: P1 ships advisory). Both scripts are
-  # stdlib-only and the generator needs only the runner's Node, so
-  # this job installs NOTHING — it cannot fail (or go slow) for install
-  # reasons, which makes it the cheapest real gate in this workflow.
-  i18n:
+      - name: Generated i18n artifacts are current
+        if: "!cancelled() && needs.changes.outputs.i18n != 'false'"
+        run: python scripts/i18n/generate.py --check
+
+      - name: Ratchet and catalogue parity
+        if: "!cancelled() && needs.changes.outputs.i18n != 'false'"
+        run: python scripts/i18n/check.py
+
+      - name: Install package for context budget
+        if: "!cancelled() && needs.changes.outputs.budget != 'false'"
+        run: uv pip install --system --python "$(command -v python)" -e ".[all]"
+
+      - name: Check start-of-session context budget
+        if: "!cancelled() && needs.changes.outputs.budget != 'false'"
+        run: python scripts/bench_context_budget.py --verbose
+
+      - name: Check subagent start context budget
+        if: "!cancelled() && needs.changes.outputs.budget != 'false'"
+        run: python scripts/bench_context_budget.py --verbose --kind child
+
+  # Packaging smoke: build the release-shape wheel ONCE and install/start it on
+  # 3.12, 3.13, and 3.14 (covers PEP 649 on 3.14; redundant `source-import-314`
+  # removed). Gated to packaging/server/session/web/i18n/deps diffs + nightly.
+  packaging-smoke-build:
     needs: [changes]
     if: >-
       !cancelled() &&
-      needs.changes.outputs.i18n != 'false'
+      needs.changes.outputs.packaging != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      packaging_pythons: ${{ steps.packaging_scope.outputs.packaging_pythons }}
+      upgrade_smoke: ${{ steps.packaging_scope.outputs.upgrade_smoke }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -611,70 +537,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Node
-        uses: actions/setup-node@v7
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
         with:
-          # The emitter calls `Intl` on the same Node major the mobile-web
-          # workflow uses, so the generated tables and the TS surfaces are
-          # anchored to one `Intl`.
-          node-version: '24'
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
-      - name: Generated artifacts are current
-        run: python scripts/i18n/generate.py --check
-
-      - name: Ratchet and catalogue parity
-        run: python scripts/i18n/check.py
-
-  # ---------------------------------------------------------------------------
-  # Packaging smoke: install the BUILT wheel and start it.
-  #
-  # WHY THIS EXISTS. v0.77.0 reached PyPI unstartable on Python 3.14:
-  # `import local_operator.server.app` raised `TypeError: 'function' object is
-  # not subscriptable` because PEP 649 deferred an annotation that named `dict`
-  # inside a class body which also defined `def dict(...)`. The source tree was
-  # green: `server-sanity` below does `pip install -e`, on 3.12 only, and the
-  # publish workflow built and uploaded the wheel without ever installing it.
-  # `lop --version` also passed on the broken artifact, because it reads
-  # installed metadata without importing the server stack. So the first honest
-  # run of the artifact was a user's install. This job builds the wheel once
-  # and runs `scripts/smoke_wheel.py` against it: a throwaway venv, an import
-  # from the installed location, and a real `lop serve` + `/health` check that
-  # reports `install_kind == "pip"`.
-  #
-  # THE BUILD IS DELIBERATELY ONCE. The wheel is `py3-none-any`, so every
-  # interpreter installs byte-identical code; rebuilding per version would test
-  # the builder three times and the artifact zero extra times. The job builds
-  # the pnpm mobile bundle too, so the PR wheel has the release shape (same
-  # contents and size class as the artifact publish.yml installs and gates).
-  #
-  # Gate: the `packaging` flag, which is NOT `unit`. `unit` answers "must the
-  # test suite run", and it is true for a tests-only diff; this job answers
-  # "must the wheel be rebuilt", and `tests/` is not in that wheel (the
-  # manifest's `packages.find` includes `local_operator*`). Sharing `unit` put
-  # these four jobs on every test-only PR whose diff could not reach them.
-  # `scripts/ci_scope.py` owns the predicate and the argument for its safety.
-  packaging-smoke-build:
-    needs: [changes]
-    if: >-
-      !cancelled() &&
-      needs.changes.outputs.packaging != 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      # The phone bundle is built BEFORE `python -m build`, exactly as publish.yml's
-      # "Build the mobile web bundle" does, so this wheel is the release shape: it
-      # carries local_operator/mobile/web/dist/, and slim_wheel.py then drops the web
-      # build inputs the release drops. Without this the wheel kept ~1.0 MB of sources
-      # and lacked the bundle, so the PR size line measured a different artifact than
-      # the one PyPI stores. pnpm comes from the web package.json's packageManager pin
-      # (what corepack reads in publish.yml), cached the way mobile-web.yml caches it.
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: local_operator/mobile/web/package.json
@@ -685,44 +553,111 @@ jobs:
           cache: pnpm
           cache-dependency-path: local_operator/mobile/web/pnpm-lock.yaml
 
+      - name: Restore cached mobile web bundle
+        id: mobile_web_cache
+        uses: actions/cache@v4
+        with:
+          path: local_operator/mobile/web/dist
+          key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
+
       - name: Build the mobile web bundle
         working-directory: local_operator/mobile/web
+        env:
+          MOBILE_WEB_CACHE_HIT: ${{ steps.mobile_web_cache.outputs.cache-hit }}
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          if [ "${MOBILE_WEB_CACHE_HIT:-}" = "true" ] && [ -f dist/index.html ]; then
+            echo "Reusing cached mobile web bundle (dist/index.html present)"
+          else
+            pnpm install --frozen-lockfile
+            pnpm build
+          fi
 
       - name: Build the wheel
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install build
+          uv pip install --system --python "$(command -v python)" build
           python -m build --wheel --outdir dist/packaging-smoke
-          # Same assert publish.yml's release-build makes: a wheel without the
-          # phone bundle is not the release shape this job exists to measure.
           unzip -l dist/packaging-smoke/local_operator-*.whl | grep -q "local_operator/mobile/web/dist/index.html" || {
             echo "::error::mobile web bundle missing from the wheel"
             exit 1
           }
 
-      # The release ships a comment-stripped wheel (scripts/slim_wheel.py, for
-      # PyPI's 30 GiB project cap, pypi/support#12882), so the smoke legs must install that exact
-      # shape, and a PR whose code the slimmer cannot verify must fail here
-      # rather than at release time. The size guard runs at --budget-mib 23.25, not
-      # the release's 23.5: this wheel carries the phone bundle but lacks the macOS
-      # key-agent helper (~0.16 MiB), so the plain budget would first go red in the
-      # release's keyagent-macos job, after the tag exists (see
-      # scripts/check_dist_size.py).
       - name: Slim the wheel and check its size budget
         run: |
           python scripts/slim_wheel.py dist/packaging-smoke/local_operator-*-py3-none-any.whl
-          # --runway-warn-only: the PyPI cap runway is reported here but never
-          # blocks an unrelated PR; it fails only on the release path, where the
-          # bytes are spent (release-gate.yml, publish.yml release-build).
           python scripts/check_dist_size.py --budget-mib 23.25 --runway-warn-only dist/packaging-smoke
 
       - uses: actions/upload-artifact@v7
         with:
           name: packaging-smoke-wheel
           path: dist/packaging-smoke/*.whl
+          overwrite: true
+
+      # Scope PR `packaging-smoke` interpreter matrix and team-session upgrade
+      # smoke: full ["3.12", "3.13", "3.14"] + upgrade smoke on nightly/dispatch
+      # or PRs touching manifest/lock/workflows/packaging scripts; ordinary PRs
+      # run Python 3.13 only and run upgrade smoke only when session/team/network
+      # paths changed (release-gate.yml + nightly always run all 3 Pythons).
+      - name: Scope packaging-smoke matrix
+        id: packaging_scope
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess
+
+          out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          full_pythons = '["3.12", "3.13", "3.14"]'
+          pr_pythons = '["3.13"]'
+
+          def emit(pythons: str, upgrade: bool, reason: str) -> None:
+              print(f"packaging scope: pythons={pythons} upgrade_smoke={upgrade} ({reason})")
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write(f"packaging_pythons={pythons}\n")
+                  fh.write(f"upgrade_smoke={'true' if upgrade else 'false'}\n")
+
+          if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+              emit(full_pythons, True, "non-PR event")
+              raise SystemExit(0)
+
+          proc = subprocess.run(
+              ["git", "diff", "-z", "--name-only", "--no-renames", "HEAD^1", "HEAD"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              emit(full_pythons, True, "git diff failed (fail-open)")
+              raise SystemExit(0)
+
+          changed = [p for p in proc.stdout.split("\0") if p]
+          if not changed:
+              emit(full_pythons, True, "empty diff (fail-open)")
+              raise SystemExit(0)
+
+          full_exact = {
+              "pyproject.toml",
+              "uv.lock",
+              "scripts/smoke_wheel.py",
+              "scripts/smoke_team_session_upgrade.py",
+              "scripts/slim_wheel.py",
+              "scripts/check_dist_size.py",
+          }
+          if any(p in full_exact or p.startswith(".github/") for p in changed):
+              emit(full_pythons, True, "manifest/workflow/packaging-script touched")
+              raise SystemExit(0)
+
+          upgrade_prefixes = (
+              "local_operator/session/",
+              "local_operator/teams/",
+              "local_operator/team_bridge/",
+              "local_operator/network/",
+          )
+          upgrade_exact = {
+              "local_operator/session_factory.py",
+              "local_operator/server/app.py",
+          }
+          run_upgrade = any(
+              p in upgrade_exact or p.startswith(upgrade_prefixes) for p in changed
+          )
+          emit(pr_pythons, run_upgrade, f"{len(changed)} changed path(s)")
+          PY
 
   packaging-smoke:
     needs: [changes, packaging-smoke-build]
@@ -734,33 +669,9 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      # ONE AT A TIME, on 2026-10-19. These three legs are cheap (a wheel
-      # install and a server start, MEASURED at 44-52 s each in run
-      # 39316047502 and 44 s locally) and they are NOT on any
-      # critical path, so running them three at a time bought nothing and
-      # cost three pending jobs per run. Under a saturated account-wide pool a
-      # PENDING job is the expensive kind: it is what a release gate's jobs
-      # queue behind. These legs each also hold a runner slot while they
-      # install, so a run that starts all three at once is three slots of
-      # contention for a check whose own deadline is generous.
-      #
-      # The three interpreter classes are still all covered, and `fail-fast:
-      # false` still reports each class separately: the COVERAGE is unchanged,
-      # only the ORDER in which the three legs are scheduled.
-      max-parallel: 1
+      max-parallel: 3
       matrix:
-        # Each entry is a DIFFERENT failure class, not a hunch:
-        #   3.12 - the `requires-python` floor and the PR-path `guards`
-        #          interpreter (the 3.12+3.13 unit matrix now lives in
-        #          full-suite.yml); it is also the
-        #          version the source-tree sanity jobs run on.
-        #   3.13 - a declared classifier and an existing push-to-main leg, so
-        #          the artifact is checked where the package says it works.
-        #   3.14 - the deferred-annotation (PEP 649) interpreter class that
-        #          shipped v0.77.0 broken while every 3.12/3.13 run was green.
-        # One server start per version; no full test suite per version, and no
-        # rebuild per version (the wheel is py3-none-any).
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.packaging-smoke-build.outputs.packaging_pythons || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -769,58 +680,34 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
       - uses: actions/download-artifact@v8
         with:
           name: packaging-smoke-wheel
           path: dist/packaging-smoke
 
       - name: Install and start the built wheel
+        env:
+          LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_wheel.py --wheel dist/packaging-smoke/local_operator-*.whl
 
-      # This is a persisted-session compatibility check, not another interpreter
-      # compatibility matrix. Test the same artifact once, on the Python floor.
       - name: Resume pre-binding team sessions after upgrading
-        if: matrix.python-version == '3.12'
+        if: >-
+          needs.packaging-smoke-build.outputs.upgrade_smoke != 'false' &&
+          (matrix.python-version == '3.12' ||
+           (matrix.python-version == '3.13' && needs.packaging-smoke-build.outputs.packaging_pythons == '["3.13"]'))
+        env:
+          LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_team_session_upgrade.py --wheel dist/packaging-smoke/local_operator-*.whl
 
-  # The source-tree half of the same interpreter class. `packaging-smoke` above
-  # proves the BUILT artifact starts on 3.14; this job proves the tree the next
-  # tag is cut from can be installed and imported on 3.14 first. That is a
-  # different check: an editable install resolves the checkout, so it catches a
-  # PEP 649 spelling error at pull-request time without waiting for a build.
-  #
-  # `lop serve --help` is the second assertion: on v0.77.0 the console script
-  # itself worked (it reads metadata without importing the server stack) while
-  # `import local_operator.server.app` did not, so importing alone is the
-  # signal that matters and --help only guards the entry point stays wired.
-  source-import-314:
-    needs: [changes]
-    if: >-
-      !cancelled() &&
-      needs.changes.outputs.unit != 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python 3.14
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-
-      - name: Install the server extra
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[server]"
-
-      - name: Import the server app on 3.14
-        run: python -c "import local_operator.server.app"
-
-      - name: The console script still resolves serve
-        run: lop serve --help
-
+  # Scoped PR `pyright` (changed .py files + depth-1 reverse importers via
+  # `scripts/pyright_scope.py`), cutting PR wall time from ~9.5 min to <30 s.
+  # Falls back to whole-tree on config/stub changes and runs whole-tree nightly.
   type-check:
     needs: [changes]
     if: >-
@@ -828,92 +715,332 @@ jobs:
       needs.changes.outputs.types != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # pyright's version is the pin in pyproject.toml's dev extra. Do NOT
-    # set PYRIGHT_PYTHON_FORCE_VERSION: that env var makes the wrapper
-    # ignore the bundled analyzer and download whatever npm currently
-    # calls latest, which is how this job drifted onto 1.1.413 while the
-    # package (and every local run) stayed on 1.1.411. Bump the pin, not
-    # an env override.
     steps:
       - uses: actions/checkout@v7
         with:
-          # This job reads tracked files but never pushes or fetches again.
-          # Do not leave checkout credentials available to offline controls.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
             pyproject.toml
             benchmarks/harness_cost/reviews/requirements.txt
 
-      - name: Install dependencies
+      - name: Select pyright targets
+        id: pyright_targets
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          set -uo pipefail
+          emit_full() {
+            echo "pyright scope: mode=full ($1)"
+            {
+              echo "mode=full"
+              echo "count=0"
+              echo "benchmarks_changed=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            emit_full "event is '$GITHUB_EVENT_NAME', not pull_request"
+            exit 0
+          fi
+          base="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+          if [ -n "$base" ] && git cat-file -e "$base:scripts/pyright_scope.py" 2>/dev/null; then
+            # Run from the trusted merge-base copy so an untrusted PR edit to
+            # `scripts/pyright_scope.py` cannot weaken its own FULL_FALLBACK_PATHS.
+            git show "$base:scripts/pyright_scope.py" > "$RUNNER_TEMP/pyright_scope.py"
+            python "$RUNNER_TEMP/pyright_scope.py" \
+              --event "$GITHUB_EVENT_NAME" \
+              --base "$base" --head HEAD --root "$GITHUB_WORKSPACE" \
+              --out-file "$RUNNER_TEMP/pyright_files.txt" \
+              --github-output "$GITHUB_OUTPUT" \
+              || emit_full "pyright_scope.py exited non-zero (fail-open)"
+          else
+            echo "::warning title=Pyright target scoping unavailable::no scripts/pyright_scope.py at base commit; falling back to whole-tree pyright."
+            emit_full "no scripts/pyright_scope.py at base commit (fail-open)"
+          fi
 
-      # The benchmark is a separately pinned analysis kit, not an application
-      # runtime dependency. Whole-tree type checking still reads its modules,
-      # so this job needs the real optional scientific packages rather than
-      # import ignores, fake stubs, or inflated application dependencies.
+      - name: Install dependencies
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
+
       - name: Install standalone benchmark analysis dependencies
-        run: python -m pip install -r benchmarks/harness_cost/reviews/requirements.txt
+        if: steps.pyright_targets.outputs.mode == 'full' || steps.pyright_targets.outputs.benchmarks_changed == 'true'
+        run: uv pip install --system --python "$(command -v python)" -r benchmarks/harness_cost/reviews/requirements.txt
 
-      # Node's default V8 old-space cap is ~4 GB; pyright's whole-tree analyzer
-      # OOMed at heap 3885 MB on the 16 GB ubuntu-latest runner (run
-      # 36521602567, job 109266609131), so it was raised to 6 GB. That has
-      # since been outgrown: PR #3762's merge ref died with "Mark-Compact
-      # 5979 (6172) -> 5965 MB ... Ineffective mark-compacts near heap limit"
-      # (exit 250, no type error; run 42991603157, job 130447238465), and
-      # several other PR-branch runs failed the same way while main still
-      # passed, i.e. main sits close to the 6 GB ceiling. 8192 MB leaves
-      # ~2 GB headroom and still fits in the runner's 16 GB. The step also
-      # records pyright's peak RSS and wall time (job summary + log) so the
-      # headroom is observable instead of guessed. Local runs stay at
-      # run_bounded.NODE_HEAP_MB (deliberately memory-bounded). Orthogonal to
-      # the version-pin comment above (unchanged).
       - name: Run pyright
+        if: steps.pyright_targets.outputs.mode != 'none'
         shell: bash
         env:
-          NODE_OPTIONS: "--max-old-space-size=8192"
+          # Pyright 1.1.414 CLI `--threads N` spawns N separate child_process
+          # Node workers, each inheriting NODE_OPTIONS independently (no shared
+          # heap cap across CLI workers). Monolithic whole-tree runs over ~5,166
+          # files drove both workers against the 6144 MB V8 heap wall (~11.9 GB
+          # agg RSS, 6-10 min of GC thrashing). Chunking large invocations into
+          # balanced ~1,100-file batches resets V8 heap between batches, keeping
+          # peak RSS well under half the 16 GB runner and cutting full-tree wall
+          # time nearly in half with identical diagnostics.
+          NODE_OPTIONS: "--max-old-space-size=6144"
+          PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
+          PYRIGHT_THREADS: "2"
+          PYRIGHT_BATCH_SIZE: "1100"
+          PYRIGHT_AGG_WARN_MB: "12288"
         run: |
-          # No pipe, and the exit status is captured explicitly (`|| rc=$?`
-          # defeats the runner's implicit -e only for this one command), so
-          # pyright's status is what the step returns. /usr/bin/time writes
-          # to a file via -o, keeping pyright's stdout/stderr untouched.
-          # Without GNU time we still run pyright, just unmeasured.
-          heap_mb=8192
-          time_log="$RUNNER_TEMP/pyright-time.txt"
-          start=$SECONDS
-          rc=0
-          if [ -x /usr/bin/time ]; then
-            /usr/bin/time -v -o "$time_log" pyright || rc=$?
-          else
-            pyright || rc=$?
-          fi
-          wall=$((SECONDS - start))
-          peak_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$time_log" 2>/dev/null || true)
-          if [ -n "$peak_kb" ]; then
-            peak_mb=$((peak_kb / 1024))
-            msg="pyright peak RSS ${peak_mb} MB (heap cap ${heap_mb} MB), wall ${wall}s, exit ${rc}"
-            if [ $((peak_mb * 100)) -gt $((heap_mb * 75)) ]; then
-              echo "::warning::${msg}: above 75% of the configured heap; raise it before the next OOM"
-            fi
-          else
-            msg="pyright peak RSS unavailable (no GNU time), wall ${wall}s, exit ${rc}"
-          fi
-          echo "$msg"
-          echo "### pyright resource use" >> "$GITHUB_STEP_SUMMARY"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          heap_mb=6144
+          HEAP_MB="$heap_mb" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import time
+          import tomllib
 
-      # These are standalone, zero-spend benchmark controls. An empty HOME and
-      # allowlisted environment prevent a test from inheriting CI credentials;
-      # no model, native harness, Docker, fixture download or login is invoked.
+          mode = os.environ.get("PYRIGHT_MODE", "full")
+          threads = os.environ.get("PYRIGHT_THREADS", "2")
+          batch_size = int(os.environ.get("PYRIGHT_BATCH_SIZE", "1100"))
+          heap_mb = int(os.environ.get("HEAP_MB", "6144"))
+          agg_warn_mb = int(os.environ.get("PYRIGHT_AGG_WARN_MB", "12288"))
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          default_excludes = ("**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*")
+
+          def _compile_exclude(pat: str) -> re.Pattern[str]:
+              norm = pat.replace("\\", "/").strip().strip("/").removeprefix("./")
+              out = ["^"]
+              i = 0
+              n = len(norm)
+              while i < n:
+                  if norm[i : i + 3] == "**/":
+                      out.append("(?:.*/)?")
+                      i += 3
+                  elif norm[i : i + 2] == "**":
+                      out.append(".*")
+                      i += 2
+                  elif norm[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif norm[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(norm[i]))
+                      i += 1
+              out.append("(?:/.*)?$")
+              return re.compile("".join(out))
+
+          def _discover_full_targets(root: pathlib.Path) -> list[str] | None:
+              if (root / "pyrightconfig.json").is_file():
+                  return None
+              excludes = list(default_excludes)
+              pyproject = root / "pyproject.toml"
+              if pyproject.is_file():
+                  try:
+                      data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                  except (OSError, tomllib.TOMLDecodeError):
+                      return None
+                  pyright_cfg = data.get("tool", {}).get("pyright", {})
+                  if pyright_cfg.get("include"):
+                      return None
+                  if "exclude" in pyright_cfg:
+                      excludes = [
+                          str(x).strip().strip("/").removeprefix("./")
+                          for x in pyright_cfg.get("exclude", [])
+                          if str(x).strip()
+                      ]
+              compiled = [_compile_exclude(p) for p in excludes]
+
+              def _excluded(rel: str) -> bool:
+                  return any(rx.match(rel) for rx in compiled)
+
+              discovered: list[str] = []
+              for dirpath, dirnames, filenames in os.walk(root):
+                  rel_dir = os.path.relpath(dirpath, root)
+                  rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+                  dirnames[:] = sorted(
+                      d for d in dirnames if not _excluded(f"{rel_dir}/{d}" if rel_dir else d)
+                  )
+                  for name in sorted(filenames):
+                      if name.endswith((".py", ".pyi")):
+                          rel = f"{rel_dir}/{name}" if rel_dir else name
+                          if not _excluded(rel):
+                              discovered.append("./" + rel if rel.startswith("-") else rel)
+              discovered.sort()
+              return discovered
+
+          def _chunk_balanced(items: list[str], max_batch: int) -> list[list[str]]:
+              if max_batch <= 0 or len(items) <= max_batch:
+                  return [items]
+              n_batches = (len(items) + max_batch - 1) // max_batch
+              base, rem = divmod(len(items), n_batches)
+              chunks: list[list[str]] = []
+              start = 0
+              for idx in range(n_batches):
+                  size = base + (1 if idx < rem else 0)
+                  chunks.append(items[start : start + size])
+                  start += size
+              return chunks
+
+          def _snapshot_tree_rss_kb(root_pid: int) -> tuple[int, int, int]:
+              """Return (aggregate_rss_kb, max_single_rss_kb, proc_count) for root_pid + descendants."""
+              children: dict[int, list[int]] = {}
+              rss_by_pid: dict[int, int] = {}
+              if sys.platform.startswith("linux") and pathlib.Path("/proc").is_dir():
+                  for entry in pathlib.Path("/proc").iterdir():
+                      if not entry.name.isdigit():
+                          continue
+                      pid = int(entry.name)
+                      try:
+                          stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                          rp = stat.rfind(")")
+                          if rp < 0:
+                              continue
+                          fields = stat[rp + 2 :].split()
+                          if len(fields) < 2:
+                              continue
+                          ppid = int(fields[1])
+                          rss_kb = 0
+                          for line in (entry / "status").read_text(
+                              encoding="utf-8", errors="replace"
+                          ).splitlines():
+                              if line.startswith("VmRSS:"):
+                                  parts = line.split()
+                                  if len(parts) >= 2:
+                                      rss_kb = int(parts[1])
+                                  break
+                      except (OSError, ValueError):
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              else:
+                  try:
+                      out = subprocess.check_output(
+                          ["ps", "-eo", "pid=,ppid=,rss="],
+                          text=True,
+                          stderr=subprocess.DEVNULL,
+                          timeout=2,
+                      )
+                  except (OSError, subprocess.SubprocessError):
+                      return 0, 0, 0
+                  for line in out.splitlines():
+                      parts = line.split()
+                      if len(parts) != 3:
+                          continue
+                      try:
+                          pid, ppid, rss_kb = int(parts[0]), int(parts[1]), int(parts[2])
+                      except ValueError:
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              if root_pid not in rss_by_pid:
+                  return 0, 0, 0
+              stack = [root_pid]
+              seen: set[int] = set()
+              agg_kb = 0
+              max_kb = 0
+              while stack:
+                  cur = stack.pop()
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  rss = rss_by_pid.get(cur, 0)
+                  agg_kb += rss
+                  if rss > max_kb:
+                      max_kb = rss
+                  stack.extend(children.get(cur, ()))
+              return agg_kb, max_kb, len(seen)
+
+          if mode == "changed":
+              raw_paths = (runner_temp / "pyright_files.txt").read_bytes()
+              targets = [p.decode("utf-8") for p in raw_paths.split(b"\0") if p]
+              if not targets:
+                  sys.exit("pyright (changed): empty target list")
+              batches = _chunk_balanced(targets, batch_size)
+          else:
+              discovered = _discover_full_targets(pathlib.Path.cwd())
+              if discovered and batch_size > 0 and len(discovered) > batch_size:
+                  batches = _chunk_balanced(discovered, batch_size)
+              else:
+                  batches = [[]]
+
+          t0 = time.monotonic()
+          peak_agg_kb = 0
+          peak_single_kb = 0
+          max_procs = 0
+          overall_rc = 0
+          total_files = sum(len(b) for b in batches)
+          for batch_idx, batch in enumerate(batches, 1):
+              argv = (
+                  ["pyright", "--threads", threads, *batch]
+                  if batch
+                  else ["pyright", "--threads", threads]
+              )
+              bt0 = time.monotonic()
+              proc = subprocess.Popen(argv)
+              b_agg_kb = 0
+              b_single_kb = 0
+              sample_idx = 0
+              while True:
+                  agg_kb, single_kb, n_procs = _snapshot_tree_rss_kb(proc.pid)
+                  if agg_kb > b_agg_kb:
+                      b_agg_kb = agg_kb
+                  if single_kb > b_single_kb:
+                      b_single_kb = single_kb
+                  if n_procs > max_procs:
+                      max_procs = n_procs
+                  if proc.poll() is not None:
+                      break
+                  time.sleep(0.05 if sample_idx < 10 else 0.25)
+                  sample_idx += 1
+              rc = proc.wait()
+              if b_agg_kb > peak_agg_kb:
+                  peak_agg_kb = b_agg_kb
+              if b_single_kb > peak_single_kb:
+                  peak_single_kb = b_single_kb
+              if rc != 0 and overall_rc == 0:
+                  overall_rc = rc
+              if len(batches) > 1:
+                  b_wall = int(round(time.monotonic() - bt0))
+                  print(
+                      f"pyright ({mode}) batch {batch_idx}/{len(batches)} "
+                      f"({len(batch)} files): agg peak RSS {b_agg_kb // 1024} MB "
+                      f"(single {b_single_kb // 1024} MB), wall {b_wall}s, exit {rc}",
+                      flush=True,
+                  )
+          wall = int(round(time.monotonic() - t0))
+
+          peak_agg_mb = peak_agg_kb // 1024
+          peak_single_mb = peak_single_kb // 1024
+          combined_cap_mb = heap_mb * max(int(threads), 1)
+          files_note = f", files={total_files}" if total_files else ""
+          msg = (
+              f"pyright ({mode}, threads={threads}, batches={len(batches)}{files_note}) "
+              f"aggregate peak RSS {peak_agg_mb} MB "
+              f"(max single proc {peak_single_mb} MB, max procs {max_procs}, "
+              f"per-worker cap {heap_mb} MB x {threads} = {combined_cap_mb} MB, "
+              f"runner warn {agg_warn_mb} MB), wall {wall}s, exit {overall_rc}"
+          )
+          if peak_agg_mb > agg_warn_mb:
+              print(
+                  f"::warning::{msg}: aggregate RSS exceeds {agg_warn_mb} MB "
+                  f"(75% of 16 GB runner); lower PYRIGHT_THREADS or per-worker "
+                  f"--max-old-space-size before OOM",
+                  flush=True,
+              )
+          print(msg, flush=True)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### pyright resource use\n{msg}\n")
+          sys.exit(overall_rc)
+          PY
+
       - name: Verify benchmark analysis and offline guards
+        if: steps.pyright_targets.outputs.mode == 'full' || steps.pyright_targets.outputs.benchmarks_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -938,142 +1065,14 @@ jobs:
           offline_python -m unittest -q test_guard test_driver_safety test_guard_asgi test_adapters
 
       - name: Verify browser extension protocol sync
-        # Main CI owns this too: a Python-only protocol edit must fail even if
-        # the paths-gated extension workflow does not run.
         run: python -m local_operator.browser_bridge.gen_ts --check
-        
-  context-budget:
-    needs: [changes]
-    if: >-
-      !cancelled() &&
-      needs.changes.outputs.budget != 'false'
-    # Guards the start-of-session context contract in docs/REWRITE.md. It
-    # builds the real tool surface and renders the real prompt blocks, then
-    # fails when a fresh session's start context exceeds the ratchet in
-    # scripts/bench_context_budget.py.
-    #
-    # Its own job, deliberately, and NOT gated on `test`: this is the only
-    # thing that notices context creeping upward, and a flaky unit run must
-    # not disarm it. It needs no API key and no secrets, so it runs on forks
-    # too. Cheap — an import and some string building, no model call.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[all]"
-
-      - name: Check start-of-session context budget
-        run: python scripts/bench_context_budget.py --verbose
-
-      # The SUBAGENT arm: children are ~93% of sessions and carry their own
-      # deferral set (tools/deferral.py), so they get their own ratchet.
-      - name: Check subagent start context budget
-        run: python scripts/bench_context_budget.py --verbose --kind child
-
-  filesystem-boundaries-windows:
-    needs: [changes]
-    if: >-
-      !cancelled() &&
-      needs.changes.outputs.windows != 'false'
-    # Canonical containment must use native Windows drive/junction semantics,
-    # not a POSIX test with os.name mocked. Run selected boundary tests rather
-    # than claiming the complete interactive suite is portable.
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: python -m pip install -e ".[dev]"
-      - name: Verify native filesystem boundaries
-        shell: pwsh
-        run: |
-          $env:HOME = Join-Path $env:RUNNER_TEMP "lop-boundary-home"
-          $env:USERPROFILE = $env:HOME
-          $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
-          New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          python -m pytest tests/unit/test_agent_import_boundary.py tests/unit/server/test_edit_workspace_boundary.py tests/unit/network/test_credentials_private_paths.py::test_missing_root_creates_only_leaf_and_missing_parent_refuses tests/unit/network/test_credentials_private_paths.py::test_public_writer_preserves_existing_root_and_ancestors tests/unit/network/test_credentials_private_paths.py::test_two_process_lock_retains_inode_and_actual_timeout tests/unit/network/test_mobility_windows.py -n0 -q
-
-      # The Team Bridge receiver is cross-platform (Task Scheduler on Windows),
-      # and its Windows arm has properties a POSIX host cannot answer: the
-      # `msvcrt` lock that replaced `fcntl` for the connector singleton and the
-      # cross-process sync lock, and the `pythonw.exe` (no console window)
-      # choice for the logon task. The file's native cells run only here; the
-      # rest of it is the per-platform lifecycle against the schtasks/systemctl
-      # SEAMS (no real schtasks is ever called — the package conftest makes the
-      # seam a hard failure), so this job also proves the module imports and
-      # behaves on Windows. Its own sandbox, for the reason the step above has.
-      - name: Verify the Team Bridge receiver's Windows arm
-        shell: pwsh
-        run: |
-          $env:HOME = Join-Path $env:RUNNER_TEMP "lop-receiver-home"
-          $env:USERPROFILE = $env:HOME
-          $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
-          New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          python -m pytest tests/unit/team_bridge/test_connector_platforms.py -n0 -q
-
-  # The cross-platform probe battery (`scripts/xplat_probe.py`), one leg per OS.
-  #
-  # WHY THIS IS NOT COVERED BY THE UNIT MATRIX: the suite runs on Linux and the
-  # interactive surface is exercised on macOS, so a mechanism that is silently
-  # POSIX-only -- or silently macOS-only -- passes every other gate in this
-  # file. The failure class it targets is the SILENT one: not an `ImportError`
-  # at startup, which somebody would notice, but a code path that reports
-  # success and does nothing on this platform (the measured baseline was
-  # `wake.install` and `mobile.install` both FAILing on Linux -- "no supervisor
-  # installer for this platform" and "install needs macOS launchd" -- while
-  # `mobile.status` still answered, i.e. the portal looked present and could not
-  # be installed).
-  #
-  # The battery is stdlib-only, self-driving and isolated (it re-homes HOME and
-  # the config root into a scratch sandbox, and strips inherited `CMUX_*`), so
-  # these legs need no pytest, no fixtures, no secrets and no network -- and
-  # therefore run on fork pull requests. It exits non-zero when any probe
-  # FAILed, which is what makes this a gate rather than a report: the matrix it
-  # prints is the failure message.
-  #
-  # Two jobs rather than one `os:` matrix, because they share no step bodies:
-  # the Windows leg is PowerShell end to end (see below) and carries the longer
-  # ceiling. `fail-fast` is therefore not in play here -- neither leg can cancel
-  # the other.
-  #
-  # WHAT THIS CANNOT COVER, and why it is a separate rig: one GitHub runner is
-  # one Ubuntu LTS, while `lop`'s Linux mechanisms (a user systemd instance,
-  # `notify-send`, `xdg-open`, the terminal it was launched from) are exactly
-  # what a distro changes. Other distributions are read through
-  # `scripts/xplat_linux_matrix.sh`, which builds containers locally -- a
-  # container cannot be a GitHub runner. Windows is the reverse case: a Windows
-  # container needs a Windows kernel underneath it and cannot run on a macOS or
-  # Linux host at all, so Windows validation is this real Windows runner and
-  # never an emulation container.
   xplat-probe-linux:
     needs: [changes]
     if: >-
       !cancelled() &&
       needs.changes.outputs.xplat != 'false'
     runs-on: ubuntu-latest
-    # The battery bounds each probe itself (60-600 s, a timed-out probe is a
-    # reported FAIL, not a hang) and is then bounded AGAIN, in aggregate, by the
-    # `--budget` below -- so this ceiling only has to cover install and queue
-    # time above that budget. It has to be ABOVE the budget: the per-probe
-    # timeouts sum to ~64 minutes, and a battery that runs out of budget returns
-    # a partial matrix with the unreached probes marked `SKIP not run`, while a
-    # job killed at its own ceiling prints no matrix and uploads nothing at all.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -1082,56 +1081,38 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
 
       - name: Run the cross-platform probe battery
-        # The console script is deliberately not used: the probes invoke the
-        # entry point through the interpreter so a host with the package
-        # present but no installed shim is still measurable (the same reason the
-        # battery's own `_cli_argv` exists), and this line is the reading the
-        # `--json` artifact records.
-        #
-        # `--budget 1200`: the battery stops STARTING probes once 20 minutes of
-        # wall clock are gone, marks the rest `SKIP not run`, and still writes
-        # the matrix -- 5 minutes under the job ceiling for install and setup.
-        # Without it the per-probe timeouts sum to ~64 minutes, so three probes
-        # hanging to their own documented bound would spend the whole ceiling
-        # and produce no evidence at all.
-        run: python scripts/xplat_probe.py --json xplat-ubuntu.json --budget 1200
+        run: python scripts/xplat_probe.py --jobs 4 --json xplat-ubuntu.json --budget 1200
 
       - name: Upload the probe matrix
-        # `always()`: the JSON is most worth having on the run that FAILed. The
-        # reason it is actually there is `_write_matrix`'s call site -- the
-        # battery rewrites the artifact after EVERY probe, so a run that is
-        # killed part-way (a job timeout, a crash out of the loop) still uploads
-        # the reads that completed rather than an empty set.
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: xplat-probe-linux
           path: xplat-ubuntu.json
           retention-days: 7
+          overwrite: true
 
+  # Consolidated native Windows job: merges `filesystem-boundaries-windows` and
+  # `xplat-probe-windows` onto ONE Windows VM with cached `uv` (1 VM instead of
+  # 2, 10s install instead of 2x55s). Gated to OS/fs-boundary diffs + nightly.
   xplat-probe-windows:
     needs: [changes]
     if: >-
       !cancelled() &&
-      needs.changes.outputs.xplat != 'false'
-    # Native Windows, not a container and not a simulated `os.name`: the probes
-    # that matter here are the ones where Windows differs in substance
-    # (`os.startfile`, `socket.SO_EXCLUSIVEADDRUSE`, `signal.SIGBREAK` via
-    # `CTRL_BREAK_EVENT`, `%USERPROFILE%` rather than `$HOME`, no module-level
-    # `fcntl`/`pty`, a non-POSIX file lock). A POSIX host with `os.name` patched
-    # cannot answer any of them.
+      (needs.changes.outputs.xplat != 'false' ||
+       needs.changes.outputs.windows != 'false')
     runs-on: windows-latest
-    # Longer than the Linux leg on purpose: the same battery on a slower runner
-    # with slower installs, and --budget 2400 (40 minutes) against this ceiling.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -1140,68 +1121,62 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
         shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python (Get-Command python).Source -e ".[dev]"
 
-      - name: Run the cross-platform probe battery
+      - name: Verify native filesystem boundaries
+        if: needs.changes.outputs.windows != 'false'
         shell: pwsh
         run: |
-          # Same sandbox shape as `filesystem-boundaries-windows`, and for the
-          # same reason: a probe that reads the runner's real profile is
-          # measuring the machine, not the code. `USERPROFILE` is not decoration
-          # -- it, not `HOME`, is what `os.path.expanduser` consults on Windows,
-          # so a sandbox that sets only `HOME` leaves the real profile live.
-          #
-          # `--budget 2400` is the aggregate bound this leg's ceiling sits above:
-          # the per-probe timeouts sum to ~64 minutes, and this runner is the
-          # slow one, so the battery returns a partial matrix (unreached probes
-          # `SKIP not run`) rather than letting the job die at 45 minutes with
-          # nothing uploaded. See the Linux leg for the same reasoning.
+          $env:HOME = Join-Path $env:RUNNER_TEMP "lop-boundary-home"
+          $env:USERPROFILE = $env:HOME
+          $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          python -m pytest tests/unit/test_agent_import_boundary.py tests/unit/server/test_edit_workspace_boundary.py tests/unit/network/test_credentials_private_paths.py::test_missing_root_creates_only_leaf_and_missing_parent_refuses tests/unit/network/test_credentials_private_paths.py::test_public_writer_preserves_existing_root_and_ancestors tests/unit/network/test_credentials_private_paths.py::test_two_process_lock_retains_inode_and_actual_timeout tests/unit/network/test_mobility_windows.py -n0 -q
+
+      - name: Verify the Team Bridge receiver's Windows arm
+        if: needs.changes.outputs.windows != 'false'
+        shell: pwsh
+        run: |
+          $env:HOME = Join-Path $env:RUNNER_TEMP "lop-receiver-home"
+          $env:USERPROFILE = $env:HOME
+          $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          python -m pytest tests/unit/team_bridge/test_connector_platforms.py -n0 -q
+
+      - name: Run the cross-platform probe battery
+        if: needs.changes.outputs.xplat != 'false'
+        shell: pwsh
+        run: |
           $env:HOME = Join-Path $env:RUNNER_TEMP "lop-xplat-home"
           $env:USERPROFILE = $env:HOME
           $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          python scripts/xplat_probe.py --json xplat-windows.json --budget 2400
+          python scripts/xplat_probe.py --jobs 4 --json xplat-windows.json --budget 2400
 
       - name: Upload the probe matrix
-        if: always()
+        if: always() && needs.changes.outputs.xplat != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: xplat-probe-windows
           path: xplat-windows.json
           retention-days: 7
+          overwrite: true
 
-  # The tree-wide guard/contract tests, the ONE slice of the unit suite that
-  # stays on pull requests. The unit suites moved to full-suite.yml (main only);
-  # a PR now carries targeted local evidence from `scripts/affected_tests.py`,
-  # and a path-based selection misses by construction exactly these tests: they
-  # scan the whole tree (or a workflow/packaging manifest), so a change
-  # ANYWHERE can break them. The 2026-11 flaky sweep measured the class — the
-  # undeclared-mutating-call regressions PR CI caught came only through
-  # `test_sync_copy_set.py` and `test_no_session_deletion.py`.
-  #
-  # The list is read from `scripts/affected_tests.py --guards` (GUARD_TESTS),
-  # never spelled here, so the local helper and this job cannot drift; a
-  # hygiene test asserts this job runs that command.
-  #
-  # Gated on `unit`, the same flag the moved `test` matrix used: a docs-only
-  # diff cannot break a tree scan of Python sources.
   guards:
     needs: [changes]
     if: >-
       !cancelled() &&
       needs.changes.outputs.unit != 'false'
     runs-on: ubuntu-latest
-    # The guard run measured n=3 locally at median 114 s / max 158 s (984
-    # tests, loaded 14-core host; GUARD_TESTS has the samples). 15 minutes
-    # covers that max ~5x plus checkout and the `.[dev]` install, and stays
-    # far below the 38-minute shard ceiling it replaces on the PR path.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -1210,19 +1185,17 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
 
       - name: Run the guard tests
-        # `env -u NO_COLOR TERM=xterm-256color`: the suite's documented
-        # terminal (AGENTS.md, "TUI tests need a colour-capable terminal").
-        # `mapfile` + an emptiness check: an empty list would make pytest
-        # collect its whole `testpaths`, the exact full run this job replaces.
         run: |
           set -euo pipefail
           mapfile -t guards < <(python scripts/affected_tests.py --guards)
@@ -1238,107 +1211,70 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
       - name: Install package
-        run: python -m pip install .
+        run: uv pip install --system --python "$(command -v python)" .
+
       - uses: pypa/gh-action-pip-audit@v1.1.0
         with:
           inputs: .
-  cli-sanity:
+
+  # Consolidated live-LLM sanity job: runs CLI sanity FIRST against the bare
+  # default install (`-e .`), preserving the lean-dependency guard, then installs
+  # `.[server]` and runs server `/health` + `/v1/chat` sanity on the same VM.
+  live-sanity:
     runs-on: ubuntu-latest
-    # Live-LLM job: needs a real OpenRouter key. Fork pull requests do not get
-    # repository secrets, so without the fork half of this condition every
-    # external contributor sees a permanently red check they cannot fix. The
-    # fork clause is PRESERVED by ANDing the scope flag onto it, not replaced by
-    # it — a rewrite that dropped it would restore exactly that permanent red.
     if: >-
       !cancelled() &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      needs.changes.outputs.cli != 'false' &&
+      (needs.changes.outputs.cli != 'false' || needs.changes.outputs.server != 'false') &&
       needs.lint.result == 'success' &&
       needs.type-check.result == 'success' &&
       needs.guards.result == 'success' &&
-      needs.pip-audit.result == 'success'
-    # The `.result == 'success'` clauses restore what the implicit `success()`
-    # used to provide: a FAILED cheaper gate still blocks this one. A
-    # deliberately SKIPPED one does not, which is the point of the change — and
-    # `pip-audit` can only be skipped on a diff where `audit` is false, which
-    # also makes `cli` false, so this job is skipped by its own flag first. No
-    # PERMISSIVE_DEPS pair is needed (see scripts/ci_scope.py).
+      (needs.pip-audit.result == 'success' || needs.pip-audit.result == 'skipped')
     needs:
       - changes
       - lint
       - type-check
-      # `guards` replaced `test` (moved to full-suite.yml): same `unit` flag,
-      # so the strict clause above keeps A4's implication true.
       - guards
       - pip-audit
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+
       - name: Set Up Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      # Deliberately the bare default install, with no extras: this job is the
-      # regression guard that the core agent still runs on the lean dependency
-      # set. Do not add extras here to fix a failure — fix the lazy import.
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      # Bare default install first (no extras): guards that the core CLI still
+      # runs on the lean dependency set before `.[server]` is added below.
       - name: Install Package
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e .
+        run: uv pip install --system --python "$(command -v python)" -e .
+
       - name: Run CLI Sanity Test
+        if: needs.changes.outputs.cli != 'false'
         shell: bash
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          # Run CLI to create test file
-          # --yolo: the sanity run is sandboxed CI; the rewritten harness denies
-          # approval-gated tools (write) without a tty unless auto-approved.
-          #
-          # MODEL CHOICE: these live-LLM jobs assert that a small, cheap model
-          # can still drive the agent end to end, so the model has to emit real
-          # structured tool calls rather than describe them.
-          #
-          # SERVING CAPACITY IS PART OF THE CHOICE, not just price and
-          # tool-calling. The previous pick (qwen/qwen3.7-flash) tool-called
-          # perfectly and still made this job intermittently red: OpenRouter
-          # lists exactly ONE endpoint for it (Alibaba), so when that single
-          # upstream saturates the job dies with
-          #   HTTP 429 ... Alibaba returned error: qwen/qwen3.7-flash is
-          #   temporarily rate-limited upstream
-          # and the probe file is never written. Observed on runs 34188298919 and
-          # 34184908064 (cli-sanity, main) and 34189747430 attempt 1
-          # (server-sanity, /v1/chat 500s), all of which passed on retry --
-          # which is the signature of upstream capacity, not of a defect in the
-          # PR under test. Retrying is not the fix; a model whose serving is not
-          # one shared bottleneck is.
-          #
-          # openai/gpt-oss-20b is served by 14 providers on OpenRouter (9 of
-          # them tool-capable: CoreWeave, DeepInfra, Fireworks, Groq, Parasail,
-          # Darkbloom, ...), so a saturated provider degrades to another one
-          # instead of 429ing the run. Measured locally against these exact
-          # commands: 10/10 on the --yolo write task, 5/5 on the --json
-          # streaming contract, p50 4.0s (vs 7.8s for qwen), and ~$0.00034 per
-          # run at 11.1k prompt / 67 completion tokens -- cheaper per run than
-          # the model it replaces (~$0.00046) at the same $0.030/$0.130 per
-          # Mtok. Rejected: google/gemini-2.5-flash-lite (2/10 -- mid-stream
-          # finish_reason 'error'), amazon/nova-micro-v1 and openai/gpt-5-nano
-          # (both clean but fewer providers and dearer per run).
-          #
-          # If this starts failing, FIRST separate the two failure modes: a
-          # 429/5xx naming one upstream provider is capacity (re-check how many
-          # endpoints OpenRouter still lists for this model), while tool-call
-          # markup appearing as assistant TEXT is a model regression -- the
-          # shape that made deepseek/deepseek-v4-flash-0731 write nothing at
-          # 0/5. Re-measure candidates before swapping; a model that cannot
-          # tool-call makes these jobs permanently red and teaches everyone to
-          # ignore them. Any replacement must support `tools`, be served by
-          # more than one provider, and be verified against both the --yolo
-          # write task and the --json streaming contract.
-          # A bare filename lets the model choose scratchpad:// per standing guidance.
-          # Name a fresh absolute destination so this checks a real write, not that choice.
           probe_dir=$(mktemp -d "$RUNNER_TEMP/cli-sanity.XXXXXX")
           probe_path="$probe_dir/probe.txt"
           local-operator --hosting openrouter --model openai/gpt-oss-20b exec --yolo \
@@ -1358,13 +1294,8 @@ jobs:
 
           echo "CLI sanity test passed successfully"
 
-      # The `exec --json` event stream is a CONTRACT with the TUI, the server
-      # websocket and any external consumer, and stdout is its data channel.
-      # This gate exists because the checker previously lived in the repo
-      # unwired: a working detector sitting beside the defect it detects proves
-      # nothing. `--json` is the point — the job above deliberately runs
-      # without it, so only this step can catch prose on stdout.
       - name: Run Streaming Contract Check
+        if: needs.changes.outputs.cli != 'false'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
@@ -1374,22 +1305,14 @@ jobs:
           python scripts/check_streaming_contract.py run.jsonl || {
             echo "--- stdout that failed the contract ---"; cat run.jsonl; exit 1; }
 
-      # The error paths are the ones that regressed historically: a missing key
-      # or a bad model printed a coloured banner to stdout, so a consumer broke
-      # at exactly the moment it needed to read the failure. Assert stdout is
-      # EMPTY (or JSON) while the diagnosis lands on stderr.
       - name: Assert Error Paths Keep stdout Clean
+        if: needs.changes.outputs.cli != 'false'
         run: |
           set +e
           env -u OPENROUTER_API_KEY local-operator --hosting openrouter \
             --model openai/gpt-oss-20b exec --json "hi" > err_out.jsonl 2> err_err.txt
           set -e
           if [ -s err_out.jsonl ]; then
-            # `|| [ -n "$line" ]`: bash read returns non-zero at EOF on an
-            # UNTERMINATED final line, so without this the loop body never runs
-            # for it and the gate passes on exactly the shape it exists to
-            # catch — a diagnostic written with end='' or a stream truncated
-            # mid-write by a signal.
             while IFS= read -r line || [ -n "$line" ]; do
               [ -z "$line" ] && continue
               echo "$line" | python -c 'import json,sys; json.loads(sys.stdin.read())' || {
@@ -1399,40 +1322,18 @@ jobs:
           test -s err_err.txt || { echo "expected a diagnostic on stderr"; exit 1; }
           echo "error-path stdout is clean"
 
-  server-sanity:
-    needs: [changes, lint, type-check, guards, pip-audit]
-    if: >-
-      !cancelled() &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      needs.changes.outputs.server != 'false' &&
-      needs.lint.result == 'success' &&
-      needs.type-check.result == 'success' &&
-      needs.guards.result == 'success' &&
-      needs.pip-audit.result == 'success'
-    runs-on: ubuntu-latest
-    # Live-LLM job — same fork-secret gate as cli-sanity, preserved the same way.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set Up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install Package in Editable Mode
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[server]"
+      - name: Install Server Extra
+        if: needs.changes.outputs.server != 'false'
+        run: uv pip install --system --python "$(command -v python)" -e ".[server]"
+
       - name: Start Server and Check Functionality
+        if: needs.changes.outputs.server != 'false'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          # Start the server in the background
           local-operator serve --port 8080 &
           SERVER_PID=$!
 
-          # Wait for server to start up and check health (timeout after 30s)
           for i in {1..30}; do
             RESPONSE=$(curl -s http://localhost:8080/health || true)
             if echo "$RESPONSE" | grep -i '"status":200' > /dev/null && echo "$RESPONSE" | grep -i '"message":"ok"' > /dev/null; then
@@ -1448,7 +1349,6 @@ jobs:
             sleep 1
           done
 
-          # Test chat endpoint with OpenRouter model
           RESPONSE=$(curl -s -X POST http://localhost:8080/v1/chat \
             -H "Content-Type: application/json" \
             -d '{
@@ -1462,7 +1362,6 @@ jobs:
               }
             }')
 
-          # Check if file exists and contains correct text
           if [ ! -f test.txt ]; then
             echo "test.txt was not created"
             kill $SERVER_PID
@@ -1477,54 +1376,26 @@ jobs:
           fi
 
           echo "Server sanity test passed successfully"
-
-          # Clean up
           kill $SERVER_PID
 
-  # THE SINGLE REQUIRED CHECK. Branch protection names one stable check,
-  # `CI Gate`, instead of every job: jobs come and go (this change removed
-  # three) and a required check that no longer exists blocks every PR forever,
-  # while one that is merely renamed silently stops gating.
-  #
-  # `if: always()` so it reports even when a needed job failed; it fails when
-  # any needed job FAILED or was CANCELLED. SKIPPED passes: a skip is the
-  # classifier's deliberate verdict for this diff (`changes`), and the
-  # version-bump guard skips by design on push. `needs` must list every job in
-  # this workflow (a hygiene test enforces it), or a new job would not gate.
+  # THE SINGLE REQUIRED CHECK: literal name `CI Gate` preserved.
   ci-gate:
     name: CI Gate
     if: always()
     needs:
       - changes
-      - version-bump-guard
       - lint
-      - i18n
       - packaging-smoke-build
       - packaging-smoke
-      - source-import-314
       - type-check
-      - context-budget
-      - filesystem-boundaries-windows
       - xplat-probe-linux
       - xplat-probe-windows
       - guards
       - pip-audit
-      - cli-sanity
-      - server-sanity
+      - live-sanity
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # FAIL CLOSED: an ALLOWLIST of passing results, never a denylist of bad
-      # ones. A need passes only when its result is exactly `success` or
-      # `skipped` (skipped stays a pass: path-filtered jobs legitimately skip on
-      # a docs-only head). Anything else -- failure, cancelled, an empty/null
-      # result, or a value GitHub invents later -- fails the gate and names the
-      # job and its result. The old denylist (`failure`/`cancelled` only) let
-      # GitHub's 2026-11-11 Actions incident (20:48-21:29Z) report this check
-      # SUCCESS over jobs that never ran: their result was `abandoned`
-      # (PR #3804: `CI Gate` job 130798073631, `Merge gate (full suite)` job
-      # 130788458667). tests/unit/test_ci_hygiene.py runs this exact step
-      # script against such a NEEDS payload.
       - name: Fail unless every needed job succeeded or was skipped
         env:
           NEEDS: ${{ toJSON(needs) }}

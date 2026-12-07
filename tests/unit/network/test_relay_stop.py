@@ -54,9 +54,8 @@ import pytest
 from local_operator.network import cli as net_cli
 from local_operator.network import relay, store, wire
 from local_operator.network.handshake import Credential, DialerExpectation, Handshake
-from tests.unit.network import conftest as net_fixtures
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by import
-    _pair,
+    _pair_settled,
     devices,
     serve_shaped_relay,
 )
@@ -251,15 +250,13 @@ def test_a_handshake_in_flight_when_stop_runs_leaves_no_live_link(
     # would a local of that name.
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, host, port = pair_devices
-    record, _host, _port = _pair(pair_devices, monkeypatch)
-    # THE PRE-CONDITION IS WAITED FOR, NOT ASSUMED. The ceremony leaves a link on A
-    # that the joiner's own socket close has to drain, and a cell that started with it
-    # live could not tell a link made by the parked handshake from one made by the
-    # ceremony — so this asserts the event, not a sleep, and fails loudly rather than
-    # silently testing nothing.
-    assert net_fixtures.wait_for(
-        lambda: not any(link.alive for link in server_a.links.values())
-    ), f"the pairing link never drained: {list(server_a.links)}"
+    # Only the background redial path on A is out of scope. Do not replace the
+    # inbound handshake or its registration fence: the raw peer below owns the
+    # one arrival this test must place across stop(). B is not started.
+    monkeypatch.setattr(server_a, "_redial_candidates", lambda _member: [])
+    # The joiner can receive its confirmation before A registers the pairing link.
+    # Observe that link's actual close, not a transient empty table before registration.
+    record, _host, _port = _pair_settled(pair_devices, monkeypatch)
 
     state = store.require_secrets(record.network_id, server_b.root)
     credential = Credential(
@@ -407,15 +404,18 @@ def test_a_handshake_in_flight_when_a_non_admin_panic_runs_is_refused(
     """
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, _host, _port = pair_devices
-    record, _pair_host, _pair_port = _pair(pair_devices, monkeypatch, role="drive")
+    # Background redial is out of scope; the parked peer below owns the only inbound
+    # arrival this test places across B's local panic.
+    monkeypatch.setattr(server_a, "_redial_candidates", lambda _member: [])
+    monkeypatch.setattr(server_b, "_redial_candidates", lambda _member: [])
+    # Wait for A's inviter-side pairing link to finish closing BEFORE starting B so A's
+    # pairing handshake thread never leaks past teardown.
+    record, _pair_host, _pair_port = _pair_settled(pair_devices, monkeypatch, role="drive")
     # B is the device that panics, so B is the device the survivor meets: it has to be
-    # listening, and its own table has to be empty for the park to mean anything.
+    # listening, and its own table starts empty.
     b_host, b_port = server_b.bind()
     server_b.start()
     try:
-        assert net_fixtures.wait_for(
-            lambda: not any(link.alive for link in server_b.links.values())
-        ), f"the pairing link never drained: {list(server_b.links)}"
         with _parked_member_handshake(
             server_a,
             host=b_host,
@@ -461,11 +461,14 @@ def test_a_handshake_in_flight_when_a_peer_panic_arrives_is_refused(
     """
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, host, port = pair_devices
-    record, _pair_host, _pair_port = _pair(pair_devices, monkeypatch, role="drive")
+    # Background redial is out of scope: the explicit dial and parked peer below own
+    # the only links this cell places across the peer-delivered panic.
+    monkeypatch.setattr(server_a, "_redial_candidates", lambda _member: [])
+    monkeypatch.setattr(server_b, "_redial_candidates", lambda _member: [])
+    # Wait for A's inviter-side pairing link to finish closing BEFORE starting B so A
+    # cannot admit a stale pairing link beside the alarm link.
+    record, _pair_host, _pair_port = _pair_settled(pair_devices, monkeypatch, role="drive")
     server_b.start()
-    assert net_fixtures.wait_for(
-        lambda: not any(link.alive for link in server_a.links.values())
-    ), f"the pairing link never drained: {list(server_a.links)}"
 
     alarm, reason = server_b.dial(
         record.network_id,

@@ -3548,8 +3548,16 @@ def _reclaim_pad_content(
             # A LINKED WORKTREE: git removes it, and the pad-level remover is
             # for entries that are the pad's own — this one is the shared
             # repository's to take down, registration included.
+            from local_operator.guardrails.removals import audited_removal
+
             try:
-                failure = _remove_linked_worktree(removal.shared_repo, removal.path)
+                with audited_removal(
+                    removal.path,
+                    source="session_cleanup",
+                    worktree=True,
+                    state_root=config_dir or sessions_dir.parent,
+                ):
+                    failure = _remove_linked_worktree(removal.shared_repo, removal.path)
             except (OSError, subprocess.SubprocessError) as exc:
                 failure = f"cannot run git worktree remove ({exc.__class__.__name__})"
             if failure is not None:

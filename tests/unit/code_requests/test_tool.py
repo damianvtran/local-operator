@@ -362,7 +362,7 @@ async def test_the_tool_renders_the_hint_and_cooling_lines(tmp_path: Path) -> No
     # A detect-and-link host: never fetched, per-forge hint, no cooling.
     result = await code_requests_tool.execute_code_requests(
         "c12",
-        {"op": "show", "ref": "https://codeberg.org/o/r/pulls/3"},
+        {"op": "show", "ref": "https://bitbucket.org/o/r/pull-requests/3"},
         None,
         None,
         _context(tmp_path),
@@ -373,10 +373,18 @@ async def test_the_tool_renders_the_hint_and_cooling_lines(tmp_path: Path) -> No
 
     # A cooling host: the sentence matches the route's wording verbatim.
     cache.note_rate_limited("github.com", retry_after=120.0)
+    cache.note_rate_limited("codeberg.org", retry_after=120.0)
     try:
         result = await code_requests_tool.execute_code_requests(
             "c13",
             {"op": "show", "ref": "https://github.com/o/r/pull/7"},
+            None,
+            None,
+            _context(tmp_path),
+        )
+        gitea_result = await code_requests_tool.execute_code_requests(
+            "c14",
+            {"op": "show", "ref": "https://codeberg.org/o/r/pulls/3"},
             None,
             None,
             _context(tmp_path),
@@ -387,6 +395,9 @@ async def test_the_tool_renders_the_hint_and_cooling_lines(tmp_path: Path) -> No
     assert "cooling: this host is rate-limited until " in result.text
     assert "nothing was fetched yet" in result.text
     assert "hint: Link only — sign in with the gh CLI to track this one." in result.text
+    assert not gitea_result.is_error
+    assert "cooling: this host is rate-limited until " in gitea_result.text
+    assert "hint: Link only — sign in with the tea CLI to track this one." in gitea_result.text
 
 
 @pytest.mark.asyncio

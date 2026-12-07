@@ -14,6 +14,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -26,6 +27,7 @@ from local_operator.team_bridge import screening
 from local_operator.team_bridge.client import (
     SCREENING_TEMPLATE_V2_SHA256,
     SCREENING_VERSION_V2,
+    TeamBridgeClient,
 )
 from local_operator.team_bridge.store import OwnerReceipt, Store, state_db_path
 from local_operator.team_bridge.types import OwnerSnapshot
@@ -186,7 +188,7 @@ def _screen(config_dir, owner, runner, *, item=None, policy=None):
 
 
 def _count(config_dir: Path, table: str) -> int:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         try:
             return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
         except sqlite3.OperationalError:
@@ -311,7 +313,7 @@ def test_setting_off_keeps_the_v2_hold_a_model_hold(tmp_path) -> None:
     _setting(config_dir, False)
     out = _screen(config_dir, owner, Runner(REL_L01_HOLD))
     assert out.hold_code == "model_hold"
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "work_scope_decisions" not in names
 
@@ -410,7 +412,7 @@ def test_setting_off_is_byte_identical_to_today(tmp_path) -> None:
         store.commit_enrollment(owner, OwnerReceipt("bridge_consent_v1", "ref-1"))
         _setting(config_dir, setting)
         out = _screen(config_dir, owner, Runner(NEW_WORK))
-        with sqlite3.connect(state_db_path(config_dir)) as conn:
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
             tables = sorted(
                 r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             )
@@ -614,7 +616,7 @@ def test_a_release_with_a_bad_signature_is_refused_and_the_hold_stands(rig) -> N
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         sig = conn.execute("SELECT signature FROM owner_releases").fetchone()[0]
         flipped = sig[:-2] + ("00" if sig[-2:] != "00" else "11")
         conn.execute("UPDATE owner_releases SET signature = ?", (flipped,))
@@ -630,7 +632,7 @@ def test_a_release_for_a_changed_decision_is_refused(rig) -> None:
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET screener_model = 'auto'")
     out = _screen(config_dir, owner, Runner(DELIVER))
     assert out.disposition == "hold" and _count(config_dir, "screening_receipts") == 0
@@ -957,6 +959,243 @@ def api(rig, monkeypatch):
     return config_dir, store, owner, call
 
 
+@pytest.mark.parametrize(("word", "outcome"), [("deliver", "admitted"), ("discard", "rejected")])
+def test_routes_keep_verified_closed_holds_in_history(api, monkeypatch, word, outcome) -> None:
+    config_dir, store, owner, call = api
+    server, wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
+    assert run()["code"] == hr.WORK_SCOPE_HOLD
+    params = {"expected_account_id": "acc_recv"}
+    path = "/v1/desktop/team-bridge/holds"
+    before = call("GET", path, params=params).json()["result"]
+    (live,) = before["items"]
+    assert live["actionable"] is True
+
+    assert call("POST", f"{path}/{MESSAGE_ID}/{word}", json=_body()).status_code == 200
+    pending = call("GET", path, params=params).json()["result"]
+    assert pending.get("history", []) == []
+    assert run()["action"] == ("delivered" if word == "deliver" else "rejected")
+    assert len(server.admits) == 1 and len(wakes) == (word == "deliver")
+    assert store.owner_release(owner, MESSAGE_ID)["outcome"] == outcome
+    closed = call("GET", path, params=params)
+    assert closed.status_code == 200
+    assert closed.json()["result"]["items"] == []
+    (item,) = closed.json()["result"].get("history", [])
+    assert item["message_id"] == MESSAGE_ID and item["conversation_id"] == CONVERSATION_ID
+    assert item["decision"]["word"] == word and item["decision"]["outcome"] == outcome
+    assert item["seq"] is None and item["thread_root_id"] is None
+    no_controls = ("actionable", "releasable", "can_deliver", "can_discard")
+    assert all(item[key] is False for key in no_controls)
+    assert item.get("discard_receipt") is None and item["deliver_until"] is None
+    assert not {"body", "body_sha256", "signature", "envelope_digest", "categories"} & item.keys()
+    assert call("GET", path, params=params, auth=False).status_code == 401
+    assert call("GET", path, params={"expected_account_id": "acc_other"}).status_code == 409
+
+    # Changing even metadata covered by the signature must remove the row, not
+    # leave a forged conversation link or borrow it from an unsigned source.
+    with store._connect() as conn:
+        conn.execute("UPDATE owner_releases SET conversation_id = 'bcv_forged12'")
+    assert call("GET", path, params=params).json()["result"]["history"] == []
+
+
+@pytest.mark.parametrize("outcome", ["refused", "pending"])
+def test_routes_keep_a_signed_click_when_its_hold_disappears(api, monkeypatch, outcome) -> None:
+    from local_operator.team_bridge.client import BridgeRefusal
+    from tests.unit.team_bridge.test_conversation_delivery import FakeWire
+
+    config_dir, store, owner, call = api
+    server, wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
+    path = "/v1/desktop/team-bridge/holds"
+    params = {"expected_account_id": owner.account_id}
+    assert run()["code"] == hr.WORK_SCOPE_HOLD
+    assert call("POST", f"{path}/{MESSAGE_ID}/deliver", json=_body()).status_code == 200
+    before = call("GET", path, params=params).json()["result"]
+    (live,) = before["items"]
+    assert live["decision"]["outcome"] == "pending" and not live["actionable"]
+    assert before["history"] == []  # A still-visible click does not take a history slot.
+
+    async def unavailable(*_a, **_kw):
+        raise BridgeRefusal("unavailable", "synthetic admission outage", http_status=503)
+
+    with monkeypatch.context() as transient:
+        if outcome == "pending":
+            transient.setattr(FakeWire, "conversation_admit", unavailable)
+            result = run()
+            assert (result["action"], result["code"]) == ("hold", "conversation_failed")
+            assert not server.admits
+        else:
+            _setting(config_dir, False)
+            assert run()["action"] == "rejected"
+            assert [r["verdict"] for r in server.admits] == ["reject"]
+    assert not wakes
+    release = store.owner_release(owner, MESSAGE_ID)
+    assert release["outcome"] == ("refused:hold_release_off" if outcome == "refused" else outcome)
+    assert hr.verify_row(release, hr.anchor_spki(config_dir)[0])
+
+    response = call("GET", path, params=params)
+    assert response.status_code == 200
+    payload = response.json()["result"]
+    assert payload["items"] == []
+    (item,) = payload["history"]
+    assert (item["message_id"], item["conversation_id"]) == (MESSAGE_ID, CONVERSATION_ID)
+    assert set(item["decision"]) == {"word", "decided_at", "outcome"}
+    assert (item["decision"]["word"], item["decision"]["outcome"]) == ("deliver", outcome)
+    assert all(not item[k] for k in ("releasable", "actionable", "can_deliver", "can_discard"))
+    assert item["deliver_until"] is None and "discard_receipt" not in item
+
+    if outcome == "pending":
+        assert run()["action"] == "delivered"
+        assert [r["verdict"] for r in server.admits] == ["allow"]
+        later = call("GET", path, params=params).json()["result"]["history"]
+        assert [r["decision"]["outcome"] for r in later] == ["admitted"]
+    else:
+        # The history fallback does not bypass verification for a refused click.
+        with store._connect() as conn:
+            conn.execute("UPDATE owner_releases SET conversation_id = 'bcv_forged12'")
+        assert call("GET", path, params=params).json()["result"]["history"] == []
+
+
+def test_routes_prefer_verified_refusal_settled_after_the_live_scan(api, monkeypatch) -> None:
+    config_dir, store, owner, call = api
+    server, wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
+    params = {"expected_account_id": owner.account_id}
+    assert run()["code"] == hr.WORK_SCOPE_HOLD
+    assert call("POST", f"{HOLDS}/{MESSAGE_ID}/deliver", json=_body()).status_code == 200
+    before = call("GET", HOLDS, params=params).json()["result"]
+    assert [(r["message_id"], r["decision"]["outcome"]) for r in before["items"]] == [
+        (MESSAGE_ID, "pending")
+    ]
+    assert before["history"] == []
+
+    read_history = Store.owner_release_history
+
+    def settle_then_read(self, owner, **kwargs):
+        # The production query receives IDs from the live scan. Settle only
+        # once that scan demonstrably saw this click as still pending.
+        assert kwargs["live_decision_ids"] == (MESSAGE_ID,)
+        _setting(config_dir, False)
+        assert run()["action"] == "rejected"
+        assert store.owner_release(owner, MESSAGE_ID)["outcome"] == "refused:hold_release_off"
+        return read_history(self, owner, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(Store, "owner_release_history", settle_then_read)
+        response = call("GET", HOLDS, params=params)
+    assert response.status_code == 200
+    during = response.json()["result"]
+    assert [(r["message_id"], r["decision"]["outcome"]) for r in during["history"]] == [
+        (MESSAGE_ID, "refused")
+    ]
+    assert during["items"] == []
+    assert [r["verdict"] for r in server.admits] == ["reject"] and not wakes
+    after = call("GET", HOLDS, params=params).json()["result"]
+    assert (after["items"], after["history"]) == ([], during["history"])
+
+
+@pytest.mark.parametrize("during_read", [False, True], ids=["at-entry", "during-read"])
+def test_routes_refuse_a_reused_oauth_pin_for_another_account(
+    api, monkeypatch, during_read
+) -> None:
+    from contextlib import closing
+
+    from httpx import MockTransport
+
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.team_bridge import client as tb_client
+
+    config_dir, store, owner, call = api
+    _, _, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
+    path = "/v1/desktop/team-bridge/holds"
+    current = {"expected_account_id": owner.account_id}
+    reused = {"expected_account_id": "acc_other"}
+    auth_db = config_dir / "auth.db"
+
+    def no_hub(_request):
+        raise AssertionError("local hold routes must not call the hub")
+
+    with closing(AuthStore(db_path=auth_db, config_dir=config_dir)) as auth:
+        data = {
+            "type": "oauth",
+            "access": "synthetic-access",
+            "expires": int((time.time() + 3600) * 1000),
+            "account_id": owner.account_id,
+            "org_id": owner.tenant_id,
+            "api_endpoint": owner.canonical_base_url,
+        }
+        row = auth._upsert_credential_metadata("radient", data, _notify=False)
+        with closing(sqlite3.connect(auth_db)) as conn, conn:
+            conn.execute(
+                "UPDATE auth_credentials SET id = ? WHERE id = ?", (owner.credential_id, row.id)
+            )
+
+        def new_wire(config_dir):
+            return TeamBridgeClient(config_dir, store=auth, transport=MockTransport(no_hub))
+
+        monkeypatch.setattr(tb_client, "TeamBridgeClient", new_wire)
+
+        def sign_in(account_id):
+            # Model a restored auth DB by changing the OAuth identity in place
+            # without changing the Bridge enrollment or the reused numeric pin.
+            with closing(sqlite3.connect(auth_db)) as conn, conn:
+                conn.execute(
+                    "UPDATE auth_credentials SET data = ? WHERE id = ?",
+                    (json.dumps(dict(data, account_id=account_id)), owner.credential_id),
+                )
+            access = asyncio.run(new_wire(config_dir).current_access())
+            assert (access.account_id, access.credential_id) == (account_id, owner.credential_id)
+
+        assert run()["code"] == hr.WORK_SCOPE_HOLD
+        assert call("POST", f"{path}/{MESSAGE_ID}/discard", json=_body()).status_code == 200
+        assert run()["action"] == "rejected"
+        before = call("GET", path, params=current)
+        assert before.status_code == 200
+        assert [r["message_id"] for r in before.json()["result"]["history"]] == [MESSAGE_ID]
+
+        if during_read:
+            from local_operator.server.utils import desktop_team_bridge_holds as holds
+
+            worker_read = holds.list_holds
+            worker_history = []
+
+            def read_then_swap(config_dir, captured_owner):
+                payload = worker_read(config_dir, captured_owner)
+                worker_history.extend(r["message_id"] for r in payload["history"])
+                sign_in("acc_other")
+                assert store.active_owner_readonly() == owner
+                return payload
+
+            with monkeypatch.context() as race:
+                race.setattr(holds, "list_holds", read_then_swap)
+                refused = call("GET", path, params=current)
+            assert worker_history == [MESSAGE_ID]
+            assert refused.status_code == 409 and "result" not in refused.json()
+            assert MESSAGE_ID not in refused.text
+            assert refused.json()["detail"]["code"] == "history_context_unavailable"
+            sign_in(owner.account_id)
+            restored = call("GET", path, params=current)
+            assert restored.status_code == 200
+            assert restored.json()["result"]["history"] == before.json()["result"]["history"]
+            return
+
+        active = "bcmsg_abcdef02"
+        _screen(config_dir, owner, Runner(NEW_WORK), item=_item(message_id=active))
+        sign_in("acc_other")
+        assert call("GET", path, params=current).json()["detail"]["code"] == "account_mismatch"
+        refused = call("GET", path, params=reused)
+        assert refused.status_code == 409 and "result" not in refused.json()
+        assert refused.json()["detail"]["code"] == "history_context_unavailable"
+        for word in ("deliver", "discard"):
+            refused = call("POST", f"{path}/{active}/{word}", json=_body(**reused))
+            assert refused.status_code == 409
+            assert refused.json()["detail"]["code"] == "history_context_unavailable"
+            assert store.owner_release(owner, active) is None
+        sign_in(owner.account_id)
+        assert (
+            call("GET", path, params=current).json()["result"]["history"]
+            == before.json()["result"]["history"]
+        )
+        assert call("POST", f"{path}/{active}/deliver", json=_body()).status_code == 200
+
+
 def _body(**overrides: Any) -> dict[str, Any]:
     body = {
         "expected_account_id": "acc_recv",
@@ -1027,6 +1266,124 @@ def test_routes_with_the_setting_off(api) -> None:
     assert all(not i["releasable"] for i in listed.json()["result"]["items"])
     out = call("POST", f"/v1/desktop/team-bridge/holds/{MESSAGE_ID}/deliver", json=_body())
     assert out.status_code == 409 and out.json()["detail"]["code"] == "hold_release_off"
+
+
+# --- No operator authority: the disclosure and the refused click -------------
+
+
+def _unstage_anchor(config_dir: Path) -> None:
+    """Leave the rig with no loadable anchor (the installed one is pinned absent)."""
+
+    from local_operator.operator import trust
+
+    trust.staging_path(config_dir).unlink()
+    assert hr.anchor_spki(config_dir) == (None, "")
+
+
+def test_key_protection_reads_file_only_with_a_staged_file_only_anchor(rig) -> None:
+    config_dir, _store, _owner = rig
+    assert hr.key_protection(config_dir) == "file_only"
+
+
+def test_key_protection_reads_unavailable_without_an_anchor(rig) -> None:
+    """No anchor means no release can ever verify: neither protection level is true."""
+
+    config_dir, _store, _owner = rig
+    _unstage_anchor(config_dir)
+    assert hr.key_protection(config_dir) == "unavailable"
+
+
+def test_key_protection_reads_unavailable_with_no_key_and_no_anchor(tmp_path, monkeypatch) -> None:
+    """The reported host: no anchor, no file key, backend ``auto`` (was ``file_only``)."""
+
+    from local_operator.operator import trust
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        trust,
+        "load_anchor",
+        lambda uid=None: trust.AnchorLoad(
+            anchor=None, path=trust.anchor_path(uid), root_owned=False, reason="t", exists=False
+        ),
+    )
+    assert hr.key_protection(tmp_path) == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("anchored", "load", "reason"),
+    [
+        (True, "none", "no_key"),
+        (False, "none", "no_anchor"),
+        (True, "refuse", "backend_unavailable"),
+        # No anchor names the cause even when the backend is broken too: the
+        # anchor is checked before any backend loads (or prompts).
+        (False, "refuse", "no_anchor"),
+    ],
+)
+def test_sign_release_names_a_closed_reason(rig, monkeypatch, anchored, load, reason) -> None:
+    from local_operator.operator import sign
+    from local_operator.operator.keychain import KeyBackendError
+
+    config_dir, _store, _owner = rig
+    if not anchored:
+        _unstage_anchor(config_dir)
+    loads: list[str] = []
+
+    def load_signer(**_kw: Any) -> Any:
+        loads.append(load)
+        if load == "refuse":
+            raise KeyBackendError("/a/private/path: helper is not executable")
+        return None
+
+    monkeypatch.setattr(sign, "load_signer", load_signer)
+    with pytest.raises(hr.ReleaseSigningUnavailable) as raised:
+        hr.sign_release(config_dir, b"m")
+    assert raised.value.reason == reason
+    assert str(raised.value) == reason  # never the backend's text (it can carry paths)
+    assert loads == ([load] if anchored else [])
+
+
+def test_release_signing_reason_is_closed() -> None:
+    with pytest.raises(ValueError):
+        hr.ReleaseSigningUnavailable("/Users/someone/.local-operator")
+
+
+def test_release_signing_reason_is_required() -> None:
+    """No silent default: every raise site names its closed reason."""
+
+    with pytest.raises(TypeError):
+        hr.ReleaseSigningUnavailable()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("word", ["deliver", "discard"])
+def test_a_refused_signature_logs_one_closed_line_and_answers_409(
+    api, monkeypatch, caplog, word
+) -> None:
+    import logging
+
+    from local_operator.logger import _get_log_level
+    from local_operator.operator import sign
+
+    config_dir, _store, owner, call = api
+    _screen(config_dir, owner, Runner(NEW_WORK))
+    _unstage_anchor(config_dir)
+    monkeypatch.setattr(sign, "load_signer", lambda **_kw: None)
+    # The desktop sets no LOG_LEVEL: configure_serve_logging() then holds the
+    # root at this threshold, and an INFO refusal line is never written.
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    serve_root_level = _get_log_level()
+    assert serve_root_level == logging.WARNING
+    with caplog.at_level(serve_root_level, logger=hr.logger.name):
+        out = call("POST", f"/v1/desktop/team-bridge/holds/{MESSAGE_ID}/{word}", json=_body())
+    assert out.status_code == 409
+    assert out.json()["detail"]["code"] == "release_signing_unavailable"
+    records = [r for r in caplog.records if r.name == hr.logger.name]
+    lines = [r.getMessage() for r in records]
+    assert lines == [f"bridge: owner release code=signing_unavailable word={word} reason=no_anchor"]
+    assert records[0].levelno >= serve_root_level
+    for secret in (MESSAGE_ID, CONVERSATION_ID, "acc_recv", str(config_dir)):
+        assert secret not in lines[0]
+    assert _count(config_dir, "owner_releases") == 0
 
 
 # --- Amendment 2: trusted preferred-stage provenance (#3444 integration) ----
@@ -1119,7 +1476,7 @@ def test_a_row_without_the_preferred_flag_is_never_releasable(rig) -> None:
 
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET screener_preferred = 0")
     with pytest.raises(HoldRefused) as refused:
         _decide(config_dir, owner, "deliver")
@@ -1395,7 +1752,7 @@ def test_tampered_signed_provenance_is_refused(rig, field, value):
     config_dir, store, owner = rig
     _screen(config_dir, owner, Runner(NEW_WORK))
     _decide(config_dir, owner, "deliver")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(f"UPDATE owner_releases SET {field} = ?", (value,))
     again = Runner(DELIVER)
     out = _screen(config_dir, owner, again)
@@ -1469,7 +1826,7 @@ EIGHT_DAYS_S = 8 * 24 * 3600.0
 
 
 def _age_decision(config_dir: Path, seconds: float, *, message_id: str = MESSAGE_ID) -> None:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(
             "UPDATE work_scope_decisions SET created_at = created_at - ? WHERE message_id = ?",
             (seconds, message_id),
@@ -1571,7 +1928,7 @@ def test_a_receipt_with_no_local_hold_row_is_refused(api) -> None:
     (item,) = _listed(call)
     receipt = item["discard_receipt"]
     # The hold row is gone (the hub hold settled elsewhere); the decision stays.
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("DELETE FROM screening_holds")
     assert _listed(call) == []
     out = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(receipt))
@@ -1591,7 +1948,7 @@ def test_holds_written_in_the_same_instant_list_in_a_stable_order(api) -> None:
     ids = ["bcmsg_cccccccc", "bcmsg_aaaaaaaa", "bcmsg_bbbbbbbb"]
     for message_id in ids:
         store.persist_hold(owner, message_id, "runner_unavailable")
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE screening_holds SET created_at = 1795000000.0")
     for _ in range(3):
         assert [item["message_id"] for item in _listed(call)] == sorted(ids)
@@ -1609,7 +1966,7 @@ LOCAL_TERMINAL = "discarded_local_unconfirmed"
 
 
 def _local_terminals(config_dir: Path) -> list[dict[str, Any]]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in conn.execute("SELECT * FROM owner_release_local_terminals")]
@@ -1653,6 +2010,14 @@ def test_an_expired_unconfirmable_discard_settles_locally_with_an_audit_row(
     (after,) = _listed(call)
     assert after["actionable"] is False and after["discard_receipt"] is None
     assert after["decision"]["outcome"] == LOCAL_TERMINAL
+    # The local-only result is already history even if its old hold has not
+    # been cleared by the connector. The additive listing does not change it.
+    (history,) = call("GET", HOLDS, params={"expected_account_id": "acc_recv"}).json()["result"][
+        "history"
+    ]
+    assert history["message_id"] == MESSAGE_ID and history["actionable"] is False
+    assert history["decision"]["outcome"] == LOCAL_TERMINAL
+    assert "discard_receipt" not in history
     # Idempotent: the same Discard answers the same row; one audit row.
     again = call(
         "POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(item["discard_receipt"])
@@ -1714,7 +2079,7 @@ def test_a_receipt_from_another_generation_settles_nothing(api) -> None:
         json=_receipt_body(receipt, expected_account_id="acc_other"),
     )
     assert wrong.status_code == 409 and wrong.json()["detail"]["code"] == "account_mismatch"
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE enrollments SET enrollment_generation = enrollment_generation + 1")
     regen = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(receipt))
     assert regen.status_code == 409
@@ -1737,7 +2102,7 @@ def test_a_decision_naming_another_conversation_is_never_actionable(api) -> None
         f"message_available:conversation_id={CONVERSATION_ID}/{MESSAGE_ID}/1/1/human",
         before["hold_code"],
     )
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE work_scope_decisions SET conversation_id = 'bcv_zyxwvuts'")
     (item,) = _listed(call)
     assert item["conversation_id"] == CONVERSATION_ID

@@ -968,7 +968,7 @@ async def test_settings_projection_carries_the_derived_hotkey_scope(desktop):
 
 
 async def test_settings_projection_carries_the_bounded_duration_contract(desktop):
-    """minimum / maximum / unit are what a bounded-hours control renders from.
+    """minimum / maximum / unit are what bounded controls render from.
 
     The delegated retention window is the first INT whose unit matters to a
     renderer; the contract is asserted against the live route so the desktop
@@ -1041,16 +1041,29 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
     )
     assert volume["default"] == 70
     assert volume["gated_by"] == "notifications.sound.enabled"
+    # VPN deferral is measured in seconds even when VPN is disabled; the
+    # bounds let the desktop control expose both no delay and the capped wait.
+    vpn_deferral = rows["vpn.defer_while_active_s"]
+    assert (
+        vpn_deferral["kind"],
+        vpn_deferral["minimum"],
+        vpn_deferral["maximum"],
+        vpn_deferral["unit"],
+    ) == ("int", 0, 600, "seconds")
+    assert vpn_deferral["default"] == 20
+    assert vpn_deferral["gated_by"] == "vpn.enabled"
     unit_rows = {
         hours["key"],
         scratchpad["key"],
         compression_age["key"],
         command_interval["key"],
         volume["key"],
+        vpn_deferral["key"],
     }
-    assert all(
-        row["unit"] == "" for key, row in rows.items() if key not in unit_rows
-    ), "only the hours, bytes, days, seconds and percent rows declare a unit"
+    unexpected_units = {
+        key: row["unit"] for key, row in rows.items() if key not in unit_rows and row["unit"] != ""
+    }
+    assert not unexpected_units, f"unexpected settings units: {unexpected_units}"
 
 
 async def test_a_patch_of_a_desktop_hotkey_dispatches_to_the_desktop_rules(desktop):
@@ -1466,17 +1479,21 @@ async def test_provider_census_carries_the_suggested_model(desktop):
         "id": "claude-opus-5-5",
         "name": "Claude Opus 5.5",
     }
-    assert rows["deepseek"]["suggested_model"]["id"] == "deepseek-flash"
+    assert rows["deepseek"]["suggested_model"] == {
+        "id": "deepseek-flash",
+        "name": "DeepSeek V4.1 Flash",
+    }
+    assert rows["google"]["suggested_model"] == {"id": "gemini-4-neon", "name": "Gemini 4 Neon"}
     assert rows["ollama"]["suggested_model"] is None
     assert rows["typesafe"]["suggested_model"] is None
     # Per method, because the route decides the spelling (Kimi). Both OAuth
     # entries (kimi.ai and the WeChat entry) reach the same coding host, so
-    # both spell K3 `k3`; only the API-key method uses the mainland `kimi-k3`.
+    # both spell K3.1 Pro `k3.1-pro`; only the API-key method uses the mainland `kimi-k3.1-pro`.
     kimi = {m["method_id"]: m["suggested_model"]["id"] for m in rows["kimi"]["auth_methods"]}
     assert kimi == {
-        "kimi": "k3",
-        "kimi-wechat": "k3",
-        "kimi:api-key": "kimi-k3",
+        "kimi": "k3.1-pro",
+        "kimi-wechat": "k3.1-pro",
+        "kimi:api-key": "kimi-k3.1-pro",
     }
 
 
@@ -1491,7 +1508,7 @@ async def test_key_save_on_an_empty_config_sets_the_suggested_default(desktop):
     assert result["defaults_applied"] == {
         "hosting": "deepseek",
         "model": "deepseek-flash",
-        "model_name": "DeepSeek Flash",
+        "model_name": "DeepSeek V4.1 Flash",
         "receipt": "Set default hosting to 'deepseek', model to 'deepseek-flash'.",
     }
     assert "sk-first-run-secret" not in response.text

@@ -30,6 +30,9 @@ async def test_unused_store_does_no_io_and_spill_preserves_exact_draft(monkeypat
         selection=Selection((0, 1), (0, 3)),
         shell_mode=True,
         focus_id="@editor",
+        approve_all=True,
+        approve_scope="global",
+        approve_implicit_local=True,
     )
     await store.put("../../outside", draft)
     assert store.resident_count == 0

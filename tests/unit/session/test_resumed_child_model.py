@@ -97,6 +97,7 @@ def _parent(tmp_path, stream: RecordingStream) -> Session:
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
     )
 
@@ -254,6 +255,7 @@ async def test_a_top_level_resume_still_restores_its_journalled_model(tmp_path):
         stream_fn=stream,
         tools=[],
         transcript=Transcript(directory),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
     )
     await owner.prompt("seed")
@@ -267,6 +269,7 @@ async def test_a_top_level_resume_still_restores_its_journalled_model(tmp_path):
         stream_fn=resumed_stream,
         tools=[],
         transcript=Transcript(directory),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
     )
     try:
@@ -982,6 +985,7 @@ async def test_a_resumed_pinned_child_whose_pin_cannot_serve_ends_on_the_chain_t
         stream_fn=stream,
         tools=[],
         transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
     )
     try:

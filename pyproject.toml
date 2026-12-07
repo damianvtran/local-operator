@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.113.11"
+version = "0.118.22"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -99,6 +99,16 @@ dependencies = [
     "starlette",
     "uvicorn",
     "python-multipart",
+    # Exclude opentelemetry-api 1.46.0 (published 2026-12-04, unyanked): it
+    # moved ``ProxyLoggerProvider`` to ``opentelemetry.logs._internal`` and made
+    # ``opentelemetry._logs.get_logger()`` keyword-only after ``name``. FastAPI
+    # >= 0.153 misses ``_DEFERRED_PROVIDERS``, enables native telemetry on
+    # unconfigured apps, and calls ``_logs.get_logger(...)`` positionally,
+    # causing an HTTP 500 ``TypeError`` on every route including ``/health``.
+    # Without an explicit exclusion here, ``pip install -U local-operator``
+    # (``only-if-needed``) keeps an already-installed 1.46.0 even though 1.46.1+
+    # exists. ``>=1.28.0`` matches ``mcp`` while ``fastapi`` sets its own floor.
+    "opentelemetry-api>=1.28.0,!=1.46.0",
     # Generation installs (including lop-update) request the bare package, not
     # [all]. Sound attachments need their decoder there too; an extra-only
     # decoder silently leaves persisted artifacts without waveform sidecars.
@@ -107,16 +117,14 @@ dependencies = [
     # declare this directly rather than relying on the MCP transitive copy.
     "pyjwt[crypto]>=2.10,<3",
     # The encrypted secret store (`lop secret`) uses AES-256-GCM, HKDF and
-    # scrypt from here. It arrives anyway as a required transitive of
-    # pyjwt[crypto] above, but a direct import belongs in a direct dependency:
-    # if that extra were ever narrowed or replaced, the transitive copy would
-    # vanish and `lop secret` would fail at import time with no declaration
-    # pointing at the cause. The APIs used here (AESGCM, HKDF, scrypt,
-    # InvalidTag) have been stable for many majors, so the floor is not an API
-    # boundary: 42 (Jan 2024) is simply a recent, universally-available
-    # baseline that carries the OpenSSL 3.x security fixes and is far below
-    # what pyjwt[crypto] already resolves, so it constrains nobody's install.
-    "cryptography>=42",
+    # scrypt from here, and Vault Agent Delegate v2.1 (`vault_agent`) uses
+    # RFC 9180 HPKE (`cryptography.hazmat.primitives.hpke.Suite`, introduced in
+    # 47.0.0) plus P-256 and Ed25519 primitives. It arrives anyway as a required
+    # transitive of pyjwt[crypto] above, but a direct import belongs in a direct
+    # dependency: if that extra were ever narrowed or replaced, the transitive
+    # copy would vanish and `lop secret`/`lop vault` would fail at import time
+    # with no declaration pointing at the cause.
+    "cryptography>=47.0.0",
     "websockets>=15.0.1",
     "apscheduler",
     "dill",
@@ -685,7 +693,10 @@ extraPaths = [
 # This is discovery exclusion, not ignored diagnostics: ordinary scripts, tests
 # and shipped source retain the same checks. test_pyright_scope.py exercises
 # both sides with real analyzer errors so a broader exclusion cannot hide them.
-exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence"]
+# The OSWorld 2.1 replays are checksummed publication evidence scripts.
+# Keep discovery exclusion scoped to these two files, not the benchmark tree;
+# each replay runs separately with its documented NumPy/matplotlib environment.
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", "**/__editable__.*", "docs", "scripts/repro", "benchmarks/osworld_v2_adapter/**/evaluation_examples", "build", "i18n/audits/evidence", "benchmarks/osworld_2_1/v2.1/matched-offline20/replay.py", "benchmarks/osworld_2_1/v2.1/matched-offline82/replay.py"]
 # NOTE: venvPath/venv are deliberately NOT set here, even though a bare local
 # `pyright` run resolves whatever interpreter it finds and reports spurious
 # "import could not be resolved" errors that bury the real ones.
@@ -848,6 +859,10 @@ markers = [
 # Branch coverage stays off to match the historical line-only 80% gate.
 [tool.coverage.run]
 source = ["local_operator"]
+# Use PEP 669 sys.monitoring (Python 3.12+) instead of legacy CTracer.
+# Branch coverage stays off, which is sys.monitoring's low-overhead path
+# (~1.1-1.3x vs ~2.8-3.4x under CTracer on pure-Python unit modules).
+core = "sysmon"
 
 [tool.coverage.report]
 # The gate the `test` job enforces; kept here so a local `pytest --cov` fails

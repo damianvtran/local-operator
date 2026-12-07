@@ -274,6 +274,19 @@ def test_the_hard_bound_is_off_unless_asked_for(monkeypatch) -> None:
     assert watchdog.per_test_bound() is None, "a typo must not start killing workers"
 
 
+def _heaviest_manifest_item() -> str:
+    """Return a synthetic node id for the heaviest file in ``tests/durations.json``.
+
+    Selecting dynamically avoids coupling this test to a single hardcoded test
+    module that later slow-test optimizations shrink below ``BOUND_FLOOR_S``.
+    """
+    import json
+
+    durations = json.loads(watchdog.MANIFEST_PATH.read_text(encoding="utf-8"))["durations"]
+    heaviest_file = max(durations, key=durations.__getitem__)
+    return f"{heaviest_file}::test_one"
+
+
 def test_the_hard_bound_is_sized_from_the_manifest_and_floored(monkeypatch) -> None:
     """The bound comes from ``tests/durations.json``, never from taste or a clock.
 
@@ -285,7 +298,7 @@ def test_the_hard_bound_is_sized_from_the_manifest_and_floored(monkeypatch) -> N
     monkeypatch.setenv(watchdog.TEST_TIMEOUT_ENV, "1")
     assert watchdog.per_test_bound() == (None, True)
 
-    heavy = "tests/unit/tui/test_settings_view.py::test_one"
+    heavy = _heaviest_manifest_item()
     measured = watchdog._manifest_seconds(heavy)
     assert measured is not None and measured > watchdog.BOUND_FLOOR_S
     assert watchdog.sized_bound_seconds(heavy) == pytest.approx(measured * watchdog.BOUND_SLACK)
@@ -504,7 +517,7 @@ def test_python_reporter_generation_deadline_and_stale_capture(monkeypatch):
             return False
 
     monkeypatch.setattr(watchdog.threading, "Thread", NoThread)
-    monkeypatch.setattr(watchdog.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(watchdog, "_monotonic", lambda: 10.0)
     reporter = watchdog._PythonReporter()
     handle = io.StringIO()
     reporter.arm("first", 4, handle)
@@ -889,7 +902,7 @@ def test_the_worker_re_arms_per_item_and_sizes_the_sized_bound(monkeypatch) -> N
     """
     monkeypatch.setenv(watchdog.TEST_TIMEOUT_ENV, "1")
     fake = _install_worker(monkeypatch, bound="4")
-    heavy = "tests/unit/tui/test_settings_view.py::test_one"
+    heavy = _heaviest_manifest_item()
     light = "tests/unit/analytics/test_model.py::test_one"
 
     watchdog.note_start(heavy)
@@ -1363,3 +1376,62 @@ def test_two_concurrent_runs_never_read_or_delete_each_others_dumps(monkeypatch,
     assert "run-111" in report and "run-222" in report
     assert "test_mine.py" in report and "test_theirs.py" in report
     assert "exceeded 900s" not in report
+
+
+def test_watchdog_ignores_global_time_monotonic_monkeypatch(monkeypatch) -> None:
+    """Tests patching stdlib ``time.monotonic`` must neither forge stalls nor mask real ones."""
+    import io
+    import threading
+
+    real_now = watchdog._monotonic()
+    captured = threading.Event()
+    written = threading.Event()
+
+    class _SignalingStringIO(io.StringIO):
+        def write(self, s: str) -> int:
+            count = super().write(s)
+            if "[worker Python snapshot terminal] " in s:
+                written.set()
+            return count
+
+    monkeypatch.setattr(
+        watchdog,
+        "_python_snapshot",
+        lambda: (captured.set(), ("captured", ["frame"]))[1],
+    )
+
+    reporter = watchdog._PythonReporter()
+    controller = watchdog._Controller(seconds=240.0, sink=_Sink())
+    short_sink = _Sink()
+    short_controller = watchdog._Controller(seconds=0.03, sink=short_sink)
+    short_controller._reported_at = real_now - watchdog.REPORT_INTERVAL_S
+    handle = _SignalingStringIO()
+    try:
+        # Jump stdlib time.monotonic far into the future (as fake-clock fixtures do
+        # on fresh CI runners whose uptime is < 1000 s).
+        with monkeypatch.context() as forward:
+            reporter.arm("tests/unit/fake_clock.py::test_jump_forward", 240.0, handle)
+            controller.started("tests/unit/fake_clock.py::test_jump_forward")
+            forward.setattr(time, "monotonic", lambda: real_now + 10_000.0)
+            with reporter._condition:
+                reporter._condition.notify()
+            assert not captured.wait(timeout=0.05), "fake forward clock forged a worker stall dump"
+            assert controller.report_if_stalled() is False
+
+        # Arm BEFORE monkeypatching stdlib time.monotonic backward to 0.0 (matching
+        # real xdist logstart ordering): real short deadlines must still fire for
+        # both the worker reporter and the controller.
+        reporter.arm("tests/unit/fake_clock.py::test_real_short_stall", 0.03, handle)
+        short_controller.started("tests/unit/fake_clock.py::test_real_short_stall")
+        monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+        with reporter._condition:
+            reporter._condition.notify()
+        assert written.wait(timeout=3.0), "fake backward clock masked a real worker stall"
+        reporter.disarm()
+        assert reporter.stop()
+        assert watchdog.PYTHON_MARKER in handle.getvalue()
+        assert short_controller.report_if_stalled() is True
+        assert short_sink.texts and "test_real_short_stall" in short_sink.texts[0]
+    finally:
+        reporter.disarm()
+        assert reporter.stop()

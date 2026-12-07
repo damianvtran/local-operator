@@ -241,7 +241,8 @@ def bridge_result_is_inbound(provider_payload: Any) -> bool:
     * a directory listing: ``ok`` true and a ``members`` list.
 
     Everything else (``take_up``, history and thread pages, ``react``,
-    ``channels``, the shared reads, a missing, empty or unrecognised ``details``)
+    ``channels``, private room rosters, the shared reads, a missing, empty or
+    unrecognised ``details``)
     returns ``True``: a new op or a changed shape fails closed. The receipt,
     ``members`` and ``skipped`` shapes are therefore load-bearing; an op that
     returns inbound text must never reuse them (``team_bridge/tool.py``
@@ -1049,13 +1050,15 @@ def _classify(
     """The tainted-session tier for one call. May raise; the caller fails closed."""
     if tool_name == "web_fetch":
         return "write", None
-    if tool_name == "inspect_command":
-        # The completion verifier's guest read (evaluation/completion_verifier.py):
-        # a shell command on the task machine. In its ``audit`` mode (no working
-        # bwrap) nothing unshares the network, so ``curl`` can carry context to
-        # any host -- treat it as egress while latched. Only evaluation verifier
-        # children register it, and those never latch, so this costs nothing
-        # off the latch.
+    if tool_name in {"inspect_command", "inspect_target"}:
+        # The completion verifiers' shell reads: ``inspect_command``
+        # (evaluation/completion_verifier.py) runs on the task machine and in
+        # its ``audit`` mode (no working bwrap) nothing unshares the network;
+        # ``inspect_target`` (evaluation/guest_worker.py) also runs a local
+        # shell command without network unsharing. In both cases ``curl`` can
+        # carry context to any host -- treat both as egress while latched. Only
+        # evaluation verifier children register them, and those never latch, so
+        # this costs nothing off the latch.
         return "write", None
     if tool_name == "read":
         if read_target_is_egress(arguments.get("path")):
@@ -1181,12 +1184,15 @@ class ApprovalGrant:
 
     auto: bool = False
     scope: GrantScope = "session"
+    implicit_local: bool = False
 
 
 NO_GRANT = ApprovalGrant()
 
 
-def session_grant_covers(grant: ApprovalGrant | None, *, title: str) -> bool:
+def session_grant_covers(
+    grant: ApprovalGrant | None, *, title: str, sensitive_reference: bool = False
+) -> bool:
     """Whether an auto grant answers a NEW call without a card (§4.2.1).
 
     Deliberately blind to the latch and to the grant's scope (#3928). Until
@@ -1209,6 +1215,10 @@ def session_grant_covers(grant: ApprovalGrant | None, *, title: str) -> bool:
     from local_operator.harness.approval import never_auto_approved
 
     if grant is None or not grant.auto:
+        return False
+    # The fresh default grants ordinary foreground work, not consent to carry
+    # a sensitive reference into a provider request. An explicit grant is unchanged.
+    if grant.implicit_local and sensitive_reference:
         return False
     return not never_auto_approved(title)
 

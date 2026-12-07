@@ -1940,6 +1940,10 @@ def test_hand_off_takes_the_directory_out_of_the_store_then_the_sweep_ages_it(
     ]
     assert logged[-1]["policy"] == "mesh-move"
     assert logged[-1]["actor"] == "mesh:test"
+    from local_operator.guardrails.removals import history
+
+    (removed,) = history(target, state_root=tmp_path)
+    assert removed["source"] == "session_cleanup" and removed["guard_decision"] == "allow:policy"
     # ABSENT IS THE DESIRED POST-STATE: the crash window after the rename must not
     # be read as a failure to hand the directory away.
     retry = cleanup.hand_off_session_dir(
@@ -1959,6 +1963,29 @@ def test_hand_off_takes_the_directory_out_of_the_store_then_the_sweep_ages_it(
     assert cleanup.sweep_handed_away(tmp_path) == ["aged.1.token"]
     assert not aged.exists()
     assert fresh.is_dir()
+    assert len(history(target, state_root=tmp_path)) == 1
+    assert history(aged, state_root=tmp_path)[0]["source"] == "session_cleanup"
+    assert history(fresh, state_root=tmp_path) == []
+
+
+def test_handoff_move_is_not_removal_if_the_physical_delete_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.guardrails.removals import history
+
+    def fail_delete(_path: Path) -> None:
+        raise PermissionError("synthetic quarantine cleanup failure")
+
+    (target,) = _store(tmp_path, 1)
+    monkeypatch.setattr(cleanup, "_bounded_rmtree", fail_delete)
+    first = cleanup.hand_off_session_dir(
+        target, config_dir=tmp_path, reason="mesh-move: test", actor="mesh:test"
+    )
+    assert first.handed and not target.exists()
+    (parked,) = (tmp_path / "network" / cleanup.HANDED_AWAY_DIRNAME).iterdir()
+    assert parked.is_dir()
+    assert history(target, state_root=tmp_path) == history(parked, state_root=tmp_path) == []
 
 
 def test_a_refused_handoff_names_its_cause(tmp_path: Path) -> None:

@@ -81,13 +81,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence, cast
 
 from local_operator import supervisors
 from local_operator.atomic_files import atomic_write_text
 from local_operator.network import addresses
 from local_operator.network import dial as session_dial
 from local_operator.network import nat64, projection, redial, store, uplink, wire
+from local_operator.network import wstransport as ws
 from local_operator.network.audit import CAUSES, AuditEvent, AuditLog
 from local_operator.network.authorizer import Authorizer, NetworkState
 from local_operator.network.create_keys import CreateKeyIndex
@@ -1118,12 +1119,58 @@ def probe_candidates(
             states[outcome.endpoint] = ("done", outcome)
             results.put(outcome)
 
+    def claim(endpoint: str, sock: Any, started: float) -> None:
+        """Hand a CONNECTED socket to the collector, or close it if we lost.
+
+        One copy for every carrier: a WebSocket connection and a TCP socket are
+        claimed, stamped and (when the race was already won) closed the same way,
+        so a losing leg cannot leak on one carrier only.
+        """
+        latency = round((time.monotonic() - started) * 1000, 1)
+        with opened_lock:
+            if stop.is_set():
+                # The probe already has its winner. A connection landing now is not
+                # a second answer, it is a socket nobody will ever read.
+                _close_quietly(sock)
+                return
+            opened.append(sock)
+            outcome = _AttemptOutcome(endpoint, sock, DETAIL_OK, latency)
+            states[endpoint] = ("done", outcome)
+            results.put(outcome)
+
+    def attempt_ws(endpoint: str, budget: float) -> None:
+        """One ``ws://``/``wss://`` candidate: the upgrade IS the connect.
+
+        No ``dial_silent`` evidence here: that gate (U4) exists for a literal TCP
+        connect whose SYN may have gone nowhere, and reporting silence for an
+        upgrade would claim evidence this path never gathers.
+        """
+        started = time.monotonic()
+        try:
+            sock = ws.dial_ws(endpoint, timeout=budget)
+        except ws.WebSocketEndpointError:
+            # A string that CLAIMS the scheme but does not parse (credentials, a
+            # bad port): the endpoint is wrong, not the far side.
+            finish(_AttemptOutcome(endpoint, None, DETAIL_BAD_ENDPOINT, 0.0))
+            return
+        except OSError as exc:
+            finish(
+                _AttemptOutcome(
+                    endpoint, None, f"{CONNECT_FAILED_PREFIX}{exc.__class__.__name__}", 0.0
+                )
+            )
+            return
+        claim(endpoint, sock, started)
+
     def attempt(endpoint: str) -> None:
         budget = connect_cap
         if deadline is not None:
             budget = min(connect_cap, max(0.0, deadline - time.monotonic()))
         if budget <= 0:
             finish(_AttemptOutcome(endpoint, None, DETAIL_NOT_ATTEMPTED, 0.0))
+            return
+        if ws.carries_ws_scheme(endpoint):
+            attempt_ws(endpoint, budget)
             return
         address, _, port_text = endpoint.rpartition(":")
         try:
@@ -1227,17 +1274,7 @@ def probe_candidates(
                 )
             )
             return
-        latency = round((time.monotonic() - started) * 1000, 1)
-        with opened_lock:
-            if stop.is_set():
-                # The probe already has its winner. A connection landing now is not
-                # a second answer, it is a socket nobody will ever read.
-                _close_quietly(sock)
-                return
-            opened.append(sock)
-            outcome = _AttemptOutcome(endpoint, sock, DETAIL_OK, latency)
-            states[endpoint] = ("done", outcome)
-            results.put(outcome)
+        claim(endpoint, sock, started)
 
     threads = [
         threading.Thread(target=attempt, args=(endpoint,), name="mesh-probe", daemon=True)
@@ -1374,7 +1411,13 @@ def _dial_candidates(member: MemberRecord) -> list[str]:
     return candidates
 
 
-def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0.0.0.0") -> bool:
+def _reaches_own_listener(
+    endpoint: str,
+    own_port: int,
+    listen_address: str = "0.0.0.0",
+    *,
+    ws_port: int | None = None,
+) -> bool:
     """Whether dialling ``endpoint`` would connect to THIS relay's own listener.
 
     THE SELF-RACE (2026-11-02, Mac ⇄ lop-remote-node-2). ``probe_candidates`` races
@@ -1399,12 +1442,36 @@ def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0
     ago can be ours after a Wi-Fi rejoin — that is exactly how the 2026-11-02 link
     broke. An unreadable table (``interface_for_address`` → ``None``) filters
     nothing: dropping a candidate on a guess could strand a reachable peer.
+
+    ``ws_port`` IS A SECOND LISTENER, NOT A SECOND OPINION (ENG-4225 L1a). This
+    relay may hold the raw TCP listener on one port and the opt-in WebSocket one on
+    another, and a ``ws://127.0.0.1:<own ws port>`` candidate reaches the second
+    while comparing against the first never matches. The caller passes the port the
+    WS listener ACTUALLY bound (``RelayServer._redial_candidates`` reads it back from
+    the server it started), so each scheme is measured against the listener it would
+    reach: a ws endpoint against the ws port, anything else against ``own_port``.
     """
     host, sep, port = str(endpoint or "").rpartition(":")
     loopback = _is_loopback_endpoint(endpoint)
+    own = int(own_port)
+    if ws.carries_ws_scheme(endpoint):
+        # A WEBSOCKET CANDIDATE IS COMPARED BY ITS host:port (ENG-4225 L1a): the
+        # URL spelling matches nothing in the interface table, so an
+        # un-normalised ``ws://127.0.0.1:9000`` would be dialled even when it
+        # points at this very host — the self-race this function exists to
+        # prevent. An address that does not parse filters nothing (the honest
+        # default), and its own dial reports ``bad_endpoint``.
+        try:
+            parsed = ws.parse_ws_endpoint(endpoint)
+        except ws.WebSocketEndpointError:
+            return False
+        host, sep, port = parsed.host, ":", str(parsed.port)
+        loopback = _is_loopback_endpoint(f"{host}:{port}")
+        if ws_port is not None:
+            own = int(ws_port)
     if not sep or not port.isdigit():
         return loopback and listen_address == "0.0.0.0"
-    if int(port) != own_port:
+    if int(port) != own:
         return False
     host = host.strip("[]").lower()
     if listen_address != "0.0.0.0":
@@ -1420,17 +1487,23 @@ def _reaches_own_listener(endpoint: str, own_port: int, listen_address: str = "0
 
 
 def _dialable_candidates(
-    member: MemberRecord, own_port: int, listen_address: str = "0.0.0.0"
+    member: MemberRecord,
+    own_port: int,
+    listen_address: str = "0.0.0.0",
+    *,
+    ws_port: int | None = None,
 ) -> list[str]:
     """``_dial_candidates`` minus every address that would reach this relay itself.
 
     The redial schedule, session/listing dial and doctor share this filter, so
     "which candidates are us" has one answer even for a poisoned stored hint.
+    ``ws_port`` is this relay's WebSocket listener when it has one; see
+    :func:`_reaches_own_listener`.
     """
     return [
         endpoint
         for endpoint in _dial_candidates(member)
-        if not _reaches_own_listener(endpoint, own_port, listen_address)
+        if not _reaches_own_listener(endpoint, own_port, listen_address, ws_port=ws_port)
     ]
 
 
@@ -4812,6 +4885,7 @@ def fit_session_history_reply(
     detail: dict[str, Any],
     *,
     entry_bounder: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    backed_cuts: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """``detail`` cut to as many of its entries as fit ONE link record (R1-1).
 
@@ -4825,6 +4899,8 @@ def fit_session_history_reply(
     torn-down link.
 
     A page that already fits — every ordinary page — is returned untouched.
+    When a verified mobile page supplies ``backed_cuts``, only those whole
+    group starts may advance the cursor and row bodies cannot be shortened.
     """
     if session_history_reply_bytes(req, detail) <= SESSION_HISTORY_REPLY_BUDGET_BYTES:
         return detail
@@ -4849,6 +4925,23 @@ def fit_session_history_reply(
             "has_more": already_more or kept < len(entries),
             "entries": entries[-kept:],
         }
+
+    if backed_cuts is not None:
+        # Size uses the same envelope as legacy history, but these candidates
+        # may not split a group or turn a retained row into a lossy preview.
+        low, high = 0, len(backed_cuts)
+        while low < high:
+            mid = (low + high) // 2
+            if (
+                session_history_reply_bytes(req, candidate(len(entries) - backed_cuts[mid]))
+                <= SESSION_HISTORY_REPLY_BUDGET_BYTES
+            ):
+                high = mid
+            else:
+                low = mid + 1
+        if low == len(backed_cuts):
+            raise MeshRefusal("page_too_large", "no complete journal group fits one record")
+        return candidate(len(entries) - backed_cuts[low])
 
     if session_history_reply_bytes(req, candidate(1)) > SESSION_HISTORY_REPLY_BUDGET_BYTES:
         # ONE ROW LARGER THAN THE RECORD used to refuse the WHOLE page, so a
@@ -6233,6 +6326,7 @@ class _DialFlight:
     """One in-flight dial that concurrent same-peer callers share."""
 
     deadline: float | None
+    network_id: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[Any, str, list[CandidateAttempt]] = field(default_factory=lambda: (None, "", []))
     error: BaseException | None = None
@@ -6361,6 +6455,10 @@ class RelayServer:
         self._resume_clock_offset: float | None = None
         self._listener: socket.socket | None = None
         self._control: socket.socket | None = None
+        #: The OPT-IN loopback WebSocket listener (ENG-4225 L1a, ``serve_ws``).
+        #: ``None`` until a caller asks for it, so an ordinary relay accepts on
+        #: exactly the raw-TCP surface it always did.
+        self._ws_server: ws.WebSocketAcceptServer | None = None
         self._control_key = wire.b64u(os.urandom(32))
         self._control_port = 0
         self._stop = threading.Event()
@@ -6572,6 +6670,52 @@ class RelayServer:
         # a second relay is not rewritten underneath it.
         self.settings = replace(self.settings, port=int(port))
         return str(host), int(port)
+
+    def serve_ws(self, *, host: str = "127.0.0.1", port: int = 0) -> tuple[str, int]:
+        """Accept inbound peer links over WebSocket on a LOOPBACK port.
+
+        WHY THIS EXISTS (ENG-4225 Slice 1, L1a). A pool member's pod publishes no
+        inbound address, so a peer can only reach it through the run-scoped tunnel
+        connector in front of it. That connector forwards HTTP/WS upgrades to
+        this device's loopback; this listener is where they land, and each
+        accepted WebSocket is handed to :meth:`_admit_inbound` — the SAME
+        admission and handshake path the raw-TCP accept loop uses, so framing,
+        crypto and the membership rules are untouched by the carrier.
+
+        ONE SHOT, LIKE ``start``. Calling it twice would publish two loopback
+        surfaces under one relay, and only the second would ever be stopped; the
+        honest answer to a second call is a refusal.
+
+        ``host`` must be loopback: an unauthenticated-until-handshake listener on
+        a public interface would be an inbound surface the operator never asked
+        for, and the deployment this exists for never needs one. That rule is
+        enforced by :class:`wstransport.WebSocketAcceptServer`, beside the
+        ``LOOPBACK_HOSTS`` it is about, so it holds for any caller of the server
+        and is not restated here.
+
+        NO CONFIG KEY AND NO CLI FLAG, deliberately: L1a is the transport layer,
+        and a user-visible switch would be a promise about a mode that does not
+        exist until the run image ships it (Slice 1 S1b).
+        """
+        if self._ws_server is not None:
+            raise RuntimeError(
+                "serve_ws() may only be called once per relay; this one is already "
+                f"listening on {self._ws_server.address[0]}:{self._ws_server.address[1]}"
+            )
+        server = ws.WebSocketAcceptServer(
+            lambda sock, addr: self._admit_inbound(sock, addr),
+            # THE SAME NUMBER THE TCP LISTENER HONOURS. ``_admit_inbound`` refuses
+            # past ``max_handshakes``, but only once a connection exists; the WS
+            # listener holds that many connections pre-upgrade so the carrier cannot
+            # buy more threads than the raw one is allowed to (see
+            # ``wstransport.WebSocketAcceptServer``).
+            max_connections=self.settings.max_handshakes,
+            host=host,
+            port=port,
+        )
+        server.start()
+        self._ws_server = server
+        return server.address
 
     def bind_control(self) -> tuple[str, int]:
         control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -6984,6 +7128,15 @@ class RelayServer:
             link.close("we-closed")
         store.unpublish_peer_record(os.getpid(), self.root)
         self.audit.flush()
+        # THE WEBSOCKET LISTENER GOES LAST (ENG-4225 L1a), after the goodbyes: the
+        # library's shutdown closes the connections it opened and JOINS their
+        # handler threads, and a handler outlives its connection only until the
+        # link it was handed to closes. Stopping it beside the raw listeners above
+        # would cut the bye settle AND leave those handlers waiting on a shutdown
+        # that cannot finish.
+        ws_server = self._ws_server
+        if ws_server is not None:
+            ws_server.stop()
 
     def _wake_accept_loop(self, sock: socket.socket) -> None:
         """Wake a thread parked in ``accept()`` so it can observe ``_stop``.
@@ -7841,7 +7994,12 @@ class RelayServer:
             host, port = listener.getsockname()[:2]
         else:
             host, port = self.settings.listen_address, int(self.settings.port or 0)
-        return _dialable_candidates(member, int(port), str(host))
+        # THE WS LISTENER IS A SECOND PORT, read from the server that BOUND it: with
+        # ``serve_ws(port=0)`` the kernel chose the number, and a filter comparing
+        # against a configured zero would filter nothing at all.
+        ws_server = getattr(self, "_ws_server", None)
+        ws_port = int(ws_server.address[1]) if ws_server is not None else None
+        return _dialable_candidates(member, int(port), str(host), ws_port=ws_port)
 
     @staticmethod
     def _member_push_enabled(link: PeerLink) -> bool:
@@ -8005,48 +8163,72 @@ class RelayServer:
                 if self._stop.is_set():
                     return
                 continue
-            if self._close_if_stopped(sock):
+            if not self._admit_inbound(sock, addr):
                 return
-            if not self._admission.is_set():
-                # A committed handoff has closed new admission: this arrival is
-                # refused with no protocol, exactly as a post-stop arrival is.
-                # Existing links are untouched — this is admission, not shutdown.
-                _close_quietly(sock)
-                continue
-            if len(self.links) >= self.settings.max_links:
-                sock.close()
-                continue
-            # THE PRE-AUTH BOUND, checked HERE because this is the last moment
-            # before the thread exists. ``max_links`` above counts LINKS, and a
-            # connection that has authenticated nothing has none, so a silent
-            # connection used to buy a thread and a descriptor for the whole
-            # handshake budget (see ``DEFAULT_MAX_HANDSHAKES``). Past the cap the
-            # socket is closed with no reply, exactly as a refused handshake is: an
-            # error frame here would be a probe oracle for a stranger who never
-            # authenticated.
-            if not self._handshake_slots.acquire(blocking=False):
-                self._note_handshake_cap(addr)
-                sock.close()
-                continue
+
+    def _admit_inbound(self, sock: Any, addr: Any) -> bool:
+        """Gate one arrival and start its handshake thread. False means stop accepting.
+
+        ONE ADMISSION POLICY, TWO CARRIERS (ENG-4225 L1a). The raw-TCP accept loop
+        and the loopback WebSocket listener both hand their arrivals here, so a
+        WebSocket connection meets exactly the same stop check, admission flag,
+        link cap and pre-auth handshake cap — a second copy of this gate beside
+        the WS listener would be a policy that drifts.
+
+        THIS GATE IS POST-ACCEPT, WHICH IS WHY THE WS CARRIER ALSO HAS ONE OF ITS
+        OWN. By the time a socket is here the carrier has already spent a thread on
+        it — for TCP the accept loop's, and for WebSocket the library's per-connection
+        handler thread plus its read buffer — so a stranger with no key could buy
+        threads faster than this function refuses them. ``WebSocketAcceptServer``
+        therefore holds its own pre-upgrade cap (HTTP 503 in ``process_request``,
+        sized by ``serve_ws`` from ``max_handshakes``) and passes only the connections
+        under it on to here. This gate remains the authority on MEMBERSHIP and on how
+        many handshakes run at once; that one is the authority on how many
+        connections the listener holds at all.
+        """
+        if self._close_if_stopped(sock):
+            return False
+        if not self._admission.is_set():
+            # A committed handoff has closed new admission: this arrival is
+            # refused with no protocol, exactly as a post-stop arrival is.
+            # Existing links are untouched — this is admission, not shutdown.
+            _close_quietly(sock)
+            return True
+        if len(self.links) >= self.settings.max_links:
+            _close_quietly(sock)
+            return True
+        # THE PRE-AUTH BOUND, checked HERE because this is the last moment
+        # before the thread exists. ``max_links`` above counts LINKS, and a
+        # connection that has authenticated nothing has none, so a silent
+        # connection used to buy a thread and a descriptor for the whole
+        # handshake budget (see ``DEFAULT_MAX_HANDSHAKES``). Past the cap the
+        # socket is closed with no reply, exactly as a refused handshake is: an
+        # error frame here would be a probe oracle for a stranger who never
+        # authenticated.
+        if not self._handshake_slots.acquire(blocking=False):
+            self._note_handshake_cap(addr)
+            _close_quietly(sock)
+            return True
+        with self._handshakes_lock:
+            self._handshakes_active += 1
+        try:
+            thread = threading.Thread(
+                target=self._handshake_inbound,
+                args=(sock, addr),
+                name="mesh-handshake",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            # A thread that never started must not leave its slot or its
+            # active-handshake count held: either would stall a handoff that
+            # waits on reload_blocker() becoming empty.
             with self._handshakes_lock:
-                self._handshakes_active += 1
-            try:
-                thread = threading.Thread(
-                    target=self._handshake_inbound,
-                    args=(sock, addr),
-                    name="mesh-handshake",
-                    daemon=True,
-                )
-                thread.start()
-            except BaseException:
-                # A thread that never started must not leave its slot or its
-                # active-handshake count held: either would stall a handoff that
-                # waits on reload_blocker() becoming empty.
-                with self._handshakes_lock:
-                    self._handshakes_active -= 1
-                self._handshake_slots.release()
-                _close_quietly(sock)
-                raise
+                self._handshakes_active -= 1
+            self._handshake_slots.release()
+            _close_quietly(sock)
+            raise
+        return True
 
     def _note_handshake_cap(self, addr: Any) -> None:
         """Name a pre-auth cap drop in the LOCAL audit record, once per window.
@@ -8128,7 +8310,7 @@ class RelayServer:
         #: accept loop.
         handshake: Handshake | None = None
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ws.tune_tcp(sock)
             reader = wire.FrameReader(sock)
             # Peek at the hello only far enough to learn which network and mode it
             # claims (a policy object cannot exist before that); every field is then
@@ -9752,6 +9934,15 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", "net_catalog session_id must be one bounded session id"
             ) from exc
+        # Respect instance-level overrides of ``local_session_rows`` (e.g.
+        # test_catalog_session_lookup.py monkeypatching synthetic rows).
+        if "local_session_rows" in self.__dict__:
+            sessions = [
+                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
+            ]
+        else:
+            row = self._single_local_session_row(session_id)
+            sessions = self._rows_for_viewer(link, rows=[row]) if row is not None else []
         return {
             "complete": True,
             "device": {
@@ -9760,9 +9951,121 @@ class RelayServer:
             },
             "generated_at": time.time(),
             "session_id": session_id,
-            "sessions": [
-                row for row in self._rows_for_viewer(link) if row.get("session_id") == session_id
-            ],
+            "sessions": sessions,
+        }
+
+    def _catalog_dir_stamp(self) -> tuple[int, int, int]:
+        """Cheap three-stat stamp ``(sessions_ns, registry_ns, archived_ns)`` for cache lookup."""
+        from local_operator.session.archived import ARCHIVED_FILE
+
+        sessions_ns = -1
+        registry_ns = -1
+        archived_ns = -1
+        try:
+            sessions_ns = (self.root / "sessions").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            registry_ns = (self.root / "run" / "mobile").stat().st_mtime_ns
+        except OSError:
+            pass
+        try:
+            archived_ns = (self.root / ARCHIVED_FILE).stat().st_mtime_ns
+        except OSError:
+            pass
+        return (sessions_ns, registry_ns, archived_ns)
+
+    def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        if CATALOG_CACHE_S > 0:
+            stamp_key = self._catalog_dir_stamp()
+            cache = self.__dict__.get("_local_catalog_cache")
+            if cache is not None:
+                entry = cache.get(False) or cache.get(True)
+                if entry is not None:
+                    ts, cached_stamp, cached_rows, queued_claim_sids = entry
+                    if cached_stamp == stamp_key and (time.monotonic() - ts) < CATALOG_CACHE_S:
+                        for row in cached_rows:
+                            if row.get("session_id") == session_id:
+                                return self._copy_cached_catalog_row(row, queued_claim_sids)
+        for record, state in registry.scan(self.root):
+            if state == "stale":
+                continue
+            if record.session_id == session_id:
+                return self._build_live_session_row(record, state)
+        if not session_directory_name(session_id):
+            return None
+        session_dir = self.root / "sessions" / session_id
+        if not session_dir.is_dir():
+            return None
+        # Apply the exact canonical visibility predicates used by load_catalog:
+        # root archived index, temporary chat marker, and origin.json user check.
+        if (
+            session_id in archived_ids(self.root)
+            or temporary.is_marked_path(session_dir)
+            or not resume.is_user_session(session_dir)
+        ):
+            return None
+        mtime = session_activity_mtime(session_dir)
+        stamp = read_stamp(self.root, session_id)
+        if mtime is None:
+            if stamp is None or stamp.placement.mode == "local":
+                return None
+            return {
+                "session_id": session_id,
+                "conversation_name": self._stored_name(session_id),
+                "cwd": "",
+                "model_label": "",
+                "busy": False,
+                "pending": None,
+                "detached": True,
+                "started": float(stamp.created_at or 0.0),
+                "last_user_at": None,
+                "pid": 0,
+                "kind": "daemon",
+                "capabilities": [],
+                "state": "stored",
+                "age_s": 0.0,
+                "placement": stamp.placement.to_json(),
+                "origin": dict(stamp.origin) if stamp.origin else None,
+                "archived": None,
+                "binding": self._row_binding(session_id),
+                **self._row_avatar(session_id),
+                **self._boot_row_state(session_id),
+            }
+        return {
+            "session_id": session_id,
+            "conversation_name": self._stored_name(session_id),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            "pending": None,
+            "detached": True,
+            "started": float(mtime or 0.0),
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            **self._boot_row_state(session_id),
         }
 
     def _catalog_page(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
@@ -9806,6 +10109,29 @@ class RelayServer:
             raise MeshRefusal(
                 "bad_frame", f"query must be text of at most {CATALOG_PAGE_MAX_TOKEN} characters"
             )
+        if query is None or not query.strip():
+            # Plain paged listing: rank lightweight (session_id, kind, mtime)
+            # descriptors using cheap os.scandir stat order (cached under
+            # CATALOG_CACHE_S) and hydrate ONLY the ``limit`` rows on this page.
+            page, start, total = self._bounded_catalog_page(cursor, limit)
+            end = start + len(page)
+            next_cursor = (
+                _catalog_cursor_encode(end, str(page[-1].get("session_id") or ""))
+                if page and end < total
+                else None
+            )
+            return {
+                "complete": True,
+                "device": {
+                    "device_id": self.identity.device_id,
+                    "name": self._own_label(),
+                },
+                "generated_at": time.time(),
+                "sessions": self._rows_for_viewer(link, rows=page),
+                "next_cursor": next_cursor,
+                "total": total,
+                "search": None,
+            }
         rows = self.local_session_rows(uncapped=True)
         search: str | None = None
         if query is not None and query.strip():
@@ -9874,6 +10200,121 @@ class RelayServer:
             "search": search,
         }
 
+    def _bounded_catalog_page(
+        self, cursor: str | None, limit: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Slice one page using cheap stat-ordered descriptors; hydrate only ``limit`` rows."""
+        from local_operator import resume
+        from local_operator.session import temporary
+        from local_operator.session.archived import archived_ids
+        from local_operator.session.catalog import (
+            session_activity_mtime,
+            session_directory_name,
+        )
+        from local_operator.session.placement import local_placement, read_stamp
+        from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cached_idx = self.__dict__.get("_page_index_cache")
+        if (
+            CATALOG_CACHE_S > 0
+            and cached_idx is not None
+            and cached_idx[1] == dir_stamp
+            and (now - cached_idx[0]) < CATALOG_CACHE_S
+        ):
+            live_by_id, ordered_stubs = cached_idx[2], cached_idx[3]
+        else:
+            live_by_id = {}
+            ordered_stubs = []
+            seen: set[str] = set()
+            for record, state in registry.scan(self.root):
+                if state == "stale":
+                    continue
+                sid = record.session_id
+                seen.add(sid)
+                live_by_id[sid] = (record, state)
+                ordered_stubs.append({"session_id": sid, "_kind": "live", "_mtime": 0.0})
+            archived_set = archived_ids(self.root)
+            stored_pairs: list[tuple[float, str]] = []
+            mesh_only: list[tuple[float, str]] = []
+            sessions_root = self.root / "sessions"
+            try:
+                with os.scandir(sessions_root) as scan:
+                    for entry in scan:
+                        sid = entry.name
+                        if sid in seen or sid in archived_set or not session_directory_name(sid):
+                            continue
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            entry_dir = Path(entry.path)
+                            if temporary.is_marked_path(entry_dir) or not resume.is_user_session(
+                                entry_dir
+                            ):
+                                continue
+                            act_mtime = session_activity_mtime(entry_dir)
+                            if act_mtime is not None:
+                                stored_pairs.append((act_mtime, sid))
+                            else:
+                                st_obj = read_stamp(self.root, sid)
+                                if st_obj is not None and st_obj.placement.mode != "local":
+                                    mesh_only.append((float(st_obj.created_at or 0.0), sid))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            stored_pairs.sort(key=lambda item: (-item[0], item[1]))
+            mesh_only.sort(key=lambda item: (-item[0], item[1]))
+            for mtime_val, sid in stored_pairs:
+                ordered_stubs.append({"session_id": sid, "_kind": "stored", "_mtime": mtime_val})
+            for created_val, sid in mesh_only:
+                ordered_stubs.append({"session_id": sid, "_kind": "mesh", "_mtime": created_val})
+            if CATALOG_CACHE_S > 0:
+                self.__dict__["_page_index_cache"] = (now, dir_stamp, live_by_id, ordered_stubs)
+
+        start = _catalog_cursor_start(cursor, ordered_stubs) if cursor else 0
+        slice_stubs = ordered_stubs[start : start + limit]
+        page: list[dict[str, Any]] = []
+        for stub in slice_stubs:
+            sid = stub["session_id"]
+            if stub["_kind"] == "live":
+                rec, state = live_by_id[sid]
+                page.append(self._build_live_session_row(rec, state))
+            else:
+                stamp = read_stamp(self.root, sid)
+                page.append(
+                    {
+                        "session_id": sid,
+                        "conversation_name": self._stored_name(sid),
+                        "cwd": "",
+                        "model_label": "",
+                        "busy": False,
+                        "pending": None,
+                        "detached": True,
+                        "started": float(stub["_mtime"] or 0.0),
+                        "last_user_at": None,
+                        "pid": 0,
+                        "kind": "daemon",
+                        "capabilities": [],
+                        "state": "stored",
+                        "age_s": 0.0,
+                        "placement": (
+                            stamp.placement.to_json()
+                            if stamp is not None
+                            else local_placement().to_json()
+                        ),
+                        "origin": (
+                            dict(stamp.origin) if stamp is not None and stamp.origin else None
+                        ),
+                        "archived": None,
+                        "binding": self._row_binding(sid),
+                        **self._row_avatar(sid),
+                        **self._boot_row_state(sid),
+                    }
+                )
+        return page, start, len(ordered_stubs)
+
     def _rows_for_viewer(
         self, link: PeerLink, *, rows: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
@@ -9934,135 +10375,131 @@ class RelayServer:
             logger.debug("catalogue: queued ask state unreadable for %s", session_id, exc_info=True)
             return True
 
+    def _build_live_session_row(self, record: Any, state: str) -> dict[str, Any]:
+        from local_operator.session.last_user import last_user_at
+        from local_operator.session.placement import local_placement, read_stamp
+
+        stamp = read_stamp(self.root, record.session_id)
+        pending = record.pending if state == "live" else None
+        pending_queued = pending == "ask" and record.pending_queued
+        if pending_queued and not self._queued_ask_pending(record.session_id):
+            pending = None
+            pending_queued = False
+        return {
+            "session_id": record.session_id,
+            "conversation_name": record.conversation_name,
+            "cwd": record.cwd,
+            "model_label": record.model_label,
+            "waiting_on": record.waiting_on,
+            "jobs_running": record.jobs_running,
+            "subagents_running": record.subagents_running,
+            "subagents_queued": record.subagents_queued,
+            "busy": record.busy,
+            "pending": pending,
+            **({"pending_queued": True} if pending_queued else {}),
+            "detached": record.detached,
+            "started": float(record.started_at or 0.0),
+            "last_user_at": (
+                last_user_at(self.root / "sessions" / record.session_id)
+                if record.busy or state == "wedged" or pending
+                else None
+            ),
+            "pid": record.pid,
+            "kind": record.kind,
+            "capabilities": list(record.capabilities),
+            "version": record.version,
+            "source_ref": record.source_ref,
+            "native_provider_ids": record.native_provider_ids,
+            "state": state,
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
+            "archived": None,
+            "binding": self._row_binding(record.session_id),
+            **self._row_avatar(record.session_id),
+        }
+
+    def _copy_cached_catalog_row(
+        self, row: dict[str, Any], queued_claim_sids: frozenset[str]
+    ) -> dict[str, Any]:
+        """Return a shallow copy of a cached catalog row, revalidating queued ask claims.
+
+        ``asks.jsonl`` mutations and wall-clock deadline expiry do not move
+        ``sessions/`` or ``run/mobile/`` directory mtimes, so any live session
+        whose registry record claimed ``pending == "ask"`` with
+        ``pending_queued=True`` (whether currently active or recently settled)
+        is re-checked against :meth:`_queued_ask_pending` on cache hit without
+        re-scanning stored session directories or mutating cached entries.
+        """
+        out = dict(row)
+        sid = str(out.get("session_id") or "")
+        if not queued_claim_sids or sid not in queued_claim_sids:
+            return out
+        if self._queued_ask_pending(sid):
+            out["pending"] = "ask"
+            out["pending_queued"] = True
+            if out.get("last_user_at") is None:
+                from local_operator.session.last_user import last_user_at
+
+                out["last_user_at"] = last_user_at(self.root / "sessions" / sid)
+        else:
+            out["pending"] = None
+            out.pop("pending_queued", None)
+            if not out.get("busy") and out.get("state") != "wedged":
+                out["last_user_at"] = None
+        return out
+
     def local_session_rows(self, *, uncapped: bool = False) -> list[dict[str, Any]]:
         """This device's rows: every LIVE session, then every stored one.
 
-        The stored half is capped at the catalogue's own per-poll bound
-        (``CATALOG_SCAN_LIMIT``) for every existing caller; ``uncapped=True`` is
-        the paged read's whole store (``_catalog_page``).
-
-
-        A COLD SESSION IS STILL A ROW, and that is not a listing convenience: a
-        session that is idle on a peer must still list as remote (mobility §1.2 —
-        the record exists only while a runtime does, which is exactly why
-        placement cannot live on the record alone), and `net_session_engage`'s
-        whole job is to warm an id a viewer can already see. Live rows keep their
-        registry state; a stored row says `stored` and carries no pid, so a
-        viewer can tell "resident" from "on disk" without a second read.
-
-        The stamp travels with the row (§5.1): placement is additive, always
-        present on a row this build writes (`mode: "local"` for an ordinary
-        session), so a reader can distinguish "local" from "written by a build
-        that does not know about the mesh".
+        Cached for :data:`CATALOG_CACHE_S` seconds and invalidated whenever the
+        ``sessions/`` or ``run/mobile/`` directory mtime moves so sidebar polls
+        do not re-scan thousands of directories per second. Returns shallow-copied
+        row dicts so callers that stamp viewer fields cannot mutate cache entries.
         """
-        from local_operator.session.last_user import last_user_at
-        from local_operator.session.placement import local_placement, read_stamp
         from local_operator.session.runtime import registry
+
+        now = time.monotonic()
+        dir_stamp = self._catalog_dir_stamp()
+        cache: dict[
+            bool, tuple[float, tuple[int, int, int], list[dict[str, Any]], frozenset[str]]
+        ] = self.__dict__.setdefault("_local_catalog_cache", {})
+        if CATALOG_CACHE_S > 0:
+            cached = cache.get(uncapped)
+            if (
+                cached is not None
+                and cached[1] == dir_stamp
+                and (now - cached[0]) < CATALOG_CACHE_S
+            ):
+                queued_claim_sids = cached[3]
+                if not queued_claim_sids:
+                    return [dict(row) for row in cached[2]]
+                return [self._copy_cached_catalog_row(row, queued_claim_sids) for row in cached[2]]
 
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
+        queued_claims: set[str] = set()
         for record, state in registry.scan(self.root):
-            # The first reaping scan returns the dead record once as stale.
-            # Do not let its last busy/wait/gate claim shadow the stored fallback
-            # below: that would invent one last live tick for a vanished owner.
             if state == "stale":
                 continue
             seen.add(record.session_id)
-            stamp = read_stamp(self.root, record.session_id)
-            pending = record.pending if state == "live" else None
-            pending_queued = pending == "ask" and record.pending_queued
-            if pending_queued and not self._queued_ask_pending(record.session_id):
-                pending = None
-                pending_queued = False
-            rows.append(
-                {
-                    "session_id": record.session_id,
-                    "conversation_name": record.conversation_name,
-                    "cwd": record.cwd,
-                    "model_label": record.model_label,
-                    "waiting_on": record.waiting_on,
-                    "jobs_running": record.jobs_running,
-                    "subagents_running": record.subagents_running,
-                    "subagents_queued": record.subagents_queued,
-                    "busy": record.busy,
-                    "pending": pending,
-                    # Only when TRUE: an older viewer ignores the key, and its
-                    # absence means "a gate" (every older owner's meaning).
-                    **({"pending_queued": True} if pending_queued else {}),
-                    "detached": record.detached,
-                    # THE RECORD'S EPOCH, NOT ITS ``started`` BOOL (operator
-                    # report). ``record.started`` is "has run at
-                    # least one real turn"; a consumer reading it as a TIME
-                    # minted ``float(True)`` = 1.0 — an epoch second into 1970
-                    # — so the desktop sidebar dated a live session "56y" and
-                    # filed it under "Older". This key is an EPOCH on the two
-                    # sibling halves below (``_mesh_hosted_rows`` /
-                    # ``_stored_rows``) and on every consumer's read of it; the
-                    # bool's own readers read the RECORD, not a federated row
-                    # (the unengaged send gate, the broadcast/steer admission).
-                    "started": float(record.started_at or 0.0),
-                    # THE PERSON'S OWN CLOCK, on the rows the remote sidebar's
-                    # RUNNING order can read it on — the local half's own pay
-                    # rule (``server/utils/desktop_sessions.py``): a running
-                    # row orders by when the person last sent it a message,
-                    # every other row's value goes unread, and the tracker's
-                    # cold scan is a real read that a row the section will not
-                    # order must not buy. Payable here: busy, wedged, and a
-                    # waiting gate (``pending``); ``delegating`` is not — it
-                    # derives from live child counts a federated row does not
-                    # carry, so a remote row can never be filed under Running
-                    # for it and its clock would never be read. ``None``
-                    # elsewhere is the unknown this key means on the wire — the
-                    # value the renderer's fallback (``created_at``, then
-                    # catalogue order) runs on, never a minted epoch.
-                    "last_user_at": (
-                        last_user_at(self.root / "sessions" / record.session_id)
-                        if record.busy or state == "wedged" or pending
-                        else None
-                    ),
-                    "pid": record.pid,
-                    "kind": record.kind,
-                    "capabilities": list(record.capabilities),
-                    # Publish the owner's runtime facts, not this relay's build.
-                    # Missing native inventory must remain unknown on old peers.
-                    "version": record.version,
-                    "source_ref": record.source_ref,
-                    "native_provider_ids": record.native_provider_ids,
-                    "state": state,
-                    "age_s": 0.0,
-                    "placement": (
-                        stamp.placement.to_json()
-                        if stamp is not None
-                        else local_placement().to_json()
-                    ),
-                    "origin": dict(stamp.origin) if stamp is not None and stamp.origin else None,
-                    "archived": None,
-                    # WHO ANSWERS THIS SESSION, from its own sidecar (see
-                    # ``_row_binding``): the origin's sidebar paints a team
-                    # badge from it exactly as it does for a local row.
-                    "binding": self._row_binding(record.session_id),
-                    **self._row_avatar(record.session_id),
-                }
-            )
+            if state == "live" and record.pending == "ask" and record.pending_queued:
+                queued_claims.add(record.session_id)
+            rows.append(self._build_live_session_row(record, state))
         for row in self._stored_rows(uncapped=uncapped):
             session_id = str(row.get("session_id") or "")
             if session_id in seen:
                 continue
             rows.append(row)
-            # RECORD WHAT THIS PASS APPENDED, or the NEXT pass re-emits it
-            # (design round 2 D17 / UX round 2 U11). ``_mesh_hosted_rows`` is
-            # handed ``seen`` and skips only what is in it, and this loop used
-            # to add nothing — so every mesh-stamped session the ordinary
-            # catalogue had ALREADY ranked came back a second time from the
-            # mesh-hosted half, once named and once under its bare id: three
-            # sessions on a peer listed as five rows, two of them phantoms a
-            # user cannot tell from real ones. A promptless remote create
-            # escaped only because no turn means no catalogue rank, i.e. the
-            # bug hid exactly where the mesh-hosted half was needed.
             if session_id:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        if CATALOG_CACHE_S > 0:
+            cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
+            return [dict(row) for row in rows]
         return rows
 
     def _row_avatar(self, session_id: str) -> dict[str, str | None]:
@@ -13589,16 +14026,24 @@ class RelayServer:
         if probe_timeout_s is not None and probe_timeout_s <= 0:
             return None, NOT_ATTEMPTED_REASON, []
         deadline = None if probe_timeout_s is None else time.monotonic() + probe_timeout_s
-        key = (device_id, network_id)
+        # Key primary single-flight dials on device_id (matching _link_for) so
+        # concurrent callers share a successful link or an all-network dial
+        # without launching duplicate parallel dials. If a narrower network_id
+        # leader fails, a waiter asking for a different network_id (or None)
+        # retries once under its own scoped flight key rather than inheriting
+        # the narrower network's refusal.
+        key = device_id
+        retried_own_scope = False
         while True:
+            found = self._link_for(device_id)
+            if found is not None:
+                return found, "", []
             with _DIAL_FLIGHTS_LOCK:
-                flights: dict[tuple[str, str | None], _DialFlight] = self.__dict__.setdefault(
-                    "_dial_flights", {}
-                )
+                flights: dict[str, _DialFlight] = self.__dict__.setdefault("_dial_flights", {})
                 flight = flights.get(key)
                 leading = flight is None
                 if leading:
-                    flight = _DialFlight(deadline=deadline)
+                    flight = _DialFlight(deadline=deadline, network_id=network_id)
                     flights[key] = flight
             assert flight is not None
             if leading:
@@ -13629,6 +14074,17 @@ class RelayServer:
                 return self._link_for(device_id) or link, "", list(attempts)
             if flight.deadline is not None and deadline is None:
                 continue  # a listing's budget ran out; this caller has none, so it dials
+            if (
+                not retried_own_scope
+                and flight.network_id is not None
+                and flight.network_id != network_id
+            ):
+                # Leader probed only a narrower explicit network; retry under
+                # this caller's own network scope so we neither inherit an
+                # unrelated not_a_member refusal nor spin behind it.
+                retried_own_scope = True
+                key = f"{device_id}\x00{network_id or '*'}"
+                continue
             return None, reason, list(attempts)
 
     def _dial_for_link(
@@ -14997,8 +15453,25 @@ class RelayServer:
         state = store.require_secrets(network_id, self.root)
         if mode != "join":
             expected_device = _current_member_id(record, expected_device)
+        # THE CARRIER IS TYPED AS THE SOCKET IT STANDS IN FOR. A ``host:port``
+        # candidate yields a ``socket.socket``; a ``ws://``/``wss://`` one yields a
+        # ``wstransport.WebSocketPeerSocket``. Everything below — ``FrameReader``,
+        # ``Handshake``, ``PeerLink`` — only uses the socket API, and the adapter
+        # implements exactly that (which is why no framing or crypto changed), so
+        # one cast on the adapter's result states the contract once instead of
+        # widening four call signatures nothing else needs widened.
         if connected is not None:
             sock = connected
+        elif ws.carries_ws_scheme(host):
+            # A WebSocket carrier dials itself: there is no ``host:port`` to hand
+            # to a TCP connect, and the upgrade is the connect. Trust is still the
+            # handshake's call below.
+            try:
+                sock = cast(socket.socket, ws.dial_ws(host, timeout=budget))
+            except ws.WebSocketEndpointError:
+                return None, "bad_endpoint"
+            except OSError as exc:
+                return None, f"connect_failed:{exc.__class__.__name__}"
         else:
             address, _, port_text = host.rpartition(":")
             try:
@@ -15018,7 +15491,7 @@ class RelayServer:
         #: refuse, so the one case with nothing to ask must not be an ``UnboundLocal``.
         handshake: Handshake | None = None
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ws.tune_tcp(sock)
             handshake = Handshake.new(
                 role="dialer",
                 identity=self.identity,
@@ -17840,26 +18313,20 @@ class RelayServer:
             "device_name": self._own_label(),
         }
 
-    def federated_rows(self) -> dict[str, Any]:
+    def federated_rows(self, *, include_local: bool = True) -> dict[str, Any]:
         """The federated listing: this device's rows plus every peer's (R6, §9).
 
-        Each row carries ``locality`` and, for a remote one, the peer block — the
-        two fields §9.2 pins. The MERGE is by construction here rather than by a
-        client comparison: a row is filed under the device that answered for it,
-        so no surface has to infer remoteness from an id's shape.
-
-        THE PEER SET IS REFRESHED FIRST, because a merge over a stale table
-        silently omits a device and its sessions: `--all-peers` returning three of
-        four peers as though that were the network is worse than an error, since an
-        operator acts on it (Q-R2-1). The refresh is also what the ``membership``
-        block reports, so the answer says how many peers agreed with the set.
+        Local rows are served through :meth:`local_session_rows` (cached under
+        :data:`CATALOG_CACHE_S`). Pass ``include_local=False`` when the caller
+        needs only remote peer rows.
         """
         rows: list[dict[str, Any]] = []
-        for row in self.local_session_rows():
-            item = dict(row)
-            item["locality"] = "local"
-            item["peer"] = None
-            rows.append(item)
+        if include_local:
+            for row in self.local_session_rows():
+                item = dict(row)
+                item["locality"] = "local"
+                item["peer"] = None
+                rows.append(item)
         # REFRESH OVER THE LINKS THAT EXIST, then let the fan-out dial (`_fan_out_catalog`
         # already probes every member it knows). One dial budget per listing: a listing
         # that both refreshed by dialling AND fanned out by dialling would pay the

@@ -37,7 +37,7 @@ function settledTurn(prefix = "t") {
 }
 
 describe("condensed transcript rendering", () => {
-	it("condenses a settled turn on first paint and restores every row on expand", () => {
+	it("condenses a settled turn on first paint and restores every flat row on one tap with zero nested folds", () => {
 		const rows = settledTurn();
 		const view = render(<Transcript pid="s" entries={rows} />);
 		/* The prompt keeps ALL its text while the turn is condensed, instead of
@@ -50,50 +50,65 @@ describe("condensed transcript rendering", () => {
 		expect(screen.queryByText("run t-1")).toBeNull();
 		expect(screen.getByText("The answer")).toBeTruthy();
 		expect(view.container.querySelectorAll("[data-condense-header]").length).toBe(1);
+		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
 		expect(getHistory).not.toHaveBeenCalled();
 
+		// Single-tier: ONE click expands all tool rows directly inside the quiet rail.
 		fireEvent.click(view.container.querySelector("[data-condense-header]")!);
 		expect(view.container.querySelector<HTMLElement>("[data-user-text]")!.style.overflow).toBe("");
-		fireEvent.click(view.container.querySelector("[data-condense-fold] button")!);
+		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
+		expect(view.container.querySelector("[data-tool-group-rail]")).not.toBeNull();
 		expect(screen.getByText("run t-1")).toBeTruthy();
 		expect(screen.getByText("run t-2")).toBeTruthy();
 		expect(screen.getByText("run t-3")).toBeTruthy();
 		expect(getHistory).not.toHaveBeenCalled();
 	});
 
-	it("keeps the active turn uncondensed and does not un-condense the watched turn on a live dip", () => {
-		const rows = settledTurn();
-		const view = render(<Transcript pid="s" entries={rows} streaming />);
-		expect(view.container.querySelector("[data-condensed-turn]")).toBeNull();
-		fireEvent.click(view.container.querySelector("[data-condense-fold] button")!);
-		expect(screen.getByText("run t-1")).toBeTruthy();
-		view.rerender(<Transcript pid="s" entries={rows} />);
-		expect(view.container.querySelector("[data-condensed-turn]")).not.toBeNull();
-		view.rerender(<Transcript pid="s" entries={rows} streaming />);
-		expect(view.container.querySelector("[data-condensed-turn]")).not.toBeNull();
+	it("condenses tool #1 immediately while streaming and never flip-flops across settle", () => {
+		const runningRows = [
+			entry("u", "user", "Check build"),
+			tool("t-1", { tool_state: "running", intent: "Checking build status", elapsed_s: 0 }),
+		];
+		const view = render(<Transcript pid="s" entries={runningRows} streaming />);
+		const activeBar = view.container.querySelector("[data-condensed-turn]");
+		expect(activeBar).not.toBeNull();
+		expect(activeBar?.getAttribute("data-tool-group-active")).toBe("true");
+		expect(activeBar?.textContent).toContain("Checking build status");
+		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
+		expect(screen.queryByText("run t-1")).toBeNull();
+
+		// Settling transitions the same tool-group bar cleanly to past tense without uncondensing.
+		const settledRows = [
+			entry("u", "user", "Check build"),
+			tool("t-1", { tool_state: "done", intent: "Checking build status", elapsed_s: 6 }),
+			entry("a", "assistant", "Build is green."),
+		];
+		view.rerender(<Transcript pid="s" entries={settledRows} streaming={false} />);
+		const settledBar = view.container.querySelector("[data-condensed-turn]");
+		expect(settledBar).not.toBeNull();
+		expect(settledBar?.getAttribute("data-tool-group-active")).toBeNull();
+		expect(settledBar?.textContent).toContain("Worked for 6s");
+		expect(settledBar?.textContent).not.toContain("Checking build status");
 	});
 
-	it("names a failed call in a collapsed tool group's accessible state", () => {
-		render(<Transcript pid="s" entries={[
-			tool("a"), tool("b", { tool_state: "failed", error: "exit 1" }), tool("c"),
-		]} streaming />);
-		const group = document.querySelector("[data-condense-fold]");
-		expect(group).not.toBeNull();
-		expect(group?.textContent).toContain("Includes a failed action");
-		expect(group?.querySelector("[data-failed-count]")?.textContent).toBe("1");
-		expect(group?.querySelector(".text-danger")?.textContent).toBe("✗");
-		fireEvent.click(group!.querySelector("button")!);
+	it("shows zero failure badges on collapsed tool-group headers and surfaces failed rows on expand", () => {
+		const view = render(<Transcript pid="s" entries={[
+			entry("u", "user", "Run suite"),
+			tool("a", { intent: "Running tests", elapsed_s: 2 }),
+			tool("b", { tool_state: "failed", error: "exit 1", intent: "Running tests", elapsed_s: 3 }),
+			tool("c", { intent: "Checking results", elapsed_s: 1 }),
+			entry("answer", "assistant", "Found a failing test."),
+		]} />);
+		const bar = view.container.querySelector("[data-condensed-turn]");
+		expect(bar).not.toBeNull();
+		// Operator ruling: zero failure tallies, zero status glyphs on collapsed header.
+		expect(bar?.querySelector("[data-failed-count]")).toBeNull();
+		expect(bar?.textContent).not.toContain("✗");
+		expect(bar?.textContent).not.toContain("Includes a failed action");
+		// Expanding reveals the failed tool row clearly inside the flat rail.
+		fireEvent.click(bar!.querySelector("[data-condense-header]")!);
 		fireEvent.click(screen.getByText("run b").closest("button")!);
 		expect(screen.getByText("exit 1")).toBeTruthy();
-	});
-
-	it("includes failure in a collapsed turn's accessible name", () => {
-		render(<Transcript pid="failed-turn" entries={[
-			entry("u", "user", "Question"), tool("a"),
-			tool("b", { tool_state: "failed", error: "exit 1" }), tool("c"),
-			entry("answer", "assistant", "Answer"),
-		]} />);
-		expect(screen.getByRole("button", { name: /Includes a failed action/ })).toBeTruthy();
 	});
 
 	it("retains corrected row coordinates on the render after a disclosure click", () => {

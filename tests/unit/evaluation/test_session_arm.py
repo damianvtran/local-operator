@@ -7720,6 +7720,154 @@ async def test_a_queued_command_cut_by_the_mcp_client_is_never_dispatched(
         await bridge.stop()
 
 
+@pytest.mark.asyncio
+async def test_arm_completion_verifier_cancellation_skips_finalize_and_drains_mid_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Major #1 (session_arm): cancelling ``verify()`` during verification
+    skips ``finalize_round()`` so teardown never starts a fresh guest RPC, and
+    cancelling mid-``finalize_round()`` still drains the shielded sweep RPC
+    before propagating."""
+    import local_operator.evaluation.completion_verifier as cv
+    from local_operator.evaluation.completion_verifier import (
+        SANDBOX_PROBE,
+        CompletionVerifierConfig,
+    )
+    from local_operator.evaluation.session_arm import _arm_completion_verifier
+    from local_operator.harness.verifier import VerifierVerdict
+
+    # Part A: cancellation during verify_completion skips finalize_round().
+    ran_a: list[str] = []
+    entered_verify = asyncio.Event()
+
+    async def run_command_a(command: str, timeout_s: float) -> Any:
+        ran_a.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000300\n", stdout_bytes=11)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    class _CancelMidVerifySession:
+        async def verify_completion(self, **kwargs: Any) -> Any:
+            [tool] = kwargs["host_tools"]
+            await tool.execute("c1", {"command": "cat check"}, None, None, ToolContext())
+            entered_verify.set()
+            await asyncio.Event().wait()
+
+    done_payload = {"actions": [{"kind": "finish", "status": "done", "reason": "done"}]}
+    written_a: list[tuple[str, dict[str, Any]]] = []
+    bridge_a = _bridge(
+        tmp_path / "a",
+        max_steps=10,
+        instruction="Verify A",
+        premature_terminal_gate=False,
+    )
+    bridge_a.run_command = run_command_a
+    _arm_completion_verifier(
+        bridge=bridge_a,
+        handle=SimpleNamespace(  # type: ignore[arg-type]
+            session=_CancelMidVerifySession(), verifier_job_ids=set()
+        ),
+        record=SimpleNamespace(  # type: ignore[arg-type]
+            write=lambda kind, payload: written_a.append((kind, payload))
+        ),
+        config=CompletionVerifierConfig(rounds=1),
+        wall_remaining=None,
+    )
+    task_a = asyncio.create_task(bridge_a.call(done_payload))
+    await asyncio.wait_for(entered_verify.wait(), timeout=5)
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    assert [c for c in ran_a if c.startswith("find ")] == []
+    assert [p for k, p in written_a if k == "verifier_audit_sweep"] == []
+
+    # Part B: cancellation mid-finalize_round still drains the shielded sweep RPC.
+    sweep_started = asyncio.Event()
+    sweep_release = asyncio.Event()
+    sweep_done = asyncio.Event()
+    sweep_cancelled = False
+
+    async def run_command_b(command: str, timeout_s: float) -> Any:
+        nonlocal sweep_cancelled
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000400\n", stdout_bytes=11)
+        if command.startswith("find "):
+            sweep_started.set()
+            try:
+                await sweep_release.wait()
+            except asyncio.CancelledError:
+                sweep_cancelled = True
+                raise
+            sweep_done.set()
+            return _command_result(stdout="", stdout_bytes=0)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    class _PassOnceSession:
+        async def verify_completion(self, **kwargs: Any) -> VerifierVerdict:
+            [tool] = kwargs["host_tools"]
+            await tool.execute("c1", {"command": "cat check"}, None, None, ToolContext())
+            return VerifierVerdict(
+                status="PASS",
+                findings="verified",
+                ended_by="verdict",
+                job_id="vjob-1",
+                transcript_dir=None,
+                requests=1,
+                commands=1,
+            )
+
+    real_drain = cv.VerifierInspector.drain
+    drains: list[tuple[int, bool, bool]] = []
+    captured_inspectors: list[cv.VerifierInspector] = []
+
+    async def observing_drain(self: cv.VerifierInspector) -> int:
+        captured_inspectors.append(self)
+        if sweep_started.is_set():
+            sweep_release.set()
+        awaited = await real_drain(self)
+        drains.append((awaited, sweep_done.is_set(), not self._inflight))
+        return awaited
+
+    monkeypatch.setattr(cv.VerifierInspector, "drain", observing_drain)
+
+    written_b: list[tuple[str, dict[str, Any]]] = []
+    bridge_b = _bridge(
+        tmp_path / "b",
+        max_steps=10,
+        instruction="Verify B",
+        premature_terminal_gate=False,
+    )
+    bridge_b.run_command = run_command_b
+    _arm_completion_verifier(
+        bridge=bridge_b,
+        handle=SimpleNamespace(  # type: ignore[arg-type]
+            session=_PassOnceSession(), verifier_job_ids=set()
+        ),
+        record=SimpleNamespace(  # type: ignore[arg-type]
+            write=lambda kind, payload: written_b.append((kind, payload))
+        ),
+        config=CompletionVerifierConfig(rounds=1),
+        wall_remaining=None,
+    )
+    task_b = asyncio.create_task(bridge_b.call(done_payload))
+    await asyncio.wait_for(sweep_started.wait(), timeout=5)
+    task_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_b
+    assert not sweep_cancelled
+    assert sweep_done.is_set()
+    # First drain ran after verify_completion (0 in-flight); second drain ran
+    # on mid-sweep cancellation and awaited the 1 shielded sweep RPC.
+    assert drains == [(0, False, True), (1, True, True)], drains
+    assert captured_inspectors and not captured_inspectors[-1]._inflight
+    assert captured_inspectors[-1]._deadline is None
+    assert captured_inspectors[-1]._round_deadline is None
+
+
 @pytest.mark.parametrize(("env_ms", "refused"), [("1000", True), ("349999", True), ("0", False)])
 def test_the_env_refusal_needs_no_provisioning(
     monkeypatch: pytest.MonkeyPatch, env_ms: str, refused: bool
@@ -7790,3 +7938,108 @@ async def test_a_refused_env_override_never_launches_the_adapter(
         if line.strip()
     ]
     assert "reset" not in kinds, kinds
+
+
+class TestObservationCaptureClaims:
+    """Screen-capture observations emitted by ``ActionBridge`` carry capture claims."""
+
+    @pytest.mark.asyncio
+    async def test_action_bridge_stamps_screen_claim_and_round_trips_to_captured_frame(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.evaluation.action_server import (
+            SERVER_NAME,
+            _to_mcp_result,
+            decode_response,
+            encode_response,
+        )
+        from local_operator.evaluation.runner.action_tool import ACTION_TOOL_NAME
+        from local_operator.evaluation.session_arm import _with_screen_capture_claims
+        from local_operator.harness.types import CapturedFrame
+        from local_operator.mcp.tool_bridge import (
+            capture_producer_scope,
+            format_mcp_result,
+        )
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        obs0 = _observation(frames=(_frame(artifacts, PNG),))
+        obs1 = _observation(
+            sequence=1,
+            text="screen B",
+            frames=(
+                _frame(artifacts, PNG),
+                _frame(artifacts, PNG).model_copy(update={"frame_id": "frame-1"}),
+            ),
+        )
+
+        async def execute(batch: Any) -> ExecuteResult:
+            del batch
+            return _result(input_observation=obs0, output_observation=obs1)
+
+        renderer = ObservationRenderer(artifact_root=artifacts)
+        bridge = ActionBridge(
+            endpoint=tmp_path / "b.sock",
+            surface=ActionSurface(),
+            render=renderer.render,
+            execute=execute,
+            max_steps=5,
+            completion_gate=True,
+        )
+        bridge.arm(obs0)
+
+        # Prompt-side initial blocks stay harness ImageContent instances without a fake scope.
+        _, prompt_images = split_prompt_content(bridge.initial_blocks)
+        assert len(prompt_images) == 1
+        assert prompt_images[0].captured_frame is None
+
+        # Normal action execution stamps distinct streams for multi-frame observations.
+        reply = await bridge.call({"actions": [{"kind": "wait", "duration_ms": 50}]})
+        wire = decode_response(encode_response(**reply))
+        mcp_res = _to_mcp_result(wire["content"], is_error=wire["is_error"])
+        scope = capture_producer_scope(SERVER_NAME, ACTION_TOOL_NAME, "sess-obs")
+        formatted = format_mcp_result(mcp_res, producer_scope=scope)
+        images = [block for block in formatted.content if isinstance(block, ImageContent)]
+        assert len(images) == 2
+        assert images[0].captured_frame == CapturedFrame(
+            stream_id="screen",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+        assert images[1].captured_frame == CapturedFrame(
+            stream_id="screen:1",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+
+        # Completion challenge re-attaching the current screen also carries a capture claim.
+        bridge.fold(TurnEndEvent())
+        challenge = await bridge.call(
+            {"actions": [{"kind": "finish", "status": "done", "reason": "done"}]}
+        )
+        assert challenge["details"]["terminal"] == "completion-challenged"
+        challenge_wire = decode_response(encode_response(**challenge))
+        challenge_images = [
+            block for block in challenge_wire["content"] if block["type"] == "image"
+        ]
+        assert len(challenge_images) == 2
+        assert challenge_images[0]["capture_claim"] == {
+            "stream_id": "screen",
+            "revision_id": obs1.observation_id,
+        }
+        assert challenge_images[1]["capture_claim"] == {
+            "stream_id": "screen:1",
+            "revision_id": obs1.observation_id,
+        }
+
+        # Overlong or empty observation IDs remain safely bounded to CapturedFrame limits.
+        bounded = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "x" * 400,
+        )
+        assert len(bounded[0]["capture_claim"]["revision_id"]) == 256
+        fallback = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "   ",
+        )
+        assert fallback[0]["capture_claim"]["revision_id"] == "unknown"

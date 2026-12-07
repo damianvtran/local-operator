@@ -207,7 +207,7 @@
         }
       ],
       "references": {
-        "remote_compute/cli.py": 36,
+        "remote_compute/cli.py": 50,
         "remote_compute/config.py": 3,
         "remote_compute/messages.py": 23,
         "remote_compute/tiers.py": 4,
@@ -268,7 +268,7 @@
         }
       ],
       "references": {
-        "harness/bridge_copy.py": 95
+        "harness/bridge_copy.py": 96
       }
     },
     "wire.notification_sound": {
@@ -659,6 +659,37 @@
       "references": {
         "settings_io.py": 10,
         "tools/builtin.py": 4
+      }
+    },
+    "wire.vpn": {
+      "reason": "VPN keep-alive settings section, row labels, help text, choice descriptions rendered in-process by settings_io._t, VPN inbox alerts rendered in-process by vpn/coordinator.py, and CLI/service validation errors rendered in-process by vpn/cli.py and vpn/install.py as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "VPN keep-alive section, row, placeholder and choice copy rendered as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/coordinator.py",
+          "symbol": "coordinator._t",
+          "note": "NeedsPerson and pre-expiry inbox alert titles and bodies rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/cli.py",
+          "symbol": "cli._t",
+          "note": "VPN enable flag validation errors rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/install.py",
+          "symbol": "install._t",
+          "note": "launchctl kickstart supervisor errors rendered in-process as plain strings"
+        }
+      ],
+      "references": {
+        "settings_io.py": 17,
+        "vpn/cli.py": 7,
+        "vpn/coordinator.py": 6,
+        "vpn/install.py": 4
       }
     }
   }

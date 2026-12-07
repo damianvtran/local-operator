@@ -170,6 +170,8 @@ def harness_chrome_prompts() -> tuple[str, ...]:
       are hidden on display but remain in the transcript and model context.
     - ``NO_PROGRESS_RECOVERY_PROMPT`` — the steer after unchanged tool calls
       repeat; persisted so replay records the harness intervention.
+    - ``UNCHANGED_BATCH_OBSERVATION`` — a model-only reminder under an active
+      output contract, after an entire successful tool batch repeated prior results.
     - ``WORDLESS_STOP_RECOVERY_PROMPT`` — the re-ask after a turn arrived with
       no text and no tool calls on a clean stop; the live run showed a notice
       instead.
@@ -218,6 +220,7 @@ def harness_chrome_prompts() -> tuple[str, ...]:
         NAMELESS_CALL_RECOVERY_PROMPT,
         NO_PROGRESS_RECOVERY_PROMPT,
         REPEATED_TOOL_ERRORS_RECOVERY_PROMPT,
+        UNCHANGED_BATCH_OBSERVATION,
         WORDLESS_STOP_RECOVERY_PROMPT,
     )
     from local_operator.session.goal_loop import LOOP_PROMPT
@@ -237,6 +240,7 @@ def harness_chrome_prompts() -> tuple[str, ...]:
         DEGENERATE_STREAM_RECOVERY_PROMPT,
         MISSING_ARGUMENTS_RECOVERY_PROMPT,
         REPEATED_TOOL_ERRORS_RECOVERY_PROMPT,
+        UNCHANGED_BATCH_OBSERVATION,
     )
 
 
@@ -1207,6 +1211,17 @@ def is_bridge_ask_question(question: Mapping[str, Any]) -> bool:
     return not is_site_question_id(question_id)
 
 
+def ask_question_privacy(
+    questions: Sequence[Mapping[str, Any]],
+) -> Literal["secret", "bridge"] | None:
+    """A private member protects the whole Ask; secret wins for receipt copy."""
+    if any(q.get("secret") for q in questions):
+        return "secret"
+    if any(is_bridge_ask_question(q) for q in questions):
+        return "bridge"
+    return None
+
+
 def ask_name(
     details: Mapping[str, Any] | None, *, secret_label: str = _SECRET_ASK_NAME
 ) -> str | None:
@@ -1241,9 +1256,10 @@ def ask_name(
     if not questions:
         return None
     further = f" +{len(questions) - 1}" if len(questions) > 1 else ""
-    if any(q.get("secret") for q in questions):
+    privacy = ask_question_privacy(questions)
+    if privacy == "secret":
         return f"{secret_label}{further}"
-    if any(is_bridge_ask_question(q) for q in questions):
+    if privacy == "bridge":
         return None
     text = _name_line(str(questions[0].get("question") or ""))
     if not text:
@@ -2453,6 +2469,9 @@ def _bridge_json_tail(content: object) -> Any:
 def _bridge_count(op: str, details: Mapping[str, Any]) -> int | None:
     """How many rows a read returned, when the result says so."""
     payload = _bridge_json_tail(details.get("content"))
+    if op == "channel_members":
+        members = payload.get("members") if isinstance(payload, Mapping) else None
+        return len(members) if isinstance(members, list) else None
     if op in ("channel_history", "shared_history"):
         messages = payload.get("messages") if isinstance(payload, Mapping) else None
         return len(messages) if isinstance(messages, list) else None
@@ -2496,9 +2515,14 @@ def _bridge_target(
     op: str, args: Mapping[str, object], details: Mapping[str, Any]
 ) -> dict[str, str | None]:
     """``{kind, label}``: what the row is ABOUT, in the contract's label order."""
+    if op == "channel_members":
+        # This receipt is deliberately opaque about the room on every outcome.
+        # Do not dress it with a model-supplied name or details from old replays.
+        return {"kind": "channel", "label": None}
     if op in (
         "channel_post",
         "channel_create",
+        "channel_rename",
         "channel_history",
         "channel_thread",
         "react",
@@ -2627,12 +2651,14 @@ BRIDGE_KNOWN_OPS = frozenset(
         "channel_create",
         "channel_post",
         "channel_history",
+        "channel_members",
         "react",
         "channel_thread",
         "directory",
         "dm",
         "shared_conversations",
         "shared_history",
+        "channel_rename",
     }
 )
 

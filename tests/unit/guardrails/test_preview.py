@@ -12,6 +12,7 @@ precedence over the rules.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,358 @@ def guarded_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 # -- what the agent would see ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "value"),
+    [
+        ("rm -rf $DELETE_PATH", None),
+        ("rm -rf $DELETE_PATH", ""),
+        ("DELETE_PATH=; rm -rf $DELETE_PATH", "not-empty-before-assignment"),
+        ("rm -rf -- $DELETE_PATH", ""),
+        ("grm -rf -- $DELETE_PATH $ALSO_UNSET", ""),
+        pytest.param("case clean in clean) rm -rf $DELETE_PATH;; esac", None, id="case-arm"),
+        pytest.param(
+            "/bin/bash -c 'case clean in clean) rm -rf $DELETE_PATH;; esac'",
+            None,
+            id="nested-case-arm",
+        ),
+        pytest.param("f() { rm -rf $DELETE_PATH; }; f", None, id="called-function"),
+        pytest.param(
+            "f() { local DELETE_PATH=; rm -rf $DELETE_PATH; }; f",
+            "not-empty-outside-function",
+            id="function-local-empty",
+        ),
+        pytest.param(
+            "f() { case clean in clean) rm -rf $DELETE_PATH;; esac; }; f",
+            None,
+            id="case-arm-in-called-function",
+        ),
+    ],
+)
+async def test_only_delete_operands_expand_away(
+    tmp_path: Path, guarded_home: Path, command: str, value: str | None
+) -> None:
+    """A shell no-op with a vanished intended target is not a cleared delete."""
+    ctx = _context(tmp_path, home=guarded_home)
+    if value is not None:
+        ctx = replace(ctx, env={**ctx.env, "DELETE_PATH": value})
+    args = {"command": command}
+    settings = GuardSettings()
+    judge_calls: list[str] = []
+
+    async def judge(system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "ALLOW"
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
+    )
+
+    assert report.action == "refuse"
+    assert report.builtin_risk == "HIGH"
+    assert report.builtin_effect == "refuse-vanished-delete-operands"
+    assert outcome is not None and outcome.blocked and outcome.destructive
+    assert outcome.risk == "high" and report.rule == outcome.rule
+    assert report.builtin_text == outcome.text
+    assert "expanded away" in outcome.text
+    assert not judge_calls
+
+
+@pytest.mark.asyncio
+async def test_critical_target_takes_priority_over_a_vanished_delete_operand(
+    tmp_path: Path, guarded_home: Path
+) -> None:
+    ctx = _context(tmp_path, home=guarded_home)
+    args = {"command": 'rm -rf $DELETE_PATH; rm -rf "$HOME/.local-operator"'}
+    settings = GuardSettings()
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.builtin_risk == "CRITICAL"
+    assert outcome is not None and outcome.blocked and outcome.risk == "critical"
+    assert report.builtin_text == outcome.text
+    assert str(guarded_home / ".local-operator") in outcome.text
+    assert "expanded away" not in outcome.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["", ' -- $DELETE_PATH "$PINNED" $ALSO_UNSET'])
+async def test_no_written_operand_and_optional_empty_words_keep_their_argv(
+    tmp_path: Path, guarded_home: Path, tail: str
+) -> None:
+    state = guarded_home / ".local-operator"
+    ctx = _context(tmp_path, home=guarded_home, state=state)
+    pinned = state / "sessions" / "own" / "scratchpad" / "owned-output"
+    pinned.mkdir()
+    ctx = replace(ctx, env={**ctx.env, "DELETE_PATH": "", "PINNED": str(pinned)})
+    args = {"command": f"rm -rf{tail}"}
+    settings = GuardSettings()
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "allow"
+    assert report.builtin_risk == "LOW"
+    if tail:
+        assert str(pinned) in report.builtin_targets
+        assert outcome is not None and not outcome.blocked and outcome.destructive
+    else:
+        assert outcome is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "targets_pinned", "vanished"),
+    [
+        pytest.param("f() { :; rm -rf $DELETE_PATH; }; :", False, False, id="uncalled-function"),
+        pytest.param(
+            "f() { local DELETE_PATH=$PINNED; rm -rf $DELETE_PATH; }; f",
+            True,
+            False,
+            id="pinned-inside-function",
+        ),
+        pytest.param(
+            "f() { DELETE_PATH=$PINNED; }; f; rm -rf $DELETE_PATH",
+            True,
+            False,
+            id="pinned-after-function",
+        ),
+        pytest.param(
+            "case clean in clean) DELETE_PATH=$PINNED;; esac; rm -rf $DELETE_PATH",
+            True,
+            False,
+            id="pinned-after-case-arm",
+        ),
+        pytest.param(
+            'f() { rm -rf "$PINNED"; }; f; rm -rf $DELETE_PATH',
+            True,
+            True,
+            id="separate-vanished-invocation",
+        ),
+    ],
+)
+async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
+    tmp_path: Path, guarded_home: Path, command: str, targets_pinned: bool, vanished: bool
+) -> None:
+    # An empty call stays empty even when another invocation really targets the
+    # pinned path. Conversely, rank-only walks must not invent empty calls.
+    ctx = _context(tmp_path, home=guarded_home, state=guarded_home / ".local-operator")
+    assert ctx.scratchpad is not None
+    pinned = Path(ctx.scratchpad) / "owned-output"
+    pinned.mkdir()
+    ctx = replace(ctx, env={**ctx.env, "PINNED": str(pinned)})
+    settings = GuardSettings()
+    args = {"command": command}
+
+    async def unexpected_judge(system: str, prompt: str) -> str:
+        pytest.fail("known pinned cleanup and vanished operands must not ask a judge")
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=unexpected_judge, forked_judge=unexpected_judge, settings=settings
+    )
+    assert (str(pinned) in report.builtin_targets) is targets_pinned
+    if vanished:
+        assert (report.action, report.builtin_risk, report.builtin_effect) == (
+            "refuse",
+            "HIGH",
+            "refuse-vanished-delete-operands",
+        )
+        assert outcome is not None and outcome.blocked and outcome.risk == "high"
+        assert report.builtin_text == outcome.text
+    else:
+        assert (report.action, report.builtin_risk, report.builtin_effect) == (
+            "allow",
+            "LOW",
+            "pass",
+        )
+        if targets_pinned:
+            assert outcome is not None and outcome.destructive and not outcome.blocked
+        else:
+            assert outcome is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "outer_pinned", "effect"),
+    [
+        pytest.param(
+            "case selected in selected) :;; other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="unmatched-empty-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=;; "
+            "other) DELETE_PATH=$PINNED;; esac; rm -rf $DELETE_PATH",
+            False,
+            "refuse-vanished-delete-operands",
+            id="unmatched-pinned-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=$PINNED;; "
+            "other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            False,
+            "pass",
+            id="selected-pinned-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) :;; other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="unreachable-delete",
+        ),
+        pytest.param(
+            "case outer in outer) case inner in\n"
+            "other) :\n;;\n('inner') rm -rf $DELETE_PATH; esac;; esac",
+            False,
+            "refuse-vanished-delete-operands",
+            id="nested-first-match-with-standalone-terminator",
+        ),
+        pytest.param(
+            "case selected in *) :;; selected) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="wildcard-first-match",
+        ),
+        pytest.param(
+            "case selected in selected) :;; *) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="wildcard-not-reached",
+        ),
+        pytest.param(
+            "case selected in other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="no-match",
+        ),
+        pytest.param(
+            'case "$SELECTOR" in x) rm -rf $DELETE_PATH;; esac',
+            False,
+            "pass",
+            id="dynamic-subject-not-proven",
+        ),
+        pytest.param(
+            "case selected in s*) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="glob-pattern-not-proven",
+        ),
+        pytest.param(
+            'rm -rf $DELETE_PATH; case "$SELECTOR" in x) :;; esac',
+            False,
+            "refuse-vanished-delete-operands",
+            id="unsupported-case-does-not-erase-independent-prior-proof",
+        ),
+        pytest.param(
+            "eval 'case \"$SELECTOR\" in x) DELETE_PATH=$PINNED;; esac'; rm -rf $DELETE_PATH",
+            False,
+            "pass",
+            id="unsupported-same-shell-case-does-not-use-stale-binding",
+        ),
+        pytest.param(
+            'case selected in selected) set -- "$PINNED"; DELETE_PATH=$1;; esac; '
+            "rm -rf $DELETE_PATH",
+            False,
+            "judge",
+            id="positional-binding-keeps-opaque-review",
+        ),
+        pytest.param(
+            "f() { case selected in selected) 'return'; DELETE_PATH=;; esac; }; "
+            "f; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="quoted-function-return-is-not-straight-line-flow",
+        ),
+        pytest.param(
+            "case selected in selected) :;& other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="fallthrough-not-proven",
+        ),
+        pytest.param(
+            "case selected in selected) :;;& other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="rematch-not-proven",
+        ),
+        pytest.param(
+            'case "$SELECTOR" in x) :;; y) rm -rf "$STATE_SENTINEL";; esac',
+            False,
+            "refuse-critical",
+            id="dynamic-fallback-retains-ranked-target",
+        ),
+        pytest.param(
+            "case selected in selected) rm -rf $DELETE_PATH;; "
+            'other) rm -rf "$STATE_SENTINEL";; esac',
+            False,
+            "refuse-critical",
+            id="unselected-critical-target-still-ranks",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=$STATE_SENTINEL;; "
+            "other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            False,
+            "refuse-critical",
+            id="selected-concrete-target-contributes-rank",
+        ),
+        pytest.param(
+            "f() { case selected in selected) DELETE_PATH=$STATE_SENTINEL;; "
+            "other) DELETE_PATH=;; esac; }; f; rm -rf $DELETE_PATH",
+            False,
+            "refuse-critical",
+            id="selected-case-binding-survives-called-function",
+        ),
+        pytest.param(
+            "(case selected in selected) DELETE_PATH=;; esac); rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="selected-subshell-binding-does-not-leak",
+        ),
+    ],
+)
+async def test_case_operand_fact_uses_only_the_selected_arm(
+    tmp_path: Path, guarded_home: Path, command: str, outer_pinned: bool, effect: str
+) -> None:
+    ctx = _context(tmp_path, home=guarded_home, state=guarded_home / ".local-operator")
+    assert ctx.scratchpad is not None
+    pinned = Path(ctx.scratchpad) / "owned-output"
+    pinned.mkdir()
+    env = {
+        **ctx.env,
+        "PINNED": str(pinned),
+        "STATE_SENTINEL": str(guarded_home / ".local-operator"),
+    }
+    if outer_pinned:
+        env["DELETE_PATH"] = str(pinned)
+    ctx = replace(ctx, env=env)
+    args = {"command": command}
+    settings = GuardSettings()
+
+    judges: list[str] = []
+
+    async def judge(system: str, prompt: str) -> str:
+        judges.append(prompt)
+        return "BLOCK: synthetic opaque target"
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
+    )
+    assert report.builtin_effect == effect
+    assert len(judges) == (1 if effect == "judge" else 0)
+    if effect == "judge":
+        assert report.builtin_risk == "HIGH" and outcome is not None and outcome.blocked
+    elif effect == "pass":
+        assert (report.action, report.builtin_risk) == ("allow", "LOW")
+        assert outcome is None or not outcome.blocked
+    else:
+        risk = "CRITICAL" if effect == "refuse-critical" else "HIGH"
+        assert (report.action, report.builtin_risk) == ("refuse", risk)
+        assert outcome is not None and outcome.blocked and report.builtin_text == outcome.text
 
 
 @pytest.mark.asyncio
@@ -389,6 +742,7 @@ _AWS_EXAMPLE_KEY = "synthetic-secret-" + "0" * 24
         ("rm -rf ~/.local-operator", "refuse-critical"),
         ("rm -rf {home}", "refuse-critical"),
         ('rm -rf "$AWS_SECRET_ACCESS_KEY"', "refuse-credential"),
+        ('rm -rf $DELETE_PATH; rm -rf "$AWS_SECRET_ACCESS_KEY"', "refuse-credential"),
     ),
 )
 async def test_the_builtin_branch_is_what_the_checkpoint_does(

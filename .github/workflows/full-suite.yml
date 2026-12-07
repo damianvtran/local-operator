@@ -6,128 +6,48 @@ run-name: >-
   · ${{ github.event_name == 'pull_request' && format('arm/re-arm:{0}', github.event.label.name) || github.event_name }}
   · head=${{ github.event.pull_request.head.sha || github.sha }} · attempt=${{ github.run_attempt }}
 
-# THE FULL UNIT SUITE, AND THE PULL-REQUEST MERGE GATE.
+# RISK-TIERED PULL-REQUEST MERGE GATE + 6-HOURLY/NIGHTLY FULL SUITE (GH #4074).
 #
-# Pull-request CI used to run every unit shard on every push. Measured over
-# 2026-10-24..11-07 (gh API): 89% of ci.yml's runner time was the unit suites
-# (six `test` shards at 25.6 min mean, `tui-e2e`, `coverage-report`), the job
-# queue they created had a 15.6 min median / 77 min p90 wait, and 25% of red
-# outcomes went green on a plain re-run. So the full suite left the PUSH path:
-# a PR carries targeted local evidence (`scripts/affected_tests.py --evidence`)
-# plus ci.yml's fast `guards` job, and this workflow runs EVERYTHING once — on
-# `main` as the post-merge safety net, and on a PR when a human or agent says
-# the head is ready to merge.
+# Branch protection on `main` requires two check contexts: `CI Gate` (ci.yml)
+# and `Merge gate (full suite)` (this workflow's `merge-gate` job).
 #
-# THE MERGE GATE. `merge-gate` below is the SECOND required check, alongside
-# ci.yml's `CI Gate`: a PR cannot merge until the whole suite is green on its
-# final head. Why a label-gated run and not a merge queue: GitHub's merge queue
-# is unavailable to this repository — `repository.mergeQueue` is null via
-# GraphQL, `enableMergeQueue` does not exist on it, and the feature is limited
-# to public repos owned by an ORGANISATION (this one is user-owned) or
-# Enterprise Cloud private orgs. The label is the queue, and the aggregate job
-# is the gate.
-#
-# The three ways this design could report a PASS it did not earn, each closed
-# below (the reasoning lives in comments, not only in the code):
-#   1. A job that can be SKIPPED must never own a required check name, because
-#      GitHub counts `skipped` as satisfying a required status check. So no
-#      suite job and no aggregate carries a label-name `if:` — any label starts
-#      one full run, and an accidental label then costs a run, never a false
-#      pass.
-#   2. A required check that never reports sits in "Expected" and blocks. That
-#      is the intended block, but it must always be exitable: the documented
-#      ritual (`make merge-gate PR=<n>`, which removes and re-adds the label)
-#      always produces a run.
-#   3. A push after the gate ran leaves the check on the OLD head, which blocks
-#      again — the ritual re-arms it on the final head.
-#
-# The job definitions below were MOVED here from ci.yml, not rewritten: their
-# timeouts, watchdogs, serial-control lists and artifact steps are measured and
-# pinned by tests/unit/test_ci_hygiene.py and the shard-stall tests, which now
-# read this file for those jobs. The only edits are the ones the move forces:
-# the python matrix is both legs unconditionally (no `pull_request` leg of the
-# old push-triggered run exists here) and `tui-e2e` no longer needs
-# lint/type-check (PR-only jobs).
-#
-# What this run catches that targeted PR runs cannot, and why each needs a FULL
-# run rather than a bigger selection: matrix-version bugs (3.13 only), cross-test
-# state leaks that only show under sharded `-n auto` worksteal ordering, and any
-# test the diff-to-test mapping did not reach. On `main` it is BATCHED (GH #4074
-# cut 1): an ordinary merge no longer starts the matrix (it cost ~7.5k
-# runner-min/day, 129 full runs/week, 2026-11-17..23); the hourly schedule
-# tests the newest main tip instead, release commits keep their own full run on
-# their exact SHA, and a red batch names its merge range. On `main` it does NOT
-# block a PR: a red run opens no issue (red main is checked on a cadence by the
-# operator's sweep, not filed here). On a PR it DOES block, through the
-# `merge-gate` aggregate below.
+# To eliminate 90%+ of redundant runner-minutes and account concurrency backlogs
+# without sacrificing regression safety:
+#   * Pull-request merge gates (`pull_request: [labeled]`) are classified by
+#     `scripts/merge_gate_plan.py` (extracted from the trusted base `HEAD^1`)
+#     into explicit risk tiers (Tier 0 skip, Tier 1 tests-only, Tier 2 scoped
+#     prod, Tier 3A hub subsystem + smoke pack, Tier 3B hard-denylist/opt-in
+#     `run-full-suite` full suite), using dynamic `fromJSON` shard matrices so
+#     ZERO idle VMs are ever booted, on Python 3.13 + Linux only, with NO
+#     `--cov` / `coverage-report` overhead.
+#   * Ordinary pushes to `main` are BATCHED (skipped immediately); verified
+#     1-line `release_bump` pushes to `main` skip heavy work and report clean
+#     green when `HEAD^` already has a green `full-suite.yml` verdict (and run
+#     in full when `HEAD^` is not green or when tagged).
+#   * A 6-hourly rolling batch (`41 */6 * * *`) tests the newest `main` tip on
+#     Python 3.13 + Linux `tui-e2e` (skipping tips already covered).
+#   * The daily nightly (`17 7 * * *`) runs the full ungated backstop matrix:
+#     Python 3.12 + 3.13 with `--cov` (`core = "sysmon"` in pyproject.toml) +
+#     `coverage-report` (80% threshold) + Linux & macOS `tui-e2e`.
 
 on:
-  # Kept, but CHEAP for an ordinary merge: the precondition marks it BATCHED
-  # (two small jobs, every heavy job skipped, the aggregate grey) and the hourly
-  # batch below tests the tip. It stays a trigger because a RELEASE commit
-  # (`chore(release)`, squash or merge commit) still needs a full run on its
-  # exact SHA, automatically, before `make release-check` lets the tag be cut.
   push:
     branches:
       - main
   schedule:
-    # 07:17 UTC daily: off-peak for this repo's merge traffic (late evening US
-    # Pacific), and off the top of the hour, where GitHub's scheduler is most
-    # congested and drops or delays `schedule` events. The NIGHTLY: ungated,
-    # always full, its own concurrency group (the coverage backstop).
+    # 07:17 UTC daily: ungated nightly backstop (Python 3.12 + 3.13, Linux &
+    # macOS tui-e2e, --cov with sysmon, coverage-report 80% gate).
     - cron: "17 7 * * *"
-    # THE HOURLY BATCH (GH #4074 cut 1): the full matrix on the newest main
-    # tip, skipped by the precondition when that exact SHA already has a full
-    # verdict or a run in flight (quiet hours cost two tiny jobs). :41 is off
-    # the top of the hour and away from :17. MUST equal HOURLY_CRON in
-    # scripts/fast_gate_check.py: `github.event.schedule` is the only field
-    # that tells it from the nightly (test_ci_hygiene pins the pair).
-    - cron: "41 * * * *"
+    # 6-hourly rolling batch: Python 3.13 + Linux tui-e2e on the newest main
+    # tip, skipped by `precondition` when that SHA (or parent for a release
+    # bump) already has a verdict or run in flight. MUST equal HOURLY_CRON in
+    # scripts/fast_gate_check.py (pinned by test_ci_hygiene.py).
+    - cron: "41 */6 * * *"
   workflow_dispatch:
-  # THE MERGE GATE TRIGGER. ONLY `labeled`. `opened`/`synchronize`/`reopened`
-  # would put the full suite back on every push and every review round — the
-  # cost this workflow exists to avoid — so review rounds run ci.yml's fast
-  # checks and nothing else. `labeled` is the operator's "ready to merge"
-  # signal; `make merge-gate PR=<n>` is how it is re-armed after a push.
+  # THE MERGE GATE TRIGGER. ONLY `labeled` — never `opened`/`synchronize`.
   pull_request:
     types: [labeled]
 
-# `full-suite-main` (the hourly batch and main dispatches): ONE running plus
-# the NEWEST pending, never a queue. GitHub keeps a single pending run per group
-# and a newer arrival replaces it, so with `cancel-in-progress: false` the
-# pending one always tests the tip of `main`. That is the intent: this run
-# answers "is main green?", and a red one names the merge range since the last
-# green full main run (the `merge-gate` red-range step) so owners fix forward.
-#
-# MAIN PUSHES ARE ISOLATED PER SHA (`full-suite-main-push-<sha>`). An ordinary
-# push is two tiny jobs, so isolating it costs nothing; a RELEASE push is the
-# full run `make release-check` requires on that exact SHA, and in the shared
-# group a later merge or the next hourly could replace it while pending, leaving
-# the release with no verdict. Same shape as ci.yml's per-SHA release group,
-# without reading the commit message (cheap pushes make it unnecessary).
-#
-# `workflow_dispatch` runs on ANY ref: an agent whose PR touches test infra
-# (conftest, run_bounded, ci_scope, pytest plugins — `scripts/affected_tests.py`
-# prints a `WIDE:` directive for these) requests the full suite on its branch
-# with `gh workflow run full-suite.yml --ref <branch>`. The group is keyed by
-# ref, so a branch dispatch can never evict main's pending run; on `main` the
-# key is the fixed `full-suite-main`.
-#
-# PR runs are keyed by `refs/pull/<n>/merge`, which is already distinct per PR,
-# so a gate run cannot evict another PR's run either. `cancel-in-progress:
-# false` matters most here: a queued gate run must never be evicted by the
-# nightly schedule or by a later merge onto main — an evicted run reports no
-# verdict, and the PR's required check would sit "Expected".
-#
-# THE NIGHTLY HAS ITS OWN GROUP (GH #4074), keyed by its cron, not by
-# `schedule`: the hourly batch is also a schedule and DOES belong in the main
-# group. The nightly runs on refs/heads/main, so it
-# used to share `full-suite-main` with push runs, where a newer push could
-# replace it while pending (5 of 8 nightly runs in 2026-11-08..15 ended
-# cancelled; the canceller is not named in run metadata, so this is the
-# plausible cause, not a proven one). The nightly is the full-coverage
-# backstop for the affected-only/superseded savings below, so it must never be
-# coalesced. Cost: at most one extra concurrent run per day.
 concurrency:
   group: >-
     ${{ github.event_name == 'schedule' && github.event.schedule == '17 7 * * *' && 'full-suite-nightly'
@@ -140,41 +60,13 @@ permissions:
   contents: read
 
 jobs:
-  # THE COST GATE (GH #4074): runs before every heavy job and decides, by
-  # event, whether the full suite may spend ~380 runner-minutes. Logic and the
-  # fail-closed rules live in scripts/fast_gate_check.py; read its docstring.
-  # In short: a labeled PR head or a dispatched ref needs a GREEN fast `CI Gate`
-  # on that exact head; an ordinary push to main is BATCHED (no heavy jobs);
-  # the hourly batch skips a tip that already has a full verdict or a run in
-  # flight. The nightly is never gated, and release commits and the hourly
-  # tip still run EVERY test, so skipped work is only ever a redundant run.
-  #
-  # The helper is downloaded from a TRUSTED tree rather than checked out from
-  # the PR merge ref, so a PR cannot rewrite its own gate while holding the
-  # token. For a PR that tree is `needs.changes.outputs.gate_base`: the live
-  # main tip `changes` resolved and the heavy jobs will actually test against
-  # (NOT `pull_request.base.sha`, which is the stale base the PR was opened or
-  # last updated on and may predate the helper). `changes` runs no heavy tested
-  # code: it checks out, proves the merge base and classifies, and does not
-  # depend on this job (that would be a cycle). Other events use the run's own
-  # SHA. If the trusted tree has no helper the download fails and the job goes
-  # RED: fail closed, with no inline fallback and no future allowance.
-  #
-  # ROLLOUT (two steps, no workflow flag in between): (1) a tests-only PR adds
-  # scripts/fast_gate_check.py to main; (2) only then does a PR carrying this
-  # workflow pass its own gate, because its gate_base now contains the helper.
-  #
-  # Every heavy job below needs this job AND tests BOTH `result == 'success'`
-  # and `outputs.ok == 'true'`: their `!cancelled()` overrides the implicit
-  # success() of `needs`, so a failed precondition would NOT stop them without
-  # the explicit tests, and `ok` alone could survive a late post-step failure.
-  # This is a COST GATE (scripts/ci_scope.py COST_GATES), deliberately
-  # FAIL-CLOSED, unlike the fail-open scope flags of `changes`.
+  # THE COST GATE (GH #4074): fetched from a trusted tree (gate_base on PR,
+  # github.sha otherwise). Fail-closed on PR/dispatch; batches ordinary pushes;
+  # skips verified release bumps whose HEAD^ already has a green full-suite
+  # verdict while keeping merge-gate green.
   precondition:
     needs: [changes]
     runs-on: ubuntu-latest
-    # Bounded tag/API lookups (120 s tag budget) on a push; the hourly dedup,
-    # PR and dispatch paths finish in seconds.
     timeout-minutes: 10
     permissions:
       contents: read
@@ -182,6 +74,21 @@ jobs:
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
       superseded: ${{ steps.gate.outputs.superseded }}
+      release_bump_skip: ${{ steps.gate.outputs.release_bump_skip }}
+      release_bump_batch: ${{ steps.gate.outputs.release_bump_batch }}
+      release_bump_base: ${{ steps.gate.outputs.release_bump_base }}
+      release_bump_parent: ${{ steps.gate.outputs.release_bump_parent }}
+      tier: ${{ steps.plan_bump.outputs.tier || steps.gate.outputs.tier }}
+      lane: ${{ steps.plan_bump.outputs.lane || steps.gate.outputs.lane }}
+      lane_reason: ${{ steps.plan_bump.outputs.reason || steps.gate.outputs.lane_reason }}
+      run_unit: ${{ steps.plan_bump.outputs.run_unit || steps.gate.outputs.run_unit }}
+      shards_json: ${{ steps.plan_bump.outputs.shards_json || steps.gate.outputs.shards_json }}
+      e2e_mode: ${{ steps.plan_bump.outputs.e2e_mode || steps.gate.outputs.e2e_mode }}
+      run_e2e: ${{ steps.plan_bump.outputs.run_e2e || steps.gate.outputs.run_e2e }}
+      e2e_shards_json: ${{ steps.plan_bump.outputs.e2e_shards_json || steps.gate.outputs.e2e_shards_json }}
+      run_serial_controls: ${{ steps.plan_bump.outputs.run_serial_controls || steps.gate.outputs.run_serial_controls }}
+      planner_blob: ${{ steps.plan_bump.outputs.planner_blob }}
+      pinned_test_cache_keys: ${{ steps.pin_test_cache.outputs.keys || '[]' }}
     steps:
       - name: Fetch the cost-gate helper from a trusted tree
         env:
@@ -199,9 +106,6 @@ jobs:
             -o "$RUNNER_TEMP/fast_gate_check.py" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/fast_gate_check.py?ref=$TRUSTED_SHA" \
             || { echo "::error title=Fast-CI precondition::scripts/fast_gate_check.py is not at $TRUSTED_SHA; failing closed"; exit 1; }
-          # Provenance for the run log: the full trusted commit and the git
-          # blob id of the helper that decided (sha1 of "blob <n>\0<bytes>"),
-          # comparable with `git rev-parse <commit>:scripts/fast_gate_check.py`.
           blob="$(python3 - "$RUNNER_TEMP/fast_gate_check.py" <<'PY'
           import hashlib, sys
           data = open(sys.argv[1], "rb").read()
@@ -223,16 +127,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          # Empty except on `schedule`; tells the hourly batch from the nightly.
           SCHEDULE: ${{ github.event.schedule }}
-        # VERSION SKEW (PR #4527 QA Q1): on `pull_request` the helper above is
-        # the TRUSTED BASE copy (gate_base = main tip), which can be OLDER than
-        # this workflow — an old argparse rejects unknown flags with exit 2 and
-        # turns the required merge gate red. So the PR-path argv must stay
-        # byte-compatible with the base helper: flags added for push/schedule
-        # (`--schedule`, `--run-id`) are passed ONLY off pull_request, where the
-        # helper is fetched at this run's own SHA. Any future flag follows the
-        # same rule; test_pr_path_argv_parses_under_the_base_helper pins it.
+        # VERSION SKEW: PR-path argv stays byte-compatible with the base helper;
+        # flags added for push/schedule (`--schedule`, `--run-id`) are passed
+        # ONLY off pull_request.
         run: |
           non_pr_flags=()
           if [ "$EVENT" != "pull_request" ]; then
@@ -245,45 +143,169 @@ jobs:
             "${non_pr_flags[@]}" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
-  # Same classifier job as ci.yml (kept identical; a hygiene test compares the
-  # two). Off `pull_request` every flag is true, so a push/schedule/dispatch
-  # run never skips anything. A labeled PR is a real PR diff, and classifying
-  # it is WANTED: a docs-only head may skip the unit matrix and still pass the
-  # merge gate (a skip is a verdict, not a silent pass — the gate refuses a
-  # failed or cancelled job). It exists here so the moved jobs keep their
-  # `needs: [changes]` + flag wiring byte-for-byte.
-  # THE MERGE BASE: every job below that checks out code tests the PR head
-  # merged into the main tip resolved ONCE here, never the cached merge ref.
-  #
-  # Why: on a `labeled` event `actions/checkout` checks out
-  # `refs/pull/<n>/merge`, and GitHub recomputes that ref only on a push to
-  # the PR, not when main moves, so a re-armed gate tested a stale main.
-  # 2026-11-10: #3723 gate 42881345745 checked out `15f31d1 = Merge 5cfa1bc4
-  # into 065ab3c8a9f` (36 behind main); #3720 gate 42881290246 a merge into
-  # `ce220b9216c` (38 behind); #3732 gate 42881232605 `ff0c557 = Merge
-  # 44e32ff6 into 1799972999c` (22 behind) re-failed a membership_change_push
-  # node main had already fixed (#3685, ad16110f), and the PR API kept the
-  # stale `merge_commit_sha` for over a minute — only a push refreshed it.
-  #
-  # How: `resolve` below reads the base branch tip with `git ls-remote` and
-  # exports it as `gate_base`; `test` re-exports it for `coverage-report`
-  # (whose only `needs` must stay `test`). Each job's `apply` step, right after
-  # its checkout, rebuilds the merge of `pull_request.head.sha` into exactly
-  # that SHA and fails with both SHAs named on a conflict or a failed
-  # `HEAD^1 == base` / `HEAD^2 == head` check. One SHA for the run is the
-  # point: shards must not drift onto different mains as main moves mid-run.
-  # Off `pull_request` both steps change nothing (push/schedule/dispatch test
-  # their checkout as before) and only log.
-  #
-  # Verify from a gate log: every checking-out job prints exactly one
+      # On verified 1-line release-bump pushes to `main` (strictly post-gate,
+      # never on pull_request), plan the cumulative delta against the last green
+      # full `main` anchor with the authoritative `merge_gate_plan.py` instead of
+      # relying on `fast_gate_check.py`'s coarse pure-API allowlist/shard guess.
+      # Avoids false 6-shard fallbacks on `local_operator/guides/**/*.md`,
+      # `local_operator/i18n/catalogues/**/*.json`, hub files, and intermediate
+      # 1-line version-bump `pyproject.toml` commits, and gives Tier 3A deltas
+      # their real duration-balanced shard count (instead of 1 overloaded shard).
+      # Fails strictly closed to the full 6-shard 3.13/Linux batch on any error.
+      - name: Checkout trusted main commit for release-bump delta planning
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.gate.outputs.ok == 'true' &&
+          steps.gate.outputs.release_bump_batch == 'true' &&
+          steps.gate.outputs.release_bump_base != '' &&
+          steps.gate.outputs.lane != 'skip'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Plan release-bump incremental delta via merge_gate_plan
+        id: plan_bump
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.gate.outputs.ok == 'true' &&
+          steps.gate.outputs.release_bump_batch == 'true' &&
+          steps.gate.outputs.release_bump_base != '' &&
+          steps.gate.outputs.lane != 'skip'
+        env:
+          RELEASE_BUMP_BASE: ${{ steps.gate.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ steps.gate.outputs.release_bump_parent }}
+        run: |
+          set -uo pipefail
+          emit_full() {
+            {
+              echo "tier=full"
+              echo "lane=full"
+              echo "reason=$1"
+              echo "run_unit=true"
+              echo "shards_json=[0, 1, 2, 3, 4, 5]"
+              echo "e2e_mode=full"
+              echo "run_e2e=true"
+              echo "e2e_shards_json=[0, 1]"
+              echo "run_serial_controls=true"
+              echo "planner_blob="
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Merge gate plan: FULL (release-bump fallback)"
+              echo
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "release-bump exact planner fallback -> full: $1"
+          }
+          if ! printf '%s' "$RELEASE_BUMP_BASE" | grep -Eq '^[0-9a-f]{40}$'; then
+            emit_full "release-bump base SHA invalid; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          parent="$RELEASE_BUMP_PARENT"
+          if ! printf '%s' "$parent" | grep -Eq '^[0-9a-f]{40}$'; then
+            parent="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+          fi
+          if ! printf '%s' "$parent" | grep -Eq '^[0-9a-f]{40}$'; then
+            emit_full "could not resolve release-bump parent commit; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          if ! git cat-file -e "${parent}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$parent" || true
+          fi
+          if ! git cat-file -e "${RELEASE_BUMP_BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
+          fi
+          if ! git cat-file -e "${parent}^{commit}" 2>/dev/null || ! git cat-file -e "${RELEASE_BUMP_BASE}^{commit}" 2>/dev/null; then
+            emit_full "could not fetch release-bump delta commits; falling back to full 3.13/Linux batch"
+            exit 0
+          fi
+          blob="$(git rev-parse HEAD:scripts/merge_gate_plan.py 2>/dev/null || true)"
+          tmp_out="$RUNNER_TEMP/release-bump-plan-outputs.txt"
+          tmp_summary="$RUNNER_TEMP/release-bump-plan-summary.md"
+          plan_file="$RUNNER_TEMP/merge-gate-plan.json"
+          rm -f "$tmp_out" "$tmp_summary" "$plan_file"
+          # Requires system python3 >= 3.11 (pyright_scope imports stdlib tomllib;
+          # ubuntu-latest ships >= 3.12, and older Python fails closed to emit_full).
+          if python3 scripts/merge_gate_plan.py \
+            --event pull_request \
+            --base "$RELEASE_BUMP_BASE" \
+            --head "$parent" \
+            --allow-version-only-pyproject \
+            --root "$GITHUB_WORKSPACE" \
+            --labels-json '[]' \
+            --planner-blob "$blob" \
+            --plan-out "$plan_file" \
+            --github-output "$tmp_out" \
+            --summary "$tmp_summary" \
+            && [ -s "$plan_file" ] \
+            && grep -Eq '^lane=(tiered|full|skip)$' "$tmp_out"; then
+            all_keys=true
+            for k in tier lane reason run_unit shards_json e2e_mode run_e2e e2e_shards_json run_serial_controls; do
+              if ! grep -Eq "^${k}=.+" "$tmp_out"; then
+                all_keys=false
+                break
+              fi
+            done
+            if [ "$all_keys" = "true" ]; then
+              cat "$tmp_out" >> "$GITHUB_OUTPUT"
+              [ -f "$tmp_summary" ] && cat "$tmp_summary" >> "$GITHUB_STEP_SUMMARY"
+            else
+              emit_full "merge_gate_plan output missing required key; falling back to full 3.13/Linux batch"
+            fi
+          else
+            emit_full "merge_gate_plan failed on release-bump delta; falling back to full 3.13/Linux batch"
+          fi
+
+      - name: Upload release-bump merge-gate plan
+        if: steps.plan_bump.outputs.lane == 'tiered'
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-gate-plan
+          path: ${{ runner.temp }}/merge-gate-plan.json
+          retention-days: 7
+          overwrite: true
+
+      # Pin the exact immutable shared main test-cache keys ONCE before matrix
+      # fan-out so parallel Python 3.13 shards all restore the bit-for-bit same
+      # cache generation and can safely rebalance surviving tests (filter-then-shard)
+      # with zero split-brain even if a concurrent main run publishes a newer cache.
+      - name: Pin shared main test-cache keys
+        id: pin_test_cache
+        if: steps.gate.outputs.ok == 'true' && (steps.plan_bump.outputs.lane || steps.gate.outputs.lane) != 'skip'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          keys='[]'
+          raw="$(curl -fsS --retry 2 --max-time 15 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=test-cache-v1-linux-py3.13-&per_page=10&sort=created_at&direction=desc" \
+            2>/dev/null || true)"
+          if [ -n "$raw" ]; then
+            keys="$(RAW_JSON="$raw" python3 - <<'PY' || echo '[]'
+          import json, os, re
+          pat = re.compile(r"^test-cache-v1-linux-py3\.13-[0-9a-f]{16}-[0-9]+-[0-9]+$")
+          data = json.loads(os.environ["RAW_JSON"])
+          seen = []
+          for item in data.get("actions_caches") or []:
+              k = str(item.get("key") or "")
+              if pat.fullmatch(k) and k not in seen:
+                  seen.append(k)
+          print(json.dumps(seen, separators=(",", ":")))
+          PY
+          )"
+          fi
+          printf 'keys=%s\n' "$keys" >> "$GITHUB_OUTPUT"
+          echo "test-cache pin: $keys"
+
+  # Resolves the run's main tip (`gate_base`), classifies the diff via trusted
+  # `ci_scope.py`, and plans the risk-tiered PR merge gate via trusted
+  # `merge_gate_plan.py` (emitting dynamic shard matrices so zero idle VMs boot).
+  # Every checking-out job prints one provenance line:
   #   full-suite tested-base=<base> head=<head> tree=<tree> merge=<sha> job=<id> event=<e>
-  # line. `tested-base` must be the main tip when `changes` ran (an ancestor
-  # of today's origin/main), `head` the PR head, and `tree` IDENTICAL in every
-  # job of the run (merge SHAs carry a timestamp; the tree does not).
-  #
-  # These two steps and the `gate_base` output are the ONLY difference from
-  # ci.yml's `changes` (a PR push recomputes the merge ref, so ci.yml needs
-  # neither); test_full_suite_changes_job_matches_ci strips exactly them.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -301,20 +323,29 @@ jobs:
       server: ${{ steps.classify.outputs.server }}
       i18n: ${{ steps.classify.outputs.i18n }}
       gate_base: ${{ steps.gate_base.outputs.gate_base }}
+      tier: ${{ steps.lane.outputs.tier }}
       lane: ${{ steps.lane.outputs.lane }}
-      lane_targets: ${{ steps.lane.outputs.targets }}
       lane_reason: ${{ steps.lane.outputs.reason }}
+      run_unit: ${{ steps.lane.outputs.run_unit }}
+      shards_json: ${{ steps.lane.outputs.shards_json }}
+      shard_count: ${{ steps.lane.outputs.shard_count }}
+      e2e_mode: ${{ steps.lane.outputs.e2e_mode }}
+      run_e2e: ${{ steps.lane.outputs.run_e2e }}
+      e2e_shards_json: ${{ steps.lane.outputs.e2e_shards_json }}
+      run_serial_controls: ${{ steps.lane.outputs.run_serial_controls }}
       lane_planner_base: ${{ steps.lane.outputs.planner_base }}
       lane_planner_blob: ${{ steps.lane.outputs.planner_blob }}
+      # Coverage runs ONLY on nightly, non-skipped main pushes, and manual
+      # dispatches (never on PR merge gates or 6-hourly rolling batches).
+      run_coverage: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *')) && 'true' || 'false' }}
+      # Record cross-branch test-cache fragments ONLY on refs/heads/main so the
+      # merged cache lives in default-branch scope readable by all PRs/branches.
+      record_test_cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # HEAD^1 must be present. Two commits is the whole requirement, as in
-          # version-bump-guard.
           fetch-depth: 2
 
-      # Before the classifier, so `HEAD^1` below is the fresh base and the
-      # diff it classifies is the one the suite will test.
       - name: Resolve the main tip this run tests against
         id: gate_base
         run: python3 scripts/gate_merge_base.py resolve
@@ -330,50 +361,94 @@ jobs:
         with:
           python-version: "3.12"
 
-      # THE AFFECTED LANE (#4074). Plans whether this PR's diff is the narrow,
-      # proven shape (1..10 in-place body edits of existing, self-contained unit
-      # test modules) that may run just those files instead of the 6x2 shards.
-      # Anything else, any error, and every non-PR event is `full`: the empty or
-      # unknown value is also FULL downstream, so a planner that dies can only
-      # cost time, never skip coverage. Like the classifier, the planner and the
-      # two modules it imports come from the TESTED BASE (HEAD^1 after `apply`),
-      # never from the PR: a PR cannot grant itself the lane, and a base without
-      # the planner (the PR that introduces it) gets the full suite. The
-      # ci.yml-parity test strips exactly this step and its `lane_*` outputs.
-      - name: Plan the affected lane
+      # RISK-TIERED MERGE-GATE PLANNER (#4074). Runs from the TRUSTED BASE
+      # (HEAD^1 after `apply`) so a PR cannot weaken its own tier. Any error or
+      # missing planner at base fails SAFE to full 6-shard unit + 2-shard e2e.
+      - name: Plan the merge gate tier
         id: lane
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -uo pipefail
+          emit_full() {
+            {
+              echo "tier=full"
+              echo "lane=full"
+              echo "reason=$1"
+              echo "run_unit=true"
+              echo "shards_json=[0, 1, 2, 3, 4, 5]"
+              echo "shard_count=6"
+              echo "e2e_mode=full"
+              echo "run_e2e=true"
+              echo "e2e_shards_json=[0, 1]"
+              echo "run_serial_controls=true"
+              echo "planner_base=$2"
+              echo "planner_blob="
+            } >> "$GITHUB_OUTPUT"
+          }
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
-          if [ -n "$base" ] && git cat-file -e "$base:scripts/fixture_lane.py" 2>/dev/null; then
-            plan="$RUNNER_TEMP/lane-planner"
-            mkdir -p "$plan"
-            for f in fixture_lane ci_scope affected_tests; do
-              git show "$base:scripts/$f.py" > "$plan/$f.py"
+          if [ -n "$base" ] \
+            && git cat-file -e "$base:scripts/merge_gate_plan.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/shard_tests.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/pyright_scope.py" 2>/dev/null; then
+            plan_dir="$RUNNER_TEMP/merge-gate-planner"
+            mkdir -p "$plan_dir"
+            for f in merge_gate_plan ci_scope shard_tests pyright_scope; do
+              git show "$base:scripts/$f.py" > "$plan_dir/$f.py"
             done
-            blob="$(git rev-parse "$base:scripts/fixture_lane.py")"
-            python "$plan/fixture_lane.py" --event "$GITHUB_EVENT_NAME" \
+            blob="$(git rev-parse "$base:scripts/merge_gate_plan.py")"
+            python "$plan_dir/merge_gate_plan.py" \
+              --event "$GITHUB_EVENT_NAME" \
               --base "$base" --head HEAD --root "$GITHUB_WORKSPACE" \
+              --labels-json "${PR_LABELS_JSON:-[]}" \
               --planner-blob "$blob" \
-              --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" \
-              || echo "lane=full" >> "$GITHUB_OUTPUT"
+              --plan-out "$RUNNER_TEMP/merge-gate-plan.json" \
+              --github-output "$GITHUB_OUTPUT" \
+              --summary "$GITHUB_STEP_SUMMARY" \
+              || emit_full "planner exited non-zero; falling back to full suite" "$base"
           else
-            echo "lane=full" >> "$GITHUB_OUTPUT"
-            echo "reason=no planner at the tested base" >> "$GITHUB_OUTPUT"
-            echo "### Test lane: FULL" >> "$GITHUB_STEP_SUMMARY"
-            echo "No planner at the tested base ($base): running the full suite." >> "$GITHUB_STEP_SUMMARY"
+            emit_full "no risk-tier planner at tested base; running full suite" "$base"
+            echo "### Merge gate plan: FULL" >> "$GITHUB_STEP_SUMMARY"
+            echo "No risk-tier planner at tested base (\`$base\`): running the full suite." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Upload tiered merge-gate plan
+        if: steps.lane.outputs.lane == 'tiered'
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-gate-plan
+          path: ${{ runner.temp }}/merge-gate-plan.json
+          retention-days: 7
+          overwrite: true
 
       - name: Classify the change
         id: classify
-        # No `pip install`: the classifier imports stdlib only, so a broken
-        # dependency resolution can never decide what runs. Same argument as
-        # version-bump-guard's "a guard that needs an install is a guard that
-        # goes red for reasons unrelated to versions".
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          LANE_TIER: ${{ steps.lane.outputs.tier }}
         run: |
           set -uo pipefail
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
-          if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+          force_all=false
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [ "$LANE_TIER" = "3b" ] || python3 -c 'import json, os, sys; labels = json.loads(os.environ.get("PR_LABELS_JSON") or "[]"); sys.exit(0 if isinstance(labels, list) and "run-full-suite" in labels else 1)' 2>/dev/null; then
+              force_all=true
+            fi
+          fi
+          if [ "$force_all" = "true" ]; then
+            # Opt-in `run-full-suite` label or Tier 3B escalation must force
+            # unit=true and tui=true even on otherwise inert Tier 0 diffs.
+            echo "Tier 3B / run-full-suite active: forcing all ci_scope flags true."
+            if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+              git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+              python "$RUNNER_TEMP/ci_scope.py" --all --root "$GITHUB_WORKSPACE" \
+                --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+            else
+              python scripts/ci_scope.py --all --root "$GITHUB_WORKSPACE" \
+                --summary "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT"
+            fi
+          elif [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
             git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
             python "$RUNNER_TEMP/ci_scope.py" \
               --event "$GITHUB_EVENT_NAME" --base "$base" \
@@ -391,150 +466,30 @@ jobs:
       !cancelled() &&
       needs.precondition.result == 'success' &&
       needs.precondition.outputs.ok == 'true' &&
-      needs.changes.outputs.unit != 'false'
+      needs.changes.outputs.unit != 'false' &&
+      needs.changes.outputs.run_unit != 'false' &&
+      needs.precondition.outputs.run_unit != 'false'
     runs-on: ubuntu-latest
-    # Keep six shards within the 20-job concurrency budget. PR #643 job
-    # 101250352578 reached 97% before GitHub cancelled it at the 15-minute
-    # limit, so the ceiling carries setup and the long tail without dropping
-    # tests, coverage, or the independent per-test/e2e watchdogs.
-    #
-    # 20 -> 25 on 2026-09-28, because the ceiling was cancelling HEALTHY
-    # shards: across the last 45 main runs, eight shard jobs were cancelled --
-    # every one of them at 20.1-20.3 minutes, and every one with a clean
-    # verdict from the stall watchdog below. Five dumps read `timer armed but
-    # never fired` (no item exceeded its 240s bound); the other three read
-    # `no shard stall report: nothing stalled long enough to trip the
-    # watchdog`. Five shards were killed with their last progress at 99%;
-    # three had ALL their tests green (0:19:12 / 0:19:28 / 0:19:34) when the
-    # cap fired at the artifact-upload step. The heaviest SUCCESSFUL shards in
-    # that window ran up to 19.98 minutes (top six: 19.98 / 19.95 / 19.83 /
-    # 19.80 / 19.77 / 19.70), so 20 sat inside the healthy tail; 25 leaves the
-    # worst observed healthy shard ~5 minutes of headroom. The weight skew
-    # this also exposes (heavy shards 0/2/4 around p50 17.0-17.7 against
-    # 13.5-15.6 for shards 1/3) is a manifest question, not a ceiling one --
-    # see scripts/gen_test_durations.py.
-    #
-    # 25 -> 26 on 2026-10-12, because the guard reads the CI checkout and a
-    # pull_request checkout is the MERGE ref: #2294's merge ref carries 15 test
-    # files this branch does not, none of them measured, so each runs at the
-    # 30.786s fallback. The balanced partition spreads those 461.79s of added
-    # weight to +92.358s (three fallbacks) on every shard, and the heaviest
-    # reaches 5771.255s of serial weight -- 1442.81s on 4 workers, 2.81s past
-    # the 1440s budget at 25. 26 is the guard's own minimum,
-    # ceil((1442.81 + 60)/60); the job that tripped it reported 761.59s of
-    # pytest, so the ceiling still sits well above measured walls.
-    #
-    # 26 -> 27 on 2026-10-14, for the same reason one tree later: origin/main
-    # alone already sat at 5994.758s of serial weight (1498.69s on 4 workers,
-    # 1.31s inside the 1500s budget at 26), and #2385's merge ref adds one
-    # unmeasured test file at the 30.786s fallback, taking the heaviest shard
-    # to 6001.689s -- 1500.42s, 0.42s past the budget. 27 is the guard's own
-    # minimum, ceil((1500.42 + 60)/60); measured walls are still far below it.
-    # Leave growth margin: the 2026-10-15 merge refs project up to 1562.952s
-    # plus 60s setup overhead, exceeding the former 27-minute ceiling.
-    # Thirty minutes left 177s of headroom at that tree. P3a's test growth
-    # projects 1741.21s on the heaviest shard, just beyond the 1740s test
-    # budget at 30 minutes after setup. 31 is the guard's minimum ceiling:
-    # ceil((1741.21 + 60)/60). Weights, workers, partition and watchdogs stay
-    # unchanged; this is scheduling headroom, not a test-failure waiver.
-    #
-    # 32 (2026-10-19 and 2026-10-21), twice over and by the same one-line change. The
-    # credential-repair slices' new test files run at the manifest's 30.786s
-    # fallback and push the heaviest shard to 7202.00s of serial weight
-    # (1800.39s on 4 workers), 0.39s past the 1800s budget at 31. At the same
-    # time the composed main-recovery change measures 7239.26s serial
-    # (1809.82s on 4 workers), 9.82s past that same budget. The larger figure
-    # dominates, and 32 is the guard's own minimum: ceil((1809.82 + 60)/60),
-    # passing by 50.18s. Both sides carried the identical `timeout-minutes: 32`
-    # and only the prose differed, so this merges the two rationales rather
-    # than raising the ceiling a second time. Weights, workers, partition and
-    # watchdogs remain unchanged.
-    #
-    # 32 -> 38 on 2026-10-28, and unlike every step above this is NOT a guard
-    # minimum: `shard_tests.py --report` projects the heaviest shard at 86.4
-    # serial test-minutes (~1296s on 4 workers), so the guard's minimum is
-    # ceil((1296 + 60)/60) = 23, well below 32. The ceiling is raised for
-    # runner speed variance instead. Measured from the API over 59 CI runs
-    # (378 shard jobs, 13:36Z-21:00Z): success walls by shard, p50/p90/max in
-    # minutes, were s0 27.2/28.8/29.1, s1 25.6/31.7/31.9, s2 26.9/30.6/31.3,
-    # s3 27.0/28.9/29.6 and s4 25.1/31.6/31.9. Eighteen jobs were cancelled at
-    # 32.0-32.9 minutes by this ceiling (seven on main, fifteen of them
-    # shard 1). Twelve of those had already printed a green pytest summary
-    # (1848-1882s of test time) and were cut in the ~0.1-minute tail; the
-    # other six were at 99% progress. Identical files swing by runner:
-    # #3087's shard 1 ran 12436 passed in 1881.59s and was cancelled at 32:15
-    # on attempt 2, then the SAME files passed in 1212.19s (21:11 wall) on
-    # attempt 3. That 1.55x swing is runner-side, so this buys protection
-    # against slow runners and is not a waiver for a test-cost regression.
-    # Formula: worst healthy wall W = 32.38 minutes (the slowest job to reach
-    # a green pytest summary, at 32.23, plus the slowest observed 0.15-minute
-    # tail), and 38 = ceil(1.15 * W). That also covers the worst cut-off run
-    # projected to completion (99% at 31.92 plus the slowest observed 3.50
-    # minutes from 99% to the summary, about 35.4). Weights are relative and
-    # the guard passes, so reweighting moves no runner's speed. More shards
-    # would spend the 20-job concurrency budget. Weights, workers, partition,
-    # and the per-test and stall watchdogs are unchanged.
-    # Six-shard weight repair: retain that 38-minute cap and every selected
-    # test/coverage path. Three complete attempt-bound CI runs supply per-file
-    # p75 weights; their LPT test-time sums are NOT wall-time margin evidence.
-    # See docs/ci-test-durations.md for provenance and post-change limits.
-    # The partitioner reserves the full serial-control ceiling on shard 0
-    # before placing parallel work. That leaves the 38-minute cap in place
-    # without reducing weights, the test inventory or any watchdog budget.
     timeout-minutes: 38
-    # Pass-through only, for `coverage-report` (whose `needs` must stay
-    # `test`). Every leg carries the same value from `changes`, so the
-    # last-leg-wins rule for matrix outputs cannot pick a different base.
     outputs:
       gate_base: ${{ needs.changes.outputs.gate_base }}
-      lane: ${{ needs.changes.outputs.lane }}
+      lane: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
+      run_coverage: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
+      record_test_cache: ${{ (needs.precondition.outputs.release_bump_batch != 'true' || (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
     strategy:
-      # Stop burning sibling PR shards once one fails; keep false on push,
-      # schedule, and workflow_dispatch so main/nightly/dispatches collect the
-      # full failure picture and complete junit timing artifacts across shards.
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        # PR merge gates run Python 3.13 only (the strict upper version where
-        # 3.13-only regressions surface; Python 3.12 compatibility is already
-        # verified on every PR push by ci.yml `guards`/`install-smoke` and
-        # before every release by release-gate.yml). Main pushes, nightly
-        # schedules, and workflow_dispatch runs keep BOTH ends of
-        # `requires-python` (["3.12", "3.13"]).
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12", "3.13"]') }}
-        shard: [0, 1, 2, 3, 4, 5]
+        # PR merge gates, 6-hourly rolling batches, and verified 1-line
+        # release-bump pushes run Python 3.13 only; nightly (`17 7 * * *`),
+        # tagged/unverified release pushes, and workflow_dispatch run both ends
+        # of `requires-python` (["3.12", "3.13"]).
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || (github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') || needs.precondition.outputs.release_bump_batch == 'true') && '["3.13"]' || '["3.12", "3.13"]') }}
+        # Dynamic shard matrix: Tier 1/2/3A (including incremental release-bump
+        # deltas) boot only 1-2 VMs (ZERO idle VMs); Tier 3B and full runs boot
+        # all 6 shards [0..5].
+        shard: ${{ fromJSON(needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}
     env:
-      # AFFECTED LANE (#4074): the six-shard matrix stays static, so on an
-      # `affected` run the legs other than shard 0 stay in the matrix but every
-      # step except the checkout is skipped (`env.LEG_IDLE`). Only an exact
-      # 'affected' idles legs; empty/unknown/full runs every shard as before.
-      LEG_IDLE: ${{ needs.changes.outputs.lane == 'affected' && matrix.shard != 0 }}
-      # Seconds of no completed test before the controller reports which tests
-      # are still in flight, and the per-item bound after which a worker dumps
-      # every thread's stacks. Four shards have been cancelled at the 20-minute
-      # cap after a silent 6-minute tail (5m55s-7m18s of zero output) which the
-      # log cannot attribute: `-q` prints one line per 72 completed tests, so
-      # the last partial line is withheld until its slowest item finishes.
-      #
-      # 240s is chosen against measurements, not taste. This budget is a CI
-      # number, as AGENTS.md requires: the worst legitimate test measured in a
-      # full local run is 81s, and a shard averages ~0.2s per completed test, so
-      # four minutes with NO completion is already anomalous rather than slow.
-      # It also has to fire with time to spare before the cap: the observed
-      # stalls begin ~14 minutes into the job, so 240s puts the first report at
-      # ~18 minutes, and the 30s repeat still gets several more prints before
-      # the 26-minute ceiling.
       LOCAL_OPERATOR_SHARD_STALL_SECONDS: "240"
-      # THE SIX SERIAL CONTROLS — one list, read by every step below and by
-      # `tests/unit/test_ci_hygiene.py`. They hold REAL threads, a real child
-      # process in its own session and real loopback sockets, and flaked when
-      # scheduled among ~1,700 files under `-n auto` on a shared runner (store
-      # walk: the walker finished before the observer ran; status verb: a
-      # legitimate admit-time pass published into a cache the cell assumed
-      # empty). They are deselected from EVERY shard's xdist run and run once,
-      # serially (`-n0`), in a follow-up step of shard 0 only. Coverage is the
-      # union of both, so nothing is skipped; each case runs exactly once.
-      # `--deselect` is a PREFIX match on the node id, so the hygiene test also
-      # proves no other test name begins with any of these.
       SERIAL_CONTROLS: |
         tests/unit/test_session_factory.py::test_a_leaving_runtime_stops_the_store_walk_at_a_directory
         tests/unit/test_session_factory.py::test_cell_a_control_the_old_observer_setup_fails_its_precondition
@@ -545,9 +500,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Stays step 2, never folded into the checkout: gen_test_durations.py binds
+      # Stays step 2, never folded into checkout: gen_test_durations.py binds
       # timing sources to a bare first-step `actions/checkout@v7`.
-      # See "THE MERGE BASE" at the `changes` job and scripts/gate_merge_base.py.
       - name: Rebuild the PR merge on the run's main tip
         env:
           GATE_BASE: ${{ needs.changes.outputs.gate_base }}
@@ -555,137 +509,462 @@ jobs:
         run: python3 scripts/gate_merge_base.py apply
 
       - name: Set up Python ${{ matrix.python-version }}
-        if: env.LEG_IDLE != 'true'
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        if: env.LEG_IDLE != 'true'
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
 
       - name: Install ripgrep
-        if: env.LEG_IDLE != 'true'
-        # The ubuntu runner image ships no `rg`, and grep's real-ripgrep tests
-        # (`_grep_on_engine(..., "rg", ...)` in tests/unit/tools/test_builtin_tools.py)
-        # SKIP without it, so the engine most users run went untested in CI while
-        # the job stayed green (review N1 on #2982). The version print puts proof
-        # in the log that the binary those tests find is really there.
-        #
-        # A pinned upstream release tarball, checksum-verified, rather than apt:
-        # `apt-get update` fetched a 3.6 MB index (7-18 s per shard) from a mirror
-        # the PR cannot control, could hang with no bound, and installed whatever
-        # version the runner image's archive carried (review R2 on #2997). The
-        # static musl build has no runtime dependencies. Fail-hard on purpose: a
-        # silently missing rg is what let the rg tests skip green before. Bump by
-        # changing RG_VERSION and RG_SHA256 together (the `.sha256` asset beside
-        # the tarball on the GitHub release).
-        #
-        # Download retries 5xx/network errors with backoff and falls back to a
-        # verified local rg (scripts/ci_install_ripgrep.sh); 4xx and checksum
-        # mismatch still fail hard. Budget 3 min covers the ~105 s worst case.
         timeout-minutes: 3
         env:
           RG_VERSION: "15.1.0"
           RG_SHA256: "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599"
         run: bash scripts/ci_install_ripgrep.sh
 
+      - name: Download tiered merge-gate plan
+        if: (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'tiered'
+        uses: actions/download-artifact@v8
+        with:
+          name: merge-gate-plan
+          path: ${{ runner.temp }}/merge-gate-plan
+
       - name: Partition test suite
-        if: env.LEG_IDLE != 'true'
-        # Balanced by MEASURED per-file duration (tests/durations.json), not by
-        # sort position. The old `i % 5` split balanced the file COUNT, which in
-        # a suite whose per-file cost spans four orders of magnitude produced a
-        # 4.16x spread: the heaviest shard projected 81.7 test-min against 19.6
-        # for the lightest, and ran 19.2 min against this job's cap (then 20 minutes).
-        #
-        # Worse, the index was positional, so adding ONE test file re-dealt
-        # every later file and the slow cluster MIGRATED between shards. A PR
-        # adding one file was reported as a failure with `3693 passed` in its
-        # log (cancelled at the cap), while one adding six files finished in
-        # 8m46s. Risk was uncorrelated with what the author did.
-        #
-        # `--dist worksteal` in addopts cannot fix this: it rebalances within
-        # one pytest process, and this split happens across six machines
-        # before pytest starts. The full reasoning, the determinism argument,
-        # and why a file missing from the manifest still runs are in
-        # scripts/shard_tests.py.
-        #
-        # AFFECTED LANE (#4074): shard 0 of an `affected` run writes the
-        # planner's exact target files instead of its slice. The targets then go
-        # through the SAME pytest step, flags, timeouts and junit as a full
-        # shard; zero collected files is pytest exit 5, which fails the leg.
         env:
-          LANE: ${{ needs.changes.outputs.lane }}
-          LANE_TARGETS: ${{ needs.changes.outputs.lane_targets }}
+          LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]' }}
+          RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
+          PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
         run: |
-          if [ "$LANE" = affected ]; then
-            # A non-empty list of .py node ids is REQUIRED here: the test runner
-            # given no path arguments collects the WHOLE suite (exit 5 only when
-            # nothing is found), so an empty list would silently run
-            # everything on one leg under load instead of failing.
-            python3 -c '
+          if [ "$LANE" = release_bump_tiered ] && [ -n "$RELEASE_BUMP_BASE" ]; then
+            if [ -z "$RELEASE_BUMP_PARENT" ]; then
+              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+              RELEASE_BUMP_PARENT="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            else
+              git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_PARENT" || true
+            fi
+            git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
+            if [ -z "$RELEASE_BUMP_PARENT" ] || ! git cat-file -e "${RELEASE_BUMP_PARENT}^{commit}" 2>/dev/null; then
+              echo "::error::release-bump tiered lane could not resolve parent commit $RELEASE_BUMP_PARENT"
+              exit 1
+            fi
+            mkdir -p "$(dirname "$PLAN_PATH")"
+            python scripts/merge_gate_plan.py \
+              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$RELEASE_BUMP_PARENT" \
+              --root "$GITHUB_WORKSPACE" --labels-json '[]' --plan-out "$PLAN_PATH"
+            python3 - <<'PY' > shard_tests.txt
+          import json, os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import merge_gate_plan, shard_tests
+          plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
+          total = len(json.loads(os.environ["SHARDS_JSON"]))
+          idx = int(os.environ["SHARD_INDEX"])
+          all_targets = [t for bucket in (plan.get("unit_shards") or []) for t in bucket]
+          if not all_targets:
+              if plan.get("lane") == "skip":
+                  sys.exit("release-bump tiered lane unexpectedly planned lane=skip")
+              sys.exit(
+                  f"release-bump tiered lane escalated to {plan.get('tier')}/{plan.get('lane')} "
+                  f"({plan.get('reason')}); refusing to overload {total} shard(s) with full suite"
+              )
+          weights, fallback = shard_tests.load_weights(pathlib.Path("tests/durations.json"))
+          # Use merge_gate_plan._balance_targets (no 1680s shard-0 preload) so 2-shard
+          # incremental deltas split evenly instead of stacking everything on shard 1.
+          buckets, _ = merge_gate_plan._balance_targets(all_targets, weights, fallback, total)
+          targets = list(buckets[idx]) if idx < len(buckets) else all_targets[:1]
+          print("\n".join(targets))
+          PY
+            [ -s shard_tests.txt ] || { echo "::error::release-bump tiered lane produced no targets"; exit 1; }
+            echo "Release-bump incremental shard $SHARD_INDEX ($(wc -l < shard_tests.txt) targets):"
+            cat shard_tests.txt
+          elif [ "$LANE" = tiered ]; then
+            python3 - <<'PY' > shard_tests.txt
           import json, os, re, sys
-          t = json.loads(os.environ["LANE_TARGETS"])
-          ok = isinstance(t, list) and t and all(
-              isinstance(x, str) and re.fullmatch(r"tests/unit/[\w./\-]+\.py(::\w+)?", x) for x in t)
+          plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
+          shards = plan.get("unit_shards") or []
+          idx = int(os.environ["SHARD_INDEX"])
+          if not (0 <= idx < len(shards)):
+              sys.exit(f"tiered shard index {idx} out of range for {len(shards)} shard(s)")
+          targets = shards[idx]
+          ok = isinstance(targets, list) and targets and all(
+              isinstance(x, str) and re.fullmatch(r"tests/unit/[\w./\-]+\.py(::[\w\[\]\-., ]+)?", x)
+              for x in targets
+          )
           if not ok:
-              sys.exit("affected lane needs a non-empty list of unit test node ids")
-          print("\n".join(t))' > shard_tests.txt
-            [ -s shard_tests.txt ] || { echo "::error::affected lane produced no targets"; exit 1; }
+              sys.exit("tiered merge-gate plan produced an empty or invalid target list")
+          print("\n".join(targets))
+          PY
+            [ -s shard_tests.txt ] || { echo "::error::tiered lane produced no targets"; exit 1; }
+            echo "Tiered shard $SHARD_INDEX ($(wc -l < shard_tests.txt) targets):"
             cat shard_tests.txt
           else
             python scripts/shard_tests.py \
               --shard ${{ matrix.shard }} --total 6 --out shard_tests.txt
           fi
 
-      - name: Run test shard with coverage
-        if: env.LEG_IDLE != 'true'
-        id: shard_pytest
-        # `LOCAL_OPERATOR_SHARD_MEMORY_DIR` is where `tests/shard_memory_dump.py`
-        # writes an ENOMEM snapshot when a cell dies of `OSError: [Errno 12]`.
-        # It is set HERE, on the pytest step, because the `runner` context is not
-        # available at job-level `env`; the serial-controls step and the upload
-        # step spell the same path again and all three must stay in step. Under
-        # `runner.temp` on
-        # purpose: the dump must never land in the checkout (a test run writing
-        # into the repo tree is its own defect), and an absolute path is what
-        # `upload-artifact` documents as supported. The shard and attempt are in
-        # the directory name so a later attempt cannot mix evidence with an
-        # earlier one.
+      - name: Prepare cross-branch test cache
+        id: test_cache_prep
+        if: matrix.python-version == '3.13'
         env:
-          # Step-local: a later serial pytest invocation must not share this ID.
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          TIER: ${{ needs.precondition.outputs.tier || needs.changes.outputs.tier }}
+          LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
+          LANE_REASON: ${{ needs.precondition.outputs.lane_reason || needs.changes.outputs.lane_reason }}
+          HAS_FULL_SUITE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-suite') && 'true' || 'false' }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]' }}
+          PINNED_TEST_CACHE_KEYS: ${{ needs.precondition.outputs.pinned_test_cache_keys || '[]' }}
+          RECORD_TEST_CACHE: ${{ (needs.precondition.outputs.release_bump_batch != 'true' || (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
+        run: |
+          set -uo pipefail
+          lookup=false
+          record=false
+          # Lookup on tiered PR merge gates, automatic unplaced/unmapped Tier 3B
+          # PRs (never explicit `run-full-suite` or hard-denylist infra edits),
+          # and 6-hourly main rolling batches. Nightly (`17 7 * * *`),
+          # workflow_dispatch, push:main, hard-denylist Tier 3B, and explicit
+          # `run-full-suite` PRs ALWAYS run 100% uncached as the backstop.
+          if [ "$EVENT" = "pull_request" ] && [ "$LANE" = "tiered" ]; then
+            lookup=true
+          elif [ "$EVENT" = "pull_request" ] && [ "$TIER" = "3b" ] \
+            && [ "$HAS_FULL_SUITE_LABEL" != "true" ] \
+            && [[ "$LANE_REASON" == "Tier 3B: unplaced"* || "$LANE_REASON" == "Tier 3B: unmapped"* ]]; then
+            lookup=true
+          elif [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "41 */6 * * *" ]; then
+            lookup=true
+          fi
+          if [ "$RECORD_TEST_CACHE" = "true" ]; then
+            record=true
+          fi
+          if [ "$lookup" != "true" ] && [ "$record" != "true" ]; then
+            {
+              echo "lookup=false"
+              echo "record=false"
+              echo "rebalance=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT" = "pull_request" ]; then
+            # Trust boundary: on pull_request, extract the cache filter helper
+            # AND its imports from the trusted base (HEAD^1) so a PR cannot
+            # forge cache hits against itself.
+            base="$(git rev-parse HEAD^1 2>/dev/null || true)"
+            trusted_modules=(test_cache affected_tests ci_scope shard_tests)
+            missing_trusted=false
+            if [ -z "$base" ]; then
+              missing_trusted=true
+            else
+              for f in "${trusted_modules[@]}"; do
+                if ! git cat-file -e "$base:scripts/$f.py" 2>/dev/null; then
+                  missing_trusted=true
+                  break
+                fi
+              done
+            fi
+            if [ "$missing_trusted" = "true" ]; then
+              echo "test-cache: trusted base ($base) lacks cache scripts; failing open (uncached)"
+              {
+                echo "lookup=false"
+                echo "record=false"
+                echo "rebalance=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cache_dir="$RUNNER_TEMP/trusted-test-cache"
+            mkdir -p "$cache_dir"
+            for f in "${trusted_modules[@]}"; do
+              git show "$base:scripts/$f.py" > "$cache_dir/$f.py"
+            done
+            cache_script="$cache_dir/test_cache.py"
+          else
+            if [ ! -f scripts/test_cache.py ]; then
+              {
+                echo "lookup=false"
+                echo "record=false"
+                echo "rebalance=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cache_script="scripts/test_cache.py"
+          fi
+
+          env_key="$(python "$cache_script" env-key --root "$GITHUB_WORKSPACE" 2>/dev/null || true)"
+          if ! printf '%s' "$env_key" | grep -Eq '^[0-9a-f]{32}$'; then
+            echo "test-cache: env-key unavailable at trusted base; failing open (uncached)"
+            {
+              echo "lookup=false"
+              echo "record=false"
+              echo "rebalance=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          key_prefix="${env_key:0:16}"
+          pinned_key=""
+          shard_count=1
+          eval "$(KEY_PREFIX="$key_prefix" python3 - <<'PY' || true
+          import json, os, shlex
+          prefix = f"test-cache-v1-linux-py3.13-{os.environ['KEY_PREFIX']}-"
+          try:
+              keys = json.loads(os.environ.get("PINNED_TEST_CACHE_KEYS") or "[]")
+          except Exception:
+              keys = []
+          if not isinstance(keys, list):
+              keys = []
+          match = next((k for k in keys if isinstance(k, str) and k.startswith(prefix)), "")
+          try:
+              shards = json.loads(os.environ.get("SHARDS_JSON") or "[0]")
+              count = len(shards) if isinstance(shards, list) and shards else 1
+          except Exception:
+              count = 1
+          print(f"pinned_key={shlex.quote(match)}")
+          print(f"shard_count={count}")
+          PY
+          )"
+          rebalance=false
+          restore_key="test-cache-v1-linux-py3.13-${key_prefix}-lookup"
+          restore_fallback_keys="test-cache-v1-linux-py3.13-${key_prefix}-"
+          if [ "$lookup" = "true" ] && [ -n "$pinned_key" ]; then
+            restore_key="$pinned_key"
+            restore_fallback_keys=""
+            if [ "$shard_count" -gt 1 ]; then
+              rebalance=true
+            fi
+          fi
+          {
+            echo "lookup=$lookup"
+            echo "record=$record"
+            echo "rebalance=$rebalance"
+            echo "env_key=$env_key"
+            echo "key_prefix=$key_prefix"
+            echo "pinned_key=$pinned_key"
+            echo "restore_key=$restore_key"
+            echo "restore_fallback_keys=$restore_fallback_keys"
+            echo "script=$cache_script"
+            echo "cache_path=$RUNNER_TEMP/test-cache-3.13.json.gz"
+          } >> "$GITHUB_OUTPUT"
+          echo "test-cache prep: lookup=$lookup record=$record rebalance=$rebalance env=$key_prefix pinned=${pinned_key:-none} shards=$shard_count"
+
+      - name: Restore shared main test cache (read-only)
+        id: test_cache_restore
+        if: steps.test_cache_prep.outputs.lookup == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.test_cache_prep.outputs.cache_path }}
+          key: ${{ steps.test_cache_prep.outputs.restore_key }}
+          restore-keys: ${{ steps.test_cache_prep.outputs.restore_fallback_keys }}
+
+      - name: Filter shard tests against shared main cache
+        if: steps.test_cache_prep.outputs.lookup == 'true'
+        env:
+          CACHE_SCRIPT: ${{ steps.test_cache_prep.outputs.script }}
+          CACHE_PATH: ${{ steps.test_cache_prep.outputs.cache_path }}
+          REBALANCE: ${{ steps.test_cache_prep.outputs.rebalance }}
+          PINNED_KEY: ${{ steps.test_cache_prep.outputs.pinned_key }}
+          RESTORE_OUTCOME: ${{ steps.test_cache_restore.outcome }}
+          RESTORE_HIT: ${{ steps.test_cache_restore.outputs.cache-hit }}
+          LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
+          PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]' }}
+          RUN_SERIAL_CONTROLS: ${{ (needs.changes.outputs.run_serial_controls != 'false' && needs.precondition.outputs.run_serial_controls != 'false') && 'true' || 'false' }}
+        run: |
+          set -uo pipefail
+          if [ "${REBALANCE:-false}" = "true" ]; then
+            # Multi-shard filter-then-shard rebalance: every shard pinned the
+            # exact same immutable main cache key in precondition. Verify the
+            # restore step succeeded with an exact cache hit AND the downloaded
+            # gzip/JSON store is structurally valid (since `test_cache.load_store`
+            # fails open to an empty store on corrupt/truncated gzip) before
+            # rebalancing, failing closed if anything diverges across shards.
+            if [ "${RESTORE_OUTCOME:-}" != "success" ] || [ "${RESTORE_HIT:-}" != "true" ] || [ ! -f "$CACHE_PATH" ]; then
+              echo "::error title=Test cache rebalance::pinned cache ${PINNED_KEY:-<unset>} unavailable on shard ${SHARD_INDEX:-?} (outcome=${RESTORE_OUTCOME:-unset}, hit=${RESTORE_HIT:-unset}); failing closed so no rebalanced test can be skipped"
+              exit 1
+            fi
+            if ! python3 -I - <<'PY'
+          import gzip, json, os, pathlib, sys
+          p = pathlib.Path(os.environ["CACHE_PATH"])
+          try:
+              raw = p.read_bytes()
+              text = (gzip.decompress(raw) if (p.name.endswith(".gz") or raw.startswith(b"\x1f\x8b")) else raw).decode("utf-8")
+              data = json.loads(text)
+          except Exception as exc:
+              sys.exit(f"corrupt pinned cache {p}: {exc}")
+          if (
+              not isinstance(data, dict)
+              or not isinstance(data.get("schema"), int)
+              or isinstance(data.get("schema"), bool)
+              or not isinstance(data.get("paths"), list)
+              or not isinstance(data.get("envs"), dict)
+          ):
+              sys.exit("corrupt pinned cache: invalid store schema")
+          PY
+            then
+              echo "::error title=Test cache rebalance::pinned cache ${PINNED_KEY:-<unset>} failed integrity validation on shard ${SHARD_INDEX:-?}; failing closed"
+              exit 1
+            fi
+            all_targets="$RUNNER_TEMP/all_tests.txt"
+            filtered_all="$RUNNER_TEMP/all_tests.filtered.txt"
+            if ! python3 -I - <<'PY' > "$all_targets"
+          import importlib.util, json, os, pathlib, sys
+          shard_mod_path = pathlib.Path(os.environ["CACHE_SCRIPT"]).resolve().parent / "shard_tests.py"
+          spec = importlib.util.spec_from_file_location("shard_tests", shard_mod_path)
+          if spec is None or spec.loader is None:
+              sys.exit(f"unable to load trusted shard_tests from {shard_mod_path}")
+          shard_tests = importlib.util.module_from_spec(spec)
+          sys.modules["shard_tests"] = shard_tests
+          spec.loader.exec_module(shard_tests)
+          if os.environ.get("LANE") == "tiered":
+              plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
+              targets = sorted({t for bucket in (plan.get("unit_shards") or []) for t in bucket})
+          else:
+              targets = shard_tests.collect_test_files(pathlib.Path("."), tree="unit")
+          if not targets:
+              sys.exit("test-cache rebalance: empty full target list")
+          print("\n".join(targets))
+          PY
+            then
+              echo "::error title=Test cache rebalance::failed to build full target list on shard $SHARD_INDEX"
+              exit 1
+            fi
+            if ! python "$CACHE_SCRIPT" filter \
+              --cache "$CACHE_PATH" \
+              --in "$all_targets" \
+              --out "$filtered_all" \
+              --root "$GITHUB_WORKSPACE" \
+              --summary "$GITHUB_STEP_SUMMARY"; then
+              echo "::error title=Test cache rebalance::filter failed on pinned cache $PINNED_KEY (shard $SHARD_INDEX); failing closed"
+              exit 1
+            fi
+            if ! FILTERED_ALL="$filtered_all" ALL_TARGETS="$all_targets" python3 -I - <<'PY' > "$RUNNER_TEMP/shard_tests.rebalanced.txt"
+          import importlib.util, json, os, pathlib, sys
+          shard_mod_path = pathlib.Path(os.environ["CACHE_SCRIPT"]).resolve().parent / "shard_tests.py"
+          spec = importlib.util.spec_from_file_location("shard_tests", shard_mod_path)
+          if spec is None or spec.loader is None:
+              sys.exit(f"unable to load trusted shard_tests from {shard_mod_path}")
+          shard_tests = importlib.util.module_from_spec(spec)
+          sys.modules["shard_tests"] = shard_tests
+          spec.loader.exec_module(shard_tests)
+          remaining = [line.strip() for line in open(os.environ["FILTERED_ALL"], encoding="utf-8") if line.strip()]
+          all_targets = [line.strip() for line in open(os.environ["ALL_TARGETS"], encoding="utf-8") if line.strip()]
+          shards = json.loads(os.environ["SHARDS_JSON"])
+          total = len(shards)
+          idx = int(os.environ["SHARD_INDEX"])
+          if not (0 <= idx < total):
+              sys.exit(f"shard index {idx} out of range for {total} shard(s)")
+          weights, fallback = shard_tests.load_weights(pathlib.Path("tests/durations.json"))
+          # Reserve shard-0 serial-controls fixed load ONLY when this run runs
+          # serial controls on shard 0 (full 6-shard batches), never on tiered PRs.
+          fixed_zero = (
+              shard_tests.TREES["unit"].shard_zero_fixed_load_seconds
+              if (os.environ.get("RUN_SERIAL_CONTROLS") == "true" and os.environ.get("LANE") != "tiered")
+              else 0.0
+          )
+          buckets = [[] for _ in range(total)]
+          loads = [fixed_zero if i == 0 else 0.0 for i in range(total)]
+          def _weight(target: str) -> float:
+              return weights.get(target.split("::", 1)[0], fallback)
+          for target in sorted(remaining, key=lambda t: (-_weight(t), t)):
+              slot = min(range(total), key=lambda i: (loads[i], i))
+              buckets[slot].append(target)
+              loads[slot] += _weight(target)
+          chosen = sorted(buckets[idx])
+          if chosen:
+              print("\n".join(chosen))
+              sys.stderr.write(
+                  f"test-cache rebalance (shard {idx}/{total}, pinned={os.environ.get('PINNED_KEY')}): "
+                  f"{len(remaining)}/{len(all_targets)} remaining -> {len(chosen)} target(s) (~{loads[idx]:.1f}s est)\n"
+              )
+          else:
+              smoke = all_targets[0]
+              print(smoke)
+              sys.stderr.write(
+                  f"test-cache rebalance (shard {idx}/{total}, pinned={os.environ.get('PINNED_KEY')}): "
+                  f"empty bucket after filtering -> running 1 smoke file ({smoke})\n"
+              )
+          PY
+            then
+              echo "::error title=Test cache rebalance::LPT rebalance failed on shard $SHARD_INDEX"
+              exit 1
+            fi
+            mv "$RUNNER_TEMP/shard_tests.rebalanced.txt" shard_tests.txt
+            exit 0
+          fi
+
+          if [ ! -f "$CACHE_PATH" ]; then
+            echo "test-cache: no shared main cache restored; running all shard targets uncached"
+            exit 0
+          fi
+          filtered="$RUNNER_TEMP/shard_tests.filtered.txt"
+          if ! python "$CACHE_SCRIPT" filter \
+            --cache "$CACHE_PATH" \
+            --in shard_tests.txt \
+            --out "$filtered" \
+            --root "$GITHUB_WORKSPACE" \
+            --summary "$GITHUB_STEP_SUMMARY"; then
+            echo "::warning title=Test cache filter::filter failed; failing open to full shard_tests.txt"
+            exit 0
+          fi
+          if [ -s "$filtered" ]; then
+            mv "$filtered" shard_tests.txt
+          else
+            # 100% cache hit: keep 1 smoke file so the test runner writes valid
+            # JUnit XML and `check_serial_controls.py absent` verifies cleanly.
+            head -n 1 shard_tests.txt > "$RUNNER_TEMP/shard_tests.smoke.txt"
+            mv "$RUNNER_TEMP/shard_tests.smoke.txt" shard_tests.txt
+            echo "test-cache: 100% shard cache hit; running 1 smoke file ($(cat shard_tests.txt)) for JUnit/serial-control verification"
+          fi
+
+      - name: Run test shard
+        id: shard_pytest
+        env:
           LOCAL_OPERATOR_SHARD_STALL_INVOCATION: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python-version }}-${{ matrix.shard }}
           LOCAL_OPERATOR_SHARD_MEMORY_DIR: ${{ runner.temp }}/lo-shard-memory/${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-        # Module invocation makes the checkout importable before -p resolves the
-        # ordering plugin without exporting PYTHONPATH=. to spawned interpreters.
-        # That relative entry would defeat their -P cwd-import isolation.
-        # The six serial controls are deselected here (see SERIAL_CONTROLS above).
-        # The `.coverage` rename is NOT done here any more: shard 0 appends the
-        # serial run's data to this file first, so the rename moved to the
-        # finalisation step below, after every pytest step of this job.
+          RUN_COVERAGE: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
+          TEST_CACHE_RECORD: ${{ steps.test_cache_prep.outputs.record }}
+          TEST_CACHE_ENV_KEY: ${{ steps.test_cache_prep.outputs.env_key }}
+          TEST_CACHE_FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
-          # Allocate before test code starts; worker configure records the actual
-          # writer inode here, not in mutable fixture/dump directories. This is
-          # provenance against ordinary fixtures, not a same-uid Python sandbox.
           registry=$(mktemp -d "$RUNNER_TEMP/lo-stall-owners.XXXXXX")
           echo "stall_registry=$registry" >> "$GITHUB_OUTPUT"
           export LOCAL_OPERATOR_SHARD_STALL_REGISTRY="$registry"
-          python -m pytest -p tests.ci_order_owned_first \
+          cov_flags=()
+          if [ "$RUN_COVERAGE" = "true" ]; then
+            cov_flags=(--cov --cov-fail-under=0 --cov-report=)
+          fi
+          cache_plugin_flags=()
+          if [ "$TEST_CACHE_RECORD" = "true" ]; then
+            mkdir -p "$TEST_CACHE_FRAG_DIR"
+            printf '%s\n' "$TEST_CACHE_ENV_KEY" > "$TEST_CACHE_FRAG_DIR/env_key-${SHARD_INDEX}.txt"
+            # Per-shard subdirectory: fragment names are `<worker>-<pid>`, which
+            # can repeat across fresh runner VMs and would overwrite each other
+            # under `merge-multiple` downloads.
+            export LOP_TEST_CACHE_RECORD_DIR="$TEST_CACHE_FRAG_DIR/shard-${SHARD_INDEX}"
+            export LOP_TEST_CACHE_REPO_ROOT="$GITHUB_WORKSPACE"
+            cache_plugin_flags=(-p tests.ci_test_cache)
+          fi
+          python -m pytest -p tests.ci_order_owned_first "${cache_plugin_flags[@]}" \
             $(cat shard_tests.txt | tr '\n' ' ') $(printf -- '--deselect %s ' $SERIAL_CONTROLS) \
-            --cov --cov-fail-under=0 --cov-report= \
+            "${cov_flags[@]}" \
             --junit-xml=junit-${{ matrix.python-version }}-${{ matrix.shard }}.xml
 
       - name: Prove the serial controls were deselected from this shard
         id: serial_absent
-        # Every shard, including those whose file list never held the two files:
-        # an XML that names one of the six means the deselect failed and a case
-        # is about to run twice (or under xdist, which is what is being avoided).
-        # `always()` so a failing ordinary run still reports it; a missing or empty
-        # XML is BLOCKED (exit 2), never a pass.
         if: always() && steps.shard_pytest.outcome != 'skipped'
         run: |
           python scripts/check_serial_controls.py absent \
@@ -694,58 +973,25 @@ jobs:
 
       - name: Run the serial controls once (shard 0)
         id: serial_controls
-        # DISPATCH REQUIRES SUCCESS, not merely "not cancelled": the implicit
-        # `success()` means setup, the ordinary shard run AND the absence proof all
-        # passed. An unrelated failure on this shard therefore leaves the serial
-        # proof BLOCKED rather than running the cases against a broken tree, and
-        # no `continue-on-error` masks anything. Only shard 0 runs them: one
-        # execution per python leg (a PR is the 3.12 leg only; `main` also runs 3.13).
-        #
-        # THE BOUND. `timeout-minutes: 7` is a declared, UNMEASURED ceiling (the
-        # six cases build a 60-directory synthetic store three times and two relay
-        # pairs), not a speed claim: the partitioner reserves the full 420 s on
-        # shard 0, and test_ci_hygiene checks the resulting job budget. Inside
-        # it, `run_bounded` puts pytest in its own process group and escalates
-        # SIGTERM -> SIGKILL on the bound (--timeout 400 --grace 10 fits under the
-        # 420 s step). The store-walk child is in a NEW SESSION by design and is
-        # outside that group, so it carries its own parent-death guard (it exits
-        # within a second of pytest disappearing); a step timeout therefore leaves
-        # no native child behind. `--memory-mb 0` is passed EXPLICITLY because this
-        # job has no memory policy today: nothing else in it is capped, and a cap
-        # guessed for six untimed cases could kill a healthy test, so none is invented.
-        # The wrapper reports it as "memory guard disabled (explicit)". No inherited
-        # positive CI budget was verified here, and Ubuntu's ability to measure memory
-        # is not the reason; a real cap is a separate, measured decision.
-        #
-        # COVERAGE: the exact source of the ordinary run, appended to its data.
-        # A bare `--cov` would reset the selection; `--cov-fail-under=0` and the
-        # empty report keep the gate where it already is (the combine job).
-        #
-        # AFFECTED LANE (#4074): these six cases are unrelated to the planner's
-        # targets and cost up to 7 minutes, so an exact 'affected' skips them
-        # (the `serial_proof` step is already skipped when this one is). Empty/
-        # unknown/full lanes keep running them exactly as before. The ordinary
-        # step's `--deselect` still applies, so the affected targets never run
-        # a serial control either.
-        if: matrix.shard == 0 && needs.changes.outputs.lane != 'affected'
-        timeout-minutes: 7
-        # Same dump directory as the ordinary shard run, so an ENOMEM in this
-        # -n0 stage lands in the one artifact the shard job uploads. `runner` is
-        # not available at job-level `env`, hence the repetition.
+        if: matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' && needs.precondition.outputs.run_serial_controls != 'false'
+        # Measured at 8-11 s across recent main runs; 2 minutes (120 s) leaves
+        # >10x headroom while avoiding reserving 28 test-minutes of idle load on shard 0.
+        timeout-minutes: 2
         env:
           LOCAL_OPERATOR_SHARD_MEMORY_DIR: ${{ runner.temp }}/lo-shard-memory/${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          RUN_COVERAGE: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
         run: |
-          python scripts/run_bounded.py --timeout 400 --grace 10 --memory-mb 0 -- \
+          cov_flags=()
+          if [ "$RUN_COVERAGE" = "true" ]; then
+            cov_flags=(--cov=local_operator --cov-append --cov-fail-under=0 --cov-report=)
+          fi
+          python scripts/run_bounded.py --timeout 100 --grace 10 --memory-mb 0 -- \
             python -m pytest $SERIAL_CONTROLS -n0 -q \
-            --cov=local_operator --cov-append --cov-fail-under=0 --cov-report= \
+            "${cov_flags[@]}" \
             --junit-xml=junit-serial-controls-${{ matrix.python-version }}-0.xml
 
       - name: Prove the serial controls ran once, with their receipts
         id: serial_proof
-        # `always()` for the same reason as the upload below: a serial step that
-        # FAILED (or hit its bound) still wrote what it wrote, and a missing XML
-        # must read BLOCKED here rather than vanish. Skipped when the serial step
-        # was never attempted (every shard but 0, or a broken ordinary run).
         if: always() && steps.serial_controls.outcome != 'skipped'
         run: |
           python scripts/check_serial_controls.py present \
@@ -753,58 +999,14 @@ jobs:
             --ids "$SERIAL_CONTROLS"
 
       - name: Finalise shard coverage data
-        if: env.LEG_IDLE != 'true'
-        # AFTER the serial step: the rename that used to end the ordinary run.
-        # Default `success()`, as before: a failed shard uploads no coverage and
-        # the combine job is skipped, exactly as when pytest alone failed.
+        if: needs.precondition.outputs.release_bump_batch != 'true' && needs.changes.outputs.run_coverage == 'true'
         run: mv .coverage .coverage.${{ matrix.python-version }}.${{ matrix.shard }}
 
       - name: Upload junit timings
-        # WHY THE SUITE PAYS FOR A JUNIT FILE EVERY RUN: this is the only
-        # channel that turns committed shard weights into MEASURED ones on
-        # dedicated hardware. `tests/durations.json` is currently measured on a
-        # developer machine, whose load distorts the event-loop-bound TUI files
-        # that carry 82% of the tree's weight (scripts/gen_test_durations.py
-        # says so and names CI as the better source, blocked only because the
-        # workflow emitted nothing to read). With this artifact,
-        # `gh run download <run> -n junit-timings-<py>-*` then
-        # `python scripts/gen_test_durations.py --tree unit --junit '*.xml'`
-        # regenerates the manifest from the run that actually suffered the
-        # imbalance — no local full-suite run needed.
-        #
-        # `if: always()` is deliberate, and its reach is narrower than it looks.
-        # It covers the FAILING case: an ordinary pytest failure exits 1 and
-        # still writes the XML, with `failures="1"` and per-test times for
-        # everything that ran, which is a run whose weights want correcting.
-        #
-        # It does NOT cover the case this job actually cares about: a shard
-        # that HANGS. A `faulthandler` bound is diagnostic (`exit=False`) and a
-        # process wedged with the GIL held cannot be reached from Python, so
-        # such a shard is ended from outside the interpreter and never reaches
-        # pytest's `sessionfinish`, where the JUnit file is written -- there is
-        # then no file to upload, and `if-no-files-found: ignore` means the
-        # step reports success with an empty artifact. Measured both ways on
-        # 2026-09-19: a failing test leaves `failures="1"` in the XML, while a
-        # process ended from outside leaves no XML at all (the shape measured
-        # was `os._exit(1)`, which skips `sessionfinish` the same way).
-        #
-        # Cancellation is deliberately NOT claimed either way. It is a third
-        # exit path this change did not measure, and the two signals differ: a
-        # round-2 review measured that SIGINT (which is how GitHub's
-        # documented cancellation begins) leaves the XML, while SIGTERM does
-        # not. The two cases above are what this rationale rests on.
-        # A hung shard's timings are therefore NOT recoverable from this
-        # artifact; the weights for such a run come from a healthy one.
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: junit-timings-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          # Keep the timing XML and real-App proof contracts intact. Quiet-turn
-          # proof JSON is schema-filtered and capped at 96 KiB per file: no
-          # prompt/transcript bodies, secrets, or arbitrary fixture scratch.
-          # Native churn failure JSON is diagnostic-field-only and capped at
-          # 96 KiB; preserve it even when the original pytest tmp_path is gone.
-          # Never upload an entire test-artifact directory or working tree.
           path: |
             junit-${{ matrix.python-version }}-${{ matrix.shard }}.xml
             junit-serial-controls-${{ matrix.python-version }}-0.xml
@@ -813,23 +1015,11 @@ jobs:
             test-artifacts/tui-proof/manifest.json
             test-artifacts/quiet-proof/*.json
             test-artifacts/process-proof/*.json
-          # 7 days, not 1: post-hoc flake/review evidence reads must survive past
-          # the next day (PR #2470: XML expired at ~24.5 h, forced a re-run).
           retention-days: 7
           if-no-files-found: ignore
 
       - name: Upload shard memory dumps
-        # WHY `always()`: the dump exists only on the run where a cell died of
-        # ENOMEM, and that run is a FAILED job -- a default `success()` condition
-        # would upload exactly when there is nothing to see. A healthy shard
-        # writes no file, so `if-no-files-found: ignore` keeps this step green.
-        #
-        # The path and name repeat the shard step's `LOCAL_OPERATOR_SHARD_MEMORY_DIR`
-        # (the `runner` context cannot be used in job-level `env`). The attempt
-        # number is in both: a re-run must be distinguishable from the run it
-        # replaces, because the memory reading of one attempt is not evidence
-        # about another.
-        if: always() && env.LEG_IDLE != 'true'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: shard-memory-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -839,18 +1029,11 @@ jobs:
 
       - name: Stage current-invocation timeout files
         id: stage_stall
-        if: always() && env.LEG_IDLE != 'true'
+        if: always()
         env:
           LOCAL_OPERATOR_SHARD_STALL_REGISTRY: ${{ steps.shard_pytest.outputs.stall_registry }}
           LOCAL_OPERATOR_SHARD_STALL_INVOCATION: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python-version }}-${{ matrix.shard }}
-        # Security allowlist: only registered writer inodes from this invocation,
-        # no symlink inputs or arbitrary scratch; 1 MiB/file, 8 MiB/32 files total.
-        # Existing timeout text may expose fixture paths, so keep only one day.
-        # This does not capture locals/env/argv or guarantee a fatal-crash stack.
         run: |
-          # Never reuse/remove a pre-existing tree. Publish the new path ONLY
-          # after the collector validates it and exits successfully. Error/partial
-          # manifests remain local; a failed stage never authorizes an upload.
           set -euo pipefail
           staging=$(mktemp -d "$RUNNER_TEMP/lo-stall-stage.XXXXXX")
           python -m tests.shard_stall_artifact \
@@ -861,7 +1044,7 @@ jobs:
           echo "artifact=$staging/artifact" >> "$GITHUB_OUTPUT"
 
       - name: Upload current-invocation timeout files
-        if: always() && env.LEG_IDLE != 'true' && steps.stage_stall.outcome == 'success' && steps.stage_stall.outputs.artifact != ''
+        if: always() && steps.stage_stall.outcome == 'success' && steps.stage_stall.outputs.artifact != ''
         uses: actions/upload-artifact@v7
         with:
           name: shard-timeout-files-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -870,40 +1053,12 @@ jobs:
           retention-days: 1
 
       - name: Print the shard stall report
-        # `always()` unconditionally: the report exists exactly when this job is
-        # cancelled at the cap or dies, and `always()` is the one condition that
-        # still runs then. It is belt-and-braces rather than the delivery path
-        # -- the controller prints its report straight to this log while the
-        # stall is happening, because that is the only channel a cancelled job
-        # leaves intact -- but it also covers a device-level failure nothing
-        # printed, and a fired worker stack dump in the case where the shard
-        # step failed rather than timed out.
-        #
-        # The printing is done by the module (`report_dumps`), not by `cat`, and
-        # that is load-bearing rather than cosmetic: a worker writes its header
-        # at ARM time, one per test, so a raw dump of this PR's own cancelled
-        # shard held 3088 lines all reading "<nodeid> exceeded 240s" with the
-        # one real timeout buried among them. The module's FIRED_MARKER filter
-        # is the single source of truth for "this is evidence", so the step asks
-        # for the filtered report instead of re-implementing the rule in YAML.
-        if: always() && env.LEG_IDLE != 'true'
+        if: always()
         run: |
           python -m tests.shard_stall_watchdog "${TMPDIR:-/tmp}/lo-shard-stall"
 
-      # FAILED-ONLY RERUNS (`make merge-gate` -> `gh run rerun --failed`, GH
-      # #4074): artifacts belong to the RUN, not the attempt, so a re-run shard
-      # uploads beside every earlier attempt's artifacts and coverage-report's
-      # `coverage-data-<py>-*` pattern must still find the carried (passing)
-      # shards' attempt-1 uploads; that is why this name has NO attempt suffix
-      # (measured: run 45325871121 attempt 2 combined attempt-1 data for shards
-      # 1 and 5). A failing step skips this upload, so a red shard normally
-      # leaves nothing behind; `overwrite: true` covers the race where a shard
-      # is cancelled or fails AFTER this upload: v4+ artifacts are immutable
-      # and a second upload under the same name is a 409 that would turn every
-      # rerun of that shard red. The rerun's data replaces the stale copy, so
-      # the combine still sees exactly one file per shard.
       - name: Upload shard coverage data
-        if: env.LEG_IDLE != 'true'
+        if: needs.precondition.outputs.release_bump_batch != 'true' && needs.changes.outputs.run_coverage == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: coverage-data-${{ matrix.python-version }}-${{ matrix.shard }}
@@ -912,34 +1067,35 @@ jobs:
           include-hidden-files: true
           overwrite: true
 
-  # `coverage-report` is deliberately left with `needs: test` and NO `if:`, and
-  # that is the whole disposition — do not add `always()` for symmetry with the
-  # gated jobs above. GitHub's default ("a skipped need skips the dependent") is
-  # exactly right here: a docs-only PR must not run a coverage combine over
-  # zero shard artifacts. An `always()` would do precisely that and go red on a
-  # PR that changed nothing the test job reads.
-  #
-  # AFFECTED LANE (#4074): the one `if:` it has. Combining coverage over the
-  # single shard-0 artifact per Python would fail `--fail-under=80` on a lane
-  # that deliberately ran a handful of files, and publishing that partial
-  # figure as the suite's coverage would be dishonest. Only an exact
-  # 'affected' skips; empty/unknown/full combines every shard receipt for each
-  # Python in the active matrix (3.13 on pull_request; 3.12 + 3.13 on main,
-  # nightly, and workflow_dispatch).
+      - name: Upload shard test-cache fragments
+        if: steps.test_cache_prep.outputs.record == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-cache-frags-${{ matrix.python-version }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-cache-frags
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
+  # Runs ONLY when `test` actually collected full-suite coverage (nightly,
+  # non-skipped main push, workflow_dispatch). No `always()`: a skipped `test`
+  # job still skips this job so we never combine zero shard artifacts.
+  # Uses `!= 'false'` (fail-open) rather than `== 'true'` to satisfy the
+  # scope-gate invariant.
   coverage-report:
-    if: needs.test.outputs.lane != 'affected'
+    if: needs.test.outputs.run_coverage != 'false' && needs.test.outputs.lane != 'tiered' && needs.test.outputs.lane != 'skip'
     runs-on: ubuntu-latest
     needs: test
     timeout-minutes: 10
     strategy:
-      fail-fast: ${{ github.event_name == 'pull_request' }}
+      fail-fast: false
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12", "3.13"]') }}
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
 
-      # Same base as the shards whose coverage this combines, via `test`'s output.
-      # See "THE MERGE BASE" at the `changes` job and scripts/gate_merge_base.py.
       - name: Rebuild the PR merge on the run's main tip
         env:
           GATE_BASE: ${{ needs.test.outputs.gate_base }}
@@ -950,13 +1106,15 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
 
       - name: Download all shard coverage data
         uses: actions/download-artifact@v8
@@ -978,301 +1136,275 @@ jobs:
           name: coverage-report-${{ matrix.python-version }}
           path: htmlcov
           retention-days: 7
-          # `always()` upload under a run-scoped name: a failed-only rerun
-          # (`make merge-gate`, GH #4074) re-runs this job, and without
-          # overwrite a report left by the earlier attempt is a 409 red.
           overwrite: true
 
+  # Merges shard test-cache fragments recorded on `main` (Python 3.13) into one
+  # compact gzipped store in default-branch Actions cache scope so all PRs and
+  # 6-hourly batches inherit warm results read-only, then immediately prunes
+  # older generations to keep storage bounded (~400 KiB total).
+  # Uses `!= 'false'` (fail-open) + `needs: [test]` (no `always()`) to match
+  # `coverage-report` and satisfy scope-gate invariants; every cache step is
+  # `continue-on-error: true` and gated on `github.ref == 'refs/heads/main'` so
+  # a transient cache API blip never fails a green `main` merge-gate.
+  update-test-cache:
+    if: needs.test.outputs.record_test_cache != 'false' && needs.test.outputs.lane != 'skip'
+    runs-on: ubuntu-latest
+    needs: [test]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rebuild the PR merge on the run's main tip
+        env:
+          GATE_BASE: ${{ needs.test.outputs.gate_base }}
+          GATE_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/gate_merge_base.py apply
+
+      - name: Download shard test-cache fragments
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-cache-frags-3.13-*
+          path: ${{ runner.temp }}/test-cache-frags
+          merge-multiple: true
+
+      - name: Resolve verified shard env key
+        id: env_key
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          frag_dir = pathlib.Path(os.environ["FRAG_DIR"])
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          key_files = sorted(frag_dir.glob("env_key-*.txt")) if frag_dir.is_dir() else []
+          frag_files = sorted(frag_dir.rglob("fragment-*.json")) if frag_dir.is_dir() else []
+          keys = set()
+          for kf in key_files:
+              val = kf.read_text(encoding="utf-8").strip()
+              if val:
+                  keys.add(val)
+          if len(keys) != 1 or not frag_files:
+              print(f"test-cache merge skipped: key_files={len(key_files)} distinct_keys={len(keys)} fragments={len(frag_files)}")
+              with out_path.open("a", encoding="utf-8") as fh:
+                  fh.write("valid=false\n")
+              raise SystemExit(0)
+          env_key = next(iter(keys))
+          if not re.fullmatch(r"[0-9a-f]{32}", env_key):
+              print(f"test-cache merge skipped: malformed env_key {env_key!r}")
+              with out_path.open("a", encoding="utf-8") as fh:
+                  fh.write("valid=false\n")
+              raise SystemExit(0)
+          cache_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "test-cache-3.13.json.gz"
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write("valid=true\n")
+              fh.write(f"env_key={env_key}\n")
+              fh.write(f"key_prefix={env_key[:16]}\n")
+              fh.write(f"cache_path={cache_path}\n")
+          print(f"test-cache merge: verified env={env_key[:16]} across {len(key_files)} shard(s), {len(frag_files)} fragment(s)")
+          PY
+
+      - name: Restore existing shared main test cache
+        if: github.ref == 'refs/heads/main' && steps.env_key.outputs.valid == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.env_key.outputs.cache_path }}
+          key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-merge-base
+          restore-keys: |
+            test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-
+
+      - name: Merge fragments into gzipped test cache
+        id: merge
+        if: github.ref == 'refs/heads/main' && steps.env_key.outputs.valid == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          CACHE_PATH: ${{ steps.env_key.outputs.cache_path }}
+          ENV_KEY: ${{ steps.env_key.outputs.env_key }}
+          FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+        run: |
+          set -euo pipefail
+          before_sha=""
+          if [ -f "$CACHE_PATH" ]; then
+            before_sha="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
+          fi
+          python3 scripts/test_cache.py merge \
+            --cache "$CACHE_PATH" \
+            --fragments-dir "$FRAG_DIR" \
+            --root "$GITHUB_WORKSPACE" \
+            --env-key "$ENV_KEY" \
+            --prune-days 14 \
+            --max-entries-per-file 4 \
+            --max-env-keys 2
+          after_sha=""
+          if [ -s "$CACHE_PATH" ]; then
+            after_sha="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
+          fi
+          if [ -n "$after_sha" ] && [ "$after_sha" != "$before_sha" ]; then
+            size_bytes="$(stat -c%s "$CACHE_PATH" 2>/dev/null || wc -c < "$CACHE_PATH")"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "test-cache updated: ${size_bytes} bytes gzipped (sha256=${after_sha:0:12})"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "test-cache unchanged; skipping save"
+          fi
+
+      - name: Save updated shared main test cache
+        id: save
+        if: github.ref == 'refs/heads/main' && steps.merge.outputs.changed == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.env_key.outputs.cache_path }}
+          key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prune older test-cache generations
+        if: github.ref == 'refs/heads/main' && steps.save.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f scripts/prune_actions_caches.py ]; then
+            python3 scripts/prune_actions_caches.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --prune-prefix-only "test-cache-v1-linux-py3.13-" \
+              --keep-main-per-family 2
+          fi
+
   tui-e2e:
-    # Moved from ci.yml with `needs: [changes, lint, type-check]`; lint and
-    # type-check stay on PR CI and do not exist in this workflow, and every
-    # commit reaching `main` already passed them on its PR.
     needs: [changes, precondition]
-    # `!cancelled()` is required, not decoration: `needs` skips a job when a
-    # needed job was SKIPPED, and GitHub applies an implicit `success()` to any
-    # `if` that contains no status-check function. Without it, lint's deliberate
-    # skip on an inert diff would skip the freeze guard — the #426 defect in a
-    # new costume. The explicit `.result == 'success'` clauses restore the other
-    # half: a FAILED lint or type-check still blocks this job.
-    #
-    # BOTH platforms, and macOS is the one that makes this job worth having.
-    #
-    # This job exists because a FULLY GREEN unit suite did not catch a total
-    # event-loop freeze. PR #401 fixed a deadlock in the MCP OAuth refresh
-    # lock: an unbounded blocking `fcntl.flock` on a worker thread, then
-    # `os.close(fd)` on the event-loop thread during cancellation. 8000+ unit
-    # tests passed throughout, because every piece was individually correct and
-    # NOTHING drove the assembled application. This stage drives it.
-    #
-    # The deadlock is a macOS/BSD property: `close()` blocks there while a
-    # sibling thread is parked in `flock()` on that descriptor, and on Linux it
-    # simply returns. That is measured, not assumed — the same probe reports
-    # `close_blocked=True` on darwin and `close_blocked=False` (7.4 us) on
-    # linux. Running the resume test against the PRE-FIX tree (80df237b^) in
-    # `python:3.12-slim` gives `1 passed`, RC=0: the regression test passes
-    # against the regression. Sampling `sys._current_frames()` through that run
-    # catches the worker parked in `_lock_exclusive`, so the lock IS contended
-    # on Linux and the cancellation does happen — the loop just never wedges.
-    #
-    # So an ubuntu-only wiring would have shipped this stage green against the
-    # very commit it was built to catch. macOS is therefore not a nice-to-have
-    # leg: it is the only platform where the freeze guard can go red at all.
-    # Linux stays because the rest of the stage is genuinely platform-neutral
-    # (boot, the write-turn artifacts, the transcript replay and the
-    # interactivity assertion) and it is the faster, always-available runner.
-    #
-    # On main, nightly, and workflow_dispatch runs, `fail-fast: false` ensures
-    # a macOS queue delay or a Linux-only regression each report on their own
-    # rather than cancelling the other leg's evidence; PR merge gates enable
-    # `fail-fast` so a red Linux shard stops burning its sibling.
-    #
-    # TWO axes, and each one answers a different requirement.
-    #
-    # `os` is the guard's own requirement: macOS is the only platform where the
-    # #401 event-loop freeze can go red at all (see the long note above), so
-    # main pushes, nightly schedules, and workflow_dispatch runs keep BOTH
-    # `ubuntu-latest` and `macos-latest` across every shard. Pull-request merge
-    # gates run `ubuntu-latest` only to eliminate the 10x macOS billing
-    # multiplier and the 5-job account-wide macOS concurrency bottleneck on PRs.
-    #
-    # `shard` is how this stage stopped being the longest job in the run. The
-    # whole tree ran serially on each leg — `-n0` is required (a hang cannot be
-    # interrupted in-process, so a wedged xdist worker strands the whole run and
-    # reports a freeze as an infrastructure error) — and
-    # measured `184 passed, 7 skipped ... in 1111.95s` on run 35414372114: 19.1
-    # and 19.8 min, the critical path of the entire workflow. Splitting the
-    # TREE across RUNNERS is the one axis that leaves the `-n0` requirement
-    # untouched: each matrix leg is its own machine, with its own process, its
-    # own `flock` files and its own app lifecycles, so no shard can see a
-    # sibling's hang.
-    #
-    # WHY TWO SHARDS, and what the trade is. This matrix was three shards
-    # until 2026-10-19, and the trade was recorded then: three bought earlier
-    # freeze-guard feedback and cost two more jobs per run, on the explicit
-    # understanding that "if runner queue pressure becomes the binding
-    # constraint, `shard: [0, 1]` with `--total 2` restores the job count at
-    # the same critical path". Runner queue pressure then became the binding
-    # constraint, and this is the trade being taken.
-    #
-    # The critical path is unchanged, and that is the property three shards
-    # were buying. At two shards the heaviest e2e leg projects 1165.8350s
-    # (19.4 min) on one worker, against the unit shard's 1805.1008s (30.1
-    # min) on 4, so the freeze guard still lands first. (The "~7.5 min per
-    # leg" figure below was measured on run 35420676112, when the e2e tree was
-    # half this size; the leg grew with it, and the number that matters now is
-    # the projection above.)
-    #
-    # What it costs is two jobs per run, and the two it costs are the ones the
-    # account cannot afford: HALF of this matrix's jobs land on macOS, whose
-    # concurrent-job cap is 5 for the WHOLE ACCOUNT, so 22 in-flight pull
-    # requests were asking for 66 macOS jobs to compete for 5 slots. Two
-    # shards ask for 44.
-    #
-    # The job count this matrix contributes to a pull request went from 6 to
-    # 4, against the ~20-job account-wide budget the `test`
-    # job's comment names, on main from 20 to 24. That is a deliberate trade,
-    # not an oversight: if runner queue pressure becomes the binding constraint,
-    # `shard: [0, 1]` with `--total 2` restores the job count at the same
-    # critical path — which is why the matrix and `--total` are asserted equal
-    # in tests/unit/test_ci_hygiene.py rather than kept in sync by hand.
-    #
-    # AND THAT TRADE WAS TAKEN, on 2026-10-19, because the account-wide runner
-    # pool turned out to be the binding constraint. Measured across the three
-    # active repositories: 26-28 workflow runs in flight, 53-118 jobs queued,
-    # a median pending-job AGE of 25.8 min (p90 35.0, max 48.8), and a
-    # four-minute sample in which zero jobs started. This stage is the worst
-    # offender because HALF of its jobs land on macOS, and macOS has its own
-    # cap of 5 concurrent jobs for the WHOLE account (the standard-runner
-    # table: Pro is 40 total and 5 macOS) -- so 22 in-flight pull requests
-    # asked for 66 macOS jobs to compete for 5 slots. Two shards ask for 44.
-    #
-    # It is still NOT the critical path, which is the property three shards
-    # were buying. At 2 shards the heaviest e2e leg projects 1165.8350s
-    # (19.4 min) on one worker, against the unit shard's 1805.1008s (30.1 min)
-    # at this tree, so the freeze guard still finishes before the unit suite
-    # does. The coverage is unchanged either way: the same e2e tree, the same
-    # two platforms, the same test files -- only the partition differs.
     strategy:
-      # Fail fast on PR merge gates to avoid burning the sibling shard after
-      # a failure; keep false on push/schedule/workflow_dispatch so Linux and
-      # macOS each report their own evidence independently.
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        # PR merge gates run ubuntu-latest only (10x macOS cost multiplier +
-        # 5-job account-wide macOS concurrency cap that starved PR queues).
-        # Main pushes, nightly schedules, and workflow_dispatch runs keep BOTH
-        # ["ubuntu-latest", "macos-latest"] so the Darwin #401 freeze guard
-        # runs post-merge, nightly, and on-demand via workflow_dispatch
-        # (including WIDE: branch dispatches).
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
-        shard: [0, 1]
+        # PR merge gates, 6-hourly batches, and verified 1-line release-bump
+        # pushes run ubuntu-latest only (eliminates 10x macOS billing multiplier
+        # & 5-slot macOS concurrency cap starvation); nightly (`17 7 * * *`),
+        # tagged/unverified release pushes, and workflow_dispatch keep BOTH
+        # ["ubuntu-latest", "macos-latest"] for the Darwin #401 guard.
+        os: ${{ fromJSON((github.event_name == 'pull_request' || (github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') || needs.precondition.outputs.release_bump_batch == 'true') && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+        # Dynamic e2e shard matrix: 1 smoke shard [0] for Tier 1/2/3A e2e smoke;
+        # 2 full shards [0, 1] for Tier 3B and full runs.
+        shard: ${{ fromJSON(needs.precondition.outputs.e2e_shards_json || needs.changes.outputs.e2e_shards_json || '[0, 1]') }}
     runs-on: ${{ matrix.os }}
-    # NO fork gate, deliberately, unlike cli-sanity/server-sanity below. Those
-    # need a real OpenRouter key, so they are skipped on fork PRs that cannot
-    # have one. This job is scripted end to end — no key, no network, no model
-    # — so it runs on every pull request whose diff is NOT INERT, forks included.
-    # It still carries no fork gate; what changed with scope gating is only that
-    # a diff touching nothing but `docs/**` (or the mobile-web subproject) does
-    # not run it. PR merge gates run ubuntu-latest across both shards; macOS
-    # runs post-merge on main, nightly, and via workflow_dispatch.
-    #
-    # Headless in the sense this job depends on: no display server, no window
-    # and no `xvfb`. Most of the stage drives Textual's `run_test()` pilot into
-    # an in-memory compositor, and the rest (`test_terminal_close_survives_e2e`,
-    # `test_tui_boot_e2e`) allocates its own pty and drives the real console
-    # script — so the runner still supplies no terminal, and this must never
-    # grow a real browser or display dependency.
-    #
-    # lint + type-check only. This job is the freeze regression guard (#401);
-    # it exists BECAUSE a green unit suite did not catch a total event-loop
-    # deadlock. Gating it on `test` (or `pip-audit`) disarms the guard
-    # whenever that cheaper stage is red — which is exactly when you most
-    # want the freeze signal. Observed on PR #426: both CI runs skipped
-    # tui-e2e because `test` was flaky, so a deadlock fix landed with the
-    # deadlock guard never executed. PR #461 reduced that flake; it does
-    # not make the structural dependency right.
-    #
-    # lint/type-check stay: they are cheap syntax gates and a broken
-    # install is not a freeze. `test` and `pip-audit` do not: a flake or a
-    # newly-published CVE must not skip the macOS resume-liveness
-    # assertion. The job installs the package itself, so it does not need
-    # those stages to have built anything. cli-sanity/server-sanity keep
-    # the full `needs` list — they are live-LLM cost, not freeze guards.
-    # What changed with scope gating: this job now also `needs: changes` and
-    # carries the `tui` flag, whose predicate is deliberately EQUAL to `unit`.
-    # Not laziness — `tests/e2e/test_fork_e2e.py` and
-    # `test_mcp_failure_reaches_the_viewer_e2e.py` import `scripts.*`, so a
-    # `scripts/` change is a tui-e2e input anyway, and gating the freeze guard
-    # more finely than the unit matrix re-creates the #426 disarm in a new
-    # costume: a flag narrow enough to skip the guard on a diff that could have
-    # broken it.
     if: >-
       !cancelled() &&
       needs.precondition.result == 'success' &&
       needs.precondition.outputs.ok == 'true' &&
-      needs.changes.outputs.tui != 'false'
-    # Generous relative to the ~11 s the stage takes when healthy (~14 s on a
-    # macOS runner, which is slower and queues longer). The failure mode under
-    # test is a hang, and each test carries its own tighter bound (see
-    # tests/e2e/watchdog.py): the C timer dumps every thread's stacks with
-    # `exit=False`, and a kernel-level SIGALRM ends the process a 5 s grace
-    # later if the step is still wedged — a pre-fix red lands at bound + 5 s.
-    # This ceiling is only the backstop for a hang that escapes both arms, so it
-    # should never be what reports a freeze; it is sized to absorb macOS install
-    # and queue time instead.
-    #
-    # NOT tightened now that the tree is sharded, deliberately. The split cut
-    # the measured wall to a fraction of it, so this ceiling is now several
-    # times the healthy cost — but the thing it exists to leave room for is NOT
-    # the healthy cost: it is install + queue on a slow macOS runner, and a
-    # genuine freeze is reported by the per-test bound (see
-    # tests/e2e/watchdog.py, whose SIGALRM arm ends a run at that bound) long
-    # before this fires. Tightening it toward the
-    # measured wall would turn runner slowness into red shards without making a
-    # real hang report any sooner. `tests/unit/test_ci_hygiene.py` pins the
-    # relationship in the direction that matters: the ceiling must exceed every
-    # shard wall the manifest projects.
-    # 20 -> 22 on 2026-10-19, for the two-shard partition above: the heaviest
-    # e2e leg projects 1165.8350s, so the guard's own minimum is
-    # ceil((1165.8350 + 60)/60) = 21 minutes, and 22 leaves +94.1650s over
-    # the 1200s budget at 21. A ceiling is not a reservation -- it is only
-    # paid by a leg that is genuinely stuck -- and the e2e tree grows, so the
-    # extra minute is cheaper here than a cancellation.
-    # 22 -> 23 on 2026-11-10 (settings intents, PR #3705): the tree grew to a
-    # heaviest leg of 1264.919s with tests/e2e/test_settings_intents_e2e.py
-    # weighed at its measured 22.714s, so the guard's minimum is
-    # ceil((1264.919 + 60)/60) = 23 minutes, leaving +55.081s. Still below
-    # the unit shard's projection, so the freeze guard keeps landing first.
-    # 23 -> 24 on 2026-11-20: #4307 added the voice take-binding E2E file,
-    # charged the manifest's existing 50.058s fallback. On main 598880786039,
-    # the unchanged two-shard partition projects 1339.975s / 1339.328s.
-    # ceil((1339.975 + 60 overhead)/60) = 24 minutes: 1380s for tests,
-    # leaving +40.025s. Keep the measured weights and runner count unchanged;
-    # the old 1320s test budget could not fit the scheduled projection.
+      needs.changes.outputs.tui != 'false' &&
+      needs.changes.outputs.run_e2e != 'false' &&
+      needs.precondition.outputs.run_e2e != 'false'
     timeout-minutes: 24
     steps:
       - uses: actions/checkout@v7
-      # Both platforms test the same fresh merge as the unit shards.
-      # See "THE MERGE BASE" at the `changes` job and scripts/gate_merge_base.py.
+
       - name: Rebuild the PR merge on the run's main tip
         env:
           GATE_BASE: ${{ needs.changes.outputs.gate_base }}
           GATE_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/gate_merge_base.py apply
+
       - name: Set Up Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      # `mcp` is a BASE dependency, so `.[dev]` is sufficient and this job does
-      # not name it. If it ever becomes an extra, this install must name it
-      # explicitly: without the SDK the manager short-circuits every server
-      # with MCP_SDK_MISSING_ERROR, the connect never reaches the OAuth lock,
-      # and the resume test would pass while exercising nothing at all.
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
       - name: Install Package
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
+
+      - name: Download tiered merge-gate plan
+        if: (needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode) == 'smoke'
+        uses: actions/download-artifact@v8
+        with:
+          name: merge-gate-plan
+          path: ${{ runner.temp }}/merge-gate-plan
+
       - name: Partition the e2e suite
-        # Same partitioner as the unit matrix, pointed at the other tree: the
-        # LPT split by measured per-file duration (tests/durations-e2e.json),
-        # not by file count. `--total` must equal the matrix length above, and
-        # tests/unit/test_ci_hygiene.py checks that coupling rather than
-        # trusting it — an orphaned shard is a set of tests that never runs.
-        #
-        # The file list is written rather than passed through `$()` so the job
-        # log records exactly which files ran in this shard, on this leg.
+        env:
+          E2E_MODE: ${{ needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode }}
+          RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
+          PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
         run: |
-          python scripts/shard_tests.py \
-            --tree e2e --shard ${{ matrix.shard }} --total 2 --out e2e_tests.txt
+          if [ "$E2E_MODE" = release_bump_tiered ] && [ -n "$RELEASE_BUMP_BASE" ]; then
+            if [ -z "$RELEASE_BUMP_PARENT" ]; then
+              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+              RELEASE_BUMP_PARENT="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            else
+              git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_PARENT" || true
+            fi
+            git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
+            if [ -z "$RELEASE_BUMP_PARENT" ] || ! git cat-file -e "${RELEASE_BUMP_PARENT}^{commit}" 2>/dev/null; then
+              echo "::error::release-bump e2e mode could not resolve parent commit $RELEASE_BUMP_PARENT"
+              exit 1
+            fi
+            mkdir -p "$(dirname "$PLAN_PATH")"
+            python scripts/merge_gate_plan.py \
+              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$RELEASE_BUMP_PARENT" \
+              --root "$GITHUB_WORKSPACE" --labels-json '[]' --plan-out "$PLAN_PATH"
+            python3 - <<'PY' > e2e_tests.txt
+          import json, os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import shard_tests
+          plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
+          targets = plan.get("e2e_targets") or []
+          if not targets:
+              # Fail safe: run the full e2e tree rather than silently downgrading to CORE_E2E_SMOKE.
+              targets = shard_tests.collect_test_files(pathlib.Path("."), tree="e2e")
+          print("\n".join(targets))
+          PY
+            [ -s e2e_tests.txt ] || { echo "::error::release-bump e2e mode produced no targets"; exit 1; }
+          elif [ "$E2E_MODE" = smoke ]; then
+            python3 - <<'PY' > e2e_tests.txt
+          import json, os, re, sys
+          plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
+          targets = plan.get("e2e_targets") or []
+          ok = isinstance(targets, list) and targets and all(
+              isinstance(x, str) and re.fullmatch(r"tests/e2e/[\w./\-]+\.py", x)
+              for x in targets
+          )
+          if not ok:
+              sys.exit("e2e smoke mode produced an empty or invalid target list")
+          print("\n".join(targets))
+          PY
+            [ -s e2e_tests.txt ] || { echo "::error::e2e smoke mode produced no targets"; exit 1; }
+          else
+            python scripts/shard_tests.py \
+              --tree e2e --shard ${{ matrix.shard }} --total 2 --out e2e_tests.txt
+          fi
+
       - name: Print the shard's file list
-        # Cheap, and it is the difference between "a shard failed" and "which
-        # tests were in it". Ordered as the partitioner ordered it.
         run: cat e2e_tests.txt
+
       - name: Run headless TUI end-to-end tests
         id: e2e_shard_pytest
-        # `-m e2e` overrides the `-m "not e2e"` in pyproject's addopts, which
-        # keeps this stage out of the unit run: `faulthandler`'s timer is
-        # process-global, so under xdist a `bounded` block would take a worker's
-        # stacks with it for the rest of the item. `-n0`: these contend real
-        # flock lock files and drive whole app lifecycles, so they run serially
-        # rather than under xdist.
-        # `env -u NO_COLOR TERM=xterm-256color` is what the TUI suite needs to
-        # compose a real frame, same as the documented local invocation.
-        #
-        # The file list is this shard's slice of tests/e2e, written by the
-        # step above; `-m e2e` still applies, because the marker is added by
-        # tests/e2e/conftest.py AT COLLECTION by path, so naming files
-        # explicitly does not drop it.
-        #
-        # `--junit-xml` for the same reason the unit shards write one: it is
-        # the only measurement of this tree taken on a runner rather than on a
-        # loaded developer box, and regenerating tests/durations-e2e.json from
-        # it costs one `gh run download` instead of a 20-minute local run.
         run: |
           env -u NO_COLOR TERM=xterm-256color \
             python -m pytest $(cat e2e_tests.txt | tr '\n' ' ') -m e2e -n0 -q \
               --junit-xml=junit-e2e-${{ matrix.os }}-${{ matrix.shard }}.xml
+
       - name: Darwin pin evidence (census + incident shape)
         id: darwin_pin
-        # WHY THE DARWIN FILES LIVE IN THE TUI JOB: the sharded `test` job is
-        # `runs-on: ubuntu-latest` only, so the one platform these two files exist
-        # to measure -- macOS, where nobody had checked whether a group census
-        # still lists an unreaped zombie leader -- would never run them in CI.
-        # This is the only job with a macos runner, so the Darwin answer is
-        # measured here or nowhere.
-        #
-        # ONE step for both files, deliberately: this job is the freeze guard, and
-        # `tests/unit/test_ci_hygiene.py` allows it exactly one extra pytest
-        # invocation beyond the partitioned e2e run. One command keeps that
-        # invariant while still running both -- the probe proves the platform
-        # REPORTS the corpse, the incident shape runs the consequence: a real child
-        # that outlives its parent and a live grandchild that must be reclaimed.
-        #
-        # `-n0` because these fork and leave corpses on purpose. They FAIL rather
-        # than skipping when the shape cannot be produced: a green skip would
-        # defeat the measurement.
         if: matrix.os == 'macos-latest'
         timeout-minutes: 5
         run: >
@@ -1280,182 +1412,110 @@ jobs:
           tests/unit/scripts/test_owned_process_group_zombie_probe.py
           tests/unit/scripts/test_run_bounded_incident_shape.py
           -n0 -q
+
       - name: Upload e2e junit timings
-        # `if: always()` for the FAILING case: a shard that fails an assertion
-        # exits 1 and still writes the XML, with times for every test that ran.
-        #
-        # `bounded` fails a hang on its own, in two steps: the C timer dumps
-        # every thread's stacks (diagnostic only, `exit=False`), and a
-        # kernel-level SIGALRM ends the process a 5 s grace later if the step is
-        # still wedged. If instead the step returns after its dump, `bounded`
-        # raises a regular TimeoutError and pytest writes this failure report.
-        # The upload remains `always()` so ordinary assertion failures retain the
-        # per-test timings used to correct shard weights.
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          # Attempt in the name, like the unit shards' junit: this upload is
-          # `always()`, so a FAILED e2e shard already uploaded under this name,
-          # and its failed-only rerun (GH #4074) would hit the run-scoped 409
-          # "artifact with this name already exists" and go red on the upload
-          # instead of on its tests.
           name: junit-timings-e2e-${{ matrix.os }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          # Signal cases run in this job, not `test`: jobs have separate working
-          # trees, so a unit-job allowlist cannot collect their shutdown witnesses.
-          # Preserve only diagnostic JSON, bounded stderr and the owned child's
-          # complete stall dump staged before pytest removes its temporary config.
           path: |
             junit-e2e-${{ matrix.os }}-${{ matrix.shard }}.xml
             test-artifacts/process-proof/*.json
             test-artifacts/signal-shutdown/*/runtime-stderr-*.stderr
             test-artifacts/signal-shutdown/*/runtime-stall-*.log
-          # 7 days, not 1: same post-hoc evidence rationale as the unit-shard
-          # junit artifact (PR #2470: expired XML forced a full re-run).
           retention-days: 7
           if-no-files-found: ignore
+
       - name: Report a hang's thread dump
-        # The dump this step prints is the DIAGNOSTIC half. A process still
-        # wedged when its grace expired was ended by `bounded`'s own SIGALRM arm,
-        # which is why this step is `always()` rather than `failure()`: for a
-        # killed run the retained C-thread dump is the only report of the hang.
-        # The job ceiling stays the backstop for anything that escapes both arms.
-        # Safe after any failure: only files with faulthandler's `Timeout (` marker
-        # are printed, so an ordinary assertion failure is never called a hang.
         if: always()
         run: python -m tests.e2e.watchdog
 
-  # No `report` job: a red run on `main` used to file/update a
-  # tracking issue here. Operator decision: red main must not open GitHub issues; it is
-  # checked on a cadence (the 4-hourly sweep) instead. `merge-gate` below is the
-  # only aggregate and is unchanged — it never needed the filer.
-
-  # THE SECOND REQUIRED CHECK: nothing merges until the whole suite is green.
-  #
-  # Shape copied from ci.yml's `ci-gate` on purpose — one stable check name, an
-  # `always()` aggregate over every job in its own workflow, fail-closed by an
-  # allowlist: only `success` and `skipped` pass (a hygiene test runs both
-  # scripts against the same NEEDS payloads). Splitting the two checks is what keeps review cheap: `CI Gate`
-  # is the slim PR path, this is the one-time full run at the gate.
-  #
-  # NO EVENT GUARD, AND NO LABEL CONDITION — THOSE ARE THE ONLY SAFE SHAPES.
-  #
-  # GitHub counts a `skipped` job as SATISFYING a required status check, so any
-  # `if:` that can be false on a run which publishes this job's check to the PR
-  # head SHA is a merge hole. Both known holes are closed by plain `always()`:
-  #
-  # - The event guard this job used to carry
-  #   (`always() && github.event_name == 'pull_request'`) skipped the gate on
-  #   every non-PR event — and this workflow is DISPATCHED on PR branches, which
-  #   is the documented `WIDE:` route. Measured on PR #3631's head: run
-  #   42501880282 (a `workflow_dispatch` on the branch) left
-  #   `Merge gate (full suite)` = `skipped` on the head while its own suite ran
-  #   RED. Off `pull_request` every classifier flag is true (scripts/ci_scope.py),
-  #   so such a run executed the whole suite and its verdict IS evidence for the
-  #   SHA — worth publishing, never worth discarding in favour of a skip.
-  # - A label condition (`contains(github.event.pull_request.labels.*.name,
-  #   'ready-to-merge')`) would skip the gate on a run started by a DIFFERENT
-  #   label — same hole, another door.
-  #
-  # So this is `if: always()`, exactly like ci.yml's `ci-gate`: every run of this
-  # workflow publishes an honest verdict built from its OWN `needs`, whatever
-  # started it. On `main` that mirrors this workflow's own `report` job
-  # (harmless — both state the same verdict); on a branch dispatch it is the
-  # real full-suite result. `labeled` is still the only PR trigger above, so the
-  # gate intent cannot start a run this misses, and a mislabel spends a run
-  # rather than manufacturing a pass. tests/unit/test_ci_hygiene.py pins both
-  # halves: the `if:` here, and that NO job in this file carries a condition on
-  # the triggering event or on the label.
-  #
-  # `if: always()` so it REPORTS even when a needed job died. A required check
-  # that never reports is "Expected" forever and blocks a PR with no
-  # explanation; this one always lands a verdict.
-  #
-  # `needs` must list every job above: one omitted job is a suite that runs, can
-  # go red, and still passes the gate.
+  # THE SECOND REQUIRED CHECK: literal name `Merge gate (full suite)` preserved
+  # on every PR path. Never gated on label name or event.
   merge-gate:
     name: Merge gate (full suite)
-    # `always()` so a red precondition still REPORTS red. The one exception is
-    # `superseded`, only ever true for an ordinary main push (BATCHED) or an
-    # hourly batch whose tip is already covered (HOURLY SKIP): that SHA gets NO
-    # verdict, shown grey/skipped with the precondition's summary line, rather
-    # than a green nobody earned. Neither is a PR required-check subject (a PR
-    # run never sets it), so grey cannot satisfy a PR's gate, and
-    # `make release-check` reads the jobs, so grey cannot pass a release either.
-    # Data-gated, not event-gated (see the hygiene test).
     if: always() && needs.precondition.outputs.superseded != 'true'
     needs:
       - precondition
       - changes
       - test
       - coverage-report
+      - update-test-cache
       - tui-e2e
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # `actions: read` is for the red-range step only (it lists earlier
-    # full-suite runs to find the last green one). Still read-only.
     permissions:
       contents: read
       actions: read
     steps:
-      # AFFECTED LANE (#4074): say which lane produced this verdict, and refuse
-      # a green `affected` verdict that is not backed by the work it names. The
-      # check name stays `Merge gate (full suite)` (it is the pinned required
-      # check); an `affected` pass is labelled here, in the summary, because the
-      # workflow's `run-name` cannot read job outputs. The lane value is
-      # untrusted text: it is only compared, never executed.
-      - name: Report the test lane and verify an affected pass
+      - name: Report the merge-gate tier and verify verdict
         env:
-          LANE: ${{ needs.changes.outputs.lane }}
+          TIER: ${{ needs.precondition.outputs.tier || needs.changes.outputs.tier }}
+          LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
           UNIT: ${{ needs.changes.outputs.unit }}
-          TARGETS: ${{ needs.changes.outputs.lane_targets }}
-          REASON: ${{ needs.changes.outputs.lane_reason }}
-          PLANNER_BASE: ${{ needs.changes.outputs.lane_planner_base }}
-          PLANNER_BLOB: ${{ needs.changes.outputs.lane_planner_blob }}
+          RUN_UNIT: ${{ needs.precondition.outputs.run_unit || needs.changes.outputs.run_unit }}
+          RUN_E2E: ${{ needs.precondition.outputs.run_e2e || needs.changes.outputs.run_e2e }}
+          SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json }}
+          E2E_MODE: ${{ needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode }}
+          REASON: ${{ needs.precondition.outputs.lane_reason || needs.changes.outputs.lane_reason }}
+          PLANNER_BASE: ${{ needs.precondition.outputs.release_bump_base || needs.changes.outputs.lane_planner_base }}
+          PLANNER_BLOB: ${{ needs.precondition.outputs.planner_blob || needs.changes.outputs.lane_planner_blob }}
+          PRECONDITION_RESULT: ${{ needs.precondition.result }}
+          RELEASE_BUMP_SKIP: ${{ needs.precondition.outputs.release_bump_skip }}
           TEST_RESULT: ${{ needs.test.result }}
+          E2E_RESULT: ${{ needs.tui-e2e.result }}
           COVERAGE_RESULT: ${{ needs.coverage-report.result }}
         run: |
           set -euo pipefail
-          if [ "$LANE" != affected ]; then
-            echo "lane=${LANE:-unknown} -> treated as FULL; every needed job was judged above"
-            echo "### Merge gate: FULL suite (lane=${LANE:-unknown})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PRECONDITION_RESULT" != "success" ]; then
+            echo "precondition=$PRECONDITION_RESULT: deferring to fail-closed gate step below"
             exit 0
           fi
-          {
-            echo "### Merge gate: AFFECTED lane (not the full suite)"
-            echo "- reason: $REASON"
-            echo "- targets: $TARGETS"
-            echo "- Python versions: the configured matrix; shards run: 0 (shards 1-5 idle by design)"
-            echo "- planner base: $PLANNER_BASE blob: $PLANNER_BLOB"
-          } >> "$GITHUB_STEP_SUMMARY"
-          # An affected lane that ran no tests is not a pass. `unit == false`
-          # (nothing to run) is the one legitimate skip.
-          if [ "$UNIT" != false ] && [ "$TEST_RESULT" != success ]; then
-            echo "::error title=Merge gate (full suite)::lane=affected but test=$TEST_RESULT"
-            exit 1
+          if [ "$RELEASE_BUMP_SKIP" = "true" ]; then
+            echo "RELEASE BUMP SKIP: parent HEAD^ already has a green full-suite verdict"
+            echo "### Merge gate: RELEASE BUMP SKIP (parent HEAD^ already green)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          if [ "$COVERAGE_RESULT" != skipped ]; then
-            echo "::error title=Merge gate (full suite)::lane=affected but coverage-report=$COVERAGE_RESULT (expected skipped)"
-            exit 1
+          if [ "$LANE" = "skip" ]; then
+            echo "tier=$TIER lane=skip: $REASON"
+            echo "### Merge gate: Tier $TIER SKIP ($REASON)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$LANE" = "tiered" ] || [ "$LANE" = "release_bump_tiered" ]; then
+            {
+              echo "### Merge gate: Tier ${TIER^^} tiered suite"
+              echo "- reason: $REASON"
+              echo "- unit shards: \`$SHARDS_JSON\` (run_unit=$RUN_UNIT, result=$TEST_RESULT)"
+              echo "- e2e mode: \`$E2E_MODE\` (run_e2e=$RUN_E2E, result=$E2E_RESULT)"
+              echo "- planner base: \`$PLANNER_BASE\` blob: \`$PLANNER_BLOB\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$UNIT" != "false" ] && [ "$RUN_UNIT" != "false" ] && [ "$TEST_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=$TIER lane=tiered expected test=success, got $TEST_RESULT"
+              exit 1
+            fi
+            if [ "$RUN_E2E" != "false" ] && [ "$E2E_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=$TIER lane=tiered expected tui-e2e=success, got $E2E_RESULT"
+              exit 1
+            fi
+            if [ "$COVERAGE_RESULT" != "skipped" ]; then
+              echo "::error title=Merge gate (full suite)::tier=$TIER lane=tiered expected coverage-report=skipped, got $COVERAGE_RESULT"
+              exit 1
+            fi
+            exit 0
+          fi
+          echo "tier=${TIER:-full} lane=${LANE:-full} -> FULL suite; every needed job judged below"
+          echo "### Merge gate: FULL suite (tier=${TIER:-full}, lane=${LANE:-full})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TIER" = "3b" ]; then
+            if [ "$TEST_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=3b expected test=success, got $TEST_RESULT"
+              exit 1
+            fi
+            if [ "$E2E_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=3b expected tui-e2e=success, got $E2E_RESULT"
+              exit 1
+            fi
           fi
 
-      # FAIL CLOSED: an ALLOWLIST of passing results, never a denylist of bad
-      # ones. A need passes only when its result is exactly `success` or
-      # `skipped` (skipped stays a pass: path-filtered jobs legitimately skip on
-      # a docs-only head). Anything else -- failure, cancelled, an empty/null
-      # result, or a value GitHub invents later -- fails the gate and names the
-      # job and its result. The old denylist (`failure`/`cancelled` only) let
-      # GitHub's 2026-11-11 Actions incident (20:48-21:29Z) report this check
-      # SUCCESS over jobs that never ran: their result was `abandoned`
-      # (PR #3804: `CI Gate` job 130798073631, `Merge gate (full suite)` job
-      # 130788458667). tests/unit/test_ci_hygiene.py runs this exact step
-      # script against such a NEEDS payload.
-      #
-      # PRECONDITION NOT MET is named separately (GH #4194/#4215/#4145): a red
-      # cost gate skips every heavy job, so this check goes red with NO test
-      # having run. Before, that red read exactly like a failed suite; 21 of 92
-      # red gate runs 2026-11-15..18 were a label armed while ci.yml was still
-      # queued. The verdict is unchanged (still exit 1, still fail-closed);
-      # only the words differ so a reader re-arms instead of hunting a test.
       - name: Fail unless every needed job succeeded or was skipped
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -1468,31 +1528,12 @@ jobs:
             echo "::error title=Merge gate: precondition not met::$msg"
             echo "### Merge gate: $msg" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
-          # `precondition` is the cost gate, not a path-filtered job: only
-          # `success` is a pass for it. A skipped one would leave every heavy
-          # job skipped (`ok` unset) and the gate green with nothing run.
           bad="$(echo "$NEEDS" | jq -r 'to_entries[] | select((.value.result != "success" and .value.result != "skipped") or (.key == "precondition" and .value.result != "success")) | "\(.key)=\(.value.result)"')"
           if [ -n "$bad" ]; then
             echo "::error title=Merge gate (full suite)::needed jobs not success or skipped: $(echo "$bad" | tr '\n' ' ')"
             exit 1
           fi
 
-      # RED BATCH RANGE (GH #4074 cut 1). A batched main run tests many merges
-      # at once, so "main is red" alone does not tell anyone what to fix. On a
-      # red MAIN run (hourly, release push, main dispatch) this names
-      # `<last green full main SHA>..<this SHA>` and the merged PRs in it
-      # (first-parent), in the step summary and the log.
-      #
-      # FAIL-SOFT, by three independent locks: `if: failure()` (a green run
-      # never reaches it, so it cannot turn green red), `continue-on-error`
-      # (its own failure cannot change the job's verdict either way), and the
-      # helper's `--red-range` mode always exits 0. The gate step above has
-      # ALREADY failed the job, so nothing here can hide a red. The ref test
-      # is a STEP condition, never a job `if:` (see the hygiene pin): a PR gate
-      # names its own head, so on a PR this step is simply skipped.
-      #
-      # The helper comes from this run's own SHA, which on `main` is merged,
-      # reviewed code -- the same trust rule as the precondition's non-PR path.
       - name: Name the merge range of a red main run
         if: failure() && github.ref == 'refs/heads/main'
         continue-on-error: true

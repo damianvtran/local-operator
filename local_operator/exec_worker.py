@@ -520,7 +520,7 @@ def _default_session_factory(
     # session-name backfill through ``create_session``'s store-maintenance pass,
     # which writes to whatever root it is handed.
     base_dir = config_dir()
-    config_manager = ConfigManager(base_dir)
+    config_manager = ConfigManager(base_dir, require_saved_approval=True)
 
     from local_operator.agents import AgentRegistry  # lazy: heavy module
 
@@ -552,6 +552,13 @@ def run(
     from local_operator.exec_session import run_session
     from local_operator.exec_startup import resolve_startup
 
+    try:
+        from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+        ensure_work_runtime_sinks()
+    except Exception:  # noqa: BLE001 -- Guard telemetry never fails worker boot
+        pass
+
     # Worker preflight precedes even the injected session factory. The legacy
     # selector is called agent_name by the launcher and agent on worker argv.
     parsed.agent_name = parsed.agent
@@ -576,7 +583,7 @@ def run(
             source = factory()
             session: SessionProtocol = await source if inspect.isawaitable(source) else source
             session_box.append(session)
-            return await run_session(session, parsed.prompt, parsed, team)
+            return await run_session(session, parsed.prompt, parsed, team, detached=True)
 
         # Race the WHOLE lifetime, not just the first prompt: a worker waiting
         # on provider discovery must still honour termination and finalize.

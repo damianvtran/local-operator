@@ -517,6 +517,9 @@ def test_an_expired_copy_wait_carries_a_redacted_snapshot(
     from local_operator.secrets.keys import load_master_key
 
     mesh = secret_mesh
+    # Redaction needs both scratch keys even if the relay never delivers before
+    # the forced expiry. Seed only this cell, not the real-copy fixtures.
+    load_master_key(mesh.b.root, create=True)
     code = sync.credentials_sync_step(mesh.a, mesh.member)
     calls: list[int] = []
 

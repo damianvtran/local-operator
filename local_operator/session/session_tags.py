@@ -27,6 +27,11 @@ from threading import RLock
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from local_operator.stat_cache import StatFileCache, clone_json
+
+_CATEGORIES_CACHE: StatFileCache[list[dict[str, str]]] = StatFileCache(maxsize=256)
+_ENTITY_RAW_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=4096)
+
 #: The per-entity assignment cap the route, the agent tool and the naming call
 #: all quote. One definition so a model-facing cap can never drift from the
 #: store's refusal; ``naming.MAX_ASSIGNED_TAGS`` mirrors it because the naming
@@ -209,9 +214,14 @@ def read_tags_revision(root: Path) -> str | None:
     return token if isinstance(token, str) and token else None
 
 
-def read_categories(root: Path) -> list[dict[str, str]]:
-    """Unreadable registries are empty; never expose malformed entries."""
-    raw = _read(Path(root) / "tags" / "categories.json").get("categories", [])
+def _load_categories_file(path: Path) -> list[dict[str, str]] | None:
+    try:
+        loaded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or loaded.get("version") != 1:
+        return None
+    raw = loaded.get("categories", [])
     if not isinstance(raw, list):
         return []
     result: list[dict[str, str]] = []
@@ -234,6 +244,16 @@ def read_categories(root: Path) -> list[dict[str, str]]:
             ids.add(key)
             names.add(name.strip().casefold())
     return result[:MAX_CATEGORIES]
+
+
+def read_categories(root: Path) -> list[dict[str, str]]:
+    """Unreadable registries are empty; never expose malformed entries."""
+    cached = _CATEGORIES_CACHE.get_or_load(
+        Path(root) / "tags" / "categories.json",
+        _load_categories_file,
+        copy_fn=clone_json,
+    )
+    return cached if cached is not None else []
 
 
 def write_categories(root: Path, desired: list[tuple[str | None, str]]) -> list[dict[str, str]]:
@@ -317,6 +337,14 @@ def _entity_path(root: Path, entity_type: str, entity_id: str) -> Path:
     return Path(root) / "tags" / entity_type / f"{entity_id}.json"
 
 
+def _load_entity_raw_file(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) and value.get("version") == 1 else None
+
+
 def read_entity_tags(
     root: Path,
     entity_type: str,
@@ -325,7 +353,13 @@ def read_entity_tags(
     categories: list[dict[str, str]] | None = None,
 ) -> EntityTags:
     """Prune orphans in the projection, without a read/modify/write race."""
-    raw = _read(_entity_path(root, entity_type, entity_id))
+    raw = (
+        _ENTITY_RAW_CACHE.get_or_load(
+            _entity_path(root, entity_type, entity_id),
+            _load_entity_raw_file,
+        )
+        or {}
+    )
     known = {item["id"] for item in (read_categories(root) if categories is None else categories)}
     tags = raw.get("tags", [])
     surviving: list[str] = []

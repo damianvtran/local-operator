@@ -260,6 +260,24 @@ def _expected_version(args: argparse.Namespace) -> str:
     return match.group("version")
 
 
+def _uv_install_env(env: dict[str, str]) -> dict[str, str]:
+    """Copy ``env`` for a fast cached ``uv pip install`` without leaking cache into runtime env."""
+    install_env = dict(env)
+    for var in (
+        "UV_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    ):
+        val = os.environ.get(var)
+        if val:
+            install_env[var] = val
+    return install_env
+
+
 def _install(
     python: Path,
     spec: str,
@@ -270,6 +288,26 @@ def _install(
     cwd: Path,
     label: str,
 ) -> subprocess.CompletedProcess[str]:
+    if not from_index and os.environ.get("LOP_SMOKE_USE_UV") == "1":
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            command = [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--reinstall-package",
+                "local-operator",
+                spec,
+            ]
+            return _run(
+                command,
+                env=_uv_install_env(env),
+                cwd=cwd,
+                timeout=INSTALL_TIMEOUT,
+                label=f"{label} (uv)",
+            )
     command = [str(python), "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check"]
     if from_index:
         command += ["--index-url", INDEX_URL, spec]
@@ -298,18 +336,20 @@ def _install(
 
 def _resolved_version(python: Path, env: dict[str, str], cwd: Path) -> str:
     proc = _run(
-        [str(python), "-m", "pip", "show", "local-operator"],
+        [
+            str(python),
+            "-I",
+            "-c",
+            "import importlib.metadata as m; print(m.version('local-operator'))",
+        ],
         env=env,
         cwd=cwd,
         timeout=60,
-        label="pip show",
+        label="metadata version probe",
     )
-    if proc.returncode != 0:
-        raise SmokeError(f"pip show local-operator failed\n{_tail(proc.stderr)}")
-    for line in proc.stdout.splitlines():
-        if line.lower().startswith("version:"):
-            return line.split(":", 1)[1].strip()
-    raise SmokeError(f"pip show printed no Version line\n{_tail(proc.stdout)}")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise SmokeError(f"importlib.metadata.version failed\n{_tail(proc.stderr)}")
+    return proc.stdout.strip().splitlines()[-1]
 
 
 def _import_check(
@@ -497,6 +537,11 @@ def _run_checks(args: argparse.Namespace, root: Path) -> None:
     # same variables a caller could have set for an unrelated interpreter are
     # removed for the duration of creation; `env` below is what every later
     # subprocess gets.
+    use_uv = (
+        not bool(args.index_version)
+        and os.environ.get("LOP_SMOKE_USE_UV") == "1"
+        and bool(shutil.which("uv"))
+    )
     with _without_inherited_python_env():
         # `symlinks=True` matches the `python -m venv` CLI default on POSIX and
         # is not cosmetic: EnvBuilder defaults to COPYING the interpreter, and a
@@ -504,7 +549,7 @@ def _run_checks(args: argparse.Namespace, root: Path) -> None:
         # -m venv` succeeds because the CLI passes symlinks=True). Measured on
         # this host, CPython 3.14.3 (uv-managed): EnvBuilder(with_pip=True) →
         # ensurepip SIGABRT; the same call with symlinks=True → venv OK.
-        venv.EnvBuilder(with_pip=True, clear=True, symlinks=os.name != "nt").create(venv_dir)
+        venv.EnvBuilder(with_pip=not use_uv, clear=True, symlinks=os.name != "nt").create(venv_dir)
     purelib = _python_paths(python, env, scratch)
     _step("venv", True, f"{venv_dir} (python {sys.version.split()[0]}, purelib {purelib})")
 

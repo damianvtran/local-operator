@@ -5059,6 +5059,31 @@ def test_tier_pins_row_names_roles_pinned_to_a_tier_the_peer_cannot_resolve(
     }
 
 
+def test_role_suggestion_makes_an_unresolved_tier_conditional(tmp_path: Path) -> None:
+    from local_operator.agents import AgentEditFields, AgentRegistry
+
+    root = tmp_path / "node"
+    _write_subagents(root, {})
+    _pin_role(root, "designer", "hi")
+    registry = AgentRegistry(root)
+    role = registry.get_agent_by_name("designer")
+    assert role is not None
+    registry.update_agent(
+        role.id, AgentEditFields.model_validate({"suggested_model": "test/local-private-selector"})
+    )
+    fact = readiness.subagent_tier_pins_fact(root)
+    assert fact == {
+        "unresolved": [{"tier": "hi", "roles": [], "missing": True, "fallback_roles": ["designer"]}]
+    }
+    row = readiness.subagent_tier_pins_row(
+        _member(), {"subagent_tier_pins": fact}, peer_label="node"
+    )
+    assert row is not None
+    assert "fallback tier 'hi'" in row["detail"] and "cannot launch" not in row["detail"]
+    assert "local-private-selector" not in str(row)
+    assert not (root / "auth.db").exists()  # readiness did not open a write-capable store
+
+
 def test_tier_pins_row_is_absent_when_every_pinned_tier_resolves(tmp_path: Path) -> None:
     """Healthy node (its own or a mirrored tier map): no row, no new prose."""
     node = tmp_path / "node"

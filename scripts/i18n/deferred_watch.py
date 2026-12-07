@@ -89,21 +89,7 @@ def _aliases(text: str, module: str) -> set[str]:
     return set(_all_aliases(text, {module}))
 
 
-def _longer_key_modules(known: set[str], module: str) -> tuple[str, ...]:
-    """Key modules whose name starts with ``module`` (its children).
-
-    ``wire_settings_account_policy`` contains ``wire_settings`` as a substring,
-    and a plain count would charge the parent for a child's render point. The
-    caller passes every module it knows — the namespace set it was asked about
-    plus whatever the key directory holds — so a scratch tree with no generated
-    key directory still gets the exclusion right.
-    """
-    return tuple(sorted(stem for stem in known if stem.startswith(module) and stem != module))
-
-
-def _text_count(
-    text: str, namespace: str, children: tuple[str, ...], longer: tuple[str, ...]
-) -> int:
+def _text_count(text: str, namespace: str, children: tuple[str, ...]) -> int:
     """References to ``namespace`` in one file, by the rule in the module docstring."""
     # Quotes are part of every id pattern: a bare mention in prose does not
     # count, and the identifiers are always written quoted.
@@ -116,7 +102,11 @@ def _text_count(
         count += text.count(f"'{namespace}.'")
     count += text.count(f'"{namespace}"') + text.count(f"'{namespace}'")
     module = key_module(namespace)
-    count += text.count(module) - sum(text.count(other) for other in longer)
+    # Match whole identifiers only so unrelated local names (e.g.
+    # ``wire_settings_default``) or filenames in comments (``test_wire_slash``)
+    # and child key modules (``wire_slash_library``) are never miscounted as
+    # references to ``module``.
+    count += len(re.findall(rf"\b{re.escape(module)}\b", text))
     for alias in _aliases(text, module):
         if alias != module:
             count += len(re.findall(rf"\b{re.escape(alias)}\.", text))
@@ -134,11 +124,6 @@ def census(
     """
     namespaces = namespaces or tuple(catalogues.DEFERRED_NAMESPACES)
     counts: dict[str, dict[str, int]] = {namespace: {} for namespace in namespaces}
-    known = {key_module(namespace) for namespace in namespaces}
-    known.update(path.stem for path in (root / GENERATED_KEY_MODULES).glob("*.py"))
-    longer = {
-        namespace: _longer_key_modules(known, key_module(namespace)) for namespace in namespaces
-    }
     generated = root / GENERATED_KEY_MODULES
     policy = root / POLICY_MODULE
     for path in sorted(root.rglob("*.py")):
@@ -161,7 +146,7 @@ def census(
                 for other in namespaces
                 if other.startswith(namespace + ".") and other != namespace
             )
-            found = _text_count(text, namespace, children, longer[namespace])
+            found = _text_count(text, namespace, children)
             if found:
                 counts[namespace][relative] = found
     return counts

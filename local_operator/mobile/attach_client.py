@@ -37,6 +37,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -76,6 +77,7 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
@@ -86,6 +88,7 @@ from local_operator.session.runtime.types import (
     DESKTOP_WATCH_CAPABILITY,
     EVENT_MUTE_CAPABILITY,
     EXCLUSIVE_MOVE_CAPABILITY,
+    HEARTBEAT_TIMEOUT_S,
     MESH_PEER_MESSAGE_CAPABILITY,
     OPERATOR_SIGNATURE_CAPABILITY,
     drain_phrase_for_frame,
@@ -99,12 +102,24 @@ try:
     # which is the same rule the relay's strip-gate (``MobileDaemon.request``)
     # follows.
     from local_operator.session.runtime.types import (
+        AUTO_STEER_CAPABILITY,
         DOCUMENT_ATTACHMENTS_CAPABILITY,
+        IMAGE_REFS_CAPABILITY,
+        INBOX_IMAGE_REFS_CAPABILITY,
         INPUT_MODE_CAPABILITY,
     )
 except ImportError:  # pragma: no cover — only on a pre-carriage tree
     INPUT_MODE_CAPABILITY = ""
     DOCUMENT_ATTACHMENTS_CAPABILITY = ""
+    IMAGE_REFS_CAPABILITY = ""
+    INBOX_IMAGE_REFS_CAPABILITY = ""
+    AUTO_STEER_CAPABILITY = ""
+
+#: Capability token advertised on ``SessionRecord.capabilities`` (alongside
+#: ``welcome["capabilities"]["ask_lane"] = True``) when the runtime routes
+#: queued-ask mutations onto a dedicated ask lane and keeps live gate answers
+#: off ``conn.op_chain``.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
 
 #: How long to wait for an ack/error matching a request id. Mirrors the
 #: daemon's ``request`` timeout: long enough for a turn-boundary op (prompt
@@ -979,6 +994,9 @@ def _decode_quietly(data_b64: str) -> bytes:
         return b""
 
 
+_DEFAULT_REGISTRY_SCAN = scan
+
+
 def find_runtime_record(
     config_dir: Path, session_id: str, *, check_zombie: bool = True
 ) -> tuple[SessionRecord | None, int | None]:
@@ -1005,9 +1023,34 @@ def find_runtime_record(
     """
     from local_operator.resume import live_runtime_pid
 
+    # Keep ``check_zombie`` strict upfront: ``live_runtime_pid`` verifies both
+    # zombie state and the ``.execution-lease`` birth token (on macOS via
+    # ``sysctl(KERN_PROC_PID)``, ~90 us without spawning ``ps`` unless sysctl
+    # fails), which non-dialing callers depend on. Passing ``check_zombie=False``
+    # skips that probe for callers that explicitly opt out. Then read
+    # ``run/mobile/<owner>.json`` directly in O(1) to avoid globbing/parsing
+    # the entire run directory and probing unrelated quiet siblings; any miss,
+    # mismatch, stale heartbeat, or monkeypatched ``scan`` falls back to
+    # ``scan(config_dir)``.
     owner = live_runtime_pid(config_dir, session_id, check_zombie=check_zombie)
     if owner is None:
         return None, None
+    if scan is _DEFAULT_REGISTRY_SCAN:
+        try:
+            raw_record = json.loads(_registry.record_path(owner, root=config_dir).read_text())
+            direct: SessionRecord | None = SessionRecord.from_json(raw_record)
+        except Exception:  # noqa: BLE001 — fall back to scan on miss/torn/unparseable
+            direct = None
+        if (
+            direct is not None
+            and direct.pid == owner
+            and direct.session_id == session_id
+            and direct.control_port > 0
+        ):
+            now = time.time()
+            age = max(0.0, now - direct.heartbeat_at)
+            if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
+                return (direct, owner) if direct.protocol >= 2 else (None, owner)
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:
@@ -1289,9 +1332,17 @@ class AttachClient:
         self._exclusive_move_supported = False
         self._ask_attachments_supported = False
         self._busy_delivery_supported = False
+        self._image_refs_supported = False
+        self._inbox_image_refs_supported = False
+        self._auto_steer_supported = False
         #: Whether the owner takes a relayed ``peer_message`` and stamps the
         #: sending device (``MESH_PEER_MESSAGE_CAPABILITY``). False until a dial.
         self._mesh_peer_message_supported = False
+        #: Whether the owner advertises a dedicated ask lane (either via
+        #: ``ASK_LANE_CAPABILITY`` on the record or ``welcome["capabilities"]["ask_lane"]``).
+        self._ask_lane_supported = False
+        #: Negotiated ``welcome["capabilities"]`` map from the current dial.
+        self._welcome_capabilities: dict[str, Any] = {}
         self._connected = False
 
     @property
@@ -1301,6 +1352,16 @@ class AttachClient:
     @property
     def supports_completion_ack(self) -> bool:
         return self.connected and self._attention_supported
+
+    @property
+    def ask_lane_supported(self) -> bool:
+        """Whether the connected owner routes ask/approval ops off ``op_chain``."""
+        return self.connected and bool(getattr(self, "_ask_lane_supported", False))
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        """Copy of the owner's negotiated ``welcome['capabilities']`` map."""
+        return dict(getattr(self, "_welcome_capabilities", {}))
 
     @property
     def supports_activity(self) -> bool:
@@ -1421,6 +1482,15 @@ class AttachClient:
         self._document_attachments_supported = bool(DOCUMENT_ATTACHMENTS_CAPABILITY) and (
             DOCUMENT_ATTACHMENTS_CAPABILITY in record.capabilities
         )
+        self._image_refs_supported = bool(IMAGE_REFS_CAPABILITY) and (
+            IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._inbox_image_refs_supported = bool(INBOX_IMAGE_REFS_CAPABILITY) and (
+            INBOX_IMAGE_REFS_CAPABILITY in record.capabilities
+        )
+        self._auto_steer_supported = bool(AUTO_STEER_CAPABILITY) and (
+            AUTO_STEER_CAPABILITY in record.capabilities
+        )
         # The supplements twin: this build renders the family, and only an
         # owner that advertises ``supplements-v1`` (a handle that honours
         # ``supplements_for``) is told so — the viewer's half of the two-half
@@ -1441,6 +1511,10 @@ class AttachClient:
         # Read on a local dial too, for symmetry with the remote one
         # (``RemoteSessionClient.connect``); only the mesh pilot consults it.
         self._mesh_peer_message_supported = MESH_PEER_MESSAGE_CAPABILITY in record.capabilities
+        # Reset per dial; ``_adopt_handshake`` also inspects ``welcome["capabilities"]``
+        # so servers that advertise ``ask_lane`` only on the welcome frame are detected.
+        self._ask_lane_supported = ASK_LANE_CAPABILITY in record.capabilities
+        self._welcome_capabilities = {}
         try:
             reader, writer = await asyncio.open_connection(
                 "127.0.0.1", record.control_port, limit=_READ_LIMIT_BYTES
@@ -1883,6 +1957,11 @@ class AttachClient:
             # field carriage as ``error_model``: the sentence is rebuilt here
             # around the sanitised value.
             filename=reply.get("error_name"),
+            # The child-op family's token and resumable flag (contract §3.3),
+            # rebuilt into ``ChildInputRefused`` from the closed set.
+            child_code=reply.get("code"),
+            resumable=reply.get("resumable"),
+            job_id=reply.get("job_id"),
         )
         if known is not None:
             raise known
@@ -1906,6 +1985,16 @@ class AttachClient:
         """
         self._operator_salt = ""
         self._authority_bearing = False
+        # Parse welcome capabilities unconditionally (before the operator-cap
+        # early return) so non-authority viewers still learn negotiated flags
+        # such as ``ask_lane`` advertised by ``RuntimeServer._send_welcome``.
+        raw_caps = welcome.get("capabilities")
+        if isinstance(raw_caps, Mapping):
+            self._welcome_capabilities = dict(raw_caps)
+            if raw_caps.get("ask_lane") is True:
+                self._ask_lane_supported = True
+        else:
+            self._welcome_capabilities = {}
         if self._operator_cap is None or not self._operator_nonce:
             return
         salt = welcome.get("operator_salt")
@@ -2699,6 +2788,97 @@ class AttachClient:
     async def unwatch_job(self, job_id: str) -> str:
         """Stop receiving one job's trajectory appends (the page closed)."""
         return await self._request("unwatch_job", job_id=job_id)
+
+    # -- operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.3) -----------
+
+    async def child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str = "",
+        input_path: str = "",
+        delivery: str = "",
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """Message ONE subagent as the operator; returns the ack frame's facts.
+
+        ``{"detail", "job_id", "outcome", "resumed_from"?}`` — ``job_id`` is
+        canonical AFTER the call (a resume answers the NEW id). A settled child
+        without ``resume`` raises ``ChildInputRefused(code="child_not_live",
+        resumable=…)``; an owner that predates the family raises the generic
+        unknown-op ``RuntimeError`` the caller renders as "unsupported".
+        """
+        fields: dict[str, Any] = dict(self._annotation_fields(input_mode, input_path))
+        if inline_ui is True:
+            fields["inline_ui"] = True
+        if resume:
+            fields["resume"] = True
+        if model:
+            fields["model"] = model
+        if audio:
+            fields["audio"] = list(audio)
+        if files:
+            fields["files"] = list(files)
+        reply = await self._request_frame(
+            "child_input",
+            job_id=job_id,
+            command_id=command_id or str(uuid.uuid4()),
+            text=text,
+            images=list(images or []),
+            **fields,
+            **self._delivery_fields(delivery),
+        )
+        self._raise_for_reply_error(reply)
+        return {
+            key: reply[key]
+            for key in ("detail", "job_id", "outcome", "resumed_from")
+            if key in reply
+        }
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``/model`` or ``/effort`` on ONE subagent, as the operator."""
+        fields: dict[str, Any] = {}
+        if provider and model_id:
+            fields["provider"] = provider
+            fields["model_id"] = model_id
+        if effort:
+            fields["effort"] = effort
+        reply = await self._request_frame("child_set_model", job_id=job_id, **fields)
+        self._raise_for_reply_error(reply)
+        return {
+            key: reply[key]
+            for key in ("detail", "model_label", "effort", "effort_choices")
+            if key in reply
+        }
+
+    async def child_recall(self, job_id: str, command_id: str) -> str:
+        """Esc on a queued operator steer to a child; the owner's verdict line."""
+        return await self._request("child_recall", job_id=job_id, command_id=command_id)
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        """The composer's Stop on a child: pause, resumable."""
+        fields: dict[str, Any] = {"reason": reason} if reason else {}
+        reply = await self._request_frame("child_pause", job_id=job_id, **fields)
+        self._raise_for_reply_error(reply)
+        return {key: reply[key] for key in ("detail", "job_id", "outcome") if key in reply}
+
+    async def child_status(self, job_id: str) -> Any:
+        """The composer's on-demand snapshot (model, effort rungs, liveness)."""
+        return await self._request_payload("child_status", job_id=job_id)
 
     async def slash(
         self,

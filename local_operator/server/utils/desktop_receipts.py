@@ -12,13 +12,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from local_operator.server.utils.executors import run_interactive
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 #: How long a lock wait on this store's connections may last, in milliseconds.
@@ -107,54 +110,115 @@ class Unclaimed(Exception):
 
 
 class DesktopReceipts:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, executors: Any = None) -> None:
         self.path = root / "desktop-receipts.db"
         self.locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        self._executors = executors
+        # Persistent WAL connection guarded by a process-local lock and the
+        # file's ``(st_dev, st_ino)`` identity. Kept ``None`` until the first
+        # write so read-only probes never create or mutate the store, and
+        # closed explicitly on lifespan teardown to avoid SIGBUS if a test
+        # deletes its ``tmp_path`` under an open WAL/SHM mapping.
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+        self._conn_key: tuple[int, int] | None = None
 
-    def _db(self) -> sqlite3.Connection:
+    def _stat_key(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _close_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._conn_key = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection if open. Safe to call repeatedly."""
+        with self._lock:
+            self._close_locked()
+
+    def _ensure_conn_locked(self) -> sqlite3.Connection:
+        """Return a live WAL connection for ``self.path`` (caller holds ``self._lock``).
+
+        Validates ``(st_dev, st_ino)`` before reusing ``self._conn`` so a file
+        deleted or replaced on disk triggers a clean reopen instead of writing
+        to an unlinked inode. ``chmod(0o600)``, ``PRAGMA busy_timeout``, WAL
+        adoption, and schema setup run ONCE per opened inode rather than twice
+        per request.
+        """
+        if self._conn is not None:
+            current_key = self._stat_key()
+            if current_key is not None and current_key == self._conn_key:
+                return self._conn
+            self._close_locked()
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=10)
-        self.path.chmod(0o600)
-        # THE BUSY POLICY, spelled where the connection is opened. This store is
-        # served by ONE desktop host process, but overlapping request handlers
-        # reach `_claim` concurrently, and the journal it shipped with
-        # (rollback) makes every reader block every writer at COMMIT -- the same
-        # mechanism as the 2026-09 attention incident, one database over.
-        db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
-        _adopt_wal(db)
-        # The DDL is skipped when the table already exists: it ran on EVERY
-        # open, and `CREATE TABLE IF NOT EXISTS` still takes the schema lock
-        # even when it creates nothing. The IF NOT EXISTS stays for the race a
-        # probe cannot close on its own.
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'"
-        ).fetchone():
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint "
-                "TEXT NOT NULL, result TEXT)"
-            )
+        # ``check_same_thread=False`` because async callers dispatch sync DB
+        # work onto worker-pool threads; ``self._lock`` serialises every use.
+        db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+        try:
+            os.chmod(self.path, 0o600)
+            # THE BUSY POLICY, spelled where the connection is opened. This
+            # store is served by ONE desktop host process, but overlapping
+            # request handlers reach `_claim` concurrently, and the journal it
+            # shipped with (rollback) makes every reader block every writer at
+            # COMMIT -- the same mechanism as the 2026-09 attention incident,
+            # one database over.
+            db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
+            _adopt_wal(db)
+            # The DDL is skipped when the table already exists: `CREATE TABLE
+            # IF NOT EXISTS` still takes the schema lock even when it creates
+            # nothing. The IF NOT EXISTS stays for the race a probe cannot
+            # close on its own.
+            with closing(
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'")
+            ) as cur:
+                has_table = cur.fetchone() is not None
+            if not has_table:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint "
+                    "TEXT NOT NULL, result TEXT)"
+                )
+            db.commit()
+            conn_key = self._stat_key()
+        except BaseException:
+            db.close()
+            raise
+        self._conn = db
+        self._conn_key = conn_key
         return db
 
     def _claim(
         self, key: str, fingerprint: str, retry_safe: bool, equivalent: tuple[str, ...]
     ) -> tuple[str, dict[str, Any] | None]:
-        with closing(self._db()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT fingerprint, result FROM receipts WHERE id = ?", (key,)
-            ).fetchone()
-            if row is not None:
-                if row[0] != fingerprint and row[0] not in equivalent:
-                    raise ReceiptConflict("Request ID was already used with different input")
-                if row[1] is not None:
-                    return row[0], json.loads(row[1])
-                if not retry_safe:
-                    raise ReceiptConflict(
-                        "Request outcome is indeterminate. Reconcile session state "
-                        "before issuing a new request"
-                    )
-                return row[0], None
-            db.execute("INSERT INTO receipts VALUES (?, ?, NULL)", (key, fingerprint))
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                with closing(
+                    db.execute("SELECT fingerprint, result FROM receipts WHERE id = ?", (key,))
+                ) as cur:
+                    row = cur.fetchone()
+                if row is not None:
+                    if row[0] != fingerprint and row[0] not in equivalent:
+                        raise ReceiptConflict("Request ID was already used with different input")
+                    if row[1] is not None:
+                        return row[0], json.loads(row[1])
+                    if not retry_safe:
+                        raise ReceiptConflict(
+                            "Request outcome is indeterminate. Reconcile session state "
+                            "before issuing a new request"
+                        )
+                    return row[0], None
+                db.execute("INSERT INTO receipts VALUES (?, ?, NULL)", (key, fingerprint))
         return fingerprint, None
 
     @staticmethod
@@ -167,16 +231,19 @@ class DesktopReceipts:
     def _read(self, sql: str, parameters: tuple[Any, ...]) -> tuple[Any, ...] | None:
         """Run one read against the store, without creating it or claiming anything.
 
-        BOTH READS GO THROUGH THIS, and ``_db`` is not one of them: ``_db`` mkdirs,
-        chmods, adopts WAL and ``CREATE TABLE``s, so a lookup that opened through
-        it would write on a path whose callers promise it creates nothing (review
-        round 2, MINOR 1).
+        BOTH READS GO THROUGH THIS, and ``_ensure_conn_locked`` is not one of
+        them: ``_ensure_conn_locked`` mkdirs, chmods, adopts WAL and ``CREATE
+        TABLE``s, so a lookup that opened through it would write on a path whose
+        callers promise it creates nothing (review round 2, MINOR 1).
 
-        It opens the store READ-ONLY on purpose. An absent store, a store with no
-        receipts table yet, and a store whose write lock another connection holds
-        all record nothing, and none of them is a refusal: ``OperationalError``
-        answers ``None`` so the caller runs its admissions and ``run`` owns the
-        claim, including its conflict semantics.
+        When this instance already holds a live persistent write connection for
+        the SAME inode, reuse it directly without reopening SQLite. Otherwise
+        open READ-ONLY on purpose (and never create the DB file when absent). An
+        absent store, a store with no receipts table yet, and a store whose
+        write lock another connection holds all record nothing, and none of them
+        is a refusal: ``OperationalError`` answers ``None`` so the caller runs
+        its admissions and ``run`` owns the claim, including its conflict
+        semantics.
 
         The path reaches SQLite as a proper ``file:`` URI rather than interpolated
         raw, because a config root is arbitrary user data and two of its legal
@@ -187,6 +254,25 @@ class DesktopReceipts:
         answers ``None`` for a key the store does hold (review round 3, R11).
         ``Path.as_uri`` percent-encodes, so those characters survive as data.
         """
+        with self._lock:
+            if self._conn is not None:
+                current_key = self._stat_key()
+                if current_key is None:
+                    # The file was removed under our cached handle; close it
+                    # without recreating anything.
+                    self._close_locked()
+                    return None
+                if current_key == self._conn_key:
+                    try:
+                        with closing(self._conn.execute(sql, parameters)) as cur:
+                            return cur.fetchone()
+                    except sqlite3.OperationalError:
+                        return None
+                # File was replaced with a new inode; release the stale handle
+                # and fall through to the read-only open below so a read never
+                # mutates an unfamiliar database file.
+                self._close_locked()
+
         if not self.path.exists():
             return None
         try:
@@ -196,7 +282,8 @@ class DesktopReceipts:
             with closing(
                 sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
             ) as db:
-                return db.execute(sql, parameters).fetchone()
+                with closing(db.execute(sql, parameters)) as cur:
+                    return cur.fetchone()
         except sqlite3.OperationalError:
             return None
 
@@ -250,12 +337,16 @@ class DesktopReceipts:
         only from :meth:`run`, on :class:`Unclaimed`, which is the moment the row
         is exactly that: an unfinished claim.
         """
-        with closing(self._db()) as db, db:
-            db.execute("DELETE FROM receipts WHERE id = ? AND result IS NULL", (key,))
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute("DELETE FROM receipts WHERE id = ? AND result IS NULL", (key,))
 
     def _finish(self, key: str, result: dict[str, Any]) -> None:
-        with closing(self._db()) as db, db:
-            db.execute("UPDATE receipts SET result = ? WHERE id = ?", (json.dumps(result), key))
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute("UPDATE receipts SET result = ? WHERE id = ?", (json.dumps(result), key))
 
     def _replace(self, key: str, result: dict[str, Any]) -> None:
         """Supersede a RECORDED outcome for ``key`` with a later one.
@@ -281,11 +372,13 @@ class DesktopReceipts:
         re-ran an operation with nothing left to duplicate), and a draft mint
         starts nothing: the loser's id is one registry entry that ages out.
         """
-        with closing(self._db()) as db, db:
-            db.execute(
-                "UPDATE receipts SET result = ? WHERE id = ? AND result IS NOT NULL",
-                (json.dumps(result), key),
-            )
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute(
+                    "UPDATE receipts SET result = ? WHERE id = ? AND result IS NOT NULL",
+                    (json.dumps(result), key),
+                )
 
     async def run(
         self,
@@ -370,8 +463,8 @@ class DesktopReceipts:
         self.locks[key] = (lock, users + 1)
         try:
             async with lock:
-                claimed, cached = await asyncio.to_thread(
-                    self._claim, key, fingerprint, retry_safe, equivalent
+                claimed, cached = await run_interactive(
+                    self._executors, self._claim, key, fingerprint, retry_safe, equivalent
                 )
                 superseding = False
                 if cached is not None:
@@ -390,12 +483,12 @@ class DesktopReceipts:
                     # nothing behind, so its id must stay usable: withdraw the
                     # claim and hand the refusal back for rendering. See
                     # :class:`Unclaimed` for why this is not an ``_finish``.
-                    await asyncio.to_thread(self._release, key)
+                    await run_interactive(self._executors, self._release, key)
                     return unclaimed.result
                 if superseding:
-                    await asyncio.to_thread(self._replace, key, result)
+                    await run_interactive(self._executors, self._replace, key, result)
                 else:
-                    await asyncio.to_thread(self._finish, key, result)
+                    await run_interactive(self._executors, self._finish, key, result)
                 return result
         finally:
             # Include waiters in the count so removing an entry can never admit

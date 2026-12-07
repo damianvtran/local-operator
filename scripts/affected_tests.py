@@ -123,6 +123,9 @@ GUARD_TESTS: tuple[str, ...] = (
     "tests/unit/i18n/test_language_manifest.py",
     "tests/unit/i18n/test_non_translatable_sinks.py",
     "tests/unit/i18n/test_ledger_shards.py",
+    # Tree-wide deferred-namespace reference & render-wrapper census
+    # (escape: #4864 added wire_settings_default in session/session.py).
+    "tests/unit/i18n/test_deferred_references.py",
     # Inventory NODES inside large behavioural files — the whole files are
     # Textual-pilot heavy, so only the registry/field-count pins ride along.
     # Slash registry + argument-mode inventory (escape: /sound).
@@ -186,6 +189,8 @@ INFRA_PATHS: frozenset[str] = frozenset(
         "scripts/ci_scope.py",
         # Root-conftest-loaded and `-p`-loaded pytest plugins.
         "tests/ci_order_owned_first.py",
+        "tests/ci_test_cache.py",
+        "scripts/test_cache.py",
         "tests/shard_memory_dump.py",
         "tests/shard_stall_watchdog.py",
         "tests/tree_identity.py",

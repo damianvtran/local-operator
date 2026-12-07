@@ -240,6 +240,44 @@ def test_builtin_bodies_and_references_resolve_through_the_resolver() -> None:
     assert reference is not None
     assert "Web checks" in reference
 
+    frontend = resolver("skill://frontend-design")
+    assert frontend is not None
+    assert "progressive disclosure" in frontend
+    for rel, marker in (
+        ("references/anti-patterns.md", "Squint test"),
+        ("references/layout-and-ux.md", "Relational vertical rhythm"),
+        ("references/data-and-copy.md", "Verb + Noun"),
+    ):
+        ref_text = resolver(f"skill://frontend-design/{rel}")
+        assert ref_text is not None, rel
+        assert marker in ref_text, rel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "avoid vibe-coded card overload and long scrolls with progressive disclosure",
+            "frontend-design",
+        ),
+        (
+            "review this dashboard for vibe-coded clutter and progressive disclosure",
+            "design-qa",
+        ),
+    ],
+)
+async def test_design_skills_route_on_anti_vibe_coding_and_progressive_disclosure(
+    tmp_path: Path, query: str, expected: str
+) -> None:
+    skills, _ = discover_skills([PACKAGED_SKILL_ROOT])
+    index = SkillIndex(skills, LocalEmbedder(), cache_dir=tmp_path / "cache")
+    await index.build()
+
+    selected = await index.select(query)
+
+    assert expected in {skill.name for skill in selected}
+
 
 # ---------------------------------------------------------------------------
 # Routing

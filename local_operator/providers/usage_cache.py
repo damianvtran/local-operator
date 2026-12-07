@@ -331,6 +331,22 @@ def account_backoff_ms(consecutive_failures: int) -> int:
     return min(USAGE_ACCOUNT_BACKOFF_BASE_MS << shift, USAGE_ACCOUNT_BACKOFF_CAP_MS)
 
 
+def credential_ref_for_row(row: Any) -> str:
+    """The stable ref naming ONE stored credential row (see
+    ``ProviderController._credential_ref``, which delegates here).
+
+    Lives in this leaf module because two writers stamp it on cached reports --
+    the panel's fetch and the routing preflight -- and the preflight's module
+    (``model.configure``) is imported BY the controller, so it cannot import the
+    controller back. One spelling, or a card's reset chip and the preflight's
+    numbers beside it would name different logins.
+    """
+    identity_key = getattr(row, "identity_key", None)
+    if isinstance(identity_key, str) and identity_key.strip():
+        return identity_key.strip()
+    return f"cred:{int(getattr(row, 'id', 0) or 0)}"
+
+
 def report_identity_key(report: UsageReport) -> str:
     """Stable key for merging one account's last-good into the next payload.
 
@@ -366,8 +382,10 @@ def account_preflight_key(storage_id: str, account_identity: str) -> str:
     (where ``fingerprint_accounts([id])`` would otherwise match). Kept separate on
     purpose — see the module note in the spec: the two subsystems cache different
     shapes (one account vs the full set) with different freshness policies, and the
-    raw preflight fetch does not backfill ``UsageReport.identity``, so a preflight
-    row is only attributable through its key. (The warmer's set-row DOES carry
+    raw preflight fetch does not backfill ``UsageReport.identity``; the
+    preflight stamps it (and ``credential_ref``) on the way into the row via
+    :func:`leased_account_usage`, but a row written before that is attributable
+    only through its key. (The warmer's set-row DOES carry
     ``identity`` per report; :meth:`UsageCacheStore.latest_account_report` is the
     read that slices it per account, and :data:`PREFLIGHT_KEY_SEGMENT` is how it
     tells the two namespaces apart.)
@@ -927,6 +945,9 @@ async def leased_account_usage(
     key: str,
     provider: str,
     fetch: Callable[[], Awaitable["UsageReport | None"]],
+    *,
+    identity: str | None = None,
+    credential_ref: str | None = None,
 ) -> "UsageReport | None":
     """One account's usage for a ROUTING decision: fetch live, but collapse a
     concurrent peer's duplicate fetch.
@@ -943,6 +964,11 @@ async def leased_account_usage(
     or a lease it could not take with nothing on hand, means fetch live. ``fetch``
     returning ``None`` (transport/HTTP failure OR no quota) is passed through unchanged,
     so the caller's fail-open path is preserved exactly.
+
+    ``identity``/``credential_ref`` name the account the row is keyed for and are
+    stamped on a fetched report that lacks them, so the row is attributable by
+    every reader that groups on them (the desktop panel's cards, reset chips),
+    not only by one that can rebuild the hashed key.
     """
     if store is None:
         return await fetch()
@@ -967,6 +993,10 @@ async def leased_account_usage(
     try:
         report = await fetch()
         if report is not None:
+            if identity and not report.identity:
+                report.identity = identity
+            if credential_ref and not report.credential_ref:
+                report.credential_ref = credential_ref
             store.set(
                 key,
                 provider,

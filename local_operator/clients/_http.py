@@ -458,9 +458,10 @@ def api_error_from_response(
     # forwards the dict verbatim publishes it). Masking the VALUE rather than the
     # response keeps the property for every consumer of the attribute, including
     # the ones that do not exist yet.
+    safe_code = scrub_secrets(code, secrets) if code is not None else None
     return APIError(
         scrub_secrets(message or f"{fallback_message} (HTTP {response.status_code})", secrets),
         status_code=response.status_code,
-        code=code,
+        code=safe_code,
         details=scrub_details(details, secrets),
     )

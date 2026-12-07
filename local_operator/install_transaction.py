@@ -1410,7 +1410,8 @@ def run_installer(
 
     process: subprocess.Popen[bytes] | None = None
     # A file avoids both pipe backpressure and unbounded in-memory capture.
-    # Read only the bounded head used by mesh failure receipts, after reaping.
+    # Read only the bounded tail (up to 64 KiB) after reaping so verbose
+    # download chatter cannot crowd out errors emitted near installer exit.
     output = tempfile.TemporaryFile() if on_output is not None else None
     try:
         generation = Path(env["UV_TOOL_DIR"]).parent if env and "UV_TOOL_DIR" in env else None
@@ -1461,7 +1462,9 @@ def run_installer(
         finally:
             if output is not None:
                 try:
-                    output.seek(0)
+                    output.seek(0, os.SEEK_END)
+                    size = output.tell()
+                    output.seek(max(0, size - 65536))
                     if on_output is not None:
                         on_output(output.read(65536).decode("utf-8", "replace"))
                 finally:

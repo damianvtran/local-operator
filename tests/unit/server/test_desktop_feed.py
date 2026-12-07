@@ -2205,7 +2205,10 @@ def test_workspace_rest_refuses_mid_probe_owner_and_unreadable_authority(tmp_pat
     def state_many(store, ids):
         nonlocal calls
         calls += 1
-        if calls == 3:
+        # Call #1 is catalogue_page's single attention read (reused by
+        # DesktopSessions.list); call #2 is workspace_rest's read between the
+        # two cold fences.
+        if calls == 2:
             # A runtime that arrived and finished between the two cold fences
             # invalidates this read, even with the same row and attention token.
             acquire_session_lease(directory).release()
@@ -2214,7 +2217,7 @@ def test_workspace_rest_refuses_mid_probe_owner_and_unreadable_authority(tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr(AttentionStore, "state_many", state_many)
         assert "workspace_rest" not in _workspace_row(tmp_path, sid, feed)
-        assert calls == 3
+        assert calls == 2
 
     real_stat = workspace_rest._stat
 
@@ -4942,6 +4945,60 @@ def test_the_authoring_token_ignores_the_team_writers_staging_directories(tmp_pa
 
     assert feed._authoring_token == before, "the writer's staging directories moved the token"
     assert _authoring(frames) == [], frames
+
+
+def test_creating_an_agent_publishes_one_authoring_revision_even_if_probed_mid_save(
+    tmp_path, monkeypatch
+):
+    """Creating an agent stages in a dot-prefixed dir so mid-save probes see no half-row.
+
+    Regression for the ``test_an_authored_profile_and_team_ring_the_authoring_doorbell``
+    flake: previously ``save_agent`` created ``agents/<id>/`` before writing ``agent.yml``,
+    so an authoring probe ticking in between emitted revision 1 (missing ``agent.yml``)
+    and then revision 2 once ``agent.yml`` landed.
+    """
+    import local_operator.agents as agents_module
+    from local_operator.agents import AgentEditFields, AgentRegistry
+
+    root = tmp_path
+    registry = AgentRegistry(root)
+    feed = _feed(root)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+
+    before = feed._authoring_token
+    assert before is not None
+
+    mid_save_tokens: list[int] = []
+    mid_save_registry_ids: list[set[str]] = []
+    orig_write = agents_module._write_text_atomically
+
+    def probe_before_agent_yml(path, text):
+        if Path(path).name == "agent.yml":
+            mid_save_tokens.append(feed._authoring_probe())
+            mid_save_registry_ids.append({a.id for a in AgentRegistry(root).list_agents()})
+        return orig_write(path, text)
+
+    monkeypatch.setattr(agents_module, "_write_text_atomically", probe_before_agent_yml)
+    created = registry.create_agent(
+        AgentEditFields.model_validate({"name": "atomic-doorbell-role"})
+    )
+
+    assert mid_save_tokens == [before], "mid-save probe must not observe a half-created row"
+    assert mid_save_registry_ids == [set()], "reader must ignore dot-prefixed staging dir"
+
+    feed._authoring_probed_at = 0.0
+    _tick(feed)
+    after_create = _authoring(_queued(subscription))
+    assert len(after_create) == 1, after_create
+    assert after_create[0]["payload"]["revision"] == 1
+
+    # Subsequent probe sees the exact same token and emits nothing further.
+    feed._authoring_probed_at = 0.0
+    _tick(feed)
+    assert _authoring(_queued(subscription)) == []
+    asyncio.run(feed.close())
+    assert (root / "agents" / created.id / "agent.yml").is_file()
 
 
 def test_a_workstream_is_announced_and_an_agent_shell_run_is_not(tmp_path):

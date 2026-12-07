@@ -1427,7 +1427,9 @@ def test_the_debug_dump_is_on_by_default_and_can_be_turned_off(
     from local_operator.session.runtime import process
 
     monkeypatch.delenv(process.DEBUG_STACKS_ENV, raising=False)
-    assert process.debug_stacks_enabled() is True
+    # Opt-in by default so idle runtimes do not clamp the sampler or flood logs;
+    # SIGUSR1 faulthandler stays registered unconditionally in stall_watchdog.
+    assert process.debug_stacks_enabled() is False
 
     for spelling in ("0", "no", "false", "off", "FALSE", " off "):
         monkeypatch.setenv(process.DEBUG_STACKS_ENV, spelling)
@@ -2991,6 +2993,9 @@ def test_a_real_runtime_child_arms_its_bound_and_disarms_on_a_clean_stop(
     config_dir.mkdir(parents=True, exist_ok=True)
     _seed(config_dir)
     _isolate(monkeypatch, config_dir)
+    # Opt in to the SIGUSR1 asyncio task-stack dump, which is disabled by
+    # default (LOP_RUNTIME_DEBUG_STACKS=0) so idle runtimes stay quiet.
+    monkeypatch.setenv("LOP_RUNTIME_DEBUG_STACKS", "1")
 
     # THE CHILD MUST BE THE CODE UNDER TEST, and leaving that to the spawn would
     # not give it: `launch._spawn_interpreter()` deliberately returns the CURRENT
@@ -4477,11 +4482,26 @@ def test_arming_with_the_real_probe_installs_it(
 #: real argv: that is the whole point of the cell.
 _SPIN_SITECUSTOMIZE = """\
 import threading
+import time
+
+from local_operator.session.runtime import types as _rt_types
+
+# Scale the runtime's heartbeat cadence inside the spawned child so the entry
+# point still reads ``LOP_RUNTIME_STALL_SECONDS`` and still enforces the
+# ``MIN_BOUND_FLOOR_TICKS * HEARTBEAT_INTERVAL_S`` floor (3 x 2.5 s = 7.5 s)
+# while finishing both positive and negative runs in ~25 s instead of 3+ min.
+_rt_types.HEARTBEAT_INTERVAL_S = 2.5
+_rt_types.HEARTBEAT_TIMEOUT_S = 7.5
+_rt_types.LIVE_FRESHNESS_BUDGET_S = 2.5
 
 
 def _spin() -> None:
     while True:
-        sum(range(200_000))
+        sum(range(300_000))
+        # Short yield keeps the GIL from starving boot imports or the runtime's
+        # heartbeat loops while still burning ~45-50% of a core (well above
+        # PROGRESS_CPU_FLOOR = 5% even under macOS/Windows timer coalescing).
+        time.sleep(0.002)
 
 
 threading.Thread(target=_spin, daemon=True, name="stall-rig-spin").start()
@@ -4537,11 +4557,12 @@ def test_a_real_runtime_child_fires_the_progress_leg(
     proof of BOTH wiring lines, because with no probe and no published handle the
     probe answers "in flight" forever and no progress fire is reachable.
 
-    A ``slow`` cell by construction: the operator-facing bound floors at 45 s
-    (``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S``), so the positive needs
-    its bound plus a boot and the negative has to outlast it. That floor is the
-    reason the bound cannot be shortened here — ``arm`` itself is unfloored, but
-    the entry point reads the environment, which is the path under test.
+    A ``slow`` cell by construction: the operator-facing bound floors at
+    ``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S`` (45 s in production;
+    scaled to 3 x 2.5 s = 7.5 s inside the child via ``_SPIN_SITECUSTOMIZE`` so
+    the entry point still reads ``LOP_RUNTIME_STALL_SECONDS`` and still applies
+    the real floor check without burning 3+ minutes per shard). The positive
+    needs its bound plus a boot and the negative has to outlast it.
     """
     from local_operator.session.runtime import launch as launch_module
     from tests.unit.session.runtime.test_runtime_detachment import (
@@ -4554,7 +4575,11 @@ def test_a_real_runtime_child_fires_the_progress_leg(
     )
 
     monkeypatch.setattr(launch_module, "_spawn_interpreter", lambda: sys.executable)
-    bound_s = 45.0
+    # ``_SPIN_SITECUSTOMIZE`` scales ``HEARTBEAT_INTERVAL_S`` to 2.5 s inside
+    # the child, so ``MIN_BOUND_FLOOR_TICKS * HEARTBEAT_INTERVAL_S`` floors at
+    # 7.5 s and an operator-supplied 8 s bound passes through the real env path
+    # and floor check unchanged.
+    bound_s = 8.0
     spawned: list[tuple[Any, Path]] = []
 
     def spawn_body(body: str, name: str) -> tuple[Any, Path, Path]:

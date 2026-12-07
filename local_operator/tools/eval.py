@@ -50,9 +50,12 @@ import contextlib
 import json
 import os
 import signal as process_signal
+import subprocess
+import sys
 import time
 import uuid
 from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -98,10 +101,9 @@ from local_operator.tools.builtin import (
 )
 from local_operator.tools.confinement import confinement_of
 
-#: Per-call wall clock. Kernel calls are expected to be short (they replace
-#: one-shot bash snippets, not training runs); 30s catches the runaway case
-#: without punishing a slow first ``import``.
-EVAL_DEFAULT_TIMEOUT_SECONDS = 30.0
+#: Per-call wall clock. 120 s allows multi-step data/disk inspection scripts to
+#: complete without premature kernel kills while still catching true runaways.
+EVAL_DEFAULT_TIMEOUT_SECONDS = 120.0
 #: Hard cap on the caller-chosen timeout — same role as bash's: a call longer
 #: than this is a session bug, not a tool feature.
 EVAL_MAX_TIMEOUT_SECONDS = 300.0
@@ -377,11 +379,83 @@ def _session_key(context: ToolContext | None) -> str:
     return context.session_id or f"ctx-{id(context):x}"
 
 
+REMOVAL_CWD: ContextVar[tuple[str, str, float] | None] = ContextVar(
+    "eval_removal_cwd", default=None
+)
+
+
+def removal_cwd(context: ToolContext | None, *, background: bool) -> tuple[str, str, float] | None:
+    """Host-observed cwd and worker generation, never a Python-supplied reply."""
+    key = _session_key(context)
+    if not background and key in _ACTIVE_KERNELS:
+        return None
+    idle = None if background else _KERNELS.get(key)
+    if idle is None or idle.process.returncode is not None:
+        cwd = os.path.realpath(_safe_cwd(context))
+        return (cwd, "fresh", 0.0) if os.path.isdir(cwd) else None
+    pid = idle.process.pid
+    last_used = idle.last_used
+    try:
+        if sys.platform.startswith("linux"):
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        elif sys.platform == "darwin":
+            from local_operator.guardrails.provenance import _CWD_INVENTORY_TIMEOUT_S
+
+            info = subprocess.check_output(
+                ["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn", "-w"],
+                text=True,
+                timeout=_CWD_INVENTORY_TIMEOUT_S,
+                stderr=subprocess.DEVNULL,
+            )
+            candidates = [line[1:] for line in info.splitlines() if line.startswith("n")]
+            if len(candidates) != 1:
+                return None
+            cwd = candidates[0]
+        else:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return (cwd, idle.generation, last_used) if os.path.isabs(cwd) and os.path.isdir(cwd) else None
+
+
 def _session_id_of(context: ToolContext | None) -> str:
     """The context's REAL session id, or ``""`` — never :func:`_session_key`'s
     ``ctx-``/``no-context`` fallback, which names a kernel, not a session."""
     raw = getattr(context, "session_id", "") if context is not None else ""
     return raw if isinstance(raw, str) else ""
+
+
+def _session_credentials_snapshot(context: ToolContext | None) -> dict[str, str]:
+    """Snapshot the session's in-memory credentials for one eval IPC request (S-6).
+
+    Passed ephemerally over stdin to the worker and never persisted to disk.
+    """
+    store = getattr(context, "variables", None) if context is not None else None
+    getter = getattr(store, "credential_env", None)
+    if not callable(getter):
+        return {}
+    try:
+        raw = getter()
+    except Exception:  # noqa: BLE001 - unreadable store degrades to no overlay
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _redact_for_context(text: str, context: ToolContext | None) -> str:
+    """Defense-in-depth parent redaction via ``context.variables.redact`` (S-6)."""
+    if not text:
+        return text
+    store = getattr(context, "variables", None) if context is not None else None
+    redact = getattr(store, "redact", None)
+    if not callable(redact):
+        return text
+    try:
+        redacted = redact(text)
+    except Exception:  # noqa: BLE001 - never drop output if custom store fails
+        return text
+    return redacted if isinstance(redacted, str) else text
 
 
 def _session_dir_of(context: ToolContext | None) -> str | None:
@@ -1115,22 +1189,37 @@ async def _run_in_background(
 
     code = params.code
     timeout = params.timeout
+    from local_operator.guardrails.removals import CURRENT_SETTLEMENT
+
+    removal = CURRENT_SETTLEMENT.get()
 
     async def _runner(job_id: str, job_signal: Any, report_progress: Any) -> str:
         appender = getattr(jobs, "append_output", None)
 
         def _publish(channel: str, text: str) -> None:
+            safe_text = _redact_for_context(text, context)
             if appender is not None:
-                appender(job_id, text)
-            line = text.strip().splitlines()
+                appender(job_id, safe_text)
+            line = safe_text.strip().splitlines()
             if line:
                 report_progress(line[-1][:200])
 
         request_id = uuid.uuid4().hex
+        # ``background`` only words the worker's refusal of ``tool()``: this
+        # request carries no ``tool_bridge`` either way.
+        bg_request: dict[str, Any] = {
+            "id": request_id,
+            "code": code,
+            "stream": True,
+            "background": True,
+        }
+        session_creds = _session_credentials_snapshot(context)
+        if session_creds:
+            bg_request["session_credentials"] = session_creds
         exchange = asyncio.create_task(
             _exchange(
                 kernel,
-                {"id": request_id, "code": code, "stream": True},
+                bg_request,
                 request_id,
                 _publish,
             )
@@ -1147,7 +1236,10 @@ async def _run_in_background(
                 try:
                     response = exchange.result()
                 except _WorkerCrash as exc:
-                    tail = exc.stderr[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
+                    # Scrub BEFORE slicing so a secret straddling the 2000-char
+                    # boundary cannot leak its trailing half (S-1 / S-6).
+                    redacted = _redact_for_context(exc.stderr, context)
+                    tail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
                     return f"Python kernel crashed.\n--- stderr (tail) ---\n{tail}"
                 # Off the loop: _background_summary runs spill_truncate, whose
                 # store-eviction sweep is O(entries) synchronous disk I/O (see
@@ -1168,7 +1260,13 @@ async def _run_in_background(
                     with contextlib.suppress(BaseException):
                         await task
             _forget_kernel()
-            _retire(kernel)
+            if removal is None:
+                _retire(kernel)
+            else:
+                try:
+                    await _close_kernel(kernel)
+                finally:
+                    removal.finish()
 
     # Filled in once ``register`` returns the id; the runner and the teardown
     # hook both need it to drop their tracking entry.
@@ -1216,6 +1314,8 @@ async def _run_in_background(
     except Exception:  # noqa: BLE001 — no slot for the job: kill, don't leak
         _retire(kernel)
         raise
+    if removal is not None:
+        removal.deferred = True
     job_slot["id"] = job_id
     _BACKGROUND_KERNELS[job_id] = kernel.process
     return _text(
@@ -1239,10 +1339,12 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
     through the spill handle, which is the same bargain the foreground path
     already makes.
     """
-    stdout = str(response.get("stdout") or "")
-    stderr = str(response.get("stderr") or "")
-    error = response.get("error")
-    result = response.get("result")
+    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
+    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    raw_error = response.get("error")
+    error = _redact_for_context(str(raw_error), context) if raw_error else None
+    raw_result = response.get("result")
+    result = _redact_for_context(str(raw_result), context) if raw_result is not None else None
     parts: list[str] = []
     if error:
         parts.append(str(error))
@@ -1342,11 +1444,32 @@ async def execute_eval(
             _secret_sink_refusal(cell, text=params.code, tool_name="eval"),
         )
 
+    if not params.background:
+        _reap_idle(time.monotonic())
+    if (expected := REMOVAL_CWD.get()) is not None:
+        witnessed = await asyncio.to_thread(removal_cwd, context, background=params.background)
+        if witnessed != expected:
+            from local_operator.guardrails.check import eval_cwd_refusal
+
+            return _error(tool_call_id, "eval", eval_cwd_refusal().text)
+        if not params.background:
+            # No await before taking the live kernel below: another eval
+            # cannot replace it between this generation check and acquisition.
+            key = _session_key(context)
+            idle = _KERNELS.get(key)
+            current = (
+                (idle.generation, idle.last_used)
+                if (idle and idle.process.returncode is None)
+                else ("fresh", 0.0)
+            )
+            if current != expected[1:] or key in _ACTIVE_KERNELS:
+                from local_operator.guardrails.check import eval_cwd_refusal
+
+                return _error(tool_call_id, "eval", eval_cwd_refusal().text)
     if params.background:
         return await _run_in_background(tool_call_id, params, context)
 
     key = _session_key(context)
-    _reap_idle(time.monotonic())
     idle = _KERNELS.get(key)
     if idle is not None and idle.process.returncode is not None:
         # OS-killed interpreters lose the same namespace as LRU/TTL eviction;
@@ -1413,10 +1536,18 @@ async def execute_eval(
 
     request_id = uuid.uuid4().hex
     dispatch = context.dispatch_tool if context is not None else None
+    fg_request: dict[str, Any] = {
+        "id": request_id,
+        "code": params.code,
+        "tool_bridge": callable(dispatch),
+    }
+    session_creds = _session_credentials_snapshot(context)
+    if session_creds:
+        fg_request["session_credentials"] = session_creds
     exchange = asyncio.create_task(
         _exchange(
             kernel,
-            {"id": request_id, "code": params.code, "tool_bridge": callable(dispatch)},
+            fg_request,
             request_id,
             dispatch_tool=dispatch,
         )
@@ -1489,12 +1620,16 @@ async def execute_eval(
                 details={FAULT_KEY: FAULT_ABORTED},
             )
         return _lost_state_error(
-            tool_call_id, f"TIMEOUT after {params.timeout}s: kernel killed mid-run"
+            tool_call_id,
+            f"TIMEOUT after {params.timeout}s: kernel killed mid-run. "
+            "For longer disk/data scripts, pass timeout=300 or background=true.",
         )
     if crash is not None:
         _retire(kernel)
-        tail = crash.stderr[-_CRASH_STDERR_TAIL_CHARS:]
-        detail = tail.strip() or "(no stderr)"
+        # Scrub BEFORE slicing so a secret straddling the tail boundary is
+        # redacted whole rather than leaked half-sliced (S-1 / S-6).
+        redacted = _redact_for_context(crash.stderr, context)
+        detail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
         return _error(
             tool_call_id,
             "eval",
@@ -1572,23 +1707,32 @@ async def _render(
     without waiting for the spill/truncate work behind it.
     """
     ok = bool(response.get("ok"))
-    stdout = str(response.get("stdout") or "")
-    stderr = str(response.get("stderr") or "")
+    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
+    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
     result_repr = response.get("result")
-    result_repr = str(result_repr) if result_repr is not None else None
+    result_repr = (
+        _redact_for_context(str(result_repr), context) if result_repr is not None else None
+    )
     # Kept raw and stringified lazily in the error branch of
     # _build_render_result: on the common success path the message is discarded,
     # so building it here would be wasted work on every call (review round 1, m1).
-    error = response.get("error")
-    display = [str(item) for item in response.get("display") or []]
+    raw_error = response.get("error")
+    error = _redact_for_context(str(raw_error), context) if raw_error is not None else None
+    display = [_redact_for_context(str(item), context) for item in response.get("display") or []]
     # The failed ``tool()`` calls this cell made (the worker records them; see
     # ``_tool_failures_notice`` for why their ABSENCE from this result was the
     # incident). Tolerant of the field's absence so an older-generation worker
     # response renders exactly as before.
     raw_failures = response.get("tool_failures")
-    tool_failures = [item for item in raw_failures or [] if isinstance(item, dict)]
+    tool_failures = [
+        {**item, "text": _redact_for_context(str(item.get("text") or ""), context)}
+        for item in raw_failures or []
+        if isinstance(item, dict)
+    ]
     raw_count = response.get("tool_failure_count")
     failure_count = raw_count if isinstance(raw_count, int) else len(tool_failures)
+    raw_printed = response.get("tool_failures_printed")
+    printed_count = raw_printed if isinstance(raw_printed, int) else 0
 
     if display and on_update is not None:
         on_update(
@@ -1612,7 +1756,33 @@ async def _render(
         reset,
         tool_failures,
         failure_count,
+        printed_count,
     )
+
+
+def _stopped_sequence_notice(failures: list[dict[str, Any]]) -> str:
+    """The fallback note for ``tool.steps`` failures whose own lines may be cut.
+
+    A stopped sequence says what failed in the cell's output, next to the steps
+    that ran, and is left out of ``_tool_failures_notice`` for that reason. That
+    holds only while the output is shown whole. Once it is elided the stop line
+    can be in the gap, and a failure nobody reads is the incident the notice
+    exists for -- so the failed calls are named here instead, with the remedy a
+    SEQUENCE needs (the generic "re-run" would replay the steps that ran).
+    """
+    lines = [
+        "A tool.steps sequence in this cell stopped at a failed call, and this output is "
+        "cut, so its own `Stopped at step` line may be missing; the failed calls were:"
+    ]
+    for failure in failures:
+        name = str(failure.get("name") or "tool")
+        text = " ".join(str(failure.get("text") or "").split()) or "(no error text)"
+        lines.append(f"    - {name}: {text}")
+    lines.append(  # i18n: ignore model-facing tool result
+        "    (Continue from the failed step; do not re-run the steps before it, they "
+        "already ran.)"
+    )
+    return "\n".join(lines)
 
 
 def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
@@ -1660,6 +1830,7 @@ def _build_render_result(
     reset: str | None = None,
     tool_failures: list[dict[str, Any]] | None = None,
     failure_count: int = 0,
+    printed_count: int = 0,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
@@ -1679,11 +1850,23 @@ def _build_render_result(
             "Variables, imports and functions from earlier calls are gone; "
             "re-create anything this code needed."
         )
-    if tool_failures or failure_count:
+    # A failure ``tool.steps`` already printed (its ``<n> <action> FAILED:`` and
+    # stop lines are in ``stdout``) is not repeated here: the notice would say
+    # it twice and close with "re-run", which for a sequence replays the steps
+    # that ran (agent review round 1, F2). Everything else -- a bare ``tool()``
+    # error, or a sequence whose lines went to a stream of the cell's own -- is
+    # reported exactly as before.
+    printed_failures = [item for item in tool_failures or [] if item.get("printed")]
+    unprinted_failures = [item for item in tool_failures or [] if not item.get("printed")]
+    unprinted_count = max(failure_count - printed_count, 0)
+    if unprinted_failures or unprinted_count:
         # Right after the reset notice, still ahead of the cell's own output:
         # head-biased truncation keeps the one statement a failed call must not
         # lose (see ``_tool_failures_notice``).
-        notice.append(_tool_failures_notice(list(tool_failures or []), failure_count))
+        notice.append(_tool_failures_notice(unprinted_failures, unprinted_count))
+    #: Where the stopped-sequence fallback goes if the body turns out too long
+    #: to be shown whole -- the same rank as the notice it stands in for.
+    fallback_at = len(notice)
     # The pad audit rides the same head window as the notices above, ranked
     # BELOW the cell's own failures: a failed tool() call is about this cell,
     # while the pad line is state of the pad the cell named (see
@@ -1695,12 +1878,18 @@ def _build_render_result(
     secret_line = _eval_secret_steer(code, context)
     if secret_line:
         notice.append(secret_line)
+
+    def assemble(lead: list[str]) -> str:
+        if printed_failures and len("\n".join(notice + lead)) > TOOL_OUTPUT_LIMIT_CHARS:
+            # About to be elided: say the printed failures up front after all.
+            notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
+        return "\n".join(notice + lead)
+
     # The result leads so head-biased truncation keeps it: it is the one line
     # the call existed to produce.
     if ok:
-        body = "\n".join(
-            notice
-            + ([f"result: {result_repr}"] if result_repr is not None else [])
+        body = assemble(
+            ([f"result: {result_repr}"] if result_repr is not None else [])
             + [_bash_output_summary(stdout, stderr)]
         )
         text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
@@ -1712,7 +1901,7 @@ def _build_render_result(
         return _text(tool_call_id, "eval", text, details=details)
 
     error_text = str(error or "(no error reported)")
-    body = "\n".join(notice + [error_text, _bash_output_summary(stdout, stderr)])
+    body = assemble([error_text, _bash_output_summary(stdout, stderr)])
     text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}

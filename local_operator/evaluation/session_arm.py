@@ -1096,6 +1096,64 @@ def split_prompt_content(blocks: Sequence[Any]) -> tuple[str, list[ImageContent]
     return "\n".join(texts), images
 
 
+#: Maximum length matching ``CapturedFrame.revision_id`` in ``harness/types.py``.
+_MAX_CAPTURE_REVISION_ID_LENGTH = 256
+
+
+def _with_screen_capture_claims(blocks: Sequence[Any], observation_id: str) -> list[Any]:
+    """Attach bounded capture claims to screen-capture image blocks for the wire.
+
+    WHY HERE (AND NOT ON ``ObservationRenderer.render``). The renderer serves
+    both ``Session.prompt`` (observation zero and continuations, which expect
+    harness ``ImageContent`` instances via :func:`split_prompt_content` and do
+    not pass through the MCP bridge) and ``ActionBridge`` replies (which cross
+    the UNIX socket into ``action_server._to_mcp_result`` and receive harness-
+    scoped ``CapturedFrame`` provenance at ``mcp.tool_bridge``). Attaching the
+    producer claim on the bridge's reply path stamps every MCP screen-capture
+    observation with ``stream_id="screen"`` (``"screen:<idx>"`` for additional
+    displays in multi-frame observations so sibling frames never supersede each
+    other) and ``revision_id=observation_id`` (bounded to ``CapturedFrame``'s
+    1..256 char limit) while keeping prompt blocks untouched.
+    """
+    cleaned = observation_id.strip() if isinstance(observation_id, str) else ""
+    revision_id = cleaned[:_MAX_CAPTURE_REVISION_ID_LENGTH] if cleaned else "unknown"
+    out: list[Any] = []
+    image_index = 0
+    for block in blocks:
+        if isinstance(block, ImageContent):
+            stream_id = "screen" if image_index == 0 else f"screen:{image_index}"
+            image_index += 1
+            out.append(
+                {
+                    "type": "image",
+                    "data": block.data,
+                    "mime_type": block.mime_type,
+                    "capture_claim": {
+                        "stream_id": stream_id,
+                        "revision_id": revision_id,
+                    },
+                }
+            )
+        elif isinstance(block, Mapping) and block.get("type") == "image":
+            stream_id = "screen" if image_index == 0 else f"screen:{image_index}"
+            image_index += 1
+            if block.get("capture_claim") is None:
+                out.append(
+                    {
+                        **block,
+                        "capture_claim": {
+                            "stream_id": stream_id,
+                            "revision_id": revision_id,
+                        },
+                    }
+                )
+            else:
+                out.append(block)
+        else:
+            out.append(block)
+    return out
+
+
 def _bounded_cause(error: BaseException, *, limit: int = 300) -> str:
     """``Class: message``, bounded -- the one rendering the wedge sentences,
     the record payloads and the outcome diagnostic share.
@@ -1710,7 +1768,10 @@ class ActionBridge:
                 },
             )
         return {
-            "content": [TextContent(text=challenge), *self._shown_blocks(pending)],
+            "content": [
+                TextContent(text=challenge),
+                *_with_screen_capture_claims(self._shown_blocks(pending), pending.observation_id),
+            ],
             "is_error": False,
             "details": {"terminal": "completion-challenged"},
         }
@@ -2817,7 +2878,12 @@ class ActionBridge:
                     # the model already has for this observation, never a
                     # re-render.
                     return {
-                        "content": [TextContent(text=challenge), *self._shown_blocks(pending)],
+                        "content": [
+                            TextContent(text=challenge),
+                            *_with_screen_capture_claims(
+                                self._shown_blocks(pending), pending.observation_id
+                            ),
+                        ],
                         "is_error": False,
                         "details": {"terminal": "completion-challenged"},
                     }
@@ -2980,7 +3046,10 @@ class ActionBridge:
                 ]
                 details["terminal"] = PROGRESS_GUARD_TERMINAL
             return {
-                "content": [*self._pending_ask_delivery, *rendered],
+                "content": [
+                    *self._pending_ask_delivery,
+                    *_with_screen_capture_claims(rendered, result.observation.observation_id),
+                ],
                 "is_error": False,
                 "details": details,
             }
@@ -3199,7 +3268,10 @@ class ActionBridge:
             rendered = (self.render_read_only or self.render)(recovered)
             self._last_shown = (recovered.observation_id, rendered, self.step_position())
             self._last_observation = recovered
-            content = [*content, *rendered]
+            content = [
+                *content,
+                *_with_screen_capture_claims(rendered, recovered.observation_id),
+            ]
         if self.record is not None:
             self.record(
                 "not_applied_rebind",
@@ -3265,7 +3337,10 @@ class ActionBridge:
             rendered = self.render(recovered)
             self._last_shown = (recovered.observation_id, rendered, self.step_position())
             self._last_observation = recovered
-            content = [*content, *rendered]
+            content = [
+                *content,
+                *_with_screen_capture_claims(rendered, recovered.observation_id),
+            ]
         if self.record is not None:
             self.record(
                 "recovered",
@@ -3335,7 +3410,10 @@ class ActionBridge:
             rendered = self.render(recovered)
             self._last_shown = (recovered.observation_id, rendered, self.step_position())
             self._last_observation = recovered
-            content = [*content, *rendered]
+            content = [
+                *content,
+                *_with_screen_capture_claims(rendered, recovered.observation_id),
+            ]
         if self.record is not None:
             self.record(
                 "ambiguous_rebind",
@@ -5738,6 +5816,7 @@ def _arm_completion_verifier(
         # its own start + wall + cancel join, and every guest read is clipped
         # to settle by this one (taken earlier, so no later than that).
         inspector.begin(time.monotonic() + float(config.wall_s) + CANCEL_JOIN_S)
+        cancelled = False
         try:
             from local_operator.evaluation.evidence.projection import frame_images
             from local_operator.harness.verifier_evidence import (
@@ -5785,12 +5864,26 @@ def _arm_completion_verifier(
                 limits=config.limits(),
                 on_started=started,
             )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             # Before the worker resumes (the bridge still holds its lock): a
             # read the cap abandoned is still running on the guest, and is
             # awaited, never cancelled -- a cancelled adapter RPC poisons the
             # session (live ``t31v-t003``: the worker's next command failed).
             await inspector.drain()
+            # In audit mode, sweep once for unexpected file modifications across
+            # the whole verification round rather than after every inspect call.
+            # Skip when unwinding from cancellation so teardown never launches a
+            # fresh guest RPC; if cancelled mid-sweep, drain the shielded RPC
+            # before propagating so ``_inflight`` stays quiescent.
+            if not cancelled:
+                try:
+                    await inspector.finalize_round(round_)
+                except BaseException:
+                    await inspector.drain()
+                    raise
         state["verdicts"].append(
             {
                 "round": round_,

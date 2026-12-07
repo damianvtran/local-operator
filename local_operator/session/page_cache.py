@@ -245,6 +245,7 @@ class PageKey:
     after: int | None
     limit: int
     mtime: float = 0.0
+    archive_generation: compression.ArchiveGeneration | None = None
 
 
 def page_key(
@@ -267,7 +268,7 @@ def page_key(
     # plain name answers ``None`` for every compressed session, which turns
     # every page read into an uncached one rather than a wrong one — but the
     # archive carries the same inode/size/mtime identity the key needs.
-    path, _codec = compression.transcript_source(Path(directory))
+    path, codec = compression.transcript_source(Path(directory))
     try:
         stat = path.stat()
     except OSError:
@@ -283,6 +284,7 @@ def page_key(
         before=before,
         after=after,
         limit=limit,
+        archive_generation=(path.name, compression.journal_file_stamp(stat)) if codec else None,
     )
 
 
@@ -436,6 +438,50 @@ def _forget(key: PageKey, settled: asyncio.Task[TranscriptPage]) -> None:
         del _FLIGHTS[key]
 
 
+def _resolve_cursor_offset_hint(
+    directory: str, cursor_id: str | None, key: PageKey | None
+) -> int | None:
+    """Resolve an optional verified byte-offset hint for ``cursor_id`` in O(1).
+
+    Checks the resident :class:`TranscriptIndex` first (zero I/O), then the
+    witnessed SQLite companion (:func:`index_read_model.byte_range`). Any miss,
+    mismatch, or error returns ``None`` so ``read_transcript_page`` falls back
+    silently to its backward needle scan — this hint accelerates every surface
+    (Desktop, Mobile, Mesh, Subagent Viewer, TUI) without ever changing results.
+    """
+    if not cursor_id:
+        return None
+    session_dir = Path(directory)
+    if session_dir.parent.name != "sessions":
+        return None
+    root = session_dir.parent.parent
+    sid = session_dir.name
+    try:
+        from local_operator.session import index_read_model, transcript_index
+
+        resident = transcript_index.resident(root, sid)
+        if resident is not None:
+            sig = resident.sig
+            sig_inode = sig.get("inode")
+            sig_size = sig.get("size")
+            if key is None or (
+                isinstance(sig_inode, int)
+                and sig_inode == key.inode
+                and isinstance(sig_size, int)
+                and sig_size <= key.size
+            ):
+                span = resident.journal_ranges.get(cursor_id)
+                if span is not None:
+                    return span[0]
+        source = (key.inode, key.size, key.mtime) if key is not None else None
+        res = index_read_model.byte_range(root, sid, cursor_id, source=source, prefix_ok=True)
+        if res.state == "ready" and isinstance(res.value, tuple):
+            return int(res.value[0])
+    except Exception:  # noqa: BLE001 — advisory O(1) hint; never fail a page read
+        return None
+    return None
+
+
 async def _read_and_publish(
     key: PageKey | None,
     directory: str,
@@ -470,6 +516,8 @@ async def _read_and_publish(
     cache = _PAGE_CACHE
 
     def read_and_size() -> tuple[TranscriptPage, int | None]:
+        cursor_id = through_id or before_id or around_id
+        offset_hint = _resolve_cursor_offset_hint(directory, cursor_id, key)
         page = read_transcript_page(
             directory,
             before_id=before_id,
@@ -478,6 +526,7 @@ async def _read_and_publish(
             before=before,
             after=after,
             limit=limit,
+            cursor_offset_hint=offset_hint,
         )
         if key is None:
             return page, None
@@ -486,6 +535,10 @@ async def _read_and_publish(
     page, size = await asyncio.to_thread(read_and_size)
     if (
         key is not None
+        # A re-stat of an archive binds the key, not the decoded rows. A
+        # racing resolver must not publish a page under a different archive.
+        and key.archive_generation == page.archive_generation
+        and (key.archive_generation is not None or page.source_is_plain is not False)
         and page_key(
             directory,
             before_id=before_id,

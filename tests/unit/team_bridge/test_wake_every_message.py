@@ -26,6 +26,7 @@ import hashlib
 import logging
 import re
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -1121,7 +1122,7 @@ def test_a_second_burst_inside_the_window_waits_then_wakes_once(
     _iterate(a, dirs["a"])
     assert len(wakes) == 1, "rate-limited: no second wake inside the window"
     # The buffered group is crash-safe: a durable hold per message.
-    with sqlite3.connect(state_db_path(dirs["a"])) as conn:
+    with closing(sqlite3.connect(state_db_path(dirs["a"]))) as conn, conn:
         codes = [row[0] for row in conn.execute("SELECT hold_code FROM screening_holds")]
     assert codes == [coalesce_mod.HOLD_WAKE_COALESCING] * 2
     # And the long poll is shortened so the card is not stuck behind a park.
@@ -1131,7 +1132,7 @@ def test_a_second_burst_inside_the_window_waits_then_wakes_once(
     _iterate(a, dirs["a"])
     assert len(wakes) == 2
     assert _card_field(wakes[1]["card"], "message_ids") == ",".join(m.id for m in second)
-    with sqlite3.connect(state_db_path(dirs["a"])) as conn:
+    with closing(sqlite3.connect(state_db_path(dirs["a"]))) as conn, conn:
         assert conn.execute("SELECT COUNT(*) FROM screening_holds").fetchone()[0] == 0
         posted = conn.execute(
             "SELECT COUNT(*) FROM body_reservations WHERE card_posted_at IS NOT NULL"
@@ -1259,7 +1260,7 @@ def _pending_reservations(config_dir: Path) -> int:
 
     from local_operator.team_bridge.store import state_db_path
 
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         return conn.execute(
             "SELECT COUNT(*) FROM body_reservations WHERE card_posted_at IS NULL"
         ).fetchone()[0]

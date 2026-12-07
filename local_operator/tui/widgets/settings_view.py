@@ -57,6 +57,7 @@ from textual.widgets import Static
 from local_operator import keymap as keymap_mod
 from local_operator import settings_io
 from local_operator.agent_profiles import AgentFact, AgentFacts, agent_fact_record
+from local_operator.config import ConfigStructureWriteRefused
 from local_operator.i18n import catalogues
 from local_operator.i18n.keys import tui_settings_view as _sv
 from local_operator.i18n.keys import tui_settings_view_chrome as _svc
@@ -254,6 +255,7 @@ _KEY_SAVE = "enter"  # i18n: ignore key name
 _KEY_CANCEL = "esc"  # i18n: ignore key name
 _KEY_BROWSE = "↑↓"  # i18n: ignore key glyphs
 _KEY_COMPLETE = "tab"  # i18n: ignore key name
+_VPN_DISCOVER = "lop vpn discover"  # i18n: ignore CLI command
 
 
 def _paint(text: str, *, source_locale: str | None = None) -> str:
@@ -2733,19 +2735,17 @@ class SettingsView(Vertical):
             self._error = error_text(error)
             self._repaint()
             return False
-        except TypeError as error:
-            # A config that parses to a mapping but holds the wrong SHAPE
-            # underneath — `values: not-a-mapping` is the reachable case — gets
-            # this far, because the pre-parse deliberately checks only what
-            # `_load_config` checks and must stay in step with it. Left to the
-            # generic branch it reached the page as a raw Python message
-            # ("'str' object does not support item assignment"), which names
-            # nothing the user can act on (review round 3, n3). The bytes are
-            # preserved either way; only the wording was unhelpful, so this
-            # names the file and the remedy while keeping the original text for
-            # anyone reporting it.
+        except (ConfigStructureWriteRefused, TypeError) as error:
+            # A typed structure refusal already names the full path in its
+            # detail. Name just the file before the remedy so a long path does
+            # not push the repair guidance out of the page's one-line alert.
+            path = (
+                "config.yml"
+                if isinstance(error, ConfigStructureWriteRefused)
+                else self._config_path()
+            )
             self._error = _svc.error_unexpected_structure(
-                path=_detail_param(self._config_path()), error=_detail_param(error)
+                path=_detail_param(path), error=_detail_param(error)
             )
             self._repaint()
             return False
@@ -4526,8 +4526,8 @@ class SettingsView(Vertical):
             line.append("● " if chosen else "○ ", style=accent if chosen else dim)
             choice_label = _choice_label(row.setting, row.choice)
             line.append(choice_label, style=base)
-            if row.choice.value == row.setting.default:
-                # Which member SHIPPED, named in the list rather than inferred
+            if row.choice.value == settings_io.setting_default(self._manager, row.setting):
+                # Which member reset restores, named in the list rather than inferred
                 # from the ink (#440 §2.2). This is the information the
                 # collapsed row never carried and the reason a two-member bool
                 # expansion is not empty ceremony: `●` says what is stored and
@@ -5394,7 +5394,13 @@ class SettingsView(Vertical):
             # unconfirmed `r` — help is already on the collapsed row, and at
             # 80×24 / 100×30 the long form never survived next to it (review
             # round 1, U2 / U3).
-            clause = self._detail_clause(row)
+            vpn_row = row.setting.key in ("vpn.enabled", "vpn.profiles")
+            vpn_gate = (
+                self._gate_clause(row.setting)
+                if vpn_row and self._expanded != row.setting.key
+                else ""
+            )
+            clause = vpn_gate or self._detail_clause(row)
             key_suffix = f"   {row.setting.key}"
             key_style = Style(color=theme_mod.semantic_color("dim"))
             # A STATE clause (`default: N`, `would remove N…`, `inert: …`,
@@ -5504,6 +5510,7 @@ class SettingsView(Vertical):
             #: ``_WRAPPED_HELP_KEYS``, see ``_help_wraps``): render the
             #: explanation across the band's two rows when one cannot hold it.
             wraps_help = _help_wraps(row.setting, bridge_row=bridge_row)
+            vpn_hint = row.setting.key == "vpn.profiles" or bool(vpn_gate)
             base_rungs: list[list[tuple[str, Style, bool]] | None] = []
             if row.setting.hotkey_scope == "desktop":
                 # SENTENCE FIRST on desktop rows. Same shed mechanics, same
@@ -5549,6 +5556,21 @@ class SettingsView(Vertical):
                     None,
                     [help_alone_part],
                 ]
+            elif vpn_hint:
+                # Keep discovery ahead of the existing help, even when an edited
+                # profile row also needs to show what reset would restore. The
+                # command and the inactive-state facts outrank the generic help.
+                hint = technical_display(_VPN_DISCOVER).plain
+                priority = [(hint, key_style, False)]
+                if clause:
+                    priority.append(clause_part)
+                base_rungs = [[*priority, help_part, key_part], [*priority, help_part]]
+                room = width - cell_len(self._join_detail(priority).plain + " · ")
+                if not vpn_gate and room > 0:
+                    base_rungs.append(
+                        [*priority, (_fit_detail_line(help_text, room), help_style, False)]
+                    )
+                base_rungs.append(priority)
             elif clause:
                 base_rungs = [
                     [help_part, clause_part, key_part],
@@ -5635,6 +5657,15 @@ class SettingsView(Vertical):
                 rendered = self._join_detail(rung)
                 if cell_len(rendered.plain) <= width:
                     text.append_text(rendered)
+                    break
+                if rung is rungs[-1] and vpn_hint and clause:
+                    # The longer translations cannot fit command + state in
+                    # one row at 80 cols. Use the existing two-row band, not
+                    # an ellipsis that would hide the effective state.
+                    text.append(_fit_detail_line(rung[0][0], width), style=rung[0][1])
+                    text.append("\n")
+                    text.append(_fit_detail_line(clause, width), style=clause_style)
+                    wrap_rows = 2
                     break
                 if rung is rungs[-1]:
                     # THE LAST RUNG IS CUT, NOT EMITTED WHOLE (design round 1,
@@ -5839,8 +5870,9 @@ class SettingsView(Vertical):
         if not settings_io.is_default(self._manager, setting):
             # `raw=True`: the value is a word INSIDE this sentence, so only the
             # sentence is projected (PR #4361 R1).
+            default = settings_io.setting_default(self._manager, setting)
             return _t_chrome(
-                _svc.clause_default(value=_render_value(setting.default, setting=setting, raw=True))
+                _svc.clause_default(value=_render_value(default, setting=setting, raw=True))
             )
         return ""
 
@@ -5854,7 +5886,9 @@ class SettingsView(Vertical):
     def _gate_clause(self, setting: Setting) -> str:
         """The state clause for a master switch and for its children.
 
-        The page's one state-dependent sentence about the cleanup policy,
+        VPN uses the supervisor's in-memory profile parsing so an armed switch
+        with only separators/whitespace is still visibly inactive. The cleanup
+        policy's state-dependent sentence comes
         from the SAME dry-run path the CLI uses, so the number here and the
         number ``lop sessions cleanup --dry-run`` prints cannot disagree
         (UX round 1, U1; design D6):
@@ -5873,6 +5907,19 @@ class SettingsView(Vertical):
                 master = settings_io.BY_KEY.get(setting.gated_by)
                 label = master.label if master else str(setting.gated_by)
                 return _t_chrome(_svc.clause_inert(master=label))
+            return ""
+        if setting.key in ("vpn.enabled", "vpn.profiles"):
+            from local_operator.vpn.settings import VpnSettings
+
+            vpn = VpnSettings.from_values(self._manager.get_config().values)
+            if vpn.enabled and not vpn.profile_list():
+                # Paint the registry's live copy, keeping its two localized
+                # facts without replacing the persisted switch or owning its keys.
+                profiles = _paint(settings_io.BY_KEY["vpn.profiles"].label)
+                enabled = settings_io.BY_KEY["vpn.enabled"]
+                off = next(choice for choice in enabled.choices if choice.value is False)
+                inactive = _paint(off.description)
+                return f"{profiles}: 0 · {inactive}"
             return ""
         if setting.key != "session.cleanup.enabled":
             return ""

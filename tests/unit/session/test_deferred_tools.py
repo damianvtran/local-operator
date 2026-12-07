@@ -107,15 +107,21 @@ def _tool(
     )
 
 
+_PARENT_SYSTEM_BLOCKS: tuple[str, ...] = ("stable", "env")
+
+
 def _session(tmp_path, stream, tools: Sequence[AgentTool], **kwargs: Any) -> Session:
     if isinstance(stream, ScriptedStream):
         stream.under_test = frozenset(tool.name for tool in tools)
+    # Keep WipCheckpointer off the host git checkout when subagents launch.
+    if not kwargs.get("cwd"):
+        kwargs["cwd"] = str(tmp_path)
     session = Session(
         model=MODEL,
         stream_fn=stream,
         tools=list(tools),
         transcript=Transcript(tmp_path / "sess"),
-        system_blocks_provider=lambda: ["stable", "env"],
+        system_blocks_provider=lambda: list(_PARENT_SYSTEM_BLOCKS),
         **kwargs,
     )
     # Hermetic: the constructor reads ``tools.defer`` from the (isolated) config.
@@ -529,6 +535,95 @@ async def test_a_declared_inventory_pins_its_own_names(tmp_path) -> None:
     await session.prompt("go")
     assert stream.names(0) == ["bash", "console"]
     await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_declared_inventory_with_respect_deferral_keeps_deferred_schemas_off_wire(
+    tmp_path,
+) -> None:
+    """Subset security allowlists (e.g. guest_worker excluding host-only tools)
+    pass ``respect_deferral=True`` so built-in ``DEFERRED_TOOLS`` like ``team``
+    stay schema-on-demand instead of shipping on Turn 1, while remaining
+    callable and still blocking excluded tools."""
+    executed: list[str] = []
+    stream = ScriptedStream(
+        [_call("team", call_id="c1"), _call("lsp", call_id="c2"), _text("done")]
+    )
+    session = _session(
+        tmp_path,
+        stream,
+        [_tool("read", executed), _tool("team", executed), _tool("lsp", executed)],
+    )
+    session.set_tool_inventory(["read", "team"], respect_deferral=True)
+    await session.prompt("go")
+
+    # Only non-deferred allowed tools publish on Turn 1; ``team`` stays deferred.
+    assert stream.names(0) == ["read"]
+    assert "team" in session.deferred_tool_names()
+    # ``team`` is still directly callable; excluded ``lsp`` is unreachable.
+    assert executed == ["team"]
+    results = _results(session)
+    assert results["c1"] == "team ran"
+    assert results["c2"] == "Tool not found: lsp"
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_subagent_inherits_respect_deferral_from_parent_subset_inventory(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child spawned from a parent whose declared inventory used
+    ``respect_deferral=True`` must keep child-constructed ``DEFERRED_TOOLS``
+    (such as ``lsp``) off its Turn 1 wire, whereas ``respect_deferral=False``
+    pins ``lsp`` onto the child's Turn 1 wire."""
+    import asyncio
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    async def _spawn_child_wire_names(case: str, *, respect_deferral: bool) -> set[str]:
+        executed: list[str] = []
+        stream = ScriptedStream([_text("child done")])
+        case_dir = tmp_path / case
+        case_dir.mkdir()
+        parent = _session(
+            case_dir / "parent",
+            stream,
+            [_tool("read", executed), _tool("lsp", executed), _tool("bash", executed)],
+            cwd=str(case_dir),
+        )
+        parent.set_tool_inventory(["read", "lsp", "bash"], respect_deferral=respect_deferral)
+        assert ("lsp" in parent.deferred_tool_names()) is respect_deferral
+
+        job_id = parent._launch_subagent(label=f"subset-child-{case}", prompt="inspect")
+        try:
+            for _ in range(400):
+                job = parent.jobs.get(job_id)
+                if job is not None and job.status in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.01)
+            job = parent.jobs.get(job_id)
+            assert job is not None and job.status == "completed", job
+            # The shared ScriptedStream also records the idle parent's asynchronous
+            # `_on_job_completed` wake turn if it dispatches before this check; keep
+            # only the child's own turns (matching `test_operator_resume_launch._child_calls`).
+            child_requests = [
+                req for req in stream.requests if tuple(req.system_blocks) != _PARENT_SYSTEM_BLOCKS
+            ]
+            assert len(child_requests) == 1, [r.system_blocks for r in stream.requests]
+            return {tool.name for tool in child_requests[0].tools}
+        finally:
+            await parent.dispose()
+
+    # Positive guard: inherited `respect_deferral=True` keeps `lsp` off the Turn 1 wire.
+    deferred_wire = await _spawn_child_wire_names("deferred", respect_deferral=True)
+    assert {"read", "bash"} <= deferred_wire
+    assert "lsp" not in deferred_wire
+
+    # Negative control: without `respect_deferral`, the child actually builds and
+    # publishes `lsp` on Turn 1 (prevents a tautological pass if the tool were
+    # absent from the child's registry, as `team` is without a `team_registry`).
+    pinned_wire = await _spawn_child_wire_names("pinned", respect_deferral=False)
+    assert {"read", "bash", "lsp"} <= pinned_wire
 
 
 # -- plan item 7: the inventory block does not move on activation ----------

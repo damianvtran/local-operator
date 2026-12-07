@@ -27,6 +27,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("LOP_INSTALL_ROOT", raising=False)
     monkeypatch.setattr(update_mod, "_fresh_publication", lambda _t, _m: None)
     monkeypatch.setattr(update_mod, "_verify_signed_candidate", lambda _g, _m: None)
+    monkeypatch.setattr(update_mod, "_verify_candidate_runtime", lambda _g: None)
     return tmp_path
 
 

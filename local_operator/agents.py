@@ -7,6 +7,7 @@ import logging
 import os  # Added os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -46,9 +47,14 @@ from local_operator.agent_profiles import (
 from local_operator.definition_transaction import definition_writer
 from local_operator.display_labels import default_label, normalize_label, validate_label
 from local_operator.jsonl import read_jsonl, write_jsonl
-from local_operator.model.suggestion import ModelNotice, resolve_model_suggestion
+from local_operator.model.suggestion import (
+    ROLE_SUGGESTION_FIELDS,
+    ModelNotice,
+    resolve_model_suggestion,
+)
 from local_operator.optional import missing_extra_error
 from local_operator.paths import default_agent_cwd
+from local_operator.stat_cache import StatFileCache
 from local_operator.types import Schedule  # Keep existing Schedule import
 from local_operator.types import (
     AgentState,
@@ -306,6 +312,10 @@ class AgentData(BaseModel):
     #: publish of pictures is the sibling lane's explicit, separate upload.
     #: A plain default for ``label``'s pyright reason.
     avatar: Optional[AgentAvatarMeta] = None
+    # Local delegated routing only. Separate columns keep them out of the tags
+    # that travel over mesh and out of Hub instructions and standalone hosting.
+    suggested_model: str = ""
+    suggested_effort: str = ""
     created_date: datetime = Field(..., description="The date when the agent was created")
     version: str = Field(..., description="The version of the agent")
     security_prompt: str = Field(
@@ -406,6 +416,9 @@ class AgentEditFields(BaseModel):
     # reason as ``AgentData.label``: pyright would otherwise require every
     # construction site to spell it.
     label: str | None = None
+    # Internal write shape: None preserves, "" clears, like the row's model.
+    suggested_model: str | None = None
+    suggested_effort: str | None = None
     security_prompt: str | None = Field(
         None,
         description="The security prompt for the agent.  Allows a user to explicitly "
@@ -764,6 +777,16 @@ class AgentImport:
     model_notice: Optional[ModelNotice] = None
 
 
+# Stat-validated YAML parse cache for ``agent.yml`` manifests keyed by
+# ``(path, st_dev, st_ino, st_size, st_mtime_ns)``. Always returns a deep copy
+# so callers mutating an ``AgentData`` instance never poison the cache.
+_AGENT_YAML_CACHE: StatFileCache["AgentData"] = StatFileCache(maxsize=1024)
+
+
+def _clone_agent_data(agent: "AgentData") -> "AgentData":
+    return agent.model_copy(deep=True)
+
+
 class AgentRegistry:
     """
     Registry for managing agents and their conversation histories.
@@ -967,8 +990,12 @@ class AgentRegistry:
         # as before. Imported lazily to match the module's other agent_avatar uses.
         from local_operator.agent_avatar import _read_manifest_text
 
+        def _load_agent_yaml(path: Path) -> AgentData:
+            agent_data = yaml.safe_load(_read_manifest_text(path))
+            return AgentData.model_validate(agent_data)
+
         for agent_dir in self.agents_dir.iterdir():
-            if not agent_dir.is_dir():
+            if agent_dir.name.startswith(".") or not agent_dir.is_dir():
                 continue
 
             agent_config_file = agent_dir / "agent.yml"
@@ -984,9 +1011,23 @@ class AgentRegistry:
                 continue
 
             try:
-                agent_data = yaml.safe_load(_read_manifest_text(agent_config_file))
-
-                agent = AgentData.model_validate(agent_data)
+                # ``os.stat`` follows symlinks (matching ``_read_manifest_text``)
+                # and never blocks on a FIFO; non-regular files still pass
+                # straight into ``_read_manifest_text`` so they land in
+                # ``incomplete`` with the exact same error.
+                info = os.stat(agent_config_file)
+                if not stat.S_ISREG(info.st_mode):
+                    agent = _load_agent_yaml(agent_config_file)
+                else:
+                    loaded_agent = _AGENT_YAML_CACHE.get_or_load(
+                        agent_config_file,
+                        _load_agent_yaml,
+                        copy_fn=_clone_agent_data,
+                        stat_result=info,
+                    )
+                    if loaded_agent is None:
+                        raise ValueError("empty agent metadata")
+                    agent = loaded_agent
                 agents[agent.id] = agent
                 if not is_conforming_agent_id(agent.id):
                     # A REPAIR SUGGESTION, NOT AN UNREADABLE DEFINITION (review round 2).
@@ -1068,6 +1109,8 @@ class AgentRegistry:
             security_prompt=agent_edit_metadata.security_prompt or "",
             hosting=agent_edit_metadata.hosting or "",
             model=agent_edit_metadata.model or "",
+            suggested_model=agent_edit_metadata.suggested_model or "",
+            suggested_effort=agent_edit_metadata.suggested_effort or "",
             description=agent_edit_metadata.description or "",
             last_message=agent_edit_metadata.last_message or "",
             tags=agent_edit_metadata.tags or [],
@@ -1128,38 +1171,69 @@ class AgentRegistry:
             agent_metadata.name
         )
 
-        # Add to in-memory agents
-        self._agents[agent_metadata.id] = agent_metadata
-
-        # Create agent directory if it doesn't exist
+        # Stage brand-new agent directories under a dot-prefixed temp dir inside
+        # ``agents_dir`` and publish atomically via ``os.replace`` (matching
+        # ``TeamRegistry``). Creating ``agents/<id>/`` before ``agent.yml`` lands
+        # lets concurrent readers — including the desktop feed's authoring probe
+        # — observe a half-created row and emit two authoring revisions for one
+        # create, or leave a visible half-created directory on write failure.
+        data_filenames = (
+            "conversation.jsonl",
+            "execution_history.jsonl",
+            "learnings.jsonl",
+            "schedules.jsonl",  # Added schedules.jsonl
+        )
         if not agent_dir.exists():
-            agent_dir.mkdir(parents=True, exist_ok=True)
+            self.agents_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(
+                tempfile.mkdtemp(prefix=f".{agent_metadata.id}.", dir=self.agents_dir)
+            )
+            try:
+                try:
+                    _write_text_atomically(
+                        staging_dir / "agent.yml",
+                        yaml.dump(agent_metadata.model_dump(), default_flow_style=False),
+                    )
+                except Exception as e:
+                    raise Exception(f"Failed to save agent metadata: {str(e)}") from e
+                try:
+                    for filename in data_filenames:
+                        (staging_dir / filename).touch()
+                except Exception as e:
+                    raise Exception(f"Failed to create agent files: {str(e)}") from e
+                try:
+                    os.replace(staging_dir, agent_dir)
+                except Exception as e:
+                    raise Exception(f"Failed to save agent metadata: {str(e)}") from e
+            except BaseException:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+            _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
+            self._agents[agent_metadata.id] = agent_metadata
+            return agent_metadata
 
-        # Save agent metadata to agent.yml
+        # Existing agent directory: update metadata atomically in place and ensure
+        # the empty data files exist.
+        self._agents[agent_metadata.id] = agent_metadata
         try:
             _write_text_atomically(
                 agent_dir / "agent.yml",
                 yaml.dump(agent_metadata.model_dump(), default_flow_style=False),
             )
+            _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
         except Exception as e:
             # Remove from in-memory if file save fails
-            self._agents.pop(agent_metadata.id)
+            self._agents.pop(agent_metadata.id, None)
             raise Exception(f"Failed to save agent metadata: {str(e)}")
 
-        # Create empty data files
         try:
-            for filename in [
-                "conversation.jsonl",
-                "execution_history.jsonl",
-                "learnings.jsonl",
-                "schedules.jsonl",  # Added schedules.jsonl
-            ]:
+            for filename in data_filenames:
                 file_path = agent_dir / filename
                 if not file_path.exists():
                     file_path.touch()
         except Exception as e:
             # Clean up metadata if file creation fails
-            self._agents.pop(agent_metadata.id)
+            self._agents.pop(agent_metadata.id, None)
             if agent_dir.exists():
                 shutil.rmtree(agent_dir)
             raise Exception(f"Failed to create agent files: {str(e)}")
@@ -1475,6 +1549,7 @@ class AgentRegistry:
         if agent_dir.exists():
             try:
                 shutil.rmtree(agent_dir)
+                _AGENT_YAML_CACHE.invalidate(agent_dir / "agent.yml")
             except Exception as e:
                 raise Exception(f"Failed to delete agent directory: {str(e)}")
 
@@ -1708,6 +1783,8 @@ class AgentRegistry:
             "instructions": self.get_agent_system_prompt(row.id) or "",
             "tools": list(profile.tools) if profile.tools is not None else None,
             "effort": profile.effort,
+            "suggested_model": profile.suggested_model,
+            "suggested_effort": profile.suggested_effort,
             "delegate": profile.may_delegate,
             "action_class": _normalize(profile.action_class),
         }
@@ -2697,6 +2774,9 @@ class AgentRegistry:
                     del agent_data["hosting"]
                 if "model" in agent_data:
                     del agent_data["model"]
+                # Local delegated egress choices are not portable instructions.
+                for field in ROLE_SUGGESTION_FIELDS:
+                    agent_data.pop(field, None)
 
                 # A hub model suggestion is CONSUMED here, never stored as its
                 # own field (design §4.2): an available pair is promoted into
@@ -3188,6 +3268,8 @@ class AgentRegistry:
                             # The picture file is skipped above, so its metadata
                             # must go too or the archive names a missing file.
                             payload.pop("avatar", None)
+                            for field in ROLE_SUGGESTION_FIELDS:
+                                payload.pop(field, None)
                         zip_file.writestr(
                             "agent.yml",
                             yaml.safe_dump(payload, default_flow_style=False),

@@ -210,28 +210,32 @@ async def test_ignored_waiver_with_real_ledger_registry_and_ask_store(fixture, m
         calls.append(prompt)
         return "BLOCK"
 
+    # Non-sensitive ignored payload on clean idle plain removal now sheds
+    # directly (Risk.LOW) without requiring an ask waiver. Sensitive ignored
+    # files (.env) route to Risk.HIGH (judge) without cleanup_hold=True.
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     result = await check_tool_call(
         "bash", {"command": command}, ctx, settings=GuardSettings(), judge=judge
     )
     assert preview.builtin_effect == "pass", preview.render()
-    assert result is not None and not result.blocked
+    assert result is None or not result.blocked
     assert not calls
-    original_creators = prov.worktree_creators
 
-    def unreadable_creators(real, *, strict=True):
-        if strict:
-            raise OSError("ledger unreadable")
-        return original_creators(real, strict=False)
-
-    monkeypatch.setattr(prov, "worktree_creators", unreadable_creators)
-    blocked_preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    blocked = await check_tool_call(
+    with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(".env\n")
+    (wt / ".env").write_text("SECRET=1\n")
+    # With the approving ask still present, even sensitive .env settles via the ask.
+    ask_preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert ask_preview.builtin_effect == "pass", ask_preview.render()
+    # Without an approving ask, sensitive .env routes to the judge (not hold-cleanup).
+    ask_path.unlink()
+    env_preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    env_result = await check_tool_call(
         "bash", {"command": command}, ctx, settings=GuardSettings(), judge=judge
     )
-    assert blocked_preview.builtin_effect == "hold-cleanup", blocked_preview.render()
-    assert blocked is not None and blocked.blocked
-    assert not calls
+    assert env_preview.builtin_effect == "judge", env_preview.render()
+    assert env_result is not None and env_result.blocked
+    assert calls
     assert (wt / "private" / "payload").read_text() == "preserve"
 
 

@@ -206,7 +206,8 @@ describe("the phone's bridge tool row", () => {
 	});
 
 	it("keeps the summary in the truncating lane inside the transcript", () => {
-		render(<Transcript pid="1" entries={[entry({ summary: "post · #release · " + "x".repeat(200) }, POST)]} />);
+		const { container } = render(<Transcript pid="1" entries={[entry({ summary: "post · #release · " + "x".repeat(200) }, POST)]} />);
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
 		const summary = screen.getByText(/post · #release ·/);
 		expect(summary.className).toContain("truncate");
 		expect(summary.className).toContain("min-w-0");

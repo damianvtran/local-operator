@@ -10,9 +10,59 @@ which this document cross-references rather than duplicates. For the harness's
 own cost and throughput measurements — a different subject — see
 [`docs/BENCHMARKS.md`](../../BENCHMARKS.md).
 
+## Latest OSWorld 2.1 results (December 2026)
+
+The [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md) is the canonical home for the results, sanitized datasets, vector figures and replay. The OSWorld 2.0 apparatus and historical records remain below.
+
+### Same-model matched confirmation (82 offline tasks × 2 blocks = 656 episodes)
+
+In a pre-registered `K = 2` O'Brien-Fleming matched evaluation on all 82 offline tasks of `osworld-v2.1` (`328` interleaved, 41/41 counterbalanced pairs across two independent blocks; official judge and user-simulator **`anthropic/claude-sonnet-4.6`**), **`local-operator 0.118.13`** (`c238861842`, after 9 generalizable runtime harness optimization PRs plus `#4859` billing parity gate and `#4853` docs) **finished ahead on strict binary completion in 4/4 independent full-82 blocks and reduced per-task paired wire spend significantly on both models** (`cWilc p_raw = 0.0045 **`, `p_bonf = 0.0091` on Sonnet 5.5; `p_raw = 2.24e-5 ***`, `p_bonf = 4.49e-5` on GPT-6.2 Sol — both surviving OBF `K = 2` and two-model Bonferroni `×2`, `p_raw < 0.0240` / `p_bonf < 0.0480`). On the strictly held-out `unexposed-62` split, GPT-6.2 Sol beat Codex CLI simultaneously on pooled cost (`0.783×`, `−21.7%`, unadj. `p = 2.00e-5 ***`, `p_bonf = 4.00e-5`), partial score (`+5.67 pp`, unadj. `cWilc p = 0.0038 **`, `p_bonf = 0.0077`), and unadjusted binary completion (`+7.26 pp`, unadj. `cPerm p = 0.047 *`; `p_bonf = 0.094 ns`, not surviving Bonferroni `×2`). On full `all-82` ITT, **neither model individually clears the strict [`PROTOCOL.md §5`](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) simultaneous superiority conjunction gate under Bonferroni `×2`**. Both pairs used native product tools plus the identical pinned `desktop_mcp` server (secondary native-product tier — not a leaderboard submission).
+
+| Model · comparator | Cohort (`pairs / clusters`) | Strict completion (`exact 1.0`) | Paired binary Δ (`95% cBoot`; unadj. `cPerm p`) | Mean partial Δ (unadj. `cWilc p`) | Total wire spend (`lop` vs. peer) | Pooled spend ratio `R` (`95% cFieller`; unadj. `cPerm p`) | Per-task cost `cWilc p` (`Bonf ×2`) | USD / solved |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Claude Sonnet 5.5** · Claude Code `2.1.337` | `all-82` ITT (`164 / 82`) | **68/164 (41.5%)** vs. 57/164 (34.8%) | **+6.71 pp** `[+0.61, +13.41]`; `p = 0.069 ns` | **+4.00 pp** (`0.313 ns`) | **$156.27** vs. $173.22 | **0.902×** `[0.763,&nbsp;1.038]`; `0.155 ns` | **`0.0045 **`** (`0.0091 **`) | **$2.30** vs. $3.04 |
+| **Claude Sonnet 5.5** · Claude Code `2.1.337` | `unexposed-62` (`124 / 62`) | **58/124 (46.8%)** vs. 51/124 (41.1%) | **+5.65 pp** `[−0.81, +13.71]`; `p = 0.197 ns` | **+4.36 pp** (`0.469 ns`) | **$117.33** vs. $121.50 | **0.966×** `[0.788,&nbsp;1.134]`; `0.690 ns` | `0.078 ns` (`0.157 ns`) | **$2.02** vs. $2.38 |
+| **GPT-6.2 Sol** · Codex CLI `0.174.0` | `all-82` ITT (`164 / 82`) | **68/164 (41.5%)** vs. 59/164 (36.0%) | **+5.49 pp** `[+0.00, +11.59]`; `p = 0.092 ns` | **+4.03 pp** (**`0.013 *`**) | **$112.75** vs. $121.48 | **0.928×** `[0.775,&nbsp;1.099]`; `0.403 ns` | **`2.24e-5 ***`** (`4.49e-5 ***`) | **$1.66** vs. $2.06 |
+| **GPT-6.2 Sol** · Codex CLI `0.174.0` | `unexposed-62` (`124 / 62`) | **53/124 (42.7%)** vs. 44/124 (35.5%) | **+7.26 pp** `[+1.61, +13.71]`; **`p = 0.047 *`** | **+5.67 pp** (**`0.0038 **`**) | **$70.43** vs. $89.90 | **0.783×** `[0.714,&nbsp;0.870]`; **`2.00e-5 ***`** | **`9.55e-7 ***`** (`1.91e-6 ***`) | **$1.33** vs. $2.04 |
+| *Cross-model pooled (secondary, non-prereg.)* | `all-82` ITT (`328 / 82`) | **136/328 (41.5%)** vs. 116/328 (35.4%) | **+6.10 pp** `[+1.52, +11.28]`; **`p = 0.021 *`** | **+4.02 pp** (**`0.0095 **`**) | **$269.02** vs. $294.69 | **0.913×** `[0.805,&nbsp;1.021]`; `0.115 ns` | **`3.40e-4 ***`** | **$1.98** vs. $2.54 |
+
+Strict completion requires exact `1.0` (`0.99999` is `0`). Stars indicate two-sided unadjusted significance unless labeled `Bonf ×2` (`* p < 0.05`, `** p < 0.01`, `*** p < 0.001`, `ns ≥ 0.05`; all starred cost entries indicate lower `local-operator` spend, and all starred accuracy entries indicate higher `local-operator` scores). All 95% intervals and p-values are **task-cluster-robust** (OBF `K = 2` final: compare `p_raw < 0.0480` unadjusted, or `p_raw < 0.0240` / `p_bonf < 0.0480` Bonferroni `×2`). On `all-82` ITT, `local-operator` was cheaper on **99/164 (60.4%)** Sonnet pairs and **119/164 (72.6%)** Sol pairs; pooled-sum ratio CIs cross `1.0` due to retained paid right-tail episodes (`$563.71` total agent wire spend across `34,198 / 34,198` `provider_reported` requests; separate non-agent costs `~$68.80` upper-bound EC2 + direct judge/user-sim calls). All `11` competitor HTTP 400s were rejected locally by the `wire_meter` 64 MiB request-body cap (`0` on `local-operator`); sensitivity excluding those `6` pairs is reported in the full report.
+
+[Full K=2 confirmation report & credential-free replay](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md) · [Protocol](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) · [Checksums](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/SHA256SUMS) · [Archived 20-task pilot (Dec 5, 2026)](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/README.md)
+
+![Figure 1 — OSWorld 2.1 K=2 accuracy: Sonnet 5.5 41.5% vs 34.8% (+6.71 pp, cPerm p=0.069 ns), GPT-6.2 Sol 41.5% vs 36.0% (+5.49 pp, p=0.092 ns), mean partial +4.00 pp and +4.03 pp (cWilc p=0.013 *), and cohort forest plots with 95% cluster-bootstrap CIs.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_binary_and_partial_paired.svg)
+*Strict binary completion, mean partial checkpoint score, cost per solved task, and paired-effect forest plots across cohorts (`95%` task-cluster bootstrap CIs).*
+
+![Figure 2 — Log-log matched-pair wire cost scatter (all 164/164 pairs per model from $0.05): Sonnet R=0.902x (cWilc p=0.0045 **, Bonf 0.0091 **, 60.4% cheaper) and Sol R=0.928x (cWilc p=2.24e-5 ***, Bonf 4.49e-5 ***, 72.6% cheaper; unexposed-62 R=0.783x ***).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_paired_cost_scatter.svg)
+*Paired episode wire cost scatter (log-log from `$0.05`, zero clipped pairs) with unobstructed summary cards.*
+
+![Figure 5 — Before/after cost ratio progression from Dec 5 pilot (1.43x Sonnet, 2.95x Sol) to Dec 6 K=2 confirmation (0.75x Exp-20 / 0.90x All-82 Sonnet; 0.78x Unexp-62 / 0.93x All-82 Sol) and 4/4 independent full-82 block binary leads.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig5_pilot_to_confirm_and_blocks.svg)
+*Sequential pilot-to-confirmation cost-ratio progression (`paired bootstrap` vs. `Fieller` 95% CIs) and `4/4` independent full-82 block reproducibility.*
+
+<details>
+<summary>Additional confirmation figures: partial-score waterfalls, termination breakdown, billing components, wall time and request volume</summary>
+
+![Figure 3 — Per-task 2-block mean partial-score delta waterfalls across 82 tasks and termination breakdown across all 656 episodes.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_partial_delta_and_termination.svg)
+*Per-task mean paired partial-score waterfalls and episode termination breakdown across all `656` episodes.*
+
+![Figure 4 — Exact OpenRouter billing component breakdown, pooled cost ratio Fieller 95% CI forest plot, active wall time, and API request volume.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig4_cost_composition_and_latency.svg)
+*Wire spend by OpenRouter billing component, pooled ratio `R` Fieller 95% CI forest plot, active wall time, and API request / HTTP 400 / prefix-wipe counts.*
+
+</details>
+
+*Historical note:* Prior to the 9 runtime harness optimization PRs (`#4861`–`#4892`, plus `#4859` billing parity gate and `#4853` docs), the exploratory 20-task pilot (`v0.118.0 + #4825`, Dec 5) ran at `1.43×` on Sonnet (`$31.37` vs. `$21.95`, `3/20` vs. `2/20`) and `2.95×` on Sol (`$48.77` vs. `$16.54`, `7/20` vs. `6/20`), paired with the 16-task [PR #4826](https://github.com/damianvtran/local-operator/pull/4826) cache ablation (`87 → 25` / `104 → 37` wipes). See [matched-offline20](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/README.md).
+
+### Separate descriptive baseline (82 offline tasks)
+
+Each of three Local Operator configurations scored all 82 IDs: Kimi K3.1 Pro **31/82** (37.80%) at **$234.44** in recorded model-cost estimates; DeepSeek V4.1 Flash 1017 **26/82** (31.71%) at **$18.62**; MuseSpark 1.3 **26/82** (31.71%) at **$243.35**. Kimi and DeepSeek each lack one usage receipt. This is not a same-model comparison or a leaderboard submission. See the [descriptive report](../../../benchmarks/osworld_2_1/RESULTS_V21_OFFLINE82_2026_12.md) and [scored rows](../../../benchmarks/osworld_2_1/results_v21_offline82_2026_12.json).
+
+![Recorded model cost and strict binary accuracy for the three descriptive offline-82 Local Operator configurations.](../../../benchmarks/osworld_2_1/figures/osworld21-pareto-cost-accuracy.svg)
+
+## Earlier OSWorld 2.0 and 2.1 campaign records
+
 **Historical baseline (2026-09-02):** one paid episode had failed on its first
 decision and no score existed at that point. The dated observations under
-[Status and honest limitations](#status-and-honest-limitations) preserve that
+[Status and honest limitations](#8-status-and-honest-limitations) preserve that
 baseline, not the current episode count. See [the matched-model pilot ledger](MODEL_PILOT.md)
 for subsequent attempts, current apparatus validation and reference caveats.
 See the [ten-task developmental pilot](PILOT10_2026_09_05.md) for the frozen
@@ -26,6 +76,8 @@ It preserves the historical v2.0 baseline here and distinguishes the measured
 main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
+
+For figures, data and replay files at their previous paths, see the [legacy tree before the catalog move](https://github.com/damianvtran/local-operator/tree/cb0be77a5d1111d12097d86bfcfcf66e38348113/docs/benchmarks/osworld_2).
 
 ## 1. The benchmark
 
@@ -1875,5 +1927,5 @@ scoring, and the selector's `core_source` pin that refuses a pre-composition
 selector before any allocation — is specified in
 [`native-caller-apparatus.md`](native-caller-apparatus.md). The prospective
 20-task cohort (frozen, digest `ee5f560d416961df1259caf5eecb25b456724fea97292ba96cc7a7c9eabc369e`)
-lives in [`offline20-v21-candidate.json`](offline20-v21-candidate.json);
+lives in [`offline20-v21-candidate.json`](../../../benchmarks/osworld_2_1/offline20-v21-candidate.json);
 neither is a readiness claim.

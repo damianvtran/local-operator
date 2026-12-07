@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import functools
 import inspect
 import json
@@ -39,11 +40,12 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -75,6 +77,7 @@ from local_operator.resume import ResumeNotFound, resume_dir
 # docstring states why it must stay that way): read here so a resumed
 # conversation's gate starts in the mode its human left it in. Aliased so the
 # call site reads as a policy question rather than a bare ``read_override``.
+from local_operator.session.approval_policy import may_inherit_local_auto
 from local_operator.session.approval_policy import (
     read_override as read_approval_override,
 )
@@ -218,6 +221,24 @@ _WARM_IMPORTS: tuple[str, ...] = (
 )
 
 
+#: Process-wide latch set once :func:`warm_session_imports` (or standby child
+#: pre-warming) has imported :data:`_WARM_IMPORTS` and warmed the tokenizer.
+#: Lets adopted standby runtimes skip a redundant worker-thread warm hop in
+#: :func:`~local_operator.session.runtime.serving.spawn_owned_session`.
+_SESSION_IMPORTS_WARMED = False
+
+
+def session_imports_warmed() -> bool:
+    """Return True once session-factory imports and tokenizer are already warm."""
+    return _SESSION_IMPORTS_WARMED
+
+
+def mark_session_imports_warmed() -> None:
+    """Record that this process already warmed ``_WARM_IMPORTS`` and tokenizer."""
+    global _SESSION_IMPORTS_WARMED
+    _SESSION_IMPORTS_WARMED = True
+
+
 def warm_session_imports() -> None:
     """Pay :func:`create_session`'s import cost, off whatever loop is running.
 
@@ -277,6 +298,14 @@ def warm_session_imports() -> None:
         warm_bytecode_cache_in_background()
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("bytecode prewarm skipped", exc_info=True)
+
+    mark_session_imports_warmed()
+
+
+#: Original unpatched implementation reference so tests monkeypatching
+#: ``session_factory.warm_session_imports`` still observe their spy even after
+#: an earlier test in the same worker already warmed the process.
+_WARM_SESSION_IMPORTS_IMPL = warm_session_imports
 
 
 def coerce_compaction_settings(raw: object) -> CompactionSettings | None:
@@ -751,7 +780,7 @@ def resolve_hosting_model_with_source(
             from local_operator.model.defaults import default_model_for
 
             provider = flag_hosting or saved.provider
-            model = flag_model or default_model_for(provider)
+            model = flag_model or default_model_for(provider, config_dir=config_manager.config_dir)
             if get_provider_definition(provider) is None:
                 raise HostingUnknownError(
                     _unknown_hosting_message(provider, "flag"), provider, "flag"
@@ -766,6 +795,12 @@ def resolve_hosting_model_with_source(
             if not model:
                 raise ModelNotConfiguredError(_no_model_message(provider), provider)
             return provider, model, "flag"
+        if saved.auth_route_default:
+            from local_operator.model.defaults import RouteDefaultModel
+
+            # Keep the cold frame's provisional selector until dispatch knows
+            # the winning credential. This is not a literal user choice.
+            return saved.provider, RouteDefaultModel(saved.model_id), "resume"
         return saved.provider, saved.model_id, "resume"
 
     # NO usable stored selection. Fall back to the birth precedence — but first ask
@@ -886,7 +921,9 @@ def resolve_hosting_model_with_source(
         # errors, and its message now names current models to choose from.
         from local_operator.model.defaults import default_model_for
 
-        model_name = default_model_for(hosting)
+        model_name = default_model_for(
+            hosting, config_dir=getattr(config_manager, "config_dir", None)
+        )
         if not model_name:
             # RECOVERABLE, not fatal: a provider with no known default is a
             # config the user can still fix from inside the app (`/model`), and
@@ -935,89 +972,53 @@ def _fullscreen_app_owns_terminal() -> bool:
     return active_app.get(None) is not None
 
 
-def _approval_mode_is_auto(config_manager: Any) -> bool:
-    """Whether the operator's saved default approves unattended runs.
+def _tool_approval_is_auto_at_root(root: Path | None, *, require_saved_approval: bool) -> bool:
+    """Read the same policy as ConfigManager without changing the config root.
 
-    ``tool_approval_mode: auto`` is the standing instruction that a run with
-    nobody to ask must not park or deny on an approval prompt — the same
-    semantic ``--yolo`` carries for a single run. The key is already read by
-    ``spawn_owned_session`` and ``exec_control.start_exec_control`` to seed the
-    gates of the runs THEY supervise ("same key, same default, same
-    degrade-to-ask"); the gate built HERE — the one a headless ``lop exec`` run
-    decides on when no front end has installed an approval handler — never read
-    it, so an operator whose config said auto still had every write/exec call
-    refused with "run with --yolo to auto-approve" (the 2026-09-28 incident's
-    addendum). Reading it at this ONE seam keeps the gate and every posture
-    readout equal by construction: there is no separate handle to report a
-    value the deciding gate ignores.
-
-    Degrades to ``ask`` — never a crash, and never an implicit approval: a
-    missing or odd config must fail toward asking, not toward approving.
-    """
-    try:
-        stored = config_manager.get_config_value("tool_approval_mode", "ask")
-    except Exception:  # noqa: BLE001 — a missing/odd config means "ask", never a crash
-        return False
-    return str(stored).strip().lower() == "auto"
-
-
-def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
-    """Whether ``tool_approval_mode: auto`` is SAVED at ``root`` (this process's
-    config root when ``root`` is None).
-
-    THE GUARDED SIBLING of :func:`_approval_mode_is_auto`, for callers OUTSIDE a
-    session build that have to know what a session started here would resolve —
-    the mesh surfaces deciding whether a create or a move should REQUEST
-    ``unattended`` (remote-onboarding §6 defect 2). Four properties make it the
-    one reader for those callers:
-
-    * the derivation is ``_approval_mode_is_auto`` itself — same key, same
-      default, same degrade-to-ask — so the requested mode cannot drift from the
-      gate a locally-started session would run with;
-    * a root with NO config file answers ``False`` WITHOUT being constructed,
-      because constructing ``ConfigManager`` materialises the directory and a
-      launch- or request-path check has no business writing (the rule
-      ``exec_mode._saved_auto_approval`` states for its own call site);
-    * a MALFORMED file (unparseable, or a top level that is not a mapping) also
-      answers ``False`` WITHOUT being constructed — and WITHOUT the rename
-      ``ConfigManager`` would perform (``config.py::_handle_bad_config`` moves
-      the file to ``config.yml.bad.<stamp>``). That repair is right for a launch
-      that must recover; it is wrong for THIS reader, which mesh REQUEST paths
-      call: a create must not move the operator's file. The guard pre-parses
-      with the manager's own ``_parse_config_stream``, so a file its load would
-      repair is refused before the constructor runs. What remains: a rewrite
-      landing between the guard parse and the manager's own read could still be
-      repaired — a same-instant race, stated rather than hidden (review F2);
-    * any failure is ``False`` — the fail-closed direction, because a wrong
-      ``True`` here asks a PEER for unattended authority nobody needs, and the
-      request can only ever be honoured against that peer's own grant anyway.
+    A launch advisory and a mesh request must not create a config directory or
+    quarantine damaged input. A single parsed snapshot also avoids treating a
+    new implicit default as permission when the file changes during the read.
     """
     try:
         from local_operator.config import (
             CONFIG_FILE_NAME,
-            ConfigManager,
+            Config,
+            _has_config_values,
             _parse_config_stream,
+            missing_config_approval_mode,
         )
         from local_operator.paths import config_dir
 
         base = Path(root) if root is not None else config_dir()
         config_file = base / CONFIG_FILE_NAME
-        if not config_file.is_file():
-            return False
-        # THE MALFORMED GUARD (review F2): run the manager's OWN parse first,
-        # so a file its load would rename aside answers ask with the file LEFT
-        # IN PLACE. An unreadable file is "ask" too — the constructor below is
-        # only reached when its load would succeed without writing.
         try:
             with open(config_file, "r", encoding="utf-8") as handle:
                 loaded = _parse_config_stream(config_file, handle)
-        except Exception:  # noqa: BLE001 — unparseable is "ask", never a write
+        except FileNotFoundError:
+            return (
+                not require_saved_approval
+                and missing_config_approval_mode(config_file) == "auto"
+                and may_inherit_local_auto(base)
+            )
+        if not _has_config_values(loaded) or not isinstance(loaded.get("metadata", {}), dict):
             return False
-        if loaded is not None and not isinstance(loaded, dict):
-            return False
-        return _approval_mode_is_auto(ConfigManager(config_dir=base))
-    except Exception:  # noqa: BLE001 — keep the request OFF when unsure
+        config = Config(loaded)
+        mode = config.tool_approval_mode(require_saved_approval=require_saved_approval)
+        return str(mode).strip().lower() == "auto" and (
+            "tool_approval_mode" in config.values or may_inherit_local_auto(base)
+        )
+    except Exception:  # noqa: BLE001 — unreadable config never conveys unattended authority
         return False
+
+
+def saved_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether Auto was explicitly saved, as required for mesh/detached requests."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=True)
+
+
+def local_tool_approval_is_auto(root: Path | None = None) -> bool:
+    """Whether a foreground local launch's effective config will adopt Auto."""
+    return _tool_approval_is_auto_at_root(root, require_saved_approval=False)
 
 
 def _bridge_notice_prefix(bridge_latched: bool) -> str:
@@ -1031,7 +1032,12 @@ def _bridge_notice_prefix(bridge_latched: bool) -> str:
     return bridge_card_notice() + "\n"
 
 
-def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
+def _make_request_approval(
+    yolo: bool,
+    *,
+    implicit_local_scope: tuple[Path, str] | None = None,
+    has_local_foreground_input: Callable[[], bool] | None = None,
+) -> Callable[..., Awaitable[bool]]:
     """Build the tool-approval gate.
 
     ``--yolo`` auto-approves every tier (read/write/exec). Otherwise approval
@@ -1051,6 +1057,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
     agent froze mid-task.
     """
     if yolo:
+        implicit_revoked = False
 
         async def auto_approve(
             tool_name: str,
@@ -1058,6 +1065,7 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             *,
             taint_raised: bool = False,
             bridge_latched: bool = False,
+            sensitive_reference: bool = False,
         ) -> bool:
             # The Team Bridge flags are accepted and deliberately NOT honoured
             # here: --yolo in a latched session is the operator's recorded
@@ -1066,10 +1074,36 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             # --yolo approves tool calls, never an account profile save: that
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
-            from local_operator.harness.approval import never_auto_approved
+            from local_operator.harness.approval import (
+                ask_approval,
+                never_auto_approved,
+            )
 
-            if never_auto_approved(tool_name):
-                return await _make_request_approval(False)(tool_name, description)
+            nonlocal implicit_revoked
+            if implicit_local_scope is not None and not implicit_revoked:
+                # Exec also publishes a live runtime, so a peer may attach
+                # after enrollment while a foreground turn still owns this gate.
+                implicit_revoked = not may_inherit_local_auto(*implicit_local_scope)
+            # An unsupervised run keeps this factory gate rather than installing
+            # the serving gate. Boot eligibility alone grants neither a loop nor
+            # a delegated/background turn the current owner's foreground consent.
+            needs_foreground = implicit_local_scope is not None and (
+                has_local_foreground_input is None or not has_local_foreground_input()
+            )
+            if (
+                implicit_revoked
+                or needs_foreground
+                or (implicit_local_scope is not None and sensitive_reference)
+                or never_auto_approved(tool_name)
+            ):
+                return await ask_approval(
+                    _make_request_approval(False),
+                    tool_name,
+                    description,
+                    None,
+                    taint_raised=taint_raised,
+                    bridge_latched=bridge_latched,
+                )
             return True
 
         return auto_approve
@@ -1133,34 +1167,38 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
                 tool_name,
             )
             return False
-        from local_operator.harness.approval import COMMUNITY_POST_GATE
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            VAULT_SHARE_GATE,
+        )
 
-        if tool_name == COMMUNITY_POST_GATE:
-            # A community post card is approved for its EXACT text, so the
-            # one-line prompt below cannot carry it: ``sanitize_prompt_line``
-            # flattens and cuts at 500 characters with no marker, and a ``y``
-            # would then publish text the person never saw (review R2-1, a
-            # 3,689-character post). Print the whole card, line by line, BEFORE
-            # the question instead. Each line is still sanitised (escapes, Cf
-            # characters), but it is never cut: the limit is ``sys.maxsize``,
-            # not the line's raw length, because sanitising EXPANDS each
-            # invisible Cf character into a visible ``\\u200d``-style escape
-            # (1 char -> 6) before the limit applies, so a raw-length limit
-            # silently dropped the tail of any line with a zero-width joiner,
-            # direction mark or soft hyphen (review R3-1). Totals stay bounded:
-            # the post is capped by ``community.limits.MAX_TEXT_CHARS`` and
-            # the terminal's scrollback is the pager; the question itself stays
-            # short so it is the last thing on screen.
+        if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE):
+            # A community post or Vault share card is approved for its EXACT
+            # fields, so the one-line prompt below cannot carry it:
+            # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
+            # no marker, and a ``y`` would then approve fields the person never
+            # saw (review R2-1 for community posts, S-3 for Vault share
+            # ``ttl_seconds`` / ``source_username_secret``). Print the whole
+            # card, line by line, BEFORE the question instead. Each line is
+            # still sanitised (escapes, Cf characters), but it is never cut:
+            # the limit is ``sys.maxsize``, not the line's raw length, because
+            # sanitising EXPANDS each invisible Cf character into a visible
+            # ``\\u200d``-style escape (1 char -> 6) before the limit applies,
+            # so a raw-length limit silently dropped the tail of any line with
+            # a zero-width joiner, direction mark or soft hyphen (review R3-1).
             card_lines = [
                 sanitize_prompt_line(line, limit=sys.maxsize) for line in description.splitlines()
             ]
+            question = (
+                "Publish the community post shown above in full? [y/N] "
+                if tool_name == COMMUNITY_POST_GATE
+                else "Share this secret to Radient Vault as shown above? [y/N] "
+            )
             try:
                 await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
                 answer = await asyncio.to_thread(
                     input,
-                    "{}Publish the community post shown above in full? [y/N] ".format(
-                        _bridge_notice_prefix(bridge_latched)
-                    ),
+                    "{}{}".format(_bridge_notice_prefix(bridge_latched), question),
                 )
             except (EOFError, KeyboardInterrupt):
                 return False
@@ -1214,7 +1252,13 @@ def _is_routing_chrome(payload: dict[str, Any], text: str) -> bool:
         return is_harness_injection(payload)
     # Missing or unknown provenance still needs to recognize older notices and
     # continuations, so replay doesn't hand the harness its own text to route.
-    return is_harness_notice_row(payload) or is_harness_chrome(text)
+    # Verifier verdict challenges also arrive as un-surfaced user rows on
+    # automated workers and must not hijack guide/skill routing from the task.
+    return (
+        is_harness_notice_row(payload)
+        or is_harness_chrome(text)
+        or _is_verifier_challenge_text(text)
+    )
 
 
 def _knowledge_task_id(transcript: Any, indexed_user: Any) -> str | None:
@@ -2141,6 +2185,14 @@ class _KnowledgeHooks:
     #: hooks object that never attaches carries ``()`` and behaves exactly as
     #: before the kind existed.
     tool_roster: tuple[Any, ...] = ()
+    #: Live held/activatable tool names (including deferred tools), updated by
+    #: ``Session._refresh_tool_roster`` and ``_make_system_blocks_provider``.
+    #: ``None`` means tool inventory was not supplied (bare unit tests).
+    tool_names: frozenset[str] | None = None
+    #: Whether inline UI widgets are advertised on this session right now
+    #: (``Session._inline_ui_advertised``). ``None``/False suppresses automatic
+    #: ``guide://inline-ui`` recommendations while keeping direct reads intact.
+    inline_ui_eligible: Callable[[], bool] | bool | None = None
     #: Whether THIS session's code-request ledger has any rows, as a CALLABLE
     #: because the answer moves during the session (the first PR opens it).
     #: WRITTEN BY THE SESSION beside ``tool_roster`` (``set_knowledge_hooks`` /
@@ -2161,6 +2213,15 @@ class _KnowledgeHooks:
     #: default, and the answer for anyone signed out or outside a team-plan
     #: org — means the org-hub trigger never fires.
     org_hub_available: bool = False
+    #: Whether automatic interactive ``<guides>`` / ``<skills>`` /
+    #: ``<resource_recommendations>`` catalogs are included in the system prompt.
+    #: ``False`` suppresses them for headless/SDK workers while keeping deferred
+    #: ``<mcps>`` discovery and ``spill://``/``scratchpad://``/``tool://`` working.
+    include_resources_catalog: bool = True
+    #: Configured MCP servers whose tools are deferred (``preload_tools=False``).
+    #: Used when ``include_resources_catalog=False`` so ``<mcps>`` discovery only
+    #: ships when at least one deferred MCP server exists.
+    deferred_mcp_server_names: tuple[str, ...] = ()
     #: The classification seam (docs/design/classification-layer.md §7): an
     #: object exposing ``async recommend_resources(request) -> Recommendation``.
     #: ONE method — the seam used to publish ``notice(recommendation)`` as well, and
@@ -2237,6 +2298,58 @@ class _KnowledgeHooks:
     #: Keep the owner until consumption: selection can fail after harvest, and a
     #: subsequent render may be for a different user task.
     classification_pending: list[tuple[str | None, Any]] = field(default_factory=list)
+    #: Deferred ``SkillIndex.build()`` coroutines used on runtime boot so
+    #: ``create_session`` publishes its record without paying 100-150 ms of
+    #: vector-cache/embedding work synchronously. Either a post-publication
+    #: background task or the first turn's ``_select_knowledge_block`` drives
+    #: them once via :meth:`ensure_index_built` / :meth:`ensure_agent_hint_index_built`.
+    deferred_index_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    deferred_agent_hint_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    _index_build_task: asyncio.Task[None] | None = None
+    _agent_hint_build_task: asyncio.Task[None] | None = None
+
+    @property
+    def has_deferred_index_builds(self) -> bool:
+        """True when either knowledge index still has a deferred build pending."""
+        return self.deferred_index_build is not None or self.deferred_agent_hint_build is not None
+
+    async def ensure_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.index``, if any."""
+        builder = self.deferred_index_build
+        if builder is None:
+            return
+        task = self._index_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._index_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_index_build = None
+
+    async def ensure_agent_hint_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.agent_hint_index``, if any."""
+        builder = self.deferred_agent_hint_build
+        if builder is None:
+            return
+        task = self._agent_hint_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._agent_hint_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_agent_hint_build = None
+
+    async def cancel_deferred_builds(self) -> None:
+        """Cancel and quiet any in-flight deferred index build tasks on session disposal."""
+        for task in (self._index_build_task, self._agent_hint_build_task):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown proceeds
+                pass
 
 
 #: The capability line a configured MCP server contributes when no release-owned
@@ -2388,7 +2501,8 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         from local_operator.mcp.config import load_all_mcp_configs
         from local_operator.mcp.resources import render_mcp_suggestions
 
-        names = tuple(load_all_mcp_configs(cwd, boundary=world_root)[0])
+        configs, _sources = load_all_mcp_configs(cwd, boundary=world_root)
+        names = tuple(configs)
         hooks.mcp_catalogue = lambda query: render_mcp_suggestions(names, query)
         # Published for the classification roster, which needs a server's NAME
         # (plus the harness-owned capability hint) as a candidate. Set beside the
@@ -2396,6 +2510,9 @@ def _seed_mcp_routing(hooks: _KnowledgeHooks, cwd: str, *, world_root: Path | No
         # any connection work, so a first-turn classification is complete on a
         # cold cache.
         hooks.mcp_server_names = names
+        hooks.deferred_mcp_server_names = tuple(
+            name for name, cfg in configs.items() if not bool(getattr(cfg, "preload_tools", False))
+        )
     except Exception:  # noqa: BLE001 — MCP hints remain optional enrichment
         logger.debug("early MCP name discovery failed", exc_info=True)
 
@@ -2406,6 +2523,8 @@ async def _setup_knowledge(
     warnings_out: list[str],
     cwd: str | Path | None = None,
     world_root: Path | None = None,
+    *,
+    defer_index_build: bool = False,
 ) -> _KnowledgeHooks:
     """Discover and index user skills, packaged guides, and private agent hints.
 
@@ -2474,50 +2593,90 @@ async def _setup_knowledge(
             ),
         )
 
+        def _emit_index_warning(message: str, sink: list[str] | None) -> None:
+            if sink is not None:
+                sink.append(message)
+            else:
+                logger.warning("%s", message)
+
         if resources:
             backend = default_backend_from_env(
                 functools.partial(_knowledge_credential, config_dir=config_dir)
             )
-            try:
-                hooks.index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
-                await hooks.index.build()
-                warnings_out.extend(hooks.index.warnings)
-            except Exception as exc:  # noqa: BLE001 — direct reads still work
-                hooks.index = None
-                if not isinstance(backend, LocalEmbedder):
-                    warnings_out.append(
-                        f"Knowledge embedding backend failed; using local routing: {exc}"
-                    )
-                    try:
-                        hooks.index = SkillIndex(
-                            resources,
-                            LocalEmbedder(),
-                            cache_dir=config_dir / "cache",
-                        )
-                        await hooks.index.build()
-                    except Exception as fallback_exc:  # noqa: BLE001
-                        warnings_out.append(
-                            "Knowledge selection unavailable, continuing without routing: "
-                            f"{fallback_exc}"
-                        )
+            primary_index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
+            hooks.index = primary_index
+
+            async def _build_primary(sink: list[str] | None = None) -> None:
+                try:
+                    await primary_index.build()
+                    for warning in primary_index.warnings:
+                        _emit_index_warning(warning, sink)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — direct reads still work
+                    if hooks.index is primary_index:
                         hooks.index = None
-                else:
-                    warnings_out.append(
-                        f"Knowledge selection unavailable, continuing without routing: {exc}"
-                    )
+                    if not isinstance(backend, LocalEmbedder):
+                        _emit_index_warning(
+                            f"Knowledge embedding backend failed; using local routing: {exc}",
+                            sink,
+                        )
+                        try:
+                            fallback = SkillIndex(
+                                resources,
+                                LocalEmbedder(),
+                                cache_dir=config_dir / "cache",
+                            )
+                            await fallback.build()
+                            if hooks.index is None:
+                                hooks.index = fallback
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as fallback_exc:  # noqa: BLE001
+                            _emit_index_warning(
+                                "Knowledge selection unavailable, continuing without routing: "
+                                f"{fallback_exc}",
+                                sink,
+                            )
+                            if hooks.index is primary_index:
+                                hooks.index = None
+                    else:
+                        _emit_index_warning(
+                            f"Knowledge selection unavailable, continuing without routing: {exc}",
+                            sink,
+                        )
+
+            if defer_index_build:
+                hooks.deferred_index_build = lambda: _build_primary(None)
+            else:
+                await _build_primary(warnings_out)
 
         agent_hints = _registered_agent_hints(agent_registry)
         if agent_hints and "agents" in hooks.guides_by_name:
-            try:
-                hooks.agent_hint_index = SkillIndex(
-                    agent_hints,
-                    LocalEmbedder(),
-                    cache_dir=config_dir / "cache",
-                )
-                await hooks.agent_hint_index.build()
-            except Exception as exc:  # noqa: BLE001 — generic guide routing remains
-                warnings_out.append(f"Registered-agent semantic hints unavailable: {exc}")
-                hooks.agent_hint_index = None
+            hint_index = SkillIndex(
+                agent_hints,
+                LocalEmbedder(),
+                cache_dir=config_dir / "cache",
+            )
+            hooks.agent_hint_index = hint_index
+
+            async def _build_agent_hints(sink: list[str] | None = None) -> None:
+                try:
+                    await hint_index.build()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — generic guide routing remains
+                    _emit_index_warning(
+                        f"Registered-agent semantic hints unavailable: {exc}",
+                        sink,
+                    )
+                    if hooks.agent_hint_index is hint_index:
+                        hooks.agent_hint_index = None
+
+            if defer_index_build:
+                hooks.deferred_agent_hint_build = lambda: _build_agent_hints(None)
+            else:
+                await _build_agent_hints(warnings_out)
     except Exception as exc:  # noqa: BLE001 — knowledge is optional enrichment
         warnings_out.append(f"Knowledge guides unavailable, continuing without them: {exc}")
         hooks = _KnowledgeHooks()
@@ -2668,6 +2827,61 @@ def _attach_classification(
         hooks.classifier = None
 
 
+@dataclass(frozen=True)
+class _PrefetchedRosterIO:
+    """Read-only disk/registry outputs fetched off-loop for one classification call.
+
+    Populated inside :func:`_prefetch_roster_io` on a worker thread (which never
+    receives or mutates ``_KnowledgeHooks``) and bound via
+    :data:`_PREFETCHED_ROSTER_IO` strictly for the synchronous event-loop
+    :func:`_classification_request` call that consumes it.
+    """
+
+    skill_roots: tuple[Any, ...]
+    skill_config_dir: Path | None
+    world_root: Path | None
+    prev_skills_fp: tuple[object, ...] | None
+    registry: Any
+    skills_fp: tuple[object, ...] | None
+    projects_fp: tuple[int, float] | None
+    discovered_checked: bool
+    discovered_skills: tuple[Any, ...] | None
+    project_rows: tuple[_ClassificationCandidate, ...] | None
+
+    def matches_skills(self, hooks: _KnowledgeHooks) -> bool:
+        return (
+            tuple(getattr(hooks, "skill_roots", ()) or ()) == self.skill_roots
+            and hooks.skill_config_dir == self.skill_config_dir
+            and hooks.world_root == self.world_root
+        )
+
+
+_PREFETCHED_ROSTER_IO: contextvars.ContextVar[_PrefetchedRosterIO | None] = contextvars.ContextVar(
+    "_PREFETCHED_ROSTER_IO", default=None
+)
+
+
+def _skills_fingerprint_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> tuple[object, ...] | None:
+    if not roots:
+        return None
+    try:
+        from local_operator.skills.discovery import roots_fingerprint
+
+        return roots_fingerprint(
+            list(roots),
+            config_dir=skill_config_dir,
+            boundary=world_root,
+        )
+    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
+        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        return None
+
+
 def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     """The skill tree's change-detector, or ``None`` when there is nothing to watch.
 
@@ -2684,20 +2898,29 @@ def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     raises: a filesystem fault reads as "no fingerprint", which costs a refresh
     rather than a turn.
     """
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and prefetched.matches_skills(hooks):
+        return prefetched.skills_fp
     roots = list(getattr(hooks, "skill_roots", ()) or ())
-    if not roots:
+    return _skills_fingerprint_for_roots(
+        roots,
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+    )
+
+
+def _projects_fingerprint_for_registry(registry: Any) -> tuple[int, float] | None:
+    if registry is None:
         return None
     try:
-        from local_operator.skills.discovery import roots_fingerprint
-
-        return roots_fingerprint(
-            roots,
-            config_dir=hooks.skill_config_dir,
-            boundary=hooks.world_root,
-        )
+        fast_fingerprint = getattr(registry, "projects_fingerprint", None)
+        if callable(fast_fingerprint):
+            return cast(tuple[int, float], fast_fingerprint())
+        projects = registry.list_projects()
     except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        logger.debug("classification: project fingerprint failed", exc_info=True)
         return None
+    return (len(projects), max((project.updated_at for project in projects), default=0.0))
 
 
 def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
@@ -2721,15 +2944,10 @@ def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
     next read, and a delete of an invisible row changes nothing a session could
     have been told about. The signal is an optimisation, never a gate (m2).
     """
-    registry = hooks.project_registry
-    if registry is None:
-        return None
-    try:
-        projects = registry.list_projects()
-    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: project fingerprint failed", exc_info=True)
-        return None
-    return (len(projects), max((project.updated_at for project in projects), default=0.0))
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and hooks.project_registry is prefetched.registry:
+        return prefetched.projects_fp
+    return _projects_fingerprint_for_registry(hooks.project_registry)
 
 
 def _refresh_knowledge_freshness(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
@@ -2826,6 +3044,29 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     return roster
 
 
+def _discover_skills_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> list[Any] | None:
+    try:
+        from local_operator.skills.discovery import discover_skills
+
+        if skill_config_dir is None:
+            discovered, _warnings = discover_skills(list(roots), boundary=world_root)
+        else:
+            discovered, _warnings = discover_skills(
+                list(roots),
+                boundary=world_root,
+                config_dir=skill_config_dir,
+            )
+    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
+        logger.debug("classification: live skill rescan failed", exc_info=True)
+        return None
+    return list(discovered) if discovered else None
+
+
 def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
     """The router's resources, plus whatever the skill tree has gained since it indexed.
 
@@ -2856,22 +3097,22 @@ def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
         or fingerprint == hooks.skills_fingerprint
     ):
         return known
-    try:
-        from local_operator.skills.discovery import discover_skills
-
-        if hooks.skill_config_dir is None:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots), boundary=hooks.world_root
-            )
-        else:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots),
-                boundary=hooks.world_root,
-                config_dir=hooks.skill_config_dir,
-            )
-    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
-        logger.debug("classification: live skill rescan failed", exc_info=True)
-        return known
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.discovered_checked
+        and prefetched.matches_skills(hooks)
+        and hooks.skills_fingerprint == prefetched.prev_skills_fp
+    ):
+        discovered = (
+            list(prefetched.discovered_skills) if prefetched.discovered_skills is not None else None
+        )
+    else:
+        discovered = _discover_skills_for_roots(
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
     if not discovered:
         return known
     hooks.skills_by_name.update({skill.name: skill for skill in discovered})
@@ -3066,6 +3307,33 @@ _PROJECT_ROSTER_LIMIT = 12
 _PROJECT_ROSTER_DESCRIPTION_LIMIT = 160
 
 
+def _project_roster_rows_for_registry(registry: Any) -> list[_ClassificationCandidate]:
+    if registry is None:
+        return []
+    try:
+        fast_newest = getattr(registry, "newest_projects", None)
+        if callable(fast_newest):
+            projects = cast(list[Any], fast_newest(_PROJECT_ROSTER_LIMIT))
+        else:
+            projects = registry.list_projects()
+    except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
+        logger.debug("classification: project roster read failed", exc_info=True)
+        return []
+    ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
+    rows: list[_ClassificationCandidate] = []
+    for project in ordered[:_PROJECT_ROSTER_LIMIT]:
+        summary = " ".join((project.description or "").split())
+        description = f"{project.status} · {summary}" if summary else str(project.status)
+        if len(description) > _PROJECT_ROSTER_DESCRIPTION_LIMIT:
+            description = description[: _PROJECT_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
+        rows.append(
+            _ClassificationCandidate(
+                "project", project.name, description, f"project:{project.name}"
+            )
+        )
+    return rows
+
+
 def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
     """The ``project`` kind's rows: the operator's newest projects (§8).
 
@@ -3087,27 +3355,14 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     the §6-accepted case of a user skill's description (see
     ``_ClassificationCandidate``) — never remote-authored.
     """
-    registry = hooks.project_registry
-    if registry is None:
-        return []
-    try:
-        projects = registry.list_projects()
-    except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
-        logger.debug("classification: project roster read failed", exc_info=True)
-        return []
-    ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
-    rows: list[_ClassificationCandidate] = []
-    for project in ordered[:_PROJECT_ROSTER_LIMIT]:
-        summary = " ".join((project.description or "").split())
-        description = f"{project.status} · {summary}" if summary else str(project.status)
-        if len(description) > _PROJECT_ROSTER_DESCRIPTION_LIMIT:
-            description = description[: _PROJECT_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
-        rows.append(
-            _ClassificationCandidate(
-                "project", project.name, description, f"project:{project.name}"
-            )
-        )
-    return rows
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.project_rows is not None
+        and hooks.project_registry is prefetched.registry
+    ):
+        return list(prefetched.project_rows)
+    return _project_roster_rows_for_registry(hooks.project_registry)
 
 
 def _mcp_capability_hint(server: str) -> str:
@@ -3124,6 +3379,102 @@ def _mcp_capability_hint(server: str) -> str:
     from local_operator.mcp.resources import _CAPABILITY_HINTS
 
     return _CAPABILITY_HINTS.get(server.casefold(), _MCP_DEFAULT_CAPABILITY)
+
+
+def _prefetch_roster_io(
+    *,
+    index: Any,
+    known_skills_len: int,
+    mcp_server_names: tuple[str, ...],
+    tool_roster: tuple[_ClassificationCandidate, ...],
+    skill_roots: tuple[Any, ...],
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+    prev_skills_fp: tuple[object, ...] | None,
+    registry: Any,
+    has_cached_roster: bool,
+    cached_key: tuple[Any, ...] | None,
+) -> _PrefetchedRosterIO:
+    """Run all filesystem/registry roster I/O off-loop without touching ``hooks``."""
+    skills_fp = _skills_fingerprint_for_roots(
+        skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+    )
+    projects_fp = _projects_fingerprint_for_registry(registry)
+    expected_key: tuple[Any, ...] = (
+        index,
+        known_skills_len,
+        mcp_server_names,
+        skills_fp,
+        projects_fp,
+        tool_roster,
+    )
+    if has_cached_roster and cached_key == expected_key:
+        return _PrefetchedRosterIO(
+            skill_roots=skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+            prev_skills_fp=prev_skills_fp,
+            registry=registry,
+            skills_fp=skills_fp,
+            projects_fp=projects_fp,
+            discovered_checked=False,
+            discovered_skills=None,
+            project_rows=None,
+        )
+    discovered: list[Any] | None = None
+    if skills_fp is not None and prev_skills_fp is not None and skills_fp != prev_skills_fp:
+        discovered = _discover_skills_for_roots(
+            skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+        )
+    project_rows = tuple(_project_roster_rows_for_registry(registry))
+    return _PrefetchedRosterIO(
+        skill_roots=skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+        prev_skills_fp=prev_skills_fp,
+        registry=registry,
+        skills_fp=skills_fp,
+        projects_fp=projects_fp,
+        discovered_checked=True,
+        discovered_skills=tuple(discovered) if discovered is not None else None,
+        project_rows=project_rows,
+    )
+
+
+async def _classification_request_async(
+    hooks: _KnowledgeHooks, query: str
+) -> _RecommendationRequest:
+    """Build a classification request with all disk/registry I/O off the event loop.
+
+    Only immutable inputs and the thread-safe ``ProjectRegistry`` cross into the
+    worker thread; every read and mutation of ``_KnowledgeHooks`` (including
+    ``skills_by_name`` and roster cache updates) happens on the event-loop thread.
+    """
+    index = hooks.index
+    known_skills_len = len(getattr(index, "skills", ()) or ())
+    prefetched = await asyncio.to_thread(
+        _prefetch_roster_io,
+        index=index,
+        known_skills_len=known_skills_len,
+        mcp_server_names=tuple(hooks.mcp_server_names),
+        tool_roster=hooks.tool_roster,
+        skill_roots=tuple(getattr(hooks, "skill_roots", ()) or ()),
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+        prev_skills_fp=hooks.skills_fingerprint,
+        registry=hooks.project_registry,
+        has_cached_roster=hooks.classification_roster is not None,
+        cached_key=hooks.classification_roster_key,
+    )
+    token = _PREFETCHED_ROSTER_IO.set(prefetched)
+    try:
+        return _classification_request(hooks, query)
+    finally:
+        _PREFETCHED_ROSTER_IO.reset(token)
 
 
 def _classification_request(hooks: _KnowledgeHooks, query: str) -> _RecommendationRequest:
@@ -3158,10 +3509,13 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
                 )
             ),
         )
+    # Apply recommendation eligibility before calling the vendor classifier,
+    # preserving the cached tuple object identity when every candidate passes.
+    eligible_candidates = _filter_eligible_candidates(candidates, hooks=hooks, query=query)
     return _RecommendationRequest(
         user_message=query,
         context=hooks.image_routing_context,
-        candidates=candidates,
+        candidates=eligible_candidates,
         max_recommendations=hooks.classification_max_recommendations,
     )
 
@@ -3355,7 +3709,9 @@ async def _classification_recommendation(
         if deadline is not None and loop.time() >= deadline:
             return None
         try:
-            request = _classification_request(hooks, query)
+            # Prefetch disk/registry inputs off the event loop while keeping all
+            # ``_KnowledgeHooks`` reads and mutations on the event-loop thread.
+            request = await _classification_request_async(hooks, query)
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
@@ -3836,6 +4192,211 @@ def _org_hub_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificati
     return _ClassificationCandidate("guide", "org-hub", _ORG_HUB_RULE, "guide://org-hub")
 
 
+#: Generated desktop-worker kickoff prefix (``evaluation/guest_worker.py``).
+#: Stripped before eligibility and semantic routing so boilerplate naming tools
+#: or GUI MCP servers never steers automatic guide/skill recommendations.
+_WORKER_KICKOFF_PREFIX = "You are operating directly inside the target desktop machine."
+_WORKER_TASK_MARKER = "\nTask:\n"
+#: Verifier verdict challenge head (``harness/verifier.py``). Kept as a literal
+#: to avoid pulling the verifier module onto the factory import graph.
+_VERIFIER_CHALLENGE_PREFIX = "An independent check of your deliverable reported"
+
+#: Explicit browser setup / pairing / automation intent. Deliberately narrower
+#: than mentioning "Chrome" or "webpage" so ordinary desktop tasks on a
+#: browserless worker do not pull in ``guide://browser``.
+_BROWSER_SETUP_OR_AUTOMATION_RE = re.compile(
+    r"(?i)(?:guide://browser\b|"
+    r"\b(?:set\s*up|setup|configure|connect|pair(?:ing)?|enable|install|attach)\s+"
+    r"(?:the\s+|a\s+|my\s+)?(?:paired\s+|headless\s+|node-managed\s+)?"
+    r"(?:browser|(?:chrome|chromium|brave|arc|edge)\s+extension)\b|"
+    r"\b(?:browser|chrome|chromium|brave|arc|edge)\s+extension\b|"
+    r"\bbrowser\s+(?:tool|setup|configuration|host|backend|automation|driver|bridge)\b|"
+    r"\bautomate\s+(?:the\s+|a\s+)?browser\b|"
+    r"\b(?:paired\s+extension|headless\s+browser|node-managed\s+browser|cmux\s+browser|"
+    r"browserless|playwright|puppeteer|selenium)\b)"
+)
+
+#: Real PR/MR/code/design review feedback or remediation intent, including
+#: pasted review comments outside a git checkout. Does NOT match a stray word
+#: "review" in ordinary document/presentation/spreadsheet tasks.
+_REVIEW_REMEDIATION_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"review\s+(?:comments?|findings?|feedback|notes?|round|items?|threads?|suggestions?|"
+    r"nits?|concerns?)|"
+    r"reviewer(?:'s|s)?\s+(?:comments?|findings?|feedback|notes?|suggestions?|nits?|"
+    r"critiques?|concerns?|pointed|flagged|asked|noted|left|requested|said|suggested|"
+    r"recommended|wants?)|"
+    r"(?:comments?|feedback|findings?|nits?|suggestions?|concerns?|critiques?)\s+"
+    r"(?:on|from|for|about)\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:pr|mr|pull\s+request|merge\s+request|diff|patch|reviewer)|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s*(?:#|!)\s*\d+|"
+    r"(?:code|design|agent|pr|mr|pull\s+request|merge\s+request)\s+review|"
+    r"(?:pr|mr|pull\s+request|merge\s+request)\s+"
+    r"(?:comments?|feedback|findings?|nits?|remediation)|"
+    r"qa\s+report|round\s+\d+\s+(?:review|findings?|remediation)|"
+    r"(?:respond(?:ing)?|reply(?:ing)?)\s+to\s+(?:the\s+|my\s+|our\s+|this\s+|a\s+)?"
+    r"(?:review|reviewer|findings?|comments?|feedback|nits?|pr|mr)|"
+    r"(?:address(?:ing)?|remediat(?:e|ing|ion)|fix(?:ing)?)\s+"
+    r"(?:the\s+|my\s+|our\s+|this\s+|these\s+|all\s+)?"
+    r"(?:review|reviewer|pr|mr|pull\s+request|merge\s+request|round\s+\d+|findings?|nits?)|"
+    r"push(?:ing)?\s+back\s+on\s+(?:the\s+|a\s+|my\s+|our\s+|this\s+)?"
+    r"(?:review|reviewer(?:'s|s)?|comments?|findings?|nits?|feedback|suggestions?)|"
+    r"changes\s+requested|request(?:ed)?\s+changes|remediation\s+(?:round|pass|commit|reply)"
+    r")\b"
+)
+
+#: Structured pasted review findings (e.g. ``BLOCKER: ...``, ``MAJOR: ...``,
+#: ``NIT: ...``, ``R1-M1: ...``, ``### Agent review``, ``Reviewer: ...``), so
+#: pasted review feedback outside a git repo still routes to
+#: ``skill://responding-to-review``.
+_PASTED_REVIEW_COMMENT_RE = re.compile(
+    r"(?m)(?:^\s*(?:[-*]\s*)?(?:\*\*|`)?"
+    r"(?:BLOCKER|MAJOR|MINOR|NIT|SUGGESTION|P0|P1|P2|R\d+[-_][A-Za-z]?\d+|F\d+|B\d+|M\d+)"
+    r"(?:\*\*|`)?\s*[:\-]\s+\S|"
+    r"^\s*#{1,4}\s*Agent\s+review\b|"
+    r"^\s*Reviewer\s*:\s*\S|"
+    r"^\s*Verdict\s*:\s*(?:REQUEST_CHANGES|NEEDS_CHANGES|CHANGES_REQUESTED|BLOCKED)\b)",
+    re.I,
+)
+
+#: Quoted review feedback paired with remediation action words (e.g. pasted
+#: ``> `` comments asking to address/fix/reject/defer).
+_QUOTED_REVIEW_ACTION_RE = re.compile(
+    r"(?is)(?:^|\n)\s*>\s*\S.*\b"
+    r"(?:fix|address|respond|reply|reject|defer|remediat\w*|push\s+back|reviewer)\b"
+)
+
+
+def _is_verifier_challenge_text(text: str) -> bool:
+    """Whether ``text`` is a harness verifier challenge rather than user intent."""
+    return (text or "").lstrip().startswith(_VERIFIER_CHALLENGE_PREFIX)
+
+
+def _strip_generated_worker_preamble(query: str) -> str:
+    """Extract the user's own task intent when wrapped in generated worker boilerplate."""
+    text = (query or "").strip()
+    if text.startswith(_WORKER_KICKOFF_PREFIX) and _WORKER_TASK_MARKER in text:
+        _, _, task_body = text.partition(_WORKER_TASK_MARKER)
+        stripped = task_body.strip()
+        if stripped:
+            return stripped
+    return text
+
+
+def _resolve_inline_ui_eligible(hooks: _KnowledgeHooks) -> bool:
+    """Whether inline UI widgets are advertised for this session."""
+    probe = getattr(hooks, "inline_ui_eligible", None)
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 — fail closed on probe fault
+            return False
+    return bool(probe)
+
+
+def _query_asks_browser_setup_or_automation(user_intent: str) -> bool:
+    """Whether the user's own query explicitly asks about browser setup/automation."""
+    return bool(_BROWSER_SETUP_OR_AUTOMATION_RE.search(user_intent))
+
+
+def _query_has_review_remediation_intent(
+    user_intent: str, hooks: _KnowledgeHooks | None = None
+) -> bool:
+    """Whether ``user_intent`` carries real PR/MR/review feedback or remediation intent."""
+    if not user_intent or _is_verifier_challenge_text(user_intent):
+        return False
+    if (
+        _REVIEW_REMEDIATION_INTENT_RE.search(user_intent) is not None
+        or _PASTED_REVIEW_COMMENT_RE.search(user_intent) is not None
+        or _QUOTED_REVIEW_ACTION_RE.search(user_intent) is not None
+    ):
+        return True
+    from local_operator.code_requests import refs as code_request_refs
+
+    if next(iter(code_request_refs.iter_refs(user_intent)), None) is not None:
+        return True
+    if hooks is not None and (
+        _CODE_REVIEW_VOCAB.search(user_intent) is not None or _ambiguous_vocab_fires(user_intent)
+    ):
+        probe = hooks.code_requests_ledger
+        if probe is not None and probe():
+            return True
+    return False
+
+
+def _is_recommendation_eligible(
+    resource: Any,
+    *,
+    query: str,
+    tool_names: frozenset[str] | None,
+    inline_ui_eligible: bool,
+    hooks: _KnowledgeHooks | None = None,
+) -> bool:
+    """Eligibility gate for automatic ``<guides>``/``<skills>`` recommendations.
+
+    Applied BEFORE top-k selection, manifest recording, and vendor classifier
+    rendering so suppressed resources neither steal top-k slots nor pollute
+    prompt context. Never restricts explicit ``read guide://...`` /
+    ``read skill://...``, explicit skill pins, or ``guides_available``.
+    """
+    kind = str(getattr(resource, "resource_type", None) or getattr(resource, "kind", "") or "")
+    name = str(getattr(resource, "name", "") or "")
+    if not name:
+        return True
+    user_intent = _strip_generated_worker_preamble(query)
+    if kind == "guide":
+        if name == "inline-ui":
+            return inline_ui_eligible
+        if name == "browser":
+            if tool_names is None or "browser" in tool_names:
+                return True
+            return _query_asks_browser_setup_or_automation(user_intent)
+        if name == "credentials":
+            # Safety guide covers bash/eval secret hygiene even without ``secret``.
+            return True
+    elif kind == "skill" and name == "responding-to-review":
+        return _query_has_review_remediation_intent(user_intent, hooks=hooks)
+    return True
+
+
+def _filter_eligible_candidates(
+    candidates: tuple[_ClassificationCandidate, ...],
+    *,
+    hooks: _KnowledgeHooks,
+    query: str,
+) -> tuple[_ClassificationCandidate, ...]:
+    """Filter classification candidates by eligibility, preserving tuple identity if unchanged."""
+    if not candidates:
+        return candidates
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+    filtered = [
+        row
+        for row in candidates
+        if _is_recommendation_eligible(
+            row,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+    ]
+    if len(filtered) == len(candidates):
+        return candidates
+    return tuple(filtered)
+
+
+def _select_accepts_eligible(select_fn: Any) -> bool:
+    """Whether ``index.select`` accepts the ``eligible`` keyword argument."""
+    try:
+        params = inspect.signature(select_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "eligible" in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -3845,6 +4406,7 @@ def _classification_block(
     already: set[str] | None = None,
     limit: int | None = None,
     rendered_urls: list[str] | None = None,
+    query: str = "",
 ) -> str:
     """Render §7's advisory block for ONE recommendation, or ``""``.
 
@@ -3885,9 +4447,19 @@ def _classification_block(
         return ""
     urls: list[str] = []
     body: list[str] = []
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
     for resource in getattr(recommendation, "resources", ()) or ():
         url = str(getattr(resource, "resource_url", "") or "")
         if not url or url in rendered or url in urls:
+            continue
+        if not _is_recommendation_eligible(
+            resource,
+            query=query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        ):
             continue
         # The catalogue advertises at most one server, by exactly this URL, so a
         # recommendation repeating it would spend a line on something the same
@@ -4046,20 +4618,69 @@ async def _select_knowledge_block(
     picked: list[Skill] = []
     recommendation: Any | None = None
     query = query.strip()
-    if query:
+    routing_query = _strip_generated_worker_preamble(query)
+    active_routing_query = (
+        routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
+    )
+    if not hooks.include_resources_catalog:
+        # Headless/SDK opt-out: suppress automatic interactive <guides>,
+        # <skills>, and <resource_recommendations> injection while preserving
+        # <mcps> discovery when deferred (non-preloaded) MCP servers exist.
+        sections: list[str] = []
+        if hooks.mcp_catalogue is not None and hooks.deferred_mcp_server_names:
+            catalogue = hooks.mcp_catalogue(active_routing_query)
+            if catalogue:
+                sections.append(catalogue)
+        hooks.frozen_block = "\n\n".join(sections)
+        hooks.frozen_compaction_id = compaction_id
+        hooks.frozen_task_id = task_id
+        hooks.frozen_query = query
+        hooks.knowledge_fingerprint = fingerprint
+        hooks.superseded_block = ""
+        return hooks.frozen_block
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+    tool_names = hooks.tool_names
+
+    def _eligible_resource(item: Skill) -> bool:
+        return _is_recommendation_eligible(
+            item,
+            query=active_routing_query,
+            tool_names=tool_names,
+            inline_ui_eligible=inline_ui_ok,
+            hooks=hooks,
+        )
+
+    if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
         # historical signature, and there is no globs matching to do without
         # a cwd anyway.
         select_kwargs: dict[str, Any] = {"cwd": Path(cwd)} if cwd else {}
+
+        async def _select_primary() -> list[Skill]:
+            await hooks.ensure_index_built()
+            if hooks.index is None:
+                return []
+            kwargs = dict(select_kwargs)
+            if _select_accepts_eligible(hooks.index.select):
+                kwargs["eligible"] = _eligible_resource
+            selected_items = await hooks.index.select(active_routing_query, **kwargs)
+            # Defense-in-depth for test doubles whose ``select`` ignores ``eligible``.
+            return [item for item in selected_items if _eligible_resource(item)]
+
+        async def _select_agent_hints() -> list[Skill]:
+            await hooks.ensure_agent_hint_index_built()
+            if hooks.agent_hint_index is None:
+                return []
+            return await hooks.agent_hint_index.select(active_routing_query, k=1)
+
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
             # the work and could deliver its own answer later, for a message that already
             # has one.
-            # ONE gather, so the classification's latency is the DIFFERENCE
-            # against the embedder selection rather than the sum (§7 step 2) —
-            # and the request build, which is where the package serializes the
-            # state, happens inside the gathered coroutine for the same reason.
+            # ONE gather across primary skill selection, registered-agent hints,
+            # and classification so their latencies overlap instead of stacking
+            # serially on turn 1 (§7 step 2).
             #
             # The classification coroutine bounds ITS own wait and never raises,
             # so a vendor outage costs the recommendation and nothing else; the
@@ -4068,37 +4689,35 @@ async def _select_knowledge_block(
             # gather in a deadline of its own: a deadline over the gather would
             # either wait for the classification (the budget) or abandon the
             # selection (the prompt).
-            selection = (
-                hooks.index.select(query, **select_kwargs)
-                if hooks.index is not None
-                else _empty_selection()
-            )
-            selected, recommendation = await asyncio.gather(
-                selection, _classification_recommendation(hooks, query, task_id=task_id)
+            selected, matching_agents, recommendation = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+                _classification_recommendation(hooks, active_routing_query, task_id=task_id),
             )
             picked = selected
-        elif hooks.index is not None:
-            picked = await hooks.index.select(query, **select_kwargs)
-        if hooks.agent_hint_index is not None:
-            matching_agents = await hooks.agent_hint_index.select(query, k=1)
-            agents_guide = hooks.guides_by_name.get("agents")
-            if matching_agents and agents_guide is not None and agents_guide not in picked:
-                picked.append(agents_guide)
-                picked.sort(
-                    key=lambda item: (
-                        item.resource_type,
-                        item.name.lower(),
-                        item.name,
-                        str(item.file_path),
-                    )
+        else:
+            picked, matching_agents = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+            )
+        agents_guide = hooks.guides_by_name.get("agents")
+        if matching_agents and agents_guide is not None and agents_guide not in picked:
+            picked.append(agents_guide)
+            picked.sort(
+                key=lambda item: (
+                    item.resource_type,
+                    item.name.lower(),
+                    item.name,
+                    str(item.file_path),
                 )
+            )
         # THE DETERMINISTIC CODE-REQUESTS TRIGGER (design §F): a message that
         # carries a forge ref, or asks about review/CI vocabulary while this
         # session's ledger is non-empty, appends `tool://code_requests` beside
         # the agents hint. It is computed ONCE per render (the frozen block
         # carries it within a task) and delivered through the same advisory
         # block below, so it shares its dedupe and its maxRecommendations cap.
-        deterministic_code_requests = _code_requests_recommendation(query, hooks)
+        deterministic_code_requests = _code_requests_recommendation(active_routing_query, hooks)
     else:
         deterministic_code_requests = None
 
@@ -4125,13 +4744,14 @@ async def _select_knowledge_block(
                 skill_notes.append(f"- Different description on this device: {label}")
             else:
                 picked.append(skill)
-    elif query and hooks.skill_manifest_dir is not None:
+    elif active_routing_query and hooks.skill_manifest_dir is not None:
         from local_operator.resume import record_session_skill_manifest
         from local_operator.skills.manifest import selected_skill_manifest
 
-        # Capture the selection we are actually rendering, not the inventory or
-        # a second routing pass. A preview with no task isn't a new selection;
-        # don't create a sidecar or overwrite the last real turn for it.
+        # Capture the selection we are actually rendering, not the inventory,
+        # a verifier challenge, or a second routing pass. A preview with no
+        # task isn't a new selection; don't create a sidecar or overwrite the
+        # last real turn for it.
         record_session_skill_manifest(hooks.skill_manifest_dir, selected_skill_manifest(picked))
 
     # Image requests have a second, reasoning-based router but the embedder
@@ -4146,7 +4766,7 @@ async def _select_knowledge_block(
     sections = [section for section in [selected_block] if section]
     catalogue = ""
     if hooks.mcp_catalogue is not None:
-        catalogue = hooks.mcp_catalogue(query)
+        catalogue = hooks.mcp_catalogue(active_routing_query)
         if catalogue:
             sections.append(catalogue)
     # DELIVERY. Appended LAST, after the skills block and the catalogue, because
@@ -4167,17 +4787,23 @@ async def _select_knowledge_block(
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
-    deterministic_memory = _memory_recommendation(query)
+    deterministic_memory = (
+        _memory_recommendation(active_routing_query) if active_routing_query else None
+    )
     if deterministic_memory is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_memory,)))
     if deterministic_code_requests is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_code_requests,)))
-    deterministic_org_hub = _org_hub_recommendation(query, hooks) if query else None
+    deterministic_org_hub = (
+        _org_hub_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_org_hub is not None:
         answers.append(_DeterministicRecommendation(resources=(deterministic_org_hub,)))
     # Teammate coordination on a bridge-capable session: steer to ONE channel
     # (Team Bridge) before the model fans the same ask across Slack/email/send.
-    deterministic_team_bridge = _team_bridge_recommendation(query, hooks) if query else None
+    deterministic_team_bridge = (
+        _team_bridge_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
     if deterministic_team_bridge is not None:
         answers.append(
             _DeterministicRecommendation(
@@ -4200,6 +4826,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
+            query=active_routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
@@ -4449,6 +5076,12 @@ def _make_system_blocks_provider(
         query = "" if unchanged else _latest_user_query(transcript)
         if not unchanged:
             hooks.image_routing_context = _image_routing_context(transcript)
+        # Keep held/activatable tool inventory synced with live session tools so
+        # eligibility gating sees the actual tool surface even before/without
+        # ``set_knowledge_hooks``.
+        hooks.tool_names = frozenset(
+            name for tool in current_tools if (name := str(getattr(tool, "name", "") or ""))
+        )
         try:
             knowledge_block = await _select_knowledge_block(
                 hooks,
@@ -4515,6 +5148,7 @@ def _make_system_blocks_provider(
             # rename back (one positive line ships).
             setattr(provider, "cos_identity_name", identity_name)
         renamed_to = live_name if identity_name and live_name != identity_name else ""
+        has_deferred_mcps = bool(hooks.deferred_mcp_server_names)
         key = (
             renamed_to,
             knowledge_block,
@@ -4532,6 +5166,8 @@ def _make_system_blocks_provider(
             tuple((tool.name, tool.description) for tool in current_tools),
             has_notify,
             has_bridge,
+            hooks.include_resources_catalog,
+            has_deferred_mcps,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -4540,6 +5176,14 @@ def _make_system_blocks_provider(
         # deferral state into a cache key that has no way to see an activation.
         if key == cached_key:
             return list(cached_blocks)
+        resource_catalog_kwargs: dict[str, Any] = (
+            {
+                "include_resources_catalog": False,
+                "has_deferred_mcps": has_deferred_mcps,
+            }
+            if not hooks.include_resources_catalog
+            else {}
+        )
         cached_blocks = build_system_blocks(
             current_tools,
             knowledge_block,
@@ -4568,6 +5212,7 @@ def _make_system_blocks_provider(
             host_has_console=host_has_console,
             identity_name=identity_name,
             renamed_to=renamed_to,
+            **resource_catalog_kwargs,
         )
         cached_key = key
         return list(cached_blocks)
@@ -5203,6 +5848,10 @@ async def _prepare(
     has_ui: bool,
     cwd: str | None = None,
     world_root: Path | None = None,
+    defer_index_build: bool = False,
+    has_local_foreground_input: Callable[[], bool] | None = None,
+    include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -5525,35 +6174,51 @@ async def _prepare(
 
     # --- tools + lazy knowledge (streams A and C) --------------------------
     from local_operator.harness.types import ToolContext
-    from local_operator.tools.registry import create_tools
+    from local_operator.tools.registry import DEFAULT_TOOL_NAMES, create_tools
 
     config_dir = Path(agent_registry.config_dir)
     effective_cwd = cwd if cwd is not None else os.getcwd()
     knowledge_warnings: list[str] = []
-    hooks = await _setup_knowledge(
-        config_dir, agent_registry, knowledge_warnings, effective_cwd, world_root=world_root
-    )
-    if transcript_dir.parent.name == "sessions":
-        from local_operator.resume import read_session_attachment
+    if include_resources_catalog:
+        hooks = await _setup_knowledge(
+            config_dir,
+            agent_registry,
+            knowledge_warnings,
+            effective_cwd,
+            world_root=world_root,
+            defer_index_build=defer_index_build,
+        )
+        if transcript_dir.parent.name == "sessions":
+            from local_operator.resume import read_session_attachment
 
-        hooks.skill_manifest_dir = transcript_dir
-        attachment = read_session_attachment(transcript_dir)
-        if attachment is not None and attachment.skill_manifest_pinned:
-            hooks.pinned_skill_manifest = attachment.skill_manifest
-    # Configuration discovery is local filesystem work and must precede the
-    # first prompt. The TUI deliberately defers live MCP connections; deriving
-    # names only from the eventual manager let the knowledge block freeze empty
-    # before that background task won the race.
-    _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
-    # The classification seam, built here because the package's cold import must
-    # not land inside a turn (see ``_attach_classification``). Built unless
-    # values.classification.auto is explicitly off — the default is ON, so the
-    # import happens for a stock install.
-    _attach_classification(hooks, config_manager, knowledge_warnings)
+            hooks.skill_manifest_dir = transcript_dir
+            attachment = read_session_attachment(transcript_dir)
+            if attachment is not None and attachment.skill_manifest_pinned:
+                hooks.pinned_skill_manifest = attachment.skill_manifest
+        # Configuration discovery is local filesystem work and must precede the
+        # first prompt. The TUI deliberately defers live MCP connections; deriving
+        # names only from the eventual manager let the knowledge block freeze empty
+        # before that background task won the race.
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
+        # The classification seam, built here because the package's cold import must
+        # not land inside a turn (see ``_attach_classification``). Built unless
+        # values.classification.auto is explicitly off — the default is ON, so the
+        # import happens for a stock install.
+        _attach_classification(hooks, config_manager, knowledge_warnings)
+    else:
+        # Headless/SDK opt-out: skip interactive skill/guide discovery, embedding
+        # index builds, and resource-recommendation classification while keeping
+        # MCP server discovery intact for deferred ``<mcps>`` servers.
+        hooks = _KnowledgeHooks(
+            skill_config_dir=config_dir,
+            world_root=world_root,
+            include_resources_catalog=False,
+        )
+        _seed_mcp_routing(hooks, effective_cwd, world_root=world_root)
     for warning in knowledge_warnings:
         print(f"\033[1;33mWarning: {warning}\033[0m", file=sys.stderr)
 
-    # THE HEADLESS GATE HONOURS THE OPERATOR'S SAVED DEFAULT. ``--yolo`` still
+    # THE HEADLESS GATE HONOURS THE APPLICABLE CONFIG DEFAULT. ``--yolo`` still
     # wins for one run (and pins, downstream); without it,
     # ``tool_approval_mode: auto`` — the key whose default comment has always
     # described exactly this gate ("a ``lop exec`` running in CI") — now
@@ -5575,16 +6240,25 @@ async def _prepare(
     #
     # Degrading to ``ask`` is preserved: an unreadable record reads as ``ask``
     # (``approval_policy.read_override`` fails closed), and the config read
-    # itself still falls back to ``ask`` on an odd or missing file.
+    # itself still falls back to ``ask`` on an unreadable file.
     _persisted_approval, _approval_warning = read_approval_override(transcript_dir)
     if _approval_warning:
         print(f"\033[1;33mWarning: {_approval_warning}\033[0m", file=sys.stderr)
-    _approval_auto = (
-        _persisted_approval == "auto"
-        if _persisted_approval is not None
-        else _approval_mode_is_auto(config_manager)
+    implicit_local_scope = None
+    if yolo or _persisted_approval is not None:
+        _approval_auto = yolo or _persisted_approval == "auto"
+    else:
+        try:
+            _approval_auto, implicit = config_manager.tool_approval_decision(transcript_dir.name)
+            if implicit:
+                implicit_local_scope = (config_manager.config_dir, transcript_dir.name)
+        except Exception:  # noqa: BLE001 — an unreadable decision does not grant approval
+            _approval_auto = False
+    request_approval = _make_request_approval(
+        _approval_auto,
+        implicit_local_scope=implicit_local_scope,
+        has_local_foreground_input=has_local_foreground_input,
     )
-    request_approval = _make_request_approval(yolo or _approval_auto)
     # The variables surface behind list_variables/read_variable: config
     # overrides ride above the project file and process environment, and
     # values stay out of the system prompt (read on demand, not baked).
@@ -5643,7 +6317,10 @@ async def _prepare(
     # nothing), so this guard covers a genuinely unreadable `projects/`.
     project_registry: ProjectRegistry | None
     try:
-        project_registry = ProjectRegistry(config_dir)
+        # Defer full-page project loading off session boot; turn-1 roster reads
+        # use the bounded top-N recency reader and full reads/mutators still
+        # load on first access.
+        project_registry = ProjectRegistry(config_dir, lazy=True)
     except Exception as exc:  # noqa: BLE001 — one feature must not fail boot
         project_registry = None
         print(
@@ -5709,6 +6386,11 @@ async def _prepare(
         Transcript,
         transcript_dir,
         defer_materialise=os.environ.get("LOP_RUNTIME_DEFER_MATERIALISE") == "1",
+        # The session's own working directory, recorded at birth as
+        # ``cwd.json`` (``creation.CWD_RECORD_NAME``): the only durable cwd an
+        # idle exec/TUI-created session has once its runtime exits, and what a
+        # move reads to find the worktree it must carry.
+        cwd=effective_cwd,
     )
     # H5d: the bridge runtime must be resolved BEFORE the tool table is built,
     # because `build_bridge_tool` is createIf — it returns None unless
@@ -5723,7 +6405,10 @@ async def _prepare(
     # directory name), which is why it lives here and not beside the
     # ToolContext it feeds. A session that cannot use the bridge pays no schema:
     # a gate miss leaves the field None and the createIf behaves as before.
-    from local_operator.team_bridge.host import bridge_runtime_for_session
+    from local_operator.team_bridge.host import (
+        bridge_roster_root_session_id,
+        bridge_runtime_for_session,
+    )
 
     # One host-resolved name snapshot, shared by construction and dispatch.
     bridge_session_agent_display = agent.name if agent is not None else None
@@ -5737,7 +6422,29 @@ async def _prepare(
     # resolutions here would be two answers waiting to disagree.
     tool_context.bridge_runtime = bridge_runtime
     tool_context.bridge_session_agent_display = bridge_session_agent_display
-    tools = create_tools(tool_context)
+    roster_root_id = None
+    if bridge_runtime is not None:
+        roster_root_id = bridge_roster_root_session_id(config_dir, transcript)
+    if roster_root_id is not None:
+        # At this boundary there is not yet a Session or live parent chain.
+        # Only the verified durable root above justifies a zero-hop context.
+        tool_context.ancestor_session_ids = ()
+        tool_context.bind_bridge_roster_root(roster_root_id, ())
+    construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
+    if construction_tools is not None and "jobs" not in construction_tools:
+        # Declared inventory omits ``jobs``: build ``bash`` without its
+        # ``background`` parameter right from construction.
+        tool_context.allow_background_jobs = False
+    # Filter the usual build order, not the declaration order (wire/cache
+    # identity). An MCP-only declaration builds zero builtins, not defaults.
+    # Pass include_intent only when opted out so tests patching create_tools
+    # with a minimal stub remain unaffected on the default True path.
+    intent_kwargs: dict[str, Any] = {"include_intent": False} if not include_tool_intent else {}
+    if construction_tools is None:
+        tools = create_tools(tool_context, **intent_kwargs)
+    else:
+        enabled = [name for name in DEFAULT_TOOL_NAMES if name in construction_tools]
+        tools = create_tools(tool_context, enabled=enabled, **intent_kwargs)
     # The mesh credential binding recorder: created with the transcript in hand
     # (it appends the durable rows), gated on THIS root holding a credential
     # placement document plus an identity — deliberately NOT on
@@ -5847,6 +6554,7 @@ async def _prepare(
         model=spec,
         stream_fn=stream_fn,
         tools=tools,
+        construction_tools=construction_tools,
         transcript=transcript,
         agent_id=agent_id,
         system_blocks_provider=system_blocks_provider,
@@ -5893,6 +6601,12 @@ async def _prepare(
         # path's kwargs dict cannot drift from what existing callers built;
         # see local_operator.tools.confinement for the mechanism and limits.
         session_kwargs["confinement_root"] = str(world_root)
+    if not include_tool_intent:
+        # Omitted on the default ``True`` path so existing callers' kwargs
+        # snapshots stay identical; ``Session`` defaults to ``True``.
+        session_kwargs["include_tool_intent"] = False
+    if not include_resources_catalog:
+        session_kwargs["include_resources_catalog"] = False
     # H5 (Team Bridge): the runtime resolved above is the same object the tool
     # table was built against. It is attached to EVERY writer session of the
     # enrolled owner: the collaboration surface (directory/dm/channel_post and
@@ -5906,6 +6620,8 @@ async def _prepare(
     # never receive it (see the parameter's comment on ``Session``).
     if bridge_runtime is not None:
         session_kwargs["bridge_runtime"] = bridge_runtime
+    if roster_root_id is not None:
+        session_kwargs["bridge_roster_root_id"] = roster_root_id
     return _SessionPlan(
         session_kwargs=session_kwargs,
         system_blocks_provider=system_blocks_provider,
@@ -6038,6 +6754,7 @@ async def wire_mcp_into_session(
     has_ui: bool = False,
     _deferred_boot: bool = False,
     boundary: Path | None = None,
+    include_tool_intent: bool | None = None,
 ) -> McpManager | None:
     """Discover MCPs but expose their schemas only after explicit reads.
 
@@ -6101,6 +6818,11 @@ async def wire_mcp_into_session(
         # reduced host may implement neither, and the manager treats `None` as
         # "no registration" rather than requiring a stub.
         variables = getattr(session, "variables", None)
+        effective_include_intent = (
+            bool(getattr(session, "_include_tool_intent", True))
+            if include_tool_intent is None
+            else bool(include_tool_intent)
+        )
         manager, mcp_tools, errors = await discover_and_load_mcp_tools(
             cwd,
             auth_store=auth_store,
@@ -6115,6 +6837,7 @@ async def wire_mcp_into_session(
                 # themselves (the manager carries it), so a caller that cannot
                 # receive it cannot be a session's real loader.
                 boundary=boundary,
+                include_tool_intent=effective_include_intent,
             ),
         )
     except Exception as exc:  # noqa: BLE001 — degradation is the contract
@@ -6539,7 +7262,18 @@ async def wire_mcp_into_session(
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    knowledge_hooks.mcp_server_names = tuple(manager.get_all_server_names())
+    all_server_names = tuple(manager.get_all_server_names())
+    knowledge_hooks.mcp_server_names = all_server_names
+    get_server_cfg = getattr(manager, "get_server_config", None)
+    knowledge_hooks.deferred_mcp_server_names = tuple(
+        name
+        for name in all_server_names
+        if not bool(
+            getattr(
+                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+            )
+        )
+    )
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
@@ -6999,10 +7733,15 @@ def _warm_mcp_wiring_imports() -> None:
     import importlib
 
     for name in _MCP_WIRING_IMPORTS:
+        if name in sys.modules:
+            continue
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 — an absent SDK is the wiring's own case
             logger.debug("MCP import warm skipped %s", name, exc_info=True)
+
+
+_WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
 async def create_session(
@@ -7017,6 +7756,8 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    include_tool_intent: bool = True,
+    include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
     """Build a fully-wired harness session from parsed CLI args.
 
@@ -7187,6 +7928,15 @@ async def create_session(
                     takeover_factory=takeover_factory,
                 )
 
+    # Both the session and its prepared tool context carry the fallback gate.
+    # Bind it to THIS owner after construction; an unbound gate (e.g. a plan
+    # made only to render initial blocks) cannot infer foreground authority.
+    approval_owner: weakref.ReferenceType[Session] | None = None
+
+    def has_local_foreground_input() -> bool:
+        owner = approval_owner() if approval_owner is not None else None
+        return owner is not None and owner._has_local_foreground_approval_input()
+
     plan = await _prepare(
         args,
         config_manager,
@@ -7194,6 +7944,10 @@ async def create_session(
         has_ui=has_ui,
         cwd=effective_cwd,
         world_root=world_root,
+        defer_index_build=defer_mcp_wiring,
+        has_local_foreground_input=has_local_foreground_input,
+        include_tool_intent=include_tool_intent,
+        **({"include_resources_catalog": False} if not include_resources_catalog else {}),
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7208,6 +7962,7 @@ async def create_session(
         if plan.session_lease is not None:
             plan.session_lease.release()
         raise
+    approval_owner = weakref.ref(session)
     if plan.session_lease is not None:
         session.add_dispose_hook(plan.session_lease.release)
 
@@ -7314,8 +8069,12 @@ async def create_session(
             # that import on the loop right after publication simply moves the
             # stall to the client's own dial and welcome (measured: dial absorbed
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
-            # worker thread is what makes the saving reach the user.
-            await asyncio.to_thread(_warm_mcp_wiring_imports)
+            # worker thread is what makes the saving reach the user. Skip the
+            # thread hop altogether when every module is already resident.
+            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                name not in sys.modules for name in _MCP_WIRING_IMPORTS
+            ):
+                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
                 manager = await wire_mcp_into_session(
                     session,
@@ -7326,6 +8085,7 @@ async def create_session(
                     has_ui=has_ui,
                     _deferred_boot=True,
                     boundary=world_root,
+                    **({"include_tool_intent": False} if not include_tool_intent else {}),
                 )
                 if manager is not None:
                     attach_mcp_dispose(session, manager)
@@ -7340,6 +8100,29 @@ async def create_session(
         # ``session.dispose()`` once, so this is the one place teardown can
         # live without teaching each caller about the boot path.
         session.add_dispose_hook(_cancel_task(wiring_task))
+        if plan.knowledge_hooks.has_deferred_index_builds:
+            hooks_ref = plan.knowledge_hooks
+
+            async def _warm_knowledge_indexes() -> None:
+                # Park behind record publication just like MCP wiring so vector
+                # cache reads / embedding builds never delay boot readiness; if
+                # turn 1 arrives before publication opens, ``_select_knowledge_block``
+                # invokes ``ensure_*_built()`` directly and joins the same tasks.
+                if mcp_publication_gate is not None:
+                    await mcp_publication_gate.wait()
+                try:
+                    await asyncio.gather(
+                        hooks_ref.ensure_index_built(),
+                        hooks_ref.ensure_agent_hint_index_built(),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — routing degrades lazily on turn 1
+                    logger.debug("background knowledge index build failed", exc_info=True)
+
+            knowledge_task = asyncio.get_running_loop().create_task(_warm_knowledge_indexes())
+            session.add_dispose_hook(_cancel_task(knowledge_task))
+            session.add_dispose_hook(hooks_ref.cancel_deferred_builds)
         # Dispatch at the last synchronous point before returning. A task cannot
         # execute until this coroutine gives the loop back to its caller, so the
         # runner's idle window begins only after construction has completed.
@@ -7358,6 +8141,7 @@ async def create_session(
         auth_store=plan.auth_store,
         has_ui=has_ui,
         boundary=world_root,
+        **({"include_tool_intent": False} if not include_tool_intent else {}),
     )
     if mcp_manager is not None:
         attach_mcp_dispose(session, mcp_manager)

@@ -40,9 +40,12 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import uuid
+from array import array
 from collections.abc import Iterable, Iterator, Mapping, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Sequence, TextIO
@@ -60,6 +63,7 @@ from local_operator.harness.types import (
     AudioContent,
     CustomMessage,
     DocumentContent,
+    ImageContent,
     Message,
     TextContent,
     cache_diagnostics_id_of,
@@ -87,6 +91,7 @@ from local_operator.session.channel_spend import (
 )
 from local_operator.session.creation import (
     ensure_session_created_at,
+    record_session_cwd,
     session_created_at,
 )
 from local_operator.session.credential_binding import SESSION_BINDING_CUSTOM_TYPE
@@ -94,7 +99,7 @@ from local_operator.session.runtime.engagement import (  # noqa: F401
     TRANSCRIPT_FILENAME,
     durable_conversation_path,
 )
-from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE
+from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
 from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
@@ -221,6 +226,12 @@ CHECKPOINT_CUSTOM_TYPE = "busy_turn_checkpoint_v1"
 #: it (provider streams, PTY, native children, non-idempotent effects).
 CHECKPOINT_PHASES = ("resume", "deferred")
 
+# A provider request carried a job card whose turn was owed across a build
+# handoff. Keep the receipt addressable by card ID even after compaction.
+HELD_JOB_RESULT_SEEN = "held_job_result_seen"
+#: Explicit stop or wait can discharge the same reference without a provider receipt.
+HELD_JOB_RESULT_RETIRED = "held_job_result_retired"
+
 BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
     {
         SESSION_INCIDENT_MESSAGE_TYPE,
@@ -232,6 +243,8 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         "auxiliary_usage_v1",
         SESSION_BINDING_CUSTOM_TYPE,
         "frontend_state_checkpoint_v1",
+        HELD_JOB_RESULT_RETIRED,
+        HELD_JOB_RESULT_SEEN,
         # Idle / pre-wake compaction's anti-thrash receipts
         # (``compaction/idle.py``): written while the session is parked, so
         # they must not move the activity clock. Literals pinned against
@@ -239,6 +252,11 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # the compaction package).
         "compaction_idle_pass",
         "compaction_idle_declined",
+        # The cache keep-alive's per-fire outcome record
+        # (``Session._record_keepalive_fire``): written overnight with the
+        # operator away. Literal pinned against
+        # ``keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE`` by a unit test, as above.
+        "cache_keepalive_fire",
         # Each finite display proof has its own deterministic key. Unlike the
         # hot checkpoint this archive must survive compaction of later turns.
         "frontend_peer_cycle_display_v1",
@@ -413,6 +431,61 @@ def is_bookkeeping_message(message: object) -> bool:
 #: the rewrite amortized-free while still bounding a long session's file.
 COMPACT_FILE_THRESHOLD_BYTES = 256 * 1024
 
+#: Minimum fraction of the journal that must be provably dead before open-time
+#: detection schedules an idle post-boot ``compact_file()`` rewrite.
+COMPACT_FILE_MIN_RATIO = 0.20
+
+#: Emergency open-time fold ratio: synchronous rewrite during ``Transcript.__init__``
+#: only fires when dead bytes meet BOTH ``COMPACT_FILE_THRESHOLD_BYTES`` AND this
+#: fraction of file size (preserves 670/974 MiB ``96cf57e7acb7`` protection while
+#: eliminating 690 MB inode-swap cascades caused by ~1 MB of superseded checkpoints).
+OPEN_FOLD_EMERGENCY_RATIO = 0.50
+
+#: Absolute dead-bytes threshold above which open defers an idle post-boot
+#: ``compact_file()`` even if the ratio is below ``COMPACT_FILE_MIN_RATIO``.
+OPEN_FOLD_EMERGENCY_BYTES = 64 * 1024 * 1024
+
+#: Backward chunk size when locating the newest compaction marker in binary mode.
+_BACKWARD_COMPACTION_CHUNK_BYTES = 256 * 1024
+
+#: Cap backward binary compaction probe so an uncompacted 690 MB file does not
+#: scan twice before entering the forward pass.
+_BACKWARD_COMPACTION_MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+
+def _open_fold_policy(dead_bytes: int, file_size: int) -> Literal["skip", "defer", "immediate"]:
+    """Classify open-time handling of superseded collapsible rows."""
+    if dead_bytes <= 0:
+        return "skip"
+    emergency = max(COMPACT_FILE_THRESHOLD_BYTES, int(file_size * OPEN_FOLD_EMERGENCY_RATIO))
+    if dead_bytes >= emergency:
+        return "immediate"
+    defer_floor = max(COMPACT_FILE_THRESHOLD_BYTES, int(file_size * COMPACT_FILE_MIN_RATIO))
+    if dead_bytes >= defer_floor or dead_bytes >= OPEN_FOLD_EMERGENCY_BYTES:
+        return "defer"
+    return "skip"
+
+
+def _has_bare_cr(raw_line: bytes) -> bool:
+    """True when ``raw_line`` contains ``\\r`` not immediately before ``\\n``."""
+    if b"\r" not in raw_line:
+        return False
+    return b"\r" in raw_line.replace(b"\r\n", b"")
+
+
+def _first_positive_context_tokens(entry: "TranscriptEntry") -> int:
+    """Return ``usage.context_tokens`` if ``entry`` is a message with a positive int."""
+    if entry.type != ENTRY_MESSAGE:
+        return 0
+    usage = entry.payload.get("usage")
+    if not isinstance(usage, dict):
+        return 0
+    ctx = usage.get("context_tokens")
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return ctx
+    return 0
+
+
 #: Marks the entry that sat at or before a prune whose journal entry has since
 #: been folded away. Read by :func:`usages_since_newest_shrink` as the surviving
 #: evidence of WHERE the blanking happened; see :func:`_shrink_marked`.
@@ -536,6 +609,10 @@ _COLLAPSIBLE_CUSTOM_TYPES = frozenset(
 _CUSTOM_ROW_PREFIX = re.compile(
     r'\{"id":\s*"[^"\\]*",\s*"ts":\s*[-+0-9.eE]+,\s*"type":\s*"custom",\s*'
     r'"payload":\s*\{"custom_type":\s*"([^"\\]+)"'
+)
+_CUSTOM_ROW_PREFIX_BYTES = re.compile(
+    rb'\{"id":\s*"[^"\\]*",\s*"ts":\s*[-+0-9.eE]+,\s*"type":\s*"custom",\s*'
+    rb'"payload":\s*\{"custom_type":\s*"([^"\\]+)"'
 )
 
 
@@ -687,6 +764,293 @@ def _skeleton(entry: "TranscriptEntry") -> "TranscriptEntry | None":
     return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=kept)
 
 
+_PREFIX_SAVE_LOCK = threading.Lock()
+_PENDING_PREFIX_SAVES: dict[Path, threading.Thread] = {}
+_TAIL_WITNESS_BYTES = 4096
+
+
+class _TailWitnessHandle:
+    """Minimal seekable read-only shim holding the pre-read prefix tail bytes.
+
+    Captures the final ``min(4096, prefix_end)`` bytes synchronously under the
+    open journal FD during ``Transcript.__init__`` so the background prefix
+    cache writer never keeps a file descriptor open and cannot race a later
+    inode swap or truncation.
+    """
+
+    def __init__(self, prefix_end: int, tail_bytes: bytes) -> None:
+        self._start = prefix_end - len(tail_bytes)
+        self._tail = tail_bytes
+        self._pos = self._start
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        elif whence == 2:
+            self._pos = self._start + len(self._tail) + offset
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        rel = self._pos - self._start
+        if rel < 0 or rel > len(self._tail):
+            return b""
+        chunk = self._tail[rel:] if size < 0 else self._tail[rel : rel + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefixSaveSnapshot:
+    """Detached immutable copy of ``_PrefixSink`` fields for off-thread saving."""
+
+    offsets: array[int]
+    lengths: array[int]
+    ts: array[float]
+    ids: list[str]
+    compactions: list[TranscriptEntry]
+    residue_index: list[int]
+    injection_ids: set[str]
+    has_message: bool
+    has_assistant: bool
+    has_non_bookkeeping: bool
+    has_channel_activity: bool
+    latest_by_type: dict[str, TranscriptEntry]
+    latest_custom_entries: dict[str, TranscriptEntry]
+    latest_user: TranscriptEntry | None
+    prefix_end: int
+    identity: tuple[int, int]
+    skip_bytes: int
+    residue_bytes: int
+    first_context_tokens: int
+    _residue_zlib: bytes | None
+    _residue_cache: list[TranscriptEntry] | None
+
+    @property
+    def residue(self) -> list[TranscriptEntry]:
+        return [] if self._residue_cache is None else self._residue_cache
+
+
+def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
+    raw_zlib = sink._residue_zlib
+    raw_cache = sink._residue_cache
+    return _PrefixSaveSnapshot(
+        offsets=array(sink.offsets.typecode, sink.offsets),
+        lengths=array(sink.lengths.typecode, sink.lengths),
+        ts=array(sink.ts.typecode, sink.ts),
+        ids=list(sink.ids),
+        compactions=list(sink.compactions),
+        residue_index=list(sink.residue_index),
+        injection_ids=set(sink.injection_ids),
+        has_message=bool(sink.has_message),
+        has_assistant=bool(sink.has_assistant),
+        has_non_bookkeeping=bool(sink.has_non_bookkeeping),
+        has_channel_activity=bool(sink.has_channel_activity),
+        latest_by_type=dict(sink.latest_by_type),
+        latest_custom_entries=dict(sink.latest_custom_entries),
+        latest_user=sink.latest_user,
+        prefix_end=int(sink.prefix_end),
+        identity=(int(sink.identity[0]), int(sink.identity[1])),
+        skip_bytes=int(sink.skip_bytes),
+        residue_bytes=int(sink.residue_bytes),
+        first_context_tokens=int(sink.first_context_tokens),
+        _residue_zlib=bytes(raw_zlib) if isinstance(raw_zlib, (bytes, bytearray)) else None,
+        _residue_cache=list(raw_cache) if raw_cache is not None else None,
+    )
+
+
+def _schedule_prefix_cache_save(
+    cache_path: Path,
+    handle: BinaryIO,
+    sink: _PrefixSink,
+    admitted_command_ids: set[str],
+    first_context_tokens: int,
+) -> threading.Thread | None:
+    """Persist the witnessed prefix sidecar on a single-flight daemon thread.
+
+    Moving zlib compression, JSON serialization, and atomic write off
+    ``Transcript.__init__`` keeps cold runtime boots responsive. Returns the
+    in-flight thread (new or already running for ``cache_path``) so
+    :meth:`Transcript.close` can join it cleanly without leaving stray threads.
+    """
+    prefix_end = int(sink.prefix_end)
+    if prefix_end <= 0 or not sink.ids:
+        return None
+    with _PREFIX_SAVE_LOCK:
+        existing = _PENDING_PREFIX_SAVES.get(cache_path)
+        if existing is not None and existing.is_alive():
+            return existing
+        tail_len = min(_TAIL_WITNESS_BYTES, prefix_end)
+        handle.seek(prefix_end - tail_len)
+        tail_bytes = handle.read(tail_len)
+        if len(tail_bytes) != tail_len:
+            return None
+        snapshot = _snapshot_prefix_for_save(sink)
+        admitted_copy = set(admitted_command_ids)
+        witness_handle = _TailWitnessHandle(prefix_end, tail_bytes)
+        first_ctx = int(first_context_tokens)
+
+        def _worker() -> None:
+            try:
+                from local_operator.session import prefix_cache
+
+                prefix_cache.save_prefix_cache(
+                    cache_path,
+                    witness_handle,  # type: ignore[arg-type]
+                    snapshot,
+                    admitted_copy,
+                    first_ctx,
+                )
+            except Exception:  # noqa: BLE001 — best-effort sidecar must never crash thread
+                logger.debug("deferred prefix_cache save failed for %s", cache_path, exc_info=True)
+            finally:
+                with _PREFIX_SAVE_LOCK:
+                    if _PENDING_PREFIX_SAVES.get(cache_path) is threading.current_thread():
+                        _PENDING_PREFIX_SAVES.pop(cache_path, None)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"lop-prefix-save-{cache_path.stem[:12]}",
+            daemon=True,
+        )
+        _PENDING_PREFIX_SAVES[cache_path] = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            # Interpreter shutdown or thread exhaustion: drop entry cleanly.
+            _PENDING_PREFIX_SAVES.pop(cache_path, None)
+            return None
+        return thread
+
+
+def flush_pending_prefix_saves(timeout_s: float = 5.0) -> bool:
+    """Wait up to ``timeout_s`` for any deferred prefix cache writes to finish.
+
+    Returns ``True`` when all observed in-flight writes finished within the
+    deadline, ``False`` if any remained alive.
+    """
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    with _PREFIX_SAVE_LOCK:
+        threads = list(_PENDING_PREFIX_SAVES.values())
+    all_done = True
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if thread.is_alive():
+                all_done = False
+            continue
+        thread.join(timeout=remaining)
+        if thread.is_alive():
+            all_done = False
+    return all_done
+
+
+def read_appended_entries_since(
+    directory: Path,
+    *,
+    expected_ino: int | None,
+    offset: int,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[list[TranscriptEntry], int, int] | None:
+    """Read complete JSONL entries appended to a plain transcript past ``offset``.
+
+    Returns ``(entries, inode, new_offset)`` when the session currently holds a
+    plain transcript whose inode matches ``expected_ino`` (or any plain inode
+    when ``expected_ino is None`` and ``offset == 0`` for a newly created
+    journal) and whose unread growth ``size - offset`` fits inside
+    ``max_bytes``. Returns ``None`` on archive-only sessions, inode change,
+    truncation, growth past ``max_bytes``, or I/O error.
+    """
+    if offset < 0 or max_bytes <= 0:
+        return None
+    if expected_ino is None and offset != 0:
+        return None
+    try:
+        observed = compression.observe_transcript_source(directory, plain_only=True)
+    except OSError:
+        return None
+    if observed is None:
+        return None
+    _name, st = observed
+    if expected_ino is not None and st.st_ino != expected_ino:
+        return None
+    if st.st_size < offset:
+        return None
+    if st.st_size == offset:
+        return ([], st.st_ino, offset)
+    if st.st_size - offset > max_bytes:
+        return None
+    try:
+        resolved = compression.transcript_for_read(directory, read_only=True)
+    except OSError:
+        return None
+    if resolved is None:
+        return None
+    try:
+        with resolved.open("rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if fst.st_ino != st.st_ino or fst.st_size < offset:
+                return None
+            unread = fst.st_size - offset
+            if unread == 0:
+                return ([], fst.st_ino, offset)
+            if unread > max_bytes:
+                return None
+            if offset > 0:
+                # Verify ``offset`` sits cleanly on a JSONL line boundary. A
+                # stat captured mid-line would seek past the row's opening
+                # bytes and silently drop the completed row via JSON error.
+                handle.seek(offset - 1)
+                if handle.read(1) != b"\n":
+                    return None
+            handle.seek(offset)
+            chunk = handle.read(unread)
+    except OSError:
+        return None
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        # Only an incomplete trailing line has been flushed so far.
+        return ([], st.st_ino, offset)
+    complete = chunk[: last_nl + 1]
+    entries: list[TranscriptEntry] = []
+    for raw_line in complete.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            entry = TranscriptEntry.from_json(raw_line.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 — skip malformed tail lines individually
+            continue
+        if entry is not None:
+            entries.append(entry)
+    return (entries, st.st_ino, offset + len(complete))
+
+
+def read_appended_messages_since(
+    directory: Path,
+    *,
+    expected_ino: int | None,
+    offset: int,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[list[AgentMessage], int, int] | None:
+    """Rehydrate replayable message rows appended past ``offset`` (bounded)."""
+    result = read_appended_entries_since(
+        directory, expected_ino=expected_ino, offset=offset, max_bytes=max_bytes
+    )
+    if result is None:
+        return None
+    entries, ino, new_offset = result
+    messages: list[AgentMessage] = []
+    for entry in entries:
+        if entry.type != ENTRY_MESSAGE:
+            continue
+        msg = _entry_to_message(entry)
+        if msg is not None:
+            messages.append(msg)
+    return (messages, ino, new_offset)
+
+
 class _PrefixSink:
     """Everything the runtime still needs from rows it does NOT keep resident.
 
@@ -737,9 +1101,11 @@ class _PrefixSink:
         #: prefix. Kept as a compact array rather than ``TranscriptEntry`` rows
         #: so the boot footprint stays the index's, not the journal's.
         self.ts = array("d")
-        self.positions: dict[str, int] = {}
+        self._positions: dict[str, int] | None = None
+        self._entry_ids_set: set[str] | None = None
         self.compactions: list[TranscriptEntry] = []
-        self.residue: list[TranscriptEntry] = []
+        self._residue_cache: list[TranscriptEntry] | None = []
+        self._residue_zlib: bytes | None = None
         #: Prefix-row index of each ``residue`` row, so ``recent_entries`` can
         #: keep its "newest N rows of the journal" window exact.
         self.residue_index: list[int] = []
@@ -755,17 +1121,119 @@ class _PrefixSink:
         self.identity: tuple[int, int] = (0, 0)
         self.skip_bytes = 0
         self.residue_bytes = 0
+        self.first_context_tokens = 0
+        self.admitted_command_ids: set[str] = set()
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
 
         self._sources = (entry_is_taint_source, entry_is_community_source)
 
+    @property
+    def positions(self) -> dict[str, int]:
+        """Lazy id -> last prefix index mapping (avoids 191k-entry dict build on boot)."""
+        pos = self._positions
+        if pos is None:
+            pos = {row_id: idx for idx, row_id in enumerate(self.ids)}
+            self._positions = pos
+        return pos
+
+    @positions.setter
+    def positions(self, value: dict[str, int]) -> None:
+        self._positions = value
+
+    @property
+    def entry_ids_set(self) -> set[str]:
+        """Lazy set of all prefix row ids for constant-time ``has_entry`` lookups."""
+        cached = self._entry_ids_set
+        if cached is None:
+            cached = set(self.ids)
+            self._entry_ids_set = cached
+        return cached
+
+    @property
+    def residue(self) -> list[TranscriptEntry]:
+        """Ordered projection rows; decoded lazily when restored from prefix cache."""
+        cached = self._residue_cache
+        if cached is None:
+            from local_operator.session import prefix_cache
+
+            cached = prefix_cache.decode_residue_entries(
+                self._residue_zlib or b"",
+                lambda eid, ts_val, etype, payload: TranscriptEntry(
+                    id=eid, ts=ts_val, type=etype, payload=payload
+                ),
+            )
+            self._residue_cache = cached
+            self._residue_zlib = None
+        return cached
+
+    @residue.setter
+    def residue(self, value: list[TranscriptEntry]) -> None:
+        self._residue_cache = value
+        self._residue_zlib = None
+
+    @classmethod
+    def from_loaded(cls, loaded: Any) -> "_PrefixSink":
+        """Reconstruct a ``_PrefixSink`` from a validated ``prefix_cache.LoadedPrefix``."""
+        sink = cls.__new__(cls)
+        sink.offsets = loaded.offsets
+        sink.lengths = loaded.lengths
+        sink.ts = loaded.ts
+        sink.ids = loaded.ids
+        sink._positions = None
+        sink._entry_ids_set = None
+        sink.compactions = [
+            TranscriptEntry(id=item[0], ts=float(item[1]), type=item[2], payload=item[3])
+            for item in loaded.compactions
+        ]
+        sink._residue_cache = None
+        sink._residue_zlib = loaded.residue_zlib
+        sink.residue_index = loaded.residue_index
+        sink.injection_ids = loaded.injection_ids
+        sink.has_message = loaded.has_message
+        sink.has_assistant = loaded.has_assistant
+        sink.has_non_bookkeeping = loaded.has_non_bookkeeping
+        sink.has_channel_activity = loaded.has_channel_activity
+        sink.latest_by_type = {
+            k: TranscriptEntry(id=v[0], ts=float(v[1]), type=v[2], payload=v[3])
+            for k, v in loaded.latest_by_type.items()
+        }
+        sink.latest_custom_entries = {
+            k: TranscriptEntry(id=v[0], ts=float(v[1]), type=v[2], payload=v[3])
+            for k, v in loaded.latest_custom_entries.items()
+        }
+        lu = loaded.latest_user
+        sink.latest_user = (
+            TranscriptEntry(id=lu[0], ts=float(lu[1]), type=lu[2], payload=lu[3])
+            if lu is not None
+            else None
+        )
+        sink.prefix_end = loaded.prefix_end
+        sink.identity = loaded.identity
+        sink.skip_bytes = loaded.skip_bytes
+        sink.residue_bytes = loaded.residue_bytes
+        sink.first_context_tokens = loaded.first_context_tokens
+        sink.admitted_command_ids = loaded.admitted_command_ids
+        from local_operator.community.taint import entry_is_community_source
+        from local_operator.harness.bridge_egress import entry_is_taint_source
+
+        sink._sources = (entry_is_taint_source, entry_is_community_source)
+        return sink
+
     def observe(self, entry: TranscriptEntry, offset: int, length: int) -> None:
-        self.positions[entry.id] = len(self.ids)
+        idx = len(self.ids)
+        if self._positions is not None:
+            self._positions[entry.id] = idx
+        if self._entry_ids_set is not None:
+            self._entry_ids_set.add(entry.id)
         self.ids.append(entry.id)
         self.ts.append(float(entry.ts))
         self.offsets.append(offset)
         self.lengths.append(length)
+        if self.first_context_tokens == 0:
+            ctx = _first_positive_context_tokens(entry)
+            if ctx > 0:
+                self.first_context_tokens = ctx
         payload = entry.payload or {}
         custom_type = payload.get("custom_type")
         if entry.type == ENTRY_MESSAGE:
@@ -778,6 +1246,7 @@ class _PrefixSink:
             self.has_non_bookkeeping = True
             if not custom_type:
                 self.has_channel_activity = True
+        residue = self.residue
         if entry.type == ENTRY_COMPACTION:
             first_kept = payload.get("first_kept_entry_id")
             stub = TranscriptEntry(
@@ -789,8 +1258,8 @@ class _PrefixSink:
             self.compactions.append(stub)
             # Also in the residue: the economic gate's backward walk reads the
             # POSITION of each marker between usage rows (its yield window).
-            self.residue.append(stub)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(stub)
+            self.residue_index.append(idx)
             return
         if (
             entry.type == ENTRY_PRUNE
@@ -800,14 +1269,153 @@ class _PrefixSink:
             and (entry.type == ENTRY_CUSTOM or payload.get("kind") == CUSTOM_KIND_CUSTOM)
             or any(source(entry.type, payload) for source in self._sources)
         ):
-            self.residue.append(entry)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(entry)
+            self.residue_index.append(idx)
             self.residue_bytes += length
             return
         skeleton = _skeleton(entry)
         if skeleton is not None:
-            self.residue.append(skeleton)
-            self.residue_index.append(len(self.ids) - 1)
+            residue.append(skeleton)
+            self.residue_index.append(idx)
+
+    def drop_superseded_slots(self, dropped_indices: set[int]) -> None:
+        """Compact out the handful of superseded collapsible custom rows in-place."""
+        if not dropped_indices:
+            return
+        from array import array
+
+        new_offsets = array("Q")
+        new_lengths = array("Q")
+        new_ts = array("d")
+        new_ids: list[str] = []
+        remap: dict[int, int] = {}
+        residue_set = set(self.residue_index)
+        for old_idx in range(len(self.ids)):
+            if old_idx in dropped_indices:
+                continue
+            new_idx = len(new_ids)
+            if old_idx in residue_set:
+                remap[old_idx] = new_idx
+            new_offsets.append(self.offsets[old_idx])
+            new_lengths.append(self.lengths[old_idx])
+            new_ts.append(self.ts[old_idx])
+            new_ids.append(self.ids[old_idx])
+        old_residue = self.residue
+        new_residue: list[TranscriptEntry] = []
+        new_residue_index: list[int] = []
+        for entry, old_idx in zip(old_residue, self.residue_index):
+            if old_idx in dropped_indices:
+                continue
+            new_residue.append(entry)
+            new_residue_index.append(remap[old_idx])
+        self.offsets = new_offsets
+        self.lengths = new_lengths
+        self.ts = new_ts
+        self.ids = new_ids
+        self._residue_cache = new_residue
+        self._residue_zlib = None
+        self.residue_index = new_residue_index
+        self._positions = None
+        self._entry_ids_set = None
+
+
+def _entry_from_raw_bytes(
+    raw_line: bytes, *, warn_malformed: bool = True
+) -> "TranscriptEntry | None":
+    """Parse one UTF-8 JSONL bytes line into ``TranscriptEntry`` without re-encoding.
+
+    Propagates ``UnicodeDecodeError`` so byte-corrupt journals fail identically
+    to text-mode loading.
+    """
+    try:
+        raw = json.loads(raw_line)
+    except UnicodeDecodeError:
+        raise
+    except (json.JSONDecodeError, ValueError):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+    if not isinstance(raw, dict):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+    try:
+        return TranscriptEntry(
+            id=str(raw["id"]),
+            ts=float(raw.get("ts", 0.0)),
+            type=str(raw["type"]),
+            payload=dict(raw.get("payload", {})),
+            inline_ui_source_version=_parse_inline_ui_version(raw.get("inline_ui_source_version")),
+            inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
+        )
+    except (KeyError, TypeError, ValueError):
+        if warn_malformed:
+            logger.warning(
+                "dropping malformed transcript line: %.120s",
+                raw_line.decode("utf-8", errors="replace"),
+            )
+        return None
+
+
+def _find_newest_compaction_binary(
+    handle: BinaryIO, file_size: int
+) -> tuple[int, str | None] | None:
+    """Seek backward in 256 KiB binary chunks to find the newest compaction row."""
+    if file_size <= 0:
+        return None
+    pos = file_size
+    scanned = 0
+    carry = b""
+    while pos > 0 and scanned < _BACKWARD_COMPACTION_MAX_SCAN_BYTES:
+        step = min(pos, _BACKWARD_COMPACTION_CHUNK_BYTES)
+        pos -= step
+        scanned += step
+        handle.seek(pos)
+        chunk = handle.read(step)
+        if not chunk:
+            break
+        buf = chunk + carry
+        # Split on LF; the leading slice before the first LF may be partial unless pos == 0.
+        lines = buf.splitlines(keepends=True)
+        if pos > 0 and lines:
+            carry = lines[0]
+            candidates = lines[1:]
+            base_off = pos + len(carry)
+        else:
+            carry = b""
+            candidates = lines
+            base_off = pos
+        if not candidates:
+            continue
+        # Compute exact start offsets forward, then scan backward for newest compaction.
+        offsets: list[int] = []
+        cursor = base_off
+        for ln in candidates:
+            offsets.append(cursor)
+            cursor += len(ln)
+        for idx in range(len(candidates) - 1, -1, -1):
+            ln = candidates[idx]
+            if b'"compaction"' not in ln:
+                continue
+            try:
+                raw = json.loads(ln)
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if (
+                isinstance(raw, dict)
+                and "id" in raw
+                and raw.get("type") == ENTRY_COMPACTION
+                and isinstance(raw.get("payload"), dict)
+            ):
+                first_kept = raw["payload"].get("first_kept_entry_id")
+                return offsets[idx], (str(first_kept) if first_kept is not None else None)
+    return None
 
 
 def _superseded_collapsible_lines(
@@ -923,9 +1531,13 @@ class TranscriptEntry:
         return json.dumps(row, separators=(",", ":"))
 
     @staticmethod
-    def from_json(line: str) -> "TranscriptEntry | None":
+    def from_json(line: str, *, warn_malformed: bool = True) -> "TranscriptEntry | None":
         """Parse one line; malformed lines are dropped individually (a corrupt
-        row must never destroy the whole replay)."""
+        row must never destroy the whole replay).
+
+        Speculative readers may inspect rows replay would never reach. They
+        suppress the payload-bearing warning without changing replay's parser.
+        """
         try:
             raw = json.loads(line)
             return TranscriptEntry(
@@ -939,7 +1551,8 @@ class TranscriptEntry:
                 inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
             )
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            logger.warning("dropping malformed transcript line: %.120s", line)
+            if warn_malformed:
+                logger.warning("dropping malformed transcript line: %.120s", line)
             return None
 
 
@@ -1046,6 +1659,7 @@ def encode_message_payload(
     _stamp_audio_discriminants(message, payload)
     _stamp_document_discriminants(message, payload)
     _stamp_cache_diagnostics_id(message, payload)
+    _stamp_prestaged_image_refs(message, payload, attachments)
     _externalize_attachments(payload, attachments)
     for call in payload.get("tool_calls") or ():
         raw = call.get("raw_arguments")
@@ -1191,6 +1805,35 @@ def _stamp_document_discriminants(
             encoded["type"] = block.type
 
 
+def _stamp_prestaged_image_refs(
+    message: Message | CustomMessage,
+    payload: dict[str, Any],
+    attachments: AttachmentStore | None,
+) -> None:
+    """Write pre-staged ``ImageContent.digest`` directly under ``attachment``.
+
+    Avoids base64 decode, SHA-256 re-hash, and duplicate blob write when an
+    image was already staged in ``AttachmentStore`` via ``POST /v1/desktop/attachments``
+    (or resolved earlier from the same store).
+    """
+    if attachments is None:
+        return
+    content = payload.get("content")
+    source = getattr(message, "content", None)
+    if not isinstance(content, list) or not isinstance(source, list):
+        return
+    for block, encoded in zip(source, content):
+        if not isinstance(block, ImageContent) or not isinstance(encoded, dict):
+            continue
+        digest = getattr(block, "digest", None)
+        if not isinstance(digest, str) or not digest:
+            continue
+        if attachments.has(digest):
+            encoded.pop("data", None)
+            encoded[ATTACHMENT_KEY] = digest
+            encoded["mime_type"] = block.mime_type
+
+
 def _externalize_attachments(payload: dict[str, Any], attachments: AttachmentStore | None) -> None:
     """Move inline base64 image payloads out of ``payload`` into the store.
 
@@ -1333,6 +1976,12 @@ def _resolve_attachments(payload: dict[str, Any], attachments: AttachmentStore) 
         data, mime_type = resolved
         block["data"] = data
         block["mime_type"] = mime_type
+        if block.get("type") in (None, "image"):
+            block["digest"] = digest
+            try:
+                block["byte_len"] = attachments.size_for(digest)
+            except OSError:
+                pass
 
 
 #: Below this many base64 characters an image stays inline. The reference
@@ -1369,6 +2018,11 @@ class TranscriptPage:
     #: only if its inode/size/mtime did not change during the read. A raced page
     #: remains a legacy read but cannot borrow authority from a newer index.
     source_signature: tuple[int, int, float] | None = field(default=None, compare=False)
+    #: The descriptor can belong to a materialized archive, whose inode is not
+    #: the canonical plain journal's. Keep that distinction even on a raced read.
+    source_is_plain: bool | None = field(default=None, compare=False)
+    #: The compressed source of the descriptor, not the cache file's identity.
+    archive_generation: compression.ArchiveGeneration | None = field(default=None, compare=False)
 
 
 def _page_source_signature(st: os.stat_result) -> tuple[int, int, float]:
@@ -1752,8 +2406,95 @@ def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int 
     return None
 
 
+@contextmanager
+def _verify_page_source(
+    handle: BinaryIO, expected_source: tuple[int, int, int, int, int] | None
+) -> Iterator[None]:
+    if expected_source is None:
+        yield
+        return
+    from local_operator.session.tail_anchor import source_stamp
+
+    # A path stat cannot prove that the descriptor behind a page (including
+    # a cursor miss) saw the generation that licensed prunes and ranges.
+    def check() -> None:
+        if source_stamp(os.fstat(handle.fileno())) != expected_source:
+            raise OSError("journal source changed while reading page")
+
+    check()
+    try:
+        yield
+    finally:
+        check()
+
+
+def _transcript_page_entry(raw: bytes, *, strict: bool) -> TranscriptEntry | None:
+    if not strict:
+        return TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+    entry = TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)
+    if entry is None:
+        raise OSError("journal page contains a malformed row")
+    return entry
+
+
+#: Maximum line length the cursor-offset hint verifier will read before
+#: declining to the full byte-search locator. Matches `_CUSTOM_NEEDLE_LOOKBACK_BYTES`.
+_MAX_CURSOR_HINT_LINE_BYTES = 4 << 20
+
+
+def _verify_cursor_offset_hint(
+    handle: BinaryIO,
+    end_of_file: int,
+    cursor_id: str,
+    offset_hint: int | None,
+) -> int | None:
+    """Verify a caller-supplied ``byte_start`` hint for ``cursor_id`` in O(1).
+
+    Returns the row's END byte offset (just past its terminating newline,
+    matching :func:`_locate_cursor_row`) iff ``offset_hint`` sits on a line
+    boundary and the row at that offset parses to ``entry.id == cursor_id``.
+    Any mismatch, stale offset, or oversized line returns ``None`` so the
+    caller silently falls back to :func:`_locate_cursor_row`.
+    """
+    if (
+        offset_hint is None
+        or type(offset_hint) is not int
+        or offset_hint < 0
+        or offset_hint >= end_of_file
+    ):
+        return None
+    try:
+        if offset_hint > 0:
+            handle.seek(offset_hint - 1)
+            if handle.read(1) != b"\n":
+                return None
+        else:
+            handle.seek(0)
+        raw = handle.readline(_MAX_CURSOR_HINT_LINE_BYTES + 1)
+        if not raw or len(raw) > _MAX_CURSOR_HINT_LINE_BYTES or not raw.endswith(b"\n"):
+            return None
+        line_end = offset_hint + len(raw)
+        if line_end > end_of_file:
+            return None
+        entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        if entry is None or entry.id != cursor_id:
+            return None
+        return line_end
+    except OSError:
+        return None
+
+
 def _read_around_page(
-    path: Path, around_id: str, *, before: int | None, after: int | None, limit: int
+    path: Path,
+    around_id: str,
+    *,
+    before: int | None,
+    after: int | None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -1790,11 +2531,20 @@ def _read_around_page(
         before = limit // 2
     if after is None:
         after = max(0, limit - before - 1)
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = _locate_cursor_row(handle, end_of_file, around_id)
+        # An exact-source range has already supplied the row end. A caller's
+        # hint is only a byte start and must be verified on this open handle.
+        located_end = anchor_end
+        if located_end is None:
+            located_end = _verify_cursor_offset_hint(
+                handle, end_of_file, around_id, cursor_offset_hint
+            )
+        if located_end is None:
+            located_end = _locate_cursor_row(handle, end_of_file, around_id)
         anchor: TranscriptEntry | None = None
         anchor_bytes: bytes | None = None
         older: list[TranscriptEntry] = []
@@ -1804,7 +2554,7 @@ def _read_around_page(
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if anchor is None:
@@ -1839,22 +2589,44 @@ def _read_around_page(
                 return TranscriptPage((), False, True)
         newer: list[TranscriptEntry] = []
         has_newer = False
-        for raw in _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file):
+        forward = (
+            _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file)
+            if after or not strict
+            else ()
+        )
+        for raw in forward:
             if not raw.strip():
                 continue
-            entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+            entry = _transcript_page_entry(raw, strict=strict)
             if entry is None:
                 continue
             newer.append(entry)
             if len(newer) > after:
                 has_newer = True
                 break
+        if strict and not after:
+            has_newer = located_end < end_of_file
         page = tuple(reversed(older[:before])) + (anchor,) + tuple(newer[:after])
-        verified = source if _page_source_signature(os.fstat(handle.fileno())) == source else None
-        return TranscriptPage(page, has_older, False, has_newer, source_signature=verified)
+        end_stat = os.fstat(handle.fileno())
+        verified = source if _page_source_signature(end_stat) == source else None
+        return TranscriptPage(
+            page,
+            has_older,
+            False,
+            has_newer,
+            source_signature=verified,
+            archive_generation=(
+                archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
+            ),
+        )
 
 
-def _resolved_transcript_path(directory: str | Path, *, read_only: bool = False) -> Path | None:
+def _resolved_transcript_path(
+    directory: str | Path,
+    *,
+    read_only: bool = False,
+    archive_proof: list[compression.ArchiveReadProof] | None = None,
+) -> Path | None:
     """The path a READER may open for ``directory``, or ``None`` when there is none.
 
     THE read-side resolver for this module: a plain transcript is returned
@@ -1868,7 +2640,9 @@ def _resolved_transcript_path(directory: str | Path, *, read_only: bool = False)
     ``read_only`` is ``transcript_for_read``'s: no in-place restore, the cache
     copy or the typed error (see there).
     """
-    return compression.transcript_for_read(Path(directory), read_only=read_only)
+    return compression.transcript_for_read(
+        Path(directory), read_only=read_only, archive_proof=archive_proof
+    )
 
 
 def read_transcript_page(
@@ -1880,6 +2654,8 @@ def read_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    cursor_offset_hint: int | None = None,
+    read_only: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -1962,6 +2738,11 @@ def read_transcript_page(
     own walk means an anchor that exists only under a row layout the needle
     cannot name is still served (see :func:`_read_around_page`).
 
+    ``cursor_offset_hint`` is an optional byte start for the requested cursor.
+    It only skips the byte search when the row verifies on the open handle.
+    ``read_only`` allows a cached copy of a compressed journal but never
+    restores that journal in place just to serve a page.
+
     TWO DELIBERATE, NAMED DIFFERENCES from the forward reader, both about inputs
     that are already anomalous:
 
@@ -1980,14 +2761,62 @@ def read_transcript_page(
       the two readers of the same file no longer disagree about a damaged row.
     """
     validate_page_request(before_id, through_id, around_id, before, after, limit)
-    path = _resolved_transcript_path(directory)
+    archive_proof: list[compression.ArchiveReadProof] = []
+    path = _resolved_transcript_path(directory, read_only=read_only, archive_proof=archive_proof)
     if path is None:
         # Same answer the plain-only reader gave for an absent file: the
         # callers distinguish "no journal" with FileNotFoundError, and a
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
+    page = _read_resolved_transcript_page(
+        path,
+        before_id=before_id,
+        through_id=through_id,
+        around_id=around_id,
+        before=before,
+        after=after,
+        limit=limit,
+        cursor_offset_hint=cursor_offset_hint,
+        archive_proof=archive_proof[0] if archive_proof else None,
+        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
+    )
+    if before_id is not None and page.reconciled:
+        # Legacy fallback asks for the current tail, which can now belong to a
+        # different source generation. Resolve it again and keep its receipt.
+        return replace(
+            read_transcript_page(directory, limit=limit, read_only=read_only), reconciled=True
+        )
+    return page
+
+
+def _read_resolved_transcript_page(
+    path: Path,
+    *,
+    before_id: str | None = None,
+    through_id: str | None = None,
+    around_id: str | None = None,
+    before: int | None = None,
+    after: int | None = None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
+) -> TranscriptPage:
+    """Read one resolved path; an expected source also requires strict parsing."""
     if around_id is not None:
-        return _read_around_page(path, around_id, before=before, after=after, limit=limit)
+        return _read_around_page(
+            path,
+            around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
+            anchor_end=anchor_end,
+            expected_source=expected_source,
+            archive_proof=archive_proof,
+        )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
     # without reading further back, and dropped when the page is assembled.
@@ -1998,25 +2827,25 @@ def read_transcript_page(
     # row is kept the moment it matches; ``before_id`` is exclusive, so its row
     # only ends the skip.
     skipping = before_id is not None or through_id is not None
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
         cursor_id = through_id if through_id is not None else before_id
         if cursor_id is not None:
-            # THE CURSOR FIRST, in bytes, so the walk below starts next to it
-            # instead of next to EOF. A ``None`` here is not "not found": it
-            # means neither byte search could vouch for a row, and the walk then
-            # runs from EOF exactly as it always did — the only path that can
-            # answer whether the cursor exists at all.
-            located = _locate_cursor_row(handle, end_of_file, cursor_id)
+            # Verify any index-supplied byte_start hint in O(1) first; on ANY
+            # mismatch silently fall back to the stateless byte-search locator.
+            located = _verify_cursor_offset_hint(handle, end_of_file, cursor_id, cursor_offset_hint)
+            if located is None:
+                located = _locate_cursor_row(handle, end_of_file, cursor_id)
             if located is not None:
                 end_of_file = located
         for _chunk_start, lines in _iter_complete_lines_backward(handle, end_of_file):
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if entry.id == before_id:
@@ -2034,16 +2863,21 @@ def read_transcript_page(
                     break
             if len(retained) > limit:
                 break
-        verified = source if _page_source_signature(os.fstat(handle.fileno())) == source else None
-    if through_id is not None and not found:
-        return TranscriptPage((), False, True)
-    if before_id is not None and not found:
-        tail = read_transcript_page(directory, limit=limit)
-        return TranscriptPage(
-            tail.entries, tail.has_more, True, source_signature=tail.source_signature
+        end_stat = os.fstat(handle.fileno())
+        verified = source if _page_source_signature(end_stat) == source else None
+        archive_generation = (
+            archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
         )
+    if not found:
+        return TranscriptPage((), False, True)
     rows = tuple(reversed(retained[:limit]))
-    return TranscriptPage(entries=rows, has_more=len(retained) > limit, source_signature=verified)
+    return TranscriptPage(
+        entries=rows,
+        has_more=len(retained) > limit,
+        source_signature=verified,
+        source_is_plain=source_is_plain,
+        archive_generation=archive_generation,
+    )
 
 
 #: How far back from a needle hit the reader will look for that row's opening
@@ -2541,6 +3375,16 @@ class ReplaySuffix:
     #: the bytes above this boundary (``replay_cache.build_cold_tail_metadata``).
     absence_covered_end: int = 0
     absence_needles: tuple[bytes, ...] = ()
+    #: Recovery is a met checkpoint, not a certificate of its absence.
+    recovered_checkpoint: bool = False
+    #: :func:`read_cold_tail` only: chronological ``custom`` payloads sufficient
+    #: to run ``model_selection.selection_from_payloads`` without a second scan
+    #: of the journal when ``tail-anchor.v1.json`` is absent. Populated ONLY
+    #: when the backward tail walk either settled on a valid ``version == 2``
+    #: ``selected_model`` row (in which case no older row can alter the answer)
+    #: OR reached BOF (``low == 0``). ``None`` means selection was not proven
+    #: by the tail walk and the caller must fall back to ``read_selection_reading``.
+    selection_payloads: tuple[dict[str, Any], ...] | None = None
 
 
 #: Ceiling on the bytes BELOW the bounded tail that :func:`read_cold_tail` will
@@ -2665,14 +3509,156 @@ def custom_type_proven_absent(
         return False
 
 
+def _cold_witness(handle: BinaryIO) -> tuple[int, int, int, int]:
+    stat = os.fstat(handle.fileno())
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+_COLD_CHECKPOINT_SEARCH_BLOCK_BYTES = 64 << 10
+
+
+def _rfind_checkpoint_spelling(window: bytes, needle: bytes, start: int, stop: int) -> int:
+    """Exact newest spelling, with forward substring search for the miss-heavy gaps."""
+    # CPython's forward bytes.find skips through long misses faster than
+    # bytes.rfind. Visit blocks newest-first, using reverse substring search
+    # only in the block known to contain a hit. The needle-width overlap
+    # catches split matches; indices avoid copying any of the journal bytes.
+    width = max(_COLD_CHECKPOINT_SEARCH_BLOCK_BYTES, 2 * len(needle))
+    while stop - start >= len(needle):
+        block_start = max(start, stop - width)
+        first = window.find(needle, block_start, stop)
+        if first >= 0:
+            return window.rfind(needle, first, stop)
+        if block_start == start:
+            break
+        stop = block_start + len(needle) - 1
+    return -1
+
+
+def _recover_cold_checkpoint(
+    handle: BinaryIO,
+    *,
+    low: int,
+    max_bytes: int,
+    name: str,
+    needles: tuple[bytes, ...],
+    spend: dict[str, Any] | None,
+    stats: dict[str, Any] | None,
+) -> tuple[int | None, tuple[dict[str, Any], int, int] | None]:
+    """The newest complete-row needle's file offset, plus recovery if rows prove it.
+
+    One byte window sees both writer spellings without per-chunk overlap or a
+    second read. As in the bounded tail walker, discard the fragment at a
+    non-BOF floor: it might be the end of an arbitrarily large older row.
+    """
+    started = time.monotonic() if stats is not None else 0.0
+    read = rows = candidates = 0
+    outcome = "unreadable"
+    try:
+        floor = max(0, low - max_bytes)
+        handle.seek(floor)
+        window = handle.read(low - floor)
+        read = len(window)
+        if read != low - floor or not window.endswith(b"\n"):
+            return None, None
+        # The trailing newline above guarantees a delimiter even if the
+        # entire window is the trailing fragment of a single oversized row.
+        complete = window.find(b"\n") + 1 if floor else 0
+        hits = [_rfind_checkpoint_spelling(window, needle, complete, read) for needle in needles]
+        newest = max(hits, default=-1)
+        if newest < 0:
+            outcome = "no_spelling"
+            return None, None
+
+        # A reused absence witness covers a prefix. Only the newest hit can
+        # rule out absence in the remaining suffix; use its absolute BYTE
+        # position, not the candidate's row start or a window-relative index.
+        hit_offset = floor + newest
+        if spend is not None and SessionSpend.from_details(spend) is None:
+            outcome = "invalid_spend"
+            return hit_offset, None
+
+        def parse(raw: bytes) -> TranscriptEntry:
+            nonlocal rows
+            rows += 1
+            entry = TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)
+            if entry is None or not isinstance(entry.payload.get("provider_payload") or {}, dict):
+                raise ValueError  # Decline, including on rows eager may never reach.
+            return entry
+
+        def is_checkpoint(entry: TranscriptEntry) -> bool:
+            return entry.type == ENTRY_CUSTOM and entry.payload.get("custom_type") == name
+
+        # A spelling inside another row (e.g. nested details) buys no order
+        # walk. Check whole candidate rows newest-first and consume every hit
+        # on that line together. Keep each needle's position so a sparse or
+        # absent spelling doesn't rescan the same prefix for every candidate.
+        rejected: set[int] = set()
+        hit = newest
+        try:
+            while hit >= 0:
+                left = max(complete, window.rfind(b"\n", complete, hit) + 1)
+                right = window.index(b"\n", hit)
+                candidates += 1
+                candidate = parse(window[left:right])
+                if is_checkpoint(candidate):
+                    break
+                rejected.add(left)
+                for index, needle in enumerate(needles):
+                    if hits[index] >= left:
+                        hits[index] = _rfind_checkpoint_spelling(window, needle, complete, left)
+                hit = max(hits)
+            else:
+                outcome = "not_checkpoint"
+                return hit_offset, None
+
+            # Eager's ordinal counts every newer parsed row, including shrinks.
+            # Don't seed from this walk, and don't decode known non-matches or
+            # the candidate twice. An alternate writer can hide a newer actual
+            # checkpoint in the gap without either byte spelling: still let
+            # that row win, just as eager does.
+            order = 1
+            pos = read - 1
+            while pos > right:
+                start = window.rfind(b"\n", left, pos) + 1
+                if start not in rejected:
+                    raw = window[start:pos]
+                    if not raw.strip():
+                        pos = start - 1
+                        continue
+                    entry = parse(raw)
+                    if is_checkpoint(entry):
+                        candidate = entry
+                        break
+                order += 1
+                pos = start - 1
+            details = dict(candidate.payload.get("details", {}))
+        except (UnicodeError, TypeError, ValueError, OverflowError, RecursionError):
+            # Damage could affect the ordinal (eager replaces bad UTF-8 and
+            # skips malformed JSON). Leave the canonical facts to that reader.
+            outcome = "malformed"
+            return hit_offset, None
+        outcome = "matched"
+        return hit_offset, (details, order, read)
+    finally:
+        if stats is not None:
+            stats["lookup_bytes"] = read
+            stats["lookup_rows"] = rows  # Actual continuation decode attempts, not the ordinal.
+            stats["lookup_candidates"] = candidates
+            stats["lookup_ms"] = round((time.monotonic() - started) * 1000, 3)
+            stats["lookup_outcome"] = outcome
+
+
 def read_cold_tail(
     directory: str | Path,
     *,
     checkpoint_types: tuple[str, ...],
     max_bytes: int = 4 * 1024 * 1024,
-    max_rows: int = 256,
+    max_rows: int = 1024,
     max_scan_bytes: int = ABSENCE_SCAN_MAX_BYTES,
     known_absent: tuple[int, frozenset[bytes]] | None = None,
+    desktop_source: tuple[int, int, int, int] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> ReplaySuffix | None:
     """Prove first-frame facts from a bounded plain-journal suffix, or decline.
 
@@ -2681,7 +3667,9 @@ def read_cold_tail(
     type, plus the usage seed) is either MET in the newest 4 MiB / 256 rows,
     or PROVEN ABSENT from every byte below them. Damaged or incomplete lines,
     archives and a shrink row met before a usage receipt keep the exact eager
-    path. A bound alone is never taken as proof of absence.
+    path. A bound alone is never taken as proof of absence. The exact desktop
+    open may additionally meet its required checkpoint in one preceding
+    tail-sized window, without widening the seed or opportunistic spend facts.
 
     WHY the absence proof (L7 design R1): legacy journals carry no checkpoint
     and no spend row at all. Requiring the tail to *meet* them sent every such
@@ -2786,11 +3774,22 @@ def read_cold_tail(
     from local_operator.session.compression import transcript_source
 
     # Lazy: usage_seed -> model_selection -> this module.
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+        _selection,
+    )
     from local_operator.session.usage_seed import parse_usage
+
+    # Only fixed reasons, never row content or exception strings, go to the
+    # caller's opt-in trace.
+    def decline(reason: str) -> None:
+        if stats is not None:
+            stats["decline_reason"] = reason
 
     path, codec = transcript_source(Path(directory))
     if codec is not None:
-        return None
+        return decline("archive")
     spellings = {name: _custom_type_spellings(name) for name in checkpoint_types}
     checkpoints: dict[str, dict[str, Any]] = {}
     order: dict[str, int] = {}
@@ -2799,6 +3798,12 @@ def read_cold_tail(
     # A receipt that VALIDATES. Only that one may stop the walk at a shrink,
     # because only a parseable reading is guaranteed to be eager's seed.
     have_seed = False
+    # Piggyback model-selection evidence onto the SAME single backward pass so
+    # ``build_cold_tail_metadata`` avoids a second scan of the journal when
+    # ``tail-anchor.v1.json`` is absent. Only trusted when a valid v2
+    # ``selected_model`` row was met OR the walk reached BOF (``low == 0``).
+    selection_seen_rev: list[dict[str, Any]] = []
+    selection_settled = False
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -2815,7 +3820,7 @@ def read_cold_tail(
                 # A complete JSON object without its terminating newline can
                 # still be an interrupted append. Let eager replay decide it.
                 if first and (not lines or lines[0] != b""):
-                    return None
+                    return decline("torn_tail")
                 for index, raw in enumerate(lines):
                     # The first chunk's leading b"" is the zero bytes after
                     # the final newline, not a row.
@@ -2828,10 +3833,10 @@ def read_cold_tail(
                         break
                     entry = TranscriptEntry.from_json(raw.decode("utf-8"))
                     if entry is None:
-                        return None
+                        return decline("malformed_tail")
                     provider = entry.payload.get("provider_payload") or {}
                     if not isinstance(provider, dict):
-                        return None
+                        return decline("malformed_tail")
                     # Conservatism, not the seed's boundary (see docstring):
                     # every shrink spelling usages_since_newest_shrink honours.
                     if (
@@ -2840,7 +3845,7 @@ def read_cold_tail(
                         or (entry.type == ENTRY_MESSAGE and provider.get("pruned"))
                     ):
                         if not have_seed:
-                            return None
+                            return decline("shrink_before_seed")
                         stopped = True
                         break
                     parsed.append(entry)
@@ -2850,6 +3855,27 @@ def read_cold_tail(
                         if name in checkpoint_types and name not in checkpoints:
                             checkpoints[name] = dict(entry.payload.get("details", {}))
                             order[name] = len(parsed)
+                        if not selection_settled and name in (
+                            SELECTED_MODEL_CUSTOM_TYPE,
+                            "frontend_state_checkpoint_v1",
+                        ):
+                            selection_seen_rev.append(entry.payload)
+                            if name == SELECTED_MODEL_CUSTOM_TYPE:
+                                details = entry.payload.get("details")
+                                if (
+                                    isinstance(details, dict)
+                                    and details.get("version") == SELECTION_VERSION
+                                    and _selection(
+                                        details.get("selector"),
+                                        details.get("effort"),
+                                        authoritative=True,
+                                        boot=details.get("boot"),
+                                        fast=details.get("fast"),
+                                        auth_route_default=details.get("auth_route_default"),
+                                    )
+                                    is not None
+                                ):
+                                    selection_settled = True
                     if entry.type == ENTRY_MESSAGE and isinstance(entry.payload.get("usage"), dict):
                         have_usage = True
                         if not have_seed and parse_usage(entry.payload["usage"]) is not None:
@@ -2873,6 +3899,11 @@ def read_cold_tail(
                             checkpoint_order=order,
                             bytes_read=end - start,
                             rows_read=len(parsed),
+                            selection_payloads=(
+                                tuple(reversed(selection_seen_rev))
+                                if (selection_settled or low == 0)
+                                else None
+                            ),
                         )
                 first = False
                 if stopped:
@@ -2881,32 +3912,86 @@ def read_cold_tail(
             # the walker ran out (byte bound, or BOF with ``low == 0``).
             bytes_read = end - low
             if low >= end:
-                return None
+                return decline("empty_tail")
             # What is still unproven. A usage receipt that the tail met but
             # could not parse is not proven absent: eager would look further
             # back for a parseable one. So this declines (design row 15).
             if have_usage and not have_seed:
-                return None
+                return decline("no_usable_seed")
             missing = [name for name in checkpoint_types if name not in checkpoints]
             needles: list[bytes] = []
             for name in missing:
                 spelling = spellings[name]
                 if spelling is None:
-                    return None
+                    return decline("unsupported_spelling")
                 needles.extend(spelling)
             if not have_usage:
                 needles.extend(_USAGE_SPELLINGS)
             longest = max(len(n) for n in needles)
             scan_end = min(end, low + longest - 1)
-            # The cap stays on the RANGE the proof covers, not on the bytes this
-            # call reads, so a prior proof never changes which journals decline.
-            if scan_end > max_scan_bytes:
-                return None
-            scan_start = 0
-            if known_absent is not None and set(needles) <= known_absent[1]:
-                scan_start = max(0, min(known_absent[0], scan_end) - (longest - 1))
-            if not _spellings_absent(handle, scan_start, scan_end, tuple(needles)):
-                return None
+
+            def absence_start(needed: list[bytes]) -> int:
+                if known_absent is not None and set(needed) <= known_absent[1]:
+                    return max(0, min(known_absent[0], scan_end) - (longest - 1))
+                return 0
+
+            scan_start = absence_start(needles)
+            recovery = None
+            name = checkpoint_types[0]
+            frontend_needles = spellings[name]
+            # Only the exact desktop caller supplies the witness. A seed met
+            # before any shrink lets this lookup cross shrinks for order without
+            # changing usage; spend must be valid in the tail or still pass its
+            # original absence proof, on the original range and cap. Don't
+            # pay for a lookup when the cap already rules that proof out.
+            if (
+                desktop_source is not None
+                and have_seed
+                and name in missing
+                and frontend_needles
+                and low
+                and (SESSION_SPEND_CUSTOM_TYPE in checkpoints or scan_end <= max_scan_bytes)
+            ):
+                hit, recovery = _recover_cold_checkpoint(
+                    handle,
+                    low=low,
+                    max_bytes=max_bytes,
+                    name=name,
+                    needles=frontend_needles,
+                    spend=checkpoints.get(SESSION_SPEND_CUSTOM_TYPE),
+                    stats=stats,
+                )
+                if recovery is not None:
+                    remaining = [needle for needle in needles if needle not in frontend_needles]
+                    if remaining:
+                        # The hit is not a reason to scan the whole prefix for
+                        # frontend needles first. Prove only the remaining fact.
+                        spend_start = absence_start(remaining)
+                        if scan_end > max_scan_bytes or not _spellings_absent(
+                            handle, spend_start, scan_end, tuple(remaining)
+                        ):
+                            return decline("spend_unproven")
+                    else:
+                        spend_start = scan_end
+                    if _cold_witness(handle) != desktop_source or end != desktop_source[1]:
+                        return decline("source_changed")
+                    checkpoints[name], extra_rows, lookup_bytes = recovery
+                    order[name] = len(parsed) + extra_rows
+                    bytes_read += lookup_bytes
+                    needles = remaining
+                    scan_start = spend_start
+                elif hit is not None and scan_start <= hit and scan_end <= max_scan_bytes:
+                    # This exact supported spelling is in the original scan's
+                    # range; that proof would decline too. If a prior proof
+                    # skips it, run the original path rather than guess.
+                    return decline("below_tail_presence")
+            if recovery is None:
+                # Unchanged legacy proof when the continuation has no hit or
+                # was not admitted. The cap bounds the proof RANGE, not I/O.
+                if scan_end > max_scan_bytes:
+                    return decline("absence_cap")
+                if not _spellings_absent(handle, scan_start, scan_end, tuple(needles)):
+                    return decline("below_tail_presence")
             return ReplaySuffix(
                 entries=tuple(reversed(parsed)),
                 through_present=True,
@@ -2917,11 +4002,17 @@ def read_cold_tail(
                 rows_read=len(parsed),
                 usage_proven_absent=not have_usage,
                 absence_scan_bytes=scan_end - scan_start,
-                absence_covered_end=low,
+                absence_covered_end=low if needles else 0,
                 absence_needles=tuple(needles),
+                recovered_checkpoint=recovery is not None,
+                selection_payloads=(
+                    tuple(reversed(selection_seen_rev))
+                    if (selection_settled or (low == 0 and not stopped))
+                    else None
+                ),
             )
     except (OSError, UnicodeError, TypeError, ValueError):
-        return None
+        return decline("read_error")
 
 
 def read_replay_suffix(
@@ -3142,9 +4233,17 @@ class Transcript:
         *,
         defer_materialise: bool = False,
         read_only: bool = False,
+        cwd: str | None = None,
     ) -> None:
         self.directory = Path(directory)
         self._read_only = read_only
+        # THE CREATOR'S WORKING DIRECTORY, recorded at birth beside the created-at
+        # sidecar (``creation.CWD_RECORD_NAME``). Only the session factory knows it
+        # (``build_session``'s ``effective_cwd``); every other constructor passes
+        # nothing and records nothing. Kept on the object because a deferred
+        # (speculative) transcript materialises its directory only at the first
+        # append, which is where the second birth write below runs.
+        self._birth_cwd = cwd
         # ``defer_materialise`` is what makes a speculative runtime leave
         # nothing behind: a viewer's first keystroke warms a runtime BEFORE
         # the user has committed to a message, and an abandoned draft must not
@@ -3234,6 +4333,11 @@ class Transcript:
             self._created_at = ensure_session_created_at(
                 self.directory, self._created_at if self._created_at is not None else time.time()
             )
+            # Write-once (``source="birth"``): an existing record is the creator's or
+            # a runtime's later one, and a reopen from another folder must not win.
+            # An idle exec/TUI session has no other durable cwd record, which is how
+            # a move left its worktree behind (``mobility._session_cwd_at``).
+            record_session_cwd(self.directory, self._birth_cwd, source="birth")
         self._lock = asyncio.Lock()
         self._entries: list[TranscriptEntry] = []
         # Paging tokens survive appends, but not a replay-changing mutation or
@@ -3274,10 +4378,23 @@ class Transcript:
         #: threshold) or failed. Priced into :meth:`reclaimable_bytes`, and
         #: reason enough for :meth:`compact_file` to run, which zeroes it.
         self._load_collapsed_bytes = 0
+        #: True when open-time dead bytes met the 20% ratio or 64 MiB threshold
+        #: (below the 50% emergency synchronous fold) so runtime can schedule an
+        #: idle post-boot ``compact_file()``.
+        self._needs_idle_compact = False
+        #: True when a warm prefix cache hit observed a newer compaction inside
+        #: the appended suffix so runtime can refresh the sidecar off-loop.
+        self._prefix_cache_stale = False
+        #: Cached first positive ``usage.context_tokens`` across the full journal
+        #: (O(1) replacement for ``all_usage_rows()`` during pre-turn sweeps).
+        self._first_context_tokens = 0
         #: The rows BEFORE the resident suffix, or ``None`` when every row is
         #: resident (no compaction, a lockless/read-only open, an unresolvable
         #: anchor). See :class:`_PrefixSink` and :meth:`entries`.
         self._prefix: _PrefixSink | None = None
+        #: Background daemon thread persisting ``<sid>.prefix.v1.bin`` on first
+        #: cold binary open; joined in :meth:`close` (never in ``__del__``).
+        self._prefix_save_thread: threading.Thread | None = None
         #: Id the row at the suffix cut must carry when the cut is the anchor
         #: rather than the compaction row itself (set by ``_suffix_cut``,
         #: checked in ``_load_rows``); ``None`` when there is nothing to check.
@@ -3336,22 +4453,45 @@ class Transcript:
             # writer keeps resident only the rows from the newest compaction's
             # anchor onward; older rows are parsed once here, reduced into
             # :class:`_PrefixSink` and dropped. See :meth:`_load_rows`.
-            with self.path.open(encoding="utf-8", newline="") as handle:
-                layout = _OpenLayout() if self._may_load_lazily() else None
-                skip = self._collapse_superseded_on_open(handle, layout)
-                cut = self._suffix_cut(layout, skip)
-                try:
-                    self._load_rows(handle, skip, cut)
-                except _AnchorMoved:
-                    # The anchor line did not parse to the anchor id (a torn or
-                    # duplicated row the head regex could not tell apart). Rows
-                    # already dropped cannot be un-dropped, so start over eagerly:
-                    # the eager list is always correct.
-                    self._reset_loaded_state()
-                    handle.seek(0)
-                    self._load_rows(handle, skip, None)
+            loaded_fast = False
+            if self._may_load_lazily():
+                loaded_fast = self._try_fast_binary_open()
+            if not loaded_fast:
+                with self.path.open(encoding="utf-8", newline="") as handle:
+                    layout = _OpenLayout() if self._may_load_lazily() else None
+                    skip = self._collapse_superseded_on_open(handle, layout)
+                    cut = self._suffix_cut(layout, skip)
+                    try:
+                        self._load_rows(handle, skip, cut)
+                    except _AnchorMoved:
+                        # The anchor line did not parse to the anchor id (a torn or
+                        # duplicated row the head regex could not tell apart). Rows
+                        # already dropped cannot be un-dropped, so start over eagerly:
+                        # the eager list is always correct.
+                        self._reset_loaded_state()
+                        handle.seek(0)
+                        self._load_rows(handle, skip, None)
+                if self._prefix is not None:
+                    self._save_prefix_cache_from_path()
 
     # -- lifetime -----------------------------------------------------------
+
+    def _join_prefix_save_thread(
+        self, timeout_s: float = 5.0, *, cache_path: Path | None = None
+    ) -> None:
+        """Join any deferred prefix sidecar write before close or sync rewrite."""
+        current = threading.current_thread()
+        thread = getattr(self, "_prefix_save_thread", None)
+        if thread is not None:
+            self._prefix_save_thread = None
+            if thread.is_alive() and thread is not current:
+                thread.join(timeout=timeout_s)
+        if cache_path is not None:
+            with _PREFIX_SAVE_LOCK:
+                pending = _PENDING_PREFIX_SAVES.get(cache_path)
+            if pending is not None and pending is not thread and pending is not current:
+                if pending.is_alive():
+                    pending.join(timeout=timeout_s)
 
     def close(self) -> None:
         """Release this instance's hold on the session's writer lock.
@@ -3365,6 +4505,7 @@ class Transcript:
         of two ``Transcript`` objects on the same directory keep the lock for
         the one that is still open.
         """
+        self._join_prefix_save_thread(timeout_s=5.0)
         self._release_writer_lock(finalising=False)
 
     def __del__(self) -> None:
@@ -3530,6 +4671,57 @@ class Transcript:
             build, preserve_mtime=preserve_mtime, _file_finish=finish if _file_captures else None
         )
 
+    async def append_batch(
+        self,
+        items: Sequence[
+            tuple[str, dict[str, Any]]
+            | tuple[str, dict[str, Any], str | None]
+            | Message
+            | CustomMessage
+        ],
+        *,
+        producer_command_id: str | None = None,
+        preserve_mtime: bool = False,
+    ) -> list[TranscriptEntry]:
+        """Durably commit mixed custom bookkeeping + message rows in ONE ``fsync``.
+
+        Preserves exact caller ordering (e.g. ``attention_started`` strictly
+        before the user message row) while cutting admission durability from 2
+        fsyncs to 1 and avoiding orphaned ``attention_started`` rows if user
+        message validation/encoding raises.
+        """
+        if not items:
+            return []
+        msg_count = sum(1 for item in items if isinstance(item, (Message, CustomMessage)))
+        if producer_command_id is not None and msg_count != 1:
+            raise ValueError("producer admission requires exactly one message")
+
+        def build() -> list[TranscriptEntry]:
+            now = time.time()
+            rows: list[TranscriptEntry] = []
+            for item in items:
+                if isinstance(item, (Message, CustomMessage)):
+                    kind = CUSTOM_KIND_MESSAGE if isinstance(item, Message) else CUSTOM_KIND_CUSTOM
+                    payload = {"kind": kind, **encode_message_payload(item, self._attachments)}
+                    if producer_command_id is not None:
+                        payload["producer_command_id"] = producer_command_id
+                    rows.append(_message_entry(item.id, now, ENTRY_MESSAGE, payload, item))
+                else:
+                    custom_type = item[0]
+                    details = item[1]
+                    entry_id = item[2] if len(item) == 3 else None
+                    rows.append(
+                        TranscriptEntry(
+                            entry_id or uuid.uuid4().hex,
+                            now,
+                            ENTRY_CUSTOM,
+                            {"custom_type": custom_type, "details": details},
+                        )
+                    )
+            return rows
+
+        return await self._commit(build, preserve_mtime=preserve_mtime)
+
     async def append_imported(
         self,
         entries: Sequence[TranscriptEntry],
@@ -3566,8 +4758,9 @@ class Transcript:
         ids = [entry.id for entry in incoming]
         if len(set(ids)) != len(ids):
             raise ValueError("imported batch contains duplicate entry ids")
-        known = self._entry_ids | set(ids)
-        existing = self._entry_ids.intersection(ids)
+        all_ids = self.entry_ids()
+        known = all_ids | set(ids)
+        existing = all_ids.intersection(ids)
         if existing:
             raise ValueError(f"imported entry ids already committed: {sorted(existing)[:3]}")
         for entry in incoming:
@@ -4157,7 +5350,9 @@ class Transcript:
         """
         written: os.stat_result | None = None
         previous: os.stat_result | None = None
+        append_base: os.stat_result | None = None
         appended_tail = ""
+        appended_bytes = 0
         # A VANISHED PLAIN FILE WITH AN ARCHIVE BESIDE IT IS NOT A MISSING
         # JOURNAL. The rebuild below writes this object's in-memory rows over the
         # plain name; when the file went away because a compression pass replaced
@@ -4194,15 +5389,20 @@ class Transcript:
                 )
                 try:
                     with self.path.open("a", encoding="utf-8") as handle:
+                        append_base = os.fstat(handle.fileno())
                         _keep_private(handle.fileno())
                         for entry in entries:
                             # Retain the LAST row's bytes: the selection ledger's
                             # boundary digest is otherwise a 2 MB backward read of
                             # a file this writer already holds in memory, per turn.
                             appended_tail = entry.to_json() + "\n"
+                            # to_json emits ASCII, so these character lengths
+                            # give the exact byte advance of the writer batch.
+                            appended_bytes += len(appended_tail)
                             handle.write(appended_tail)
                         handle.flush()
                         os.fsync(handle.fileno())
+                        self._restore_mtime(previous_mtime)
                         written = os.fstat(handle.fileno())
                 except FileNotFoundError:
                     rebuild = True
@@ -4222,8 +5422,6 @@ class Transcript:
                         pass
                     self._restore_mtime(previous_mtime)
                     raise
-                else:
-                    self._restore_mtime(previous_mtime)
         if rebuild and self._prefix is not None:
             # I4: the rebuild writes this object's RESIDENT rows, which under a
             # lazily dropped prefix are only the suffix. Publishing them would
@@ -4239,6 +5437,9 @@ class Transcript:
             self._created_at = ensure_session_created_at(
                 self.directory, self._created_at if self._created_at is not None else time.time()
             )
+            # The deferred transcript's birth: same write-once record as the
+            # constructor's (see there), now that the directory exists.
+            record_session_cwd(self.directory, self._birth_cwd, source="birth")
             try:
                 with self.path.open("w", encoding="utf-8") as handle:
                     _keep_private(handle.fileno())
@@ -4254,6 +5455,7 @@ class Transcript:
                     pass
                 raise
         assert written is not None
+        committed_source = written
         # Keep the writer descriptor's identity. Adopt a bookkeeping-restored
         # mtime only for that same inode/size, never a replacement file's stamp.
         try:
@@ -4264,13 +5466,28 @@ class Transcript:
             written = current
         # Shared by _append and append_imported, after journal fsync. A failed
         # sidecar write cannot reject committed rows; stale hints fail validation.
-        from local_operator.session.tail_anchor import update_selection_after_commit
+        from local_operator.session.tail_anchor import (
+            source_stamp,
+            update_selection_after_commit,
+        )
 
+        # The witness may reuse a prefix only for the descriptor that actually
+        # received this batch, and never when another append advanced its end.
+        previous_source = (
+            append_base
+            if not rebuild
+            and previous is not None
+            and append_base is not None
+            and source_stamp(previous) == source_stamp(append_base)
+            and append_base.st_size + appended_bytes == committed_source.st_size
+            else None
+        )
         update_selection_after_commit(
             self.directory,
-            previous_source=None if rebuild else previous,
+            previous_source=previous_source,
             appended_end=None if rebuild else written.st_size,
             tail_row=None if rebuild else appended_tail.encode("utf-8"),
+            committed_source=committed_source,
         )
         return _page_source_signature(written)
 
@@ -4341,10 +5558,12 @@ class Transcript:
         handle.seek(0)
         if not skip:
             return frozenset()
+        file_size = os.fstat(handle.fileno()).st_size
+        policy = _open_fold_policy(dead_bytes, file_size)
         if (
-            not self._read_only
+            policy == "immediate"
+            and not self._read_only
             and self._writer_lock_held
-            and dead_bytes >= COMPACT_FILE_THRESHOLD_BYTES
             and self._sole_writer()
         ):
             try:
@@ -4379,8 +5598,323 @@ class Transcript:
                     # handle the caller loads from (the pre-fold inode).
                     self._open_folded = True
                     return skip
+        if policy == "defer":
+            self._needs_idle_compact = True
         self._load_collapsed_bytes = dead_bytes
         return skip
+
+    def _save_prefix_cache_from_path(self) -> None:
+        from local_operator.session import prefix_cache
+
+        sink = self._prefix
+        if sink is None:
+            return
+        cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+        if cache_path is None:
+            return
+        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
+        try:
+            with self.path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                if (st.st_ino, st.st_dev) != sink.identity or st.st_size < sink.prefix_end:
+                    return
+                prefix_cache.save_prefix_cache(
+                    cache_path, fh, sink, sink.admitted_command_ids, sink.first_context_tokens
+                )
+        except OSError:
+            pass
+
+    def _try_fast_binary_open(self) -> bool:
+        """Fast ``"rb"`` open: witnessed prefix sidecar first, else single-pass cold scan."""
+        from local_operator.session import prefix_cache
+
+        cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+        try:
+            with self.path.open("rb", buffering=1024 * 1024) as handle:
+                st = os.fstat(handle.fileno())
+                if st.st_size == 0:
+                    return True
+                if cache_path is not None and self._try_load_from_prefix_cache(
+                    handle, st, cache_path
+                ):
+                    return True
+                comp = _find_newest_compaction_binary(handle, st.st_size)
+                if comp is None:
+                    return False
+                comp_offset, first_kept_id = comp
+                if comp_offset <= 0:
+                    return False
+                handle.seek(0)
+                if not self._load_lazy_binary(handle, st, comp_offset, first_kept_id):
+                    self._reset_loaded_state()
+                    return False
+                if cache_path is not None and self._prefix is not None:
+                    self._prefix_save_thread = _schedule_prefix_cache_save(
+                        cache_path,
+                        handle,
+                        self._prefix,
+                        self._prefix.admitted_command_ids,
+                        self._prefix.first_context_tokens,
+                    )
+                return True
+        except UnicodeDecodeError:
+            self._reset_loaded_state()
+            return False
+        except OSError:
+            self._reset_loaded_state()
+            return False
+
+    def _try_load_from_prefix_cache(
+        self, handle: BinaryIO, st: os.stat_result, cache_path: Path
+    ) -> bool:
+        """Restore ``self._prefix`` from witnessed sidecar and scan only ``[prefix_end, EOF)``."""
+        from local_operator.session import prefix_cache
+
+        loaded = prefix_cache.load_prefix_cache(cache_path, handle, st)
+        if loaded is None:
+            return False
+        try:
+            sink = _PrefixSink.from_loaded(loaded)
+        except (KeyError, TypeError, ValueError, IndexError):
+            self._reset_loaded_state()
+            return False
+        handle.seek(loaded.prefix_end)
+        suffix_entries: list[TranscriptEntry | None] = []
+        newest_suffix_collapsible: dict[str, tuple[int, int]] = {}
+        suffix_dead_bytes = 0
+        saw_compaction_in_suffix = False
+        prefix_custom_types = set(sink.latest_custom_entries.keys())
+        for raw_line in handle:
+            if _has_bare_cr(raw_line):
+                self._reset_loaded_state()
+                return False
+            if not raw_line.strip():
+                continue
+            c_match = _CUSTOM_ROW_PREFIX_BYTES.match(raw_line)
+            c_type: str | None = None
+            if c_match is not None:
+                cand_type = c_match.group(1).decode("utf-8", errors="ignore")
+                if cand_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                    c_type = cand_type
+            entry = _entry_from_raw_bytes(raw_line)
+            if entry is None:
+                continue
+            if (
+                c_type is not None
+                and entry.type == ENTRY_CUSTOM
+                and entry.payload.get("custom_type") == c_type
+            ):
+                if c_type in prefix_custom_types:
+                    # A suffix collapsible row supersedes a prefix row: fall back
+                    # to cold scan so prefix row dropping stays bit-identical.
+                    self._reset_loaded_state()
+                    return False
+                prev = newest_suffix_collapsible.get(c_type)
+                if prev is not None:
+                    old_slot, old_len = prev
+                    suffix_entries[old_slot] = None
+                    suffix_dead_bytes += old_len
+                newest_suffix_collapsible[c_type] = (len(suffix_entries), len(raw_line))
+            if entry.type == ENTRY_COMPACTION:
+                saw_compaction_in_suffix = True
+            suffix_entries.append(entry)
+
+        total_dead = sink.skip_bytes + suffix_dead_bytes
+        policy = _open_fold_policy(total_dead, st.st_size)
+        if policy == "immediate":
+            self._reset_loaded_state()
+            return False
+
+        self._prefix = sink
+        self._latest_by_type = dict(sink.latest_by_type)
+        self._latest_custom_entries = dict(sink.latest_custom_entries)
+        self._latest_user = sink.latest_user
+        self._admitted_command_ids = set(sink.admitted_command_ids)
+        self._first_context_tokens = sink.first_context_tokens
+        if sink.compactions:
+            self._history_generation += len(sink.compactions)
+        for item in suffix_entries:
+            if item is None:
+                continue
+            self._index_entry(item)
+            cmd_id = _admitted_command_id(item)
+            if cmd_id is not None:
+                self._admitted_command_ids.add(cmd_id)
+            self._entries.append(item)
+        self._load_collapsed_bytes = sink.skip_bytes + suffix_dead_bytes
+        if policy == "defer":
+            self._needs_idle_compact = True
+        if saw_compaction_in_suffix:
+            self._prefix_cache_stale = True
+        return True
+
+    def _load_lazy_binary(
+        self,
+        handle: BinaryIO,
+        st: os.stat_result,
+        comp_offset: int,
+        first_kept_id: str | None,
+    ) -> bool:
+        """Single-pass binary cold loader merging collapsible scan + ``_PrefixSink``."""
+        sink = _PrefixSink()
+        # (region: 0=prefix 1=suffix, slot_idx, res_idx_or_-1, raw_len, entry_id)
+        newest_collapsible: dict[str, tuple[int, int, int, int, str]] = {}
+        dropped_prefix_slots: set[int] = set()
+        suffix_entries: list[TranscriptEntry | None] = []
+        prefix_dead_bytes = 0
+        suffix_dead_bytes = 0
+        in_suffix = False
+        position = 0
+        cut_found_offset: int | None = None
+        prefix_latest_by_type: dict[str, TranscriptEntry] = {}
+        prefix_latest_custom: dict[str, TranscriptEntry] = {}
+        prefix_latest_user: TranscriptEntry | None = None
+        prefix_admitted: set[str] = set()
+
+        for raw_line in handle:
+            if _has_bare_cr(raw_line):
+                return False
+            length = len(raw_line)
+            if not raw_line.strip():
+                position += length
+                continue
+
+            c_match = _CUSTOM_ROW_PREFIX_BYTES.match(raw_line)
+            c_type: str | None = None
+            if c_match is not None:
+                cand_type = c_match.group(1).decode("utf-8", errors="ignore")
+                if cand_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                    c_type = cand_type
+
+            entry = _entry_from_raw_bytes(raw_line)
+            if entry is None:
+                if not in_suffix and position == comp_offset:
+                    return False
+                position += length
+                continue
+
+            is_collapsible = (
+                c_type is not None
+                and entry.type == ENTRY_CUSTOM
+                and entry.payload.get("custom_type") == c_type
+            )
+
+            if not in_suffix:
+                should_cut = (
+                    first_kept_id is not None and entry.id == first_kept_id
+                ) or position >= comp_offset
+                if should_cut:
+                    if position == 0:
+                        return False
+                    if first_kept_id is not None and entry.id != first_kept_id:
+                        # Anchor id never appeared at or before compaction row -> eager.
+                        return False
+                    in_suffix = True
+                    cut_found_offset = position
+                    sink.prefix_end = position
+                    prefix_latest_by_type = dict(self._latest_by_type)
+                    prefix_latest_custom = dict(self._latest_custom_entries)
+                    prefix_latest_user = self._latest_user
+                    prefix_admitted = set(self._admitted_command_ids)
+
+            if not in_suffix:
+                res_before = len(sink.residue_index)
+                slot_idx = len(sink.ids)
+                if is_collapsible and c_type is not None:
+                    prev = newest_collapsible.get(c_type)
+                    if prev is not None:
+                        _reg, old_slot, old_res, old_len, _old_id = prev
+                        dropped_prefix_slots.add(old_slot)
+                        prefix_dead_bytes += old_len
+                        if old_res >= 0:
+                            sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                        if old_res >= 0 and sink._residue_cache is not None:
+                            # Immediately release superseded payload from RAM.
+                            sink._residue_cache[old_res] = TranscriptEntry(
+                                id="", ts=0.0, type=ENTRY_CUSTOM, payload={}
+                            )
+                self._latest_by_type[entry.type] = entry
+                if entry.type == ENTRY_CUSTOM:
+                    self._latest_custom_entries[str(entry.payload.get("custom_type", ""))] = entry
+                if entry.type == ENTRY_MESSAGE and entry.payload.get("role") == "user":
+                    self._latest_user = entry
+                if entry.type in (ENTRY_COMPACTION, ENTRY_PRUNE):
+                    self._history_generation += 1
+                    self._display_window_cache = None
+                if self._first_context_tokens == 0:
+                    ctx = _first_positive_context_tokens(entry)
+                    if ctx > 0:
+                        self._first_context_tokens = ctx
+                cmd_id = _admitted_command_id(entry)
+                if cmd_id is not None:
+                    self._admitted_command_ids.add(cmd_id)
+                sink.observe(entry, position, length)
+                if is_collapsible and c_type is not None:
+                    new_res = res_before if len(sink.residue_index) > res_before else -1
+                    newest_collapsible[c_type] = (0, slot_idx, new_res, length, entry.id)
+            else:
+                if is_collapsible and c_type is not None:
+                    prev = newest_collapsible.get(c_type)
+                    if prev is not None:
+                        old_reg, old_slot, old_res, old_len, _old_id = prev
+                        if old_reg == 0:
+                            dropped_prefix_slots.add(old_slot)
+                            prefix_dead_bytes += old_len
+                            if old_res >= 0:
+                                sink.residue_bytes = max(0, sink.residue_bytes - old_len)
+                            if old_res >= 0 and sink._residue_cache is not None:
+                                sink._residue_cache[old_res] = TranscriptEntry(
+                                    id="", ts=0.0, type=ENTRY_CUSTOM, payload={}
+                                )
+                            prefix_latest_custom.pop(c_type, None)
+                        else:
+                            if old_slot == 0 and cut_found_offset == position:
+                                return False
+                            suffix_entries[old_slot] = None
+                            suffix_dead_bytes += old_len
+                    newest_collapsible[c_type] = (1, len(suffix_entries), -1, length, entry.id)
+                suffix_entries.append(entry)
+            position += length
+
+        if not in_suffix or not sink.ids:
+            return False
+        if first_kept_id is not None and (not suffix_entries or suffix_entries[0] is None):
+            # Anchor line itself was superseded -> fall back to eager load.
+            return False
+
+        total_dead = prefix_dead_bytes + suffix_dead_bytes
+        policy = _open_fold_policy(total_dead, st.st_size)
+        if policy == "immediate":
+            # Emergency >=50% dead ratio: let the text loader synchronously fold.
+            return False
+
+        if dropped_prefix_slots:
+            sink.drop_superseded_slots(dropped_prefix_slots)
+            sink.skip_bytes = prefix_dead_bytes
+        if not sink.ids:
+            return False
+        sink.latest_by_type = prefix_latest_by_type
+        sink.latest_custom_entries = prefix_latest_custom
+        sink.latest_user = prefix_latest_user
+        sink.admitted_command_ids = prefix_admitted
+        sink.identity = (st.st_ino, st.st_dev)
+        self._prefix = sink
+        self._latest_by_type = dict(prefix_latest_by_type)
+        self._latest_custom_entries = dict(prefix_latest_custom)
+        self._latest_user = prefix_latest_user
+        self._admitted_command_ids = set(prefix_admitted)
+        for item in suffix_entries:
+            if item is None:
+                continue
+            self._index_entry(item)
+            cmd_id = _admitted_command_id(item)
+            if cmd_id is not None:
+                self._admitted_command_ids.add(cmd_id)
+            self._entries.append(item)
+        self._load_collapsed_bytes = prefix_dead_bytes + suffix_dead_bytes
+        if policy == "defer":
+            self._needs_idle_compact = True
+        return True
 
     def _sole_writer(self) -> bool:
         """Whether this object is the process's only holder of the writer lock (Q1)."""
@@ -4471,6 +6005,7 @@ class Transcript:
                 sink.latest_by_type = dict(self._latest_by_type)
                 sink.latest_custom_entries = dict(self._latest_custom_entries)
                 sink.latest_user = self._latest_user
+                sink.admitted_command_ids = set(self._admitted_command_ids)
             if line.strip():
                 entry = TranscriptEntry.from_json(line)
                 if entry is not None:
@@ -4507,6 +6042,12 @@ class Transcript:
         self._latest_custom_entries.clear()
         self._latest_user = None
         self._admitted_command_ids.clear()
+        self._first_context_tokens = 0
+        self._load_collapsed_bytes = 0
+        self._needs_idle_compact = False
+        self._prefix_cache_stale = False
+        self._history_generation = 0
+        self._display_window_cache = None
 
     def _rewrite_without_lines(self, source: TextIO, skip: frozenset[int]) -> bool:
         """Copy ``source`` minus ``skip`` to a temp file and replace the journal.
@@ -4572,10 +6113,16 @@ class Transcript:
             self._latest_custom_entries[str(entry.payload.get("custom_type", ""))] = entry
         if entry.type == ENTRY_MESSAGE and entry.payload.get("role") == "user":
             self._latest_user = entry
+        if self._first_context_tokens == 0:
+            ctx = _first_positive_context_tokens(entry)
+            if ctx > 0:
+                self._first_context_tokens = ctx
 
     def has_entry(self, entry_id: str) -> bool:
         """Constant-time durable identity check for repeated turn flushes."""
-        return entry_id in self._entry_ids
+        if entry_id in self._entry_ids:
+            return True
+        return self._prefix is not None and entry_id in self._prefix.entry_ids_set
 
     def latest_entry(self, entry_type: str) -> TranscriptEntry | None:
         """Newest durable row of a journal type, without copying history."""
@@ -4665,7 +6212,9 @@ class Transcript:
 
     def entry_ids(self) -> set[str]:
         """Every durable row id, prefix included, with no re-read."""
-        return set(self._entry_ids)
+        if self._prefix is None:
+            return set(self._entry_ids)
+        return self._entry_ids | self._prefix.entry_ids_set
 
     def entry_times_for(self, ids: Iterable[str]) -> dict[str, float]:
         """``{id: ts}`` for each of ``ids`` that is a journal row, prefix included.
@@ -4868,6 +6417,14 @@ class Transcript:
         :meth:`usages_since_compaction` delegates the opposite one.
         """
         return all_usage_rows(self.history_projection())
+
+    def first_context_tokens(self) -> int:
+        """O(1) cached first positive ``usage.context_tokens`` across the journal.
+
+        Replaces copying every usage dict via :meth:`all_usage_rows` in pre-turn
+        sweep checks (``session.py``) when only the baseline context size is needed.
+        """
+        return self._first_context_tokens
 
     def lost_money_rows(self) -> bool:
         """Whether this journal POSITIVELY reports a dropped money row.
@@ -5298,10 +6855,17 @@ class Transcript:
             # applied ABOVE, so the worker serializes the marked list.
             payload, reclaimed = await asyncio.to_thread(self._render_folded, folded, before)
             # I2: a lazily dropped prefix is NOT rendered from memory (it is not
-            # there); its bytes are copied through verbatim ahead of ``payload``,
-            # so they still count toward the new file's size.
-            prefix_end = self._prefix.prefix_end if self._prefix is not None else 0
-            reclaimed -= prefix_end
+            # there). When ``skip_bytes == 0``, copy ``[0, prefix_end)`` verbatim;
+            # when superseded collapsible rows sit inside the prefix (deferred
+            # idle compaction), stream only the surviving ``(offset, length)``
+            # spans so dead prefix bytes are actually reclaimed on disk.
+            prefix = self._prefix
+            prefix_end = prefix.prefix_end if prefix is not None else 0
+            filter_prefix = prefix is not None and prefix.skip_bytes > 0
+            kept_prefix_bytes = (
+                sum(prefix.lengths) if (filter_prefix and prefix is not None) else prefix_end
+            )
+            reclaimed -= kept_prefix_bytes
             if reclaimed < min_reclaim_bytes:
                 return 0
             # The replace is a filesystem side effect too. A cancellation
@@ -5312,11 +6876,14 @@ class Transcript:
             # shape (one argument) is unchanged for patched replacements.
             # Two typed calls rather than a ``(str, int)`` / ``(str,)`` tuple
             # splat, which the type checker could only see as ``str | int``.
-            replace = (
-                asyncio.to_thread(self._replace_file, payload, prefix_end)
-                if prefix_end
-                else asyncio.to_thread(self._replace_file, payload)
-            )
+            if filter_prefix:
+                replace = asyncio.to_thread(
+                    self._replace_file, payload, prefix_end, filter_prefix=True
+                )
+            elif prefix_end:
+                replace = asyncio.to_thread(self._replace_file, payload, prefix_end)
+            else:
+                replace = asyncio.to_thread(self._replace_file, payload)
             worker = asyncio.create_task(replace)
             cancelled = False
             while True:
@@ -5338,13 +6905,15 @@ class Transcript:
             self._latest_by_type.clear()
             self._latest_custom_entries.clear()
             self._latest_user = None
+            self._first_context_tokens = 0
+            self._needs_idle_compact = False
             if self._prefix is not None:
                 # The prefix rows are still on disk and still indexed: re-seed
                 # the whole-journal indexes from the slots captured at the cut.
-                self._entry_ids.update(self._prefix.ids)
                 self._latest_by_type.update(self._prefix.latest_by_type)
                 self._latest_custom_entries.update(self._prefix.latest_custom_entries)
                 self._latest_user = self._prefix.latest_user
+                self._first_context_tokens = self._prefix.first_context_tokens
             for entry in folded:
                 self._index_entry(entry)
             if cancelled:
@@ -5387,7 +6956,9 @@ class Transcript:
         payload = "".join(entry.to_json() + "\n" for entry in folded)
         return payload, before - len(payload.encode("utf-8"))
 
-    def _replace_file(self, payload: str, prefix_end: int = 0) -> None:
+    def _replace_file(
+        self, payload: str, prefix_end: int = 0, *, filter_prefix: bool = False
+    ) -> None:
         """Write the compacted transcript beside the old one and move it over.
 
         Worker-thread half of :meth:`compact_file`. Crash safety is the whole
@@ -5395,26 +6966,67 @@ class Transcript:
         interrupted compaction leaves the original transcript readable.
 
         ``prefix_end`` > 0 (a lazily dropped prefix): bytes ``[0, prefix_end)``
-        of the CURRENT journal are copied first, verbatim and in chunks, so the
-        prefix is byte-identical at offset 0 and its row index stays valid (I2).
-        The source is verified to be the file the index describes (I5); after
-        the rename the index adopts the new inode, and the first suffix byte is
-        re-checked to start a row.
+        of the CURRENT journal are copied first — verbatim when
+        ``filter_prefix=False``, or coalesced surviving ``(offset, length)``
+        spans when ``filter_prefix=True`` (reclaiming superseded collapsible
+        custom rows from the prefix without loading rows into RAM). After the
+        rename the index adopts the new inode (and updated offsets/sidecar when
+        filtered), and the first suffix byte is re-checked to start a row.
         """
+        from array import array
+
         tmp = self.path.with_suffix(self.path.suffix + ".compact")
+        new_offsets: Any = None
+        new_prefix_end = prefix_end
         try:
             with tmp.open("wb") as sink:
                 _keep_private(sink.fileno())
                 if prefix_end:
                     with self.path.open("rb") as source:
                         self._verify_prefix_source(source)
-                        remaining = prefix_end
-                        while remaining:
-                            chunk = source.read(min(remaining, 1 << 20))
-                            if not chunk:
-                                raise _StalePrefix(f"{self.path}: journal shorter than its prefix")
-                            sink.write(chunk)
-                            remaining -= len(chunk)
+                        if filter_prefix and self._prefix is not None:
+                            new_offsets = array("Q")
+                            new_prefix_end = 0
+                            span_start = -1
+                            span_len = 0
+
+                            def _flush_span() -> None:
+                                nonlocal span_start, span_len
+                                if span_len <= 0:
+                                    return
+                                source.seek(span_start)
+                                rem = span_len
+                                while rem:
+                                    chunk = source.read(min(rem, 1 << 20))
+                                    if not chunk:
+                                        raise _StalePrefix(
+                                            f"{self.path}: journal shorter than its prefix"
+                                        )
+                                    sink.write(chunk)
+                                    rem -= len(chunk)
+                                span_start = -1
+                                span_len = 0
+
+                            for off, length in zip(self._prefix.offsets, self._prefix.lengths):
+                                new_offsets.append(new_prefix_end)
+                                new_prefix_end += length
+                                if span_len > 0 and off == span_start + span_len:
+                                    span_len += length
+                                else:
+                                    _flush_span()
+                                    span_start = off
+                                    span_len = length
+                            _flush_span()
+                        else:
+                            remaining = prefix_end
+                            while remaining:
+                                chunk = source.read(min(remaining, 1 << 20))
+                                if not chunk:
+                                    raise _StalePrefix(
+                                        f"{self.path}: journal shorter than its prefix"
+                                    )
+                                sink.write(chunk)
+                                remaining -= len(chunk)
                 sink.write(payload.encode("utf-8"))
                 if prefix_end:
                     sink.flush()
@@ -5426,10 +7038,27 @@ class Transcript:
         if prefix_end and self._prefix is not None:
             stat = os.stat(self.path)
             self._prefix.identity = (stat.st_ino, stat.st_dev)
+            if new_offsets is not None:
+                self._prefix.offsets = new_offsets
+                self._prefix.prefix_end = new_prefix_end
+                self._prefix.skip_bytes = 0
             with self.path.open("rb") as check:
-                check.seek(prefix_end)
+                check.seek(new_prefix_end)
                 if payload and not check.read(7) == b'{"id":"':
                     raise _StalePrefix(f"{self.path}: suffix did not land at the prefix end")
+                if new_offsets is not None:
+                    from local_operator.session import prefix_cache
+
+                    cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
+                    if cache_path is not None:
+                        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
+                        prefix_cache.save_prefix_cache(
+                            cache_path,
+                            check,
+                            self._prefix,
+                            self._admitted_command_ids,
+                            self._first_context_tokens,
+                        )
 
     def flush(self) -> None:
         """Writes are flushed per append; provided for dispose() symmetry."""
@@ -5929,13 +7558,14 @@ def read_indexed_raw_rows(
     ids: list[str],
     *,
     max_bytes: int = 512 * 1024,
+    resolved_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """PROTOTYPE bounded raw read, NOT an arbitrary settled-body projector.
 
     The same index's offsets and ordinals share a source witness. A complete
-    line/identity check and FD/path recheck refuse rewrites while reading. This
-    does not detect preserved-stat external mutation or discover prune/call/
-    injection dependencies; callers must not label these raw bodies projected.
+    line/identity check and FD/path recheck refuse rewrites while reading. An
+    exact-source scan adds a full descriptor stamp; a persisted index only has
+    its legacy signature. Neither makes these raw bodies a settled projection.
     None means source unavailable, never an absence partition.
     """
     if (
@@ -5947,15 +7577,16 @@ def read_indexed_raw_rows(
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("positive byte budget required")
     source = (index.sig.get("inode"), index.sig.get("size"), index.sig.get("mtime"))
-    path = directory / "transcript.jsonl"
-    if compression.archive_path(directory) is not None:
-        # An indexed read's spans are byte offsets into the PLAIN journal and its
-        # witness is that journal's inode. A compressed session has neither:
-        # the bytes are the same conversation, but no file exists whose identity
-        # can be re-checked under the read. The honest answer is "unavailable"
-        # (None) — never an invented absence — and answering it here avoids
-        # decompressing an archive only to fail the witness on the cache copy.
-        return None
+    exact_source = getattr(index, "exact_source_stamp", None)
+    if resolved_path is not None:
+        # Its ranges must come from the resolved file itself, not the live index.
+        path = resolved_path
+    else:
+        # Default callers hold ranges for the plain inode. An archive cannot
+        # supply that witness, even if decoded to an identical cache copy.
+        if compression.archive_path(directory) is not None:
+            return None
+        path = directory / TRANSCRIPT_FILENAME
     rows, missing, remaining, unavailable = [], [], [], []
     used = 0
 
@@ -5963,7 +7594,7 @@ def read_indexed_raw_rows(
         return st.st_ino, st.st_size, st.st_mtime
 
     try:
-        with path.open("rb") as handle:
+        with path.open("rb") as handle, _verify_page_source(handle, exact_source):
             if witness(os.fstat(handle.fileno())) != source:
                 return None
             for id_ in dict.fromkeys(ids):

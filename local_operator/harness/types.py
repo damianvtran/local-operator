@@ -79,6 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -358,6 +359,11 @@ class ImageContent(BaseModel):
     data: str = ""
     mime_type: str = "image/png"
     marker: int | None = Field(default=None, exclude=True)
+    #: Cached content-addressed ``AttachmentStore`` identity and raw byte size.
+    #: Excluded from wire/LLM/transcript dumps so serialization stays identical
+    #: while avoiding repeated base64 decode and SHA-256 re-hashing on the loop.
+    digest: str | None = Field(default=None, exclude=True)
+    byte_len: int | None = Field(default=None, exclude=True)
     #: Harness-stamped capture provenance (see :class:`CapturedFrame`).
     #: ``None`` for every image without producer-stamped identity — user
     #: uploads, unknown images, legacy rows — which is exactly the set
@@ -372,6 +378,14 @@ class ImageContent(BaseModel):
     #: never emit this bookkeeping object, exactly as they never emit
     #: ``marker``.
     captured_frame: CapturedFrame | None = None
+    #: SHA-256 hex digest of the PRE-COMPRESSION original image bytes when
+    #: stamped by a capture producer (e.g. ``mcp/tool_bridge.py`` before
+    #: optional PNG->JPEG wire compression). Used by ``Session`` to elide
+    #: consecutive byte-identical frames on the same ``(producer_scope,
+    #: stream_id)`` in the outbound wire projection while preserving canonical
+    #: pixels in durable history. Omitted from dumps while unset so pre-existing
+    #: image rows stay byte-identical; never emitted on provider wires.
+    source_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     #: The file's ABSOLUTE ORIGIN PATH, when the client had one (a drag from
     #: Finder, a picked file). Provenance and display only: no provider
     #: serializer reads it, and it is persisted so history can show where the
@@ -397,6 +411,8 @@ class ImageContent(BaseModel):
         if isinstance(data, dict):
             if data.get("captured_frame") is None:
                 data.pop("captured_frame", None)
+            if data.get("source_sha256") is None:
+                data.pop("source_sha256", None)
             if data.get("path") is None:
                 data.pop("path", None)
         return data
@@ -1209,6 +1225,12 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
+    # a child's launch prompt): not a person's message, plus the sender's own
+    # person stamp (``intent.DelegatedInput``). In memory only, for the same
+    # reason as the line above: a replayed or model-written row must never be
+    # able to say when a person spoke.
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
     # Journal-envelope presentation provenance; never serialized as a Message field.
     _inline_ui_source_version: int | None = PrivateAttr(default=None)
     _inline_ui_overlay: dict[str, Any] | None = PrivateAttr(default=None)
@@ -1416,6 +1438,10 @@ class Usage(BaseModel):
     # Live wire completeness is not a zero token count; keep it off bounded
     # serialized frames, like cache evidence. Legacy/manual usage remains None.
     _token_counts_reported: bool | None = PrivateAttr(default=None)
+    # Per-call cache diagnosis stamped by AgentLoop from StreamStartEvent (Anthropic)
+    # or StreamEndEvent (Google); private so serialized frames and transcripts pay zero bytes.
+    _cache_miss_type: str | None = PrivateAttr(default=None)
+    _cache_missed_tokens: int = PrivateAttr(default=0)
 
     @model_serializer(mode="wrap")
     def _serialize_usage_without_unset_stamp(
@@ -1559,6 +1585,9 @@ class CustomMessage(BaseModel):
     # transient frames (PendingTurn body frames) are skipped when placing the
     # tail prompt-cache breakpoint.
     _ephemeral: bool = PrivateAttr(default=False)
+    # A hub note / ask a parent agent wrote: the sender's person stamp, in
+    # memory only (see ``Message._delegated_input``).
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
 
 
 class StaleAside:
@@ -2389,10 +2418,10 @@ class QueuedHubPull:
 
 @dataclass(frozen=True)
 class DurableWriteIntent:
-    """One TOOL-proposed write that would change the user's ACCOUNT store.
+    """One TOOL-proposed account write or operator-only local routing edit.
 
     The host's consent seam (:attr:`ToolContext.authorize_durable_write`) is
-    handed this value so it can show the user WHAT would become account-wide
+    handed this value so it can show the user WHAT the tool will change
     before answering. It is deliberately a description and carries no authority:
     a model cannot construct one on the wire, and the origin string the seam
     returns is audit only.
@@ -2436,10 +2465,9 @@ class DurableWriteIntent:
         "hub_pull",
     ]
     name: str
-    #: Always ``global`` today: a conversation-scoped write never asks. Kept
-    #: explicit so a future scope cannot be read as "no consent needed" by
-    #: omission.
-    scope: Literal["global"] = "global"
+    #: Usually global. Conversation-local routing choices also need the
+    #: operator: a session scope does not make provider selection harmless.
+    scope: Literal["global", "session"] = "global"
     #: The fields this call would change, in the tool's vocabulary, and a short
     #: human diff summary of them. DESCRIPTION ONLY, like the rest of this type:
     #: the seam renders them on the approval card so the person approves the
@@ -2455,6 +2483,10 @@ class DurableWriteIntent:
     #: binds session/anchor/expiry when filing the signed operation request.
     proposal: dict[str, Any] | None = None
     tool_call_id: str = ""
+    #: Provider selection is the operator's, not an autonomous profile edit.
+    operator_only: bool = False
+    #: Validated selector/depth changes, separate from the clip-able prose diff.
+    routing_summary: tuple[str, ...] = ()
     #: ``hub_pull`` only: the HOST-COMPUTED plan (tenant, kinds, new items,
     #: linked items with an available update and their revisions, links to
     #: re-subscribe). Built by the tool from the catalogue and the sync check,
@@ -2604,6 +2636,26 @@ class ToolContext(BaseModel):
     #: guardrail creation ledger writes a child's creations under these ids
     #: too, so a parent may clean up after its subagents.
     ancestor_session_ids: tuple[str, ...] = ()
+    # A default or Pydantic-coerced empty tuple is not a root assertion. Only
+    # the host stamps its independently verified session ID; this marker is
+    # neither constructor data nor serialized tool input.
+    _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+
+    def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
+        """Bind the host's verified root ID to this context's uncoerced lineage."""
+        if type(raw_ancestry) is tuple and not raw_ancestry and session_id == self.session_id:
+            self._bridge_roster_root_id = session_id
+
+    def has_bridge_roster_root(self) -> bool:
+        ancestry = getattr(self, "ancestor_session_ids", None)
+        return bool(
+            self._bridge_roster_root_id
+            and self._bridge_roster_root_id == getattr(self, "session_id", None)
+            and "ancestor_session_ids" in self.model_fields_set
+            and type(ancestry) is tuple
+            and not ancestry
+        )
+
     #: The session's Team Bridge taint latch (``harness/bridge_egress.py``
     #: ``BridgeTaintLatch``), owned by the session and injected per turn. The
     #: loop's tier seam and the web tools' provider filter read it; ``None`` on
@@ -2732,6 +2784,12 @@ class ToolContext(BaseModel):
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Host-held operator-turn witness (``harness/owner_turn.py``): called with
+    #: the exact command the operator must have typed, it answers
+    #: whether THIS run's own operator turn asked for it, and which entry did.
+    #: For tool ops that act AS the human owner. ``None`` (SDK hosts, children
+    #: built without a session) is a refusal, never a permission.
+    owner_turn_witness: Callable[[str], Any] | None = Field(default=None, exclude=True, repr=False)
     # Session-named variables behind the list_variables / read_variable tools.
     # Values are never baked into the prompt; the model lists names and reads
     # single values on demand. ``None`` degrades those tools to the process
@@ -2760,6 +2818,9 @@ class ToolContext(BaseModel):
     # Monitor scheduling — the wake field's twin. ``None`` means the host has
     # no monitor scheduler; the monitor tool is then not advertised at all.
     monitor_scheduler: MonitorSchedulerProtocol | None = None
+    #: Host-only resolver for an exact ``todo block`` receipt. Resolved at the
+    #: write, so a persisted block cannot inherit a later reuse of the handle.
+    bind_todo_block: Callable[[str, str], str | None] | None = Field(default=None, exclude=True)
     #: The session's effective action class, resolved FRESH by the host each
     #: time this context is built (``local_operator.action_class``). The
     #: ``patience`` tool's createIf reads it (reactive sessions are never
@@ -2799,6 +2860,9 @@ class ToolContext(BaseModel):
     # (createIf) rather than advertised and always failing — the same
     # convention ``wake_scheduler`` uses.
     subagent_launcher: "SubagentLauncher | None" = None
+    # A scoped preflight for delegated model defaults before tool registration.
+    # Reduced hosts with a sync-only launcher keep their existing behavior.
+    subagent_suggestion_selector: Callable[[str], str | None] | None = None
     # Whether THIS session's live tool inventory holds ``task`` — i.e. whether
     # its role may delegate at all. DERIVED, never configured: the session sets
     # it in ``Session._build_tool_context`` from ``self._tools``, and the
@@ -2828,6 +2892,13 @@ class ToolContext(BaseModel):
     # 2026-11-20: 11 such fetches across three arms). ``True`` by default so
     # every host that does not derive it keeps today's footer.
     spill_readable: bool = True
+    #: Whether ``bash`` may detach commands into background jobs (explicit
+    #: ``background=true`` or ``bash.auto_background_seconds``). ``True`` by
+    #: default for standalone/interactive contexts; DERIVED from the live
+    #: inventory in ``Session._build_tool_context`` (``"jobs" in active tools``)
+    #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
+    #: and never detach commands into unreachable background jobs.
+    allow_background_jobs: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent
@@ -4312,6 +4383,19 @@ class LoopConfig(BaseModel):
     #: ``redact_tool_result`` for backwards compatibility.
     redact_tool_arguments: Callable[[str], str] | None = Field(default=None, exclude=True)
 
+    #: Reads the host's INPUT EPOCH: an opaque token the session replaces each
+    #: time a PERSON-authored message enters the conversation, and at no other
+    #: time (see ``harness.intent.CURRENT_INPUT_EPOCH``). ``None`` for a host
+    #: with nobody to have spoken. A CALLABLE, not a value: the token can change
+    #: between two tool calls of one loop run (a steer folded in at a tool
+    #: boundary), and a value captured when the run started would hide exactly
+    #: that. It returns the token AND the time a person began it as one
+    #: ``InputEpoch``, so the pair is taken in a single read and a rotation can
+    #: never pair a new token with the previous start time. The loop only
+    #: republishes what it returns around ``tool.execute``; nothing in the loop
+    #: branches on it.
+    input_epoch: Callable[[], InputEpoch] | None = Field(default=None, exclude=True)
+
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
     #: direct analytics call because this package has no analytics dependency
@@ -4556,6 +4640,10 @@ class LoopConfig(BaseModel):
     max_follow_up_continuations: int = 64
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
+    # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
+    # reserving the final request for a concise handoff). Returning a string
+    # refuses the call with that cue instead of executing the tool.
+    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4589,6 +4677,9 @@ class ModelSpec(BaseModel):
 
     provider: str  # registry id: openai, anthropic, kimi, xai, ollama, ...
     model_id: str
+    # A login-sensitive default can only be finalized once the request selects
+    # its credential. Never infer this from the ID: users can name either ID.
+    auth_route_default: bool = Field(default=False, exclude=True)
     context_window: int = 128_000
     # A conservative unknown route is still freshly resolved; absence of
     # positive provider limits must not let a legacy checkpoint override it.
@@ -4750,6 +4841,9 @@ class ModelSpec(BaseModel):
     # request would silently drop.
     reasoning_efforts: tuple[str, ...] = ()
     reasoning_effort: str | None = None
+    # A role-local default is not a portable session preference: another
+    # model in the retry chain must not pick up the suggestion's depth.
+    reasoning_effort_model_only: bool = Field(default=False, exclude=True)
     # The level this model runs at when nothing is chosen — what ``/effort auto``
     # RESTORES, as distinct from ``reasoning_effort`` above, which is what is
     # selected right now. Carried on the spec rather than re-derived by the
@@ -5887,6 +5981,30 @@ def cache_diagnostics_id_of(usage: Any) -> str | None:
     """The diagnosed response id stamped on ``usage``, or ``None``."""
     value = getattr(usage, "_cache_diagnostics_id", None)
     return value if isinstance(value, str) and value else None
+
+
+def stamp_cache_diagnosis(usage: Any, miss_type: str, missed_tokens: int = 0) -> None:
+    """Record per-call cache diagnosis on ``usage`` (private, zero wire/frame bytes).
+
+    Best-effort like :func:`stamp_cache_diagnostics_id`: telemetry must never fail a call.
+    """
+    try:
+        usage._cache_miss_type = miss_type
+        usage._cache_missed_tokens = max(0, int(missed_tokens or 0))
+    except Exception:  # noqa: BLE001 — telemetry must never fail a call
+        pass
+
+
+def cache_diagnosis_of(usage: Any) -> tuple[str | None, int]:
+    """Return ``(cache_miss_type, cache_missed_tokens)`` stamped on ``usage``."""
+    raw_type = getattr(usage, "_cache_miss_type", None)
+    miss_type = raw_type if isinstance(raw_type, str) and raw_type else None
+    raw_tokens = getattr(usage, "_cache_missed_tokens", 0)
+    try:
+        missed = max(0, int(raw_tokens or 0)) if not isinstance(raw_tokens, bool) else 0
+    except (TypeError, ValueError):
+        missed = 0
+    return miss_type, missed
 
 
 def decode_window_of(usage: Any) -> tuple[int, int] | None:

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -282,7 +283,7 @@ def _build_fixture(tmp_path) -> AnalyticsStore:
             ),
         ]
     )
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         conn.execute("UPDATE calls SET parent_session_id = ? WHERE session_id = ?", (ROOT, CHILD))
         conn.execute(
             "UPDATE calls SET parent_session_id = ? WHERE session_id = ?", (CHILD, GRANDCHILD)
@@ -292,7 +293,7 @@ def _build_fixture(tmp_path) -> AnalyticsStore:
 
 def _compare(store: AnalyticsStore, path, session_id: str, *, recent_limit: int = 12) -> None:
     fresh = store.session_report(session_id, recent_limit=recent_limit)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         legacy = legacy_session_report(store, conn, session_id, recent_limit=recent_limit)
     # The frozen oracle predates payment-basis breakdowns. Compare every
     # legacy field unchanged; dedicated tests exercise the new split itself.
@@ -321,7 +322,7 @@ def test_a_session_with_children_matches_including_the_subtree(tmp_path):
     store = _build_fixture(tmp_path)
     fresh = store.session_report(ROOT)
     assert fresh.descendant_ids, "the fixture must give the root a subtree to walk"
-    with sqlite3.connect(tmp_path / "analytics.db") as conn:
+    with closing(sqlite3.connect(tmp_path / "analytics.db")) as conn, conn:
         legacy = legacy_session_report(store, conn, ROOT)
     # The frozen oracle predates payment-basis breakdowns. Compare every
     # legacy field unchanged; dedicated tests exercise the new split itself.
@@ -338,7 +339,7 @@ def test_an_older_ledger_without_the_optional_columns_matches(tmp_path):
     the old code counted under ``missing``.
     """
     path = tmp_path / "legacy.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
             "CREATE TABLE calls ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,"
@@ -359,7 +360,7 @@ def test_an_older_ledger_without_the_optional_columns_matches(tmp_path):
         conn.commit()
     store = AnalyticsStore(path)
     fresh = store.session_report(CHILD)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         legacy = legacy_session_report(store, conn, CHILD)
     # The frozen oracle predates payment-basis breakdowns. Compare every
     # legacy field unchanged; dedicated tests exercise the new split itself.
@@ -395,7 +396,7 @@ def test_the_merged_read_is_the_same_on_a_copy_of_the_real_ledger(tmp_path):
     if wal.exists():
         shutil.copy2(wal, copy.with_name(copy.name + "-wal"))
     store = AnalyticsStore(copy)
-    with sqlite3.connect(copy) as conn:
+    with closing(sqlite3.connect(copy)) as conn, conn:
         busiest = [
             str(row[0])
             for row in conn.execute(

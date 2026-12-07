@@ -5,8 +5,9 @@ description: "Allocate bounded engineering delivery, brief so a child can land, 
 
 # Bounded delivery
 
-AGENTS.md remains the authority for isolation, commands, security, merge/release,
-approvals and public notes; this changes scope/allocation, not validation depth.
+AGENTS.md governs checkout, isolation, commands, security, required CI,
+approvals, merge/release, install and public notes. This guide governs
+scope/allocation and review convergence; it does not relax validation.
 
 ## Allocate once, inspect narrowly
 
@@ -51,8 +52,8 @@ Before native/browser/hardware dispatch, plan changed surfaces, commands,
 dependencies, compiled source identity, isolation, expected outputs, success/
 failure detection and a negative control; source-only checks are not native
 proof. Failed setup stops dispatch: report the prerequisite and bounded repair.
-Harness browser only; AGENTS.md owns HOME/config isolation, CMUX stripping and
-exact-process-group teardown.
+Harness browser only. Follow AGENTS.md for HOME/config isolation, stripping
+`CMUX_*`/`LOP_*` and exact-process-group teardown.
 
 **Budget costly evidence.** A native, simulator, device or hosted E2E lane gets
 3 failed-or-cancelled attempts OR 6 h from first dispatch (local-operator-mobile
@@ -97,24 +98,23 @@ peer, and record it.
 
 ## Spend coverage once
 
-**Local test lease.** PR CI runs only fast guards; never the full suite
-locally (#3575: ~3.7 h of rc=124 pytest). Test the diff: `make test-affected`
-plus judged callers/neighbours/contracts; version/OS-sensitive: also the other
-interpreter. `WIDE:` (test infra changed) is the one sanctioned full suite:
-`gh workflow run full-suite.yml --ref <branch>`, cite that run. Post
-fresh-on-head `## Targeted test evidence` (SHA, commands, counts, wall time,
-not run + why). Open `ci-main-red`: fix forward; its area's merges wait.
+**Local test lease.** Never run the full suite locally (#3575: ~3.7 h of
+rc=124 pytest). Run `make test-affected` plus affected callers/neighbours/
+contracts; for version/OS-sensitive changes also run the other interpreter.
+`WIDE:` (test infra changed) authorizes `gh workflow run full-suite.yml --ref
+<branch>`; cite the run. Post fresh-on-head `## Targeted test evidence` (SHA,
+commands, counts, wall time, not run + why). Open `ci-main-red`: fix forward;
+its area's merges wait.
 
-**CI is concurrent** with review/QA on every push. Read it once per wave,
-folding failures into that wave's remediation. No `--watch`; never sleep-poll it
-mid-cycle; at the gate `CI Gate` AND `Merge gate (full suite)` must be green
-(#3575 read CI after 3 clean rounds: 4 failures, +2.3 h). The full suite runs
-ONCE, at that merge gate: add `ready-to-merge` only when rounds are clean and
-the head is final; a red gate blocks merge; re-arm after any push with
-`make merge-gate PR=<n>`; still never run the full suite locally. Run omitted
-required surfaces bounded and record them; CI never replaces real-path QA.
-Resource holds forbid hold-class runs, not evidence. Investigate even
-out-of-slice fails.
+**CI is concurrent** with review/QA on every push. Read fast PR CI once per
+wave; batch failures into remediation. No `--watch`; never sleep-poll it mid-cycle
+(#3575: 4 failures after 3 clean rounds, +2.3 h). Require green `CI Gate` AND
+`Merge gate (full suite)`. Arm that risk-tiered gate once on the final,
+reviewed-clean head via `ready-to-merge`; red blocks merge. After a push,
+re-arm with `make merge-gate PR=<n>` when required by `docs/ci-merge-gate.md`
+(no duplicate viable runs). Run and record bounded checks for omitted required
+surfaces; CI never replaces real-path QA. Resource holds forbid hold-class
+runs, not evidence. Investigate even out-of-slice fails.
 
 Heavy work queues for the machine slot (#4104; serial pytest takes none): run it
 through `bash`, or `lop services heavy run -- <cmd>`. To wait for the slot use

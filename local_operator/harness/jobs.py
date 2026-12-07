@@ -934,6 +934,16 @@ def model_fallback_badge(
     return f"{str(requested).strip()} → {display} {FALLBACK_MARKER} fallback"
 
 
+def _guard_note_job_settled(job: AsyncJob) -> None:
+    # Imported lazily and guarded: Guard is optional telemetry, and a broken
+    # Guard package must never be able to stop a job from settling.
+    try:
+        from local_operator.guard.activity import note_job_settled
+    except Exception:  # noqa: BLE001
+        return
+    note_job_settled(job)
+
+
 class AsyncJobManager:
     """Registers and tracks background jobs with registrant-scoped delivery.
 
@@ -953,11 +963,13 @@ class AsyncJobManager:
         on_roster_change: Callable[[], None] | None = None,
         on_job_change: Callable[[], None] | None = None,
         on_file_completed: Callable[[Any, Any], Awaitable[None]] | None = None,
+        on_wait_consumed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._max_running = max_running
         self._retention_ms = retention_ms
         self._on_job_complete = on_job_complete
         self._on_file_completed = on_file_completed
+        self._on_wait_consumed = on_wait_consumed
         # Fired (best-effort, synchronously) whenever the SET of ``task`` rows
         # or one of their statuses changes, so the session can re-snapshot the
         # roster to disk without the manager knowing what a transcript is. Kept
@@ -1533,6 +1545,22 @@ class AsyncJobManager:
         if on_cancel is not None:
             self._pending_cleanups[job_id] = on_cancel
 
+        if type == "task":
+            try:
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
+
+                _builder = _guard_rt.current_active_trace()
+                if _builder is not None:
+                    if not hasattr(self, "_guard_queue_spans"):
+                        self._guard_queue_spans: dict[str, tuple[Any, Any]] = {}
+                    self._guard_queue_spans[job_id] = (
+                        _builder,
+                        _builder.start_span(_guard_tr._SpanKind.SUBAGENT_QUEUE),
+                    )
+            except Exception:  # noqa: BLE001 -- Guard telemetry never affects job registration
+                pass
+
         if not queued:
             progress = self._progress_fn(job_id)
             coro = run(job_id, signal, progress)
@@ -1582,6 +1610,15 @@ class AsyncJobManager:
         job = self.get(job_id)
         if job is not None:
             job.consumed = True
+
+    async def consume_for_wait(self, job_id: str) -> None:
+        """Join any session-owned handoff disposition before wait returns the result."""
+        # Close the in-process delivery gate before the hook can yield. A
+        # completion that already passed it has registered its card ID, so
+        # the session can settle that reference even during its spool write.
+        self.mark_consumed(job_id)
+        if self._on_wait_consumed is not None:
+            await self._on_wait_consumed(job_id)
 
     def register_delivery_sink(self, registrant_id: str, sink: DeliverySink) -> Callable[[], None]:
         """Route completions registered by ``registrant_id`` to ``sink``.
@@ -1812,6 +1849,14 @@ class AsyncJobManager:
         # reads it. Stamping it later would leave a window where the coroutine
         # is running and the row still says it never started.
         job.started_at = time.time()
+        _qspans = getattr(self, "_guard_queue_spans", None)
+        if _qspans is not None:
+            _qentry = _qspans.pop(job.id, None)
+            if _qentry is not None:
+                try:
+                    _qentry[0].end_span(_qentry[1])
+                except Exception:  # noqa: BLE001
+                    pass
         # Registration may already have been projected before this task gets
         # its first loop slice. The runner then awaits user work, so waiting
         # for its next progress/settle notification would freeze started_at.
@@ -1947,6 +1992,9 @@ class AsyncJobManager:
             # Same transition as the settle stamp: after this line retention may
             # erase the row immediately without erasing its financial history.
             self._record_settled_accounting(job)
+            # Radient Guard task timing (slice L3): a no-op attribute read
+            # unless a live ``task_time`` consent installed the sink; never raises.
+            _guard_note_job_settled(job)
         event = self._settled_events.get(job.id)
         if event is not None:
             event.set()

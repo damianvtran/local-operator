@@ -23,5 +23,35 @@
     "role": "lop CLI help text",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "status describes pointer, generations, and the build a newly launched lop would load; lop is an executable token."
+  },
+  "cli.install_help.check": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "check verifies dependency metadata consistency and runs an in-process HTTP /health check against the current install; preserve `/health` as a literal route token."
+  },
+  "cli.install_help.repair": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "repair rebuilds or reinstalls dependencies cleanly if the current install is unhealthy, and falls back to rolling back to a verified-healthy generation if the fresh rebuild fails."
+  },
+  "cli.install_help.rollback": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "rollback moves the literal `current` pointer back to a verified-healthy previous generation and never deletes any generation; preserve `current` verbatim."
+  },
+  "cli.install_help.force": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "--force option for `lop install repair`: forces a fresh reinstall even when health checks currently pass."
+  },
+  "cli.install_help.generation": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Optional positional argument for `lop install rollback`: a generation directory name under generations/. Defaults to the newest verified-healthy previous generation."
+  },
+  "cli.install_help.no_services": {
+    "role": "lop CLI help text",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "--no-services option for `lop install repair` and `lop install rollback`: skips refreshing running `lop serve` daemons and supervised services; preserve `lop serve` verbatim."
   }
 }

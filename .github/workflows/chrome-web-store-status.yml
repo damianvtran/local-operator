@@ -35,8 +35,9 @@ name: Chrome Web Store review status
 
 on:
   # Scheduled runs always execute the default branch (main) at its tip.
+  # Daily poll (relaxed from hourly; use workflow_dispatch when actively awaiting review).
   schedule:
-    - cron: '17 * * * *'
+    - cron: '17 14 * * *'
   # Deliberately no inputs: the poll reads one fixed item and takes nothing
   # from the dispatcher.
   workflow_dispatch:
@@ -91,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
       - name: Require the workflow to run from main
         run: |
           set -euo pipefail
@@ -102,11 +103,15 @@ jobs:
             echo "::error::status polling must run from refs/heads/main, not $GITHUB_REF"
             exit 1
           }
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor HEAD origin/main || {
-            echo "::error::status polling must run from a commit on main"
-            exit 1
-          }
+          head_sha="$(git rev-parse HEAD)"
+          main_sha="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [[ "$head_sha" != "$main_sha" ]]; then
+            git fetch --depth=50 --no-tags origin main
+            git merge-base --is-ancestor HEAD origin/main || {
+              echo "::error::status polling must run from a commit on main"
+              exit 1
+            }
+          fi
       - name: Verify protected environment configuration
         env:
           GITHUB_TOKEN: ${{ github.token }}

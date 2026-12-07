@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
+import os
 import pathlib
+import sqlite3
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
@@ -33,9 +39,403 @@ from local_operator.server.routes.desktop_sessions import (
 )
 from local_operator.server.utils.desktop_auth import DesktopAuth
 from local_operator.server.utils.desktop_commands import command_catalogue
+from local_operator.server.utils.executors import run_interactive
 from local_operator.slash_commands import slash_command_for
+from local_operator.stat_cache import StatFileCache, StatSig, clone_json, stat_sig
 
 router = APIRouter(tags=["Desktop catalogues"], dependencies=[Depends(require_desktop)])
+
+# Stat-validated caches for read-only catalogue disk inputs (config.yml,
+# provider discovery caches, and models.dev pricing). Never create files on
+# read, and always validate ``(st_dev, st_ino, st_size, st_mtime_ns)`` before
+# reusing parsed data.
+_CONFIG_VALUES_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=16)
+_CATALOGUE_SNAPSHOT_LOCK = threading.RLock()
+_CATALOGUE_SNAPSHOT_MAX = 16
+_CATALOGUE_SNAPSHOTS: OrderedDict[Any, tuple[tuple[Any, ...], bool]] = OrderedDict()
+
+
+@dataclasses.dataclass(frozen=True)
+class _AuthCatalogueState:
+    """Event-loop snapshot of AuthStore state needed to build a catalogue off-loop.
+
+    D18 invariant: ``AuthStore`` holds a SQLite connection owned by the
+    event-loop thread. Reading ``usable_providers()`` and OAuth account scopes
+    here (~0.02 ms) keeps all AuthStore SQLite access strictly on the event loop
+    while letting the heavy disk/JSON/pricing catalogue assembly execute safely
+    on ``executors.interactive``.
+    """
+
+    usable: set[str] | None
+    standard: bool
+    config_dir: pathlib.Path | None
+    account_scopes: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    api_key_overrides: frozenset[str] = frozenset()
+
+
+def _load_config_values_yaml(path: pathlib.Path) -> dict[str, Any] | None:
+    """Parse ``config.yml``'s ``values`` mapping without creating files."""
+    import yaml
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw)
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return {}
+    values = data.get("values")
+    return values if isinstance(values, dict) else {}
+
+
+def _read_cached_config_values(cfg_dir: pathlib.Path) -> dict[str, Any]:
+    """Stat-cached read of ``<cfg_dir>/config.yml`` values (creates nothing)."""
+    cached = _CONFIG_VALUES_CACHE.get_or_load(
+        cfg_dir / "config.yml",
+        _load_config_values_yaml,
+        copy_fn=clone_json,
+    )
+    return cached if cached is not None else {}
+
+
+def _file_stat_sig(path: pathlib.Path) -> StatSig | None:
+    try:
+        return stat_sig(os.stat(path))
+    except OSError:
+        return None
+
+
+def _listing_cache_fingerprint(cache_dir: pathlib.Path) -> tuple[tuple[str, StatSig], ...]:
+    """Stat signature of every ``*.listing.json`` (incl. ``models-dev.listing.json``)."""
+    entries: list[tuple[str, StatSig]] = []
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".listing.json"):
+                    continue
+                try:
+                    entries.append((name, stat_sig(entry.stat(follow_symlinks=True))))
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    entries.sort(key=lambda item: item[0])
+    return tuple(entries)
+
+
+def _read_auth_catalogue_state(controller: Any) -> _AuthCatalogueState:
+    """Read AuthStore facts on the event loop before offloading catalogue I/O."""
+    from local_operator.providers.controller import ProviderController, _chat_providers
+
+    usable = controller.usable_providers()
+    is_standard = (
+        isinstance(controller, ProviderController)
+        and type(controller).initial_catalogue is ProviderController.initial_catalogue
+    )
+    if not is_standard:
+        return _AuthCatalogueState(
+            usable=usable,
+            standard=False,
+            config_dir=getattr(controller, "config_dir", None),
+        )
+
+    override_keys = getattr(controller.auth_store, "override_keys", None)
+    api_key_overrides: set[str] = set()
+    account_scopes: dict[str, str | None] = {}
+    for definition in _chat_providers():
+        has_override = bool(override_keys is not None and override_keys(definition.id))
+        if has_override:
+            api_key_overrides.add(definition.id)
+            controller._catalogue_scopes.pop(definition.id, None)
+            continue
+        if definition.id in {"openai", "meta-muse"}:
+            account_scope = controller._catalogue_scopes.get(definition.id)
+            try:
+                credential_rows = controller.auth_store.list_credentials(definition.id)
+            except sqlite3.ProgrammingError:
+                raise
+            except (sqlite3.Error, OSError):
+                credential_rows = []
+            scopes = {
+                str(
+                    row.data.get("account_id")
+                    or row.data.get("org_id")
+                    or (row.data.get("email") if definition.id == "meta-muse" else None)
+                    or ""
+                )
+                for row in credential_rows
+                if row.credential_type == "oauth" and row.disabled_cause is None
+            }
+            scopes.discard("")
+            if len(scopes) == 1:
+                account_scope = next(iter(scopes))
+            elif account_scope not in scopes:
+                account_scope = None
+            account_scopes[definition.id] = account_scope
+
+    return _AuthCatalogueState(
+        usable=usable,
+        standard=True,
+        config_dir=controller.config_dir,
+        account_scopes=account_scopes,
+        api_key_overrides=frozenset(api_key_overrides),
+    )
+
+
+def _assemble_initial_catalogue_offloop(
+    auth_state: _AuthCatalogueState,
+) -> tuple[list[Any], set[str] | None]:
+    """Assemble first-frame ``CatalogueEntry`` rows off the event loop.
+
+    Uses stat-validated caching over ``config.yml`` and ``cache/*.listing.json``
+    (including ``models-dev.listing.json``) so repeated picker opens skip
+    re-parsing unchanged JSON documents while still applying the fresh
+    event-loop ``usable`` flags on every call.
+    """
+    from local_operator.model.catalogue import default_cache_dir
+    from local_operator.model.discovery import DiscoveredModel, cached_available_models
+    from local_operator.model.naming import model_label
+    from local_operator.model.registry import static_models
+    from local_operator.paths import config_dir as default_config_dir
+    from local_operator.providers.controller import (
+        AGGREGATOR_PROVIDERS,
+        CatalogueEntry,
+        _chat_providers,
+        _price,
+        _price_listing_only_rows,
+    )
+    from local_operator.providers.registry import (
+        ProviderDefinition,
+        credential_provider_id,
+    )
+
+    cache_dir = default_cache_dir()
+    cfg_dir = auth_state.config_dir if auth_state.config_dir is not None else default_config_dir()
+    has_network = (cfg_dir / "network").exists()
+    config_sig = _file_stat_sig(cfg_dir / "config.yml")
+    listing_sigs = _listing_cache_fingerprint(cache_dir)
+    snap_key = (
+        os.fspath(cache_dir),
+        os.fspath(cfg_dir),
+        config_sig,
+        listing_sigs,
+        tuple(sorted(auth_state.account_scopes.items())),
+        tuple(sorted(auth_state.api_key_overrides)),
+    )
+
+    base_entries: tuple[CatalogueEntry, ...] | None = None
+    shared_openai = False
+    if not has_network:
+        with _CATALOGUE_SNAPSHOT_LOCK:
+            cached = _CATALOGUE_SNAPSHOTS.get(snap_key)
+            if cached is not None:
+                _CATALOGUE_SNAPSHOTS.move_to_end(snap_key)
+                base_entries, shared_openai = cached
+
+    if base_entries is None:
+        shared_receipt: dict[str, Any] | None = None
+        if has_network:
+            from local_operator.providers import shared_catalogue
+
+            shared_receipt = shared_catalogue.cached(auth_state.config_dir)
+            shared_openai = shared_receipt is not None
+
+        values: Mapping[str, Any] | None = None
+        listed: list[tuple[ProviderDefinition, list[DiscoveredModel]]] = []
+        for definition in _chat_providers():
+            if definition.local_setup and values is None:
+                values = _read_cached_config_values(cfg_dir)
+            has_api_key_override = definition.id in auth_state.api_key_overrides
+            account_scope = auth_state.account_scopes.get(definition.id)
+            models_list, _status = cached_available_models(
+                definition.id,
+                cache_dir=cache_dir,
+                values=values,
+                config_dir=auth_state.config_dir,
+                allow_shared=not has_api_key_override,
+                **({"account_id": account_scope} if account_scope is not None else {}),
+            )
+            if (
+                definition.id == "openai"
+                and not has_api_key_override
+                and account_scope is None
+                and has_network
+            ):
+                from local_operator.providers import shared_catalogue
+
+                if shared_receipt is not None:
+                    models_list = shared_catalogue.rows(shared_receipt)
+                elif shared_catalogue.approved(auth_state.config_dir):
+                    models_list = []
+            listed.append((definition, models_list))
+
+        priced = _price_listing_only_rows(listed, cache_dir=cache_dir)
+        built: list[CatalogueEntry] = []
+        for definition, models_list in listed:
+            shipped = static_models(credential_provider_id(definition.id))
+            for model in models_list:
+                priced_model = priced.get((definition.id, model.id))
+                if priced_model is not None:
+                    model = priced_model
+                details: dict[str, Any] = {}
+                if model.id not in shipped:
+                    details = {
+                        "max_output_tokens": model.max_tokens,
+                        "supports_tools": model.supports_tools,
+                        "supports_images": model.supports_images,
+                        "supports_audio_input": model.supports_audio_input,
+                        "reasoning": model.reasoning,
+                        "reasoning_efforts": model.reasoning_efforts,
+                        "reasoning_default_effort": model.reasoning_default_effort,
+                        "family": model.family,
+                        "release_date": model.release_date,
+                        "modalities": model.modalities,
+                        "variants": model.variants,
+                    }
+                built.append(
+                    CatalogueEntry(
+                        provider=definition.id,
+                        model_id=model.id,
+                        label=model_label(definition.id, model.id, model.name or "").full,
+                        listing_name=model.name or "",
+                        context_window=max(0, model.context_window),
+                        default_context_window=model.default_context_window,
+                        max_context_window=model.max_context_window,
+                        input_price=_price(model.input_price, definition, free=model.free),
+                        output_price=_price(model.output_price, definition, free=model.free),
+                        connected=False,
+                        aggregated=definition.id in AGGREGATOR_PROVIDERS,
+                        routed=model.routed,
+                        time_of_use=model.time_of_use,
+                        **details,
+                    )
+                )
+        base_entries = tuple(built)
+        if not has_network:
+            with _CATALOGUE_SNAPSHOT_LOCK:
+                _CATALOGUE_SNAPSHOTS[snap_key] = (base_entries, shared_openai)
+                _CATALOGUE_SNAPSHOTS.move_to_end(snap_key)
+                while len(_CATALOGUE_SNAPSHOTS) > _CATALOGUE_SNAPSHOT_MAX:
+                    _CATALOGUE_SNAPSHOTS.popitem(last=False)
+
+    effective_usable = (
+        (auth_state.usable | {"openai"})
+        if (shared_openai and auth_state.usable is not None)
+        else auth_state.usable
+    )
+    entries = [
+        dataclasses.replace(
+            row, connected=(effective_usable is None or row.provider in effective_usable)
+        )
+        for row in base_entries
+    ]
+    return entries, effective_usable
+
+
+def _read_live_auth_snapshot(
+    controller: Any,
+) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
+    """Read AuthStore facts on the event loop for ``live=True`` failure analysis."""
+    usable = controller.usable_providers()
+    try:
+        stored_rows = controller.auth_store.list_credentials(provider=None)
+        stored = {row.provider for row in stored_rows}
+        if "meta-muse" in stored and not controller.has_any_credential("meta-muse"):
+            stored.discard("meta-muse")
+        oauth_providers = {row.provider for row in stored_rows if row.credential_type == "oauth"}
+    except sqlite3.ProgrammingError:
+        raise
+    except (sqlite3.Error, OSError):
+        return usable, None, None
+    return usable, stored, oauth_providers
+
+
+def _finish_live_catalogue_offloop(
+    *,
+    entries: list[Any],
+    statuses: Mapping[str, str],
+    config_dir: pathlib.Path | None,
+    usable: set[str] | None,
+    stored: set[str] | None,
+    oauth_providers: set[str] | None,
+    scope: Literal["usable", "all"],
+    current: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, str], bool, int]:
+    """Compute live failure map, access filter, and wire projection off-loop.
+
+    Moves the encrypted secret-store scan (``stored_provider_env_keys``),
+    ``config.yml`` read, shared-catalogue receipt check, and dict projection
+    off the event loop without touching ``AuthStore`` from a worker thread.
+    """
+    from local_operator.paths import config_dir as default_config_dir
+    from local_operator.providers import shared_catalogue
+    from local_operator.providers.catalogue import split_by_access
+    from local_operator.providers.controller import (
+        CATALOGUE_FAILURE_REASON,
+        FAILED_LISTING_STATUSES,
+        NO_LISTING_PROVIDERS,
+    )
+    from local_operator.providers.local import configured_local_providers
+    from local_operator.providers.registry import (
+        PROVIDER_REGISTRY,
+        credential_file_names,
+        credential_provider_id,
+        get_provider_definition,
+        stored_provider_env_keys,
+    )
+
+    cfg_dir = config_dir if config_dir is not None else default_config_dir()
+    config_values = _read_cached_config_values(cfg_dir)
+    configured_local = configured_local_providers(config_values)
+
+    engaged: set[str] | None
+    if usable is None:
+        engaged = None
+    else:
+        engaged = set(usable)
+        if stored is not None and oauth_providers is not None:
+            legacy = set(stored_provider_env_keys(config_dir))
+            for definition in PROVIDER_REGISTRY:
+                storage = credential_provider_id(definition.id)
+                if definition.store_credentials_as and storage in oauth_providers:
+                    continue
+                if storage in stored or any(
+                    name in legacy for name in credential_file_names(definition.id)
+                ):
+                    engaged.add(definition.id)
+
+    contributed = {entry.provider for entry in entries}
+    failures: dict[str, str] = {}
+    for provider, status in statuses.items():
+        if provider == "openai" and status in {"owner_unavailable", "unsupported"}:
+            failures[provider] = CATALOGUE_FAILURE_REASON
+            continue
+        if provider in NO_LISTING_PROVIDERS:
+            continue
+        definition = get_provider_definition(provider)
+        if definition is not None and definition.local_setup:
+            if provider not in configured_local:
+                continue
+        elif engaged is not None and provider not in engaged:
+            continue
+        if status in FAILED_LISTING_STATUSES or (
+            status == "static" and provider not in contributed
+        ):
+            failures[provider] = CATALOGUE_FAILURE_REASON
+
+    effective_usable = usable
+    if effective_usable is not None and (cfg_dir / "network").exists():
+        if shared_catalogue.cached(config_dir) is not None:
+            effective_usable = effective_usable | {"openai"}
+
+    credentials_known = effective_usable is not None
+    hidden = 0
+    filtered = entries
+    if scope == "usable":
+        filtered, hidden = split_by_access(entries, usable=effective_usable, current=current)
+    projected = [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered]
+    return projected, failures, credentials_known, hidden
 
 
 class CommandMetadata(BaseModel):
@@ -164,6 +564,7 @@ async def commands():
 
 @router.get("/v1/desktop/models", response_model=CRUDResponse[Catalogue])
 async def models(
+    request: Request,
     live: bool = False,
     # ``all`` stays the default so every shipped client sees byte-identical rows
     # (the new fields below are additive). The access-aware picker opts in with
@@ -197,104 +598,121 @@ async def models(
                 ProviderController,
             )
 
-            # The engagement view this route's live read fetches by is one extra
-            # synchronous cost on the loop thread, and it belongs in this list for
-            # the same reason the others do: `_engaged_providers` is one
-            # `open_store()` over the encrypted secret store (measured ~8.6-20.4 ms
-            # with a store on disk, ~0.09 ms without, against ~0.018 ms for
-            # `usable_providers()` alone — medians of 25 calls each, isolated root,
-            # fleet host), and on a host whose store exists with no
-            # broker listening it can start a secret-broker daemon. Bounded and small
-            # beside the live fetch fan-out it feeds, and deliberately not memoised on
-            # the controller -- the store can change between the two calls a request
-            # makes.
             entries, statuses = await controller.live_catalogue(ttl_s=PICKER_TTL_S)
-            # WHICH providers count as failing is ``catalogue_failures``'s
-            # question now, and it lives on the controller so every desktop
-            # surface asks it once from the same facts (config for the local
-            # endpoints, ``usable_providers()`` for the rest, and the row count
-            # that separates a row-less ``static`` from a provider whose bundled
-            # rows are exactly what the user asked to see). The deliberate
-            # silences are unchanged from before the rule moved: a row-ful
-            # ``static``/``unauthenticated`` provider has answered the user's
-            # question, and the TUI footer names the missing credential (D1,
-            # R1-4/Q1). This route only publishes the answer, in the same shape
-            # the mobile daemon's model route uses.
-            #
-            # The VALUE is the controller's one generic sentence on purpose: the
-            # surface that consumes this reads only the keys, and provider
-            # exceptions can carry response bodies or credential URLs, so an
-            # unvetted reason string must never reach the wire here.
-            failures = controller.catalogue_failures(entries, statuses)
             # Called on the CLASS, as the mobile daemon does: it is a pure
             # function of ``statuses``, and the route's stand-in controllers
             # (tests, older embedders) predate the method (code review R1-1).
             provider_status = ProviderController.provider_notices(statuses)
-        else:
-            # NOT `asyncio.to_thread`, and the reason is CORRECTNESS rather than
-            # cost: the AuthStore's sqlite connection is created on the event-loop
-            # thread, so reading it from a worker raised `ProgrammingError`, which
-            # `usable_providers()` reported as "store unreadable" and the
-            # catalogue turned into "everything is connected" on a machine with
-            # no credentials (D18). Keep this call on the loop thread.
-            #
-            # The cost claim that used to stand here -- "`initial_catalogue` is
-            # synchronous and I/O-free by contract (measured 0.21 ms median,
-            # 0.77 ms max)" -- is FALSE since the first frame began reading every
-            # provider's cached listing, so it is replaced rather than left to
-            # mislead (agent review round 2, R2-2). What the call really does now,
-            # all of it disk and none of it a request: the cache document per
-            # provider, config.yml ONCE (only when a local provider is in the
-            # registry), and -- only when a cached listing contributed a model the
-            # shipped registry does not carry -- one keyless price document.
-            #
-            # Sized on 2026-09-24 on the fleet host, isolated HOME/config, 25-call
-            # median after a warm-up, three runs: 1.3-2.0 ms empty-cached, 1.3-1.6
-            # ms with a listing-only row and no price document on disk, 2.5-4.4 ms
-            # with a 138 KiB models.dev projection to read. Ranges, not a
-            # constant: the magnitude is this rig's and moves with the fleet.
-            # It stays on the loop thread: single-digit milliseconds, and the hop
-            # is what broke the credential store.
-            entries = controller.initial_catalogue()
-        # `CatalogueEntry.connected` is True both when a provider IS usable and
-        # when the credential store could not be read at all -- the deliberate
-        # "show everything rather than claim you own no models" degradation. For
-        # LISTING that is right; for LABELLING it is not, and it put every model
-        # under a "Connected" heading on a fixture with no credentials (D5).
-        # Carrying the uncertainty separately lets the picker keep listing
-        # everything while only claiming what is known.
-        #
-        # ONE read answers both the flag and the filter, so a request can never
-        # report `credentials_known: true` beside a filter that ran on a
-        # different (or failed) read. Still on the loop thread (D18 above).
-        usable = controller.usable_providers()
-        if usable is not None:
-            # The authoring catalogue already offers a model from an approved
-            # machine share; filtering it out here made the picker say "no models
-            # are signed in" while `/v1/models` offered it. Add only the provider
-            # id whose CURRENT receipt the same controller eligibility proves.
-            #
-            # ASK DEFENSIVELY: this route serves every controller the app is
-            # handed, including stand-ins that predate the capability, and a
-            # hard reference turned each of them into a 500 on this page. An
-            # optional capability is exactly that — its absence means "no
-            # share to union", which is the pre-feature behaviour.
-            shared_provider = getattr(controller, "shared_catalogue_provider", None)
-            shared = shared_provider() if callable(shared_provider) else None
-            if isinstance(shared, str) and shared:
-                usable = usable | {shared}
-        credentials_known = usable is not None
-        hidden = 0
-        if scope == "usable":
-            # `usable is None` filters nothing -- an unreadable store must not
-            # present as "you own no models" -- and says so via
-            # `credentials_known`. The predicate is the picker seam's own.
-            from local_operator.providers.catalogue import split_by_access
+            standard_live = (
+                isinstance(controller, ProviderController)
+                and type(controller).catalogue_failures is ProviderController.catalogue_failures
+            )
+            if standard_live:
+                # D18-safe split: read AuthStore rows on the event loop (~0.02 ms),
+                # then offload the secret-store scan (`stored_provider_env_keys`),
+                # config.yml read, shared-catalogue receipt check, access split,
+                # and dict serialization onto `executors.interactive`.
+                usable, stored, oauth_providers = _read_live_auth_snapshot(controller)
+                (
+                    projected,
+                    failures,
+                    credentials_known,
+                    hidden,
+                ) = await run_interactive(
+                    request.app,
+                    _finish_live_catalogue_offloop,
+                    entries=entries,
+                    statuses=statuses,
+                    config_dir=controller.config_dir,
+                    usable=usable,
+                    stored=stored,
+                    oauth_providers=oauth_providers,
+                    scope=scope,
+                    current=current,
+                )
+            else:
+                failures = controller.catalogue_failures(entries, statuses)
+                usable = controller.usable_providers()
+                if usable is not None:
+                    shared_provider = getattr(controller, "shared_catalogue_provider", None)
+                    shared = shared_provider() if callable(shared_provider) else None
+                    if isinstance(shared, str) and shared:
+                        usable = usable | {shared}
+                credentials_known = usable is not None
 
-            entries, hidden = split_by_access(entries, usable=usable, current=current)
+                def _project_stub_live() -> tuple[list[dict[str, Any]], int]:
+                    hidden_count = 0
+                    filtered = entries
+                    if scope == "usable":
+                        from local_operator.providers.catalogue import split_by_access
+
+                        filtered, hidden_count = split_by_access(
+                            entries, usable=usable, current=current
+                        )
+                    return (
+                        [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
+                        hidden_count,
+                    )
+
+                projected, hidden = await run_interactive(request.app, _project_stub_live)
+        else:
+            # D18-safe off-loop split: read AuthStore SQLite state
+            # (`usable_providers()` and OAuth account scopes) on the event loop
+            # (~0.02 ms) so a worker thread NEVER touches the event-loop-owned
+            # SQLite connection, then offload the heavy disk/JSON/pricing
+            # catalogue assembly onto `executors.interactive`.
+            auth_state = _read_auth_catalogue_state(controller)
+            if auth_state.standard:
+
+                def _build_initial_payload() -> tuple[list[dict[str, Any]], bool, int]:
+                    built_entries, effective_usable = _assemble_initial_catalogue_offloop(
+                        auth_state
+                    )
+                    known = effective_usable is not None
+                    hidden_count = 0
+                    if scope == "usable":
+                        from local_operator.providers.catalogue import split_by_access
+
+                        built_entries, hidden_count = split_by_access(
+                            built_entries, usable=effective_usable, current=current
+                        )
+                    rows = [
+                        dataclasses.asdict(row) | {"selector": row.selector}
+                        for row in built_entries
+                    ]
+                    return rows, known, hidden_count
+
+                projected, credentials_known, hidden = await run_interactive(
+                    request.app, _build_initial_payload
+                )
+            else:
+                entries = controller.initial_catalogue()
+                usable = auth_state.usable
+                if usable is not None:
+                    shared_provider = getattr(controller, "shared_catalogue_provider", None)
+                    shared = shared_provider() if callable(shared_provider) else None
+                    if isinstance(shared, str) and shared:
+                        usable = usable | {shared}
+                credentials_known = usable is not None
+
+                def _project_stub_initial() -> tuple[list[dict[str, Any]], int]:
+                    hidden_count = 0
+                    filtered = entries
+                    if scope == "usable":
+                        from local_operator.providers.catalogue import split_by_access
+
+                        filtered, hidden_count = split_by_access(
+                            entries, usable=usable, current=current
+                        )
+                    return (
+                        [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
+                        hidden_count,
+                    )
+
+                projected, hidden = await run_interactive(request.app, _project_stub_initial)
         return reply(
             {
-                "models": [dataclasses.asdict(row) | {"selector": row.selector} for row in entries],
+                "models": projected,
                 "source": "live" if live else "initial",
                 "errors": failures,
                 "credentials_known": credentials_known,
@@ -584,7 +1002,7 @@ async def analytics(
         finally:
             store.close()
 
-    return reply({"data": await asyncio.to_thread(read_report)})
+    return reply({"data": await run_interactive(request.app, read_report)})
 
 
 @router.get("/v1/desktop/analytics/models", response_model=CRUDResponse[Report])
@@ -644,7 +1062,7 @@ async def analytics_models(
         finally:
             store.close()
 
-    return reply({"data": await asyncio.to_thread(read_rates)})
+    return reply({"data": await run_interactive(request.app, read_rates)})
 
 
 #: The `info.get` fields `LiveState()` leaves at a dataclass DEFAULT and this
@@ -713,7 +1131,7 @@ def _unmeasure_live_half(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 @router.get("/v1/desktop/info", response_model=CRUDResponse[Report])
-async def info():
+async def info(request: Request):
     """The host read behind the desktop ``/info`` panel.
 
     No parameters, because ``/info`` has exactly one answer per host — the same
@@ -742,7 +1160,7 @@ async def info():
     """
     from local_operator.info.collect import LiveState, collect_snapshot
 
-    snapshot = await asyncio.to_thread(collect_snapshot, LiveState())
+    snapshot = await run_interactive(request.app, collect_snapshot, LiveState())
     return reply({"data": _unmeasure_live_half(dataclasses.asdict(snapshot))})
 
 
@@ -843,20 +1261,82 @@ async def session_report(
         ]
         return payload
 
-    return reply({"data": await asyncio.to_thread(read_report)})
+    return reply({"data": await run_interactive(request.app, read_report)})
+
+
+_SKILLS_CACHE_MAX = 16
+#: Bounded cache of projected skill catalogues keyed by
+#: ``(roots_key, cfg_key, ecosystem_key, fingerprint, links_sig)``.
+#: Stores ``(discovered, warnings, version, rows, links, tree_sigs)`` where
+#: ``tree_sigs`` validates every file inside each skill directory so edits to
+#: reference files (not just ``SKILL.md``) invalidate immediately.
+_SKILLS_CATALOGUE_CACHE: "OrderedDict[tuple[Any, ...], tuple[Any, ...]]" = OrderedDict()
+#: Bounded cache of ``(discovered, warnings, version)`` keyed by
+#: ``(roots_key, cfg_key, fingerprint)`` so link or reference-file edits skip
+#: re-parsing unchanged ``SKILL.md`` frontmatter.
+_SKILLS_DISCOVERY_CACHE: "OrderedDict[tuple[Any, ...], tuple[list[Any], list[str], str]]" = (
+    OrderedDict()
+)
+_SKILLS_CACHE_LOCK = threading.Lock()
+_SKILLS_IN_FLIGHT: dict[
+    tuple[Any, ...], tuple[asyncio.AbstractEventLoop, asyncio.Task[tuple[Any, ...]]]
+] = {}
+
+
+def _skill_links_sig(
+    config_dir: pathlib.Path | None,
+) -> tuple[tuple[int, int, int], tuple[tuple[str, int, int, int], ...]] | None:
+    if config_dir is None:
+        return None
+    from local_operator.hub_sync.provenance import baselines_dir
+
+    directory = baselines_dir(config_dir)
+    try:
+        dir_st = os.stat(directory)
+    except OSError:
+        return None
+    items: list[tuple[str, int, int, int]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.startswith("skill-") and name.endswith(".json")):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((name, st.st_ino, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return None
+    items.sort(key=lambda row: row[0])
+    return (dir_st.st_ino, dir_st.st_size, dir_st.st_mtime_ns), tuple(items)
+
+
+def _skill_trees_sig(discovered: list[Any], desktop_skills: Any) -> tuple[Any, ...] | None:
+    sigs: list[Any] = []
+    for item in discovered:
+        resolved = desktop_skills._real(item.base_dir)
+        sig = desktop_skills._skill_tree_sig(pathlib.Path(resolved))
+        if sig is None:
+            return None
+        sigs.append((resolved, sig))
+    return tuple(sigs)
 
 
 async def _read_skills(
-    roots: list[pathlib.Path], name: str | None, *, config_dir: pathlib.Path | None = None
+    roots: list[pathlib.Path],
+    name: str | None,
+    *,
+    config_dir: pathlib.Path | None = None,
+    target: Any = None,
 ) -> dict[str, Any]:
     """One root set's catalogue: rows, warnings, ``version``, optional detail.
 
-    ONE SCAN PER REQUEST, no server-side cache: the body carries ``version``,
-    the runtime's own change-detector (``roots_fingerprint`` — the same gate a
-    session's own rescan uses) digested to 16 hex characters, so a caller can
-    cache the vocabulary per folder and refetch exactly when the tree the
-    version describes changes. The scan and the fingerprint run in ONE worker
-    thread because both stat the same tree.
+    Combines ``roots_fingerprint`` and ``discover_skills`` inside one re-entrant
+    ``managed_skill_read`` scope, caches discovery/rows against exact stat
+    fingerprints (including per-skill tree stats so reference edits invalidate
+    immediately), and single-flights concurrent reads for the same root set.
 
     ``name`` resolves through the runtime's closed ``skill://`` resolver, never
     through a caller-supplied path.
@@ -864,36 +1344,127 @@ async def _read_skills(
     from local_operator.skills import discover_skills
     from local_operator.skills.api import resolve_skill_url, roots_fingerprint
 
-    def read() -> tuple[list[Any], list[str], str]:
-        if config_dir is None:
-            discovered, warnings = discover_skills(roots)
-            fingerprint = roots_fingerprint(roots)
+    roots_key = tuple(os.fspath(r) for r in roots)
+    cfg_key = os.fspath(config_dir) if config_dir is not None else None
+    flight_key = (roots_key, cfg_key)
+
+    def read_and_project() -> (
+        tuple[list[Any], list[str], str, list[dict[str, Any]], dict[str, Any]]
+    ):
+        if config_dir is not None:
+            from local_operator.hub_sync.skill_storage import managed_skill_read
+
+            guard: Any = managed_skill_read(config_dir)
         else:
-            discovered, warnings = discover_skills(roots, config_dir=config_dir)
-            fingerprint = roots_fingerprint(roots, config_dir=config_dir)
-        digest = hashlib.sha256(
-            json.dumps(list(fingerprint), separators=(",", ":")).encode("utf-8")
-        )
-        return discovered, warnings, digest.hexdigest()[:16]
+            guard = contextlib.nullcontext()
+        with guard:
+            fingerprint = (
+                roots_fingerprint(roots)
+                if config_dir is None
+                else roots_fingerprint(roots, config_dir=config_dir)
+            )
+            links_sig = _skill_links_sig(config_dir)
+            eco_roots: tuple[pathlib.Path, ...] = ()
+            eco_key: tuple[str, ...] = ()
+            desktop_skills_mod: Any = None
+            if config_dir is not None:
+                from local_operator.server.utils import desktop_skills as _ds
+                from local_operator.skills.api import ecosystem_skill_roots
 
-    discovered, warnings, version = await asyncio.to_thread(read)
+                desktop_skills_mod = _ds
+                eco_roots = tuple(ecosystem_skill_roots())
+                eco_key = tuple(os.fspath(r) for r in eco_roots)
+            home_key = os.fspath(pathlib.Path.home())
+            full_key = (roots_key, cfg_key, home_key, eco_key, fingerprint, links_sig)
+            with _SKILLS_CACHE_LOCK:
+                cached_full = _SKILLS_CATALOGUE_CACHE.get(full_key)
+                if cached_full is not None:
+                    _SKILLS_CATALOGUE_CACHE.move_to_end(full_key)
+            if cached_full is not None:
+                c_disc, c_warn, c_ver, c_rows, c_links, c_trees = cached_full
+                if desktop_skills_mod is None or (
+                    c_trees is not None and _skill_trees_sig(c_disc, desktop_skills_mod) == c_trees
+                ):
+                    return c_disc, c_warn, c_ver, [dict(r) for r in c_rows], c_links
+
+            disc_key = (roots_key, cfg_key, fingerprint)
+            with _SKILLS_CACHE_LOCK:
+                cached_disc = _SKILLS_DISCOVERY_CACHE.get(disc_key)
+                if cached_disc is not None:
+                    _SKILLS_DISCOVERY_CACHE.move_to_end(disc_key)
+            if cached_disc is not None:
+                discovered, warnings, version = cached_disc
+            else:
+                if config_dir is None:
+                    discovered, warnings = discover_skills(roots)
+                else:
+                    discovered, warnings = discover_skills(roots, config_dir=config_dir)
+                digest = hashlib.sha256(
+                    json.dumps(list(fingerprint), separators=(",", ":")).encode("utf-8")
+                )
+                version = digest.hexdigest()[:16]
+                with _SKILLS_CACHE_LOCK:
+                    _SKILLS_DISCOVERY_CACHE[disc_key] = (discovered, warnings, version)
+                    _SKILLS_DISCOVERY_CACHE.move_to_end(disc_key)
+                    while len(_SKILLS_DISCOVERY_CACHE) > _SKILLS_CACHE_MAX:
+                        _SKILLS_DISCOVERY_CACHE.popitem(last=False)
+
+        if config_dir is None or desktop_skills_mod is None:
+            rows = [{"name": item.name, "description": item.description} for item in discovered]
+            links: dict[str, Any] = {}
+            tree_sigs: tuple[Any, ...] | None = ()
+            cacheable = True
+        else:
+            # Capture tree and link signatures both before AND after building
+            # rows (outside ``managed_skill_read``) so a concurrent edit cannot
+            # pin pre-edit rows under post-edit stats.
+            before_trees = _skill_trees_sig(discovered, desktop_skills_mod)
+            before_links = _skill_links_sig(config_dir)
+            links = desktop_skills_mod.link_index(config_dir)
+            classifier = desktop_skills_mod.SourceClassifier(config_dir, list(eco_roots), links)
+            rows = desktop_skills_mod.build_rows(discovered, classifier, links)
+            after_trees = _skill_trees_sig(discovered, desktop_skills_mod)
+            after_links = _skill_links_sig(config_dir)
+            tree_sigs = after_trees
+            cacheable = (
+                before_trees is not None
+                and after_trees == before_trees
+                and before_links == links_sig
+                and after_links == before_links
+            )
+        if cacheable and tree_sigs is not None:
+            frozen_rows = tuple(dict(r) for r in rows)
+            with _SKILLS_CACHE_LOCK:
+                _SKILLS_CATALOGUE_CACHE[full_key] = (
+                    discovered,
+                    warnings,
+                    version,
+                    frozen_rows,
+                    links,
+                    tree_sigs,
+                )
+                _SKILLS_CATALOGUE_CACHE.move_to_end(full_key)
+                while len(_SKILLS_CATALOGUE_CACHE) > _SKILLS_CACHE_MAX:
+                    _SKILLS_CATALOGUE_CACHE.popitem(last=False)
+        return discovered, warnings, version, rows, links
+
+    loop = asyncio.get_running_loop()
+    in_flight = _SKILLS_IN_FLIGHT.get(flight_key)
+    if in_flight is not None and in_flight[0] is loop and not in_flight[1].done():
+        discovered, warnings, version, shared_rows, links = await asyncio.shield(in_flight[1])
+        rows = [dict(r) for r in shared_rows]
+    else:
+        task = loop.create_task(run_interactive(target, read_and_project))
+        _SKILLS_IN_FLIGHT[flight_key] = (loop, task)
+        try:
+            discovered, warnings, version, shared_rows, links = await asyncio.shield(task)
+            rows = [dict(r) for r in shared_rows]
+        finally:
+            current = _SKILLS_IN_FLIGHT.get(flight_key)
+            if current is not None and current[1] is task:
+                _SKILLS_IN_FLIGHT.pop(flight_key, None)
+
     by_name = {item.name: item for item in discovered}
-
-    def project() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        # ``skill_library:1``: the additive per-row fields. Classification needs
-        # the config dir (the managed root and the link store both live under it,
-        # and ``LOCAL_OPERATOR_CONFIG_DIR`` may move them); a caller that supplied
-        # none gets the historical two-key rows.
-        if config_dir is None:
-            return [{"name": item.name, "description": item.description} for item in discovered], {}
-        from local_operator.server.utils import desktop_skills
-        from local_operator.skills.api import ecosystem_skill_roots
-
-        links = desktop_skills.link_index(config_dir)
-        classifier = desktop_skills.SourceClassifier(config_dir, ecosystem_skill_roots(), links)
-        return desktop_skills.build_rows(discovered, classifier, links), links
-
-    rows, links = await asyncio.to_thread(project)
     detail = None
     skill_detail = None
     if name is not None:
@@ -901,11 +1472,12 @@ async def _read_skills(
         if row is None:
             raise HTTPException(404, _wd.skill_not_found().envelope())
         if name in by_name:
-            detail = await asyncio.to_thread(resolve_skill_url, "skill://" + name, by_name)
+            detail = await run_interactive(target, resolve_skill_url, "skill://" + name, by_name)
         if config_dir is not None:
             from local_operator.server.utils import desktop_skills
 
-            skill_detail = await asyncio.to_thread(
+            skill_detail = await run_interactive(
+                target,
                 desktop_skills.build_detail,
                 row,
                 by_name.get(name),
@@ -969,7 +1541,10 @@ async def skills(
         return reply(
             {
                 "data": await _read_skills(
-                    roots, name, config_dir=request.app.state.config_manager.config_dir
+                    roots,
+                    name,
+                    config_dir=request.app.state.config_manager.config_dir,
+                    target=request.app,
                 )
             }
         )
@@ -981,7 +1556,10 @@ async def skills(
         return reply(
             {
                 "data": await _read_skills(
-                    roots, name, config_dir=request.app.state.config_manager.config_dir
+                    roots,
+                    name,
+                    config_dir=request.app.state.config_manager.config_dir,
+                    target=request.app,
                 )
             }
         )
@@ -1081,7 +1659,7 @@ async def _skill_write(request: Request, key: str, body: Input, work: Any) -> CR
             except (LinkError, SkillValidationError, TransactionError) as error:
                 raise _skill_write_refusal(error) from None
 
-        return await asyncio.to_thread(run)
+        return await run_interactive(request.app, run)
 
     async with errors(request):
         return reply(
@@ -1193,7 +1771,7 @@ async def failovers(session_id: str, request: Request):
         state = bridge.remote.frontend_state
         from local_operator.settings_io import read_chains
 
-        chains = read_chains(request.app.state.config_manager)
+        chains = await run_interactive(request.app, read_chains, request.app.state.config_manager)
         return reply(
             {
                 "data": {
@@ -1234,14 +1812,29 @@ async def entities(
         if spec.name == "model":
             controller = auth.controller()
             try:
-                # On the loop thread for the same reason as `/v1/desktop/models`
-                # above: the store's connection belongs to this thread, and a
-                # worker turns an unreadable-store degradation into a false
-                # "connected" for every model in the `/model` picker (D18).
-                rows = [
-                    dataclasses.asdict(row) | {"value": row.selector}
-                    for row in controller.initial_catalogue()
-                ]
+                # D18-safe off-loop split: read AuthStore state on the event
+                # loop (~0.02 ms) so a worker thread never touches the
+                # loop-bound SQLite connection, then offload the disk/JSON
+                # catalogue assembly onto ``executors.interactive``.
+                auth_state = _read_auth_catalogue_state(controller)
+                if auth_state.standard:
+
+                    def _build_model_entities() -> list[dict[str, Any]]:
+                        built_entries, _usable = _assemble_initial_catalogue_offloop(auth_state)
+                        return [
+                            dataclasses.asdict(row) | {"value": row.selector}
+                            for row in built_entries
+                        ]
+
+                    rows = await run_interactive(request.app, _build_model_entities)
+                else:
+                    entries = controller.initial_catalogue()
+                    rows = await run_interactive(
+                        request.app,
+                        lambda: [
+                            dataclasses.asdict(row) | {"value": row.selector} for row in entries
+                        ],
+                    )
                 current = state.selected_model
             finally:
                 controller.close()
@@ -1263,35 +1856,45 @@ async def entities(
                 from local_operator.org_chart import resolve_org
                 from local_operator.profile_scope import row_scope
 
-                # The team rows bypass ``team_catalogue`` here, so the additive
-                # scope fact has to be added in this assembly too (LOH-9 S2).
-                # AND they dedupe like the agent path (QA round 2): a session
-                # team racing an account team of the same name is ONE row, and
-                # the composite lists the session one first — the row in force.
-                seen_teams: set[str] = set()
-                rows = []
-                for item in registry.list_teams():
-                    key = str(getattr(item, "name", "") or "").strip().casefold()
-                    if key in seen_teams:
-                        continue
-                    seen_teams.add(key)
-                    rows.append(
-                        item.model_dump(mode="json")
-                        | {"value": item.name, "scope": row_scope(registry, item)}
-                    )
-                if name:
-                    current = dataclasses.asdict(
-                        resolve_org(name, teams=registry, agents=remote.agent_registry)
-                    )
+                def _build_team_entities() -> tuple[list[dict[str, Any]], Any]:
+                    # The team rows bypass ``team_catalogue`` here, so the additive
+                    # scope fact has to be added in this assembly too (LOH-9 S2).
+                    # AND they dedupe like the agent path (QA round 2): a session
+                    # team racing an account team of the same name is ONE row, and
+                    # the composite lists the session one first — the row in force.
+                    seen_teams: set[str] = set()
+                    team_rows: list[dict[str, Any]] = []
+                    for item in registry.list_teams():
+                        key = str(getattr(item, "name", "") or "").strip().casefold()
+                        if key in seen_teams:
+                            continue
+                        seen_teams.add(key)
+                        team_rows.append(
+                            item.model_dump(mode="json")
+                            | {"value": item.name, "scope": row_scope(registry, item)}
+                        )
+                    team_current: Any = None
+                    if name:
+                        team_current = dataclasses.asdict(
+                            resolve_org(name, teams=registry, agents=remote.agent_registry)
+                        )
+                    return team_rows, team_current
+
+                rows, current = await run_interactive(request.app, _build_team_entities)
             else:
                 from local_operator.server.utils.desktop_profiles import (
                     profile_catalogue,
                     profile_detail,
                 )
 
-                rows = [dict(item, value=item["name"]) for item in profile_catalogue(registry)]
-                if name:
-                    current = profile_detail(registry, name)
+                def _build_agent_entities() -> tuple[list[dict[str, Any]], Any]:
+                    agent_rows = [
+                        dict(item, value=item["name"]) for item in profile_catalogue(registry)
+                    ]
+                    agent_current = profile_detail(registry, name) if name else None
+                    return agent_rows, agent_current
+
+                rows, current = await run_interactive(request.app, _build_agent_entities)
         return reply({"command": spec.name, "entities": rows, "current": current})
 
 
@@ -1422,12 +2025,12 @@ async def promote_session_definition(body: SessionPromote, session_id: str, requ
                 return detail | {"promoted": promoted}
 
             if body.dry_run:
-                return reply(await asyncio.to_thread(mutate))
+                return reply(await run_interactive(request.app, mutate))
             return reply(
                 await receipts(request).run(
                     "profile-promote:" + body.request_id,
                     body.model_dump(),
-                    lambda: asyncio.to_thread(mutate),
+                    lambda: run_interactive(request.app, mutate),
                     retry_safe=True,
                 )
             )

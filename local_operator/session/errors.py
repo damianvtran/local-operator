@@ -56,6 +56,52 @@ class AttachmentMissing(ValueError):
         )
 
 
+#: The closed set of ``code`` tokens a child-addressed op may answer with
+#: (docs/SUBAGENT_COMPOSER.md §3.3). ``attachment_missing`` and ``oversized``
+#: belong to the family too but ride their existing classes
+#: (:class:`AttachmentMissing`, the client's ``OversizedRequest``).
+CHILD_INPUT_CODES: frozenset[str] = frozenset(
+    {"unknown_job", "child_not_live", "foreign_job", "model_refused"}
+)
+
+
+class ChildInputRefused(ValueError):
+    """A child-addressed control op (``child_input`` family) was refused.
+
+    One class, a closed-set ``code`` and a ``resumable`` flag: the dispatch
+    writes ``code``/``resumable`` as their own frame fields (additive beside
+    ``message``) so every surface rebuilds its own sentence from the token —
+    "sending will resume this subagent" needs ``child_not_live`` +
+    ``resumable: true``, never prose. ``detail`` is the owner's own clause
+    (the comms refusal line) and is only ever shown locally.
+    """
+
+    error_code = "child_input_refused"
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        job_id: str = "",
+        resumable: bool = False,
+        detail: str = "",
+    ) -> None:
+        self.code = code if code in CHILD_INPUT_CODES else "unknown_job"
+        self.job_id = job_id
+        self.resumable = bool(resumable)
+        self.detail = detail
+        sentence = {
+            "unknown_job": f"no subagent {job_id!r} in this session",
+            "foreign_job": f"job {job_id!r} is not a subagent of this session",
+            "child_not_live": (
+                f"subagent {job_id!r} is not running"
+                + ("; send with resume to pick it back up" if resumable else "")
+            ),
+            "model_refused": f"model selection refused for subagent {job_id!r}",
+        }[self.code]
+        super().__init__(f"{sentence}: {detail}" if detail else sentence)
+
+
 class RemoteDocumentUnsupported(ValueError):
     """A document-bearing send to a conversation owned by another device.
 
@@ -1035,6 +1081,9 @@ def admission_error(
     format_unsupported: bool | None = None,
     reason: str | None = None,
     filename: str | None = None,
+    child_code: str | None = None,
+    resumable: bool | None = None,
+    job_id: str | None = None,
 ) -> ValueError | None:
     """Decode only an enumerated category, never owner-supplied message text.
 
@@ -1146,4 +1195,16 @@ def admission_error(
         # The same closed-set carriage as ``ForkRefused`` directly above: the
         # sentence is rebuilt here from the token, never read off the frame.
         return AsideAdoptRefused(reason=reason if isinstance(reason, str) else "")
+    if code == ChildInputRefused.error_code:
+        # The child-op family: ``code`` is one token from ``CHILD_INPUT_CODES``
+        # (the constructor coerces anything else to ``unknown_job``) and
+        # ``resumable`` a bool; both rebuild the sentence locally.
+        # ``job_id`` is bounded and shape-checked like ``filename``: an id is
+        # the one piece of far-side text the sentence may name.
+        safe_id = job_id if isinstance(job_id, str) and len(job_id) <= 64 else ""
+        return ChildInputRefused(
+            child_code if isinstance(child_code, str) else "",
+            job_id=safe_id,
+            resumable=resumable is True,
+        )
     return None

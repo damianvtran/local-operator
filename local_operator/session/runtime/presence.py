@@ -411,7 +411,8 @@ def ensure_desktop_run_dir(root: Path | None = None) -> Path:
     """``desktop_run_dir``, created 0700 on first use — the WRITERS' spelling."""
     path = desktop_run_dir(root)
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    if (path.stat().st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
     return path
 
 
@@ -434,7 +435,9 @@ def ensure_delivery_dir(root: Path | None = None) -> Path:
     ensure_desktop_run_dir(root)
     path = delivery_dir(root)
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    # Only chmod when mode drifts so periodic presence beats do not dirty inode ctime.
+    if (path.stat().st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
     return path
 
 

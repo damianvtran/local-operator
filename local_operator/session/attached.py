@@ -29,7 +29,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, cast
+from typing import Any, Awaitable, Callable, Literal, TypedDict, cast
 
 from local_operator.harness.approval import ApprovalGate
 from local_operator.harness.approval import ask_approval as call_approval_gate
@@ -307,11 +307,11 @@ NO_OWNER_MEMO_S = 2.0
 #: busy owner paid the full 2 s (4 s when two reads serialised on the bridge lock,
 #: and 17-20 s behind a control attach — measured with a SIGSTOPped runtime).
 #:
-#: 50 ms because a HEALTHY owner's attach is dial + sync + history cut, measured
-#: at 17 ms p50 / 29 ms p95 on this fleet at load ~100, so a live owner still
-#: paints its first frame live; and because the operator's budget for the whole
-#: open is 300 ms, of which the snapshot's own encode is 10-40 ms.
-READ_FIRST_FRAME_GRACE_S = 0.05
+#: 150 ms so p99 healthy local attaches (now ~10-30 ms without full-journal
+#: replay, ``ps`` forks, or serial cold withdrawals) land directly in Frame 1,
+#: while a wedged or SIGSTOPped owner still degrades to a cold frame well inside
+#: the operator's 300 ms open budget.
+READ_FIRST_FRAME_GRACE_S = 0.15
 
 #: The whole envelope a DESKTOP CONTROL call (``/warm``, ``/messages``, every
 #: control route) gives an EXISTING owner to welcome and sync before it is told
@@ -332,6 +332,27 @@ READ_FIRST_FRAME_GRACE_S = 0.05
 #: Scoped to ``surface == "desktop"`` (see ``_foreground_envelope``); every other
 #: surface keeps the historical envelope.
 DESKTOP_CONTROL_ATTACH_S = 3.0
+
+#: Total control-connection deadline for queued-ask mutations (dial + recovery
+#: wait + bounded retry across transient owner rotation). Well inside the
+#: desktop renderer's 20 s per-op deadline while giving an in-flight recovery
+#: or owner rotation room to settle instead of firing an upfront 503.
+DESKTOP_ASK_CONTROL_DEADLINE_S = 6.0
+_DESKTOP_ASK_CONTROL_ATTEMPTS = 2
+_DESKTOP_ASK_CONTROL_RETRY_YIELD_S = 0.15
+#: Runtime capability token advertising the dedicated ask control lane
+#: (``conn.ask_chain`` + unchained live gate answers) on ``SessionRecord``.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
+
+
+def _ask_record_key(record: Any) -> tuple[Any, ...]:
+    """Identify one located owner record across bounded ask-control retries."""
+    pid = getattr(record, "pid", None)
+    port = getattr(record, "control_port", None)
+    if pid is not None or port is not None:
+        return (pid, port)
+    return (id(record),)
+
 
 #: How long a read's RETAINED dial may wait for its canonical sync before the
 #: socket is abandoned.
@@ -1324,6 +1345,49 @@ def _saved_facts_only(state: Any, session_id: str) -> dict[str, Any]:
     return update
 
 
+class _ColdOpenTraceKwargs(TypedDict, total=False):
+    _trace: open_trace.ColdOpenTrace
+
+
+async def _hydrate_image_refs_inline(
+    images: list[dict[str, Any]], *, root: Path | None = None
+) -> list[dict[str, Any]]:
+    """Expand ``{digest, mime_type, ...}`` entries back to inline ``data_b64`` off-loop.
+
+    Used transparently when targeting a peer runtime (another machine's store
+    does not hold local digests) or an older local runtime without
+    ``image-refs-v1``.
+    """
+
+    def _load() -> list[dict[str, Any]]:
+        from local_operator.session.attachments import AttachmentStore
+        from local_operator.session.errors import AttachmentMissing
+
+        store = AttachmentStore(root / "attachments") if root is not None else AttachmentStore()
+        out: list[dict[str, Any]] = []
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            digest = item.get("digest")
+            if isinstance(digest, str) and digest and not item.get("data_b64"):
+                resolved = store.get(digest)
+                if resolved is None:
+                    raise AttachmentMissing(f"image {digest}")
+                data_b64, stored_mime = resolved
+                hydrated: dict[str, Any] = {
+                    "data_b64": data_b64,
+                    "mime_type": str(item.get("mime_type") or stored_mime),
+                }
+                if item.get("origin_path"):
+                    hydrated["origin_path"] = item["origin_path"]
+                out.append(hydrated)
+            else:
+                out.append(item)
+        return out
+
+    return await asyncio.to_thread(_load)
+
+
 class AttachedSession:
     """A SessionProtocol facade backed by one owner's v5 attach socket.
 
@@ -1354,6 +1418,22 @@ class AttachedSession:
     #: readable on EVERY construction path or it is a trap for the next reader.
     _deferred_history: "_DeferredHistory | None" = None
 
+    #: When True on a local placement, ``_load_frontend_history`` skips both
+    #: ``hydrate_deferred_history()`` and ``_load_history(frontend.live_cursor)``
+    #: because the caller (local desktop) paints transcripts through bounded
+    #: page readers rather than ``remote.history()``. Default False keeps TUI,
+    #: mobile, peer viewers, and direct ``AttachedSession`` callers unchanged.
+    _skip_local_history_replay: bool = False
+    #: Plain-journal ``(inode_or_none, byte_offset)`` observed at the last bind
+    #: when ``_skip_local_history_replay`` is active, so ``_recover_runtime``
+    #: replays only the bounded appended suffix instead of the entire journal.
+    #: ``None`` means no plain watermark is held (e.g. archive-only session).
+    _local_replay_watermark: tuple[int | None, int] | None = None
+    #: Optional desktop-bridge hook notified when ``_recover_runtime`` cannot
+    #: satisfy a skipped-replay gap with a bounded suffix read (inode swap,
+    #: truncation, torn line boundary, archive, or growth past 4 MiB).
+    _history_resync_callback: Callable[[], None] | None = None
+
     # Only populated during a traced cold call; never part of frontend state.
     _cold_open_trace: open_trace.ColdOpenTrace | None
 
@@ -1367,9 +1447,11 @@ class AttachedSession:
         owner: "SessionOwner | None" = None,
         seed: "SessionSeed | None" = None,
         slash_consumers: Sequence[str] | None = ATTACHED_SLASH_CONSUMERS,
+        skip_local_history_replay: bool = False,
     ) -> None:
         self._config_dir = config_dir
         self._session_id = session_id
+        self._skip_local_history_replay = bool(skip_local_history_replay)
         #: WHERE THIS SESSION'S RUNTIME LIVES, and how to reach it — the ONE
         #: collaborator the mesh injects (mesh-session-mobility.md §3.1). Three
         #: calls reach through it: the bind's discovery read, the bind's engage and
@@ -1587,6 +1669,8 @@ class AttachedSession:
         self._frontend_store: FrontendStateStore | None = None
         #: Set by the desktop bridge; see :meth:`set_local_cwd_callback`.
         self._local_cwd_callback: Callable[[str], Any] | None = None
+        self._local_replay_watermark: tuple[int | None, int] | None = None
+        self._history_resync_callback: Callable[[], None] | None = None
         #: Store for media that the owner externalized on the live wire, built
         #: on first use (:meth:`_attachment_store`). ``None`` until a frame
         #: actually references an attachment, so a viewer that never sees one
@@ -2217,6 +2301,7 @@ class AttachedSession:
         seed: "SessionSeed | None" = None,
         slash_consumers: Sequence[str] | None = ATTACHED_SLASH_CONSUMERS,
         deferred_history: bool = False,
+        skip_local_history_replay: bool = False,
         _trace_span: str | None = None,
     ) -> "AttachedSession":
         """A viewer bound to NOTHING: durable history and a spool, no runtime.
@@ -2260,6 +2345,7 @@ class AttachedSession:
                     owner=owner,
                     seed=seed,
                     slash_consumers=slash_consumers,
+                    skip_local_history_replay=skip_local_history_replay,
                 )
             if trace is not None:
                 self._cold_open_trace = trace
@@ -2553,7 +2639,15 @@ class AttachedSession:
             # allocations trigger landed on the loop too). ``raw`` is this
             # facade's own parsed row and validation only reads it, so a
             # worker may.
-            durable = await asyncio.to_thread(FrontendSessionState.model_validate, raw)
+            trace = getattr(self, "_cold_open_trace", None)
+            if trace is None:
+                durable = await asyncio.to_thread(FrontendSessionState.model_validate, raw)
+            else:
+                durable = await trace.worker(
+                    open_trace.ColdWorkerPhase.DURABLE_VALIDATE,
+                    FrontendSessionState.model_validate,
+                    raw,
+                )
         except Exception as error:  # noqa: BLE001 — a bad row must not stop the open
             # LOUDLY. Falling back leaves exactly the pre-fix experience — an
             # empty roster and no todos — and at DEBUG that is indistinguishable
@@ -2698,6 +2792,13 @@ class AttachedSession:
                 # and Wakes section (agent review round 1, R1).
                 "wakes": (
                     list(state.wakes) if state.wakes else list(scheduled_rows(durable.wakes))
+                ),
+                # Carry the persisted approval mode onto cold frames so the
+                # permission chip does not flash blank before a runtime binds.
+                **(
+                    {"approval_mode": durable.approval_mode}
+                    if getattr(durable, "approval_mode", "")
+                    else {}
                 ),
                 **self._restored_model_specs(state, durable),
             }
@@ -3300,6 +3401,10 @@ class AttachedSession:
         it to attribute a receipt that predates the serving-identity stamp,
         without a second scan of a transcript that reaches 103 MB.
         """
+        trace = getattr(self, "_cold_open_trace", None)
+        # Trace instrumentation is opt-in; the off path keeps both helpers'
+        # original call contracts, not a new keyword with a null value.
+        trace_kwargs: _ColdOpenTraceKwargs = {"_trace": trace} if trace is not None else {}
         state = await synthesise_cold_state(
             config_dir=self._config_dir,
             session_id=self._session_id,
@@ -3312,16 +3417,19 @@ class AttachedSession:
             # A deferred HIT's record-proved reading, or ``None`` to read the
             # journal (see ``cold_model.resolve_conversation_model``).
             selection=selection,
+            **trace_kwargs,
         )
         if state.selected_model is not None and state.selected_model.provider == "openai":
             # Resolve the account metadata the runtime would, so the band does
             # not divide a real reading by a stale denominator. Metadata must
             # never prevent viewing saved work.
             try:
-                trace = getattr(self, "_cold_open_trace", None)
                 with trace.phase("account_context") if trace else contextlib.nullcontext():
                     model = await resolve_context_metadata(
-                        self._config_dir, state.selected_model, stickiness_key=self._session_id
+                        self._config_dir,
+                        state.selected_model,
+                        stickiness_key=self._session_id,
+                        **trace_kwargs,
                     )
                 state = state.model_copy(update={"selected_model": model, "effective_model": model})
             except Exception:  # noqa: BLE001 — metadata must not prevent viewing saved work
@@ -3619,7 +3727,11 @@ class AttachedSession:
         )
 
     async def attach_existing(
-        self, *, budget: float | None = None, control_budget: float | None = None
+        self,
+        *,
+        budget: float | None = None,
+        control_budget: float | None = None,
+        _owner_lookup_trace: open_trace.ReadAttachOwnerLookupTrace | None = None,
     ) -> bool:
         """Attach if an owner exists, without turning a history read into work.
 
@@ -3736,6 +3848,11 @@ class AttachedSession:
             # UNCHANGED, and a remote owner asks the peer and reproduces both of
             # its states ("no owner" and "an owner that published no record").
             record, owner = await asyncio.to_thread(self._owner.locate)
+            if _owner_lookup_trace is not None:
+                # Observe the existing result before local recovery can turn
+                # PID-only into a record. Memo/retained/cancelled reads that
+                # never reach this line have no observed lookup for this flight.
+                _owner_lookup_trace.record(has_record=record is not None, has_pid=owner is not None)
             if record is None and owner is not None and self._owner.placement.is_local:
                 # AN owner EXISTS but published no LIVE record: an older binary, a
                 # registrant that failed, or — the case a read must not call "no
@@ -3947,6 +4064,15 @@ class AttachedSession:
             from local_operator.session.runtime.types import BUSY_DELIVERY_UNSUPPORTED
 
             raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+        if images and any(
+            isinstance(img, dict) and img.get("digest") and not img.get("data_b64")
+            for img in images
+        ):
+            needs_inline = self.runtime_locality == "another-machine" or not getattr(
+                client, "_image_refs_supported", False
+            )
+            if needs_inline:
+                images = await _hydrate_image_refs_inline(images)
         fields: dict[str, Any] = {"text": text, "images": images, "command_id": command_id}
         if input_mode is not None:
             fields["input_mode"] = input_mode
@@ -3966,7 +4092,23 @@ class AttachedSession:
             fields["delivery"] = delivery
         if inline_ui is True:
             fields["inline_ui"] = True
-        return await client.request_ack_with_duplicate("steer" if steer else "prompt", **fields)
+        if steer:
+            return await client.request_ack_with_duplicate("steer", **fields)
+        # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
+        # ask it to route straight to ``steer`` when a turn is already in flight
+        # in ONE loopback RTT; otherwise keep the legacy 2-RTT
+        # ``TurnInFlight -> steer`` fallback for older runtimes.
+        prompt_kwargs: dict[str, Any] = {"wait_for_turn": False, **fields}
+        if getattr(client, "_auto_steer_supported", False):
+            prompt_kwargs["auto_steer"] = True
+        try:
+            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs)
+        except RuntimeError as exc:
+            from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
+
+            if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
+                raise
+        return await client.request_ack_with_duplicate("steer", **fields)
 
     async def bind_runtime(
         self,
@@ -4559,47 +4701,234 @@ class AttachedSession:
                 return await method(ask_id, by=by, reason=reason, **operator)
             return await method(ask_id, by=by, **operator)
 
+    def _client_supports_ask_lane(self, client: Any) -> bool:
+        """Whether ``client`` is attached to a runtime with a dedicated ask lane."""
+        if (
+            getattr(client, "ask_lane_supported", None) is True
+            or getattr(client, "_ask_lane_supported", None) is True
+        ):
+            return True
+        caps = getattr(client, "capabilities", None)
+        if isinstance(caps, Mapping) and caps.get("ask_lane") is True:
+            return True
+        if client is self._client:
+            record = getattr(self, "_runtime_record", None)
+            record_caps = getattr(record, "capabilities", None)
+            if isinstance(record_caps, (list, tuple, set, frozenset)):
+                return ASK_LANE_CAPABILITY in record_caps
+        return False
+
+    def _can_reuse_client_for_ask(self, client: Any) -> bool:
+        """Whether reusing ``self._client`` for an ask op is sync- and HOL-safe.
+
+        Requires ``_ready_for_events`` so the runtime's ``frontend_sync_pending``
+        gate has already cleared (otherwise ask ops are refused as still
+        connecting). When the runtime advertises the dedicated ask lane, reuse is
+        always HOL-safe even during active turns; for pre-upgrade runtimes, reuse
+        only when no RPC is currently pending on the socket.
+        """
+        if not getattr(self, "_ready_for_events", False):
+            return False
+        if self._client_supports_ask_lane(client):
+            return True
+        pending = getattr(client, "_pending", None)
+        return isinstance(pending, Mapping) and len(pending) == 0
+
+    async def _call_ensure_bound_bounded(self, *, deadline: float) -> None:
+        """Call ``_ensure_bound`` respecting ``deadline`` and reduced test doubles."""
+        ensure_bound = self._ensure_bound
+        try:
+            takes_deadline = "deadline" in inspect.signature(ensure_bound).parameters
+        except (TypeError, ValueError):
+            takes_deadline = False
+        if takes_deadline:
+            await ensure_bound(deadline=deadline)
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            await asyncio.wait_for(ensure_bound(), timeout=remaining)
+
+    async def _await_owner_ready_for_ask(self, *, deadline: float) -> None:
+        """Bind or wait out an in-flight recovery within ``deadline``.
+
+        Unlike bare :meth:`_ensure_bound` — which returns immediately as a no-op
+        when ``self._recovering`` is True — this waits for ``self._runtime_ready``
+        bounded by ``deadline`` and then binds once if recovery released the
+        facade into a cold state (mirroring :meth:`_await_owner_ready`).
+        """
+        if getattr(self, "_recovering", False):
+            runtime_ready = getattr(self, "_runtime_ready", None)
+            if runtime_ready is not None and not runtime_ready.is_set():
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("owner recovery timed out")
+                await asyncio.wait_for(runtime_ready.wait(), timeout=remaining)
+            client = self._client
+            if (
+                client is not None
+                and client.connected
+                and getattr(self, "_ready_for_events", False)
+            ):
+                return
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("owner bind timed out")
+        await self._call_ensure_bound_bounded(deadline=deadline)
+        # If recovery started while binding, wait for it inside the same budget.
+        if getattr(self, "_recovering", False):
+            runtime_ready = getattr(self, "_runtime_ready", None)
+            if runtime_ready is not None and not runtime_ready.is_set():
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("owner recovery timed out")
+                await asyncio.wait_for(runtime_ready.wait(), timeout=remaining)
+
     @asynccontextmanager
     async def _ask_control_client(self) -> AsyncIterator[AttachClient]:
-        """Yield a control connection without making durable asks depend on paint.
+        """Yield an authenticated control connection for queued-ask mutations.
 
-        A live older owner can exceed the canonical snapshot's socket limit.
-        Durable ask IDs still resolve atomically there, and the existing attach
-        protocol supports a projection-only handshake. Keep this connection
-        separate from the facade's display client: installing a partial client
-        there would falsely claim that its epoch and history were synchronized.
-        Authentication, identity checks and operator proofs remain AttachClient's.
-        Cold sessions and remote owners retain their normal engage/bind path.
+        Fast path: reuse the already-connected, synced display client when the
+        owner supports the dedicated ask lane (or has no RPC in flight), paying
+        0 ms dial overhead.
+
+        One-shot fallback & self-healing path (fixes the ``a-78c0`` stale-record
+        and mid-recovery 503 races): if a projection-only control dial against a
+        located local record fails with ``ConnectionError``, ``OSError``, or
+        ``TimeoutError``, close that throwaway socket and fall through to
+        bounded owner-readiness / bind recovery (waiting out ``_recovering``
+        instead of hitting bare ``_ensure_bound``'s no-op). Retries at most once
+        within ``DESKTOP_ASK_CONTROL_DEADLINE_S`` across transient owner
+        rotation while preserving ``runtime_busy`` vs ``runtime_unreachable``
+        classification. Never bypasses the runtime by writing to ``asks.jsonl``.
         """
-        if self._surface == "desktop" and self._owner.placement.is_local:
-            record, _ = await asyncio.to_thread(self._owner.locate)
-            if record is not None:
-                client = self._owner.make_client(
-                    lambda _projection: None,
-                    lambda _reason: None,
-                    surface=self._surface,
-                    frontend_state=False,
-                )
-                try:
-                    try:
-                        await self._connect_client(
-                            client,
-                            record,
-                            deadline=time.monotonic() + DESKTOP_CONTROL_ATTACH_S,
-                        )
-                    except TimeoutError:
-                        raise await self._refusal_while_reconnecting(
-                            self._unavailable_reason()
-                        ) from None
-                    yield client
-                finally:
-                    client.close()
+        # Step 1: Fast path — reuse live synced display client (0 ms dial).
+        live_client = self._client
+        if (
+            live_client is not None
+            and live_client.connected
+            and not getattr(self, "_recovering", False)
+            and self._can_reuse_client_for_ask(live_client)
+        ):
+            yield live_client
+            return
+
+        deadline = time.monotonic() + DESKTOP_ASK_CONTROL_DEADLINE_S
+        is_local_desktop = (
+            getattr(self, "_surface", "") == "desktop" and self._owner.placement.is_local
+        )
+        last_error: BaseException | None = None
+        failed_record_key: tuple[Any, ...] | None = None
+
+        for attempt in range(_DESKTOP_ASK_CONTROL_ATTEMPTS):
+            live_client = self._client
+            if (
+                live_client is not None
+                and live_client.connected
+                and not getattr(self, "_recovering", False)
+                and self._can_reuse_client_for_ask(live_client)
+            ):
+                yield live_client
                 return
-        await self._ensure_bound()
-        client = self._client
-        if client is None or not client.connected:
-            raise await self._refusal_while_reconnecting(self._unavailable_reason())
-        yield client
+
+            # Step 2: Local desktop one-shot control dial (projection-only,
+            # never replaces display client).
+            dial_failed = False
+            if is_local_desktop:
+                record, _ = await asyncio.to_thread(self._owner.locate)
+                rec_key = _ask_record_key(record) if record is not None else None
+                if record is not None and (attempt == 0 or rec_key != failed_record_key):
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        control = self._owner.make_client(
+                            lambda _projection: None,
+                            lambda _reason: None,
+                            surface=self._surface,
+                            frontend_state=False,
+                        )
+                        connect_budget = min(DESKTOP_CONTROL_ATTACH_S, remaining)
+                        try:
+                            await self._connect_client(
+                                control,
+                                record,
+                                deadline=time.monotonic() + connect_budget,
+                            )
+                        except (ConnectionError, OSError, TimeoutError) as exc:
+                            control.close()
+                            last_error = exc
+                            failed_record_key = rec_key
+                            dial_failed = True
+                        else:
+                            try:
+                                yield control
+                            finally:
+                                control.close()
+                            return
+
+            # Step 3: Bounded owner-readiness / bind recovery (handles cold
+            # sessions, remote owners, mid-recovery ``_recovering == True``,
+            # and stale/retiring located records whose dial failed above).
+            if time.monotonic() >= deadline and last_error is not None:
+                break
+            before_client = self._client
+            before_ready = bool(getattr(self, "_ready_for_events", False))
+            try:
+                await self._await_owner_ready_for_ask(deadline=deadline)
+            except TimeoutError as exc:
+                # Never overwrite a concrete closed-port / refused-dial
+                # ConnectionError with a synthetic deadline-expiry TimeoutError:
+                # doing so would let _refusal_while_reconnecting misclassify a
+                # dead port whose stale record still names an alive PID as busy.
+                if not (
+                    isinstance(last_error, ConnectionError)
+                    and not getattr(last_error, "owner_alive", False)
+                ):
+                    last_error = exc
+            except (ConnectionError, OSError) as exc:
+                last_error = exc
+            else:
+                client = self._client
+                if client is not None and client.connected:
+                    # After a failed one-shot dial, only yield ``self._client``
+                    # if recovery/bind produced a synced or newly-bound client
+                    # (never fall back to an unsynced pre-existing stub).
+                    if not dial_failed or (
+                        getattr(self, "_ready_for_events", False)
+                        or client is not before_client
+                        or before_ready
+                    ):
+                        yield client
+                        return
+
+            if attempt + 1 >= _DESKTOP_ASK_CONTROL_ATTEMPTS or time.monotonic() >= deadline:
+                break
+            if (
+                dial_failed
+                and not getattr(self, "_recovering", False)
+                and isinstance(last_error, ConnectionError)
+                and not getattr(last_error, "owner_alive", False)
+                and getattr(self, "_runtime_ready", None) is None
+            ):
+                # Construction-free test double with no recovery machinery.
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(_DESKTOP_ASK_CONTROL_RETRY_YIELD_S, remaining))
+
+        # Preserve typed ``owner_alive`` / busy vs unreachable classification.
+        if isinstance(last_error, ConnectionError) and getattr(last_error, "owner_alive", False):
+            # Re-check liveness so an owner that exited after proving itself
+            # alive does not stay misclassified as retryable busy (R1-1).
+            refusal = await self._refusal_while_reconnecting(str(last_error))
+            if getattr(refusal, "owner_alive", False):
+                raise last_error
+            raise refusal from last_error
+        if isinstance(last_error, ConnectionError) and not getattr(self, "_recovering", False):
+            # Concrete non-busy transport refusal (e.g. closed port / refused
+            # connect / failed startup) must stay unreachable — do NOT let
+            # ``_refusal_while_reconnecting`` promote a dead port whose stale
+            # record still names an alive PID into ``runtime_busy``.
+            raise last_error
+        raise await self._refusal_while_reconnecting(self._unavailable_reason())
 
     def move_will_wait(self) -> bool:
         """Whether :meth:`set_working_directory` is about to make the user wait.
@@ -5368,7 +5697,19 @@ class AttachedSession:
                     raise ActionableConnectionError(error.actionable) from error
                 raise ConnectionError(self._unavailable_reason()) from error
 
-        outcome = await _engage()
+        if deadline is not None:
+            # Forward the caller's remaining deadline into the initial engage so
+            # bounded callers (e.g. ``_call_ensure_bound_bounded``'s 6 s ask
+            # self-heal) do not fall through to ``engage_runtime``'s 30 s default.
+            # Per ``launch.py::engage_runtime``, a shorter ``deadline_s`` only
+            # yields waiting — any candidate already spawned finishes cleanly on
+            # its own and is never orphaned.
+            engage_remaining = max(0.0, deadline - time.monotonic())
+            if engage_remaining <= 0.0:
+                raise ConnectionError(self._unavailable_reason())
+            outcome = await _engage(deadline_s=engage_remaining)
+        else:
+            outcome = await _engage()
         # THE OWNER WAS RETIRING WHEN WE ENGAGED. ``engage_runtime`` answers a
         # warm engage on a ``leaving`` record with ``LEAVING_DETAIL`` and spawns
         # nothing, because the record is still published. A retiring owner
@@ -5639,6 +5980,32 @@ class AttachedSession:
             return
         if client is None or self._recovering or self.is_cold:
             raise ConnectionError(_MODEL_INTENT_PENDING)
+        # Skip the redundant synchronous ``set_model`` RPC when the freshly
+        # synced owner already serves the exact requested birth model (and no
+        # fallback pin is active that an explicit selection would withdraw).
+        frontend = getattr(self, "frontend_state", None)
+        live = getattr(frontend, "selected_model", None)
+        effective = getattr(frontend, "effective_model", None)
+        fallback_active = (
+            effective is not None
+            and live is not None
+            and (effective.provider, effective.model_id) != (live.provider, live.model_id)
+        )
+        requested_effort = getattr(requested, "reasoning_effort", None)
+        requested_fast = bool(getattr(requested, "fast_mode", False))
+        if (
+            live is not None
+            and not fallback_active
+            and live.provider == requested.provider
+            and live.model_id == requested.model_id
+            and (
+                requested_effort is None
+                or getattr(live, "reasoning_effort", None) == requested_effort
+            )
+            and bool(getattr(live, "fast_mode", False)) == requested_fast
+        ):
+            self._model_selection_override = False
+            return
         # The chosen reasoning level rides WITH the pair rather than in a second
         # RPC, and that is a correctness requirement rather than tidiness: the
         # owner's ``set_model`` rebuilds the spec from the model's own metadata,
@@ -5648,7 +6015,6 @@ class AttachedSession:
         # on the very send that consumes the intent. Sent only when a level was
         # chosen, so every caller who chose none (the CLI's ``--model`` birth,
         # and every older client) sends exactly the frame it always sent.
-        requested_effort = getattr(requested, "reasoning_effort", None)
         if requested_effort:
             await client.set_model(requested.provider, requested.model_id, requested_effort)
         else:
@@ -6279,21 +6645,19 @@ class AttachedSession:
             # TTL is re-asserted as a lease. (An empty record — ``seen`` 0.0 —
             # reads as lapsed and takes the withdrawal arm; the op is a no-op
             # against a runtime that never held the memory.)
-            live = time.monotonic() - self._desktop_seen < DESKTOP_WATCH_LEASE_S
-            # BOUNDED AND SWALLOWED, exactly like the mute re-assert above, and
-            # the asymmetry was the reported bug: two best-effort re-asserts sit
-            # five lines apart on this path and the one that was NOT best-effort
-            # is the one that failed a read — a silent-but-alive owner turned
-            # ``desktop_watch`` into ``OwnerAckTimeout`` after ``ACK_TIMEOUT_S``
-            # (15 s, measured 15.27 s) and the route ladder answered 503, when
-            # the durable rows had been readable in 0.02 s. The RPC and its
-            # bounds now live in the one method the ``/watch`` beat also calls,
-            # so the dial and the beat cannot come to disagree about whether a
-            # lost presence hint is fatal; ``timeout`` carries this dial's own
-            # deadline so the hint can never lengthen a read. The withdrawal op
-            # follows the same envelope for the same reasons.
+            # A brand-new cold facade that has never recorded a watch beat or
+            # an explicit withdrawal dials a fresh socket that already starts
+            # detached on the runtime; skip the serial no-op withdrawal RPC on
+            # the first-frame attach critical path.
+            fresh_cold_unwatched = self._desktop_seen == 0.0 and not self._desktop_withdrawn
+            live = (
+                self._desktop_seen > 0.0
+                and time.monotonic() - self._desktop_seen < DESKTOP_WATCH_LEASE_S
+            )
             try:
-                if self._desktop_withdrawn or not live:
+                if fresh_cold_unwatched:
+                    pass
+                elif self._desktop_withdrawn or not live:
                     await self.withdraw_desktop_watch(
                         timeout=None if deadline is None else max(0.0, deadline - time.monotonic())
                     )
@@ -6482,8 +6846,142 @@ class AttachedSession:
             if watcher is not None and not watcher.done():
                 watcher.cancel()
 
+    def _set_history_resync_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register callback fired when skipped-replay reconnect needs a snapshot resync."""
+        self._history_resync_callback = callback
+
+    def _capture_local_journal_watermark(self) -> tuple[int | None, int] | None:
+        """Archive-aware ``(inode_or_none, byte_offset)`` for bounded reconnect gaps."""
+        from local_operator.session import compression as _compression
+        from local_operator.session.transcript import TRANSCRIPT_FILENAME
+
+        directory = self._config_dir / "sessions" / self._session_id
+        try:
+            observed = _compression.observe_transcript_source(directory, plain_only=False)
+        except OSError:
+            return None
+        if observed is None:
+            return (None, 0)
+        name, st = observed
+        if name != TRANSCRIPT_FILENAME:
+            # Archive-only session: no plain byte offset can safely represent it.
+            return None
+        return (st.st_ino, st.st_size)
+
+    def _seed_skipped_replay_durable_ids(self, frontend: FrontendSync) -> None:
+        """Seed ``_durable_seed_ids`` from ``live_cursor`` and earlier committed turn ends."""
+        cursor = str(frontend.live_cursor or "")
+        if not cursor:
+            return
+        self._durable_seed_ids.add(cursor)
+        # In a multi-step in-flight turn, ``live_events`` is ordered oldest to
+        # newest; any ``message_end`` at or before ``live_cursor`` was already
+        # durably committed to the journal and should not be re-emitted as raw
+        # live prose (``DesktopSessionBridge`` delivers cold-snapshot gaps via
+        # ``HistoryDeltaEvent`` using ``cut.painted_ids``, not ``_durable_seed_ids``).
+        prior_end_ids: list[str] = []
+        for raw_event in frontend.snapshot.live_events:
+            if not isinstance(raw_event, Mapping) or raw_event.get("type") != "message_end":
+                continue
+            msg = raw_event.get("message")
+            mid = str(msg.get("id") or "") if isinstance(msg, Mapping) else ""
+            if not mid:
+                continue
+            prior_end_ids.append(mid)
+            if mid == cursor:
+                self._durable_seed_ids.update(prior_end_ids)
+                break
+
+    async def _recover_local_skipped_history(self, frontend: FrontendSync) -> None:
+        """Reconnect gap recovery when ``_skip_local_history_replay`` is active.
+
+        Never scans from BOF or calls ``_replay_durable_suffix`` over the full
+        journal against an unseeded ``_message_events`` set (which would replay
+        every historical row on socket drop, re-introducing QA Q2 #4012).
+        Instead reads only the bounded same-inode suffix past the previous
+        plain-journal watermark (<= 4 MiB) and signals ``_history_resync_callback``
+        whenever the gap exceeds the cap or the journal boundary is invalidated.
+        """
+        from local_operator.session.transcript import read_appended_messages_since
+
+        prev_wm = self._local_replay_watermark
+        self._display_window_supported = False
+        self._display_history = None
+        self._loaded_history_generation = frontend.snapshot.history_generation
+        self._display_revision += 1
+        self._cold_painted_ids = None
+        self._deferred_history = None
+        self._history_hydrated = False
+        self._audit_exhausted = True
+        self._durable_seed_ids.clear()
+        self._durable_seed_tool_ids.clear()
+        self._entry_times = {}
+        self._live_history.clear()
+        self._history = []
+        self._history_ids = set()
+        self._live_message_phase = {}
+        self._seed_skipped_replay_durable_ids(frontend)
+        delta = (
+            await asyncio.to_thread(
+                read_appended_messages_since,
+                self._config_dir / "sessions" / self._session_id,
+                expected_ino=prev_wm[0],
+                offset=prev_wm[1],
+                max_bytes=4 * 1024 * 1024,
+            )
+            if prev_wm is not None
+            else None
+        )
+        if delta is not None:
+            messages, new_ino, new_offset = delta
+            self._local_replay_watermark = (new_ino, new_offset)
+            if messages:
+                self._replay_durable_suffix(messages)
+        else:
+            self._local_replay_watermark = await asyncio.to_thread(
+                self._capture_local_journal_watermark
+            )
+            resync = self._history_resync_callback
+            if resync is not None:
+                try:
+                    resync()
+                except Exception:  # noqa: BLE001 — callback isolation
+                    logger.debug(
+                        "history resync callback failed for %s", self._session_id, exc_info=True
+                    )
+        self._filter_known_messages()
+
     async def _load_frontend_history(self, frontend: FrontendSync) -> None:
         """Install the durable cut before live replay or command readiness."""
+        if self._skip_local_history_replay and self._owner.placement.is_local:
+            # Local desktop reads transcripts via bounded page readers
+            # (``load_transcript_page`` / ``read_condensed_page``), never from
+            # ``remote.history()``. Skipping both ``hydrate_deferred_history()``
+            # and ``_load_history(frontend.live_cursor)`` removes two full
+            # BOF ``transcript.jsonl`` replays on every bind / late-sync while
+            # leaving ``_history_hydrated = False`` so any direct ``history()``
+            # call still fails closed instead of reading an empty list.
+            self._display_window_supported = False
+            self._display_history = None
+            self._loaded_history_generation = frontend.snapshot.history_generation
+            self._display_revision += 1
+            self._cold_painted_ids = None
+            self._deferred_history = None
+            self._history_hydrated = False
+            self._audit_exhausted = True
+            self._durable_seed_ids.clear()
+            self._durable_seed_tool_ids.clear()
+            self._entry_times = {}
+            self._live_history.clear()
+            self._history = []
+            self._history_ids = set()
+            self._live_message_phase = {}
+            self._seed_skipped_replay_durable_ids(frontend)
+            self._local_replay_watermark = await asyncio.to_thread(
+                self._capture_local_journal_watermark
+            )
+            self._filter_known_messages()
+            return
         # A DEFERRED COLD FACADE IS HYDRATED BEFORE ITS FIRST BIND, and this is
         # the one method every bind funnels through (``connect``, ``_bind_to``,
         # ``_await_late_sync``, the degraded resync, ``_recover_runtime``). It
@@ -7274,6 +7772,10 @@ class AttachedSession:
             return self.history()
         window = self._display_history
         if window is None:
+            if self._skip_local_history_replay and self._owner.placement.is_local:
+                await self._load_history(None)
+                self._history_hydrated = True
+                return self.history()
             raise RuntimeError("no canonical display history is installed")
         rows: list[Any] = []
         entry_times: dict[str, float] = {}
@@ -7521,12 +8023,11 @@ class AttachedSession:
         if trace is not None:
             trace.fields["metadata_record"] = "hit" if record is not None else "miss"
         if record is None:
-            # ``stats`` names which proof a MISS paid (incremental after growth,
-            # full after a rewrite) in the open trace, so a slow open can be
-            # attributed without re-instrumenting.
-            stats: dict[str, Any] = {}
+            # A traced MISS records only the proof's fixed reasons, counts
+            # and times. No stats allocation or lookup clock on untraced opens.
+            stats: dict[str, Any] | None = {} if trace is not None else None
             record = await asyncio.to_thread(build_cold_tail_metadata, witness, path, stats)
-            if trace is not None:
+            if trace is not None and stats is not None:
                 trace.fields.update(stats)
         if record is None:
             return None
@@ -7711,12 +8212,12 @@ class AttachedSession:
         # snapshot, so nothing needs re-stamping. Deviation from the
         # design's "seed as today", proven by the reviewer's counterfactual.
         same_live_turn, self._same_live_turn = self._same_live_turn, False
-        # `streaming` is allow-listed; `generation` is NOT (only
-        # `history_generation` and `sequence` are), so it keeps the clone. The
-        # pair is not a torn read: nothing awaits between them, so both resolve
-        # against the same installed snapshot.
+        # Both ``streaming`` and ``generation`` are immutable scalars read
+        # without deep-cloning ``FrontendSessionState`` (which held the event
+        # loop ~270 ms on a 2,000-job session). Nothing awaits between them, so
+        # both resolve against the same installed snapshot.
         if self._read_state_field("streaming") and not same_live_turn:
-            seeded.insert(0, AgentStartEvent(generation=self.frontend_state.generation))
+            seeded.insert(0, AgentStartEvent(generation=self._read_state_field("generation")))
         # Durable-before-live is the transcript's paint invariant. On
         # reconnect the buffer's head can hold the gap's HistoryDeltaEvent
         # (rows OLDER than everything the seed and relay carry); inserting
@@ -10126,6 +10627,8 @@ class AttachedSession:
                         # dedupes against the ids the replay just claimed (M4).
                         if self._display_window_requested and frontend.display_history is not None:
                             await self._load_frontend_history(frontend)
+                        elif self._skip_local_history_replay and self._owner.placement.is_local:
+                            await self._recover_local_skipped_history(frontend)
                         else:
                             # A DEFERRED COLD FACADE HAS PAINTED ROWS IT NEVER
                             # RECORDED. Deferral leaves ``_history`` and the
@@ -10660,6 +11163,47 @@ class AttachedSession:
             raise RuntimeError("frontend state has not synchronized")
         return store, store.state_reference()
 
+    def settings_reading(self) -> dict[str, Any]:
+        """Thin read-only view of ``(model, effort, fast, settings_result)`` without deep copy."""
+        store = self._frontend_store
+        if store is None:
+            raise RuntimeError("frontend state has not synchronized")
+        state = store.state_reference()
+        spec = getattr(state, "selected_model", None) or getattr(state, "effective_model", None)
+        result = getattr(state, "settings_result", None)
+        if result is not None and hasattr(result, "model_dump"):
+            result = result.model_dump()
+        elif isinstance(result, dict):
+            result = dict(result)
+        raw_results = getattr(state, "settings_results", None)
+        per_kind: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_results, dict):
+            for k, v in raw_results.items():
+                if not isinstance(k, str) or v is None:
+                    continue
+                if hasattr(v, "model_dump"):
+                    dumped = v.model_dump()
+                    if isinstance(dumped, dict):
+                        per_kind[k] = dumped
+                elif isinstance(v, dict):
+                    per_kind[k] = dict(v)
+        model: str | None = None
+        effort: str | None = None
+        fast: bool | None = None
+        if spec is not None:
+            model = f"{spec.provider}/{spec.model_id}"
+            raw_effort = getattr(spec, "reasoning_effort", None)
+            effort = str(raw_effort) if raw_effort else None
+            raw_fast = getattr(spec, "fast_mode", None)
+            fast = bool(raw_fast) if raw_fast is not None else None
+        return {
+            "model": model,
+            "effort": effort,
+            "fast": fast,
+            "settings_result": result,
+            "settings_results": per_kind or None,
+        }
+
     @property
     def pending_gate(self) -> Any:
         """The pending gate without the full-state clone ``frontend_state`` pays.
@@ -10745,6 +11289,15 @@ class AttachedSession:
         """
         if self._frontend_store is None:
             raise RuntimeError("frontend state has not synchronized")
+        if name == "generation":
+            # Immutable ``int`` read off the canonical reference without the
+            # whole-state deep clone (~270 ms on large rosters).
+            ref: Callable[[], FrontendSessionState] | None = getattr(
+                self._frontend_store, "state_reference", None
+            )
+            if callable(ref):
+                return int(ref().generation)
+            return int(self.frontend_state.generation)
         return self._frontend_store.read_field(name)
 
     def _read_state_label(self, name: str) -> str:
@@ -10894,6 +11447,15 @@ class AttachedSession:
         else:
             self._switch_on_owner(client, model, announce=True)
 
+    async def rehome_to_auth_default(self, expected: str, provider: str) -> None:
+        """Use the owner's guarded re-home, not the explicit set-model RPC."""
+        client = self._client
+        if client is not None:
+            try:
+                await client.rehome_if_current(expected, provider, "")
+            except Exception:  # noqa: BLE001 — an older/unreachable owner keeps its selection
+                logger.debug("automatic viewer re-home failed", exc_info=True)
+
     def _consume_settings_result(self, state: FrontendSessionState | PublicStateView) -> None:
         """Render OUR switch outcomes once: a refusal as an error, success silently.
 
@@ -10993,10 +11555,16 @@ class AttachedSession:
             except (ConnectionError, TimeoutError):
                 pending().pop(request_id, None)
                 logger.debug("attach: model switch to %s not answered", label, exc_info=True)
+                store = self.__dict__.get("_frontend_store")
+                if store is not None and hasattr(store, "replace_and_notify"):
+                    store.replace_and_notify(store.state)
                 return
             except Exception as exc:  # noqa: BLE001 — the refusal IS the notice
                 if pending().pop(request_id, None) is None:
                     return  # the outcome push already reported it
+                store = self.__dict__.get("_frontend_store")
+                if store is not None and hasattr(store, "replace_and_notify"):
+                    store.replace_and_notify(store.state)
                 self._deliver(
                     _settings_notice(
                         _nt.model_switch_refused(model=label, reason=str(exc)), kind="error"
@@ -12248,6 +12816,156 @@ class AttachedSession:
                 "the runtime is not attached, so it cannot register this redaction"
             )
         await client.register_secret_redaction(value)
+
+    # -- operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.4 item 5) ---
+    #
+    # The SAME five names as the owner's ``Session`` so the TUI calls
+    # ``self._session.child_input(...)`` whether it owns the session or follows
+    # it. Every one awaits the owner's answer: the composer has to paint
+    # ``outcome`` (injected|queued|resumed) and re-key on a resumed id, which an
+    # optimistic fire-and-forget could not report.
+
+    async def _child_client(self) -> AttachClient:
+        await self._await_owner_ready()
+        client = self._client
+        if client is None or not client.connected:
+            raise ConnectionError("not attached")
+        return client
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent through the owner.
+
+        ``message`` is the row the TUI built exactly as it builds a parent
+        steer (``Message.user(text, images, audio, documents, id=…)``); it is
+        serialised to the wire here — images inline, audio inline, documents
+        as digest refs the owner resolves with ``document_blocks``.
+        """
+        from local_operator.harness.types import AudioContent, DocumentContent
+
+        images = [_image_to_wire(b) for b in message.content if isinstance(b, ImageContent)]
+        audio = [
+            {"data_b64": b.data, "mime_type": b.mime_type}
+            for b in message.content
+            if isinstance(b, AudioContent)
+        ]
+        files = [
+            {
+                "digest": b.digest,
+                "name": b.filename,
+                "mime_type": b.mime_type,
+                **({"path": b.path} if b.path else {}),
+            }
+            for b in message.content
+            if isinstance(b, DocumentContent) and b.digest
+        ]
+        return await self.admit_child_input(
+            job_id,
+            message.text,
+            command_id=str(message.id),
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=str(getattr(message, "input_mode", "") or "") or None,
+            input_path=str(getattr(message, "input_path", "") or "") or None,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            inline_ui=True,
+        )
+
+    async def admit_child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str,
+        images: list[dict[str, str]],
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """The WIRE-shaped twin of :meth:`child_input` — ``admit_prompt``'s shape.
+
+        The desktop route hands over its ``Prompt`` body's dicts verbatim (images
+        inline, ``files`` as ``FileRef`` digests the OWNER resolves, audio
+        inline); the TUI's :meth:`child_input` serialises its ``Message`` into
+        the same call. The peer-owner document refusal and the busy-delivery
+        capability check are ``admit_prompt``'s, applied identically: a child
+        row is a user row and must not be downgraded any more than a parent one.
+        """
+        if files and self.runtime_locality == "another-machine":
+            from local_operator.session.errors import RemoteDocumentUnsupported
+
+            raise RemoteDocumentUnsupported()
+        client = await self._child_client()
+        if (
+            delivery
+            and delivery != "steer"
+            and not getattr(client, "_busy_delivery_supported", False)
+        ):
+            from local_operator.session.runtime.types import BUSY_DELIVERY_UNSUPPORTED
+
+            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+        return await client.child_input(
+            job_id,
+            text,
+            command_id=command_id,
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=input_mode or "",
+            input_path=input_path or "",
+            delivery=delivery or "",
+            resume=resume,
+            model=model,
+            inline_ui=inline_ui,
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """True when the owner removed the queued row; False when it was gone."""
+        client = await self._child_client()
+        try:
+            await client.child_recall(job_id, command_id)
+        except RuntimeError as error:
+            if "no longer queued" in str(error):
+                return False
+            raise
+        return True
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        client = await self._child_client()
+        payload = await client.child_status(job_id)
+        return dict(payload) if isinstance(payload, dict) else {}
 
     def cancel_subagents(self, reason: str = "interrupted") -> int:
         """Optimistic cancel: returns the running count the offer promised.

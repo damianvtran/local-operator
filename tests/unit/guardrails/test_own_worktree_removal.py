@@ -288,26 +288,24 @@ async def test_rm_rf_of_an_exact_own_worktree_settles(home: Path, mobile: Path) 
 
 
 def test_exact_remove_preserves_unregenerable_ignored_output(home: Path, mobile: Path) -> None:
-    """Git would delete ignored notes; exact removal checks preservation first."""
+    """Git would delete sensitive ignored files (.env); foreign removal still
+    routes to Risk.HIGH while the owner sheds its own tree."""
     wt = mobile / ".worktrees" / "keyboard-bound"
-    # Ignored through the shared ``info/exclude``, and not regenerable by name.
     with (mobile / ".git" / "info" / "exclude").open("a") as fh:
-        fh.write("local-notes/\n")
-    (wt / "local-notes").mkdir()
-    (wt / "local-notes" / "todo.txt").write_text("x")
+        fh.write(".env\n")
+    (wt / ".env").write_text("SECRET=x\n")
     _record(home, wt)  # the root changed after recording (Linux ctime stamp)
     assert prov.worktree_state(str(wt)) == "dirty"
     assert prov.worktree_state(str(wt), own=True) == "clean"
     v = classify_bash(
         f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S
     )
-    # Operator directive 2026-11-23 (PR #4493): the OWNER sheds its own
-    # ignored notes; another session still may not.
     assert not v.targets[0].cleanup_hold, v.targets[0].reason
     foreign = classify_bash(
         f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
     )
     assert foreign.risk is Risk.HIGH
+    assert not foreign.targets[0].cleanup_hold
 
 
 def test_node_modules_symlink_removal_is_low_and_spares_the_pointee(

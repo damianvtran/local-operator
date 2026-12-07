@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.team_integrations",
-  "history_sha256": "d11939e56653487c23ee928eb8514577bee7f762f523c709272fce3799772def",
+  "history_sha256": "3d2b110530ba1c79fc7d5ce5cf5ee6863827c2f91503190b88a6b931146723f7",
   "entries": [
     {
       "locale": "hi",
@@ -31,6 +31,110 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "0dc029554b5cb6128634b10ead733d06b5dfb4dd9309f0590025635d0b4cfc89",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (Hindi): ONE new key, wire.team_integrations.scope.chat_history, added to the 22-key namespace at English head fe5f8329a605 (en source sha256 0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3); the 22 previously audited values are byte-identical to the last passed receipt's target and were not retranslated. The new English value changed the namespace source hash, so the prior passed row is stale and hi must not be treated as carrying an audited wire.team_integrations until an independent i18n-auditor appends a passed receipt against this source hash. Plain-words scope explanation for the read-only chat:history permission (read recent messages in its channels; read-only; cannot post). Glossary i18n/glossary.md and i18n/style-guides/hi.md; 'channel' and 'message' terms match the namespace's existing ask.details.channels / scope.chat_write values. No placeholders, no plural/select branches, no manual bidi controls. Consent-surface copy: the 'cannot post' meaning needs independent semantic audit. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "0dc029554b5cb6128634b10ead733d06b5dfb4dd9309f0590025635d0b4cfc89",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (acting i18n auditor; roster has no i18n-auditor)",
+        "session": "0d861b73abe5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "Independent audit of new key scope.chat_history: accurate, केवल पढ़ने के लिए / पोस्ट नहीं कर सकता keeps consent meaning; masculine agrees with hi corpus usage of ऐप; terms match namespace. No findings."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "43ea06d95e087d4a4de54f4c80b9b90c1791c69b4933ed12cd9333f6f076d0bf",
+      "target_sha256": "9125b3365ddf1747652554678c22eaf4d845d23ef13fe5dbf5ee719a71790726",
+      "context_sha256": "d23d1db22bd75ca4d5682073aaebbd9e453b6e31cfb0d1d72ca61d169657506b",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-05",
+        "provenance": "Translated in commit 7b45c02e660f908d3e295b7347a488b2710ff380 (feat/integrations-hook-control, 2026-12-05); translator subagent session and model were not named in the commit message or audit brief and are not fabricated here. The independent auditor did not author any catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "e247040b0eaf",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-05",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 24,
+      "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: 'क्या {source} ऑटोमेशन “{hook_name}” को “{app_name}” के लिए {org_name} में चालू करें?' accurately conveys turning on the named automation for the app/org, matches polite standard Hindi 'क्या … करें?' sibling question frame and corpus 'चालू करें' / sibling 'ऑटोमेशन' vocabulary, uses typographic quotes “ ” and '?' per hi.md with no stray ZWJ/ZWNJ, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized with 0 bidi controls. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered UI frame or native-speaker review claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "2c6ebcacccd4dd5550f86e193aec7763e2f726290dbde81953b11e384f4c993c",
+      "target_sha256": "ffe21cf3159a383925652972b8b516667319d6618969f4a482a875b9091a3937",
+      "context_sha256": "223c51a67e239cc3d6bbe9fd03ae77270be70998b7c8e24a67f8616b791a0f9a",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-06",
+        "provenance": "Translated in commit c3738c6078f7e862407a41e51da05376d18e9ce8 on feat/team-integrations-update-channel (2026-12-06); translator agent/session and model were not named in the commit message or audit brief. The auditor authored no catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "dae2f1ad31c9",
+        "model": "openai/gpt-6.2-sol",
+        "fallback": "none observed in this session",
+        "date": "2026-12-06",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 26,
+      "note": "Independent delta audit at c3738c6078f7e862407a41e51da05376d18e9ce8: ask.details.settings and ask.update_channel.question; 24 prior message values equal to base ca02db929c4. Both preserve exact ICU arguments, channel/app/org scope, neutral decision wording, and the unchanged technical diff; NFC and no manual bidi controls. Polite sibling क्या … करें? frame, ordinary सेटिंग्स and अपडेट, typographic quotes and ASCII question mark per guide; no gratuitous joiners. Verified render_message and actual ask_question(AskCopy(op=\"update_channel\", ...)) for localized titles, settings and cancel-first options in a synthetic isolated process with preview eligibility. No native speaker review or rendered terminal shaping claimed."
     }
   ]
 }

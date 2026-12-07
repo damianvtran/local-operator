@@ -31,6 +31,7 @@ import {
 	useSessionSettings,
 } from "../lib/settings-defer";
 import {
+	clearPendingContinuation,
 	getPendingContinuation,
 	settleWakingContinuation,
 	submitContinuation,
@@ -666,22 +667,12 @@ function composerPlaceholder(streaming: boolean): string {
    Total height fits: 6 + 52 + 44 + 44 + 2 = 148 px, against 152 before. */
 const COMPOSER_SHELL =
 	"lo-composer mx-2 mb-[max(env(safe-area-inset-bottom),0.5rem)] flex flex-col rounded-frame bg-elevated px-2 pt-2 pb-0.5";
-/* THE RIGHT-SIDE CONTROL CLUSTER, one shared constant for the real composer and
-   the first-paint frame. It is TWO FIXED 44 px SLOTS, [A: mic][B: primary], and
-   nothing in it ever reflows: slot B holds exactly one of send / steer / stop
-   (`primaryRole`), so stop is never drawn beside send, and slot A keeps its box
-   while the daemon's capability answer is unknown. A tap aimed at the mic can
-   therefore never land on another control because a turn started or ended
-   under the finger (operator report: the dictation button sat left of stop and
-   slid left every time one appeared).
-
-   8 px BETWEEN THE SLOTS, in every state. It was 2 px (operator finding A) when
-   stop and send were the pair; the slots now hold different kinds of action
-   (dictate / send), a reflex tap on one is the hazard the cluster exists to
-   remove, and 8 px is the gutter the model/effort chips below already use as
-   their own grid step. Cluster = 44 + 8 + 44 = 96 px with the mic, 44 px
-   without it. `ms-auto` holds the cluster at the inline end of its line now
-   that the meta facts have a line of their own. */
+/* THE RIGHT-SIDE CONTROL CLUSTER, shared with the first-paint frame. Keep the
+   44 px mic and primary slots pinned to the inline end: `ms-auto` absorbs a
+   secondary Stop on their leading side, so the mic and primary cannot slide
+   under a finger as turn/draft state changes. Hold the mic's box while its
+   capability is unknown. The 8 px slot gutter separates unlike actions and
+   leaves room for another 44 px target without crowding the attach control. */
 const COMPOSER_ACTION_CLUSTER = "ms-auto flex shrink-0 items-center gap-2";
 /* A fixed 44 px glyph slot. It was `flex-1 min-w-0`, which let the meta line
    squeeze it to 2 px at 320 while the 44 px chip inside kept its width — the
@@ -696,7 +687,8 @@ const COMPOSER_FIELD_BOX =
 	"order-first flex min-h-11 w-full min-w-0 basis-full items-end px-1.5 py-1.5";
 const COMPOSER_FIELD =
 	"lo-scroll max-h-33 min-h-11 w-full resize-none bg-transparent text-[16px] leading-[1.4] text-ink outline-none placeholder:text-ink-muted";
-const COMPOSER_ROUND = "flex size-11 shrink-0 items-center justify-center rounded-full";
+const COMPOSER_TOUCH_TARGET = "flex size-11 shrink-0 items-center justify-center";
+const COMPOSER_ROUND = cn(COMPOSER_TOUCH_TARGET, "rounded-full");
 /* The attach control opens the row, so its GLYPH is the row's first pixel of ink:
    44 px round box, 18 px glyph → 13 px of centring. `-ms-1.5` (6 px) moves the box
    so that glyph lands on the text column at 15 px. The band still starts 2 px
@@ -738,8 +730,8 @@ const COMPOSER_CHIP = (accent: boolean) =>
 
     WHY IT EXISTS. `SessionScreen` used to paint a header and one status
     sentence until the projection arrived, then mount the whole column in a
-    single commit: the composer, the working line and the transcript all
-    appeared at once, and everything below the header MOVED. The reserved frame
+    single commit: the composer and transcript appeared at once, and
+    everything below the header MOVED. The reserved frame
     keeps the column's geometry fixed so that arrival is a content fill.
 
     INERT ON PURPOSE, and it is not a second composer: there is no draft, no
@@ -797,12 +789,43 @@ export function ComposerFrame() {
 	</div>;
 }
 
-/* SLOT B: the primary disc. ONE component per role, keyed by the caller, so each
-   role is its own DOM button (see `primaryRole`). Stop is the destructive role
-   and takes the 500 ms arrival guard (`pressIsReflex`): a pointer press in the
-   first half second after the disc BECAME Stop is a reflex from the tap that
-   just sent, not a decision to kill the turn. The swallowed press does not
-   disable the button, so focus and the pressed look are unchanged. */
+/* Both Stop positions use the 500 ms pointer arrival guard. A pointer press
+   immediately after Stop appears can be a reflex, not a decision to interrupt.
+   Do not disable the control during the guard: keyboard activation still works. */
+function TurnStopButton({ busy, arrivedAt, onStop, onFocusChange, secondary = false }: {
+	busy: boolean;
+	arrivedAt: () => number;
+	onStop: () => void;
+	onFocusChange: (focused: boolean) => void;
+	secondary?: boolean;
+}) {
+	return (
+		<button
+			type="button"
+			data-role={busy ? "stopping" : "stop"}
+			aria-label={messageRuntime.t(busy ? "relay.composer.action.stopping" : "relay.composer.action.stop")}
+			aria-busy={busy || undefined}
+			aria-disabled={busy || undefined}
+			onClick={(event) => {
+				if (busy || pressIsReflex(arrivedAt(), performance.now(), event.detail)) return;
+				onStop();
+			}}
+			onFocus={() => onFocusChange(true)}
+			onBlur={() => onFocusChange(false)}
+			className={cn(
+				COMPOSER_TOUCH_TARGET,
+				secondary ? "rounded-sm" : "rounded-full",
+				"bg-danger-wash text-danger active:bg-danger-wash",
+				busy ? "opacity-60" : "",
+			)}
+		>
+			<span aria-hidden>{busy ? "…" : "■"}</span>
+		</button>
+	);
+}
+
+/* Slot B has one occupant, keyed by role so a press cannot finish on a
+   different action after React updates the composer. */
 function PrimaryButton({
 	role,
 	arrivedAt,
@@ -825,34 +848,13 @@ function PrimaryButton({
 		onBlur: () => onFocusChange(false),
 	};
 	if (role === "stop" || role === "stopping") {
-		const busy = role === "stopping";
-		return (
-			<button
-				type="button"
-				data-role={role}
-				aria-label={messageRuntime.t(busy ? "relay.composer.action.stopping" : "relay.composer.action.stop")}
-				aria-busy={busy || undefined}
-				onClick={(event) => {
-					if (busy) return;
-					if (pressIsReflex(arrivedAt(), performance.now(), event.detail)) return;
-					onStop();
-				}}
-				{...focus}
-				className={cn(
-					COMPOSER_ROUND,
-					"bg-danger-wash text-danger active:bg-danger-wash",
-					busy ? "opacity-60" : "",
-				)}
-			>
-				<span aria-hidden>{busy ? "…" : "■"}</span>
-			</button>
-		);
+		return <TurnStopButton busy={role === "stopping"} arrivedAt={arrivedAt} onStop={onStop} onFocusChange={onFocusChange} />;
 	}
 	if (role === "send-recording-busy") {
 		/* The press was taken: a static disc that still names what it was, inert.
 		   `aria-disabled` + a no-op rather than `disabled`, so the disc keeps its
-		   accent look instead of the sunken disabled one (the working line's Stop
-		   does the same). It is a fresh button (keyed by role), so a press that
+		   accent look instead of the sunken disabled one. It is a fresh button
+		   (keyed by role), so a press that
 		   began on the role before it cannot complete here; focus is handed to the
 		   field by the role-change effect. Slot A carries the one spinner. */
 		return (
@@ -1087,6 +1089,17 @@ export function Composer({
 		if (errorRoute.current !== pid) return;
 		setErrorOccurrence(current => current === errorOccurrence ? { message: "" } : current);
 	};
+	/* THE FAILURE THIS COMPOSER'S LAST SEND RAISED, tied to the envelope it
+	   submitted. The row that later proves delivery must clear exactly that
+	   sentence and exactly the body the failure handed back — never an
+	   unrelated alert (a slash refusal, a refused attachment, a dictation) and
+	   never text the user typed since. Copy is not identity here: two failures
+	   share `CONTINUATION_ERROR`, so the occurrence object itself is recorded. */
+	const [failedSend, setFailedSend] = useState<{
+		commandId: string;
+		text: string;
+		occurrence: { message: string };
+	} | null>(null);
 	/* Success acknowledgement lives apart from `error` so it renders in the
 	   success token, not the danger alert (D11). */
 	const [notice, setNotice] = useState("");
@@ -1121,8 +1134,8 @@ export function Composer({
 	   failure is shown): the Retry press removes the button that had focus, and
 	   focus must land here rather than fall to <body>. */
 	const dictationRowRef = useRef<HTMLDivElement>(null);
-	/* THE PRIMARY SLOT'S ROLE (slot B of the action cluster). One occupant, so
-	   send / steer / stop are never drawn together; see `primaryRole`. */
+	/* THE PRIMARY SLOT'S ROLE (slot B of the action cluster). One occupant;
+	   recording and in-flight sends keep their precedence in `primaryRole`. */
 	const [dictation, setDictation] = useState<DictationState>("idle");
 	/* The transient outcome line (added / empty / discarded); lives in the same
 	   status row as the live states so nothing moves between them (D3). */
@@ -1148,22 +1161,27 @@ export function Composer({
 		dictation,
 		sendRecording,
 	});
-	/* When the role last ARRIVED in the slot, for the Stop guard. A ref written in a
-	   layout effect: it is read only from a click handler, never during render. */
+	const showSecondaryStop = projection.streaming && role !== "stop" && role !== "stopping";
+	/* Stamp each Stop's arrival after commit, before it can be tapped. A primary
+	   role change (e.g. Steer → Connecting) does not re-arm an already visible
+	   secondary Stop. */
 	const arrivalRef = useRef<Arrival | null>(null);
-	const slotFocusedRef = useRef(false);
+	const secondaryArrivalRef = useRef(0);
 	useLayoutEffect(() => {
-		const before = arrivalRef.current?.role;
+		if (showSecondaryStop && !stopping) secondaryArrivalRef.current = performance.now();
+	}, [pid, showSecondaryStop, stopping]);
+	const slotFocusedRef = useRef(false);
+	const onActionFocus = (focused: boolean) => { slotFocusedRef.current = focused; };
+	useLayoutEffect(() => {
 		arrivalRef.current = trackArrival(arrivalRef.current, role, performance.now());
-		/* A focused button that unmounted on the role flip drops focus to <body>,
-		   which closes a hardware keyboard's place in the form. Hand it to the
-		   field instead. A finger tap never focuses a button on iOS, so this does
-		   not raise the soft keyboard for touch users. */
-		if (before && before !== role && slotFocusedRef.current && document.activeElement === document.body) {
+		/* A focused action that unmounted drops focus to <body>. Hand it to the
+		   field so keyboard users keep their place. A finger tap does not focus
+		   a button on iOS, so this does not raise the soft keyboard for touch. */
+		if (slotFocusedRef.current && document.activeElement === document.body) {
 			textareaRef.current?.focus();
 			slotFocusedRef.current = false;
 		}
-	}, [role]);
+	}, [role, showSecondaryStop]);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	/* The composer's own wrapper, which holds the tray AND the card: the arrow
 	   keys are routed here so the tray stays a pure list (see `trayRows`). */
@@ -1481,14 +1499,22 @@ export function Composer({
 		   saw, and showing it here replaced a definite answer with a vaguer one.
 		   See `FailedWake`; the settle effect rebuilds the tracker from it. */
 		const failed = pending ? failedWakeFor(pid, pending.command_id) : undefined;
-		setError(
-			!pending
+		const occurrence = {
+			message: !pending
 				? ""
 				: failed
 					? failed.unconfirmed
 						? UNCONFIRMED_WAKE_ERROR
 						: messageRuntime.t("relay.health.ended_send_failed")
 					: RETAINED_RETRY_ERROR,
+		};
+		setErrorOccurrence(occurrence);
+		/* Recorded beside the copy, so the retirement effect can tell THIS
+		   failure's sentence from any other alert that replaced it. */
+		setFailedSend(
+			pending !== null && occurrence.message !== ""
+				? { commandId: pending.command_id, text: pending.text, occurrence }
+				: null,
 		);
 	}, [pid]);
 
@@ -1786,7 +1812,13 @@ export function Composer({
 				setCaret(null);
 			}
 			setRetryEnvelope(getPendingContinuation(pid));
-			setError(unconfirmed ? UNCONFIRMED_WAKE_ERROR : messageRuntime.t("relay.health.ended_send_failed"));
+			const occurrence = {
+				message: unconfirmed ? UNCONFIRMED_WAKE_ERROR : messageRuntime.t("relay.health.ended_send_failed"),
+			};
+			setErrorOccurrence(occurrence);
+			/* The retirement effect clears this one by identity when the row lands
+			   after all (the tracker keeps a failed wake for exactly that). */
+			setFailedSend({ commandId: waking.commandId, text: waking.text, occurrence });
 		} else if (outcome === null) {
 			/* Settled out from under the tracker (the envelope is gone): the row,
 			   if any is left, no longer knows a wake is running. */
@@ -1809,6 +1841,43 @@ export function Composer({
 		pid, projection.transcript, projection.transcript_head_pinned, projection.transcript_has_older,
 		projection.pid, projection.ended, projection.wake_failed, wakeDeadlineTick, armWakeDeadline, clearWakeDeadline,
 	]);
+
+	/* AN ENVELOPE THE TRANSCRIPT ALREADY CARRIES IS SETTLED, WHOEVER RETAINED IT.
+	   `settleWakingContinuation` retires one only for the id the composer holds a
+	   waking tracker for, and this composer rebuilds that tracker only while a
+	   held row still says `waking` — which a reload wipes, and which an ambiguous
+	   504 (the send may have landed) never had. So a message the session had
+	   already written kept its "may have been delivered" card, its Retry and a
+	   blocked send; and the failure the catch handed back kept that body in the
+	   composer under a sentence offering to retry a message the session already
+	   wrote — one tap from a duplicate under a fresh id. The row under the
+	   envelope's id IS that message (same UUID), so the envelope, its echo, the
+	   failure copy and the body it handed back all come down here.
+	   The failure's sentence is cleared by the OCCURRENCE this composer recorded
+	   when it raised it, never by its copy: an unrelated alert that replaced it
+	   must survive, and so must a draft typed since — only the exact body the
+	   failure restored is the envelope's. */
+	useEffect(() => {
+		const envelope = retryEnvelope;
+		const failure = failedSend;
+		const pendingId = envelope?.command_id ?? failure?.commandId ?? null;
+		if (pendingId === null) return;
+		if (!projectionCarriesCommand(projection.transcript, pendingId)) return;
+		if (envelope !== null) {
+			clearPendingContinuation(pid);
+			setRetryEnvelope(null);
+			/* The painted echo is filtered on the tail (m4, deferred): the projection
+			   carrying the row is what makes it a twin, so its own filter is left to it. */
+			withdrawPendingEcho(pid, envelope.command_id);
+		}
+		if (failure !== null) {
+			setFailedSend(null);
+			setErrorOccurrence((current) =>
+				current === failure.occurrence ? { message: "" } : current,
+			);
+			if (textRef.current.trim() === failure.text.trim()) clearDraft();
+		}
+	}, [pid, projection.transcript, retryEnvelope, failedSend]);
 
 	const addFiles = async (files: Iterable<File>) => {
 		/* Nothing silent: a file that cannot be attached (not an image, or one
@@ -2286,6 +2355,7 @@ export function Composer({
 				/* A new attempt supersedes any failure this route last reported: from
 				   here the receipt (or this send's own error) is the answer. */
 				forgetFailedWake(pid);
+				setFailedSend(null);
 				const receipt = await submitContinuation(
 					pid,
 					submittedEnvelope.op,
@@ -2302,7 +2372,10 @@ export function Composer({
 					(envelope) => {
 						/* A retry of an envelope the session already wrote paints nothing:
 						   the projection owns that row and a second one under the same id is
-						   the duplicate this reconciliation exists to prevent. */
+						   the duplicate this reconciliation exists to prevent. Defensive
+						   today — the retirement effect retires a carried envelope before its
+						   Retry is on screen (m2) — but it makes the paint rule total at the
+						   one moment the id is issued, which is what the next caller needs. */
 						if (projectionCarriesCommand(projection.transcript, envelope.command_id)) return;
 						registerPendingEcho(pid, {
 							commandId: envelope.command_id,
@@ -2479,7 +2552,7 @@ export function Composer({
 				setCaret(null);
 			}
 			setRetryEnvelope(getPendingContinuation(pid));
-			setError(
+			const message =
 				/* A 400 that names the delivery modes is a REFUSAL with a remedy,
 				   rendered verbatim rather than swallowed as a generic retry line:
 				   the relay could not honour queue/both for this owner, and the
@@ -2509,16 +2582,27 @@ export function Composer({
 						? messageRuntime.t("relay.health.ended_send_failed")
 						: projection.streaming
 							? STEER_ERROR
-							: CONTINUATION_ERROR,
+							: CONTINUATION_ERROR;
+			/* WHICH failure this is, not which copy: the occurrence is recorded
+			   with the id it submitted, so the row that proves delivery clears
+			   this exact sentence and the draft it handed back — an unrelated
+			   alert of any wording, and text typed since, stay. P3's retry has no
+			   card left by then; the record is what still ties the catch to its row. */
+			const occurrence = { message };
+			setErrorOccurrence(occurrence);
+			setFailedSend(
+				submitted.echo === null
+					? null
+					: { commandId: submitted.echo.commandId, text: submitted.echo.text, occurrence },
 			);
 		} finally {
 			setSending(false);
 		}
 	};
 
-	/* The stop goes through the shared per-session latch (`lib/turn-stop`), so this
-	   disc and the working line's Stop show the pressed state together and a
-	   second tap is not a second abort. */
+	/* Both Stop positions use the same latch. If the primary role flips while
+	   the abort is pending, the other position still shows Stopping and cannot
+	   send a second abort. Stop never edits the draft or the current take. */
 	const abort = async () => {
 		const failure = await stopTurn(pid);
 		if (failure !== null) setError(failure);
@@ -3194,13 +3278,19 @@ export function Composer({
 					<SessionStatus projection={projection} compact short={short} mode={foot.level >= 2 ? "hidden" : foot.level === 1 ? "short" : "full"} />
 				</div>
 
-				{/* THE ACTION CLUSTER: two fixed 44 px slots, [A: mic][B: primary]. Slot B
-				    holds ONE of send / steer / stop / connecting (`primaryRole`), each a
-				    separately KEYED button: a press that began on one role can never
-				    complete as a click on another, because the old element unmounts
-				    when the role flips. Nothing in the row changes width with the turn,
-				    so a tap aimed at the mic cannot land on stop. */}
+				{/* Show exactly one Stop while streaming. When the pinned primary
+				    slot has another job, Stop grows the cluster to its leading side.
+				    Keep the primary keyed so a press cannot finish on another role. */}
 				<div className={COMPOSER_ACTION_CLUSTER} data-testid="composer-actions">
+					{showSecondaryStop ? (
+						<TurnStopButton
+							secondary
+							busy={stopping}
+							arrivedAt={() => secondaryArrivalRef.current}
+							onStop={() => void abort()}
+							onFocusChange={onActionFocus}
+						/>
+					) : null}
 					{micSlotState === "reserved" ? (
 						/* The daemon has not said whether dictation exists yet. The box is
 						   held, empty and inert, so the answer arriving moves nothing. */
@@ -3221,7 +3311,7 @@ export function Composer({
 						}
 						onSend={() => (role === "send-recording" ? sendRecordingPress() : void send(text))}
 						onStop={() => void abort()}
-						onFocusChange={(focused) => { slotFocusedRef.current = focused; }}
+						onFocusChange={onActionFocus}
 					/>
 				</div>
 			</div>

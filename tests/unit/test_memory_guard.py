@@ -1406,3 +1406,66 @@ def test_fragments_tie_break_deterministically_by_pid() -> None:
     rows = _rows((50, 1, 400), (40, 1, 400))
     ranked = mg.fragments_ranked(rows, roots=[1])
     assert [fragment.pid for fragment in ranked] == [40, 50]
+
+
+def test_dedicated_vm_physical_cap_fraction_raises_idle_ceiling_but_keeps_pressure_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dedicated single-task VMs can raise ``physical_cap_fraction`` to 0.75 so
+    a 31 GB VM with >24 GB free does not falsely kill an 8.1 GB video render at
+    7.7 GB (25%), while remaining strictly pressure-sensitive under tight RAM or
+    exhausted swap."""
+    # Idle 31 GB VM (24 GB available): default 0.25 caps at ~7.7 GB; 0.75 yields 18 GB.
+    _pin_host(monkeypatch, available_mb=24576, total_mb=31744, free_swap_mb=4096)
+    shared = mg.compute_budget()
+    dedicated = mg.compute_budget(physical_cap_fraction=0.75)
+    assert shared.ceiling_mb == 7936
+    assert dedicated.ceiling_mb == 18432
+    assert "0.75 x 31744 MB physical cap" in dedicated.reason
+
+    # Under memory pressure (4 GB available), available share still bounds it.
+    _pin_host(monkeypatch, available_mb=4096, total_mb=31744, free_swap_mb=4096)
+    pressured = mg.compute_budget(physical_cap_fraction=0.75)
+    assert pressured.ceiling_mb == 3072
+
+    # Exhausted swap still trips the swap-pressure floor even with 0.75 physical cap.
+    _pin_host(monkeypatch, available_mb=24576, total_mb=31744, free_swap_mb=0)
+    swapped = mg.compute_budget(physical_cap_fraction=0.75)
+    assert swapped.ceiling_mb == mg._MIN_CEILING_MB
+    assert "swap-pressure floor" in swapped.reason
+
+
+@pytest.mark.parametrize("bad", [0.0, -0.5, float("nan"), float("inf"), True])
+def test_invalid_physical_cap_fraction_falls_back_to_shared_default(
+    monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    _pin_host(monkeypatch, available_mb=36864, total_mb=36864, free_swap_mb=1192)
+    budget = mg.compute_budget(physical_cap_fraction=bad)  # type: ignore[arg-type]
+    assert budget.ceiling_mb == 9216
+    assert "0.25 x 36864 MB physical cap" in budget.reason
+
+    # Values > 1.0 clamp cleanly to 1.0 (still bounded by 0.75 x available / reserve).
+    clamped = mg.compute_budget(physical_cap_fraction=2.5)
+    assert clamped.ceiling_mb == int(36864 * mg._MEMORY_SHARE)
+    assert "1 x 36864 MB physical cap" in clamped.reason
+
+
+def test_configured_memory_budget_reads_physical_cap_fraction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_operator.tools import builtin
+
+    values: dict[tuple[str, ...], object] = {
+        mg.BASH_MEMORY_PHYSICAL_CAP_FRACTION_PATH: 0.75,
+    }
+
+    class FixedConfig:
+        def get_nested_value(self, path: tuple[str, ...], default: object) -> object:
+            return values.get(path, default)
+
+    monkeypatch.setattr(builtin, "ConfigManager", lambda _root: FixedConfig())
+    monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
+    _pin_host(monkeypatch, available_mb=24576, total_mb=31744, free_swap_mb=4096)
+    budget = builtin._configured_memory_budget(None)
+    assert budget.source == "auto"
+    assert budget.ceiling_mb == 18432

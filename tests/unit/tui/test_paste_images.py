@@ -98,9 +98,13 @@ async def _booted(app, pilot) -> None:
 
 
 async def _paste(app: App[None], pilot, text: str) -> None:
+    # Match `test_paste_clipboard._paste`: image decoding/resizing runs in
+    # `asyncio.to_thread`, so 2 pauses can outrun a 2560x1440 PIL resize on a
+    # contended 2-vCPU CI runner while 20 pauses settle as soon as the thread
+    # finishes (idle trailing pauses cost ~0.03 ms each).
     app.post_message(events.Paste(text))
-    await pilot.pause()
-    await pilot.pause()
+    for _ in range(20):
+        await pilot.pause()
 
 
 # -- the parser ---------------------------------------------------------------

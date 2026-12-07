@@ -60,10 +60,10 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from urllib.parse import unquote, urlsplit
 
-#: Forges whose adapters PR1 builds fully (summary, comments, CI). Every other
-#: family is detect-and-link: the row exists and opens in the browser, with no
-#: state fetched.
-FULL_FORGES = frozenset({"github", "gitlab"})
+#: Forges with full read adapters (summary, comments, CI). Every other family
+#: is detect-and-link: the row exists and opens in the browser, with no state
+#: fetched.
+FULL_FORGES = frozenset({"github", "gitlab", "gitea"})
 
 FORGES = ("github", "gitlab", "gitea", "bitbucket", "azure", "gerrit")
 
@@ -394,6 +394,16 @@ def parse_url(url: str, context: HostContext = EMPTY_CONTEXT) -> Ref | None:
         # needs a token for a self-hosted instance. That is a link-only
         # question, not an identification one.
         return Ref(forge, host, project, number, canonical, full=True)
+    if forge == "gitea":
+        reason = (
+            f"{host} has a Gitea/Forgejo-shaped link, but it is not gitea.com, codeberg.org, "
+            "a host the tea CLI is logged into, or a git remote of this session's directory"
+        )
+    else:
+        reason = (
+            f"{host} has a GitHub-shaped link, but it is not github.com, a host the gh CLI "
+            "is logged into, or a git remote of this session's directory"
+        )
     return Ref(
         forge,
         host,
@@ -401,10 +411,7 @@ def parse_url(url: str, context: HostContext = EMPTY_CONTEXT) -> Ref | None:
         number,
         canonical,
         full=False,
-        reason=(
-            f"{host} has a GitHub-shaped link, but it is not github.com, a host the gh CLI "
-            "is logged into, or a git remote of this session's directory"
-        ),
+        reason=reason,
     )
 
 
@@ -610,6 +617,13 @@ def _tea_hosts(path: Path) -> list[str]:
     return [_canonical_host(urlsplit(m.group("url")).netloc) for m in _TEA_URL.finditer(text)]
 
 
+def _tea_config_paths(home: Path) -> Iterable[Path]:
+    # tea stores config under XDG (~/.config/tea/config.yml) and on macOS may
+    # also use Application Support; only host names are read here.
+    yield home / ".config" / "tea" / "config.yml"
+    yield home / "Library" / "Application Support" / "tea" / "config.yml"
+
+
 def _glab_config_paths(home: Path) -> Iterable[Path]:
     # glab moved its config across versions: macOS Application Support (1.5x+,
     # and what ``glab auth status`` reports on this platform), then XDG, then
@@ -723,7 +737,9 @@ def load_host_context(cwd: str | None, *, home: Path | None = None) -> HostConte
     glab: set[str] = set()
     for path in _glab_config_paths(root):
         glab.update(_glab_hosts(path))
-    tea = set(_tea_hosts(root / ".config" / "tea" / "config.yml"))
+    tea: set[str] = set()
+    for path in _tea_config_paths(root):
+        tea.update(_tea_hosts(path))
     context = HostContext(
         github_hosts=frozenset(gh),
         gitlab_hosts=frozenset(glab),

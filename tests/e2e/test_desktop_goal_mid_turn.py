@@ -351,13 +351,21 @@ async def test_a_goal_mid_turn_is_answered_without_waiting_for_the_turn(
             # implementation that only gave the dispatch a few loop turns would
             # answer `pending` here while the turn had in fact started.
             #
-            # Idleness is asserted on the RUNTIME's own flag rather than on a
-            # fresh facade's: a new bridge's ``is_streaming`` starts False and is
-            # filled in from the canonical snapshot, so a wait on it could pass
-            # before the sync that would have said otherwise. Waiting on the
-            # runtime removes that race from the instrument instead of hoping it
-            # does not fire.
-            await until(lambda: not session.is_streaming, timeout_s=20)
+            # Let the scripted ACHIEVED verdict settle the first goal so its
+            # judge cannot enqueue a continuation after a momentary idle. Match
+            # both admission checks: the route reads the bridge's projection,
+            # and the owner treats a nonempty prompt queue as busy even after it
+            # clears streaming. Release the probe before the POST, as above.
+            async with pool.session(sid) as probe:
+                remote = probe.remote
+                assert remote is not None
+                await until(
+                    lambda: session.goal_status == "done"
+                    and not session.is_streaming
+                    and not remote.is_streaming
+                    and not handle._prompt_queue,
+                    timeout_s=20,
+                )
             idle_id = request_id()
             idle_at = time.monotonic()
             idled = await asyncio.wait_for(

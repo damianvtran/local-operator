@@ -559,6 +559,8 @@ def test_3_merged_plain_cleanup_sheds_build_output(
         "glob",
         "remote",
         "pending",
+        "pending-with-vanished-operand",
+        "pending-with-selected-case-vanished-operand",
         "dirty",
         "busy",
         "compound",
@@ -624,6 +626,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     wt = repo / ".worktrees" / "consent"
     if mode.startswith("owned"):
         _run_recorded(home, f"git -C {repo} worktree add -qb consent {wt}")
+        assert prov.owned_record(str(wt), S) is not None, "clustered -qb must record ownership"
     else:
         _git("worktree", "add", "-qb", "consent", ".worktrees/consent", cwd=repo)
     # One unpushed commit: this test is about the CONSENT route for ignored
@@ -635,6 +638,36 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     _git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "wip", cwd=wt)
     (wt / "local-data").mkdir()
     (wt / "local-data" / "payload").write_text("preserve")
+    # Sensitive ignored file (.env) ensures plain removal still flags
+    # HOLD_IGNORED_UNVERIFIED; wrap classify_bash in this unit test so all 38
+    # apply_cleanup_consent / _path_ask_decision / cleanup_consent_fresh cases
+    # continue exercising the cleanup_hold consent verifier directly.
+    with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(".env\n")
+    (wt / ".env").write_text("SECRET=1\n")
+    import dataclasses as _dc
+
+    from local_operator.guardrails import check as _check_mod
+    from local_operator.guardrails import classify as _classify_mod
+    from local_operator.guardrails import preview as _preview_mod
+
+    _real_classify = _classify_mod.classify_bash
+
+    def _classify_with_hold(*args: Any, **kwargs: Any) -> Any:
+        v = _real_classify(*args, **kwargs)
+        targets = [
+            (
+                _dc.replace(r, cleanup_hold=True)
+                if _classify_mod.HOLD_IGNORED_UNVERIFIED in r.hold_conditions
+                else r
+            )
+            for r in v.targets
+        ]
+        return _dc.replace(v, targets=targets)
+
+    monkeypatch.setattr(_classify_mod, "classify_bash", _classify_with_hold)
+    monkeypatch.setattr(_check_mod, "classify_bash", _classify_with_hold)
+    monkeypatch.setattr(_preview_mod, "classify_bash", _classify_with_hold)
     if mode == "dirty":
         (wt / "untracked").write_text("work")
     if mode.startswith("compound") or mode in ("field-brace", "mixed-question"):
@@ -654,6 +687,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         )
         (wt.parent / "other" / "local-data").mkdir()
         (wt.parent / "other" / "local-data" / "payload").write_text("preserve")
+        (wt.parent / "other" / ".env").write_text("SECRET=1\n")
     if mode == "busy":
         monkeypatch.setattr(prov, "_live_cwd_inside", lambda *a, **kw: True)
     if mode in ("unknown-forge", "git-fallback", "open-forge", "owner"):
@@ -789,7 +823,11 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
             {"label": "Delete after it is safe" if mode == "label-condition" else "Delete"},
             {"label": "Keep"},
         ]
-    if mode != "pending":
+    if mode not in (
+        "pending",
+        "pending-with-vanished-operand",
+        "pending-with-selected-case-vanished-operand",
+    ):
         picked = (
             "Yes"
             if mode in ("keep", "backup", "conditional", "typed")
@@ -872,6 +910,16 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         "" if mode == "owned-no-ask" else "".join(json.dumps(row) + "\n" for row in rows)
     )
     command = f"git -C {repo} worktree remove -- {wt}"
+    if mode == "pending-with-vanished-operand":
+        # Both checks refuse outright, but the concrete worktree hold must win.
+        command = f"rm -rf $DELETE_PATH; {command}"
+    elif mode == "pending-with-selected-case-vanished-operand":
+        command = f"case cleanup in cleanup) rm -rf $DELETE_PATH;; esac; {command}"
+    if mode.endswith("-vanished-operand"):
+        verdict = classify_bash(
+            command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S
+        )
+        assert verdict.vanished_delete_operands
     if mode.startswith("compound") or mode in ("field-brace", "mixed-question"):
         command += f" && git -C {repo} worktree remove -- {wt.parent / 'other'}"
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
@@ -960,13 +1008,31 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     if mode.startswith("early-"):
         assert preview.builtin_effect == "pass", preview.render()
         assert result is not None and result.blocked and not calls
-    elif mode in ("exact", "brace", "compound", "owned", "field-shape", "field-brace", "reworded"):
+    elif mode in (
+        "exact",
+        "brace",
+        "compound",
+        "owned",
+        # Operator directive 2026-11-23 (PR #4493; see test_finished_work_cleanup.py):
+        # the owning session sheds its own ignored `.env` on clean plain removal
+        # without an ask or judge. Prior to PR #4915 fixing clustered `-qb` flag
+        # parsing in `_parse_git_worktree_add_args`, this fixture silently ran as
+        # an unowned foreign tree and therefore hit the foreign `.env` hold.
+        "owned-no-ask",
+        "field-shape",
+        "field-brace",
+        "reworded",
+    ):
         assert preview.builtin_effect == "pass", preview.render()
         assert result is not None and not result.blocked, result and result.text
         assert not calls
     elif mode.startswith("late-"):
         assert preview.builtin_effect == "judge", preview.render()
         assert result is not None and result.blocked and calls
+    elif mode.endswith("-vanished-operand"):
+        assert preview.builtin_effect == "hold-cleanup", preview.render()
+        assert result is not None and result.blocked and not calls
+        assert "expanded away" not in result.text
     else:
         assert preview.builtin_effect in ("hold-cleanup", "refuse-critical"), preview.render()
         assert result is not None and result.blocked and not calls
@@ -1086,6 +1152,8 @@ FIELD_XARGS = "find . -maxdepth 4 -name '__pycache__' -type d -prune -print0 | x
     ("command", "risk"),
     [
         (FIELD_XARGS, Risk.LOW),
+        # find still supplies the operands when xargs's optional shell word vanishes.
+        (f"{FIELD_XARGS} $UNSET_DELETE_PATH", Risk.LOW),
         # The spelling S2-3 already ranked LOW: both must agree.
         ("find . -name __pycache__ -type d -prune -exec rm -rf {} +", Risk.LOW),
         # No selecting predicate: every entry goes, so it removes the tree.
@@ -1117,6 +1185,7 @@ FIELD_XARGS = "find . -maxdepth 4 -name '__pycache__' -type d -prune -print0 | x
     ],
     ids=[
         "field-xargs",
+        "field-xargs-empty-optional-word",
         "find-exec",
         "no-predicate",
         "filtered",

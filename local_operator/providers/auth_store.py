@@ -4448,7 +4448,11 @@ class AuthStore:
         return int(expires) <= AuthStore._now_ms() + OAUTH_REFRESH_SKEW_MS
 
     async def _ensure_oauth_fresh(
-        self, row: StoredCredential, *, force: bool = False
+        self,
+        row: StoredCredential,
+        *,
+        force: bool = False,
+        row_guard: Callable[[StoredCredential], None] | None = None,
     ) -> dict[str, Any]:
         """Return usable OAuth data for ``row``, refreshing single-flight.
 
@@ -4462,6 +4466,8 @@ class AuthStore:
         a refresh function that (mistakenly) returns org_id/org_name/
         authorized_at can never rewrite them — identity is fixed at login.
         """
+        if row_guard is not None:
+            row_guard(row)
         creds = dict(row.data)
         if row.provider == "meta-muse" and force:
             # The account bearer was discarded after mint. A failed static key
@@ -4575,6 +4581,8 @@ class AuthStore:
             current = self.get_credential(row.id)
             if current is None or current.disabled_cause is not None:
                 raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
+            if row_guard is not None:
+                row_guard(current)
             fresh = dict(current.data)
             # The same ask as the pre-lock check, repeated under the lock: a
             # sibling may have tombstoned the grant while we waited for it.
@@ -4617,6 +4625,8 @@ class AuthStore:
                 now_row = self.get_credential(row.id)
                 if now_row is None or now_row.disabled_cause is not None:
                     raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
+                if row_guard is not None:
+                    row_guard(now_row)
                 now_data = dict(now_row.data)
                 if not self._needs_refresh(now_data, force=force):
                     return now_data
@@ -4658,6 +4668,8 @@ class AuthStore:
                     retaken = self.get_credential(row.id)
                     if retaken is None or retaken.disabled_cause is not None:
                         raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
+                    if row_guard is not None:
+                        row_guard(retaken)
                     retaken_data = dict(retaken.data)
                     if retaken_data.get("access") != fresh.get(
                         "access"
@@ -4776,6 +4788,15 @@ class AuthStore:
                             )
                         if refusal is not None:
                             raise RefreshDelegatedError(str(refusal))
+                if row_guard is not None:
+                    # Delegation hooks may await. Recheck the exact row and
+                    # caller's authority before arming the durable send marker.
+                    latest = self._refreshable_row(row.id)
+                    if latest is None:
+                        raise AuthStoreError(f"Credential {row.id} disappeared during refresh")
+                    row_guard(latest)
+                    if self._presented_refresh_token(latest.data) != presented:
+                        raise AuthStoreError(f"Credential {row.id} changed during refresh")
                 armed: dict[str, Any] | None = None
                 if presented:
                     # WRITE-AHEAD, and before the request can be on the wire: a
@@ -5088,7 +5109,11 @@ class AuthStore:
             return None
 
     async def ensure_oauth_fresh_or_raise(
-        self, credential_id: int, *, force: bool = False
+        self,
+        credential_id: int,
+        *,
+        force: bool = False,
+        row_guard: Callable[[StoredCredential], None] | None = None,
     ) -> dict[str, Any] | None:
         """`ensure_oauth_fresh`, but a refresh that fails keeps its cause.
 
@@ -5108,11 +5133,17 @@ class AuthStore:
         tombstoned-grant check — a grant the IdP has declared dead is dead
         whatever the caller believes — and it stays refresh-single-flight like
         every other path through ``_ensure_oauth_fresh``.
+
+        A scoped caller may supply a synchronous ``row_guard`` that raises on
+        identity or authority drift. Run it against store snapshots, not just
+        a client's pre-read: waiting for the refresh lock can change the row.
         """
         row = self._refreshable_row(credential_id)
         if row is None:
             return None
-        return await self._ensure_oauth_fresh(row, force=force)
+        if row_guard is None:
+            return await self._ensure_oauth_fresh(row, force=force)
+        return await self._ensure_oauth_fresh(row, force=force, row_guard=row_guard)
 
     def refresh_deferred(self, credential_id: int) -> bool:
         """Whether an unsettled send is holding this row's refresh off right now.
@@ -5415,13 +5446,20 @@ class AuthStore:
     @staticmethod
     def _selection_identity(row: StoredCredential) -> OAuthAccess:
         # Mode decisions need only credential metadata, never a bearer refresh.
-        # These are the same kind/org fields get_oauth_access passes to clients.
+        # Carry non-secret routing fields (never tokens/keys) so route-bound
+        # affinity resolvers (e.g. Vertex project_id/location) match dispatch.
+        raw_meta = {
+            key: row.data[key]
+            for key in ("project_id", "location", "org_id")
+            if row.data.get(key) is not None
+        }
         return OAuthAccess(
             access_token="",
             credential_id=row.id,
             kind="oauth" if row.credential_type == "oauth" else "api_key",
             org_id=row.data.get("org_id"),
             api_endpoint=row.data.get("api_endpoint"),
+            raw=raw_meta or None,
         )
 
     def _tentative_credential_id(
@@ -6184,6 +6222,31 @@ class AuthStore:
             tentative_id = self._tentative_credential_id(rows, provider, session_id)
             return [r for r in rows if r.id not in demoted or r.id in {sticky_id, tentative_id}]
         return rows
+
+    def oauth_locations_for_default(self, provider: str) -> tuple[str, ...]:
+        """Local OAuth evidence for model previews; never refresh or move accounts."""
+
+        def can_refresh_vertex(data: dict[str, Any]) -> bool:
+            # Cloud access tokens typically expire between turns. A stored
+            # refresh path still identifies the tier; it does not prove the
+            # grant will refresh. Dispatch alone can make that decision.
+            if provider != "google-vertex":
+                return False
+            if data.get("auth_mode") == "service_account":
+                fields = (data.get("client_email"), data.get("private_key"))
+            else:
+                fields = (data.get("refresh") or data.get("refresh_token"),)
+            return all(isinstance(field, str) and bool(field.strip()) for field in fields)
+
+        if self.override_keys(provider):
+            return ()
+        return tuple(
+            str(row.data.get("location") or "")
+            for row in self._usable_key_rows(provider, "oauth", source=None)
+            if not self._grant_dead_at(row.data)
+            and not self._family_moved_at(row.data)
+            and (not self._needs_refresh(row.data) or can_refresh_vertex(row.data))
+        )
 
     # -- the cascade ---------------------------------------------------------
 

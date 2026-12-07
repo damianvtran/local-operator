@@ -70,6 +70,7 @@ from local_operator.harness.message_types import (
 # did not (docs/design/history-fold-convergence.md §3).
 from local_operator.harness.rows import (
     ask_gate_diverted_call_ids,
+    ask_question_privacy,
     ask_response_notice,
     ask_timeout_notice,
     ask_withdrawn_notice,
@@ -614,6 +615,42 @@ def _bridge_copy(
     }
 
 
+def _ask_tool_question(args: dict[str, Any]) -> str | None:
+    """Choose collapsed prose only from complete, display-safe Ask arguments."""
+    # Singular legacy arguments can carry privacy metadata at the top level.
+    # A relay reference has no original questions to classify here.
+    if args.get("relay") or ask_question_privacy([args]):
+        return None
+    raw = args.get("questions")
+    if raw is None:
+        prompt = args.get("question")
+        return _compact(prompt, 80) if isinstance(prompt, str) and prompt.strip() else None
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(q, (str, Mapping)) for q in raw):
+        # A scalar collection may already be a compacted repr. Do not parse it
+        # or fall back to `question` when we cannot classify the whole Ask.
+        return None
+    if ask_question_privacy([q for q in raw if isinstance(q, Mapping)]):
+        return None
+    caption = None
+    for item in raw:
+        prompt = item.get("question") if isinstance(item, Mapping) else item
+        if not isinstance(prompt, str):
+            return None
+        if caption is None and prompt.strip():
+            caption = _compact(prompt, 80)
+    return caption
+
+
+def _set_tool_summary(entry: TranscriptEntry, tool_name: str, args: dict[str, Any]) -> None:
+    if tool_name == "ask":
+        caption = _ask_tool_question(args)
+        entry.summary = caption or tool_name
+        entry.ask_caption_safe = caption is not None
+    else:
+        entry.summary = _summarize_args(tool_name, args)
+        entry.ask_caption_safe = None
+
+
 def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
     """The one-line summary the collapsed row shows.
 
@@ -640,6 +677,8 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
         # At call start the running verb; the settle arms below repaint it
         # from the result's details (`_settled_bridge_summary`).
         return _bridge_summary(args, None) or tool_name
+    if tool_name == "ask":
+        return _ask_tool_question(args) or tool_name
     for key in ("path", "file_path", "file", "command", "pattern", "query", "url"):
         value = args.get(key)
         if isinstance(value, str) and value:
@@ -1881,6 +1920,7 @@ def fold_messages_to_entries(
     session_id: str | None = None,
     peer_cycle_display_records: Any = None,
     proof_transcript: Any = None,
+    validated_peer_cycle_records: Sequence[dict[str, Any]] = (),
 ) -> list[TranscriptEntry]:
     """Fold a message history into transcript entries — THE phone's row fold.
 
@@ -2033,22 +2073,24 @@ def fold_messages_to_entries(
                     # wake({op:"cancel",id:"w-9"})', which is markup addressed
                     # to the model; painting it verbatim on a human surface is
                     # the same defect as the leaked <parent-message> rows.
-                    raw = str(details.get("text", ""))
-                    headline = wake_receipt_headline(raw)
+                    raw = details.get("text")
+                    raw = raw if isinstance(raw, str) else ""
+                    headline = " ".join(wake_receipt_headline(raw).split())
                     _, _, body = raw.partition("\n\n")
+                    body = body.strip()
+                    text = _compact(f"{headline} — {body}" if body else headline, _NOTICE_CHARS)
                     entries.append(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
-                            # Headline plus the delivered prompt: the phone has
-                            # no expand affordance for a notice row, so the
-                            # prompt rides the same row rather than being
-                            # dropped (the TUI hides it behind an expansion).
-                            text=_compact(
-                                f"{headline} — {body.strip()}" if body.strip() else headline,
-                                400,
-                            ),
-                            details={"notice_kind": "wake"},
+                            # Keep the legacy line for native/technical rows.
+                            # Mark the split for Web without resending the
+                            # capped prompt, or ever sending the envelope.
+                            text=text,
+                            details={
+                                "notice_kind": "wake",
+                                "wake_headline_chars": min(len(headline), len(text)),
+                            },
                             custom_type=message.custom_type,
                         )
                     )
@@ -2067,6 +2109,22 @@ def fold_messages_to_entries(
                 # the same ``ask_id``), which is invisible in a notice's words.
                 details = message.details or {}
                 text, severity = ask_timeout_notice(details)
+                raw_questions = details.get("questions")
+                questions = (
+                    [q for q in raw_questions if isinstance(q, Mapping)]
+                    if isinstance(raw_questions, (list, tuple))
+                    else []
+                )
+                # Match the shared receipt's whole-ask privacy rule. A mixed
+                # secret ask belongs in its own card, and Bridge wording must
+                # stay in its own framing. For public asks the timeout card
+                # only needs prose, never options, routing or command data.
+                projected_questions = []
+                if ask_question_privacy(questions) is None:
+                    for question in questions:
+                        prompt = question.get("question")
+                        if isinstance(prompt, str) and prompt.strip():
+                            projected_questions.append({"question": prompt.strip()})
                 entries.append(
                     TranscriptEntry(
                         id=message.id,
@@ -2077,6 +2135,8 @@ def fold_messages_to_entries(
                             "status": "timed_out",
                             "waited_s": int(details.get("waited_s") or 0),
                             "urgent": bool(details.get("urgent")),
+                            "lapsed_while_stopped": bool(details.get("lapsed_while_stopped")),
+                            "questions": projected_questions,
                             "text": str(details.get("text") or ""),
                             "severity": severity,
                         },
@@ -2407,9 +2467,9 @@ def fold_messages_to_entries(
                     # shipped duration bugs. The tool-role branch below settles
                     # it; anything this fold never pairs stays interrupted.
                     tool_state="interrupted",
-                    summary=_summarize_args(call.name, call.arguments or {}),
                     details={"user_run": True} if user_run else {},
                 )
+                _set_tool_summary(entry, call.name, call.arguments or {})
                 entries.append(entry)
                 tool_rows[call.id] = entry
                 tool_args[call.id] = call.arguments or {}
@@ -2548,6 +2608,7 @@ def fold_messages_to_entries(
         entries,
         session_id=session_id,
         records=peer_cycle_display_records,
+        validated_records=validated_peer_cycle_records,
         history=history,
         transcript=proof_transcript,
         child_row=_peer_cycle_child_row,
@@ -2581,6 +2642,37 @@ def _peer_cycle_child_row(child: dict[str, Any]) -> TranscriptEntry:
         details=details,
         elapsed_s=result.duration_s if result.duration_s is not None else 0.0,
     )
+
+
+def effective_owner_identity(session: Any) -> dict[str, str] | None:
+    identity = getattr(session, "effective_identity", None)
+    # Reduced hosts and older payloads are unknown, not an affirmative clear.
+    if not isinstance(identity, dict):
+        return None
+    keys = ("speaker", "team", "role_of_speaker")
+    if not all(isinstance(identity.get(key), str) for key in keys):
+        return None
+    return {key: identity[key] for key in keys}
+
+
+def bind_owner_identity(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Mirror idle attachment changes, which publish state but no turn event."""
+    store = getattr(session, "_frontend_state_store", None)
+    subscribe = getattr(store, "subscribe_updates", None)
+    if not callable(subscribe):
+        return lambda: None
+
+    def on_update(update: Any) -> None:
+        if "effective_identity" in update.changes and fold.set_effective_identity(
+            effective_owner_identity(session)
+        ):
+            # The callback only schedules the registrant's projection push;
+            # do not re-enter the canonical frontend publisher from here.
+            notify()
+
+    return cast(Callable[[], None], subscribe(on_update, internal=True))
 
 
 class ProjectionFold:
@@ -3257,7 +3349,7 @@ class ProjectionFold:
             # keep `Duplicate call id '…' skipped.` over a row that succeeded,
             # and `hasDetails` true because of it.
             row.error = ""
-            row.summary = _summarize_args(event.tool_name, event.args)
+            _set_tool_summary(row, event.tool_name, event.args)
             row.intent = event.intent or row.intent
             # The call's OWN start instant where the producer stated one. A
             # start event this fold sees LATE — the fold was built at attach, the
@@ -3337,7 +3429,7 @@ class ProjectionFold:
             # no stash and keeps the documented no-summary residual.
             stashed_args = self._tool_args.get(event.tool_call_id)
             if stashed_args is not None:
-                row.summary = _summarize_args(event.tool_name, stashed_args)
+                _set_tool_summary(row, event.tool_name, stashed_args)
             # An end is where a settle-only ask's ONE row is created: the
             # `settle=True` above admits the mint for a RAISE (a divert
             # returned before it), so the receipt row appears at settle on the
@@ -4279,6 +4371,22 @@ class ProjectionFold:
             # parse the badge's prose back out of ``model_label``, and the
             # two can never disagree because one is the other's emptiness.
             row.model_fallback = bool(badge)
+            # The composer's four live facts (docs/SUBAGENT_COMPOSER.md §3.5),
+            # read off the live child by comms; a registry that predates them
+            # (a reduced double) leaves the additive defaults.
+            facts_of = getattr(comms, "composer_facts", None)
+            if callable(facts_of):
+                facts: dict[str, Any]
+                try:
+                    facts = dict(
+                        cast(Callable[..., dict[str, Any]], facts_of)(node.job_id, job=job) or {}
+                    )
+                except Exception:  # noqa: BLE001 — a dead probe keeps the defaults
+                    facts = {}
+                row.streaming = bool(facts.get("streaming", False))
+                row.queued_steers = int(facts.get("queued_steers", 0) or 0)
+                row.input_ready = bool(facts.get("input_ready", False))
+            row.transcript_seq = len(getattr(job, "trajectory", None) or []) if job else 0
             if lifecycle is not None:
                 # SubagentComms owns the merge between the live manager row and
                 # its durable record. Consuming that resolved view here prevents
@@ -5029,6 +5137,13 @@ class ProjectionFold:
             self._subagents.values(),
             key=lambda row: (row.status != "running", row.job_id),
         )
+
+    def set_effective_identity(self, identity: dict[str, str] | None) -> bool:
+        if self.projection.effective_identity == identity:
+            return False
+        self.projection.effective_identity = identity
+        self._bump()
+        return True
 
     def set_settings_result(self, kind: str, result: dict[str, Any]) -> None:
         """Record the latest settings outcome of ``kind`` for the phone (R1-M2).

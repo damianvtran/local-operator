@@ -21,31 +21,38 @@ WHAT IT DECIDES, by event (the job passes ``--event``):
   suite 129 times a week (~7.5k runner-min/day) and each answer was subsumed
   by the next merge's. So an ordinary push is ``superseded`` at once (no
   settle): heavy jobs skip, the aggregate reports grey with ``BATCHED``, and
-  the HOURLY schedule tests the newest tip instead. A RELEASE commit (a
-  ``chore(release)`` subject, or a ``Merge pull request`` commit whose PR
+  the 6-hourly rolling schedule tests the newest tip instead. A verified
+  1-line ``pyproject.toml`` release bump skips heavy work and reports clean
+  green when ``HEAD^`` already has a green ``full-suite.yml`` verdict (and runs
+  in full when ``HEAD^`` is not green or when tagged). Any other RELEASE commit
+  (a ``chore(release)`` subject, or a ``Merge pull request`` commit whose PR
   title is ``chore(release)``) and any TAGGED commit (every tag ref resolved,
-  annotated ones peeled) still run in full on their exact SHA: they are what
-  ships, and ``--release-check`` refuses a tag without that green run. A tag
-  lookup that cannot finish is UNKNOWN -> run in full.
-* ``schedule`` with ``--schedule`` equal to ``HOURLY_CRON``: the batch run. It
-  tests the main tip in full UNLESS that exact SHA already has a full-suite
-  run that carries a full verdict (green or red), has heavy jobs in flight, or
-  is an OLDER scheduled/release run still deciding -- quiet hours then cost
-  two tiny jobs, not ~380 runner-minutes. Anything unknown -> run in full.
+  annotated ones peeled) still run in full on their exact SHA. A tag lookup
+  that cannot finish is UNKNOWN -> run in full.
+* ``schedule`` with ``--schedule`` equal to ``HOURLY_CRON`` (now 6-hourly,
+  ``41 */6 * * *``): the rolling batch run. It tests the main tip on Python
+  3.13 + Linux ``tui-e2e`` UNLESS that exact SHA (or ``HEAD^`` for a verified
+  1-line release bump) already has a full-suite run that carries a green/red
+  verdict, has heavy jobs in flight, or is an OLDER scheduled/release run still
+  deciding -- quiet windows then cost two tiny jobs. Anything unknown -> run.
 * ``schedule`` with any other cron (the 07:17 nightly) and anything else:
-  never gated, always full (the nightly is the coverage backstop).
+  never gated, always full (the nightly is the Python 3.12+3.13, Linux+macOS,
+  and 80% coverage backstop).
 
 TWO CLIENT MODES that gate nothing in CI themselves:
 
 * ``--release-check --sha <SHA>`` (``make release-check SHA=<sha>``): exit 0
-  only when a full-suite run on EXACTLY that main SHA concluded ``success``
-  with the FULL matrix (both Python legs of ``test`` and ``coverage-report``,
-  linux and macOS ``tui-e2e``, a green ``Merge gate (full suite)``). The
-  release owner runs it before ``gh release create``. A batched/superseded
-  run is ``success`` at the run level with every heavy job skipped, which is
-  why the jobs are read rather than the run conclusion. A SHA that is not 40
-  lowercase hex is a usage error (exit 2), not "no run yet".
-* ``--red-range``: run by the aggregate of a RED main/hourly run. Names
+  when a full-suite run on EXACTLY that main SHA concluded ``success`` with
+  the FULL matrix (both Python legs of ``test`` and ``coverage-report``,
+  linux and macOS ``tui-e2e``, a green ``Merge gate (full suite)``), OR when
+  ``<sha>`` is a verified 1-line ``pyproject.toml`` release bump whose parent
+  ``HEAD^`` already has a green 6-hourly batch or full-matrix verdict on
+  ``main`` (``release-gate.yml`` still checks packaging/version/i18n on the
+  exact bump SHA). The release owner runs it before ``gh release create``. A
+  batched/superseded run is ``success`` at the run level with every heavy job
+  skipped, which is why the jobs are read rather than the run conclusion. A
+  SHA that is not 40 lowercase hex is a usage error (exit 2), not "no run yet".
+* ``--red-range``: run by the aggregate of a RED main/rolling-batch run. Names
   ``<last green full main SHA>..<this SHA>`` and the merged PRs in it, so an
   owner can fix forward from a batch that mixed many merges. Fail-soft: it
   always exits 0 and the workflow step is ``continue-on-error``.
@@ -103,17 +110,25 @@ MAX_PAGES = 3
 PER_PAGE = 100
 #: Total attempts per request (1 try + retries on 5xx / connection errors).
 ATTEMPTS = 3
-#: The hourly batch cron. MUST equal the schedule entry in full-suite.yml (a
-#: hygiene test compares them): ``github.event.schedule`` is the only thing
-#: that tells the hourly batch from the ungated nightly, and a mismatch would
-#: silently make the hourly ungated (full every hour) -- costly, never unsafe.
-HOURLY_CRON = "41 * * * *"
+#: The 6-hourly batch cron. MUST equal the rolling schedule entry in
+#: full-suite.yml (a hygiene test compares them): ``github.event.schedule`` is
+#: the only thing that tells the rolling batch from the ungated nightly, and a
+#: mismatch would silently make the batch ungated -- costly, never unsafe.
+#: Kept as ``HOURLY_CRON`` for import compatibility; aliased as ``BATCH_CRON``.
+HOURLY_CRON = "41 */6 * * *"
+BATCH_CRON = HOURLY_CRON
 #: The aggregate's check name; a run's verdict is read from this job.
 MERGE_GATE_JOB = "Merge gate (full suite)"
-#: The non-PR matrix axes a release-grade run must show (full-suite.yml's
-#: ``python-version`` and tui-e2e ``os`` off pull_request; pinned by a test).
+#: The non-PR matrix axes a release-grade full run must show (full-suite.yml's
+#: ``python-version`` and tui-e2e ``os`` on nightly/push/dispatch; pinned by a test).
 RELEASE_PYTHONS = ("3.12", "3.13")
 RELEASE_OSES = ("ubuntu-latest", "macos-latest")
+#: Minimum axes for a rolling 6-hourly batch verdict (Python 3.13 + Linux e2e).
+BATCH_PYTHONS = ("3.13",)
+BATCH_OSES = ("ubuntu-latest",)
+#: Exact version-line regex matching ``ci_scope.VERSION_LINE_RE``.
+_VERSION_LINE_RE = re.compile(r"^version[ \t]*=")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 #: Events whose run tests the raw main SHA (a pull_request run tests a merge ref).
 _MAIN_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 _LIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
@@ -409,29 +424,394 @@ def is_release_message(message: str) -> bool:
     return False
 
 
-def check_main_push(
-    fetch: Fetch, repo: str, sha: str, api_url: str = "https://api.github.com"
-) -> tuple[bool, str]:
-    """``(batched, why)``: True when an ordinary main push defers to the hourly batch.
+def is_release_bump_commit(commit: dict[str, Any]) -> tuple[bool, str | None]:
+    """Verify ``commit`` is strictly a 1-file ``pyproject.toml`` version-line bump.
 
-    A release or tagged commit is NOT batched (it ships; ``--release-check``
-    needs a full run on its exact SHA). If the commit cannot be read the push
-    runs in full -- the batch is a saving, never a reason to lose a verdict.
+    Fail-closed: returns ``(True, parent_sha)`` ONLY when the commit message is
+    a release message, ``parents`` names a valid 40-hex ``HEAD^``, ``files``
+    contains solely a modified ``pyproject.toml`` with an untruncated patch, and
+    every added/removed line in that patch matches ``_VERSION_LINE_RE``.
+    Anything else (extra files, non-version edits, missing ``files``/``patch``)
+    returns ``(False, None)`` so the caller falls back to running the full suite.
+    """
+    message = str((commit.get("commit") or {}).get("message") or "")
+    if not is_release_message(message):
+        return False, None
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or not parents or not isinstance(parents[0], dict):
+        return False, None
+    parent_sha = str(parents[0].get("sha") or "")
+    if not _SHA40_RE.fullmatch(parent_sha):
+        return False, None
+    files = commit.get("files")
+    if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict):
+        return False, None
+    entry = files[0]
+    if entry.get("filename") != "pyproject.toml" or entry.get("status") != "modified":
+        return False, None
+    patch = entry.get("patch")
+    if not isinstance(patch, str) or not patch:
+        return False, None
+    removed: list[str] = []
+    added: list[str] = []
+    for line in patch.splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith("+"):
+            added.append(line[1:])
+        elif line.startswith("-"):
+            removed.append(line[1:])
+    if not removed or not added:
+        return False, None
+    declared_changes = entry.get("changes")
+    if isinstance(declared_changes, int) and declared_changes != len(removed) + len(added):
+        return False, None
+    if not all(_VERSION_LINE_RE.match(line) for line in removed + added):
+        return False, None
+    return True, parent_sha
+
+
+def _find_green_main_verdict(
+    fetch: Fetch, repo: str, sha: str, *, require_full_matrix: bool = False
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Return ``(run, problems_seen)`` for the newest green full/batch main run on ``sha``."""
+    runs = sorted(_main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0))
+    seen: list[str] = []
+    checker = full_matrix_problems if require_full_matrix else batch_or_full_problems
+    for run in runs:
+        rid = run.get("id")
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            seen.append(f"run {rid} {run.get('status')}/{run.get('conclusion')}")
+            continue
+        problems = checker(_attempt_jobs(fetch, repo, run))
+        if not problems:
+            return run, seen
+        seen.append(f"run {rid}: {'; '.join(problems)}")
+    return None, seen
+
+
+def _release_bump_incremental_ok(jobs: list[dict[str, Any]]) -> bool:
+    """True when ``jobs`` is a green verified release-bump incremental/batch push run.
+
+    An ordinary BATCHED push skips ``Merge gate (full suite)``, so requiring
+    ``precondition == success``, ``Merge gate (full suite) == success``, and zero
+    failed/cancelled jobs guarantees the run actually passed its verified delta
+    (or Tier-0 inert-only delta since the last green ``main`` full-suite run).
+    """
+    gates = [j for j in jobs if j.get("name") == MERGE_GATE_JOB]
+    if len(gates) != 1 or gates[0].get("conclusion") != "success":
+        return False
+    preconditions = [j for j in jobs if j.get("name") == "precondition"]
+    if len(preconditions) != 1 or preconditions[0].get("conclusion") != "success":
+        return False
+    for job in jobs:
+        if job.get("conclusion") not in ("success", "skipped"):
+            return False
+    return True
+
+
+_ROOT_MD_RE = re.compile(r"^[^/]+\.md$")
+_BUMP_INERT_PREFIXES = ("extension/", "local_operator/mobile/web/")
+_BUMP_E2E_PREFIXES = (
+    "local_operator/tui/",
+    "local_operator/session/",
+    "local_operator/harness/",
+    "local_operator/mcp/",
+    "tests/e2e/",
+)
+_BUMP_SAFE_PROD_PREFIXES = ("local_operator/", "i18n/", "tests/unit/", "tests/e2e/")
+_BUMP_DENYLIST_EXACT = frozenset(
+    {
+        "conftest.py",
+        "pyproject.toml",
+        "uv.lock",
+        "local_operator/__init__.py",
+        "local_operator/paths.py",
+        "local_operator/config.py",
+        "local_operator/types.py",
+        "local_operator/cli.py",
+        "local_operator/operator.py",
+        "local_operator/agent_shell.py",
+        "local_operator/session_factory.py",
+        # HUB_FILES from merge_gate_plan.py (Tier 3A 2-shard / smoke-pack files):
+        # fall back to the full 3.13/Linux batch rather than risking an under-sharded
+        # incremental release-bump plan.
+        "local_operator/session/session.py",
+        "local_operator/harness/types.py",
+        "local_operator/harness/loop.py",
+        "local_operator/tui/app.py",
+        "local_operator/tui/local_operator.tcss",
+        "local_operator/server/app.py",
+        "tests/ci_order_owned_first.py",
+        "tests/tree_identity.py",
+    }
+)
+_REQUIRED_BATCH_UNIT_SHARDS = frozenset({"0", "1", "2", "3", "4", "5"})
+_REQUIRED_BATCH_E2E_SHARDS = frozenset({"0", "1"})
+
+
+def _is_bump_inert(path: str) -> bool:
+    # Match ci_scope.py: `docs/**/*.py` and `docs/**/*.pyi` are LIVE (flake8
+    # walks them; merge_gate_plan classifies them as CAT_OTHER -> Tier 3B).
+    if path.startswith("docs/"):
+        return not path.endswith((".py", ".pyi"))
+    return path.startswith(_BUMP_INERT_PREFIXES) or bool(_ROOT_MD_RE.match(path))
+
+
+def _is_test_module_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _plan_release_bump_delta(changed_files: list[str] | None) -> dict[str, str]:
+    """Pure-API, fail-safe shard plan for a release-bump delta since last green ``main``.
+
+    Strictly conservative relative to ``scripts/merge_gate_plan.py``: returns an
+    empty dict (falling back to full 6-shard 3.13 + 2-shard Linux batch)
+    whenever the compare list is unavailable, truncated (>=300), large (>40
+    files), touches any denylist/hub/conftest/script/workflow path, touches
+    non-test helpers/fixtures under ``tests/unit/`` or ``tests/e2e/``, or
+    touches non-Python data under ``local_operator/``.
+    """
+    if changed_files is None or len(changed_files) >= 300 or len(changed_files) > 40:
+        return {}
+    if not changed_files or all(_is_bump_inert(p) for p in changed_files):
+        return {
+            "tier": "0",
+            "lane": "skip",
+            "lane_reason": (
+                f"release-bump delta ({len(changed_files)} inert file(s) since last green main)"
+            ),
+            "run_unit": "false",
+            "shards_json": "[0]",
+            "e2e_mode": "skip",
+            "run_e2e": "false",
+            "e2e_shards_json": "[0]",
+            "run_serial_controls": "false",
+        }
+    for p in changed_files:
+        if _is_bump_inert(p):
+            continue
+        if (
+            p in _BUMP_DENYLIST_EXACT
+            or p.startswith((".github/", "scripts/", "tests/shard_"))
+            or p.endswith("/conftest.py")
+            or p == "conftest.py"
+            or not p.startswith(_BUMP_SAFE_PROD_PREFIXES)
+        ):
+            return {}
+        # Top-level `local_operator/<x>` or non-Python data under `local_operator/`
+        # may be unplaced or escalate to Tier 3B in `merge_gate_plan.py`.
+        if p.startswith("local_operator/") and (p.count("/") == 1 or not p.endswith(".py")):
+            return {}
+        # Non-test helpers/fixtures under `tests/unit/` or `tests/e2e/` escalate
+        # in `merge_gate_plan.py`; never under-shard or downgrade them.
+        if p.startswith(("tests/unit/", "tests/e2e/")) and not _is_test_module_path(p):
+            return {}
+    live = [p for p in changed_files if not _is_bump_inert(p)]
+    e2e_only = all(p.startswith("tests/e2e/") for p in live)
+    tests_only = all(p.startswith("tests/unit/") for p in live)
+    has_e2e = any(p.startswith(_BUMP_E2E_PREFIXES) for p in live)
+    shards_json = "[0]" if (tests_only or len(live) <= 15) else "[0, 1]"
+    # Tier 2/3A `merge_gate_plan` includes `CORE_SMOKE_PACK` (which selects
+    # `test_session_factory.py`), so enable the ~15s shard-0 serial controls step
+    # whenever unit tests run on an incremental prod delta.
+    serial = (not e2e_only and not tests_only) or any(
+        p
+        in (
+            "tests/unit/test_session_factory.py",
+            "tests/unit/network/test_membership_convergence.py",
+        )
+        for p in live
+    )
+    return {
+        "tier": "1" if (tests_only or e2e_only) else "2",
+        "lane": "release_bump_tiered",
+        "lane_reason": (
+            f"release-bump incremental delta ({len(live)} live file(s) since last green main)"
+        ),
+        "run_unit": "false" if e2e_only else "true",
+        "shards_json": shards_json,
+        "e2e_mode": "release_bump_tiered" if has_e2e else "skip",
+        "run_e2e": "true" if has_e2e else "false",
+        "e2e_shards_json": "[0]",
+        "run_serial_controls": "true" if serial else "false",
+    }
+
+
+def find_last_green_main_ancestor(
+    fetch: Fetch,
+    repo: str,
+    sha: str,
+    run_id: int = 0,
+    *,
+    max_age_days: int = 2,
+    max_candidates: int = 20,
+) -> tuple[str | None, list[str] | None]:
+    """Return ``(green_sha, changed_files)`` for the newest green ``main`` ancestor.
+
+    Bounded by ``max_age_days`` and ``max_candidates``. Fail-soft: returns
+    ``(None, None)`` on any API error or when no verified green ancestor exists.
     """
     try:
-        message = str(fetch(f"/repos/{repo}/commits/{sha}")["commit"]["message"])
+        inspected = 0
+        newest: datetime | None = None
+        for run in _success_runs_newest_first(fetch, repo):
+            created = _ts(run.get("created_at"))
+            if created is not None:
+                newest = newest or created
+                if newest - created > timedelta(days=max_age_days):
+                    break
+            if not (
+                run.get("head_branch") == "main"
+                and run.get("event") in _MAIN_EVENTS
+                and run.get("conclusion") == "success"
+                and run.get("head_sha") != sha
+                and run.get("id") != run_id
+                and _full_name(run, "repository") == repo
+            ) or _too_quick_for_full_run(run):
+                continue
+            if inspected >= max_candidates:
+                break
+            inspected += 1
+            jobs = _attempt_jobs(fetch, repo, run)
+            if not (
+                _has_full_verdict(jobs)
+                and (not full_matrix_problems(jobs) or not batch_or_full_problems(jobs))
+            ):
+                continue
+            green = str(run.get("head_sha") or "")
+            if not _SHA40_RE.fullmatch(green):
+                continue
+            compare = fetch(f"/repos/{repo}/compare/{green}...{sha}")
+            if isinstance(compare, dict) and compare.get("status") == "ahead":
+                raw_files = compare.get("files")
+                files: list[str] | None = None
+                if isinstance(raw_files, list):
+                    names: list[str] = []
+                    for entry in raw_files:
+                        if isinstance(entry, dict):
+                            fn = entry.get("filename")
+                            if isinstance(fn, str) and fn:
+                                names.append(fn)
+                            prev = entry.get("previous_filename")
+                            if isinstance(prev, str) and prev:
+                                names.append(prev)
+                    files = sorted(set(names))
+                return green, files
+    except (ApiError, KeyError, IndexError, TypeError, ValueError):
+        return None, None
+    return None, None
+
+
+def classify_main_push_detail(
+    fetch: Fetch,
+    repo: str,
+    sha: str,
+    api_url: str = "https://api.github.com",
+    run_id: int = 0,
+) -> tuple[bool, bool, bool, bool, str, dict[str, str], str]:
+    """Classify a ``push: main`` into batch/skip/incremental/full outputs."""
+    try:
+        commit = fetch(f"/repos/{repo}/commits/{sha}")
+        message = str(commit["commit"]["message"])
         if is_release_message(message):
-            return False, "release commit: runs in full on its exact SHA"
+            is_bump, parent_sha = is_release_bump_commit(commit)
+            if is_bump and parent_sha:
+                if tags_point_at(
+                    fetch, api_url, repo, frozenset({sha}), time.monotonic() + TAG_BUDGET_SECONDS
+                ):
+                    return True, False, False, False, "", {}, "tagged release commit: runs in full"
+                parent_run, _ = _find_green_main_verdict(
+                    fetch, repo, parent_sha, require_full_matrix=False
+                )
+                if parent_run is not None:
+                    return (
+                        False,
+                        False,
+                        True,
+                        False,
+                        "",
+                        {},
+                        f"RELEASE BUMP SKIP: {sha} is a version-only pyproject.toml bump and "
+                        f"parent {parent_sha} already has a green full-suite verdict in run "
+                        f"{parent_run.get('id')} ({parent_run.get('event')})",
+                    )
+                base_sha, delta_files = find_last_green_main_ancestor(
+                    fetch, repo, parent_sha, run_id=run_id
+                )
+                base_str = base_sha or ""
+                delta_plan = _plan_release_bump_delta(delta_files) if base_str else {}
+                if delta_plan:
+                    delta_plan = {**delta_plan, "release_bump_parent": parent_sha}
+                detail = (
+                    f"incremental delta {base_str[:12]}..{parent_sha[:12]} "
+                    f"(lane={delta_plan.get('lane', 'full')})"
+                    if base_str
+                    else "full 3.13/Linux batch"
+                )
+                return (
+                    True,
+                    False,
+                    False,
+                    True,
+                    base_str,
+                    delta_plan,
+                    f"RELEASE BUMP BATCH: {sha} is a version-only pyproject.toml bump whose "
+                    f"parent {parent_sha} has no green main full-suite verdict yet; running "
+                    f"3.13/Linux ({detail})",
+                )
+            return (
+                True,
+                False,
+                False,
+                False,
+                "",
+                {},
+                "release commit: runs in full on its exact SHA",
+            )
         if tags_point_at(
             fetch, api_url, repo, frozenset({sha}), time.monotonic() + TAG_BUDGET_SECONDS
         ):
-            return False, "tagged commit: runs in full"
+            return True, False, False, False, "", {}, "tagged commit: runs in full"
     except (ApiError, KeyError, IndexError, TypeError, ValueError) as exc:
-        return False, f"cannot classify this push ({exc}): running in full"
-    return True, (
-        f"BATCHED: ordinary push {sha}; the hourly batch (cron '{HOURLY_CRON}') "
-        "tests the newest main tip in full, so this SHA gets no verdict of its own"
+        return (
+            True,
+            False,
+            False,
+            False,
+            "",
+            {},
+            f"cannot classify this push ({exc}): running in full",
+        )
+    return (
+        False,
+        True,
+        False,
+        False,
+        "",
+        {},
+        f"BATCHED: ordinary push {sha}; the 6-hourly batch (cron '{HOURLY_CRON}') "
+        "tests the newest main tip in full, so this SHA gets no verdict of its own",
     )
+
+
+def classify_main_push(
+    fetch: Fetch, repo: str, sha: str, api_url: str = "https://api.github.com"
+) -> tuple[bool, bool, bool, str]:
+    """``(ok, superseded, release_bump_skip, why)`` compatibility wrapper."""
+    ok, superseded, release_bump_skip, _batch, _base, _plan, why = classify_main_push_detail(
+        fetch, repo, sha, api_url
+    )
+    return ok, superseded, release_bump_skip, why
+
+
+def check_main_push(
+    fetch: Fetch, repo: str, sha: str, api_url: str = "https://api.github.com"
+) -> tuple[bool, str]:
+    """``(batched, why)`` compatibility wrapper over ``classify_main_push``."""
+    _ok, superseded, _release_bump_skip, why = classify_main_push(fetch, repo, sha, api_url)
+    return superseded, why
 
 
 def _main_runs(fetch: Fetch, repo: str, sha: str) -> list[dict[str, Any]]:
@@ -473,24 +853,68 @@ def _matrix_jobs(jobs: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]
 
 
 def _has_full_verdict(jobs: list[dict[str, Any]]) -> bool:
-    """The suite RAN and the aggregate judged it, green or red (not cancelled/skipped)."""
+    """The full suite RAN and the aggregate judged it, green or red (not 1-shard incremental).
+
+    A RED verdict with any real test job counts (an owner already has the failure);
+    a GREEN verdict only counts when it covered either the full nightly matrix or
+    a complete 6-shard 3.13 + 2-shard Linux batch, so a 1-2 shard incremental
+    release-bump run never suppresses the 6-hourly batch or anchors future diffs.
+    """
     gates = [j for j in jobs if j.get("name") == MERGE_GATE_JOB]
+    if len(gates) != 1:
+        return False
+    conclusion = gates[0].get("conclusion")
     tests = _matrix_jobs(jobs, "test")
-    return (
-        len(gates) == 1
-        and gates[0].get("conclusion") in ("success", "failure")
-        and any(t.get("conclusion") in ("success", "failure") for t in tests)
-    )
+    if conclusion == "failure":
+        return any(t.get("conclusion") in ("success", "failure") for t in tests)
+    if conclusion == "success":
+        return not full_matrix_problems(jobs) or not batch_or_full_problems(jobs)
+    return False
+
+
+def _sha_is_covered(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, str]:
+    """Check whether ``sha`` already has a full verdict or a live covering run on ``main``."""
+    for run in sorted(_main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0)):
+        rid = run.get("id")
+        if rid == run_id:
+            continue
+        status = run.get("status")
+        if status == "completed":
+            # A cancelled/timed-out run is no verdict even if some shards finished.
+            if run.get("conclusion") in ("success", "failure") and _has_full_verdict(
+                _attempt_jobs(fetch, repo, run)
+            ):
+                return True, (
+                    f"HOURLY SKIP: {sha} already has a full verdict "
+                    f"({run.get('conclusion')}) in full-suite run {rid}"
+                )
+            continue
+        if status not in _LIVE_STATUSES:
+            continue
+        jobs = _attempt_jobs(fetch, repo, run)
+        if _matrix_jobs(jobs, "test") or _matrix_jobs(jobs, "tui-e2e"):
+            return True, f"HOURLY SKIP: full-suite run {rid} is already testing {sha}"
+        message = str((run.get("head_commit") or {}).get("message") or "")
+        deciding = run.get("event") == "schedule" or (
+            run.get("event") == "push" and is_release_message(message)
+        )
+        if deciding and isinstance(rid, int) and rid < run_id:
+            return (
+                True,
+                f"HOURLY SKIP: older full-suite run {rid} ({run.get('event')}) covers {sha}",
+            )
+    return False, ""
 
 
 def check_hourly(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, str]:
-    """``(skip, why)`` for the hourly batch on main tip ``sha``.
+    """``(skip, why)`` for the 6-hourly batch on main tip ``sha``.
 
-    Skip ONLY when another run already covers this exact SHA:
-      * a completed run with a full verdict. RED counts too, deliberately: an
-        hourly re-run of an unchanged red tip would spend ~380 runner-minutes an
-        hour re-proving a verdict owners already have (fix forward moves the
-        tip, which the next hour tests; the nightly re-runs it once a day);
+    Skip ONLY when another run already covers this exact SHA (or its parent
+    ``HEAD^`` when ``sha`` is a verified version-only ``release_bump``):
+      * a completed run with a full verdict. RED counts too, deliberately: a
+        batch re-run of an unchanged red tip would burn runner-minutes
+        re-proving a verdict owners already have (fix forward moves the tip,
+        which the next batch tests; the nightly re-runs it once a day);
       * a live run whose matrix jobs are already expanded (heavy work in flight);
       * an OLDER (lower id) live schedule or release-push run still deciding --
         each runs in full or itself defers to a real verdict. Only OLDER ones:
@@ -498,51 +922,38 @@ def check_hourly(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, 
     Anything else, including every API doubt, runs in full.
     """
     try:
-        for run in sorted(_main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0)):
-            rid = run.get("id")
-            if rid == run_id:
-                continue
-            status = run.get("status")
-            if status == "completed":
-                # A cancelled/timed-out run is no verdict even if some shards finished.
-                if run.get("conclusion") in ("success", "failure") and _has_full_verdict(
-                    _attempt_jobs(fetch, repo, run)
-                ):
-                    return True, (
-                        f"HOURLY SKIP: {sha} already has a full verdict "
-                        f"({run.get('conclusion')}) in full-suite run {rid}"
+        covered, why = _sha_is_covered(fetch, repo, sha, run_id)
+        if covered:
+            return True, why
+        # If the main tip is a verified 1-line release bump whose parent HEAD^
+        # is already covered, skip re-running the batch on unchanged product code.
+        try:
+            commit = fetch(f"/repos/{repo}/commits/{sha}")
+        except ApiError:
+            commit = None
+        if isinstance(commit, dict):
+            is_bump, parent_sha = is_release_bump_commit(commit)
+            if is_bump and parent_sha:
+                parent_covered, parent_why = _sha_is_covered(fetch, repo, parent_sha, run_id)
+                if parent_covered:
+                    return (
+                        True,
+                        f"HOURLY SKIP: {sha} is a version-only release bump and parent "
+                        f"{parent_sha} is already covered ({parent_why})",
                     )
-                continue
-            if status not in _LIVE_STATUSES:
-                continue
-            jobs = _attempt_jobs(fetch, repo, run)
-            if _matrix_jobs(jobs, "test") or _matrix_jobs(jobs, "tui-e2e"):
-                return True, f"HOURLY SKIP: full-suite run {rid} is already testing {sha}"
-            message = str((run.get("head_commit") or {}).get("message") or "")
-            deciding = run.get("event") == "schedule" or (
-                run.get("event") == "push" and is_release_message(message)
-            )
-            if deciding and isinstance(rid, int) and rid < run_id:
-                return (
-                    True,
-                    f"HOURLY SKIP: older full-suite run {rid} ({run.get('event')}) covers {sha}",
-                )
     except (ApiError, KeyError, IndexError, TypeError, ValueError) as exc:
         return False, f"cannot prove {sha} is covered ({exc}): running in full"
-    return False, f"hourly batch: {sha} has no full run yet: runs in full"
+    return False, f"batch ({HOURLY_CRON}): {sha} has no full run yet: runs in full"
 
 
-def full_matrix_problems(jobs: list[dict[str, Any]]) -> list[str]:
-    """Why ``jobs`` (one attempt) is NOT a release-grade full run; empty when it is."""
+def _axis_problems(
+    jobs: list[dict[str, Any]], axes: tuple[tuple[str, tuple[str, ...]], ...]
+) -> list[str]:
     problems: list[str] = []
     gates = [j for j in jobs if j.get("name") == MERGE_GATE_JOB]
     if len(gates) != 1 or gates[0].get("conclusion") != "success":
         problems.append(f"`{MERGE_GATE_JOB}` is not exactly one green job")
-    for prefix, axis in (
-        ("test", RELEASE_PYTHONS),
-        ("coverage-report", RELEASE_PYTHONS),
-        ("tui-e2e", RELEASE_OSES),
-    ):
+    for prefix, axis in axes:
         expanded = _matrix_jobs(jobs, prefix)
         red = [str(j.get("name")) for j in expanded if j.get("conclusion") != "success"]
         if red:
@@ -558,26 +969,130 @@ def full_matrix_problems(jobs: list[dict[str, Any]]) -> list[str]:
     return problems
 
 
+def full_matrix_problems(jobs: list[dict[str, Any]]) -> list[str]:
+    """Why ``jobs`` (one attempt) is NOT a release-grade full-matrix run; empty when it is."""
+    return _axis_problems(
+        jobs,
+        (
+            ("test", RELEASE_PYTHONS),
+            ("coverage-report", RELEASE_PYTHONS),
+            ("tui-e2e", RELEASE_OSES),
+        ),
+    )
+
+
+def _matrix_shards(jobs: list[dict[str, Any]], prefix: str, axis_value: str) -> set[str]:
+    """Return shard identifiers seen in ``<prefix> (<axis_value>, <shard>)`` job names."""
+    shards: set[str] = set()
+    head = prefix + " ("
+    for job in jobs:
+        name = str(job.get("name") or "")
+        if not name.startswith(head) or not name.endswith(")"):
+            continue
+        inner = name[len(head) : -1]
+        parts = [p.strip() for p in inner.split(",")]
+        if len(parts) >= 2 and parts[0] == axis_value:
+            shards.add(parts[1])
+    return shards
+
+
+def batch_or_full_problems(jobs: list[dict[str, Any]]) -> list[str]:
+    """Why ``jobs`` (one attempt) is NOT a real green full-suite verdict (6h batch or nightly).
+
+    Accepts a full nightly matrix OR a complete 3.13/Linux batch covering all 6
+    unit shards (`0..5`) and both Linux E2E shards (`0..1`). Rejects 1-2 shard
+    incremental ``release_bump_tiered`` runs so they never masquerade as full
+    coverage for ``check_hourly`` or ``find_last_green_main_ancestor``.
+    """
+    if not full_matrix_problems(jobs):
+        return []
+    problems = _axis_problems(
+        jobs,
+        (
+            ("test", BATCH_PYTHONS),
+            ("tui-e2e", BATCH_OSES),
+        ),
+    )
+    unit_shards = _matrix_shards(jobs, "test", "3.13")
+    missing_unit = sorted(_REQUIRED_BATCH_UNIT_SHARDS - unit_shards)
+    if missing_unit:
+        problems.append(
+            f"test (3.13) missing full batch shards {', '.join(missing_unit)} (incremental subset)"
+        )
+    e2e_shards = _matrix_shards(jobs, "tui-e2e", "ubuntu-latest")
+    missing_e2e = sorted(_REQUIRED_BATCH_E2E_SHARDS - e2e_shards)
+    if missing_e2e:
+        problems.append(
+            f"tui-e2e (ubuntu-latest) missing full batch shards {', '.join(missing_e2e)} "
+            "(incremental subset)"
+        )
+    return problems
+
+
 def check_release(fetch: Fetch, repo: str, sha: str) -> tuple[bool, str]:
-    """A release target needs a green FULL-matrix full-suite run on exactly ``sha``."""
+    """A release target needs a green full-suite run on ``sha``, or ``HEAD^`` for a bump."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return False, f"release target must be a full 40-hex SHA, got {sha!r}"
-    runs = sorted(_main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0))
-    if not runs:
-        return False, f"no full-suite run on main tested {sha}"
-    seen: list[str] = []
-    for run in runs:
-        rid = run.get("id")
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            seen.append(f"run {rid} {run.get('status')}/{run.get('conclusion')}")
-            continue
-        problems = full_matrix_problems(_attempt_jobs(fetch, repo, run))
-        if not problems:
-            return (
-                True,
-                f"full-suite run {rid} ({run.get('event')}) on {sha} is green with the full matrix",
+    run, seen = _find_green_main_verdict(fetch, repo, sha, require_full_matrix=True)
+    if run is not None:
+        return (
+            True,
+            f"full-suite run {run.get('id')} ({run.get('event')}) on {sha} "
+            "is green with the full matrix",
+        )
+    # If ``sha`` itself is a verified 1-line pyproject.toml release bump whose
+    # parent ``HEAD^`` already has a green full-suite verdict on main, accept
+    # that parent verdict (the bump changed zero runtime code; release-gate.yml
+    # verifies packaging/version/i18n on the exact bump SHA).
+    try:
+        commit = fetch(f"/repos/{repo}/commits/{sha}")
+    except ApiError:
+        commit = None
+    if isinstance(commit, dict):
+        is_bump, parent_sha = is_release_bump_commit(commit)
+        if is_bump and parent_sha:
+            # Accept a green 3.13/Linux batch run (or verified incremental
+            # release-bump push run) on the exact bump SHA itself before
+            # falling back to checking parent HEAD^ (nightly covers 3.12/macOS/
+            # coverage, and release-gate.yml verifies packaging/version/i18n).
+            bump_batch_run, _ = _find_green_main_verdict(
+                fetch, repo, sha, require_full_matrix=False
             )
-        seen.append(f"run {rid}: {'; '.join(problems)}")
+            if bump_batch_run is not None:
+                return (
+                    True,
+                    f"release-bump {sha} has green 3.13/Linux full-suite run "
+                    f"{bump_batch_run.get('id')} ({bump_batch_run.get('event')})",
+                )
+            for bump_run in sorted(
+                _main_runs(fetch, repo, sha), key=lambda r: -int(r.get("id") or 0)
+            ):
+                if (
+                    bump_run.get("event") == "push"
+                    and bump_run.get("status") == "completed"
+                    and bump_run.get("conclusion") == "success"
+                    and _release_bump_incremental_ok(_attempt_jobs(fetch, repo, bump_run))
+                ):
+                    return (
+                        True,
+                        f"release-bump {sha} has green verified incremental full-suite run "
+                        f"{bump_run.get('id')} (push)",
+                    )
+            parent_run, parent_seen = _find_green_main_verdict(
+                fetch, repo, parent_sha, require_full_matrix=False
+            )
+            if parent_run is not None:
+                return (
+                    True,
+                    f"release-bump {sha} inherits green full-suite run {parent_run.get('id')} "
+                    f"({parent_run.get('event')}) on parent {parent_sha}",
+                )
+            seen.append(
+                f"parent {parent_sha}: "
+                + (" | ".join(parent_seen) if parent_seen else "no full-suite run on main")
+            )
+    if not seen:
+        return False, f"no full-suite run on main tested {sha}"
     return False, f"no green full-matrix run on {sha} ({' | '.join(seen)})"
 
 
@@ -660,10 +1175,14 @@ def red_range(fetch: Fetch, repo: str, sha: str, run_id: int) -> str:
         if inspected >= MAX_GREEN_CANDIDATES:
             break
         inspected += 1
-        # Run-level success includes BATCHED runs whose heavy jobs all skipped;
-        # only a run whose suite actually ran green is a "last green".
+        # Run-level success includes BATCHED and RELEASE BUMP SKIP runs whose
+        # heavy jobs all skipped; only a run whose suite actually ran green
+        # (either full nightly matrix or 6-hourly batch) is a "last green".
         jobs = _attempt_jobs(fetch, repo, run)
-        if not (_has_full_verdict(jobs) and not full_matrix_problems(jobs)):
+        if not (
+            _has_full_verdict(jobs)
+            and (not full_matrix_problems(jobs) or not batch_or_full_problems(jobs))
+        ):
             continue
         green = str(run.get("head_sha"))
         compare = fetch(f"/repos/{repo}/compare/{green}...{sha}")
@@ -820,6 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.red_range:
         return _red_range_main(fetch, args)
     superseded = False
+    release_bump_skip = False
+    release_bump_batch = False
+    release_bump_base = ""
+    delta_plan: dict[str, str] = {}
     unknown = False
     rerun = ""
     try:
@@ -841,10 +1364,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"--ref {args.ref_name}; wait for CI Gate; then dispatch full-suite"
             )
         elif args.event == "push" and args.ref == "refs/heads/main" and args.sha:
-            superseded, why = check_main_push(fetch, args.repo, args.sha, args.api_url)
-            ok = not superseded
+            (
+                ok,
+                superseded,
+                release_bump_skip,
+                release_bump_batch,
+                release_bump_base,
+                delta_plan,
+                why,
+            ) = classify_main_push_detail(
+                fetch, args.repo, args.sha, args.api_url, run_id=args.run_id
+            )
         elif args.event == "schedule" and args.schedule == HOURLY_CRON and args.sha:
-            # The hourly batch shares the `superseded` output with the push
+            # The 6-hourly batch shares the `superseded` output with the push
             # path: heavy jobs skip and the aggregate is grey, never green.
             superseded, why = check_hourly(fetch, args.repo, args.sha, args.run_id)
             ok = not superseded
@@ -853,11 +1385,17 @@ def main(argv: list[str] | None = None) -> int:
     except ApiError as exc:
         ok, why = False, f"GitHub API unavailable ({exc}); unknown is not green"
         unknown = True
+    extra_lines = "".join(f"{k}={v}\n" for k, v in delta_plan.items())
     _write(
         args.github_output,
-        f"ok={'true' if ok else 'false'}\nsuperseded={'true' if superseded else 'false'}\n",
+        f"ok={'true' if ok else 'false'}\n"
+        f"superseded={'true' if superseded else 'false'}\n"
+        f"release_bump_skip={'true' if release_bump_skip else 'false'}\n"
+        f"release_bump_batch={'true' if release_bump_batch else 'false'}\n"
+        f"release_bump_base={release_bump_base}\n"
+        f"{extra_lines}",
     )
-    if superseded:
+    if superseded or release_bump_skip:
         line = why
     elif ok:
         line = f"FAST-CI OK: {why}"
@@ -867,7 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(line)
     _write(args.summary, f"### Fast-CI precondition\n\n{line}\n")
-    if not ok and not superseded:
+    if not ok and not superseded and not release_bump_skip:
         print(f"::error title=Fast-CI precondition::{line}")
         return EXIT_UNKNOWN if unknown else EXIT_NOT_GREEN
     return 0

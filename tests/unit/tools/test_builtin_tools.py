@@ -1465,6 +1465,115 @@ async def test_read_image_reports_that_range_was_ignored(tools, context, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_read_opaque_png_at_or_above_64kib_compresses_to_jpeg_with_honest_caption(
+    tools, context, tmp_path
+) -> None:
+    """In-bounds and resized opaque PNGs >= 64 KiB compress to quality-88 JPEG
+    on the ``read`` wire path while preserving dimensions and reporting honest
+    wire MIME, byte size, and on-disk source metadata."""
+    from PIL import ImageFilter
+
+    def make_screenshot_png(dest: Path, width: int, height: int) -> bytes:
+        rng = random.Random(42)
+        canvas = Image.new("RGB", (width, height), (245, 246, 248))
+        patch_w, patch_h = min(800, width), min(480, height)
+        small = Image.frombytes(
+            "RGB",
+            (max(1, patch_w // 4), max(1, patch_h // 4)),
+            rng.randbytes(max(1, patch_w // 4) * max(1, patch_h // 4) * 3),
+        )
+        patch = small.resize((patch_w, patch_h), Image.Resampling.BICUBIC).filter(
+            ImageFilter.GaussianBlur(radius=2.0)
+        )
+        canvas.paste(patch, ((width - patch_w) // 2, (height - patch_h) // 2))
+        canvas.save(dest, format="PNG")
+        return dest.read_bytes()
+
+    # Case 1: In-bounds 800x500 opaque PNG (>= 64 KiB, < 1 MiB) -> JPEG at 800x500.
+    in_bounds = tmp_path / "screen.png"
+    raw_in_bounds = make_screenshot_png(in_bounds, 800, 500)
+    assert imaging.PNG_WIRE_COMPRESS_MIN_BYTES <= len(raw_in_bounds) <= imaging.IMAGE_MAX_BYTES
+
+    res = await _call(tools, "read", {"path": "screen.png"}, context)
+    assert res.is_error is False
+    (img_block,) = _image_blocks(res)
+    assert img_block.mime_type == "image/jpeg"
+    assert res.details is not None
+    assert res.details["mime_type"] == "image/jpeg"
+    jpeg_bytes = base64.b64decode(img_block.data)
+    assert len(jpeg_bytes) * 2 <= len(raw_in_bounds)
+    with Image.open(io.BytesIO(jpeg_bytes)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (800, 500)
+    assert f"image/jpeg, 800x500, {len(jpeg_bytes)} bytes; source 800x500 image/png" in res.text
+
+    # Case 2: Oversize 2048x1152 opaque PNG -> resized to 1024x576 AND compressed
+    # to JPEG without duplicating the "; source ..." clause.
+    large = tmp_path / "large.png"
+    make_screenshot_png(large, 2048, 1152)
+    res_large = await _call(tools, "read", {"path": "large.png"}, context)
+    assert res_large.is_error is False
+    (large_block,) = _image_blocks(res_large)
+    assert large_block.mime_type == "image/jpeg"
+    large_jpeg = base64.b64decode(large_block.data)
+    with Image.open(io.BytesIO(large_jpeg)) as delivered:
+        assert delivered.format == "JPEG"
+        assert delivered.size == (1024, 576)
+    assert (
+        f"image/jpeg, 1024x576, {len(large_jpeg)} bytes; source 2048x1152 image/png"
+        in res_large.text
+    )
+    assert res_large.text.count("source ") == 1
+
+
+@pytest.mark.asyncio
+async def test_read_transparent_and_rgb_line_art_pngs_stay_lossless_png(
+    tools, context, tmp_path
+) -> None:
+    """Transparent RGBA PNGs and RGB-expanded low-color line art stay lossless PNG
+    even when >= 64 KiB."""
+    from PIL import ImageDraw, ImageFilter
+
+    # Transparent RGBA >= 64 KiB stays verbatim PNG.
+    rng = random.Random(42)
+    canvas = Image.new("RGB", (640, 360), (245, 246, 248))
+    small = Image.frombytes("RGB", (160, 90), rng.randbytes(160 * 90 * 3))
+    patch = small.resize((640, 360), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=2.0)
+    )
+    canvas.paste(patch, (0, 0))
+    rgba = canvas.convert("RGBA")
+    rgba.putpixel((0, 0), (10, 20, 30, 128))
+    trans_path = tmp_path / "transparent.png"
+    rgba.save(trans_path, format="PNG")
+    assert trans_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_trans = await _call(tools, "read", {"path": "transparent.png"}, context)
+    assert res_trans.is_error is False
+    (trans_block,) = _image_blocks(res_trans)
+    assert trans_block.mime_type == "image/png"
+    assert base64.b64decode(trans_block.data) == trans_path.read_bytes()
+
+    # RGB-expanded low-color line art (>= 64 KiB uncompressed PNG) stays lossless PNG.
+    cad = Image.new("RGB", (600, 450), (255, 255, 255))
+    draw = ImageDraw.Draw(cad)
+    for y in range(16, 434, 18):
+        draw.line([(16, y), (584, y)], fill=(220, 225, 230), width=1)
+    for i in range(0, 360, 40):
+        draw.rectangle([24 + i, 24 + i // 2, 120 + i, 80 + i // 2], outline=(0, 0, 0), width=2)
+        draw.line([(24 + i, 24 + i // 2), (120 + i, 80 + i // 2)], fill=(180, 20, 20), width=1)
+    cad_path = tmp_path / "diagram.png"
+    cad.save(cad_path, format="PNG", compress_level=0)
+    assert cad_path.stat().st_size >= imaging.PNG_WIRE_COMPRESS_MIN_BYTES
+
+    res_cad = await _call(tools, "read", {"path": "diagram.png"}, context)
+    assert res_cad.is_error is False
+    (cad_block,) = _image_blocks(res_cad)
+    assert cad_block.mime_type == "image/png"
+    assert base64.b64decode(cad_block.data) == cad_path.read_bytes()
+
+
+@pytest.mark.asyncio
 async def test_read_directory_listing(tools, context, tmp_path) -> None:
     (tmp_path / "sub").mkdir()
     (tmp_path / "file.txt").write_text("x")
@@ -10099,3 +10208,207 @@ async def test_grep_with_every_match_on_screen_writes_no_spill_footer(
     assert "a.txt:1:needle one" in result.text and "b.txt:1:needle two" in result.text
     assert "SAVED at" not in result.text and "range=" not in result.text
     assert not (result.details or {}).get("spill")
+
+
+@pytest.mark.asyncio
+async def test_bash_foreground_auto_backgrounds_after_threshold(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long foreground bash command auto-detaches to a background job past
+    ``BASH_AUTO_BACKGROUND_SECONDS`` and still finishes cleanly."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    assert builtin.BASH_AUTO_BACKGROUND_SECONDS == 90.0
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg", jobs=manager)
+    tool = builtin.build_bash_tool()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg",
+        {"command": "echo boot; sleep 0.6; echo finished"},
+        None,
+        None,
+        ctx,
+    )
+    elapsed = loop.time() - started
+    assert result.is_error is False
+    assert elapsed < 3.0, f"auto-background bash blocked for {elapsed:.1f}s"
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    job_id = str(details["job_id"])
+    assert "moved to background" in result.text
+
+    # Wait for the detached job to complete and auto-deliver its full output.
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(jid == job_id and "finished" in text for jid, text in delivered), delivered
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_disabled_when_zero_or_monitor_check(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setting ``bash.auto_background_seconds`` to 0 or running a monitor check
+    keeps foreground commands attached until completion."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.0)
+    manager = AsyncJobManager()
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-off", jobs=manager)
+    tool = builtin.build_bash_tool()
+    res = await tool.execute(  # type: ignore[operator]
+        "c-off",
+        {"command": "sleep 0.3; echo done"},
+        None,
+        None,
+        ctx,
+    )
+    assert res.is_error is False
+    assert not (res.details or {}).get("backgrounded")
+    assert "done" in res.text
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    mon_ctx = ToolContext(
+        cwd=str(tmp_path), session_id="autobg-mon", jobs=manager, monitor_check=True
+    )
+    res_mon = await tool.execute(  # type: ignore[operator]
+        "c-mon",
+        {"command": "sleep 0.3; echo monitored"},
+        None,
+        None,
+        mon_ctx,
+    )
+    assert res_mon.is_error is False
+    assert not (res_mon.details or {}).get("backgrounded")
+    assert "monitored" in res_mon.text
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_explicit_timeout_reports_caller_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M4 + R1-m3: an explicit caller timeout that auto-backgrounds reports
+    the exact caller timeout (not the remaining fraction) and formats sub-second
+    auto-background thresholds cleanly with ``:g``."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-timeout", jobs=manager)
+    tool = builtin.build_bash_tool()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg-to",
+        {"command": "sleep 5", "timeout": 0.6},
+        None,
+        None,
+        ctx,
+    )
+    assert result.is_error is False
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    assert "still running after 0.2s;" in result.text
+    job_id = str(details["job_id"])
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(
+        jid == job_id and "TIMEOUT after 0.6s (process killed)" in text for jid, text in delivered
+    ), delivered
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_without_background_jobs_omits_schema_disables_auto_background_and_refuses_flag(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``allow_background_jobs=False`` (sessions without ``jobs``):
+    1. ``build_bash_tool`` omits ``background`` from its exposed JSON schema;
+    2. ``execute_bash`` disables ``auto_background_seconds`` and runs commands
+       synchronously to completion without registering any job;
+    3. Explicit ``background=True`` returns a clear error without spawning a job;
+    4. Control: ``allow_background_jobs=True`` keeps ``background`` in schema
+       and still auto-backgrounds."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    default_tool = builtin.build_bash_tool()
+    assert "background" in default_tool.parameters["properties"]
+
+    sync_tool = builtin.build_bash_tool(ToolContext(allow_background_jobs=False))
+    assert "background" not in sync_tool.parameters["properties"]
+    assert "background" in default_tool.parameters["properties"]  # original unmutated
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    manager = AsyncJobManager()
+    try:
+        sync_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="sync-only",
+            jobs=manager,
+            allow_background_jobs=False,
+        )
+        # Foreground command exceeding auto_background_seconds stays synchronous.
+        res_sync = await sync_tool.execute(  # type: ignore[operator]
+            "c-sync",
+            {"command": "sleep 0.3; echo sync-finished", "timeout": 5},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_sync.is_error is False
+        assert not (res_sync.details or {}).get("backgrounded")
+        assert "sync-finished" in res_sync.text
+        assert manager.list() == []
+
+        # Explicit background=True is refused cleanly without registering a job.
+        res_bg_refused = await sync_tool.execute(  # type: ignore[operator]
+            "c-bg-refused",
+            {"command": "echo should-not-run", "background": True},
+            None,
+            None,
+            sync_ctx,
+        )
+        assert res_bg_refused.is_error is True
+        assert "jobs" in res_bg_refused.text
+        assert manager.list() == []
+
+        # Control: allow_background_jobs=True still auto-backgrounds as before.
+        bg_ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id="bg-allowed",
+            jobs=manager,
+            allow_background_jobs=True,
+        )
+        res_bg = await default_tool.execute(  # type: ignore[operator]
+            "c-bg-ok",
+            {"command": "sleep 0.4; echo bg-finished", "timeout": 5},
+            None,
+            None,
+            bg_ctx,
+        )
+        assert res_bg.is_error is False
+        assert (res_bg.details or {}).get("backgrounded") is True
+        job_id = str((res_bg.details or {})["job_id"])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        record = manager.get(job_id)
+        while loop.time() < deadline and (record is None or record.status == "running"):
+            await asyncio.sleep(0.05)
+            record = manager.get(job_id)
+        assert record is not None and record.status == "completed"
+    finally:
+        await manager.dispose()

@@ -137,7 +137,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from uuid import uuid4
 
+from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.session import open_trace
+from local_operator.session.condensed_projection import (
+    MAX_CONDENSED_SINGLE_RUN_ROWS,
+    CondensedRunSummary,
+    CondenseRecord,
+    RawRunRow,
+    durable_record_from_entry,
+    extend_uncollapsed_mega_run,
+    is_image_gen_tool,
+    is_quiet_turn_close,
+    is_statement_row,
+    is_terminal_marker,
+    paints_something,
+    project_run,
+    tool_op,
+)
 from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 
 if TYPE_CHECKING:
@@ -191,7 +207,31 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: Version-7 caches may already hold those now-invisible hits in their frozen
 #: prefix. Even an unchanged journal or an incremental append must rederive
 #: them under the new visibility rule, not offer jumps to hidden notices.
-TRANSCRIPT_INDEX_VERSION = 8
+#: 9: adds ``condensed_runs`` (precomputed per-run desktop condensed summaries)
+#: and ``tail_facts`` (witnessed byte-range pointers for frontend checkpoint,
+#: spend, usage, and model-selection evidence). Preserves ``naming`` via
+#: ``preserved_naming`` when v8 caches are discarded.
+#: 10: populates bounded, deduplicated tool ``intents`` (and cross-session
+#: split) on each ``CondensedSegmentSummary`` inside ``condensed_runs``.
+#: Discards v9 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 11: reprojects ``condensed_runs`` under the unified single-tier rules
+#: (paintable between-call prose stays visible and splits segments in
+#: ``by-turn`` mode; failed/stopped/not-run tools, mid-turn compaction,
+#: image-bearing ``read`` calls, and non-error ``hub_message`` receipts roll
+#: into their enclosing tool group). Discards v10 caches on rebuild while
+#: preserving ``naming`` via ``preserved_naming``.
+#: 12: populates ``receipt_sender`` on single-receipt collapsed
+#: ``CondensedSegmentSummary`` entries (``peer``, ``hub_message``, and
+#: ``team_bridge_message``) so collapsed single-receipt bars display
+#: ``Message from <sender>`` directly from persisted condensed history.
+#: Discards v11 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+#: 13: keeps ``ask_response`` and ``ask_timeout`` visible outside collapsed
+#: tool groups via ``stays_visible_while_collapsed`` (matching Desktop
+#: ``turn-collapse-model.ts``). Discards v12 caches on rebuild while preserving
+#: ``naming`` via ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 13
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -571,6 +611,16 @@ class RunRecord:
             return None
 
 
+#: Minimum rows inside a single trailing run before recording an advanced
+#: ``scan.window`` continuation watermark (keeps small far-window journals on
+#: their original rewind anchor while avoiding 15 MB re-scans on long runs).
+_LONG_RUN_WINDOW_ROWS = 256
+
+#: Cold hydration threshold above which ``checkpoints_view`` refuses to run a
+#: synchronous ``probe_index()`` while a paint hold is active.
+_PROBE_HYDRATION_HOLD_BYTES = 4 << 20
+
+
 @dataclass(frozen=True)
 class ScanState:
     """Resume point for the incremental-append path (see the module docstring)."""
@@ -579,12 +629,18 @@ class ScanState:
     offset: int
     window_offset: int
     window_rows: int
+    watermark_offset: int | None = None
+    watermark_rows: int | None = None
 
     def to_payload(self) -> dict[str, Any]:
+        window: dict[str, Any] = {"offset": self.window_offset, "rows": self.window_rows}
+        if self.watermark_offset is not None and self.watermark_rows is not None:
+            window["watermark_offset"] = self.watermark_offset
+            window["watermark_rows"] = self.watermark_rows
         return {
             "rows": self.rows,
             "offset": self.offset,
-            "window": {"offset": self.window_offset, "rows": self.window_rows},
+            "window": window,
         }
 
     @staticmethod
@@ -595,11 +651,17 @@ class ScanState:
         if not isinstance(window, dict):
             return None
         try:
+            wm_off = window.get("watermark_offset")
+            wm_rows = window.get("watermark_rows")
+            watermark_offset = int(wm_off) if wm_off is not None else None
+            watermark_rows = int(wm_rows) if wm_rows is not None else None
             return ScanState(
                 rows=int(raw["rows"]),
                 offset=int(raw["offset"]),
                 window_offset=int(window["offset"]),
                 window_rows=int(window["rows"]),
+                watermark_offset=watermark_offset,
+                watermark_rows=watermark_rows,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -627,29 +689,80 @@ class SourceProjectionViews:
     def build(cls, facts: list[dict[str, Any]]) -> "SourceProjectionViews":
         out = cls()
         for fact in facts:
-            id_, seq = fact["id"], fact["seq"]
-            if id_ in out.by_id:
-                out.duplicates.add(id_)
-            out.by_id[id_] = fact
-            if not id_:
-                out.unknown_identity_seqs.append(seq)
-            flags = fact.get("flags", [])
-            if "global_unknown" in flags:
-                out.global_unknown_seqs.append(seq)
-            if "opaque_causal" in flags:
-                out.opaque_causal_seqs.append(seq)
-            for call in fact.get("call_ids", []):
-                out.owners.setdefault(call, []).append(id_)
-            if fact.get("result_call_id"):
-                out.results.setdefault(fact["result_call_id"], []).append(id_)
-            if fact["source_class"] == "prune" and fact.get("prune_target"):
-                target = fact["prune_target"]
-                out.prunes.setdefault(target, []).append(fact)
-                out.prune_seqs.setdefault(target, []).append(seq)
-            if fact["source_class"] == "compaction":
-                out.compactions.append(fact)
-                out.compaction_seqs.append(seq)
-                out.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+            out._add_fact(fact, cow_lists=None)
+        return out
+
+    def _add_fact(self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None) -> None:
+        id_, seq = fact["id"], fact["seq"]
+        if id_ in self.by_id:
+            self.duplicates.add(id_)
+        self.by_id[id_] = fact
+        if not id_:
+            self.unknown_identity_seqs.append(seq)
+        flags = fact.get("flags", [])
+        if "global_unknown" in flags:
+            self.global_unknown_seqs.append(seq)
+        if "opaque_causal" in flags:
+            self.opaque_causal_seqs.append(seq)
+        for call in fact.get("call_ids", []):
+            if cow_lists is not None and ("owners", call) not in cow_lists and call in self.owners:
+                self.owners[call] = list(self.owners[call])
+                cow_lists.add(("owners", call))
+            self.owners.setdefault(call, []).append(id_)
+        result_call = fact.get("result_call_id")
+        if result_call:
+            if (
+                cow_lists is not None
+                and ("results", result_call) not in cow_lists
+                and result_call in self.results
+            ):
+                self.results[result_call] = list(self.results[result_call])
+                cow_lists.add(("results", result_call))
+            self.results.setdefault(result_call, []).append(id_)
+        if fact["source_class"] == "prune" and fact.get("prune_target"):
+            target = fact["prune_target"]
+            if (
+                cow_lists is not None
+                and ("prunes", target) not in cow_lists
+                and target in self.prunes
+            ):
+                self.prunes[target] = list(self.prunes[target])
+                self.prune_seqs[target] = list(self.prune_seqs[target])
+                cow_lists.add(("prunes", target))
+            self.prunes.setdefault(target, []).append(fact)
+            self.prune_seqs.setdefault(target, []).append(seq)
+        if fact["source_class"] == "compaction":
+            self.compactions.append(fact)
+            self.compaction_seqs.append(seq)
+            self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+
+    def extend_append_only(
+        self, new_facts: list[dict[str, Any]], *, origins_complete: bool
+    ) -> "SourceProjectionViews":
+        """Copy-on-write O(len(new_facts)) extension over an append-only suffix.
+
+        Avoids re-walking 191k+ fact dicts during incremental refreshes while
+        keeping ``self`` untouched for concurrent readers and keeping
+        ``source_views`` eagerly populated before any read request runs.
+        """
+        out = SourceProjectionViews(
+            by_id=dict(self.by_id),
+            duplicates=set(self.duplicates),
+            prunes=dict(self.prunes),
+            owners=dict(self.owners),
+            results=dict(self.results),
+            compactions=list(self.compactions),
+            compaction_seqs=list(self.compaction_seqs),
+            prune_seqs=dict(self.prune_seqs),
+            preserved_sets=dict(self.preserved_sets),
+            opaque_causal_seqs=list(self.opaque_causal_seqs),
+            global_unknown_seqs=list(self.global_unknown_seqs),
+            unknown_identity_seqs=list(self.unknown_identity_seqs),
+            origins_complete=origins_complete,
+        )
+        cow_lists: set[tuple[str, str]] = set()
+        for fact in new_facts:
+            out._add_fact(fact, cow_lists=cow_lists)
         return out
 
 
@@ -846,6 +959,72 @@ def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, A
     return last == rows
 
 
+def default_tail_facts() -> dict[str, Any]:
+    """Empty tail-fact byte-range pointers proven across a scanned journal."""
+    return {
+        "frontend_checkpoint": None,
+        "frontend_checkpoint_seq": None,
+        "spend": None,
+        "spend_seq": None,
+        "usage": None,
+        "selection_ranges": [],
+        "selection_complete": True,
+        "last_shrink_offset": None,
+    }
+
+
+def _valid_byte_range(value: Any, size: int) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and type(value[0]) is int
+        and type(value[1]) is int
+        and 0 <= value[0] < value[1] <= size
+    )
+
+
+def _valid_tail_facts(raw: Any, size: int) -> dict[str, Any] | None:
+    """Validate persisted ``tail_facts`` against the scanned journal size."""
+    if not isinstance(raw, dict):
+        return None
+    out = default_tail_facts()
+    for key in ("frontend_checkpoint", "spend", "usage"):
+        val = raw.get(key)
+        if val is None:
+            out[key] = None
+        elif _valid_byte_range(val, size):
+            out[key] = [int(val[0]), int(val[1])]
+        else:
+            return None
+    for seq_key in ("frontend_checkpoint_seq", "spend_seq"):
+        sval = raw.get(seq_key)
+        if sval is None:
+            out[seq_key] = None
+        elif type(sval) is int and sval >= 0:
+            out[seq_key] = sval
+        else:
+            return None
+    raw_sel = raw.get("selection_ranges")
+    if not isinstance(raw_sel, list):
+        return None
+    sel_out: list[list[int]] = []
+    for item in raw_sel:
+        if not _valid_byte_range(item, size):
+            return None
+        sel_out.append([int(item[0]), int(item[1])])
+    out["selection_ranges"] = sel_out
+    sel_complete = raw.get("selection_complete")
+    out["selection_complete"] = sel_complete if isinstance(sel_complete, bool) else False
+    shrink_off = raw.get("last_shrink_offset")
+    if shrink_off is None:
+        out["last_shrink_offset"] = None
+    elif type(shrink_off) is int and 0 <= shrink_off <= size:
+        out["last_shrink_offset"] = shrink_off
+    else:
+        return None
+    return out
+
+
 @dataclass
 class TranscriptIndex:
     """The parsed cache: checkpoints, message docs, and the scan's own facts."""
@@ -861,6 +1040,13 @@ class TranscriptIndex:
     #: without one — and so the field's arrival is not a second constructor
     #: arity every existing call site has to learn.
     runs: list[RunRecord] = field(default_factory=list)
+    #: Compact per-run condensed projection summaries (v9+), persisted in the
+    #: SQLite read-model ``condensed_runs`` table for O(1) condensed page reads.
+    condensed_runs: list[CondensedRunSummary] = field(default_factory=list)
+    #: Witnessed byte-range pointers for ``frontend_state_checkpoint_v1``,
+    #: ``session_spend.v1``, newest post-shrink ``usage``, and ``selected_model``
+    #: rows (v9+). Eliminates whole-file absence scans on cold opens.
+    tail_facts: dict[str, Any] = field(default_factory=default_tail_facts)
     #: Opaque scan lineage: append preserves it, rebuild/cache loss remints it.
     #: Equality only; response freshness belongs to the caller's request fence.
     journal_generation: str = ""
@@ -871,19 +1057,60 @@ class TranscriptIndex:
     # retain no payload and do not certify settled replay projection semantics.
     journal_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
     source_projection_facts: list[dict[str, Any]] = field(default_factory=list)
-    source_views: SourceProjectionViews = field(init=False, repr=False)
+    source_views: SourceProjectionViews = field(
+        default_factory=SourceProjectionViews, init=False, repr=False, compare=False
+    )
+    _precomputed_views: (
+        tuple[list[dict[str, Any]], dict[str, int], SourceProjectionViews] | None
+    ) = field(default=None, repr=False, compare=False)
+    _origins_complete_hint: tuple[list[dict[str, Any]], dict[str, int], bool] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _tail_state: Any = field(default=None, repr=False, compare=False)
+    _incremental_base: tuple[tuple[int, int, int] | None, dict[str, int]] | None = field(
+        default=None, repr=False, compare=False
+    )
     version: int = TRANSCRIPT_INDEX_VERSION
     # Process-only identity of the JSON FD that supplied naming+source facts.
     # Never serialized; delayed migration must not overwrite a newer naming write.
     publication_identity: tuple[int, int, int] | None = field(
         default=None, repr=False, compare=False
     )
+    # Only the exact-source scan supplies this. Persisted v9 facts and an
+    # incremental index's last row are not witnesses for a redaction decision.
+    exact_source_stamp: tuple[int, int, int, int, int] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
-        self.source_views = SourceProjectionViews.build(self.source_projection_facts)
-        self.source_views.origins_complete = {
-            id_: fact["seq"] for id_, fact in self.source_views.by_id.items() if id_
-        } == self.journal_rows
+        # Match by container identity so ``dataclasses.replace(idx, source_projection_facts=...)``
+        # always recomputes views and ``origins_complete`` cleanly rather than inheriting stale
+        # hints from the pre-replace instance.
+        pre = self._precomputed_views
+        if (
+            pre is not None
+            and pre[0] is self.source_projection_facts
+            and pre[1] is self.journal_rows
+        ):
+            self.source_views = pre[2]
+            return
+        views = SourceProjectionViews.build(self.source_projection_facts)
+        hint = self._origins_complete_hint
+        if (
+            hint is not None
+            and hint[0] is self.source_projection_facts
+            and hint[1] is self.journal_rows
+        ):
+            views.origins_complete = hint[2]
+        else:
+            views.origins_complete = {
+                id_: fact["seq"] for id_, fact in views.by_id.items() if id_
+            } == self.journal_rows
+        self.source_views = views
+
+    @property
+    def _origins_complete(self) -> bool:
+        return self.source_views.origins_complete
 
 
 def journal_coordinates_for_page(
@@ -1035,6 +1262,18 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         if isinstance(raw_runs, list)
         else []
     )
+    raw_condensed = raw.get("condensed_runs")
+    if not isinstance(raw_condensed, list):
+        return None
+    parsed_condensed: list[CondensedRunSummary] = []
+    for item in raw_condensed:
+        parsed_item = CondensedRunSummary.from_payload(item)
+        if parsed_item is None:
+            return None
+        parsed_condensed.append(parsed_item)
+    tail_facts = _valid_tail_facts(raw.get("tail_facts"), size)
+    if tail_facts is None:
+        return None
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1044,6 +1283,8 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         naming=naming if isinstance(naming, dict) else {},
         scan=scan,
         runs=parsed_runs,
+        condensed_runs=parsed_condensed,
+        tail_facts=tail_facts,
         journal_generation=(
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
@@ -1135,7 +1376,7 @@ _STORE_MIN_BYTES = 1 << 20
 #: The list sections a frame carries a suffix of. Each is ordered by ``seq``
 #: (``first_seq`` for runs) and an incremental refresh keeps a PREFIX of each and
 #: re-derives the rest — exactly the shape a ``(keep, tail)`` frame encodes.
-_LIST_SECTIONS = ("checkpoints", "messages", "runs", "source_projection_facts")
+_LIST_SECTIONS = ("checkpoints", "messages", "runs", "condensed_runs", "source_projection_facts")
 
 #: Store file ids are writer-minted uuid hex; anything else in a head is refused
 #: rather than joined into a path.
@@ -1169,6 +1410,27 @@ _STAGED_GRACE_S = 3600.0
 _ParseMemo = tuple[tuple[int, int, int], Any, "dict[str, Any] | None", dict[str, Any]]
 _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 _PARSED_SESSIONS = 4
+#: Approximate in-memory byte budget for ``_PARSED`` (always keeps at least 1
+#: entry so a single large active session still hits memo).
+_PARSED_MAX_BYTES = 128 * 1024 * 1024
+_PARSED_SIZES: dict[str, int] = {}
+_PARSED_BYTES = 0
+
+
+def _estimate_index_bytes(index: "TranscriptIndex") -> int:
+    """Cheap O(1) resident memory weight estimate for one ``TranscriptIndex``."""
+    return max(
+        1024,
+        len(index.journal_rows) * 160
+        + len(index.journal_ranges) * 128
+        + len(index.messages) * 320
+        + len(index.runs) * 512
+        + len(index.condensed_runs) * 512
+        + len(index.checkpoints) * 256
+        + len(index.source_projection_facts) * 256,
+    )
+
+
 _PARSED_LOCK = threading.Lock()
 
 
@@ -1245,16 +1507,44 @@ def _apply_frame(document: dict[str, Any], frame: dict[str, Any]) -> None:
 
 
 def _assemble(directory: Path, session_id: str, head: dict[str, Any]) -> dict[str, Any] | None:
-    """Snapshot + committed delta prefix + head fields -> the whole document."""
+    """Snapshot + committed delta prefix + head fields -> the whole document.
+
+    Accepts both legacy plain JSON snapshots and zlib-1 compressed / compact
+    (``journal_rows`` derived from ``source_projection_facts``) snapshots.
+    """
     store = head["store"]
     snapshot_path, delta_path = _store_paths(directory, session_id, store)
-    with snapshot_path.open("r", encoding="utf-8", errors="replace") as handle:
-        document = json.loads(handle.read())
+    raw_bytes = snapshot_path.read_bytes()
+    encoding = store.get("encoding")
+    if encoding == "zlib":
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except zlib.error as exc:
+            raise ValueError("corrupt zlib snapshot") from exc
+    elif encoding not in (None, "", "plain", "json"):
+        raise ValueError(f"unsupported snapshot encoding: {encoding!r}")
+    try:
+        document = json.loads(raw_bytes)
+    except UnicodeDecodeError:
+        document = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     # No version gate here: ``_read_raw`` is version-agnostic by contract (naming
     # survives a bump), and the head's fields — version included — overwrite the
     # snapshot's below, so ``_index_from_raw`` judges the HEAD's version.
     if not isinstance(document, dict):
         return None
+    if store.get("compact") == 1 and "journal_rows" not in document:
+        facts = document.get("source_projection_facts")
+        if not isinstance(facts, list):
+            raise ValueError("compact snapshot missing source_projection_facts")
+        rebuilt_rows: dict[str, int] = {}
+        for fact in facts:
+            if not isinstance(fact, dict):
+                raise ValueError("invalid fact in compact snapshot")
+            fid = fact.get("id")
+            fseq = fact.get("seq")
+            if isinstance(fid, str) and fid and type(fseq) is int and fseq >= 0:
+                rebuilt_rows[fid] = fseq
+        document["journal_rows"] = rebuilt_rows
     frames, length = int(store["frames"]), int(store["length"])
     if frames:
         with delta_path.open("rb") as handle:
@@ -1287,6 +1577,7 @@ def _head(index: "TranscriptIndex", store: dict[str, Any]) -> dict[str, Any]:
         "store": store,
         "coverage": index.coverage,
         "naming": index.naming,
+        "tail_facts": index.tail_facts,
     }
 
 
@@ -1311,20 +1602,58 @@ def _encode(section: str, items: list[Any]) -> list[Any]:
 
 
 def _delta_frame(base: "TranscriptIndex", index: "TranscriptIndex") -> dict[str, Any]:
-    """The suffix ``index`` adds over ``base``, as one frame."""
+    """The suffix ``index`` adds over ``base``, as one frame (O(suffix))."""
     keep: dict[str, int] = {}
     tail: dict[str, Any] = {}
+    hint_cuts: dict[str, int] | None = None
+    if (
+        index._incremental_base is not None
+        and base.publication_identity is not None
+        and index._incremental_base[0] == base.publication_identity
+    ):
+        hint_cuts = index._incremental_base[1]
     for section in _LIST_SECTIONS:
         old, new = getattr(base, section), getattr(index, section)
-        cut = _common_prefix(old, new)
+        if hint_cuts is not None and section in hint_cuts:
+            candidate_cut = hint_cuts[section]
+            if (
+                0 <= candidate_cut <= len(old)
+                and candidate_cut <= len(new)
+                and (
+                    candidate_cut == 0
+                    or (old[0] is new[0] and old[candidate_cut - 1] is new[candidate_cut - 1])
+                )
+            ):
+                # Advance past any identical tail items starting from candidate_cut.
+                limit = min(len(old), len(new))
+                cut = candidate_cut
+                while cut < limit and (old[cut] is new[cut] or old[cut] == new[cut]):
+                    cut += 1
+            else:
+                cut = _common_prefix(old, new)
+        else:
+            cut = _common_prefix(old, new)
         keep[section] = cut
         tail[section] = _encode(section, new[cut:])
     # Rows: every kept id keeps its ordinal (append preserves the prefix), so the
     # frame's cut is the first ordinal the two disagree on, found from the facts
-    # table that carries one entry per ordinal.
+    # table that carries one entry per ordinal. Slice source_projection_facts
+    # instead of scanning all journal_rows items (O(suffix), not O(191k)).
     rows_keep = keep["source_projection_facts"]
     keep["rows"] = rows_keep
-    tail["journal_rows"] = {i: s for i, s in index.journal_rows.items() if s >= rows_keep}
+    facts = index.source_projection_facts
+    j_rows = index.journal_rows
+    if index._origins_complete and len(facts) == index.scan.rows and rows_keep <= len(facts):
+        tail_rows: dict[str, int] = {}
+        for fact in facts[rows_keep:]:
+            row_id = fact.get("id")
+            if row_id:
+                seq = j_rows.get(row_id, -1)
+                if seq >= rows_keep:
+                    tail_rows[row_id] = seq
+        tail["journal_rows"] = tail_rows
+    else:
+        tail["journal_rows"] = {i: s for i, s in j_rows.items() if s >= rows_keep}
     tail["journal_ranges"] = {i: index.journal_ranges[i] for i in tail["journal_rows"]}
     return {"keep": keep, "tail": tail}
 
@@ -1359,7 +1688,7 @@ def _frame_is_exact(
       prefix because tail ids always override them. Cost: O(suffix + dropped).
     """
     rows_keep = frame["keep"]["rows"]
-    if not (base.source_views.origins_complete and index.source_views.origins_complete):
+    if not (base._origins_complete and index._origins_complete):
         return False
     if base.sig.get("inode") != index.sig.get("inode"):
         return False
@@ -1521,29 +1850,46 @@ def _publish_store(
                 new_store.update(frames=1, length=len(record))
                 return _head(index, new_store), new_store, True, True
     document = _document(index)
-    body = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    compact = index._origins_complete
+    if compact:
+        # Omit journal_rows when provably derivable from source_projection_facts.
+        snapshot_doc = dict(document)
+        snapshot_doc.pop("journal_rows", None)
+    else:
+        snapshot_doc = document
+    body = json.dumps(snapshot_doc, separators=(",", ":")).encode("utf-8")
     if len(body) < _STORE_MIN_BYTES:
         return document, None, store is not None, False
-    new_store = _new_store(len(body))
+    compressed = zlib.compress(body, 1)
+    # Keep snapshot_bytes as the uncompressed JSON byte count so paint-hold
+    # hydration pricing and delta-compaction fraction stay honest.
+    new_store = _new_store(len(body), encoding="zlib", compact=1 if compact else 0)
     snapshot_path, _delta_path = _store_paths(directory, session_id, new_store)
     staged = snapshot_path.with_name(f"{snapshot_path.name}.{os.getpid()}.tmp")
     try:
-        _write_durable(staged, body)
+        _write_durable(staged, compressed)
         staged.replace(snapshot_path)
     finally:
         staged.unlink(missing_ok=True)
     return _head(index, new_store), new_store, True, True
 
 
-def _new_store(snapshot_bytes: int) -> dict[str, Any]:
+def _new_store(
+    snapshot_bytes: int, *, encoding: str | None = None, compact: int = 0
+) -> dict[str, Any]:
     """A fresh store pointer; ``snapshot_bytes`` prices hydration from the head."""
-    return {
+    store: dict[str, Any] = {
         "snapshot": uuid4().hex,
         "delta": uuid4().hex,
         "snapshot_bytes": snapshot_bytes,
         "frames": 0,
         "length": 0,
     }
+    if encoding is not None:
+        store["encoding"] = encoding
+    if compact:
+        store["compact"] = compact
+    return store
 
 
 def _frame_is_empty(base: "TranscriptIndex", frame: dict[str, Any]) -> bool:
@@ -1625,6 +1971,21 @@ def _read_indexed(
         if raw.get("version") != TRANSCRIPT_INDEX_VERSION:
             return raw, None
         return raw, _detached(memo[1], identity)
+    supplied = _PREVIOUS_INDEX.get()
+    if (
+        supplied is not None
+        and supplied.publication_identity == identity
+        and supplied.version == TRANSCRIPT_INDEX_VERSION
+    ):
+        # Reuse the stale index probe_index() already decoded instead of reading
+        # and JSON-parsing a 125 MB .snapshot a second time. Read only the small
+        # head file (when using store layout) to preserve the store pointer.
+        head_raw = _read_head_only(path)
+        if head_raw is not None:
+            head_raw["_publication_identity"] = identity
+            if remember:
+                _remember_parse(path, identity, supplied, head_raw)
+            return head_raw, _detached(supplied, identity)
     raw = _read_raw(config_dir, session_id)
     index = _index_from_raw(raw)
     if remember and raw is not None and index is not None:
@@ -1632,6 +1993,27 @@ def _read_indexed(
         if isinstance(receipt, tuple) and len(receipt) == 3:
             _remember_parse(path, receipt, index, raw)
     return raw, index
+
+
+def _read_head_only(path: Path) -> dict[str, Any] | None:
+    """Read a small ``<sid>.json`` head without assembling its ``.snapshot``."""
+    try:
+        st = path.stat()
+        if st.st_size > 256 * 1024:
+            # Classic whole-document layout: synthesize small raw metadata only
+            # when the head fits in memory cheaply; otherwise caller falls back.
+            return None
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    small = {
+        key: loaded[key]
+        for key in (*_HEAD_KEYS, "coverage", "naming", "tail_facts", "store")
+        if key in loaded
+    }
+    return small
 
 
 def _detached(
@@ -1656,15 +2038,28 @@ def _remember_parse(
     path: Path, identity: tuple[int, int, int], index: "TranscriptIndex", raw: dict[str, Any]
 ) -> None:
     """Memoise a parsed or just-written publication under its head identity."""
-    small = {key: raw[key] for key in (*_HEAD_KEYS, "coverage", "naming") if key in raw}
+    small = {
+        key: raw[key] for key in (*_HEAD_KEYS, "coverage", "naming", "tail_facts") if key in raw
+    }
     store = raw.get("store") if isinstance(raw.get("store"), dict) else None
     if store is not None:
         small["store"] = store
+    global _PARSED_BYTES
+    path_key = str(path)
+    est_bytes = _estimate_index_bytes(index)
     with _PARSED_LOCK:
-        _PARSED[str(path)] = (identity, _detached(index, identity), store, small)
-        _PARSED.move_to_end(str(path))
-        while len(_PARSED) > _PARSED_SESSIONS:
-            _PARSED.popitem(last=False)
+        prev_size = _PARSED_SIZES.pop(path_key, 0)
+        _PARSED_BYTES = max(0, _PARSED_BYTES - prev_size)
+        _PARSED[path_key] = (identity, _detached(index, identity), store, small)
+        _PARSED_SIZES[path_key] = est_bytes
+        _PARSED_BYTES += est_bytes
+        _PARSED.move_to_end(path_key)
+        while len(_PARSED) > _PARSED_SESSIONS or (
+            len(_PARSED) > 1 and _PARSED_BYTES > _PARSED_MAX_BYTES
+        ):
+            evicted_key, _ = _PARSED.popitem(last=False)
+            evicted_size = _PARSED_SIZES.pop(evicted_key, 0)
+            _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_size)
 
 
 @contextmanager
@@ -1907,6 +2302,8 @@ def _document(index: TranscriptIndex) -> dict[str, Any]:
         "checkpoints": [c.to_payload() for c in index.checkpoints],
         "messages": [m.to_payload() for m in index.messages],
         "runs": [r.to_payload() for r in index.runs],
+        "condensed_runs": [c.to_payload() for c in index.condensed_runs],
+        "tail_facts": index.tail_facts,
         "naming": index.naming,
         "journal_rows": index.journal_rows,
         "journal_ranges": index.journal_ranges,
@@ -2029,7 +2426,12 @@ def _rederive_bytes(
     if generation and _sig_matches(sig, st):
         return 0
     if generation and st.st_ino == sig.get("inode") and st.st_size > scan.offset:
-        return max(0, st.st_size - scan.window_offset)
+        anchor = (
+            scan.watermark_offset
+            if scan.watermark_offset is not None and scan.watermark_offset >= scan.window_offset
+            else scan.window_offset
+        )
+        return max(0, st.st_size - anchor)
     return st.st_size
 
 
@@ -2283,12 +2685,29 @@ class _Row:
     #: False`` (see :class:`RunRecord`).
     body_dropped: bool = False
     source_fact: dict[str, Any] | None = None
+    # Exact-generation mobile scans use this inverse; it holds no child body.
+    display_seats: tuple[str, ...] = ()
     #: True when this row PAINTS as a completed turn — the desktop's terminal
     #: vocabulary (``boundaryKindOf``/``isTerminalMarker``): a
     #: ``completion_attention`` marker the renderer turns into a ``complete``
     #: notice (an anchor is what makes it renderable at all), or a
     #: ``session_incident``, which the renderer paints at ``level: "error"``.
     terminal: bool = False
+    #: Desktop condensed projection record for this row (``None`` for unpaintable
+    #: / bookkeeping rows). Built from the already-parsed JSON entry in ``_classify``.
+    condense_record: CondenseRecord | None = None
+    #: Tool call ids declared on an assistant row (preserves ``argsByCall`` across
+    #: collapsed segment spans and pinned tool rows).
+    declared_call_ids: tuple[str, ...] = ()
+    #: Non-empty ``tool_op(args)`` values keyed by ``tool_call_id`` on an assistant row.
+    declared_call_ops: dict[str, str] | None = None
+    #: Sanitized ``arguments["i"]`` intent strings keyed by ``tool_call_id`` on an assistant row.
+    declared_call_intents: dict[str, str] | None = None
+    #: Tail-fact discriminator for cold-open pointer tracking:
+    #: ``"frontend_checkpoint" | "spend" | "selected_model" | "shrink" | None``.
+    tail_fact_kind: str | None = None
+    #: True iff this message row carries a parseable ``usage`` payload.
+    has_valid_usage: bool = False
 
 
 def _head_id(head: bytes) -> str:
@@ -2327,7 +2746,10 @@ def _skip_eligible(head: bytes) -> bool:
         return b'"role":"tool"' in head and b'"kind":"custom"' not in head
     if b'"type":"custom"' in head:
         return (
-            _ATTENTION_STARTED.encode() not in head and _COMPLETION_ATTENTION.encode() not in head
+            _ATTENTION_STARTED.encode() not in head
+            and _COMPLETION_ATTENTION.encode() not in head
+            and b'"supplement_v1"' not in head
+            and b'"tool_call_diff_binding_v1"' not in head
         )
     return b'"type":"compaction"' in head or b'"type":"prune"' in head
 
@@ -2502,6 +2924,13 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
     )
 
 
+_DROPPED_TOOL_CALL_ID_RE = re.compile(rb'(?<!\\)"tool_call_id"\s*:\s*"([^"\\]+)"')
+_DROPPED_TOOL_NAME_RE = re.compile(rb'(?<!\\)"tool_name"\s*:\s*"([^"\\]+)"')
+_DROPPED_INLINE_DATA_RE = re.compile(rb'(?<!\\)"data"\s*:\s*"[^"]')
+_DROPPED_ATTACHMENT_RE = re.compile(rb'(?<!\\)"attachment"\s*:\s*"[^"]')
+_DROPPED_SCAN_OVERLAP = 256
+
+
 def _carries_send_marker(pieces: list[bytes]) -> bool:
     """Whether a line's bytes, already in hand, say this is a ``send`` result.
 
@@ -2512,9 +2941,118 @@ def _carries_send_marker(pieces: list[bytes]) -> bool:
     return any(_SEND_MARKER in piece for piece in pieces)
 
 
+def _scan_dropped_tool_bytes(
+    buf: bytes,
+    *,
+    tool_call_id: str,
+    tool_name: str,
+    has_inline_media: bool,
+) -> tuple[str, str, bool]:
+    """Extract ``(tool_call_id, tool_name, has_inline_media)`` from streamed dropped tool bytes.
+
+    Runs only on >2 MiB tool rows whose body is dropped so the condensed
+    projection preserves ``first_id`` (``tool:<call_id>``), ``tool_name``, and
+    the legacy inline-base64 pin without holding the multi-megabyte line in RAM.
+    """
+    for m in _DROPPED_TOOL_CALL_ID_RE.finditer(buf):
+        tool_call_id = m.group(1).decode("utf-8", errors="replace")
+    for m in _DROPPED_TOOL_NAME_RE.finditer(buf):
+        tool_name = m.group(1).decode("utf-8", errors="replace")
+    if not has_inline_media:
+        for m in _DROPPED_INLINE_DATA_RE.finditer(buf):
+            ctx = buf[max(0, m.start() - 256) : min(len(buf), m.end() + 256)]
+            if b'"type":"document"' not in ctx and not _DROPPED_ATTACHMENT_RE.search(ctx):
+                has_inline_media = True
+                break
+    return tool_call_id, tool_name, has_inline_media
+
+
 def is_tool_head(head: bytes) -> bool:
     """Whether a row's HEAD (the bytes before its body) declares a tool result."""
     return b'"role":"tool"' in head
+
+
+_FRONTEND_CHECKPOINT_TYPE = "frontend_state_checkpoint_v1"
+_SESSION_SPEND_TYPE = "session_spend.v1"
+_SELECTED_MODEL_TYPE = "selected_model"
+_MAX_TRACKED_SELECTION_RANGES = 32
+
+
+def _tail_fact_kind_from_head(head: bytes) -> str | None:
+    """Tail-fact discriminator from raw line head bytes when a large row's body was dropped."""
+    if b'"type":"compaction"' in head or b'"type":"prune"' in head:
+        return "shrink"
+    if b'"type":"custom"' in head:
+        if b'"frontend_state_checkpoint_v1"' in head:
+            return "frontend_checkpoint"
+        if b'"session_spend.v1"' in head:
+            return "spend"
+        if b'"selected_model"' in head:
+            return "selected_model"
+    return None
+
+
+def _tail_fact_kind_from_entry(entry: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return ``(tail_fact_kind, has_valid_usage)`` for a parsed journal entry."""
+    etype = entry.get("type")
+    payload = entry.get("payload")
+    payload_map = payload if isinstance(payload, dict) else {}
+    provider = payload_map.get("provider_payload")
+    provider_map = provider if isinstance(provider, dict) else {}
+
+    # Shrink check matches `transcript.read_cold_tail` and `usages_since_newest_shrink`
+    if (
+        etype in ("compaction", "prune")
+        or provider_map.get("__shrunk")
+        or (etype == "message" and provider_map.get("pruned"))
+    ):
+        return "shrink", False
+
+    if etype == "custom":
+        ctype = payload_map.get("custom_type")
+        if ctype == _FRONTEND_CHECKPOINT_TYPE:
+            return "frontend_checkpoint", False
+        if ctype == _SESSION_SPEND_TYPE:
+            return "spend", False
+        if ctype == _SELECTED_MODEL_TYPE:
+            return "selected_model", False
+        return None, False
+
+    if etype == "message":
+        raw_usage = payload_map.get("usage")
+        if isinstance(raw_usage, dict):
+            from local_operator.session.usage_seed import parse_usage
+
+            return None, parse_usage(raw_usage) is not None
+    return None, False
+
+
+def _declared_calls_from_payload(
+    payload: dict[str, Any],
+) -> tuple[tuple[str, ...], dict[str, str] | None, dict[str, str] | None]:
+    """Extract declared ``tool_calls`` ids, non-empty ``tool_op`` values, and intents."""
+    raw_calls = payload.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return (), None, None
+    ids: list[str] = []
+    ops: dict[str, str] = {}
+    intents: dict[str, str] = {}
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        ids.append(cid)
+        args = call.get("arguments")
+        if isinstance(args, dict):
+            op = tool_op(args)
+            if op:
+                ops[cid] = op
+            intent = sanitize_intent(args.get(INTENT_FIELD))
+            if intent:
+                intents[cid] = intent
+    return tuple(ids), (ops or None), (intents or None)
 
 
 def _classify(
@@ -2524,6 +3062,10 @@ def _classify(
     head: bytes,
     line: bytes | None,
     dropped_tool_name: str = "",
+    dropped_tool_call_id: str = "",
+    dropped_has_inline_media: bool = False,
+    *,
+    display_seats: bool = False,
 ) -> _Row:
     """One complete line -> a :class:`_Row` (dropped bodies classify from head)."""
     id_ = _head_id(head)
@@ -2534,10 +3076,34 @@ def _classify(
         # on the wire (the marker a transcript pins) while ``other`` is where the
         # rows no client ever sees land — and the run partition must treat the
         # two differently.
+        tf_kind = _tail_fact_kind_from_head(head)
+        cond_rec: CondenseRecord | None = None
         if is_tool_head(head):
             kind = "tool"
+            tcid = dropped_tool_call_id or id_
+            rec_id = f"tool:{tcid}" if dropped_tool_call_id else id_
+            cond_rec = CondenseRecord(
+                kind="tool",
+                id=rec_id,
+                entry_id=id_,
+                seq=ordinal,
+                ts=float(round(ts * 1000.0)),
+                tool_name=dropped_tool_name,
+                tool_call_id=tcid,
+                body_dropped=True,
+                is_image_gen=is_image_gen_tool(dropped_tool_name),
+                has_inline_media=dropped_has_inline_media,
+            )
         elif b'"type":"compaction"' in head:
             kind = "compaction"
+            cond_rec = CondenseRecord(
+                kind="compaction",
+                id=id_,
+                entry_id=id_,
+                seq=ordinal,
+                ts=float(round(ts * 1000.0)),
+                text="Context compacted",
+            )
         else:
             kind = "other"
         return _Row(
@@ -2557,6 +3123,8 @@ def _classify(
                 "source_class": "opaque",
                 "flags": ["opaque_causal" if kind == "tool" else "global_unknown"],
             },
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
         )
     fact = source_projection_fact(None, ordinal)
 
@@ -2575,6 +3143,7 @@ def _classify(
             ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other"
         )
     fact = source_projection_fact(entry, ordinal)
+    tf_kind, valid_usage = _tail_fact_kind_from_entry(entry)
     id_ = entry.get("id") if isinstance(entry.get("id"), str) else id_
     if _row_is_invisible(entry):
         # F5: A ROW THE CLIENT NEVER RECEIVES IS NOT WORK. The page is filtered
@@ -2591,6 +3160,8 @@ def _classify(
             id=id_,
             ts=ts,
             kind="other",
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     if not id_:
         id_ = str(entry.get("id", ""))
@@ -2599,6 +3170,7 @@ def _classify(
             ts = float(entry.get("ts", 0.0))
         except (TypeError, ValueError):
             ts = 0.0
+    cond_rec = durable_record_from_entry(entry, seq=ordinal)
     etype = entry.get("type")
     if etype == "compaction":
         # Classified before the payload branches: a compaction is a transcript
@@ -2611,6 +3183,9 @@ def _classify(
             id=id_,
             ts=ts,
             kind="compaction",
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     payload = entry.get("payload")
     if not isinstance(payload, dict):
@@ -2631,6 +3206,9 @@ def _classify(
                 # second terminal-marker arm (``boundaryKindOf``'s ``custom``
                 # case). Every other custom is an info-level statement.
                 terminal=inject_type == _SESSION_INCIDENT,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         role = payload.get("role")
         if role == "user" or role == "assistant":
@@ -2645,7 +3223,13 @@ def _classify(
                     id=id_,
                     ts=ts,
                     kind="other",
+                    condense_record=cond_rec,
+                    tail_fact_kind=tf_kind,
+                    has_valid_usage=valid_usage,
                 )
+            declared_ids, declared_ops, declared_intents = (
+                _declared_calls_from_payload(payload) if role == "assistant" else ((), None, None)
+            )
             return make_row(
                 ordinal=ordinal,
                 offset=line_start,
@@ -2654,6 +3238,12 @@ def _classify(
                 ts=ts,
                 kind=str(role),
                 text=text,
+                condense_record=cond_rec,
+                declared_call_ids=declared_ids,
+                declared_call_ops=declared_ops,
+                declared_call_intents=declared_intents,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         if role == "tool":
             return make_row(
@@ -2668,12 +3258,45 @@ def _classify(
                 tool_call_id=str(payload.get("tool_call_id") or ""),
                 tool_name=str(payload.get("tool_name") or ""),
                 **_tool_fault_fields(payload),
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         return make_row(
-            ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other"
+            ordinal=ordinal,
+            offset=line_start,
+            end=line_end,
+            id=id_,
+            ts=ts,
+            kind="other",
+            condense_record=cond_rec,
+            tail_fact_kind=tf_kind,
+            has_valid_usage=valid_usage,
         )
     if etype == "custom":
         custom_type = payload.get("custom_type")
+        if display_seats:
+            from local_operator.harness.peer_cycle_display import (
+                CUSTOM_TYPE,
+                MAX_SOURCE_IDS,
+            )
+
+            if custom_type == CUSTOM_TYPE:
+                details = payload.get("details")
+                if isinstance(details, dict):
+                    roots = details.get("roots")
+                    seats = [details.get("peer_id")]
+                    if isinstance(roots, list) and 0 < len(roots) <= MAX_SOURCE_IDS:
+                        seats += [root.get("parent_id") for root in roots if isinstance(root, dict)]
+                    return make_row(
+                        ordinal=ordinal,
+                        offset=line_start,
+                        end=line_end,
+                        id=id_,
+                        ts=ts,
+                        kind="other",
+                        display_seats=tuple(seat for seat in seats if isinstance(seat, str)),
+                    )
         if custom_type == _ATTENTION_STARTED:
             details = payload.get("details")
             token = ""
@@ -2687,6 +3310,9 @@ def _classify(
                 ts=ts,
                 kind="start",
                 token=token,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
         if custom_type == _COMPLETION_ATTENTION:
             details = payload.get("details")
@@ -2720,8 +3346,21 @@ def _classify(
                 marker_kind=marker_kind,
                 eligible=eligible,
                 terminal=anchored and marker_kind in _TERMINAL_MARKER_KINDS,
+                condense_record=cond_rec,
+                tail_fact_kind=tf_kind,
+                has_valid_usage=valid_usage,
             )
-    return make_row(ordinal=ordinal, offset=line_start, end=line_end, id=id_, ts=ts, kind="other")
+    return make_row(
+        ordinal=ordinal,
+        offset=line_start,
+        end=line_end,
+        id=id_,
+        ts=ts,
+        kind="other",
+        condense_record=cond_rec,
+        tail_fact_kind=tf_kind,
+        has_valid_usage=valid_usage,
+    )
 
 
 class _RowReader:
@@ -2733,9 +3372,19 @@ class _RowReader:
     :data:`_MAX_KEPT_LINE_BYTES` and only their head is kept.
     """
 
-    def __init__(self, path: Path, start_offset: int, start_ordinal: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        start_offset: int,
+        start_ordinal: int,
+        *,
+        stop_offset: int | None = None,
+        display_seats: bool = False,
+    ) -> None:
         self._path = path
         self._start_offset = start_offset
+        self._stop_offset = stop_offset
+        self._display_seats = display_seats
         self._next_ordinal = start_ordinal
         #: Complete rows yielded.
         self.rows = 0
@@ -2767,8 +3416,18 @@ class _RowReader:
             # Per-ROW state, reset after each yield below: it has to exist before
             # the first row streams, which is why it is initialised here too.
             send_attr = False
+            dropped_tool_call_id = ""
+            dropped_tool_name = ""
+            dropped_has_inline_media = False
+            dropped_overlap = b""
             while True:
-                chunk = handle.read(_CHUNK_BYTES)
+                if self._stop_offset is not None:
+                    remaining = self._stop_offset - handle.tell()
+                    if remaining <= 0:
+                        break
+                    chunk = handle.read(min(_CHUNK_BYTES, remaining))
+                else:
+                    chunk = handle.read(_CHUNK_BYTES)
                 if not chunk:
                     break
                 self.input_bytes += len(chunk)
@@ -2785,10 +3444,37 @@ class _RowReader:
                                 parts.append(piece)
                                 if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                     send_attr = send_attr or _carries_send_marker(parts)
+                                    if is_tool_head(head):
+                                        joined = b"".join(parts)
+                                        (
+                                            dropped_tool_call_id,
+                                            dropped_tool_name,
+                                            dropped_has_inline_media,
+                                        ) = _scan_dropped_tool_bytes(
+                                            joined,
+                                            tool_call_id=dropped_tool_call_id,
+                                            tool_name=dropped_tool_name,
+                                            has_inline_media=dropped_has_inline_media,
+                                        )
+                                        dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                     dropped = True
                                     parts.clear()
-                            elif _SEND_MARKER in piece:
-                                send_attr = True
+                            else:
+                                if _SEND_MARKER in piece:
+                                    send_attr = True
+                                if is_tool_head(head):
+                                    scan_buf = dropped_overlap + piece
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        scan_buf,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
                         break
                     piece = chunk[pos:newline]
                     pos = newline + 1
@@ -2800,22 +3486,44 @@ class _RowReader:
                             parts.append(piece)
                             if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                 send_attr = send_attr or _carries_send_marker(parts)
+                                if is_tool_head(head):
+                                    joined = b"".join(parts)
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        joined,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                 dropped = True
                                 parts.clear()
-                        elif _SEND_MARKER in piece:
-                            send_attr = True
-                    if dropped and is_tool_head(head) and send_attr:
-                        # A DROPPED BODY STILL BELONGS TO A ``send``, and the
-                        # desktop hides the row by its NAME — which rides BEYOND
-                        # the head on a row this large, so it is not in ``head``.
-                        # The stream is already in hand (the reader sees every
-                        # chunk of the line while dropping it), so the marker is
-                        # caught as it goes past rather than by re-reading the
-                        # file. Without it the dropped ``send`` was an action the
-                        # facts counted but the cross-session split did not, and
-                        # the desktop's subtraction left a hidden action in the
-                        # bar (UI review round 2, M2).
-                        tool_name_override = CROSS_SESSION_TOOL_NAME
+                        else:
+                            if _SEND_MARKER in piece:
+                                send_attr = True
+                            if is_tool_head(head):
+                                scan_buf = dropped_overlap + piece
+                                (
+                                    dropped_tool_call_id,
+                                    dropped_tool_name,
+                                    dropped_has_inline_media,
+                                ) = _scan_dropped_tool_bytes(
+                                    scan_buf,
+                                    tool_call_id=dropped_tool_call_id,
+                                    tool_name=dropped_tool_name,
+                                    has_inline_media=dropped_has_inline_media,
+                                )
+                                dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
+                    if dropped and is_tool_head(head):
+                        # Preserve the real tool_name (with ``send_attr`` fallback for
+                        # UI review round 2, M2) plus ``tool_call_id`` and inline
+                        # base64 pin (R1-8).
+                        tool_name_override = dropped_tool_name or (
+                            CROSS_SESSION_TOOL_NAME if send_attr else ""
+                        )
                     else:
                         tool_name_override = ""
                     row = _classify(
@@ -2825,6 +3533,9 @@ class _RowReader:
                         head,
                         None if dropped else b"".join(parts),
                         dropped_tool_name=tool_name_override,
+                        dropped_tool_call_id=dropped_tool_call_id if dropped else "",
+                        dropped_has_inline_media=dropped_has_inline_media if dropped else False,
+                        display_seats=self._display_seats,
                     )
                     self.rows += 1
                     self._next_ordinal += 1
@@ -2850,6 +3561,10 @@ class _RowReader:
                     head = b""
                     dropped = False
                     send_attr = False
+                    dropped_tool_call_id = ""
+                    dropped_tool_name = ""
+                    dropped_has_inline_media = False
+                    dropped_overlap = b""
             if line_len > 0:
                 self.torn = True
             self.st = os.fstat(handle.fileno())
@@ -2924,10 +3639,155 @@ class _RunBuilder:
         self.last_id = row.id
 
 
+def _clip_tail_facts(previous: dict[str, Any] | None, window_offset: int) -> dict[str, Any]:
+    """Keep only tail-fact pointers strictly before ``window_offset`` for incremental scans."""
+    if not isinstance(previous, dict) or window_offset <= 0:
+        return default_tail_facts()
+    out = default_tail_facts()
+    for key in ("frontend_checkpoint", "spend", "usage"):
+        val = previous.get(key)
+        if isinstance(val, (list, tuple)) and len(val) == 2 and val[1] <= window_offset:
+            out[key] = [int(val[0]), int(val[1])]
+            if key in ("frontend_checkpoint", "spend"):
+                sval = previous.get(f"{key}_seq")
+                if type(sval) is int and sval >= 0:
+                    out[f"{key}_seq"] = sval
+    raw_sel = previous.get("selection_ranges")
+    if isinstance(raw_sel, list):
+        out["selection_ranges"] = [
+            [int(item[0]), int(item[1])]
+            for item in raw_sel
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[1] <= window_offset
+        ]
+    out["selection_complete"] = bool(previous.get("selection_complete", True))
+    shrink_off = previous.get("last_shrink_offset")
+    if isinstance(shrink_off, int) and shrink_off < window_offset:
+        out["last_shrink_offset"] = shrink_off
+    return out
+
+
+@dataclass
+class _TailDerivationState:
+    """In-memory snapshot of ``_Derivation`` at EOF for O(appended) continuation.
+
+    Lets incremental refresh over a long active trailing run (e.g. 2,000 rows /
+    15 MB since the last user message) consume ONLY ``[previous.scan.offset, EOF)``
+    while producing the exact same checkpoints, runs, condensed runs, and tail
+    facts as re-reading from ``window_offset``.
+    """
+
+    window_offset: int
+    window_rows: int
+    offset: int
+    rows: int
+    run_cut_seq: int
+    open_run: _RunBuilder | None
+    prev_row: _Row | None
+    closed_runs_in_window: list[RunRecord]
+    users: list[_Row]
+    user_ords: list[int]
+    content: list[bool]
+    last_row: list[_Row | None]
+    last_text: list[str]
+    answer_row: list[_Row | None]
+    answer_text: list[str]
+    starts: dict[str, int]
+    start_ords: list[int]
+    start_offsets: list[int]
+    markers: list[tuple[int, str, str | None, bool]]
+    last_start: tuple[int, int] | None
+    last_start_le_user: tuple[int, int] | None
+    last_user: tuple[int, int] | None
+    last_marker: tuple[int, int] | None
+    cond_closed_in_window: list[CondensedRunSummary]
+    cond_rows: list[RawRunRow]
+    cond_call_ops: dict[str, str]
+    cond_call_intents: dict[str, str]
+    cond_opens_with_user: bool
+    cond_last_painter: CondenseRecord | None
+    cond_saw_terminal: bool
+    cond_saw_quiet_close: bool
+    cond_saw_work: bool
+    cond_last_work_seq: int
+    cond_complete: bool
+    emitted_tail_condensed: bool = False
+
+    def restore(
+        self,
+        tail_facts: dict[str, Any],
+        *,
+        has_prior_condensed_runs: bool,
+    ) -> "_Derivation":
+        drv = _Derivation(
+            prior_tail_facts=tail_facts,
+            has_prior_condensed_runs=has_prior_condensed_runs,
+        )
+        drv.runs = list(self.closed_runs_in_window)
+        drv._open_run = _shallow_copy(self.open_run) if self.open_run is not None else None
+        drv._prev_row = self.prev_row
+        drv.users = list(self.users)
+        drv.user_ords = list(self.user_ords)
+        drv.content = list(self.content)
+        drv.last_row = list(self.last_row)
+        drv.last_text = list(self.last_text)
+        drv.answer_row = list(self.answer_row)
+        drv.answer_text = list(self.answer_text)
+        drv.starts = dict(self.starts)
+        drv.start_ords = list(self.start_ords)
+        drv.start_offsets = list(self.start_offsets)
+        drv.markers = list(self.markers)
+        drv._last_start = self.last_start
+        drv._last_start_le_user = self.last_start_le_user
+        drv._last_user = self.last_user
+        drv._last_marker = self.last_marker
+        drv._condensed_runs = list(self.cond_closed_in_window)
+        drv._cond_rows = list(self.cond_rows)
+        drv._cond_call_ops = dict(self.cond_call_ops)
+        drv._cond_call_intents = dict(self.cond_call_intents)
+        drv._cond_opens_with_user = self.cond_opens_with_user
+        drv._cond_last_painter = self.cond_last_painter
+        drv._cond_saw_terminal = self.cond_saw_terminal
+        drv._cond_saw_quiet_close = self.cond_saw_quiet_close
+        drv._cond_saw_work = self.cond_saw_work
+        drv._cond_last_work_seq = self.cond_last_work_seq
+        drv._cond_complete = self.cond_complete
+        return drv
+
+
+def _suffix_cut_desc(items: list[Any], predicate: Callable[[Any], bool]) -> int:
+    """Return index of the first item from the tail satisfying ``predicate``."""
+    idx = len(items)
+    while idx > 0 and predicate(items[idx - 1]):
+        idx -= 1
+    return idx
+
+
+def _watermark_for(
+    window_offset: int,
+    window_rows: int,
+    total_rows: int,
+    end_offset: int,
+    tail_state: _TailDerivationState | None,
+) -> tuple[int | None, int | None]:
+    if (
+        tail_state is not None
+        and total_rows - window_rows >= _LONG_RUN_WINDOW_ROWS
+        and end_offset > window_offset
+    ):
+        return end_offset, total_rows
+    return None, None
+
+
 class _Derivation:
     """Accumulates the scan's raw facts and derives checkpoints and docs."""
 
-    def __init__(self, carry: RunRecord | None = None) -> None:
+    def __init__(
+        self,
+        carry: RunRecord | None = None,
+        *,
+        prior_tail_facts: dict[str, Any] | None = None,
+        has_prior_condensed_runs: bool = False,
+    ) -> None:
         # THE CARRIED RUN (see ``_scan_incremental``): an incremental scan
         # re-derives from a resume window, and a steered run can straddle that
         # window — its opening user row lies above it while the window sits on
@@ -2960,6 +3820,25 @@ class _Derivation:
             self._open_run.last_seq = carry.last_seq
             self._open_run.end_ts = carry.end_ts
             self._open_run.last_id = carry.last_id
+        # Tail-fact byte-range pointers maintained incrementally for cold-open proofs
+        self.tail_facts: dict[str, Any] = (
+            dict(prior_tail_facts) if prior_tail_facts is not None else default_tail_facts()
+        )
+        if "selection_ranges" in self.tail_facts:
+            self.tail_facts["selection_ranges"] = list(self.tail_facts["selection_ranges"])
+        # Condensed run projection accumulator (mirrors desktop `walkTurns` closure rules)
+        self._condensed_runs: list[CondensedRunSummary] = []
+        self._has_prior_condensed_runs = has_prior_condensed_runs
+        self._cond_rows: list[RawRunRow] = []
+        self._cond_call_ops: dict[str, str] = {}
+        self._cond_call_intents: dict[str, str] = {}
+        self._cond_opens_with_user = False
+        self._cond_last_painter: CondenseRecord | None = None
+        self._cond_saw_terminal = False
+        self._cond_saw_quiet_close = False
+        self._cond_saw_work = False
+        self._cond_last_work_seq = -1
+        self._cond_complete = True
         self.users: list[_Row] = []
         self.user_ords: list[int] = []
         self.messages: list[MessageDoc] = []
@@ -2976,6 +3855,166 @@ class _Derivation:
         self._last_start_le_user: tuple[int, int] | None = None
         self._last_user: tuple[int, int] | None = None
         self._last_marker: tuple[int, int] | None = None
+
+    def _cond_closed(self) -> bool:
+        """Exact desktop ``walkTurns`` closure predicate for condensed run boundaries."""
+        if not self._cond_rows:
+            return True
+        settled_tail = (
+            self._cond_last_painter is not None
+            and self._cond_last_painter.kind == "assistant"
+            and not self._cond_last_painter.streaming
+            and not self._cond_last_painter.calls_tools
+        )
+        nothing_has_run_yet = (not self._cond_opens_with_user) and (not self._cond_saw_work)
+        return (
+            self._cond_saw_terminal
+            or self._cond_saw_quiet_close
+            or settled_tail
+            or nothing_has_run_yet
+        )
+
+    def _flush_condensed_run(self, *, is_tail_run: bool, settled: bool) -> None:
+        if not self._cond_rows:
+            return
+        older = self._has_prior_condensed_runs or bool(self._condensed_runs)
+        summary = project_run(
+            self._cond_rows,
+            settled=settled,
+            is_tail_run=is_tail_run,
+            older_rows_exist=older,
+            complete=self._cond_complete,
+        )
+        if summary is not None:
+            self._condensed_runs.append(summary)
+        self._cond_rows = []
+        self._cond_call_ops.clear()
+        self._cond_call_intents.clear()
+        self._cond_opens_with_user = False
+        self._cond_last_painter = None
+        self._cond_saw_terminal = False
+        self._cond_saw_quiet_close = False
+        self._cond_saw_work = False
+        self._cond_last_work_seq = -1
+        self._cond_complete = True
+
+    def seed_condensed_row(self, row: _Row) -> None:
+        """Feed one pre-window row from a straddling run into the condensed accumulator."""
+        self._track_condensed_run(row)
+
+    def _track_condensed_run(self, row: _Row) -> None:
+        rec = row.condense_record
+        if rec is None:
+            return
+        if row.declared_call_ops:
+            self._cond_call_ops.update(row.declared_call_ops)
+        if row.declared_call_intents:
+            self._cond_call_intents.update(row.declared_call_intents)
+        if rec.kind == "tool":
+            patched_op = (
+                self._cond_call_ops[rec.tool_call_id]
+                if (not rec.tool_op and rec.tool_call_id in self._cond_call_ops)
+                else rec.tool_op
+            )
+            # Match durable_record_from_entry precedence: assistant tool_calls["i"]
+            # overrides any fallback intent carried on the tool row itself.
+            patched_intent = (
+                self._cond_call_intents[rec.tool_call_id]
+                if rec.tool_call_id in self._cond_call_intents
+                else rec.intent
+            )
+            if patched_op != rec.tool_op or patched_intent != rec.intent:
+                rec = replace(rec, tool_op=patched_op, intent=patched_intent)
+
+        raw_item = RawRunRow(
+            seq=row.ordinal,
+            entry_id=row.id,
+            ts_s=row.ts,
+            record=rec,
+            declared_call_ids=row.declared_call_ids,
+        )
+
+        if rec.kind == "user":
+            if not self._cond_rows or self._cond_closed():
+                self._flush_condensed_run(is_tail_run=False, settled=True)
+                self._cond_opens_with_user = True
+            self._cond_rows.append(raw_item)
+            return
+
+        if not self._cond_rows:
+            self._cond_opens_with_user = False
+        self._cond_rows.append(raw_item)
+        if row.body_dropped:
+            self._cond_complete = False
+        if paints_something(rec) and not is_statement_row(rec):
+            self._cond_last_painter = rec
+        if is_terminal_marker(rec):
+            self._cond_saw_terminal = True
+        if is_quiet_turn_close(rec):
+            self._cond_saw_quiet_close = True
+        if rec.kind in ("tool", "assistant"):
+            self._cond_saw_work = True
+            self._cond_last_work_seq = row.ordinal
+
+    def _track_tail_facts(self, row: _Row) -> None:
+        tf = row.tail_fact_kind
+        if tf == "frontend_checkpoint":
+            self.tail_facts["frontend_checkpoint"] = [row.offset, row.end]
+            self.tail_facts["frontend_checkpoint_seq"] = row.ordinal
+        elif tf == "spend":
+            self.tail_facts["spend"] = [row.offset, row.end]
+            self.tail_facts["spend_seq"] = row.ordinal
+        elif tf == "selected_model":
+            ranges = self.tail_facts["selection_ranges"]
+            # Maintain a sliding window of the NEWEST ``_MAX_TRACKED_SELECTION_RANGES``
+            # entries (evicting oldest on overflow) and mark ``selection_complete=False``
+            # so cold-tail readers never resolve stale switches from truncated history.
+            if len(ranges) >= _MAX_TRACKED_SELECTION_RANGES:
+                del ranges[: len(ranges) - _MAX_TRACKED_SELECTION_RANGES + 1]
+                self.tail_facts["selection_complete"] = False
+            ranges.append([row.offset, row.end])
+        elif tf == "shrink":
+            self.tail_facts["usage"] = None
+            self.tail_facts["last_shrink_offset"] = row.offset
+        if row.has_valid_usage and tf != "shrink":
+            self.tail_facts["usage"] = [row.offset, row.end]
+
+    def emit_condensed_runs(
+        self,
+        *,
+        prior_condensed_runs: list[CondensedRunSummary] | None = None,
+        prior_mega_tail: tuple[int, CondensedRunSummary] | None = None,
+    ) -> list[CondensedRunSummary]:
+        """Finalize the tail condensed run and return all condensed runs in order."""
+        if self._cond_rows:
+            if (
+                prior_mega_tail is not None
+                and not self._condensed_runs
+                and len(self._cond_rows) >= prior_mega_tail[0] > 0
+                and len(self._cond_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS
+            ):
+                prev_len, prev_summary = prior_mega_tail
+                self._condensed_runs.append(
+                    extend_uncollapsed_mega_run(prev_summary, self._cond_rows[prev_len:])
+                )
+                self._cond_rows = []
+                return list(prior_condensed_runs or []) + self._condensed_runs
+            resolvable = [ordinal for ordinal, token, _, _ in self.markers if token in self.starts]
+            last_marker_ordinal = resolvable[-1] if resolvable else -1
+            last_start_ordinal = max(self.starts.values(), default=-1)
+            first_seq = self._cond_rows[0].seq
+            if last_start_ordinal >= 0 or last_marker_ordinal >= 0:
+                tail_settled = (
+                    last_marker_ordinal > last_start_ordinal
+                    and last_marker_ordinal >= self._cond_last_work_seq
+                    and last_marker_ordinal >= first_seq
+                )
+            else:
+                # Legacy / markerless journal: settled iff the tail run closed cleanly
+                # (settled non-tool-calling assistant, quiet close, or terminal marker).
+                tail_settled = self._cond_closed() and self._cond_saw_work
+            self._flush_condensed_run(is_tail_run=True, settled=tail_settled)
+        return list(prior_condensed_runs or []) + self._condensed_runs
 
     def _run_closed(self) -> bool:
         """The client's closure test, evaluated as its own ``walkTurns`` does.
@@ -3012,6 +4051,8 @@ class _Derivation:
 
     def consume(self, row: _Row) -> None:
         kind = row.kind
+        self._track_tail_facts(row)
+        self._track_condensed_run(row)
         self._track_run(row)
         self._prev_row = row
         if kind == "user":
@@ -3244,6 +4285,91 @@ class _Derivation:
                 return (self.start_offsets[index], self.start_ords[index])
             return (user.offset, user.ordinal)
         return anchor
+
+    def snapshot_tail(
+        self,
+        window_offset: int,
+        window_rows: int,
+        total_rows: int,
+        end_offset: int,
+    ) -> _TailDerivationState | None:
+        """Capture active window state before ``emit()`` closes the open run.
+
+        Skips runs that straddle ``window_rows`` (steered turns whose opening
+        user row sits above the rewind window) so those keep the standard
+        ``carry`` re-derivation path verbatim.
+        """
+        if self._open_run is not None and self._open_run.first_seq < window_rows:
+            return None
+        # Note: an open condensed run (``self._cond_rows``) IS permitted to start
+        # before ``window_rows`` — ``cond_rows`` holds the full active run in memory
+        # and ``_scan_incremental`` drops the single tentative trailing emitted
+        # condensed run via ``emitted_tail_condensed`` before re-emitting it.
+        u_idx = bisect_right(self.user_ords, window_rows - 1)
+        s_idx = bisect_right(self.start_ords, window_rows - 1)
+        m_cut = _suffix_cut_desc(self.markers, lambda m: m[0] >= window_rows)
+        r_cut = _suffix_cut_desc(self.runs, lambda r: r.last_seq >= window_rows)
+        c_cut = _suffix_cut_desc(self._condensed_runs, lambda cr: cr.last_seq >= window_rows)
+        if s_idx == 0:
+            starts_slice = dict(self.starts)
+        else:
+            starts_slice = {tok: o for tok, o in self.starts.items() if o >= window_rows}
+        last_start = (
+            self._last_start
+            if self._last_start is not None and self._last_start[1] >= window_rows
+            else None
+        )
+        last_start_le_user = (
+            self._last_start_le_user
+            if self._last_start_le_user is not None and self._last_start_le_user[1] >= window_rows
+            else None
+        )
+        last_user = (
+            self._last_user
+            if self._last_user is not None and self._last_user[1] >= window_rows
+            else None
+        )
+        last_marker = (
+            self._last_marker
+            if self._last_marker is not None and self._last_marker[1] >= window_rows
+            else None
+        )
+        return _TailDerivationState(
+            window_offset=window_offset,
+            window_rows=window_rows,
+            offset=end_offset,
+            rows=total_rows,
+            run_cut_seq=window_rows,
+            open_run=_shallow_copy(self._open_run) if self._open_run is not None else None,
+            prev_row=self._prev_row,
+            closed_runs_in_window=list(self.runs[r_cut:]),
+            users=list(self.users[u_idx:]),
+            user_ords=list(self.user_ords[u_idx:]),
+            content=list(self.content[u_idx:]),
+            last_row=list(self.last_row[u_idx:]),
+            last_text=list(self.last_text[u_idx:]),
+            answer_row=list(self.answer_row[u_idx:]),
+            answer_text=list(self.answer_text[u_idx:]),
+            starts=starts_slice,
+            start_ords=list(self.start_ords[s_idx:]),
+            start_offsets=list(self.start_offsets[s_idx:]),
+            markers=list(self.markers[m_cut:]),
+            last_start=last_start,
+            last_start_le_user=last_start_le_user,
+            last_user=last_user,
+            last_marker=last_marker,
+            cond_closed_in_window=list(self._condensed_runs[c_cut:]),
+            cond_rows=list(self._cond_rows),
+            cond_call_ops=dict(self._cond_call_ops),
+            cond_call_intents=dict(self._cond_call_intents),
+            cond_opens_with_user=self._cond_opens_with_user,
+            cond_last_painter=self._cond_last_painter,
+            cond_saw_terminal=self._cond_saw_terminal,
+            cond_saw_quiet_close=self._cond_saw_quiet_close,
+            cond_saw_work=self._cond_saw_work,
+            cond_last_work_seq=self._cond_last_work_seq,
+            cond_complete=self._cond_complete,
+        )
 
     def emit(
         self,
@@ -3541,6 +4667,59 @@ def _verify_tail(path: Path, end: int, last_id: str) -> bool:
     return isinstance(entry, dict) and str(entry.get("id", "")) == last_id
 
 
+def read_source_index(
+    path: Path, expected: os.stat_result
+) -> tuple[TranscriptIndex, dict[str, list[str]]]:
+    """Read only the positional/causal facts for this resolved journal generation.
+
+    A cache-copy inode is not the live journal's inode. Nor can a previously
+    published incremental index attest to a rewrite followed by growth. For
+    readers needing this stronger proof, scan this exact descriptor and retain
+    no search/run data or bodies. An enclosing reader can memoize this exact
+    generation; it must never reuse it across unwitnessed growth.
+    """
+    from local_operator.session.tail_anchor import source_stamp
+
+    stamp = source_stamp(expected)
+    # The range bounds work even if a writer keeps appending. It is not an EOF
+    # witness by itself: the descriptor's full stamp must still match below.
+    reader = _RowReader(path, 0, 0, stop_offset=expected.st_size, display_seats=True)
+    rows: dict[str, int] = {}
+    spans: dict[str, tuple[int, int]] = {}
+    display: dict[str, list[str]] = {}
+    facts = []
+    for row in reader:
+        facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+        for seat in dict.fromkeys(row.display_seats):
+            display.setdefault(seat, []).append(row.id)
+        if row.id:
+            rows[row.id] = row.ordinal
+            spans[row.id] = (row.offset, row.end)
+    if (
+        reader.torn
+        or reader.last_end != expected.st_size
+        or reader.st_open is None
+        or reader.st is None
+        or source_stamp(reader.st_open) != stamp
+        or source_stamp(reader.st) != stamp
+        or source_stamp(path.stat()) != stamp
+    ):
+        raise OSError("journal dependency source is incomplete or changed")
+    index = TranscriptIndex(
+        checkpoints=[],
+        messages=[],
+        sig={"inode": expected.st_ino, "size": expected.st_size, "mtime": expected.st_mtime},
+        coverage={"complete": True},
+        naming={},
+        scan=ScanState(rows=reader.rows, offset=reader.last_end, window_offset=0, window_rows=0),
+        journal_rows=rows,
+        journal_ranges=spans,
+        source_projection_facts=facts,
+        exact_source_stamp=stamp,
+    )
+    return index, display
+
+
 def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex:
     """A first read (or a rewrite's forced rescan) of the whole journal.
 
@@ -3562,9 +4741,17 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
             journal_ranges[row.id] = (row.offset, row.end)
         state.consume(row)
     _assert_same_file(reader)
-    checkpoints, messages, runs = state.emit(prior_checkpoints=[], prior_messages=[], turn_base=0)
-    naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
     window_offset, window_rows = state.window()
+    tail_state = state.snapshot_tail(window_offset, window_rows, reader.rows, reader.last_end)
+    pre_flush_cond = len(state._condensed_runs)
+    checkpoints, messages, runs = state.emit(prior_checkpoints=[], prior_messages=[], turn_base=0)
+    condensed_runs = state.emit_condensed_runs(prior_condensed_runs=[])
+    if tail_state is not None:
+        tail_state.emitted_tail_condensed = len(state._condensed_runs) > pre_flush_cond
+    naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
+    wm_off, wm_rows = _watermark_for(
+        window_offset, window_rows, reader.rows, reader.last_end, tail_state
+    )
     return TranscriptIndex(
         checkpoints=checkpoints,
         messages=messages,
@@ -3583,27 +4770,174 @@ def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex
         journal_rows=journal_rows,
         journal_ranges=journal_ranges,
         source_projection_facts=source_facts,
+        _origins_complete_hint=(source_facts, journal_rows, True),
+        _tail_state=tail_state,
         naming=naming,
         runs=runs,
+        condensed_runs=condensed_runs,
+        tail_facts=state.tail_facts,
         scan=ScanState(
             rows=reader.rows,
             offset=reader.last_end,
             window_offset=window_offset,
             window_rows=window_rows,
+            watermark_offset=wm_off,
+            watermark_rows=wm_rows,
         ),
     )
+
+
+def _turn_base_for(checkpoints: list[Checkpoint]) -> int:
+    for cp in reversed(checkpoints):
+        if cp.kind == KIND_USER:
+            return cp.turn
+    return 0
 
 
 def _scan_incremental(
     path: Path, previous: TranscriptIndex, naming_raw: dict[str, Any] | None
 ) -> TranscriptIndex:
-    """Re-derive from the resume window and extend through the appended bytes."""
+    """Re-derive from the resume window (or active tail watermark) through appended bytes."""
     yield_to = _YIELD_TO.get()
     window_offset = previous.scan.window_offset
     window_rows = previous.scan.window_rows
-    keep_checkpoints = [c for c in previous.checkpoints if c.seq < window_rows]
-    keep_messages = [m for m in previous.messages if m.seq < window_rows]
-    turn_base = sum(1 for c in keep_checkpoints if c.kind == KIND_USER)
+    ts: _TailDerivationState | None = previous._tail_state
+    can_resume_tail = (
+        isinstance(ts, _TailDerivationState)
+        and previous.scan.watermark_offset is not None
+        and previous.scan.rows - window_rows >= _LONG_RUN_WINDOW_ROWS
+        and ts.offset == previous.scan.offset
+        and ts.rows == previous.scan.rows
+        and ts.window_offset == window_offset
+        and ts.window_rows == window_rows
+        and len(previous.source_projection_facts) == previous.scan.rows
+        and previous._origins_complete
+    )
+    if can_resume_tail and ts is not None:
+        cp_cut = _suffix_cut_desc(previous.checkpoints, lambda c: c.seq >= window_rows)
+        keep_checkpoints = previous.checkpoints[:cp_cut]
+        turn_base = _turn_base_for(keep_checkpoints)
+        msg_cut = len(previous.messages)
+        keep_messages = previous.messages
+        run_cut = _suffix_cut_desc(previous.runs, lambda r: r.last_seq >= ts.run_cut_seq)
+        keep_runs = previous.runs[:run_cut]
+        drop_cond = len(ts.cond_closed_in_window) + (1 if ts.emitted_tail_condensed else 0)
+        cr_cut = max(0, len(previous.condensed_runs) - drop_cond)
+        keep_condensed = previous.condensed_runs[:cr_cut]
+        reader = _RowReader(path, ts.offset, ts.rows)
+        state = ts.restore(
+            previous.tail_facts,
+            has_prior_condensed_runs=bool(keep_condensed),
+        )
+        journal_rows = dict(previous.journal_rows)
+        journal_ranges = dict(previous.journal_ranges)
+        source_facts = list(previous.source_projection_facts)
+        facts_cut = len(source_facts)
+        for row in reader:
+            if yield_to is not None:
+                yield_to()
+            source_facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+            if row.id:
+                journal_rows[row.id] = row.ordinal
+                journal_ranges[row.id] = (row.offset, row.end)
+            state.consume(row)
+        _assert_same_file(reader)
+        total_rows = ts.rows + reader.rows
+        new_window_offset, new_window_rows = state.window()
+        next_tail_state = state.snapshot_tail(
+            new_window_offset, new_window_rows, total_rows, reader.last_end
+        )
+        pre_flush_cond = len(state._condensed_runs)
+        checkpoints, messages, runs = state.emit(
+            prior_checkpoints=keep_checkpoints,
+            prior_messages=keep_messages,
+            turn_base=turn_base,
+            prior_runs=keep_runs,
+        )
+        prior_mega_tail: tuple[int, CondensedRunSummary] | None = None
+        if (
+            ts.emitted_tail_condensed
+            and len(ts.cond_rows) > MAX_CONDENSED_SINGLE_RUN_ROWS
+            and previous.condensed_runs
+            and not previous.condensed_runs[-1].complete
+            and not previous.condensed_runs[-1].settled
+        ):
+            prior_mega_tail = (len(ts.cond_rows), previous.condensed_runs[-1])
+        condensed_runs = state.emit_condensed_runs(
+            prior_condensed_runs=keep_condensed,
+            prior_mega_tail=prior_mega_tail,
+        )
+        if next_tail_state is not None:
+            next_tail_state.emitted_tail_condensed = len(state._condensed_runs) > pre_flush_cond
+        naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
+        wm_off, wm_rows = _watermark_for(
+            new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
+        )
+        precomputed_tail = (
+            (
+                source_facts,
+                journal_rows,
+                previous.source_views.extend_append_only(
+                    source_facts[facts_cut:], origins_complete=True
+                ),
+            )
+            if facts_cut == len(previous.source_projection_facts)
+            else None
+        )
+        # Preserve the prior committed ``last_id`` when a torn trailing append
+        # yields zero complete new rows (``reader.rows == 0``), so ``_extends()``
+        # and incremental companion rebuilds retain the true boundary witness.
+        tail_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
+        return TranscriptIndex(
+            checkpoints=checkpoints,
+            messages=messages,
+            sig={
+                "size": reader.last_end,
+                "mtime": reader.st.st_mtime if reader.st else 0.0,
+                "inode": reader.st.st_ino if reader.st else 0,
+                "last_id": tail_last_id,
+            },
+            coverage={
+                "first_id": previous.coverage.get("first_id", reader.first_id),
+                "last_id": tail_last_id,
+                "complete": not reader.torn,
+            },
+            journal_generation=previous.journal_generation,
+            journal_rows=journal_rows,
+            journal_ranges=journal_ranges,
+            source_projection_facts=source_facts,
+            _precomputed_views=precomputed_tail,
+            _origins_complete_hint=(source_facts, journal_rows, True),
+            _tail_state=next_tail_state,
+            _incremental_base=(
+                previous.publication_identity,
+                {
+                    "checkpoints": cp_cut,
+                    "messages": msg_cut,
+                    "runs": run_cut,
+                    "condensed_runs": cr_cut,
+                    "source_projection_facts": facts_cut,
+                },
+            ),
+            naming=naming,
+            runs=runs,
+            condensed_runs=condensed_runs,
+            tail_facts=state.tail_facts,
+            scan=ScanState(
+                rows=total_rows,
+                offset=reader.last_end,
+                window_offset=new_window_offset,
+                window_rows=new_window_rows,
+                watermark_offset=wm_off,
+                watermark_rows=wm_rows,
+            ),
+        )
+
+    cp_cut = _suffix_cut_desc(previous.checkpoints, lambda c: c.seq >= window_rows)
+    keep_checkpoints = previous.checkpoints[:cp_cut]
+    msg_cut = _suffix_cut_desc(previous.messages, lambda m: m.seq >= window_rows)
+    keep_messages = previous.messages[:msg_cut]
+    turn_base = _turn_base_for(keep_checkpoints)
     # A RUN CAN STRADDLE THE WINDOW, and it is the one section that cannot simply
     # be cut at it: the window is chosen for the RAIL, and the run that contains it
     # may open at a user row ABOVE the window (the window then names a steer's own
@@ -3612,24 +4946,81 @@ def _scan_incremental(
     # it. Cutting the keeps at ``window_rows`` instead would emit the straddling
     # run twice, once truncated and once head-cut, and the two counts would not
     # reconcile with any surface's ledger.
-    straddle = next((r for r in previous.runs if r.last_seq >= window_rows), None)
+    straddle_idx = _suffix_cut_desc(previous.runs, lambda r: r.last_seq >= window_rows)
+    straddle = previous.runs[straddle_idx] if straddle_idx < len(previous.runs) else None
     # ONLY A RUN THE REGION STARTS INSIDE IS CARRIED. When the window sits ABOVE
     # the run's opening user row the region re-derives the whole run from its
     # first row, and carrying the prefix's counters as well would count those
     # rows twice — measured as a run of 2 actions and 5 s reporting 4 and 10 s.
     carry = straddle if straddle is not None and window_rows > straddle.first_seq else None
     cut = carry.first_seq if carry is not None else window_rows
-    keep_runs = [r for r in previous.runs if r.last_seq < cut]
+    run_cut = _suffix_cut_desc(previous.runs, lambda r: r.last_seq >= cut)
+    keep_runs = previous.runs[:run_cut]
+    # Condensed runs: keep all prior condensed runs strictly before the re-derived
+    # region EXCEPT the last prior condensed run (which might still be extended by
+    # a wake/peer/steer continuation in `[window_rows..]` or transition from tail
+    # `qg:` key to non-tail `seg:` key when a new user run opens after it).
+    seed_condensed_run: CondensedRunSummary | None = None
+    keep_condensed: list[CondensedRunSummary] = []
+    cr_cut = 0
+    if previous.condensed_runs:
+        first_affected_idx = _suffix_cut_desc(
+            previous.condensed_runs, lambda cr: cr.last_seq >= window_rows
+        )
+        if first_affected_idx >= len(previous.condensed_runs):
+            first_affected_idx = len(previous.condensed_runs) - 1
+        cr_cut = first_affected_idx
+        keep_condensed = list(previous.condensed_runs[:first_affected_idx])
+        candidate = previous.condensed_runs[first_affected_idx]
+        if candidate.first_seq < window_rows:
+            seed_condensed_run = candidate
     reader = _RowReader(path, window_offset, window_rows)
-    state = _Derivation(carry=carry)
+    state = _Derivation(
+        carry=carry,
+        prior_tail_facts=_clip_tail_facts(previous.tail_facts, window_offset),
+        has_prior_condensed_runs=bool(keep_condensed),
+    )
+    if seed_condensed_run is not None:
+        seed_span = previous.journal_ranges.get(seed_condensed_run.first_id)
+        if seed_span is not None and seed_span[0] < window_offset:
+            seed_reader = _RowReader(
+                path,
+                seed_span[0],
+                seed_condensed_run.first_seq,
+                stop_offset=window_offset,
+            )
+            for srow in seed_reader:
+                if yield_to is not None:
+                    yield_to()
+                state.seed_condensed_row(srow)
+            _assert_same_file(seed_reader)
     # This is a suffix RE-READ, not merely an append. Retain only the prefix
     # before the reader's ordinal resume point; derive suffix ids in this same
     # verified view so stale suffix mappings cannot survive a re-derivation.
-    journal_rows = {id_: seq for id_, seq in previous.journal_rows.items() if seq < window_rows}
-    journal_ranges = {
-        id_: span for id_, span in previous.journal_ranges.items() if id_ in journal_rows
-    }
-    source_facts = [fact for fact in previous.source_projection_facts if fact["seq"] < window_rows]
+    prev_facts = previous.source_projection_facts
+    if (
+        previous._origins_complete
+        and not previous.source_views.duplicates
+        and len(prev_facts) == previous.scan.rows
+        and 0 <= window_rows <= len(prev_facts)
+    ):
+        journal_rows = dict(previous.journal_rows)
+        journal_ranges = dict(previous.journal_ranges)
+        for fact in prev_facts[window_rows:]:
+            fid = fact.get("id")
+            if fid and journal_rows.get(fid, -1) >= window_rows:
+                del journal_rows[fid]
+                journal_ranges.pop(fid, None)
+        source_facts = list(prev_facts[:window_rows])
+        origins_hint: bool | None = True
+    else:
+        journal_rows = {id_: seq for id_, seq in previous.journal_rows.items() if seq < window_rows}
+        journal_ranges = {
+            id_: span for id_, span in previous.journal_ranges.items() if id_ in journal_rows
+        }
+        source_facts = [fact for fact in prev_facts if fact["seq"] < window_rows]
+        origins_hint = None
+    facts_cut = len(source_facts)
     for row in reader:
         if yield_to is not None:
             yield_to()
@@ -3639,14 +5030,37 @@ def _scan_incremental(
             journal_ranges[row.id] = (row.offset, row.end)
         state.consume(row)
     _assert_same_file(reader)
+    total_rows = window_rows + reader.rows
+    new_window_offset, new_window_rows = state.window()
+    next_tail_state = state.snapshot_tail(
+        new_window_offset, new_window_rows, total_rows, reader.last_end
+    )
+    pre_flush_cond = len(state._condensed_runs)
     checkpoints, messages, runs = state.emit(
         prior_checkpoints=keep_checkpoints,
         prior_messages=keep_messages,
         turn_base=turn_base,
         prior_runs=keep_runs,
     )
+    condensed_runs = state.emit_condensed_runs(prior_condensed_runs=keep_condensed)
+    if next_tail_state is not None:
+        next_tail_state.emitted_tail_condensed = len(state._condensed_runs) > pre_flush_cond
     naming = preserved_naming(naming_raw, {c.id for c in checkpoints if c.kind == KIND_USER})
-    new_window_offset, new_window_rows = state.window()
+    wm_off, wm_rows = _watermark_for(
+        new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
+    )
+    precomputed_inc = (
+        (
+            source_facts,
+            journal_rows,
+            previous.source_views.extend_append_only(
+                source_facts[facts_cut:], origins_complete=True
+            ),
+        )
+        if origins_hint is True and facts_cut == len(prev_facts)
+        else None
+    )
+    inc_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
     return TranscriptIndex(
         checkpoints=checkpoints,
         messages=messages,
@@ -3654,19 +5068,36 @@ def _scan_incremental(
             "size": reader.last_end,
             "mtime": reader.st.st_mtime if reader.st else 0.0,
             "inode": reader.st.st_ino if reader.st else 0,
-            "last_id": reader.last_id,
+            "last_id": inc_last_id,
         },
         coverage={
             "first_id": previous.coverage.get("first_id", reader.first_id),
-            "last_id": reader.last_id,
+            "last_id": inc_last_id,
             "complete": not reader.torn,
         },
         journal_generation=previous.journal_generation,
         journal_rows=journal_rows,
         journal_ranges=journal_ranges,
         source_projection_facts=source_facts,
+        _precomputed_views=precomputed_inc,
+        _origins_complete_hint=(
+            (source_facts, journal_rows, origins_hint) if origins_hint is not None else None
+        ),
+        _tail_state=next_tail_state,
+        _incremental_base=(
+            previous.publication_identity,
+            {
+                "checkpoints": cp_cut,
+                "messages": msg_cut,
+                "runs": run_cut,
+                "condensed_runs": cr_cut,
+                "source_projection_facts": facts_cut,
+            },
+        ),
         naming=naming,
         runs=runs,
+        condensed_runs=condensed_runs,
+        tail_facts=state.tail_facts,
         scan=ScanState(
             # THE JOURNAL'S TOTAL, NOT THIS READ'S: the reader re-read only the
             # suffix starting at ordinal ``window_rows``, so the rows before it
@@ -3675,10 +5106,12 @@ def _scan_incremental(
             # suffix-only count (6,973 against 10,377 on the 51.7 MB fixture)
             # made the head hunt run on, so the frame depended on how the
             # index was refreshed (O1, #3034 QA). Same total ``_scan_full`` records.
-            rows=window_rows + reader.rows,
+            rows=total_rows,
             offset=reader.last_end,
             window_offset=new_window_offset,
             window_rows=new_window_rows,
+            watermark_offset=wm_off,
+            watermark_rows=wm_rows,
         ),
     )
 
@@ -3984,6 +5417,11 @@ def probe_index(config_dir: str | Path, session_id: str) -> IndexProbe:
 #: ``_join_across_loops`` instead of touching that loop's task directly.
 _IN_FLIGHT: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, "asyncio.Task[Any]"]] = {}
 _RESIDENT: "OrderedDict[tuple[str, str], TranscriptIndex]" = OrderedDict()
+#: Approximate in-memory byte budget for ``_RESIDENT`` (always keeps at least 1
+#: entry so single-session fast hits continue to work).
+_RESIDENT_MAX_BYTES = 128 * 1024 * 1024
+_RESIDENT_SIZES: dict[tuple[str, str], int] = {}
+_RESIDENT_BYTES = 0
 #: The latest cross-loop proxy per session, with the JOINER's loop, so
 #: :func:`in_flight_refresh` on that loop can find a build another loop owns.
 #: Same loop-only rule as ``_IN_FLIGHT``; each entry drops itself on settle.
@@ -4235,6 +5673,11 @@ _YIELD_HOLD_STALE_S = 5.0
 _YIELD_TO: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
     "transcript_index_yield_to", default=None
 )
+#: Optional already-decoded stale index handed from ``checkpoints_view`` into
+#: ``start_refresh`` so ``refresh_index`` avoids decoding a huge ``.snapshot`` twice.
+_PREVIOUS_INDEX: contextvars.ContextVar["TranscriptIndex | None"] = contextvars.ContextVar(
+    "transcript_index_previous_index", default=None
+)
 
 
 def _yield_to_other_opens(
@@ -4434,18 +5877,60 @@ def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event |
     return entry[1]
 
 
+def _active_other_paint_events(
+    exclude_key: tuple[str, str], loop: asyncio.AbstractEventLoop
+) -> list[asyncio.Event]:
+    """Fresh paint-release events held by OTHER sessions on ``loop``."""
+    now = time.monotonic()
+    events: list[asyncio.Event] = []
+    for other_key, count in list(_PAINT_HOLDS.items()):
+        if other_key == exclude_key or count <= 0:
+            continue
+        since = _PAINT_HOLD_SINCE.get(other_key)
+        if since is None or now - since > _YIELD_HOLD_STALE_S:
+            continue
+        entry = _PAINT_RELEASED.get(other_key)
+        if entry is not None and entry[0] is loop and not entry[1].is_set():
+            events.append(entry[1])
+    return events
+
+
+def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
+    journal = _stat_or_none(_journal_path(config_dir, session_id))
+    if journal is None:
+        return False
+    has_previous, rederive, hydration = _paint_refresh_cost(config_dir, session_id, journal)
+    return not scan_payable_in_budget(
+        journal.st_size,
+        has_previous=has_previous,
+        rederive_bytes=rederive,
+        hydration_bytes=hydration,
+        wait_s=_FIRST_PAINT_WAIT_S,
+    )
+
+
 def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float | None) -> None:
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
+    global _RESIDENT_BYTES
+    prev_size = _RESIDENT_SIZES.pop(key, 0)
+    _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - prev_size)
+    est_bytes = _estimate_index_bytes(index)
     _RESIDENT[key] = index
+    _RESIDENT_SIZES[key] = est_bytes
+    _RESIDENT_BYTES += est_bytes
     _RESIDENT.move_to_end(key)
     if cache_mtime is None:
         _RESIDENT_STAMP.pop(key, None)
     else:
         _RESIDENT_STAMP[key] = cache_mtime
-    while len(_RESIDENT) > _RESIDENT_SESSIONS:
+    while len(_RESIDENT) > _RESIDENT_SESSIONS or (
+        len(_RESIDENT) > 1 and _RESIDENT_BYTES > _RESIDENT_MAX_BYTES
+    ):
         old_key, _entry = _RESIDENT.popitem(last=False)
         _RESIDENT_STAMP.pop(old_key, None)
+        old_size = _RESIDENT_SIZES.pop(old_key, 0)
+        _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - old_size)
 
 
 def resident(config_dir: str | Path, session_id: str) -> TranscriptIndex | None:
@@ -4883,6 +6368,7 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
                 proxy.add_done_callback(_forget)
                 return proxy, False
 
+    previous_index = _PREVIOUS_INDEX.get()
     hold = _defer_for_paint(config_dir, session_id)
     if hold is not None:
         _DEFERRED.add(key)
@@ -4902,6 +6388,25 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
                 )
             finally:
                 _DEFERRED.discard(key)
+        # Global cross-session paint yield BEFORE entering ``refresh_index``
+        # (so tab 1's whole-index ``json.loads`` cannot GIL-starve tabs 2-6
+        # while they hold fresh paint holds). Bounded by ``_YIELD_BUDGET_S`` and
+        # intentionally excluded from ``_DEFERRED`` so ``refresh_deferred``
+        # continues to report only the session's own paint hold.
+        running_loop = asyncio.get_running_loop()
+        if _PAINT_HOLDS and (hold is not None or _is_unpayable_refresh(config_dir, session_id)):
+            budget_end = time.monotonic() + _YIELD_BUDGET_S
+            while True:
+                other_events = _active_other_paint_events(key, running_loop)
+                if not other_events:
+                    break
+                remaining = budget_end - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(other_events[0].wait(), remaining)
+                except asyncio.TimeoutError:
+                    break
         if open_trace.enabled():
             # The evidence row for the paint hold: its timestamp against the
             # route's ``a.wire.frame kind=snapshot`` row says whether the scan
@@ -4911,7 +6416,13 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
         # worker: only this refresh yields, and ``refresh_index``'s signature
         # (which tests and callers substitute) stays two-argument.
         _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
-        result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+        _PREVIOUS_INDEX.set(previous_index)
+        try:
+            result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+        finally:
+            # Drop the strong reference immediately once the worker finishes
+            # instead of keeping a prior multi-MB TranscriptIndex pinned.
+            _PREVIOUS_INDEX.set(None)
         if result is not None:
             from local_operator.session import index_read_model
 
@@ -4972,13 +6483,21 @@ def resolve_naming_items(
     ]
 
 
-def checkpoint_entry(checkpoint: Checkpoint, item: Any) -> dict[str, Any]:
+def checkpoint_entry(
+    checkpoint: Checkpoint,
+    item: Any,
+    *,
+    naming_state_fn: Any = None,
+) -> dict[str, Any]:
     """Evaluate naming at read time: cooldown expiry needs no publication write."""
-    from local_operator.session import checkpoint_naming
+    if naming_state_fn is None:
+        from local_operator.session import checkpoint_naming
+
+        naming_state_fn = checkpoint_naming.naming_state
 
     entry = checkpoint.to_payload()
     if checkpoint.kind == KIND_COMPLETION:
-        state = checkpoint_naming.naming_state(item)
+        state = naming_state_fn(item)
         entry["naming"] = {
             "state": state,
             "name": item.get("name") if state == "ready" and isinstance(item, dict) else None,
@@ -4995,8 +6514,11 @@ def _manifest_state(
     """The D9 wire shape for the checkpoints manifest."""
     checkpoints: list[dict[str, Any]] = []
     if index is not None:
+        from local_operator.session import checkpoint_naming
+
+        naming_state_fn = checkpoint_naming.naming_state
         checkpoints = [
-            checkpoint_entry(c, item)
+            checkpoint_entry(c, item, naming_state_fn=naming_state_fn)
             for c, item in resolve_naming_items(index.checkpoints, index.naming)
         ]
     payload: dict[str, Any] = {"session_id": session_id, "index": {"state": state}}
@@ -5042,10 +6564,72 @@ async def checkpoints_view(
     from local_operator.session import index_read_model
 
     projected = await asyncio.to_thread(
-        index_read_model.checkpoint_manifest, config_dir, session_id
+        index_read_model.checkpoint_manifest, config_dir, session_id, prefix_ok=True
     )
     if projected.state == "ready":
         return projected.value
+    if projected.state == "building" and isinstance(projected.value, dict):
+        # Companion answered with valid prefix checkpoints while non-neutral rows
+        # appended: skip synchronous probe_index() / .snapshot JSON decode and
+        # trigger background refresh (awaiting within wait_s only when cheap).
+        failed_at = _FAILURES.get(key)
+        if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
+            return {**projected.value, "index": {**projected.value["index"], "state": "error"}}
+        head_info, head_identity = await asyncio.to_thread(
+            _resume_head_and_identity, config_dir, session_id
+        )
+        journal_st = await asyncio.to_thread(_stat_or_none, _journal_path(config_dir, session_id))
+        hydration_bytes = head_info[3] if head_info is not None else 0
+        if head_identity is not None:
+            with _PARSED_LOCK:
+                memo = _PARSED.get(str(index_path(config_dir, session_id)))
+            if memo is not None and memo[0] == head_identity:
+                hydration_bytes = 0
+        task, started = start_refresh(config_dir, session_id)
+        if started:
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            payable = hydration_bytes <= _PROBE_HYDRATION_HOLD_BYTES and scan_payable_in_budget(
+                journal_st.st_size if journal_st is not None else None,
+                has_previous=True,
+                wait_s=wait_s,
+            )
+            if payable and not refresh_paused_for_paint(config_dir, session_id):
+                done, _pending = await asyncio.wait({task}, timeout=wait_s)
+                if task in done:
+                    if task.cancelled() or task.exception() is not None:
+                        return {
+                            **projected.value,
+                            "index": {**projected.value["index"], "state": "error"},
+                        }
+                    built = task.result()
+                    if built is not None:
+                        cache_st = await asyncio.to_thread(
+                            _stat_or_none, index_path(config_dir, session_id)
+                        )
+                        return _manifest_state(session_id, "ready", built, _mtime_or_none(cache_st))
+                    return _manifest_state(session_id, "ready", None, None)
+        return projected.value
+
+    # Guard against synchronous multi-megabyte .snapshot decode during paint holds.
+    if _PAINT_HOLDS or refresh_paused_for_paint(config_dir, session_id):
+        head_info, head_identity = await asyncio.to_thread(
+            _resume_head_and_identity, config_dir, session_id
+        )
+        hydration_bytes = head_info[3] if head_info is not None else 0
+        if head_identity is not None:
+            with _PARSED_LOCK:
+                memo = _PARSED.get(str(index_path(config_dir, session_id)))
+            if memo is not None and memo[0] == head_identity:
+                hydration_bytes = 0
+        if hydration_bytes > _PROBE_HYDRATION_HOLD_BYTES:
+            failed_at = _FAILURES.get(key)
+            if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
+                return _manifest_state(session_id, "error", resident_index, None)
+            task, started = start_refresh(config_dir, session_id)
+            if started:
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            return _manifest_state(session_id, "building", resident_index, None)
+
     # Legacy, stale, corrupt and archive cases retain the correct prior payload
     # and its cost. A compact optimization is never authority to drop rail facts.
     probe = await asyncio.to_thread(probe_index, config_dir, session_id)
@@ -5062,7 +6646,14 @@ async def checkpoints_view(
     failed_at = _FAILURES.get(key)
     if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
         return _manifest_state(session_id, "error", probe.index, probe.built_at)
-    task, started = start_refresh(config_dir, session_id)
+    # Pass ``probe.index`` through the ``_PREVIOUS_INDEX`` ContextVar so
+    # ``start_refresh`` stays strictly two-argument (many callers and tests
+    # substitute ``start_refresh(config_dir, session_id)``).
+    prev_token = _PREVIOUS_INDEX.set(probe.index)
+    try:
+        task, started = start_refresh(config_dir, session_id)
+    finally:
+        _PREVIOUS_INDEX.reset(prev_token)
     if started:
         # Retrieve a failed build's exception on every path that does not await
         # the task to completion. Both `building` answers do exactly that (the
@@ -5153,12 +6744,17 @@ def _reset_for_tests() -> None:
     :data:`_RESIDENT_SESSIONS` entries alive across them, so a suite must be
     able to start clean.
     """
+    global _PARSED_BYTES, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _RESIDENT.clear()
+    _RESIDENT_SIZES.clear()
+    _RESIDENT_BYTES = 0
     _RESIDENT_STAMP.clear()
     with _PARSED_LOCK:
         _PARSED.clear()
+        _PARSED_SIZES.clear()
+        _PARSED_BYTES = 0
     _FAILURES.clear()
     _PAINT_HOLDS.clear()
     _PAINT_HOLD_SINCE.clear()

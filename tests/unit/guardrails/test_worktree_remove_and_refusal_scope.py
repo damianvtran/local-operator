@@ -36,6 +36,7 @@ from local_operator.guardrails.check import (
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.rules import Rule
+from local_operator.session.runtime import registry
 
 SID = "bbbbbbbbbbbb"
 # The real PR-lookup helpers, kept before the ``home`` fixture stubs them.
@@ -61,6 +62,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(prov, "_cwd_inventory_cache", None)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
+    # These synthetic sessions have a complete, empty owner registry.
+    registry.run_dir(state).mkdir(parents=True)
     for key in [k for k in os.environ if k.startswith(("CMUX_", "GIT_"))]:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -184,13 +187,12 @@ def test_regenerable_ignored_output_keeps_a_worktree_clean(home: Path, repo: Pat
     (wt / "scripts").mkdir()
     (wt / "scripts" / "_table-pager-range-22269.bundle.mjs").write_text("bundle")
     assert prov.worktree_state(str(wt)) == "clean"
-    # A generated-looking name is not the shared-link witness covered by
-    # test_plain_exact_own_checkout_accepts_shared_link_witness.
+    # Plain `git worktree remove` (no --force) on a clean idle tree sheds
+    # non-sensitive ignored output (caches, egg-info, bundles) without blocking.
     plain = _verdict(home, f"git -C {repo} worktree remove {wt}")
-    assert plain.risk is Risk.HIGH and plain.targets[0].cleanup_hold, plain.reasons
-    assert "the guard cannot prove regenerable" in plain.targets[0].reason
+    assert plain.risk is Risk.LOW, plain.reasons
     assert marker.read_text() == "local data with no rebuild witness\n"
-    # Still dirty: a non-regenerable ignored file, and an untracked file.
+    # Still HIGH: a sensitive ignored file (.env), and an untracked file.
     (wt / ".env").write_text("SECRET=1")
     assert prov.worktree_state(str(wt)) == "dirty"
     assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.HIGH
@@ -345,16 +347,13 @@ def test_system_prompt_and_guide_scope_finality_and_keep_import_a_reroute() -> N
     # PR #4141 merged with #4098: one prompt line carries both — the operator's
     # `ask` reply naming the exact path (#4098) beside the re-evaluation and
     # typed-approval exceptions (#4141); test_refusal_reevaluation pins the rest.
+    # The system prompt folds "prescribed narrowing" into the one sentence below
+    # (the budget gate forced the shorter wording); the refusal text keeps the long form.
     assert (
-        "`BLOCKED by guardrail` is final for that effect on those targets, by any "
-        "route: report it. Fresh work of your own is not a reroute."
+        "`BLOCKED by guardrail` is final for that effect on those targets, by any route: "
+        "report it (fresh work or refusal-prescribed narrowing is a new action)."
     ) in prompt
-    assert (
-        "Following the refusal's own prescribed narrowing — resubmitting with a literal "
-        "path you can verify, inside your own scratchpad or worktree — is a new action, "
-        "not a reroute; the guard checks that literal afresh."
-    ) in prompt
-    assert "or their own `ask` reply names the exact path" in prompt
+    assert "`ask` reply naming the exact path" in prompt
     root = Path(prov.__file__).resolve().parents[1]
     guide = " ".join((root / "guides" / "guardrails" / "GUIDE.md").read_text().split())
     _scope_phrases(guide)
@@ -574,10 +573,39 @@ def test_unknown_pr_state_goes_to_the_judge(
 ) -> None:
     monkeypatch.setattr(prov, "_github_repo", lambda _: repo_name)
     monkeypatch.setattr(prov, "_gh_prs", lambda r, b: prs)
+    if repo_name is None:
+        # An unrecognized network remote is unknown; no remote at all is
+        # positively local. `remote add` needs no DNS or network access.
+        _git("remote", "add", "origin", "https://forge.example.invalid/team/repo.git", cwd=repo)
     wt = _add(repo, repo / ".worktrees" / "unk", "unk")
     verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
     assert verdict.risk is Risk.HIGH
     assert f"PR state unknown ({detail})" in verdict.targets[0].reason
+
+
+def test_no_remote_clean_worktree_is_proven_local(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(prov, "_github_repo", _REAL_GITHUB_REPO)
+    assert _git("remote", "-v", cwd=repo) == ""
+    wt = _add(repo, repo / ".worktrees" / "local", "local")
+    verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    assert verdict.risk is Risk.LOW, verdict.reasons
+
+
+def test_dirty_exact_cleanup_holds_when_ignored_inventory_is_unreadable(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.guardrails.classify import HOLD_IGNORED_UNREADABLE
+
+    wt = _add(repo, repo / ".worktrees" / "dirty", "dirty")
+    (wt / "wip").write_text("keep")
+    (wt / ".env").write_text("also keep")
+    monkeypatch.setattr(prov, "_strict_cleanup_status", lambda _: None)
+    verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    assert verdict.risk is Risk.HIGH, verdict.reasons
+    assert verdict.targets[0].cleanup_hold
+    assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
 
 
 def test_running_owner_session_goes_to_the_judge(
@@ -585,8 +613,6 @@ def test_running_owner_session_goes_to_the_judge(
 ) -> None:
     """Owner = ledger creator of the ``worktree add`` or a live session cwd inside."""
     from types import SimpleNamespace
-
-    from local_operator.session.runtime import registry
 
     wt = _add(repo, repo / ".worktrees" / "own", "own")
     real = os.path.realpath(wt)
@@ -749,6 +775,8 @@ def test_gitlab_open_mr_refuses_and_no_mr_stays_low(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, mrs, risk: Risk
 ) -> None:
     monkeypatch.setattr(prov, "_github_repo", _REAL_GITHUB_REPO)  # real remote parsing
+    # An unavailable forge falls back to locally fetched refs, not a real host.
+    monkeypatch.setattr(prov, "_git_net", lambda *_a, **_kw: None)
     seen: list[tuple[str, str]] = []
 
     def lookup(project: str, branch: str):

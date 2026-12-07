@@ -105,7 +105,16 @@ def test_cold_radient_oauth_models_refresh_parse_and_cache_off_loop(monkeypatch,
                     "aggregated": True,
                     # The router route's ladder, from the spec the child runs
                     # on (``build_model_spec``), though no table row names it.
-                    "efforts": ["auto", "low", "medium", "high"],
+                    "efforts": [
+                        "auto",
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
                 },
                 {
                     "selector": "radient/anthropic/mobile-fixture",

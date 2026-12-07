@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from typing import Any
 
@@ -123,7 +124,7 @@ def _handle(owner, config_dir, server):
 
 
 def _handoff_ids(config_dir) -> dict[str, Any]:
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         return dict(conn.execute("SELECT message_id, card_handoff_id FROM body_reservations"))
 
 
@@ -261,7 +262,7 @@ def test_legacy_unbound_row_is_held_with_zero_dispatch(tmp_path, monkeypatch):
     owner, config_dir, server, receiver = _rig(tmp_path, monkeypatch)
     _fail_marker_once(monkeypatch)
     _handle(owner, config_dir, server)
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE body_reservations SET card_handoff_id = NULL")
     dispatched = list(receiver.dispatched)
     outcome = _handle(owner, config_dir, server)
@@ -692,7 +693,7 @@ def test_widening_refuses_a_sibling_outside_current_authority(tmp_path, monkeypa
         tmp_path, monkeypatch
     )
     value = "sess_other" if column == "designated_session" else 999
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute(f"UPDATE body_reservations SET {column} = ? WHERE message_id = ?", (value, a))
     assert [o["action"] for o in _flush(owner, config_dir, [(b, 2)])] == ["hold"]
     assert receiver.dispatched == [] and receiver.accepted == []
@@ -708,7 +709,7 @@ def test_subset_of_an_id_without_a_card_record_is_held(tmp_path, monkeypatch):
     owner, config_dir, receiver, _engage, a, b, group_id = _group_bound_then_split(
         tmp_path, monkeypatch
     )
-    with sqlite3.connect(state_db_path(config_dir)) as conn:
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
         conn.execute("UPDATE body_reservations SET card_handoff_card = NULL")
     with pytest.raises(StoreRefused) as held:
         asyncio.run(

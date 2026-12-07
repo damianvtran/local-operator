@@ -501,6 +501,42 @@ async def test_preflight_free_lease_fetches_writes_and_releases(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_preflight_write_carries_the_accounts_identity_and_credential_ref(tmp_path) -> None:
+    """A preflight row names the account it measured, in the report itself.
+
+    The raw fetch backfills neither field, so a row written untagged could only
+    be attributed through its hashed key -- and every reader that groups on
+    ``identity`` (the desktop panel's cards, reset chips keyed on
+    ``credential_ref``) saw a nameless report it could not place.
+    """
+    store = UsageCacheStore(tmp_path / "usage_cache.db")
+    key = account_preflight_key("anthropic", "b@example.com")
+    fetched = _report(percent=63.0)
+    fetched.identity = None  # what ``fetch_usage`` hands back
+
+    async def fetch():
+        return fetched
+
+    try:
+        served = await leased_account_usage(
+            store,
+            key,
+            "anthropic",
+            fetch,
+            identity="b@example.com",
+            credential_ref="acct-b",
+        )
+
+        assert served is not None
+        assert (served.identity, served.credential_ref) == ("b@example.com", "acct-b")
+        cached = store.get(key)
+        assert cached is not None
+        assert (cached[0].identity, cached[0].credential_ref) == ("b@example.com", "acct-b")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_preflight_keys_isolate_accounts_and_avoid_the_warmer_namespace(
     tmp_path,
 ) -> None:

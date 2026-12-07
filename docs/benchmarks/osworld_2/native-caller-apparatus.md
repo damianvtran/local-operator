@@ -314,7 +314,7 @@ teardown/rescue semantics are unchanged (see README §5).
 
 ## The frozen cohort (candidate, not launch authorization)
 
-[`offline20-v21-candidate.json`](offline20-v21-candidate.json) records the
+[`offline20-v21-candidate.json`](../../../benchmarks/osworld_2_1/offline20-v21-candidate.json) records the
 PROSPECTIVE 20-task cohort: tasks
 `002,021,026,029,031,042,043,048,054,056,058,063,065,072,077,080,082,092,104,106`
 in the archived seeded run order, `selection_manifest_digest`

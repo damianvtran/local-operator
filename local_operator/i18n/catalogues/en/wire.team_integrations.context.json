@@ -39,6 +39,16 @@
     "role": "ask detail line",
     "tone": "plain"
   },
+  "wire.team_integrations.ask.details.settings": {
+    "note": "{settings} is a semicolon-separated list of technical field changes such as 'wake_min_severity: sev2 → sev3' or 'allow_deterministic_runbooks: false → true'; the field names and values stay English.",
+    "role": "ask detail line",
+    "tone": "plain"
+  },
+  "wire.team_integrations.ask.enable_hook.question": {
+    "note": "{source} is a monitoring product identifier (datadog, grafana, alertmanager, incidentio, generic) and stays as is. {hook_name} is the automation name and {app_name} is the integration app name; keep the typographic quotes around both. {org_name} is the Radient organization name. Approving switches the automation from off to on so incoming alerts start delivering to its channels.",
+    "role": "ask question title",
+    "tone": "plain"
+  },
   "wire.team_integrations.ask.mint_token.question": {
     "note": "Asks whether to create a new bearer credential (app token) for the app. {app_name} app name, {org_name} organization name.",
     "role": "ask question title",
@@ -51,6 +61,11 @@
   },
   "wire.team_integrations.ask.rotate_token.question": {
     "note": "Asks whether to replace an existing app token. {token_id} is an identifier like itk_0123… and stays as is.",
+    "role": "ask question title",
+    "tone": "plain"
+  },
+  "wire.team_integrations.ask.update_channel.question": {
+    "note": "{channel} is a channel name already prefixed with '#'. {app_name} is the integration app name; keep the typographic quotes around it. {org_name} is the Radient organization name. Approving widens the app's channel settings (such as wake severity threshold, configured agent mentions, or deterministic runbooks).",
     "role": "ask question title",
     "tone": "plain"
   },
@@ -99,6 +114,11 @@
   },
   "wire.team_integrations.scope.alerts_ingest": {
     "note": "Plain words for the alerts:ingest permission: posting alert cards that may wake automated responders.",
+    "role": "scope explanation",
+    "tone": "plain"
+  },
+  "wire.team_integrations.scope.chat_history": {
+    "note": "Plain words for the read-only chat:history permission: fetching the last 50 admitted messages of a channel the app is installed in, so a job can check for an open START/HOLD before posting. It never implies chat:write. The parenthetical must keep the 'cannot post' meaning: the card is a consent surface and the reader must not think this scope posts anything.",
     "role": "scope explanation",
     "tone": "plain"
   },

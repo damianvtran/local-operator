@@ -1297,11 +1297,15 @@ async def test_the_card_never_renders_wider_than_the_terminal() -> None:
     """The first cut was a fixed 78 cells that a 70-column terminal simply
     clipped, amputating the id column mid-token."""
     rows = [_row(f"id{index:010d}", f"session number {index}") for index in range(20)]
-    for width in (60, 70, 80, 100, 120, 190):
-        app = _PickerHost(rows)
-        async with app.run_test(size=(width, 30)) as pilot:
-            screen = await app.open_picker()
+    widths = (60, 70, 80, 100, 120, 190)
+    app = _PickerHost(rows)
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        screen = await app.open_picker()
+        for width in widths:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 30)
             await pilot.pause()
+            assert app.size.width == width
             for line in screen.render_lines_for_test():
                 assert cell_len(line) <= width, (width, line)
 
@@ -1311,11 +1315,15 @@ async def test_a_short_terminal_loses_list_rows_not_the_way_out() -> None:
     """Chrome is reserved first. The footer is the only place the card says
     `esc cancel`, so a clip that ate it left no stated way out."""
     rows = [_row(f"id{index:04d}", f"session {index}") for index in range(40)]
-    for height in (16, 18, 22, 30, 48):
-        app = _PickerHost(rows)
-        async with app.run_test(size=(100, height)) as pilot:
-            screen = await app.open_picker()
+    heights = (16, 18, 22, 30, 48)
+    app = _PickerHost(rows)
+    async with app.run_test(size=(100, heights[0])) as pilot:
+        screen = await app.open_picker()
+        for height in heights:
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
             await pilot.pause()
+            assert app.size.height == height
             lines = screen.render_lines_for_test()
             # The way out is stated in the FILTER ROW now, which is reserved
             # unconditionally and so cannot be clipped by a short terminal.
@@ -1505,14 +1513,18 @@ async def test_the_footer_survives_at_every_height_on_the_real_stylesheet() -> N
     from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
     rows = [_row(f"id{index:04d}", f"session {index}") for index in range(40)]
-    for height in (14, 16, 18, 20, 23, 30, 48):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(100, height)) as pilot:
+    heights = (14, 16, 18, 20, 23, 30, 48)
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, heights[0])) as pilot:
+        await pilot.pause()
+        screen = SessionPickerScreen(rows, NOW)
+        app.push_screen(screen)
+        for height in heights:
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
             await pilot.pause()
-            screen = SessionPickerScreen(rows, NOW)
-            app.push_screen(screen)
             await pilot.pause()
-            await pilot.pause()
+            assert app.size.height == height
             card = screen.query_one(".session-picker")
             drawn = card.region.height
             composed = len(screen.render_lines_for_test()) + CARD_PADDING_ROWS
@@ -1590,11 +1602,15 @@ async def test_the_card_never_outgrows_a_narrow_terminal() -> None:
     floor unconditionally returned a 30-cell content box inside 4 cells of
     padding on a 30-column screen — a 38-wide card, rule and header cut."""
     rows = [_row("abc123def456", "a session")]
-    for width in (24, 30, 34, 40, 50):
-        app = _PickerHost(rows)
-        async with app.run_test(size=(width, 30)) as pilot:
-            screen = await app.open_picker()
+    widths = (24, 30, 34, 40, 50)
+    app = _PickerHost(rows)
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        screen = await app.open_picker()
+        for width in widths:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 30)
             await pilot.pause()
+            assert app.size.width == width
             for line in screen.render_lines_for_test():
                 assert cell_len(line) <= width, (width, cell_len(line), line)
 
@@ -1718,11 +1734,15 @@ async def test_the_empty_card_never_renders_wider_than_the_terminal() -> None:
     screen gives the card 70, so a constant-based assertion passes on a string
     that overflows.
     """
-    for width in (60, 70, 80, 100, 120):
-        app = _PickerHost([])
-        async with app.run_test(size=(width, 30)) as pilot:
-            screen = await app.open_picker()
+    widths = (60, 70, 80, 100, 120)
+    app = _PickerHost([])
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        screen = await app.open_picker()
+        for width in widths:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 30)
             await pilot.pause()
+            assert app.size.width == width
             lines = screen.render_lines_for_test()
             for line in lines:
                 assert cell_len(line) <= width, (width, line)
@@ -3025,13 +3045,17 @@ async def test_the_panes_fit_the_terminal_at_every_height_on_the_real_stylesheet
     from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
     rows = [_row(f"{index:012x}", f"session {index}") for index in range(60)]
-    for height in (14, 16, 18, 20, 23, 30, 48):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(100, height)) as pilot:
-            screen = SessionPickerScreen(rows, NOW)
-            app.push_screen(screen)
+    heights = (14, 16, 18, 20, 23, 30, 48)
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, heights[0])) as pilot:
+        screen = SessionPickerScreen(rows, NOW)
+        app.push_screen(screen)
+        for height in heights:
+            if app.size.height != height:
+                await pilot.resize_terminal(100, height)
             await pilot.pause()
             await pilot.pause()
+            assert app.size.height == height
 
             footer = screen.render_footer_for_test()
             assert footer.strip(), f"filter row empty at height {height}"
@@ -3039,14 +3063,6 @@ async def test_the_panes_fit_the_terminal_at_every_height_on_the_real_stylesheet
             results = screen.query_one("#session-picker-results")
             preview = screen.query_one("#session-picker-preview")
             assert len(screen.render_lines_for_test()) <= results.size.height, height
-            # BOTH BRANCHES ASSERT, which is the difference from the guard this
-            # replaced (agent review round 1 NIT-3): `if preview.display:` alone
-            # read as a check it might never perform. MEASURED over this loop —
-            # `preview.display` is True at 16 / 18 / 20 / 23 / 30 / 48 rows and
-            # False at 14, where the plan gives the pane no rows and
-            # ``_apply_layout`` hides it (U5), so the branch is taken six times
-            # and the other once. The else-branch pins the state that makes the
-            # comparison meaningless rather than skipping it silently.
             if preview.display:
                 assert len(screen.render_preview_for_test()) <= preview.size.height, height
             else:
@@ -3296,15 +3312,19 @@ async def test_the_painted_name_field_equals_the_plan_across_the_id_gap_band() -
     # with the age or the id when the painted row is measured.
     name = ("alpha tenant " * 6).strip()
     rows = [_row(f"aa{index:010d}", name) for index in range(4)]
+    widths = (44, 48, 52, 56, 60, 64, 68, 75, 76, 80, 100)
     painted: list[tuple[int, int]] = []
-    for width in (44, 48, 52, 56, 60, 64, 68, 75, 76, 80, 100):
-        app = OperatorApp(lambda: _factory(FakeSession()))
-        async with app.run_test(size=(width, 30)) as pilot:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(widths[0], 30)) as pilot:
+        await pilot.pause()
+        screen = SessionPickerScreen(rows, NOW)
+        app.push_screen(screen)
+        for width in widths:
+            if app.size.width != width:
+                await pilot.resize_terminal(width, 30)
             await pilot.pause()
-            screen = SessionPickerScreen(rows, NOW)
-            app.push_screen(screen)
             await pilot.pause()
-            await pilot.pause()
+            assert app.size.width == width
             plan = planner(width, 30)
             assert plan.mode == "stacked"
             row0 = screen.render_lines_for_test()[0]

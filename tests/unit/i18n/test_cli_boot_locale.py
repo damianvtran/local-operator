@@ -432,3 +432,62 @@ def test_every_declared_json_flag_reaches_the_predicate(
     """
     args = cli_module.build_cli_parser().parse_args(argv)
     assert cli_module._machine_readable(args) is machine_readable
+
+
+def test_propagate_global_flags_hoists_help_lookups_and_honours_explicit_locale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_propagate_global_flags`` resolves each global flag once per tree walk.
+
+    Verifies both performance (the 6 flag help texts are computed once per call
+    rather than once per subparser) and locale freshness (standalone calls pick
+    up env changes; an explicit ``help_locale`` never calls ``help_locale()``).
+    """
+    from local_operator.i18n import cli_help
+    from local_operator.i18n.messages import Msg
+
+    def _build_tree() -> (
+        tuple[argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser]
+    ):
+        root = argparse.ArgumentParser(prog="lop")
+        subs = root.add_subparsers(dest="cmd")
+        ordinary = subs.add_parser("plain")
+        nested = ordinary.add_subparsers(dest="sub")
+        nested.add_parser("leaf")
+        conditional = subs.add_parser("peer-create")
+        conditional.yolo_needs_grant = True  # type: ignore[attr-defined]
+        return root, ordinary, conditional
+
+    renders: list[tuple[str, str | None]] = []
+    original_envelope = Msg.envelope
+
+    def record(self: Msg, *, locale: str | None = None) -> dict[str, Any]:
+        if self.code.startswith("cli.global_help."):
+            renders.append((self.code, locale))
+        return original_envelope(self, locale=locale)
+
+    monkeypatch.setattr(Msg, "envelope", record)
+    for locale in ("en", "fr"):
+        monkeypatch.setenv("LOP_LANG", locale)
+        renders.clear()
+        root, ordinary, conditional = _build_tree()
+        cli_module._propagate_global_flags(root)
+        # 3 subparsers (plain, leaf, peer-create), yet each of the 6 help keys
+        # is resolved exactly once per top-level call.
+        assert len(renders) == 6
+        assert {loc for _, loc in renders} == {locale}
+        expected = catalogues.load_catalogue(locale, "cli.global_help")
+        assert ordinary._option_string_actions["--yolo"].help == expected["cli.global_help.yolo"]
+        assert (
+            conditional._option_string_actions["--yolo"].help
+            == expected["cli.global_help.yolo_conditional"]
+        )
+
+    def forbidden() -> str:
+        raise AssertionError("explicit help_locale must not read config/env")
+
+    monkeypatch.setattr(cli_help, "help_locale", forbidden)
+    renders.clear()
+    cli_module._propagate_global_flags(_build_tree()[0], help_locale="fr")
+    assert len(renders) == 6
+    assert {loc for _, loc in renders} == {"fr"}

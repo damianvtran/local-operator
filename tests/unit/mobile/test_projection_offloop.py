@@ -219,7 +219,18 @@ def test_wire_bytes_are_unchanged_for_the_same_projection() -> None:
 #: on both the loop and off-loop paths) but an intended, sparse, additive
 #: field: an older client ignores it, and a missing key means "no older rows",
 #: what an older daemon meant.
-_EXPECTED_DEGRADED_FRAME_DIGEST = "af4431cc4a8817122f9821158a68e39cc86fa1498c797a8d65df4109d94b747b"
+#: Re-pinned again, for the subagent composer's live facts on ``SubagentRow``
+#: (PR #4722, docs/SUBAGENT_COMPOSER.md §3.5): every roster row gained exactly
+#: four defaulted keys — ``transcript_seq`` (0), ``streaming`` (false),
+#: ``queued_steers`` (0) and ``input_ready`` (false) — 240 keys across this
+#: fixture's 60 rows, +4,980 bytes (338,981 -> 343,961 with ``sort_keys``).
+#: Verified the same way: dropping those four keys from every row of the new
+#: frame reproduces ``af4431cc...`` byte for byte, so no other key, value,
+#: tier order or truncation bound moved. Additive by design: an older client
+#: reads the missing keys as "not streaming, nothing queued, not accepting
+#: input" — the row's own defaults, which a runtime that predates the composer
+#: also emits — so this is a re-pin, not a format break.
+_EXPECTED_DEGRADED_FRAME_DIGEST = "572cf18562b54d571612134c43470c0b961ff8f1202908dc60031806c3e9eed2"
 
 
 # ---------------------------------------------------------------------------

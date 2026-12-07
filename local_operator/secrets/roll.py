@@ -434,7 +434,7 @@ def _roll(
             protocol=PROTOCOL_VERSION,
             force=force,
             generation_stale=generation_stale,
-            spawn=spawn or client._spawn_broker,
+            spawn=spawn or (lambda root, args: client._spawn_broker(root, args).pid),
             ready_timeout=ready_timeout,
             before_switch=before_switch,
             incompatible=BrokerIncompatible,

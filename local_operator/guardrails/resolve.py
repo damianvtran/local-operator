@@ -1175,6 +1175,7 @@ class Target:
     #: ``find ROOT <selecting predicate> -delete``: removes a SUBSET of ROOT's
     #: descendants, so ROOT is ranked only against CRITICAL ancestry (R6).
     selected: bool = False
+    recursive_delete: bool = False
     #: The opaque part is a fresh ``$(mktemp …)`` entry (R6).
     temp: bool = False
     #: A ``..`` follows an unknowable component: the real target is somewhere
@@ -1230,6 +1231,8 @@ class Target:
     #: checkout unless forced, so the classifier may rank a CLEAN linked
     #: worktree LOW (see ``provenance.clean_linked_worktree``).
     worktree_remove: bool = False
+    #: Effective Git cwd (including ``-C``) for exact registration checks.
+    worktree_cwd: str | None = None
     #: ``--force``/``-f`` on that removal: git deletes uncommitted work, so the
     #: clean-worktree exemption no longer holds and the ordinary ranking applies.
     forced: bool = False
@@ -1765,6 +1768,9 @@ class Resolution:
     #: The parser met a construct it cannot follow that MAY delete (``eval`` of a
     #: deleting word, an unbalanced quote around one): reasons, for the judge.
     opaque_reasons: list[str] = field(default_factory=list)
+    #: An rm/grm invocation lost all its written operands to shell expansion.
+    #: Keep this apart from actual targets: no argv entry or path remains.
+    vanished_delete_operands: bool = False
     #: Creation candidates from the primary walk. Also checked as protected
     #: writes; only this list is available to the provenance ledger.
     created: list[Creation] = field(default_factory=list)
@@ -1796,6 +1802,8 @@ class Resolution:
     #: the raw text; see ``_RECURSIVE_GLOB_RE``). Only then does ``**`` match
     #: any depth (bash's default treats it as ``*``; review round 8, MAJOR-1).
     globstar: bool = False
+    #: Literal shutil.rmtree operands; audit candidates, not executable code.
+    python_removals: list[str] = field(default_factory=list)
 
 
 #: Interpreters whose first positional word is a script FILE they run.
@@ -2104,7 +2112,50 @@ _GIT_CLONE_VALUE_FLAGS = frozenset(
         "--reference-if-able",
     }
 )
-_GIT_WORKTREE_ADD_VALUE_FLAGS = frozenset({"-b", "-B", "--reason", "--orphan"})
+_GIT_WORKTREE_ADD_VALUE_FLAGS = frozenset({"-b", "-B", "--reason"})
+
+
+def _parse_git_worktree_add_args(args: list[Expanded]) -> tuple[list[Expanded], bool]:
+    """Split ``git worktree add`` argv into ``(operands, forced)`` without dropping opaque flags."""
+    operands: list[Expanded] = []
+    forced = ended = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        t = w.text
+        i += 1
+        if ended:
+            if not w.vanished:
+                operands.append(w)
+            continue
+        if t == "--":
+            ended = True
+            continue
+        if t.startswith("--"):
+            key, eq, _ = t.partition("=")
+            if _is_force_abbrev(key) or w.opaque:
+                forced = True
+            elif not eq and len(key) >= 5 and "--reason".startswith(key) and i < len(args):
+                i += 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for j, c in enumerate(t[1:]):
+                if c == "f":
+                    forced = True
+                elif c in ("b", "B"):
+                    forced = forced or c == "B"
+                    if j + 2 == len(t) and i < len(args):
+                        i += 1
+                    break
+                elif c == OPAQUE_MARK:
+                    forced = True
+                    break
+            continue
+        if not w.vanished:
+            operands.append(w)
+    return operands, forced
+
+
 #: find: the predicates that make a match destructive.
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 #: ``find`` tests allowed before ``-print0`` in a ``find | xargs rm`` pipe
@@ -3504,6 +3555,7 @@ class _Snapshot:
     cwd_later_unknown: bool = False
     oldpwd_later_unknown: bool = False
     oldpwd_fan: tuple[str, ...] = ()
+    case_argv_selected: bool | None = False
 
 
 #: Characters that make a credential value more than one plain path: shell
@@ -3795,7 +3847,12 @@ def _case_header_end(text: str) -> int | None:
     scan(rest, spans=spans)
     at = 0
     for lo, hi in spans:
-        if rest[lo:hi] not in _DEFINITION_LEAD_WORDS | {"{", "("}:
+        word = rest[lo:hi]
+        if word not in _DEFINITION_LEAD_WORDS | {"{", "("}:
+            break
+        # ``-p`` leads only as ``time -p``; a bare ``-p`` is a command name,
+        # so ``-p case x in`` is no header (#4646 R3-B1).
+        if word == "-p" and (at == 0 or rest[slice(*spans[at - 1])] != "time"):
             break
         at += 1
     head = spans[at : at + 3]
@@ -3805,6 +3862,62 @@ def _case_header_end(text: str) -> int | None:
     if rest[a:b] == "case" and rest[e:f] == "in" and rest[c:d] not in {"(", ")"}:
         return len(text) - len(rest) + f
     return None
+
+
+def _case_pattern_positions(pieces: list[tuple[str, bool, str]]) -> list[bool]:
+    """Which pieces stand where bash accepts only a ``case`` pattern (or ``esac``).
+
+    That is the piece right after a bare ``case WORD in`` header, or after an
+    arm's ``;;`` while a case is open. ``;&``/``;;&`` are not distinguished
+    by the legacy lexer, so arms after them are NOT marked: they stay
+    dynamic words, judged (fail closed). See :func:`_case_pattern_head`.
+    """
+    marks = [False] * len(pieces)
+    open_cases = 0
+    after_header = False
+    for index, (text, _piped, op) in enumerate(pieces):
+        stripped = text.strip()
+        if after_header or (open_cases and index and pieces[index - 1][2] == ";;"):
+            marks[index] = True
+        after_header = False
+        if _CASE_END_RE.match(stripped):
+            open_cases = max(0, open_cases - 1)
+            continue
+        end = _case_header_end(stripped)
+        if end is not None:
+            open_cases += 1
+            after_header = not stripped[end:].strip()
+    return marks
+
+
+def _case_pattern_head(text: str) -> bool:
+    """Does this segment open with a ``case`` arm's pattern (``"x/$y"*)``)?
+
+    WHY (field case, PR #4475's agent, guards 0.112.5-0.113.17): the legacy
+    segmentation (``case_arms=False``, kept so a re-segmented arm can never
+    LOWER a rank) leaves an arm's closing ``)`` as the token right after its
+    pattern. A pattern holding an expansion then looked like a command word
+    only known at run time; inside a function body that "reached" every
+    defined function, the one being walked included, and a plain
+    PR-comment helper was refused as "shell function … recurses".
+
+    Bash cannot run a word followed by a BARE ``)``: outside a case arm that
+    is a syntax error, so nothing executes from it. Only that token shape
+    counts (the scanner keeps a quoted ``")"`` inside its word, and a
+    ``$(…)`` closes inside its own span), so every other dynamic word still
+    reaches the functions, failing closed. The arm's body is walked by the
+    ``case_arms=True`` pass, where a real dynamic word in it still reaches.
+    """
+    spans: list[tuple[int, int]] = []
+    scan(text, spans=spans)
+    tokens = [text[lo:hi] for lo, hi in spans]
+    # Only ``{`` is skipped: ``{ WORD )`` is a syntax error. A leading ``(``
+    # is NOT skipped (#4646 R1-B1): ``( "$cmd" )`` is a subshell that runs
+    # ``$cmd``, and reads exactly like the ``(pat)`` arm form. That form
+    # therefore stays a judged false positive, the safe side.
+    while tokens and tokens[0] == "{":
+        tokens = tokens[1:]
+    return len(tokens) >= 2 and tokens[0] != ")" and tokens[1] == ")"
 
 
 def _case_pattern(text: str) -> tuple[str, str] | None:
@@ -3890,6 +4003,158 @@ def _case_arm_pieces(
     if alternatives:
         return legacy_pieces()
     return result, bodies
+
+
+_LITERAL_CASE_WORD = re.compile(
+    r"[A-Za-z0-9_./:+-]+|'[A-Za-z0-9_./:+*? -]*'|\"[A-Za-z0-9_./:+*? -]*\""
+)
+_LITERAL_CASE_HEADER = re.compile(r"(?:^|(?<=[\s(]))case[ \t]+(.+?)[ \t]+in$")
+_CASE_LIST_CONTROL = re.compile(
+    r"^(?:[({]\s*|(?:!|time|-p)\s+)*"
+    r"(?:if|for|while|until|select|then|do|else|elif|fi|done|return|exit|break|continue|exec)"
+    r"(?=$|[\s)}])"
+)
+_UNPARSED_CASE = re.compile(r"(?:^|[(]\s*)case(?=$|\s)")
+_CASE_SERIAL_OPS = frozenset({"", ";", "\n", ";;"})
+_CASE_ARGV_PROOF = "case-argv-proof"  # synthetic operator; never emitted by lex()
+_CASE_ARGV_UNMODELED = frozenset(
+    "source . alias trap enable readonly read mapfile readarray getopts return exit break continue "
+    "exec let".split()
+)
+_CASE_ARGV_STATE_SYNTAX = re.compile(r"\w(?:\[[^]]*\])?=\(|\(\(|\$\[|\$\{[^}]*:?=")
+_CASE_ARGV_SPECIAL_PARAM = re.compile(r"\$\{?[0-9@*#?!-]")
+
+
+def _literal_case_word(raw: str) -> str | None:
+    if not _LITERAL_CASE_WORD.fullmatch(raw):
+        return None
+    return raw[1:-1] if raw.startswith(("'", '"')) else raw
+
+
+@dataclass
+class _LiteralCase:
+    subject: str
+    parent_selected: bool
+    waiting: bool = True
+    matched: bool = False
+    selected: bool = False
+
+
+def _literal_case_pieces(
+    command: str, pieces: list[tuple[str, bool, str]], owned: list[list[str]], *, complete: bool
+) -> tuple[list[tuple[str, bool, str]], list[list[str]], bool]:
+    """Project a provable serial case without filtering any existing ranked evidence.
+
+    The full case walk intentionally visits every arm for path/risk evidence.
+    Its assignments cannot prove what reached argv. Use first-match selection
+    only for literal subjects and exact patterns (or bare `*`); pass each
+    selected command back through the existing expansion and function walker.
+    This is not a general control-flow model: ambiguous case syntax, including
+    fallthrough, leaves this scope without an argv proof, not with guessed
+    bindings. The fallback returns only an independent serial prefix (if it
+    has one) and marks later same-shell bindings unknown. A proof marker at
+    the header lets path observations follow the case's actual call lifetime.
+    """
+    result: list[tuple[str, bool, str]] = []
+    bodies: list[list[str]] = []
+    cases: list[_LiteralCase] = []
+    found = complex_list = False
+    independent = True
+    proven_end = 0
+    # The lexer loses some operator detail in these spellings. Without local
+    # ownership for that ambiguity, don't checkpoint any projected case.
+    lossy_syntax = ";&" in command or "\\\n" in command
+
+    def add(text: str, piped: bool, op: str, heredocs: list[str]) -> None:
+        if text:
+            result.append((text, piped, op))
+            bodies.append(heredocs)
+
+    def unsupported() -> tuple[list[tuple[str, bool, str]], list[list[str]], bool]:
+        end = proven_end if complete else 0
+        return result[:end], bodies[:end], False
+
+    for index, ((text, piped, op), heredocs) in enumerate(zip(pieces, owned)):
+        # Checkpoint only at a serial boundary outside any open case/group.
+        # An unknown suffix cannot erase that prefix, or contribute argv facts
+        # of its own. The full rank walks still see the entire command.
+        if independent and not cases and not complex_list and (not found or not lossy_syntax):
+            proven_end = len(result)
+        complex_list |= op not in _CASE_SERIAL_OPS
+        while text:
+            if cases and _CASE_END_RE.match(text):
+                case = cases.pop()
+                tail = text[len("esac") :].strip()
+                if tail and not re.fullmatch(r"\)+", tail):
+                    return unsupported()
+                independent &= not tail and (bool(cases) or op != ";;")
+                if case.parent_selected:
+                    add(tail, piped, op, heredocs)
+                text = ""
+                break
+            if cases and cases[-1].waiting:
+                arm = _case_pattern(text)
+                if arm is None:
+                    return unsupported()
+                pattern, text = arm
+                case = cases[-1]
+                pattern = pattern.strip()
+                exact = _literal_case_word(pattern)
+                if exact is None and pattern != "*":
+                    return unsupported()
+                reachable = case.parent_selected and not case.matched
+                if (
+                    reachable
+                    and exact is not None
+                    and exact != case.subject
+                    and exact.lower() == case.subject.lower()
+                ):
+                    # A changed nocasematch option could change the winner.
+                    return unsupported()
+                case.selected = reachable and (exact == case.subject or pattern == "*")
+                case.matched |= case.selected
+                case.waiting = False
+                continue
+            end = _case_header_end(text)
+            if end is None:
+                definition = _definition_start(text)
+                head = definition[1][1] if definition else text
+                if _UNPARSED_CASE.search(_blank_quoted(head).replace("\\\n", "")):
+                    return unsupported()
+                # Conditional/loop lists don't prove assignments reaching a
+                # later command. Test commands, not reserved words in patterns.
+                complex_list |= _CASE_LIST_CONTROL.match(head) is not None
+                if independent:
+                    independent = not (definition or _may_nest(text) or (not cases and op == ";;"))
+                break
+            found = True
+            header = _LITERAL_CASE_HEADER.search(text[:end])
+            if header is None or (subject := _literal_case_word(header[1])) is None:
+                return unsupported()
+            prefix = text[: header.start()].strip()
+            independent &= not prefix
+            if prefix not in ("", "{", "("):
+                definition = _function_header(prefix)
+                if definition is None or definition[1] not in ("{", "("):
+                    return unsupported()
+            if index > 0 and pieces[index - 1][2] not in _CASE_SERIAL_OPS:
+                return unsupported()
+            selected = not cases or cases[-1].selected
+            if selected:
+                add(prefix, False, ";", [])
+                add(":", False, _CASE_ARGV_PROOF, [])
+            cases.append(_LiteralCase(subject, selected))
+            text = text[end:].lstrip()
+        if not cases or cases[-1].selected:
+            add(text, piped, ";" if op == ";;" else op, heredocs)
+        if cases and op == ";;":
+            cases[-1].waiting = True
+            cases[-1].selected = False
+    # The shared lexer doesn't distinguish ;&/;;& from ;/;;. Veto their raw
+    # spelling (and continuations that could hide one) rather than guessing.
+    if cases or (found and (not complete or complex_list or lossy_syntax)):
+        return unsupported()
+    return result, bodies, True
 
 
 def _loop_opener(text: str) -> bool:
@@ -4061,10 +4326,16 @@ class _Walker:
         *,
         inline_functions: bool = False,
         case_arms: bool = False,
+        case_argv: bool = False,
     ) -> None:
         from local_operator.tools.shell_env import is_credential_shaped
 
         self.case_arms = case_arms
+        self.case_argv = case_argv
+        # False: ordinary scope; True: selected literal case; None: case
+        # bindings not proven. Like env, this is restored across child scopes.
+        self.case_argv_selected: bool | None = False
+        self.case_argv_targets: list[Target] = []
 
         # S1: inherited credentials are unknown paths, never empty expansions.
         # This analysis-only copy must not alter the actual child's grants. An
@@ -4088,6 +4359,9 @@ class _Walker:
             for name, value in private_env.items()
             if is_credential_shaped(name) and value != CREDENTIAL_MARK
         }
+        # The rank walker deliberately over-approximates which local bindings
+        # an external shell sees. The argv proof cannot use that uncertainty.
+        self.case_initial_env = dict(private_env) if case_argv else {}
         #: ``PATH`` as the command inherits it: ``_inline_read_only`` trusts
         #: a bare ``python3`` only while this command has not changed it.
         self.inherited_path = env.get("PATH")
@@ -4193,6 +4467,7 @@ class _Walker:
             st.cwd_later_unknown,
             st.oldpwd_later_unknown,
             st.oldpwd_fan,
+            self.case_argv_selected,
         )
 
     def _restore(self, snap: _Snapshot) -> None:
@@ -4203,6 +4478,7 @@ class _Walker:
         self.state.cwd_later_unknown = snap.cwd_later_unknown
         self.state.oldpwd_later_unknown = snap.oldpwd_later_unknown
         self.state.oldpwd_fan = snap.oldpwd_fan
+        self.case_argv_selected = snap.case_argv_selected
         if not self.fresh_scope:
             # A child shell cannot change parent variables, but CAN replace
             # their filesystem targets. Do not restore stale freshness after
@@ -4220,6 +4496,8 @@ class _Walker:
     # -- entry -------------------------------------------------------------
     def walk(self, command: str, depth: int = 0) -> None:
         if depth > _MAX_PEEL_DEPTH:
+            if self.case_argv:
+                self.case_argv_selected = None
             # Structural ownership is not proof that the owned substitution was
             # analyzed: assignment/body dedup may have removed its shallower
             # fallback. Once the budget is exhausted, ANY unexamined shell text
@@ -4231,7 +4509,7 @@ class _Walker:
         # S2-4: each heredoc body belongs to the segment whose ``<<`` opened it.
         # ``_split`` blanks the bodies but keeps the openers, in order, so the
         # bodies are dealt out to segments by counting the openers in each.
-        lexed = lex(command, keep_empty_case_terminators=self.case_arms)
+        lexed = lex(command, keep_empty_case_terminators=self.case_arms or self.case_argv)
         owned_bodies = [list(bodies) for bodies in lexed.bodies]
         if not lexed.open:
             for index, (text, _piped, _op) in enumerate(lexed.segments):
@@ -4260,14 +4538,17 @@ class _Walker:
                         for body, nested in zip(owned_bodies[index], lexed.nested_bodies[index])
                         if not nested
                     ]
-        if depth == 0:
-            # Bash startup files and imported functions can shadow builtins or
-            # mktemp before the first visible segment. PATH inspection cannot
-            # prove executable identity in such a shell.
-            self.fresh_scope = _fresh_errexit_scope(command) and not any(
+        if depth == 0 or self.case_argv:
+            # Startup files/imported functions can rewrite bindings or shadow
+            # builtins before a selected case starts. No new proof in that scope.
+            startup_code = any(
                 value and (key in ("BASH_ENV", "ENV") or key.startswith("BASH_FUNC_"))
                 for key, value in self.state.env.items()
             )
+            if depth == 0:
+                self.fresh_scope = _fresh_errexit_scope(command) and not startup_code
+            if self.case_argv and startup_code:
+                self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
         # R7-1/R8, structural: if the text ends inside a construct the ONE
         # shared scanner tracks (quote, ``$(``, ``${``, backtick, heredoc), its
@@ -4277,9 +4558,19 @@ class _Walker:
             self.result.opaque_reasons.append(
                 "command ends inside an unterminated quote, substitution or heredoc"
             )
-        if self.case_arms:
-            pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
+        if self.case_argv:
+            pieces, owned_bodies, complete = _literal_case_pieces(
+                command, pieces, owned_bodies, complete=not lexed.open
+            )
+        else:
+            complete = True
+            if self.case_arms:
+                pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
         self._walk_pieces(pieces, owned_bodies, depth)
+        if not complete:
+            # A same-shell eval can leave bindings unknown for its caller.
+            # Isolated shells restore the caller's proof state with its env.
+            self.case_argv_selected = None
 
     def _walk_pieces(
         self,
@@ -4322,7 +4613,17 @@ class _Walker:
             prior = definitions.get(at)
             opened = opened or (prior.nested if prior is not None else _may_nest(piece_text))
             nest_at.append(opened)
+        # #4646 R2-B1: a piece is in case-PATTERN position only right after
+        # a bare ``case … in`` header or an arm's ``;;`` while inside a case.
+        # Bash allows nothing but a pattern (or ``esac``) there, so a dynamic
+        # word in that position is never run. Anywhere else (``( true;
+        # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
+        pattern_position = _case_pattern_positions(pieces)
         for index, (text, _flag, op) in enumerate(pieces):
+            if op == _CASE_ARGV_PROOF:
+                if self.case_argv_selected is not None:
+                    self.case_argv_selected = True
+                continue
             if op == "case-arm":
                 # Patterns may expand substitutions, but their literal words
                 # are never commands (even when they name a defined function).
@@ -4408,12 +4709,24 @@ class _Walker:
             if isolated:
                 snap = self._save()
                 self._segment(
-                    text, depth, heredocs, stdin_piped=piped, pipeline=pipeline, feed=feed
+                    text,
+                    depth,
+                    heredocs,
+                    stdin_piped=piped,
+                    pipeline=pipeline,
+                    feed=feed,
+                    case_position=pattern_position[index],
                 )
                 self._restore(snap)
             else:
                 self._segment(
-                    text, depth, heredocs, stdin_piped=piped, pipeline=pipeline, feed=feed
+                    text,
+                    depth,
+                    heredocs,
+                    stdin_piped=piped,
+                    pipeline=pipeline,
+                    feed=feed,
+                    case_position=pattern_position[index],
                 )
             produced = heredocs + _herestring_texts(text)
             upstream_bodies = upstream_bodies + produced
@@ -4456,7 +4769,14 @@ class _Walker:
             return
         self.functions_version += 1
 
-    def _function_call(self, raw_words: list[_RawWord], words: list[Expanded], depth: int) -> bool:
+    def _function_call(
+        self,
+        raw_words: list[_RawWord],
+        words: list[Expanded],
+        depth: int,
+        *,
+        case_pattern: bool = False,
+    ) -> bool:
         """Walk a called function's body here; ``True`` when the segment WAS a call.
 
         Also notes ``export -f`` and walks every body for calls it cannot pin
@@ -4475,6 +4795,10 @@ class _Walker:
             self.functions_exported = True
         targets = self._alias_targets(head)
         if targets:
+            if self.case_argv:
+                # Alias expansion depends on how Bash read the containing list.
+                # The conservative function walk still ranks all candidates.
+                self.case_argv_selected = None
             # ``alias g=f; g`` (with ``expand_aliases``) runs ``f``: pinned,
             # not "any body" (review R4, PR #4188).
             self._call_names(targets, depth)
@@ -4482,7 +4806,7 @@ class _Walker:
         if name is not None and name in self.functions:
             self._call_candidates(name, depth)
             return True
-        self._opaque_function_call(raw_words, head, depth)
+        self._opaque_function_call(raw_words, head, depth, case_pattern=case_pattern)
         return False
 
     def _alias_targets(self, head: list[Expanded]) -> list[str]:
@@ -4558,6 +4882,8 @@ class _Walker:
         if len(bodies) == 1:
             self._call_function(bodies[0], depth)
             return
+        if self.case_argv:
+            self.case_argv_selected = None
         start = self._save()
         outcomes: list[_Snapshot] = []
         for number, definition in enumerate(bodies):
@@ -4627,7 +4953,12 @@ class _Walker:
                 self._call_candidates(name, depth)
 
     def _opaque_function_call(
-        self, raw_words: list[_RawWord], head: list[Expanded], depth: int
+        self,
+        raw_words: list[_RawWord],
+        head: list[Expanded],
+        depth: int,
+        *,
+        case_pattern: bool = False,
     ) -> None:
         """Walk every body when this segment could call one the walker can't name."""
         name = head[0].text if head and not head[0].opaque else ""
@@ -4659,8 +4990,12 @@ class _Walker:
             ),
             None,
         )
-        dynamic = command is not None and (
-            command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts)
+        # ``case_pattern`` (:func:`_case_pattern_head`): the "command word" is
+        # a case arm's pattern, which bash never runs.
+        dynamic = (
+            not case_pattern
+            and command is not None
+            and (command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts))
         )
         why: str | None = None
         if dynamic:
@@ -4672,6 +5007,12 @@ class _Walker:
         ):
             why = "a shell started after `export -f`"
         if why is not None:
+            if self.case_argv:
+                # Walking every known function isn't invocation proof.
+                # An eval with literal text is handled by its own nested walk.
+                if dynamic or name != "eval":
+                    self.case_argv_selected = None
+                return
             self._reach_functions(why, depth)
 
     def _reach_functions(self, why: str, depth: int) -> None:
@@ -4711,6 +5052,8 @@ class _Walker:
         res = self.result
         skip = {
             "result",
+            "case_argv_targets",  # write-only supplemental rank evidence
+            "case_initial_env",  # constant for a walk
             "functions",
             "call_stack",
             "function_calls",
@@ -4835,7 +5178,11 @@ class _Walker:
         stdin_piped: bool = False,
         pipeline: str = "",
         feed: _Feed | None = None,
+        case_position: bool = False,
     ) -> None:
+        # Both the POSITION (``_case_pattern_positions``) and the shape: read
+        # before ``_strip_grouping``, which drops the arm's bare ``)``.
+        case_pattern = case_position and _case_pattern_head(text)
         text = _strip_grouping(text)
         if not text:
             return
@@ -4846,6 +5193,20 @@ class _Walker:
             for var in _arith_assigned(body):
                 self._invalidate(var)
         raw_words, redirects = scan(text)
+        if self.case_argv and (
+            _CASE_ARGV_STATE_SYNTAX.search(_blank_quoted(text))
+            or any(
+                p.kind in ("pbare", "pdq")
+                and (
+                    _CASE_ARGV_STATE_SYNTAX.search(p.text) or _CASE_ARGV_SPECIAL_PARAM.match(p.text)
+                )
+                for w in raw_words
+                for p in w.parts
+            )
+        ):
+            # Branch selection does not model assignments through arrays,
+            # positional parameters, or arithmetic.
+            self.case_argv_selected = None
         # Arithmetic and parameter-assignment expansion can mutate bindings even
         # inside otherwise harmless words. We do not model their shell lvalues.
         # Bash's legacy $[...] form has the same assignment side effects as
@@ -4908,9 +5269,20 @@ class _Walker:
             if self.functions:
                 self._opaque_function_call(raw_words, words, depth)
             return
-        if self.functions is not None and self._function_call(raw_words, words, depth):
+        if self.functions is not None and self._function_call(
+            raw_words, words, depth, case_pattern=case_pattern
+        ):
             return
         name = os.path.basename(words[0].text)
+        if self.case_argv and (
+            name in _CASE_ARGV_UNMODELED
+            or (name in _DECLARE_WORDS and any(w.text.startswith("-") for w in words[1:]))
+            or (
+                name == "unset"
+                and any(w.text.startswith("-") and w.text not in ("-v", "--") for w in words[1:])
+            )
+        ):
+            self.case_argv_selected = None
         if name in _DECLARE_WORDS:
             # Declarations can install namerefs, integer attributes and aliases
             # for future assignments; ordinary assignment tracking cannot prove
@@ -5113,6 +5485,8 @@ class _Walker:
                     _masked_credential_text(w, self.state.credential_paths) for w in args
                 )
             if credential or any(w.opaque for w in args):
+                if self.case_argv:
+                    self.case_argv_selected = None
                 # R9-1: an opaque word's text omits its substitution; the
                 # substitution's own text (a heredoc'd script) is what eval runs.
                 haystack = " ".join([inner, *(b for w in args for b in w.substitutions)])
@@ -5140,12 +5514,43 @@ class _Walker:
         if name in DELETE_PROGRAMS:
             flags_with_value = _SHRED_VALUE_FLAGS if name == "shred" else _RM_VALUE_FLAGS
             operands, _flags = _operands(args, flags_with_value)
+            # rm/grm have no flags that consume an argv value. A dropped word
+            # here therefore signals a missing intended operand, not a flag
+            # value. Keep bare rm and optional words beside real operands (also
+            # those supplied by xargs) on the ordinary argv/target path.
+            if (
+                name in ("rm", "grm")
+                and self.case_argv_selected is not None
+                and not (self.case_argv and self.reaching_functions)
+                and not operands
+                and not stdin_fed
+                and any(w.vanished for w in args)
+            ):
+                self.result.vanished_delete_operands = True
             if stdin_fed and not self._add_found_stdin(
                 name, feed, unpeeled, operands, _flags, redirects
             ):
                 self._add_stdin(name)
+            record_case_targets = (
+                self.case_argv_selected is True
+                and name in ("rm", "grm")
+                and not stdin_fed
+                and not self.reaching_functions
+            )
             for w in operands:
+                before = len(self.result.targets)
                 self._add(w, "delete", name)
+                if name in ("rm", "grm") and (
+                    _has_short(_flags, "r") or _has_short(_flags, "R") or "--recursive" in _flags
+                ):
+                    for target in self.result.targets[before:]:
+                        target.recursive_delete = True
+                if record_case_targets and w.text:
+                    for target in self.result.targets[before:]:
+                        # Recording can mark a literal spelling opaque (e.g. a
+                        # link created earlier in the command) without clearing raw_path.
+                        if target.raw_path is not None and not (target.opaque or target.unpinned):
+                            self.case_argv_targets.append(target)
             return
         if name == "find":
             self._find(args)
@@ -5531,6 +5936,11 @@ class _Walker:
         the inline-functions pass hides the registered ones while it walks.
         """
         visible = self.functions
+        proof = self.case_argv_selected
+        if self.case_argv and (self.state.env != self.case_initial_env or self.functions_exported):
+            # No export-lifetime model in this projection. A child of a shell
+            # with changed bindings can still contribute ordinary rank evidence.
+            self.case_argv_selected = None
         if visible is not None and not self.functions_exported:
             self.functions = {}
         try:
@@ -5539,6 +5949,7 @@ class _Walker:
             )
         finally:
             self.functions = visible
+            self.case_argv_selected = proof
 
     def _shell_body(
         self,
@@ -6178,9 +6589,10 @@ class _Walker:
             return pairs
         iterations = self._iterations(link) if loop_refs else None
         if iterations is None or not pointee_refs <= loop_refs:
-            path, _ = _absolute(link.text, self.state.cwd)
-            if path is not None:
-                self.linked.add(os.path.dirname(path.rstrip("/")) or "/")
+            if not link.opaque and OPAQUE_MARK not in link.text:
+                path, _ = _absolute(link.text, self.state.cwd)
+                if path is not None:
+                    self.linked.add(os.path.dirname(path.rstrip("/")) or "/")
             return pairs
         pairs.extend((_fan_out(link, v), _fan_out(pointee, v)) for _roots, v in iterations)
         return pairs
@@ -6194,6 +6606,11 @@ class _Walker:
         flags: list[str],
     ) -> None:
         """One ``ln -s`` link (one loop iteration's, see :meth:`_loop_links`)."""
+        # An opaque destination is already tracked via ``_note_opaque_link``
+        # (``opaque_linked``); never pass symbolic ``OPAQUE_MARK`` text into
+        # filesystem lookups or ``self.linked``/``self.named``.
+        if link.opaque or OPAQUE_MARK in link.text:
+            return
         path, _ = _absolute(link.text, self.state.cwd)
         if path is not None:
             self.linked.add(path.rstrip("/"))
@@ -6397,20 +6814,95 @@ class _Walker:
         ranks HIGH on its own.
         """
         st = self.state
-        operands = _plain_operands(args, _LN_FLAGS)
-        dest = _cluster_value(args, "t", "--target-directory")
+        operands, dest, additive, no_target_dir = _parse_ln_args(args)
         if dest:
-            sources, link = operands, dest[0].text
+            sources = operands
+            link_word = next(
+                (d for d in reversed(dest) if d.opaque or OPAQUE_MARK in d.text), dest[-1]
+            )
         elif len(operands) >= 2:
-            sources, link = operands[:-1], operands[-1].text
+            sources, link_word = operands[:-1], operands[-1]
         else:
-            sources, link = operands, "."
-        link_abs, _ = _absolute(link, st.cwd)
+            sources, link_word = operands, Expanded(text=".")
+            if len(operands) == 1 and not additive:
+                base_name = os.path.basename(operands[0].text.rstrip("/")) or "."
+                if OPAQUE_MARK in base_name:
+                    self._add(
+                        Expanded(text=base_name, empty=operands[0].empty, opaque=True),
+                        "overwrite",
+                        "ln",
+                    )
+        if link_word.opaque or OPAQUE_MARK in link_word.text:
+            # Never pass symbolic ``OPAQUE_MARK`` text to filesystem lookups or
+            # emit a literal ``Target`` with embedded NUL. Preserve absolute
+            # pointees, NUL-free lexical cancellations (under both link-name and
+            # existing-directory destination interpretations), and an opaque
+            # ``_target`` for remaining symbolic/climbing paths; any argv not
+            # positively known additive ranks as an overwrite.
+            if not additive:
+                self._add(link_word, "overwrite", "ln")
+            link_text = _masked_credential_text(link_word, st.credential_paths)
+            link_lex = _joined(link_text, st.cwd)
+            for w in sources:
+                if not w.text or w.opaque or OPAQUE_MARK in w.text:
+                    continue
+                if w.text.startswith("/"):
+                    self.result.touched.append(
+                        Target(path=os.path.normpath(w.text), op="touch", program="ln")
+                    )
+                    continue
+                if link_lex is None:
+                    continue
+                bases = [link_lex] if dest else [os.path.dirname(link_lex)]
+                if not dest and not no_target_dir:
+                    bases.append(link_lex)
+                seen_norms: set[str] = set()
+                need_opaque = ".." in w.text.split("/")
+                sym_raw: str | None = None
+                for base_lex in bases:
+                    raw = os.path.join(base_lex, w.text)
+                    norm = os.path.normpath(raw)
+                    if OPAQUE_MARK not in norm:
+                        if norm not in seen_norms:
+                            seen_norms.add(norm)
+                            self.result.touched.append(Target(path=norm, op="touch", program="ln"))
+                    else:
+                        need_opaque = True
+                        if sym_raw is None:
+                            sym_raw = raw
+                if OPAQUE_MARK in link_lex and ".." in w.text.split("/"):
+                    parts = os.path.normpath(w.text).split("/")
+                    idx = next((k for k, p in enumerate(parts) if p != ".."), len(parts))
+                    if idx > 0:
+                        # An opaque component can hold multiple segments (e.g.
+                        # ``p="a/b"``), so a leading ``..`` climb can exit
+                        # ``prefix`` at any height ``0..min(idx, depth)`` —
+                        # including a pure ``../..`` climb with empty tail.
+                        prefix = link_lex[: link_lex.index(OPAQUE_MARK)]
+                        prefix = prefix[: prefix.rfind("/") + 1] if "/" in prefix else ""
+                        if prefix:
+                            for up in range(min(idx, prefix.count("/")) + 1):
+                                cand = os.path.normpath(
+                                    os.path.join(prefix, *([".."] * up), *parts[idx:])
+                                )
+                                if OPAQUE_MARK not in cand and cand not in seen_norms:
+                                    seen_norms.add(cand)
+                                    self.result.touched.append(
+                                        Target(path=cand, op="touch", program="ln")
+                                    )
+                if need_opaque:
+                    sym = sym_raw if sym_raw is not None else os.path.join(link_lex, w.text)
+                    opaque_word = Expanded(
+                        text=sym, opaque=True, opaque_contained=False, empty=link_word.empty
+                    )
+                    self.result.touched.append(_target(opaque_word, "touch", "ln", st))
+            return
+        link_abs, _ = _absolute(link_word.text, st.cwd)
         if link_abs is None:
             return
         base = link_abs if (dest or os.path.isdir(link_abs)) else os.path.dirname(link_abs)
         for w in sources:
-            if not w.text or w.opaque:
+            if not w.text or w.opaque or OPAQUE_MARK in w.text:
                 continue
             raw = w.text if w.text.startswith("/") else os.path.join(base, w.text)
             self.result.touched.append(Target(path=os.path.normpath(raw), op="touch", program="ln"))
@@ -6523,6 +7015,21 @@ class _Walker:
         # argv, so without the slice a wrapper (``env python3 -c …``) hides
         # the ``-c`` and the write earns lineage credit (review m1).
         unproven_code = not read_only_code and _python_inline_code(name, args[prefix:])
+        if unproven_code:
+            from local_operator.guardrails.removals import CANDIDATES, python_removals
+
+            if CANDIDATES.get() is not None:
+                rest = args[prefix + 1 :]
+                while rest and not rest[0].opaque and rest[0].text in _PY_SAFE_FLAGS:
+                    rest = rest[1:]
+                if (
+                    len(rest) >= 2
+                    and rest[0].text == "-c"
+                    and not (
+                        rest[0].opaque or rest[1].opaque or rest[1].pattern or rest[1].substitutions
+                    )
+                ):
+                    self.result.python_removals.extend(python_removals(rest[1].text, st.cwd))
         self.programs_run += 1
         outputs = _output_word_ids(args)
         words = [w for w in args if id(w) not in exempt]
@@ -6681,7 +7188,9 @@ class _Walker:
         base = self.state.cwd
         if cwd_override is not None:
             base = self._literal_dir(cwd_override)
-            if base is None:
+            if base is None and not (
+                len(args) >= 2 and args[0].text == "worktree" and args[1].text in ("add", "remove")
+            ):
                 return
         if args[0].text == "clone":
             operands, _ = _operands(args[1:], _GIT_CLONE_VALUE_FLAGS)
@@ -6706,9 +7215,19 @@ class _Walker:
             return
         sub = args[1].text
         if sub == "add":
-            operands, _ = _operands(args[2:], _GIT_WORKTREE_ADD_VALUE_FLAGS)
+            operands, forced = _parse_git_worktree_add_args(args[2:])
             if operands:
-                self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                if base is not None:
+                    self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                if forced and (base is None or operands[0].opaque):
+                    saved = self.state.cwd
+                    self.state.cwd = base
+                    try:
+                        self._add(operands[0], "overwrite", "git worktree add")
+                    finally:
+                        self.state.cwd = saved
+                    if base is None and cwd_override is not None:
+                        self._add(cwd_override, "overwrite", "git worktree add")
         elif sub == "remove":
             operands, flags = _operands(args[2:])
             # git's parse-options accepts any unique prefix of a long option,
@@ -6725,6 +7244,7 @@ class _Walker:
                     self._add(w, "delete", "git worktree remove")
                     for target in self.result.targets[before:]:
                         target.worktree_remove = True
+                        target.worktree_cwd = base
                         target.forced = forced
                         target.force_count = sum(
                             1 if _is_force_abbrev(f) else f[1:].count("f")
@@ -6738,17 +7258,15 @@ class _Walker:
     def _add(self, exp: Expanded, op: str, program: str, *, selected: bool = False) -> None:
         if exp.vanished and not exp.empty:
             return
-        pinned = self._for_glob_words(exp) if op in ("overwrite", "append") else None
+        pinned = (
+            self._for_glob_words(exp) if op in ("delete", "move", "overwrite", "append") else None
+        )
         if pinned is not None:
-            # ``$f`` from ``for f in <glob>``: one target per list word, each
-            # the glob (or literal) bash iterates — never the opaque cwd.
-            # WRITES ONLY (in-place edits and redirections here; a copy's
-            # overwritten destination is folded the same way in
-            # ``_add_overwrite_dest``):
-            # a delete/move keeps the opaque reading, because a glob DELETE
-            # ranks by rules that are looser than the opaque judge for some
-            # shapes (``rm -rf .worktrees/*`` ranks LOW today, foreign trees
-            # included), and this fix must not widen what a loop may remove.
+            # ``$f`` (or ``$f/<clean-suffix>``) from ``for f in <glob>``: one
+            # target per list word, each the glob (or literal) bash iterates —
+            # never collapsing onto an opaque cwd/$HOME. Downstream ranking
+            # still checks CRITICAL globs, _reached_worktrees and cache rules
+            # on every expanded target.
             for word in pinned:
                 self._add(word, op, program, selected=selected)
             return
@@ -7023,6 +7541,8 @@ class _Walker:
         words are literal and ``link`` itself becomes the link: not ``-t``, and
         not an existing directory unless ``-n``/``-T`` (otherwise the link is
         made INSIDE it). Anything else stays unknown, which ranks HIGH."""
+        if link.opaque or OPAQUE_MARK in link.text:
+            return
         path, _ = _absolute(link.text, self.state.cwd)
         if path is None:
             return
@@ -7094,16 +7614,31 @@ class _Walker:
             self._set_link(key, pointee)
 
     def _for_glob_words(self, exp: Expanded) -> list[Expanded] | None:
-        """The list words a whole-word ``$VAR`` bound by a glob ``for`` stands for.
+        """The list words a ``$VAR`` (or ``$VAR/<clean-suffix>``) bound by a
+        glob ``for`` stands for.
 
-        Only when the word is EXACTLY that one value (``$f``, ``"$f"``,
-        ``${f}``): a prefix, suffix or second expansion leaves it opaque, the
-        fail-closed reading it had before.
+        Accepts either the exact binding (``$f``, ``"$f"``, ``${f}``) or the
+        binding followed by a clean literal subpath starting with ``/`` (no
+        ``..`` and no opaque/temp/credential markers, e.g. ``"$wt/target"``).
+        Any prefix, traversal or second expansion stays opaque (fail closed).
         """
         text = exp.text
-        if not text.startswith(FOR_GLOB_MARK) or not text.endswith(OPAQUE_MARK):
+        if not text.startswith(FOR_GLOB_MARK):
             return None
-        key = text[len(FOR_GLOB_MARK) : -len(OPAQUE_MARK)]
+        end = text.find(OPAQUE_MARK, len(FOR_GLOB_MARK))
+        if end == -1:
+            return None
+        key = text[len(FOR_GLOB_MARK) : end]
+        suffix = text[end + len(OPAQUE_MARK) :]
+        if suffix:
+            if (
+                not suffix.startswith("/")
+                or ".." in suffix.split("/")
+                or OPAQUE_MARK in suffix
+                or TEMP_MARK in suffix
+                or CREDENTIAL_MARK in suffix
+            ):
+                return None
         binding = self.for_globs.get(key)
         if binding is None or exp.substitutions or exp.empty or exp.temp:
             return None
@@ -7115,7 +7650,16 @@ class _Walker:
             # unknowable one, cwd ``None``) in the body; the pin would name
             # the wrong file. The opaque reading is the fail-closed one.
             return None
-        return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        if not suffix:
+            return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        return [
+            Expanded(
+                text=t.rstrip("/") + suffix,
+                pattern=(p.rstrip("/") + suffix) if p is not None else None,
+                opaque_contained=False,
+            )
+            for t, p in entries
+        ]
 
     def _iterations(self, exp: Expanded) -> list[tuple[tuple[str, ...], dict[str, str]]] | None:
         """``(loop vars, {ref name: value})`` for every iteration after the first.
@@ -7562,29 +8106,259 @@ _GH_BODY_FILE_COMMANDS = frozenset(
     }
 )
 _GH_BODY_FILE_FLAGS = ("-F", "--body-file", "--notes-file")
+_GH_PROSE_COMMANDS = frozenset(
+    {
+        ("pr", "comment"),
+        ("pr", "create"),
+        ("pr", "edit"),
+        ("issue", "comment"),
+        ("issue", "create"),
+        ("issue", "edit"),
+    }
+)
+_GLAB_PROSE_COMMANDS = frozenset(
+    {
+        ("mr", "note"),
+        ("mr", "create"),
+        ("mr", "update"),
+        ("issue", "note"),
+        ("issue", "create"),
+        ("issue", "update"),
+    }
+)
+_GIT_PROSE_SUBCOMMANDS = frozenset({"commit", "tag", "notes"})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+)
+_GIT_PROSE_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-C",
+        "--reuse-message",
+        "-c",
+        "--reedit-message",
+        "-t",
+        "--template",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--ref",
+        "-o",
+        "--output",
+    }
+)
+_GIT_PROSE_BOOL_SHORT: dict[str, str] = {
+    "commit": "asnvqeoi",
+    "tag": "asvf",
+    "notes": "f",
+}
+_GH_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--body-file",
+        "--notes-file",
+        "-R",
+        "--repo",
+        "-B",
+        "--base",
+        "-H",
+        "--head",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+    }
+)
+_GLAB_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-R",
+        "--repo",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-b",
+        "--target-branch",
+        "-s",
+        "--source-branch",
+        "--milestone",
+        "--reviewer",
+        "--template",
+    }
+)
+
+
+def _prose_flag_word_ids(
+    args: list[Expanded],
+    short_flags: tuple[str, ...],
+    long_flags: tuple[str, ...],
+    *,
+    skip_value_flags: frozenset[str] = frozenset(),
+    bool_short_chars: str = "",
+) -> set[int]:
+    """Collect word ids for prose-only flag values (both ``-m val``, combined
+    short flags like ``-am val`` when preceding letters are known boolean
+    switches, and glued ``-mval`` / ``--message=val``).
+
+    Skips value tokens of preceding value-taking flags (such as ``-F`` /
+    ``--file`` / ``-C``) so ``git commit -F -m <file>`` or ``gh pr comment 42
+    -F -b <file>`` never exempts ``<file>``. Never exempts file flags.
+    """
+    short_chars = {sf[1:] for sf in short_flags if len(sf) == 2 and sf.startswith("-")}
+    skip_short_chars = {sf[1:] for sf in skip_value_flags if len(sf) == 2 and sf.startswith("-")}
+    out: set[int] = set()
+    i = 0
+    while i < len(args):
+        text = args[i].text
+        if text == "--":
+            break
+        if text in skip_value_flags:
+            i += 2
+            continue
+        if text in short_flags or text in long_flags:
+            if i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if any(text.startswith(f"{lf}=") for lf in long_flags):
+            out.add(id(args[i]))
+            i += 1
+            continue
+        if text.startswith("-") and not text.startswith("--") and len(text) > 2:
+            # Combined short options: walk known boolean switches until we hit a
+            # prose short flag (taking the remainder or next arg) or a
+            # non-prose value flag (consuming the remainder or next arg).
+            consumed_next = False
+            for idx, ch in enumerate(text[1:]):
+                if ch in short_chars:
+                    if idx + 1 == len(text) - 1:
+                        if i + 1 < len(args):
+                            out.add(id(args[i + 1]))
+                        consumed_next = True
+                    else:
+                        out.add(id(args[i]))
+                    break
+                if ch in skip_short_chars:
+                    if idx + 1 == len(text) - 1:
+                        consumed_next = True
+                    break
+                if ch not in bool_short_chars:
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        i += 1
+    return out
+
+
+def _git_subcommand_with_index(args: list[Expanded]) -> tuple[str | None, int]:
+    """Return ``(subcommand, index)`` skipping leading global git options."""
+    i = 0
+    while i < len(args):
+        t = args[i].text
+        if t == "--":
+            return None, i
+        if t in _GIT_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return t, i
+    return None, len(args)
 
 
 def _read_inputs(name: str, args: list[Expanded]) -> set[int]:
-    """Ids of words a non-read-only program provably only READS.
+    """Ids of words a non-read-only program provably only READS or treats as
+    pure prose (never filesystem mutations).
 
-    The backstop skips them, exactly like the identified sources of a fully
-    modelled copy. Deliberately narrow: today only ``gh``'s body/notes file;
-    every other word of the call (``--repo``, a positional path) still meets
-    the backstop, and a glued ``--body-file=<p>`` is a read too.
+    The backstop skips them so mentioning a path inside a commit message, PR
+    comment/body/title or MR note/description does not trigger a false-positive
+    path touch. File flags (``-F``/``--file``/``--body-file``) are NEVER treated
+    as prose; ``gh``'s documented body/notes file reads keep their narrow
+    read-input exemption.
     """
+    if name == "git":
+        sub, sub_idx = _git_subcommand_with_index(args)
+        if sub in _GIT_PROSE_SUBCOMMANDS:
+            return _prose_flag_word_ids(
+                args[sub_idx + 1 :],
+                ("-m",),
+                ("--message",),
+                skip_value_flags=_GIT_PROSE_OTHER_VALUE_FLAGS,
+                bool_short_chars=_GIT_PROSE_BOOL_SHORT.get(sub, ""),
+            )
+        return set()
+    if name == "glab":
+        positional = [w.text for w in args if not w.text.startswith("-")][:2]
+        if tuple(positional) in _GLAB_PROSE_COMMANDS:
+            return _prose_flag_word_ids(
+                args,
+                ("-m", "-d", "-t"),
+                ("--message", "--description", "--title"),
+                skip_value_flags=_GLAB_OTHER_VALUE_FLAGS,
+            )
+        return set()
     if name != "gh":
         return set()
     positional = [w.text for w in args if not w.text.startswith("-")][:2]
-    if tuple(positional) not in _GH_BODY_FILE_COMMANDS:
-        return set()
     out: set[int] = set()
-    for i, w in enumerate(args):
-        if w.text in _GH_BODY_FILE_FLAGS and i + 1 < len(args):
-            out.add(id(args[i + 1]))
-        elif w.text.startswith(("--body-file=", "--notes-file=")):
-            out.add(id(w))
-        elif w.text.startswith("-F") and len(w.text) > 2 and not w.text.startswith("--"):
-            out.add(id(w))
+    body_file_ok = tuple(positional) in _GH_BODY_FILE_COMMANDS
+    prose_ok = tuple(positional) in _GH_PROSE_COMMANDS
+    if not body_file_ok and not prose_ok:
+        return out
+    # Single left-to-right pass so a value token for ``-F`` (e.g. ``-F -b file``)
+    # is never misread as ``-b`` (and vice versa for ``-b -F file``).
+    i = 0
+    while i < len(args):
+        w = args[i]
+        text = w.text
+        if text == "--":
+            break
+        if text in _GH_BODY_FILE_FLAGS:
+            if body_file_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body-file=", "--notes-file=")) or (
+            text.startswith("-F") and len(text) > 2 and not text.startswith("--")
+        ):
+            if body_file_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in ("-b", "-t", "--body", "--title"):
+            if prose_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body=", "--title=")) or (
+            (text.startswith("-b") or text.startswith("-t"))
+            and len(text) > 2
+            and not text.startswith("--")
+        ):
+            if prose_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in _GH_OTHER_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
     return out
 
 
@@ -8067,6 +8841,115 @@ _LN_FLAGS = _Flags(
     ),
     _LN_VALUE_FLAGS,
 )
+_LN_ADDITIVE_SHORTS = frozenset("snhvTLPr")
+_LN_ADDITIVE_LONGS = frozenset(
+    {
+        "--symbolic",
+        "--no-dereference",
+        "--verbose",
+        "--relative",
+        "--logical",
+        "--physical",
+        "--no-target-directory",
+    }
+)
+
+
+def _slice_expanded(w: Expanded, offset: int) -> Expanded:
+    """Slice ``w.text[offset:]``, shifting contained ``refs`` spans by ``-offset``."""
+    val = w.text[offset:]
+    refs = [
+        (name, ts - offset, te - offset, ps, pe, quoted)
+        for name, ts, te, ps, pe, quoted in w.refs
+        if ts >= offset
+    ]
+    return Expanded(
+        text=val,
+        empty=list(w.empty),
+        opaque=w.opaque or OPAQUE_MARK in val,
+        opaque_contained=w.opaque_contained,
+        refs=refs,
+    )
+
+
+def _parse_ln_args(
+    args: list[Expanded],
+) -> tuple[list[Expanded], list[Expanded], bool, bool]:
+    """Parse ``ln``/``gln`` argv without dropping opaque option clusters.
+
+    ``additive`` stays ``True`` only when every pre-``--`` option is positively
+    known non-overwriting (never ``-f``/``-F``/``-b``/``-i``/``-S``, GNU long
+    abbreviations, unrecognized options, or bare opaque flag tokens).
+    """
+    operands: list[Expanded] = []
+    target_dirs: list[Expanded] = []
+    additive = True
+    no_target_dir = ended = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        t = w.text
+        i += 1
+        if ended:
+            if not w.vanished:
+                operands.append(w)
+            continue
+        if t == "--":
+            ended = True
+            continue
+        if t.startswith("--"):
+            key, eq, _val = t.partition("=")
+            if _long_prefixes(key, ("--target-directory",)):
+                if eq:
+                    target_dirs.append(_slice_expanded(w, len(key) + 1))
+                elif i < len(args):
+                    target_dirs.append(args[i])
+                    i += 1
+                else:
+                    additive = False
+                additive = additive and key == "--target-directory"
+            elif len(key) >= 4 and "--suffix".startswith(key):
+                if not eq and i < len(args):
+                    i += 1
+                additive = False
+            elif key in _LN_ADDITIVE_LONGS and not eq and not w.opaque:
+                no_target_dir = no_target_dir or key == "--no-target-directory"
+            else:
+                additive = False
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for j, c in enumerate(t[1:]):
+                if c == "t":
+                    rest = t[j + 2 :]
+                    if rest:
+                        target_dirs.append(_slice_expanded(w, j + 2))
+                    elif i < len(args):
+                        target_dirs.append(args[i])
+                        i += 1
+                    else:
+                        additive = False
+                    break
+                if c == "S":
+                    if j + 2 == len(t) and i < len(args):
+                        i += 1
+                    additive = False
+                    break
+                if c in _LN_ADDITIVE_SHORTS:
+                    no_target_dir = no_target_dir or c == "T"
+                    continue
+                additive = False
+                if c == OPAQUE_MARK:
+                    break
+            continue
+        if t.startswith(OPAQUE_MARK) and "/" not in t:
+            additive = False
+        if not w.vanished:
+            operands.append(w)
+    if len(target_dirs) > 1:
+        additive = False
+    return operands, target_dirs, additive, no_target_dir
+
+
 _RSYNC_FLAGS = _Flags(
     "avzrlptgoDhPnucqHAXWSxRbmiOJ8",
     frozenset(
@@ -8300,9 +9183,11 @@ def _flag_value(args: list[Expanded], short: str, long: str) -> list[Expanded]:
         if (t == long or (short and t == short)) and k + 1 < len(args):
             out.append(args[k + 1])
         elif t.startswith(long + "="):
-            out.append(Expanded(text=t.split("=", 1)[1], empty=w.empty))
+            val = t.split("=", 1)[1]
+            out.append(Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val))
         elif short and t.startswith(short) and len(t) > len(short) and not t.startswith("--"):
-            out.append(Expanded(text=t[len(short) :], empty=w.empty))
+            val = t[len(short) :]
+            out.append(Expanded(text=val, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in val))
     return out
 
 
@@ -8568,11 +9453,17 @@ def _write_surface(
     if name in ("cp", "gcp"):
         return _copy_dest(args, _CP_FLAGS), _flags_known(args, _CP_FLAGS)
     if name in ("ln", "gln"):
-        operands = _plain_operands(args, _LN_FLAGS)
-        dest = _cluster_value(args, "t", "--target-directory")
+        operands, dest, _additive, _no_target_dir = _parse_ln_args(args)
         if not dest and len(operands) == 1:
             # ``ln -s TARGET`` links into the cwd under the target's basename.
-            dest = [Expanded(text=os.path.basename(operands[0].text.rstrip("/")) or ".")]
+            base_name = os.path.basename(operands[0].text.rstrip("/")) or "."
+            dest = [
+                Expanded(
+                    text=base_name,
+                    empty=operands[0].empty,
+                    opaque=OPAQUE_MARK in base_name,
+                )
+            ]
         elif not dest:
             dest = operands[-1:] if len(operands) >= 2 else []
         return dest, _flags_known(args, _LN_FLAGS)
@@ -8660,7 +9551,7 @@ def _cluster_value(args: list[Expanded], letter: str, long: str) -> list[Expande
             continue
         rest = t[1:].split(letter, 1)[1]
         if rest:
-            out.append(Expanded(text=rest, empty=w.empty))
+            out.append(Expanded(text=rest, empty=w.empty, opaque=w.opaque or OPAQUE_MARK in rest))
         elif k + 1 < len(args):
             out.append(args[k + 1])
     return out
@@ -8822,6 +9713,7 @@ _EVIDENCE_NAMES = (
     "asks.jsonl",
     "subagent-roster*",
     "created.sqlite",
+    "removed.sqlite",
     "lineage.jsonl",
 )
 
@@ -8899,6 +9791,25 @@ def resolve_command(
         # evidence) rather than letting a newly seen arm lower the rank.
         arms = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=True)
         _union_ranked(result, arms, rank_creations=True)
+        # Only the selected-arm walk may set the argv fact. If it finds a
+        # concrete rm operand the rank walks missed, rank that path too: an
+        # unrelated arm's empty assignment must not hide a protected target.
+        # The old facts remain a subset. No opaque/write guesses, creation
+        # candidates or cleanup authority come from this supplemental walk.
+        argv = _walk_once(
+            command,
+            cwd=cwd,
+            env=env,
+            home=home,
+            model=_CwdModel(),
+            inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
+            case_arms=False,
+            case_argv=True,
+        )
+        result.vanished_delete_operands = argv.resolution.vanished_delete_operands
+        for target in argv.case_argv_targets:
+            if target not in result.targets:
+                result.targets.append(target)
     return result
 
 
@@ -8915,9 +9826,9 @@ def _walk_ranked(
         _union_ranked(result.resolution, base.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
         # Shell functions (see "Shell functions" above): bodies are walked
-        # where they are CALLED in a separate pass whose ranked facts are
-        # UNIONED in, so this pass can only raise what main ranked (PR #4147
-        # Q5: walking bodies inside the main pass dropped CRITICAL to LOW).
+        # where they are CALLED in a separate pass. Union its path and opaque
+        # rank facts so it cannot erase main's evidence (PR #4147 Q5: walking
+        # bodies inside the main pass dropped CRITICAL to LOW).
         called = _walk_once(
             command,
             cwd=cwd,
@@ -8928,6 +9839,11 @@ def _walk_ranked(
             case_arms=case_arms,
         )
         _union_ranked(result.resolution, called.resolution, rank_creations=case_arms)
+        # The legacy walk can see later segments of an uncalled definition as
+        # commands or miss assignments made by a call. Let the function-aware
+        # walk decide this fact for the whole command, including outside bodies.
+        # A real target from another invocation cannot clear a vanished operand.
+        result.resolution.vanished_delete_operands = called.resolution.vanished_delete_operands
     return result.resolution
 
 
@@ -8935,6 +9851,7 @@ def _walk_ranked(
 class _Pass:
     resolution: Resolution
     engaged: bool
+    case_argv_targets: list[Target] = field(default_factory=list)
 
 
 def _walk_once(
@@ -8946,8 +9863,11 @@ def _walk_once(
     model: _CwdModel,
     inline_functions: bool = False,
     case_arms: bool = False,
+    case_argv: bool = False,
 ) -> _Pass:
-    walker = _Walker(env, cwd, home, inline_functions=inline_functions, case_arms=case_arms)
+    walker = _Walker(
+        env, cwd, home, inline_functions=inline_functions, case_arms=case_arms, case_argv=case_argv
+    )
     # Raw text, not parsed words, so a nested ``bash -c``/``zsh -c`` string
     # counts too. Deliberately one-way: ``shopt -u globstar`` is ignored
     # because a wider walk only errs safe (review round 9, NIT-1).
@@ -8962,11 +9882,11 @@ def _walk_once(
         walker.result.opaque_reasons.append(f"resolver error: {type(exc).__name__}")
     finally:
         _CWD_MODEL.reset(token)
-    return _Pass(walker.result, model.engaged)
+    return _Pass(walker.result, model.engaged, walker.case_argv_targets)
 
 
 def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool = False) -> None:
-    """Union rank facts without appending any provenance candidates."""
+    """Union path/opaque rank facts, not provenance or the invocation's argv fact."""
     if rank_creations:
         # Concrete supplementary creations can write protected evidence, but
         # only the primary walk is allowed to nominate ledger candidates.
@@ -8985,6 +9905,7 @@ def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool =
     for mine_s, theirs_s in (
         (into.blind, extra.blind),
         (into.opaque_reasons, extra.opaque_reasons),
+        (into.python_removals, extra.python_removals),
     ):
         for reason in theirs_s:
             if reason not in mine_s:

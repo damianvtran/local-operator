@@ -126,7 +126,7 @@ import re
 import time
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -148,6 +148,7 @@ from local_operator.harness.intent import (
     ACTIVITY_RESPONDING,
     ACTIVITY_THINKING,
     batch_activity,
+    delegated_input_from,
     tool_activity,
 )
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY, effort_fallback_clause
@@ -155,6 +156,8 @@ from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
     AgentTool,
+    AudioContent,
+    DocumentContent,
     ImageContent,
     Message,
     MessageEndEvent,
@@ -482,7 +485,7 @@ class MemberModelResolution:
     #: resolved spec. ``auto`` means "the model's own default" (which is NOT the
     #: same as unset: unset falls through to the tier's map effort instead).
     effort: str | None
-    effort_source: Literal["team", "tier", "model_default"]
+    effort_source: Literal["team", "tier", "role_suggestion", "model_default"]
     unavailable: str = ""
     #: Whether ``unavailable`` is the ORDINARY case -- a tier nothing is
     #: configured at -- rather than a malformed or unreadable value. The lenient
@@ -509,6 +512,13 @@ class MemberModelResolution:
     #: The launch receipt shows it (``[selection: ...]``): a refusal the operator
     #: cannot see reads as the edit having taken effect.
     held_back: tuple[str, ...] = ()
+    #: A structurally authorized candidate and its own depth. The fields above
+    #: are the intact fallback until the candidate passes exact eligibility.
+    suggestion: str | None = None
+    suggestion_effort: str | None = None
+    suggestion_status: str = ""
+    suggestion_spec: ModelSpec | None = None
+    skipped_suggestion: str = ""
 
     @property
     def decided_by_team(self) -> bool:
@@ -517,6 +527,86 @@ class MemberModelResolution:
         What ``model_selection_source`` reports as ``team``.
         """
         return self.tier_source == "team" or self.effort_source == "team"
+
+
+def _suggestion_selection_note(status: str, skipped: str, *, retained: str = "") -> str:
+    # Never forward provider/free-form validation error text into the receipt.
+    # Use a closed reason plus a bounded, credential-scrubbed selector.
+    from local_operator.model.suggestion import role_suggestion_label
+
+    if status == "provider_ceiling":
+        detail = "re-attach via /team to use this provider"
+        if retained:
+            detail = f"still using {role_suggestion_label(retained)}; {detail}"
+    elif status == "local_attach_required":
+        detail = "re-attach via /team to use this preference"
+    else:
+        detail = {
+            "local_not_configured": "the local endpoint isn't configured",
+            "model_unknown": "this provider doesn't offer the model here",
+            "provider_unusable": "the provider isn't usable here",
+            "invalid_selector": "the stored model selector is invalid",
+        }.get(status, "the model couldn't be validated here")
+    return f"skipped role suggestion {role_suggestion_label(skipped)} — {detail}"
+
+
+def qualify_member_suggestion(resolution: MemberModelResolution) -> MemberModelResolution:
+    """Try the authorized candidate, preserving the entire old path on a refusal.
+
+    Called after registry-resolution error handling, so a selector race or an
+    unexpected validator error cannot masquerade as an unavailable suggestion.
+    Tool callers prepare the exact selector off-loop; read projections run on a
+    worker already. This is also why a speculative suggestion never needs to be
+    validated if an explicit choice won.
+    """
+    if resolution.suggestion is None:
+        return resolution
+    from local_operator.mobile.peer_model import validate_subagent_selection
+    from local_operator.model.configure import ModelSelectionRefused
+
+    provider, _, model_id = resolution.suggestion.partition("/")
+    try:
+        spec = validate_subagent_selection(provider, model_id, suggestion=True)
+    except ModelSelectionRefused as refusal:
+        notes = resolution.held_back
+        if resolution.skipped_suggestion:
+            notes += (
+                _suggestion_selection_note("provider_ceiling", resolution.skipped_suggestion),
+            )
+        return replace(
+            resolution,
+            suggestion_status=refusal.code,
+            held_back=(*notes, _suggestion_selection_note(refusal.code, resolution.suggestion)),
+        )
+    notes = resolution.held_back
+    if resolution.skipped_suggestion:
+        notes += (
+            _suggestion_selection_note(
+                "provider_ceiling", resolution.skipped_suggestion, retained=resolution.suggestion
+            ),
+        )
+    return replace(
+        resolution,
+        held_back=notes,
+        tier=None,
+        tier_source="none",
+        selector=resolution.suggestion,
+        effort=(
+            resolution.effort
+            if resolution.effort_source == "team"
+            else resolution.suggestion_effort
+        ),
+        effort_source=(
+            "team"
+            if resolution.effort_source == "team"
+            else "role_suggestion" if resolution.suggestion_effort else "model_default"
+        ),
+        unavailable="",
+        unavailable_quiet=False,
+        unavailable_kind=None,
+        suggestion_status=resolution.suggestion_status or "selected",
+        suggestion_spec=spec,
+    )
 
 
 def resolve_member_model(
@@ -529,6 +619,7 @@ def resolve_member_model(
     agent_registry: Any = None,
     tier_targets: Mapping[str, tuple[Any, str | None]] | None = None,
     bound_authority: Any = None,
+    allow_suggestion: bool = True,
 ) -> MemberModelResolution:
     """Resolve ``role``'s model tier and reasoning effort from every layer.
 
@@ -542,8 +633,10 @@ def resolve_member_model(
     override alone keeps whatever model the tier below it chose):
 
     * **tier** — the caller's ``launch_tier`` → the roster slot's ``tier`` → the
-      role's own ``effort:`` tag (``resolve_profile``, the same read the launch
-      used before this) → none.
+      role's suggestion (if eligible) → role's own ``effort:`` tag → none.
+      Explicit model selections pass ``allow_suggestion=False``; so do readers
+      reconstructing an old pin from legacy records. The selected model's depth
+      is independent: the roster's reasoning override, if any, still applies.
     * **effort** — the roster slot's ``effort`` → the chosen tier's
       ``{model, effort}`` mapping → the model's own default.
 
@@ -597,7 +690,8 @@ def resolve_member_model(
     # same freshness (the registry is re-read per launch, so a pin written
     # between two spawns is obeyed by the next one) -- what changed is that a
     # launch which NAMES a tier now pays for it too.
-    row_tier = _row_effort_tier(role, agent_registry)
+    profile = _routing_profile(role, agent_registry)
+    row_tier = profile.effort if profile is not None else None
     held_back: tuple[str, ...] = ()
     if bound_authority is not None and role and role != "task":
         # A BOUND session: the live read above only supplies a candidate. A tag
@@ -629,6 +723,35 @@ def resolve_member_model(
             logger.warning("live role effort edit not applied: %s", reason)
             held_back = (reason,)
     role_pins_inherit = is_inherit_tier_sentinel(row_tier)
+
+    suggestion = suggestion_effort = None
+    suggestion_status = ""
+    skipped_suggestion = ""
+    if allow_suggestion and not (role_pins_inherit or launch_tier or member_tier):
+        suggestion, suggestion_effort = _profile_suggestion(role, profile, agent_registry)
+        live_suggestion = suggestion or ""
+        if bound_authority is not None:
+            from local_operator.network.move_team import bound_role_suggestion
+
+            (suggestion, suggestion_effort), suggestion_status = bound_role_suggestion(
+                bound_authority, role, (suggestion, suggestion_effort)
+            )
+        if suggestion:
+            from local_operator.model.suggestion import role_suggestion_selector
+
+            try:
+                suggestion = role_suggestion_selector(suggestion)
+            except ValueError:
+                # A row can be edited on disk or predate this provider registry.
+                # Never send an invalid selector into catalogue preparation.
+                suggestion = suggestion_effort = None
+                suggestion_status = "invalid_selector"
+        if suggestion_status == "provider_ceiling" and suggestion:
+            # Do not claim we kept running the previous choice until it also
+            # passes eligibility. Qualification owns that part of the note.
+            skipped_suggestion = live_suggestion
+        elif suggestion_status:
+            held_back = (*held_back, _suggestion_selection_note(suggestion_status, live_suggestion))
 
     if role_pins_inherit:
         # The role decides, and the decision is "the launching session's
@@ -685,6 +808,9 @@ def resolve_member_model(
                 unavailable=f"config could not be read ({exc})",
                 unavailable_kind="config_unreadable",
                 held_back=held_back,
+                suggestion=suggestion,
+                suggestion_effort=suggestion_effort,
+                suggestion_status=suggestion_status,
             )
         raw_selector, tier_effort = targets.get(tier, (None, None))
         if raw_selector is not None and not isinstance(raw_selector, str):
@@ -722,32 +848,18 @@ def resolve_member_model(
         role_pins_inherit=role_pins_inherit,
         unavailable_kind=unavailable_kind,
         held_back=held_back,
+        suggestion=suggestion,
+        suggestion_effort=suggestion_effort,
+        suggestion_status=suggestion_status,
+        skipped_suggestion=skipped_suggestion,
     )
 
 
-def _row_effort_tier(role: str, agent_registry: Any) -> str | None:
-    """The tier a ROLE's own profile pins, or ``None`` when it pins none.
+def _routing_profile(role: str, agent_registry: Any) -> AgentProfile | None:
+    """Keep the established registered-role/seed tier lookup, including hard inherit.
 
-    The same read :meth:`Session._resolve_subagent_model` has always done, and
-    the reason this moved behind one function: the resolver has to know the row
-    tier before it can decide whether a roster override came FIRST, and a second
-    copy of the read is how the two would come apart.
-
-    **The value it returns may BE the inherit sentinel** (``default``), which
-    is not a tier name at all: it is the role saying "always run on the
-    launching session's model". The caller must recognise it before looking it
-    up in ``subagents.models`` — a tier named ``default`` is not configured on
-    any machine, so reading it as one would turn the role's absolute pin into a
-    launch failure. :func:`is_inherit_tier_sentinel` is that recognition, and
-    the resolver above is its only caller.
-
-    It RAISES when the registry cannot be read, and that is deliberate rather
-    than sloppy: "the registry could not be read" and "no role of that name" are
-    different facts, and collapsing them is the silent substitution the strict
-    launch path exists to refuse (a broken registry used to fall through to a
-    packaged seed, which carries no operator pin, and the child then inherited
-    the parent's model with no trace). The CALLER decides what that means — the
-    launch refuses, the session-naming path warns and carries on.
+    An unreadable registry is not a missing row. Leave the latter's documented
+    fallback alone and let the strict caller report the former.
     """
     if not role or role == "task":
         return None
@@ -758,8 +870,26 @@ def _row_effort_tier(role: str, agent_registry: Any) -> str | None:
         # Fresh per launch, not up to a refresh interval stale: an operator who
         # pins a role between two spawns must be obeyed by the next one.
         refresh()
-    profile = resolve_profile(role, registry=agent_registry, strict_registry=True)
-    return str(profile.effort) if profile is not None and profile.effort else None
+    return resolve_profile(role, registry=agent_registry, strict_registry=True)
+
+
+def _profile_suggestion(
+    role: str, profile: AgentProfile | None, registry: Any
+) -> tuple[str | None, str | None]:
+    """Match the delegated persona; never activate an ordinary chat row by name."""
+    if not role or role == "task":
+        return None, None
+    if profile is not None:
+        # A role or packaged seed supplies the child's preamble before the
+        # specialist fallback runs. Keep their same-name routing priorities.
+        return profile.suggested_model or None, profile.suggested_effort or None
+    if registry is not None:
+        from local_operator.agent_profiles import is_specialist
+
+        row = registry.get_agent_by_name(role)
+        if row is not None and is_specialist(row):
+            return row.suggested_model or None, row.suggested_effort or None
+    return None, None
 
 
 def malformed_tier_reason(tier: str, raw: object) -> str:
@@ -1245,6 +1375,12 @@ class ChildSurface:
     # Empty by default so ordinary delegated turns retain their existing path.
     initial_images: tuple[ImageContent, ...] = ()
     require_images: bool = False
+    #: Opt into a compact, self-contained system prompt carrying only the role's
+    #: own instructions, compact tool list, and minimal env block (no interactive
+    #: ``system.md`` boilerplate, no ``<guides>``/``<skills>``, no operator
+    #: ``user_instructions``/``repo_guidance``). Used by harness-launched
+    #: internal checks such as ``Session.verify_completion``.
+    minimal_system_prompt: bool = False
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -2093,6 +2229,34 @@ def _requested_effort(spec: ModelSpec | None) -> str | None:
     return None if level == default else level
 
 
+def _first_exhausted_scoped_budget(child: Any) -> Any | None:
+    """Return the first exhausted ``ScopedRequestBudget`` attached to ``child``.
+
+    Inspects both the child's own subagent budget and any inherited outer
+    scoped budgets on ``child._stream_fn`` / ``child._scoped_request_budgets``
+    (e.g. a tighter ``verifier-repair`` cap inherited via ``fork()``).
+    """
+    candidates: list[Any] = []
+    stream_budgets = getattr(getattr(child, "_stream_fn", None), "_scoped_request_budgets", ())
+    if stream_budgets:
+        candidates.extend(stream_budgets)
+    session_budgets = getattr(child, "_scoped_request_budgets", ())
+    if session_budgets:
+        candidates.extend(session_budgets)
+    own_budget = getattr(child, "_subagent_request_budget", None)
+    if own_budget is not None:
+        candidates.append(own_budget)
+    seen: set[int] = set()
+    for budget in candidates:
+        ident = id(budget)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if getattr(budget, "exhausted", False):
+            return budget
+    return None
+
+
 def run_subagent(
     label: str,
     prompt: str,
@@ -2100,6 +2264,7 @@ def run_subagent(
     parent_session: "Session",
     jobs_manager: "AsyncJobManager",
     model_spec: ModelSpec | None = None,
+    pin_model: bool = True,
     resume_dir: "Path | None" = None,
     resume_facts: Mapping[str, Any] | None = None,
     agent: str = "task",
@@ -2113,6 +2278,8 @@ def run_subagent(
     surface: ChildSurface | None = None,
     announce: bool = True,
     selection_notes: Iterable[str] = (),
+    launch_attachments: tuple[Any, ...] = (),
+    include_tool_intent: bool | None = None,
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2158,6 +2325,13 @@ def run_subagent(
     the :class:`ChildSurface` bound. ``announce=False`` marks the job consumed
     at registration, so its result is never delivered into the parent's
     conversation: the launcher awaits it and decides what the parent sees.
+
+    ``launch_attachments`` are content blocks (image, document, audio) that
+    ride the child's launch row WITH the prompt — the operator composer's
+    resume-with-attachments (``comms._operator_resume``). Carried on the first
+    request rather than steered in after attach so the child's first provider
+    call sees text and attachment as ONE user row and no steer can interrupt
+    its first step (docs/SUBAGENT_COMPOSER.md §7). Empty for every other launch.
     """
     if target is None and profile_override is not None:
         # The harness verifier has a code-defined name and surface, not a
@@ -2179,10 +2353,19 @@ def run_subagent(
         # resume re-enters the team path (BEN-7-D2).
         agent = f"{TEAM_LAUNCH_PREFIX}{target.team.name}"
     if profile_override is not None:
-        effective_prompt, profile = profile_override.preamble + prompt, profile_override
+        if surface is not None and surface.minimal_system_prompt:
+            # Role instructions ride system block 0 under minimal_system_prompt
+            # so they are cached cleanly across turns instead of duplicated in
+            # the user prompt. Keep the compact `[role: <name>]` tag on the
+            # user row for transcript/diagnostic identification.
+            effective_prompt = f"[role: {profile_override.name}]\n\n{prompt}"
+        else:
+            effective_prompt = profile_override.preamble + prompt
+        profile = profile_override
     else:
         effective_prompt, profile = _effective_prompt(prompt, agent, parent_session, target)
     queued = jobs_manager.at_capacity()
+    pinned = model_spec is not None and pin_model
     job_id = jobs_manager.register(
         "task",
         label,
@@ -2192,6 +2375,7 @@ def run_subagent(
             parent_session=parent_session,
             jobs_manager=jobs_manager,
             model_spec=model_spec,
+            pin_model=pinned,
             resume_dir=resume_dir,
             resume_facts=resume_facts,
             agent=agent,
@@ -2200,6 +2384,8 @@ def run_subagent(
             inherited_model=inherited_model,
             target=target,
             surface=surface,
+            launch_attachments=launch_attachments,
+            include_tool_intent=include_tool_intent,
         ),
         queued=queued,
     )
@@ -2245,7 +2431,7 @@ def run_subagent(
         # comparing them — and it must, because "the child inherited" and "a pin
         # was accepted" are different facts about who spent the money. The
         # runner never rewrites this one (see ``AsyncJob.owns_model``).
-        job.owns_model = model_spec is not None
+        job.owns_model = pinned
         job.model_selector = model_selector
         # The caller's own answer wins when it has one, because only the caller
         # can see a ROSTER: a ``TeamMember`` override decides a child's model
@@ -2260,7 +2446,7 @@ def run_subagent(
             else (
                 "explicit_model"
                 if model_selector is not None
-                else "effort" if effort else "role" if model_spec is not None else "parent"
+                else "effort" if effort else "role" if pinned else "parent"
             )
         )
         # Roster-slot reasons ride the target (resolved before any model was
@@ -2278,7 +2464,9 @@ def run_subagent(
         # visible — cannot be rendered at all. Never rewritten, unlike the
         # effective label (see ``AsyncJob.requested_model_label``).
         job.requested_model_label = (
-            f"{model_spec.provider}/{model_spec.model_id}" if model_spec is not None else None
+            f"{model_spec.provider}/{model_spec.model_id}"
+            if pinned and model_spec is not None
+            else None
         )
         # The same rule for the LEVEL the pin asked for, and the same never-
         # rewritten guarantee: a fallback hop clamps the requested effort away
@@ -2288,7 +2476,7 @@ def run_subagent(
         # ``_requested_effort`` holds what "asked for" means and where PR A's
         # team-member source joins in; it reads the RESOLVED spec because the
         # caller has already applied the tier's ``{model, effort}`` (#2428).
-        job.requested_effort = _requested_effort(model_spec)
+        job.requested_effort = _requested_effort(model_spec) if pinned else None
         jobs_manager._notify_roster_change()
     # Same reason: the parent must be able to address a child that is parked
     # behind the capacity gate (messages to it buffer until it starts), so the
@@ -2447,12 +2635,15 @@ def _child_failure_cause(evidence: str) -> str:
     """
     from local_operator.providers.failover import (
         is_rendered_auth_error,
+        is_rendered_billing_error,
         is_rendered_out_of_credits_error,
     )
 
     return (
         "child-provider-error"
-        if is_rendered_auth_error(evidence) or is_rendered_out_of_credits_error(evidence)
+        if is_rendered_auth_error(evidence)
+        or is_rendered_out_of_credits_error(evidence)
+        or is_rendered_billing_error(evidence)
         else "child-failed"
     )
 
@@ -2633,6 +2824,31 @@ def _redact_child_result(parent_session: "Session", text: str) -> str:
         return "[subagent result withheld: the credential filter could not read it]"
 
 
+def _launch_media(
+    surface: "ChildSurface | None", launch_attachments: tuple[Any, ...]
+) -> dict[str, list[Any]]:
+    """The ``images``/``documents``/``audio`` keywords a launch row carries.
+
+    Sorted by block kind for ``Session.prompt``'s three named parameters;
+    ``surface.initial_images`` (the harness verifier's evidence) come first
+    and the operator's resume attachments follow. Empty when the launch has
+    no media, so the caller keeps the bare, byte-compatible ``prompt`` call.
+    An unknown block type is dropped rather than mis-filed under a kind the
+    row would then validate against.
+    """
+    media: dict[str, list[Any]] = {}
+    blocks: list[Any] = list(surface.initial_images) if surface is not None else []
+    blocks.extend(launch_attachments)
+    for block in blocks:
+        if isinstance(block, ImageContent):
+            media.setdefault("images", []).append(block)
+        elif isinstance(block, DocumentContent):
+            media.setdefault("documents", []).append(block)
+        elif isinstance(block, AudioContent):
+            media.setdefault("audio", []).append(block)
+    return media
+
+
 def _make_runner(
     *,
     label: str,
@@ -2640,6 +2856,7 @@ def _make_runner(
     parent_session: "Session",
     jobs_manager: "AsyncJobManager",
     model_spec: ModelSpec | None,
+    pin_model: bool = True,
     resume_dir: "Path | None" = None,
     resume_facts: Mapping[str, Any] | None = None,
     agent: str = "task",
@@ -2648,6 +2865,8 @@ def _make_runner(
     inherited_model: ModelSpec | None = None,
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
+    launch_attachments: tuple[Any, ...] = (),
+    include_tool_intent: bool | None = None,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -2698,6 +2917,7 @@ def _make_runner(
                 # one (see ``run_subagent``); ``model_spec`` alone keeps its
                 # meaning of "a pin" for the failure text below.
                 model_spec=model_spec if model_spec is not None else inherited_model,
+                pin_model=bool(pin_model and model_spec is not None),
                 job_id=job_id,
                 resume_dir=resume_dir,
                 agent=agent,
@@ -2706,6 +2926,8 @@ def _make_runner(
                 target=target,
                 profile_lineage=profile_lineage,
                 surface=surface,
+                apply_subagent_budget=(surface is None),
+                include_tool_intent=include_tool_intent,
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -2931,11 +3153,32 @@ def _make_runner(
                 # The raw launch task and the role-expanded child prompt are two
                 # views of one turn. Persist the job-derived correlation id so
                 # projections render that durable row once without text matching.
-                if surface is not None and surface.initial_images:
+                media = _launch_media(surface, launch_attachments)
+                # The launch prompt is the PARENT's words, not a person's: say
+                # so before it is minted, and hand down the person stamp the
+                # parent holds right now (``intent.DelegatedInput``). Without
+                # this the child's first browser command claimed "a person
+                # spoke at launch time" (agent review round 2, R2-M1). Every
+                # launch takes this path, a resume included: an operator's
+                # resume text is relaunched as a prompt too and deliberately
+                # reads the same way (it fails towards "still paused"; the
+                # live composer row is the one that counts as the person).
+                # Probed, not required: the reduced child doubles have no
+                # epoch to protect.
+                announce = getattr(child, "expect_delegated_prompt", None)
+                if callable(announce):
+                    announce(f"subagent-launch:{job_id}", delegated_input_from(parent_session))
+                if media:
+                    # ``Session.prompt`` takes the three block kinds by name;
+                    # only the kinds present are passed (``None`` adds nothing)
+                    # so a launch carrying images alone keeps its historical
+                    # call shape.
                     await child.prompt(
                         effective_resume + effective_prompt,
                         message_id=f"subagent-launch:{job_id}",
-                        images=list(surface.initial_images),
+                        images=media.get("images"),
+                        documents=media.get("documents"),
+                        audio=media.get("audio"),
                     )
                 else:
                     # Keep ordinary child launches byte-for-byte compatible:
@@ -2955,7 +3198,35 @@ def _make_runner(
                 # The child's loop reported a provider/turn error; the job
                 # must settle failed with it, not completed with the partial
                 # text.
-                raise RuntimeError(_describe_child_failure(str(final["error"]), model_spec))
+                raise RuntimeError(
+                    _describe_child_failure(str(final["error"]), model_spec if pin_model else None)
+                )
+            # An opt-in subagent request budget — or an inherited outer scoped
+            # budget such as ``verifier-repair`` — stops runaway subtrees
+            # without crashing: if any attached scoped cap was hit, return an
+            # honest partial handoff using whatever the child already produced.
+            exhausted_budget = _first_exhausted_scoped_budget(child)
+            if exhausted_budget is not None:
+                partial = final["text"].strip()
+                if not partial:
+                    for msg in reversed(getattr(child._context, "messages", ()) or ()):
+                        if getattr(msg, "role", None) == "assistant":
+                            candidate = str(getattr(msg, "text", "") or "").strip()
+                            if candidate:
+                                partial = candidate
+                                break
+                scope_label = str(getattr(exhausted_budget, "scope", "") or "").strip()
+                scope_prefix = (
+                    f"{scope_label} request budget"
+                    if scope_label and scope_label != "subagent"
+                    else "request budget"
+                )
+                budget_note = (
+                    f"[Subagent stopped at {scope_prefix} "
+                    f"({exhausted_budget.used}/{exhausted_budget.max_requests} requests); "
+                    "partial handoff returned.]"
+                )
+                final["text"] = f"{partial}\n\n{budget_note}" if partial else budget_note
             # Scrubbed HERE, once, because this one string becomes the comms
             # record, the job row (the checkpoint's ``result_text``) and the
             # parent's ``job_result`` message — all persisted history (PR
@@ -4230,7 +4501,82 @@ _OWN_TURN_ONLY_DENIED = (
 )
 
 
-def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) -> _ChildMcp | None:
+def _with_intent_mode(tool: AgentTool, *, include_intent: bool) -> AgentTool:
+    """Align ``tool.parameters`` with ``include_intent`` without mutating ``tool``.
+
+    * ``include_intent=False`` strips our injected ``i`` property (preserving
+      any tool-owned ``i`` parameter via :func:`strip_injected_intent`).
+    * ``include_intent=True`` applies our injected ``i`` property when absent
+      (preserving any tool-owned ``i`` parameter via :func:`apply_intent_schema`).
+
+    Non-destructive: returns ``tool`` unchanged when its schema already matches
+    the target mode, and builds a shallow ``model_copy`` otherwise so shared
+    parent/manager ``AgentTool`` objects are never mutated.
+    """
+    from local_operator.harness.intent import (
+        INTENT_FIELD,
+        apply_intent_schema,
+        intent_is_injected,
+        strip_injected_intent,
+    )
+
+    if not include_intent:
+        if not intent_is_injected(tool.parameters):
+            return tool
+        return tool.model_copy(update={"parameters": strip_injected_intent(tool.parameters)})
+
+    if intent_is_injected(tool.parameters):
+        return tool
+    props = (tool.parameters or {}).get("properties")
+    if isinstance(props, Mapping) and INTENT_FIELD in props:
+        return tool
+    return tool.model_copy(
+        update={"parameters": apply_intent_schema(tool.parameters, include_intent=True)}
+    )
+
+
+class _ChildMcpResourceView:
+    """Read-only ``McpResourceManager`` proxy aligning tool schemas for a child.
+
+    A child may override its parent's ``include_tool_intent`` mode (for example
+    a zero-intent child under an interactive parent, or an intent-enabled child
+    under a headless parent). Wrapping the borrowed parent manager here keeps
+    ``mcp://<server>/<tool>`` and ``mcp://?search=...`` inline schemas aligned
+    with the child's own policy without mutating the parent's cached tool
+    objects.
+    """
+
+    __slots__ = ("_manager", "_include_tool_intent")
+
+    def __init__(self, manager: Any, *, include_tool_intent: bool) -> None:
+        self._manager = manager
+        self._include_tool_intent = bool(include_tool_intent)
+
+    def get_all_server_names(self) -> list[str]:
+        return list(self._manager.get_all_server_names())
+
+    def get_connection_status(self, name: str) -> str:
+        return str(self._manager.get_connection_status(name))
+
+    def get_server_config(self, name: str) -> object | None:
+        return self._manager.get_server_config(name)
+
+    def get_server_tools(self, name: str) -> list[AgentTool]:
+        return [
+            _with_intent_mode(tool, include_intent=self._include_tool_intent)
+            for tool in self._manager.get_server_tools(name)
+        ]
+
+    def get_tool_meta(self, tool_name: str) -> Mapping[str, object] | None:
+        return self._manager.get_tool_meta(tool_name)
+
+
+def _child_mcp_wiring(
+    parent_session: "Session",
+    *,
+    restricted: bool = False,
+    include_tool_intent: bool = True,
+) -> _ChildMcp | None:
     """Give the child the PARENT's MCP surface, on the parent's live manager.
 
     The reported failure: a delegated task could not call the Linear MCP tools
@@ -4336,7 +4682,11 @@ def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) ->
             # neither inherits their tools nor can activate them back in.
             return not server_own_turn_only(manager.get_server_config(found[0]))
 
-        return [tool for tool in source if included(tool)]
+        return [
+            _with_intent_mode(tool, include_intent=include_tool_intent)
+            for tool in source
+            if included(tool)
+        ]
 
     def base() -> list[AgentTool]:
         # Derived from the LIVE inventory on every activation rather than
@@ -4392,7 +4742,7 @@ def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) ->
                 # activates on this side).
                 if server_own_turn_only(manager.get_server_config(found[0])):
                     continue
-                return tool
+                return _with_intent_mode(tool, include_intent=include_tool_intent)
             return prior(name) if prior is not None else None
 
         setattr(session, "_mcp_deferred_origins", deferred)
@@ -4405,11 +4755,12 @@ def _child_mcp_wiring(parent_session: "Session", *, restricted: bool = False) ->
             return _OWN_TURN_ONLY_DENIED
         return None
 
+    resource_view = _ChildMcpResourceView(manager, include_tool_intent=include_tool_intent)
     return _ChildMcp(
         tools=selected(manager.get_tools()),
-        catalogue=lambda query: render_mcp_catalogue(manager, query),
+        catalogue=lambda query: render_mcp_catalogue(resource_view, query),
         resolve=make_mcp_resolver(
-            manager,
+            resource_view,
             activate,
             deny_activation_reason=_MCP_ACTIVATION_DENIED if restricted else None,
             deny_server_reason=own_turn_only_reason,
@@ -4469,6 +4820,9 @@ async def _build_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    apply_subagent_budget: bool = True,
+    pin_model: bool = True,
+    include_tool_intent: bool | None = None,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4492,6 +4846,9 @@ async def _build_child_session(
             cleanup=cleanup,
             profile_lineage=profile_lineage,
             surface=surface,
+            apply_subagent_budget=apply_subagent_budget,
+            pin_model=pin_model,
+            include_tool_intent=include_tool_intent,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4716,6 +5073,9 @@ async def _construct_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    apply_subagent_budget: bool = True,
+    pin_model: bool = True,
+    include_tool_intent: bool | None = None,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -4739,6 +5099,7 @@ async def _construct_child_session(
         CHANNEL_HUB,
         STABLE_HEAD_BLOCK_COUNT,
         build_system_blocks,
+        render_tool_inventory_block,
     )
     from local_operator.session.session import Session
     from local_operator.session.transcript import Transcript
@@ -4791,18 +5152,26 @@ async def _construct_child_session(
     # Birth metadata must be durable before publication, without its fsync
     # blocking the parent or other children sharing this event loop.
     transcript = await asyncio.to_thread(Transcript, session_dir)
+    minimal_system = bool(surface is not None and surface.minimal_system_prompt)
+    effective_include_resources_catalog = (
+        False
+        if minimal_system
+        else bool(getattr(parent_session, "_include_resources_catalog", True))
+    )
     # The operator's standing instructions are machine-wide, so a delegated
     # slice inherits them for the same reason it inherits the goal: the parent
     # authoring a task prompt is not a reliable channel for a preference the
     # operator meant to apply everywhere. Re-read here rather than plumbed off
     # the parent — children are built outside the factory, and this keeps the
-    # one source of truth in one function.
-    user_instructions = load_user_instructions()
+    # one source of truth in one function. Harness-launched minimal checks
+    # (e.g. completion verification) intentionally skip personal-assistant
+    # instructions and interactive language lines.
+    user_instructions = "" if minimal_system else load_user_instructions()
     # Same read-once discipline as the instructions above, and for the same
     # reason: the language line rides the child's STABLE head block, so it is
     # resolved at spawn, never per turn. The operator's preference is
     # machine-wide, so a child inherits it by resolving the same chain.
-    language_line = preferred_language_line()
+    language_line = "" if minimal_system else preferred_language_line()
     cwd = parent_session._cwd
     request_approval = parent_session._request_approval
     # A child of a Team-Bridge-latched parent is latched for life: the task
@@ -4847,7 +5216,16 @@ async def _construct_child_session(
         or agent == "scout"
         or bool(getattr(parent_session, MCP_DENIED_ATTR, False))
     )
-    mcp = _child_mcp_wiring(parent_session, restricted=restricted)
+    effective_include_intent = (
+        bool(getattr(parent_session, "_include_tool_intent", True))
+        if include_tool_intent is None
+        else bool(include_tool_intent)
+    )
+    mcp = _child_mcp_wiring(
+        parent_session,
+        restricted=restricted,
+        include_tool_intent=effective_include_intent,
+    )
     parent_resolver = parent_session._skill_resolver
 
     def resolve_internal_url(url: str) -> str | None:
@@ -4954,6 +5332,9 @@ async def _construct_child_session(
     #: profile at all (CI round 3). Empty for a freely-inventoried child, which
     #: must pay the deferral like any other session.
     allowlist_names: frozenset[str] = frozenset()
+    intent_kwargs: dict[str, Any] = (
+        {"include_intent": False} if not effective_include_intent else {}
+    )
     if role_limited:
         # The prior full-inventory-then-filter path exposed tools in registry
         # order; select that same order up front so createIf builders run only
@@ -4979,17 +5360,19 @@ async def _construct_child_session(
                 builtin_names.append(name)
         if "hub" not in builtin_names:
             builtin_names.append("hub")
-        tools = create_tools(tool_context, enabled=builtin_names)
+        tools = create_tools(tool_context, enabled=builtin_names, **intent_kwargs)
     elif inherited_names is not None:
         # Rebuilding default tools is not inheritance when the parent actually
         # has a different inventory. Carry only the reach it currently holds.
         tools = create_tools(
-            tool_context, enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names]
+            tool_context,
+            enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names],
+            **intent_kwargs,
         )
     else:
         # Unrestricted/freeform children retain the full default inventory,
         # even when sticky MCP denial is inherited from a restricted ancestor.
-        tools = create_tools(tool_context)
+        tools = create_tools(tool_context, **intent_kwargs)
     # A role's tool allowlist is a capability boundary, not advice: a reviewer
     # that cannot call ``edit`` cannot "helpfully" fix what it was asked to
     # review and thereby end up reviewing its own patch. ``restricted`` itself
@@ -5047,7 +5430,12 @@ async def _construct_child_session(
         # own tools for this one child (see ``ChildSurface``), and the declaration
         # below names them so no later inventory write drops them.
         present_names = {tool.name for tool in tools}
-        tools = list(tools) + [t for t in surface.host_tools if t.name not in present_names]
+        host_tools = [
+            t if effective_include_intent else _with_intent_mode(t, include_intent=False)
+            for t in surface.host_tools
+            if t.name not in present_names
+        ]
+        tools = list(tools) + host_tools
     if surface is not None and surface.tool_gate is not None:
         # After every addition above, so no own tool escapes the gate; the
         # host tools are skipped because their wrapper already asks it.
@@ -5058,29 +5446,38 @@ async def _construct_child_session(
         ]
 
     parent_provider = getattr(parent_session, "_system_blocks_provider", None)
-    repo_guidance = getattr(parent_provider, "repo_guidance", "")
-    injected_guidance = getattr(parent_provider, "injected_guidance", ())
-    parent_hooks = getattr(parent_provider, "knowledge_hooks", None)
-    # A bounded directory of already-selected knowledge costs far less than
-    # rediscovering the same guides in every child. These are names/links and
-    # descriptions, not the parent's conversation or full skill documents.
-    knowledge = getattr(parent_hooks, "frozen_block", "") or ""
-    if not knowledge:
-        # A skill-tree change invalidates the parent's frozen block and parks the
-        # previous render in ``superseded_block``; the NEXT parent message re-renders
-        # it. This closure is synchronous — it cannot wait for that render — so a child
-        # spawned inside that window inherits yesterday's directory, which is strictly
-        # better than an empty one. Same bound as before, applied to the block we
-        # actually ship.
-        knowledge = getattr(parent_hooks, "superseded_block", "") or ""
-    # Slim BEFORE the size bound below, so the bound's budget is spent on names
-    # rather than on furniture already removed. The gate exists for the accuracy
-    # case: an operator can hand children the parent's block verbatim when a
-    # task genuinely needs the full descriptions (``subagents.slim_child_knowledge``).
-    if read_slim_child_knowledge():
-        knowledge = _slim_child_knowledge(knowledge, drop_catalogue=mcp is not None)
-    if len(knowledge) > _CHILD_KNOWLEDGE_MAX_CHARS:
-        knowledge = knowledge[:_CHILD_KNOWLEDGE_MAX_CHARS].rsplit("\n", 1)[0]
+    if minimal_system:
+        repo_guidance = ""
+        injected_guidance: Any = ()
+        parent_hooks = None
+        knowledge = ""
+    else:
+        repo_guidance = getattr(parent_provider, "repo_guidance", "")
+        injected_guidance = getattr(parent_provider, "injected_guidance", ())
+        parent_hooks = getattr(parent_provider, "knowledge_hooks", None)
+        if not effective_include_resources_catalog:
+            knowledge = ""
+        else:
+            # A bounded directory of already-selected knowledge costs far less than
+            # rediscovering the same guides in every child. These are names/links and
+            # descriptions, not the parent's conversation or full skill documents.
+            knowledge = getattr(parent_hooks, "frozen_block", "") or ""
+            if not knowledge:
+                # A skill-tree change invalidates the parent's frozen block and parks the
+                # previous render in ``superseded_block``; the NEXT parent message re-renders
+                # it. This closure is synchronous — it cannot wait for that render — so a child
+                # spawned inside that window inherits yesterday's directory, which is strictly
+                # better than an empty one. Same bound as before, applied to the block we
+                # actually ship.
+                knowledge = getattr(parent_hooks, "superseded_block", "") or ""
+            # Slim BEFORE the size bound below, so the bound's budget is spent on names
+            # rather than on furniture already removed. The gate exists for the accuracy
+            # case: an operator can hand children the parent's block verbatim when a
+            # task genuinely needs the full descriptions (``subagents.slim_child_knowledge``).
+            if read_slim_child_knowledge():
+                knowledge = _slim_child_knowledge(knowledge, drop_catalogue=mcp is not None)
+            if len(knowledge) > _CHILD_KNOWLEDGE_MAX_CHARS:
+                knowledge = knowledge[:_CHILD_KNOWLEDGE_MAX_CHARS].rsplit("\n", 1)[0]
 
     # Same construction-time freeze as the session provider's: this child's block 0
     # also starts a persisted prefix epoch when it changes, and this host probe
@@ -5097,103 +5494,147 @@ async def _construct_child_session(
     #: reading answers until then.
     child_holder: list[Any] = []
 
-    def system_blocks_provider(model_label: str = "") -> list[str]:
-        # ``model_label`` is passed by the child Session each turn (its own
-        # ``model_label``), which for a subagent is the resolved effort-tier
-        # override or the parent's model. Surfacing it lets a delegated
-        # reviewer/designer name the model it actually ran on in its byline
-        # instead of guessing.
-        #
-        # Standard block layout. The lazy-knowledge tail carries the MCP
-        # catalogue and nothing else: re-running semantic skill selection per
-        # one-shot child would add cost without giving the parent a new durable
-        # capability, but the catalogue is a bounded list of server names the
-        # parent has ALREADY discovered, and without it the child has no way to
-        # learn that ``read mcp://<server>`` is a thing to try.
-        #
-        # The goal rides the same tail. ``/goal`` is a standing constraint the
-        # operator set on the whole session ("don't touch prod"), and a
-        # delegated slice of that session is exactly where an unstated
-        # constraint gets violated — the parent authoring the task prompt is
-        # not a reliable channel for a rule the operator meant to apply to
-        # everything. Read once per call off the parent's live holder, so a
-        # ``/goal`` edit reaches children spawned after it.
-        store = getattr(parent_session, "_variables", None)
-        names = (
-            store.credential_names()
-            if store is not None and hasattr(store, "credential_names")
-            else []
+    if minimal_system:
+        role_instructions = (
+            profile.instructions.strip()
+            if profile is not None and profile.instructions.strip()
+            else "You are a focused read-only verification agent. Follow the user prompt directly."
         )
-        # The CHILD's live tool set once its Session installed the probe (see
-        # ``session_tool_membership`` below), else the construction list. The
-        # closure's ``tools`` is a construction snapshot: anything the child
-        # Session rebinds afterwards (``refresh_tools``, an ask hook, a host
-        # narrowing) never reaches it, so block zero's tool-gated prose
-        # (``TOOL_GATED_PROSE_FLAGS``) described tools the child did not hold.
-        # Same probe the top-level factory provider got in #4318 (review R2).
-        live_probe = getattr(system_blocks_provider, "live_tools", None)
-        current_tools: list[AgentTool] = (
-            list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
-        )
-        return build_system_blocks(
-            current_tools,
-            "\n\n".join(
-                filter(None, (knowledge, mcp.catalogue(prompt) if mcp is not None else ""))
-            ),
-            # The CHILD's own id, the same field the ToolContext above carries
-            # (``transcript.directory.name``), so a child can recognise its own
-            # row in ``sessions(op='list')`` too. A child is ~93% of sessions —
-            # the figure ``.github/workflows/ci.yml`` records as the reason the
-            # subagent context budget has its own ratchet — and it holds
-            # ``sessions`` itself; leaving this call id-less would make the
-            # commonest session shape the one that cannot tell itself apart from
-            # a peer, and the listing marker would be the only half of the fix it
-            # ever saw.
-            # Gated on the child's live membership like the parent's head
-            # (``_env_details``): a child without ``sessions``/``send``/``tags``
-            # has no use for its id, nor one without file/shell tools for cwd.
-            _env_details(cwd, transcript.directory.name, [tool.name for tool in current_tools]),
-            datetime.now().strftime("%Y-%m-%d"),
-            goal=parent_session.goal,
-            # ...and its LIFECYCLE STATE, so a goal the parent has already
-            # settled is not handed to the child as standing work. Read off the
-            # live holder for the same reason the text is.
-            goal_status=getattr(parent_session, "goal_status", ""),
-            user_instructions=user_instructions,
-            repo_guidance=repo_guidance,
-            language_line=language_line,
-            credentials=names,
-            model_label=model_label,
-            # THE PARENT'S ANSWER, read live off the parent's holder for the same
-            # reason ``goal=`` above is: a child cannot answer this itself (no
-            # control socket, no registrant), and whether an interface is attached
-            # is a fact about the PARENT's session — the surface the operator is
-            # attached to. ``interactivity()`` rather than ``is_interactive()``:
-            # a parent with no runtime probe answers "unmeasured", and a child of
-            # one must render nothing rather than inherit the fail-open default.
+
+        def system_blocks_provider(model_label: str = "") -> list[str]:
+            # Compact 3-block prefix for harness-launched checks (e.g.
+            # ``Session.verify_completion``):
+            # - Block 0: role instructions alone (no interactive ``system.md``)
+            # - Block 1: compact tool inventory (no browser/console absence notes)
+            # - Block 2: minimal env block (date, workspace lines only if local
+            #   file/shell tools are held, and model label)
+            # Keeping 3 blocks preserves ``STABLE_HEAD_BLOCK_COUNT`` (blocks 0..1)
+            # and ``append_only_state`` caching across turns 2..N while omitting
+            # the 4th tail block (``<guides>``/``<skills>``/memory/interactivity).
+            live_probe = getattr(system_blocks_provider, "live_tools", None)
+            current_tools: list[AgentTool] = (
+                list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
+            )
+            inventory = render_tool_inventory_block(current_tools, include_absence_notes=False)
+            env_parts = [f"Today is {datetime.now().strftime('%Y-%m-%d')}."]
+            env_details = _env_details(cwd, "", [tool.name for tool in current_tools])
+            if env_details:
+                env_parts.append(env_details)
+            if model_label.strip():
+                env_parts.append(f"Model: {model_label.strip()}")
+            return [role_instructions, inventory, "\n\n".join(env_parts)]
+
+        setattr(system_blocks_provider, "include_absence_notes", False)
+    else:
+
+        def system_blocks_provider(model_label: str = "") -> list[str]:
+            # ``model_label`` is passed by the child Session each turn (its own
+            # ``model_label``), which for a subagent is the resolved effort-tier
+            # override or the parent's model. Surfacing it lets a delegated
+            # reviewer/designer name the model it actually ran on in its byline
+            # instead of guessing.
             #
-            # ``CHANNEL_HUB`` is stated HERE rather than derived, because only this
-            # call site knows it is a child: a top-level session also holds ``hub``
-            # (it is how ITS children reach it), so inventory membership cannot tell
-            # the two apart, and the child's hub is the one that reaches the
-            # operator — one hop out, through the parent. The alternative the
-            # builder would infer (``ask``) is a tool no child has
-            # (``build_ask_tool`` refuses without a hook), which is exactly what the
-            # round-1 reviews found this child being told to use (BLOCKER).
+            # Standard block layout. The lazy-knowledge tail carries the MCP
+            # catalogue and nothing else: re-running semantic skill selection per
+            # one-shot child would add cost without giving the parent a new durable
+            # capability, but the catalogue is a bounded list of server names the
+            # parent has ALREADY discovered, and without it the child has no way to
+            # learn that ``read mcp://<server>`` is a thing to try.
             #
-            # Read through the CHILD's own holder once it exists: that holder
-            # carries the parent's probe OBJECT (installed below) and latches it
-            # at the child's own turn boundary (``GoalState.latch_interactivity``),
-            # so a transient detach inside a child turn publishes nothing. Reading
-            # ``parent_session.interactivity()`` instead would serve the PARENT's
-            # snapshot, frozen at the parent's turn start for the whole child run.
-            interactive=(
-                child_holder[0].interactivity() if child_holder else parent_session.interactivity()
-            ),
-            channel=CHANNEL_HUB,
-            host_has_browser=host_has_browser,
-            host_has_console=host_has_console,
-        )
+            # The goal rides the same tail. ``/goal`` is a standing constraint the
+            # operator set on the whole session ("don't touch prod"), and a
+            # delegated slice of that session is exactly where an unstated
+            # constraint gets violated — the parent authoring the task prompt is
+            # not a reliable channel for a rule the operator meant to apply to
+            # everything. Read once per call off the parent's live holder, so a
+            # ``/goal`` edit reaches children spawned after it.
+            store = getattr(parent_session, "_variables", None)
+            names = (
+                store.credential_names()
+                if store is not None and hasattr(store, "credential_names")
+                else []
+            )
+            # The CHILD's live tool set once its Session installed the probe (see
+            # ``session_tool_membership`` below), else the construction list. The
+            # closure's ``tools`` is a construction snapshot: anything the child
+            # Session rebinds afterwards (``refresh_tools``, an ask hook, a host
+            # narrowing) never reaches it, so block zero's tool-gated prose
+            # (``TOOL_GATED_PROSE_FLAGS``) described tools the child did not hold.
+            # Same probe the top-level factory provider got in #4318 (review R2).
+            live_probe = getattr(system_blocks_provider, "live_tools", None)
+            current_tools: list[AgentTool] = (
+                list(cast("Iterable[AgentTool]", live_probe())) if callable(live_probe) else tools
+            )
+            mcp_cat = mcp.catalogue(prompt) if mcp is not None else ""
+            if not effective_include_resources_catalog and not (
+                parent_hooks is not None and getattr(parent_hooks, "deferred_mcp_server_names", ())
+            ):
+                mcp_cat = ""
+            resource_catalog_kwargs: dict[str, Any] = (
+                {"include_resources_catalog": False}
+                if not effective_include_resources_catalog
+                else {}
+            )
+            return build_system_blocks(
+                current_tools,
+                "\n\n".join(filter(None, (knowledge, mcp_cat))),
+                # The CHILD's own id, the same field the ToolContext above carries
+                # (``transcript.directory.name``), so a child can recognise its own
+                # row in ``sessions(op='list')`` too. A child is ~93% of sessions —
+                # the figure ``.github/workflows/ci.yml`` records as the reason the
+                # subagent context budget has its own ratchet — and it holds
+                # ``sessions`` itself; leaving this call id-less would make the
+                # commonest session shape the one that cannot tell itself apart from
+                # a peer, and the listing marker would be the only half of the fix it
+                # ever saw.
+                # Gated on the child's live membership like the parent's head
+                # (``_env_details``): a child without ``sessions``/``send``/``tags``
+                # has no use for its id, nor one without file/shell tools for cwd.
+                _env_details(cwd, transcript.directory.name, [tool.name for tool in current_tools]),
+                datetime.now().strftime("%Y-%m-%d"),
+                goal=parent_session.goal,
+                # ...and its LIFECYCLE STATE, so a goal the parent has already
+                # settled is not handed to the child as standing work. Read off the
+                # live holder for the same reason the text is.
+                goal_status=getattr(parent_session, "goal_status", ""),
+                user_instructions=user_instructions,
+                repo_guidance=repo_guidance,
+                language_line=language_line,
+                credentials=names,
+                model_label=model_label,
+                # THE PARENT'S ANSWER, read live off the parent's holder for the same
+                # reason ``goal=`` above is: a child cannot answer this itself (no
+                # control socket, no registrant), and whether an interface is attached
+                # is a fact about the PARENT's session — the surface the operator is
+                # attached to. ``interactivity()`` rather than ``is_interactive()``:
+                # a parent with no runtime probe answers "unmeasured", and a child of
+                # one must render nothing rather than inherit the fail-open default.
+                #
+                # ``CHANNEL_HUB`` is stated HERE rather than derived, because only this
+                # call site knows it is a child: a top-level session also holds ``hub``
+                # (it is how ITS children reach it), so inventory membership cannot tell
+                # the two apart, and the child's hub is the one that reaches the
+                # operator — one hop out, through the parent. The alternative the
+                # builder would infer (``ask``) is a tool no child has
+                # (``build_ask_tool`` refuses without a hook), which is exactly what the
+                # round-1 reviews found this child being told to use (BLOCKER).
+                #
+                # Read through the CHILD's own holder once it exists: that holder
+                # carries the parent's probe OBJECT (installed below) and latches it
+                # at the child's own turn boundary (``GoalState.latch_interactivity``),
+                # so a transient detach inside a child turn publishes nothing. Reading
+                # ``parent_session.interactivity()`` instead would serve the PARENT's
+                # snapshot, frozen at the parent's turn start for the whole child run.
+                interactive=(
+                    child_holder[0].interactivity()
+                    if child_holder
+                    else parent_session.interactivity()
+                ),
+                channel=CHANNEL_HUB,
+                host_has_browser=host_has_browser,
+                host_has_console=host_has_console,
+                **resource_catalog_kwargs,
+            )
 
     setattr(system_blocks_provider, "append_only_state", True)
     # Same ``build_system_blocks`` composition as a main session, so a child
@@ -5214,6 +5655,9 @@ async def _construct_child_session(
     child_stream: Any = (
         fork_stream(transcript.directory.name) if callable(fork_stream) else parent_stream
     )
+    subagent_budget: Any | None = None
+    uninstall_subagent_budget: Callable[[], None] | None = None
+    parent_subagent_max = getattr(parent_session, "_subagent_max_requests", None)
     if child_stream is not parent_stream:
         # Register before Session.__init__, which can itself fail. close() is
         # idempotent: this fallback also runs if a later child dispose hook fails.
@@ -5228,14 +5672,46 @@ async def _construct_child_session(
         bind_actor = getattr(child_stream, "bind_request_actor", None)
         if callable(bind_actor):
             bind_actor(job_id=job_id, actor_role=agent)
-        if model_spec is not None:
+        # Opt-in subtree request allowance for bounded workloads: bound inside
+        # this fork guard so parent_stream is never mutated, inherited by
+        # grandchildren through ``fork()``, and cleaned up on cancellation via
+        # both ``cleanup`` (construction failure) and ``child.add_dispose_hook``
+        # (normal lifetime). Harness-launched surfaces (e.g. verifier) keep
+        # their own ``VerifierLimits`` and pass ``apply_subagent_budget=False``.
+        existing_subagent_budget = next(
+            (
+                budget
+                for budget in (getattr(child_stream, "_scoped_request_budgets", ()) or ())
+                if getattr(budget, "scope", None) == "subagent"
+            ),
+            None,
+        )
+        if existing_subagent_budget is not None:
+            subagent_budget = existing_subagent_budget
+        elif (
+            apply_subagent_budget
+            and isinstance(parent_subagent_max, int)
+            and not isinstance(parent_subagent_max, bool)
+            and parent_subagent_max >= 1
+        ):
+            install_budget = getattr(child_stream, "install_scoped_request_budget", None)
+            if callable(install_budget):
+                from local_operator.harness.request_admission import ScopedRequestBudget
+
+                subagent_budget = ScopedRequestBudget(parent_subagent_max, scope="subagent")
+                uninstall_raw = install_budget(subagent_budget)
+                if callable(uninstall_raw):
+                    uninstall_subagent_budget = cast("Callable[[], None]", uninstall_raw)
+                    cleanup.callback(uninstall_subagent_budget)
+        if model_spec is not None and pin_model:
             # PIN the child's routing to the model the launch resolved (a role
             # tier, or a resumed child's recorded tier). Marked on the CHILD's
             # stream only — inside this guard, never on ``parent_stream``,
             # whose routing must stay untouched — and only when the launch
-            # resolved an explicit spec: an inherit-child runs the parent's
-            # model with no pin, and the failover policies are all gated on
-            # the marker (see ``local_operator/providers/failover.py``).
+            # resolved an explicit pin: an inherit-child (including an effort-
+            # downgraded verifier on the parent's model) runs with no launch
+            # pin so normal parent failover semantics apply (see
+            # ``local_operator/providers/failover.py``).
             mark_pin = getattr(child_stream, "mark_launch_pin", None)
             if callable(mark_pin):
                 mark_pin(f"{model_spec.provider}/{model_spec.model_id}")
@@ -5298,6 +5774,8 @@ async def _construct_child_session(
         shell_write_root=shell_write_root,
         request_approval=request_approval,
         inherited_bridge_taint=inherited_bridge_taint,
+        include_tool_intent=effective_include_intent,
+        include_resources_catalog=effective_include_resources_catalog,
         # Which job the child's approvals belong to, so a host can scope a
         # denial to the work that provoked it. Reaches the executor through
         # ``Session._build_tool_context``; the construction-time context above
@@ -5554,11 +6032,17 @@ async def _construct_child_session(
         bounded = surface.declaration(declared)
         declared = tuple(sorted(bounded)) if bounded is not None else None
     if declared is not None and hasattr(child, "set_tool_inventory"):
-        child.set_tool_inventory(
-            declared,
-            unattended=bool(getattr(parent_session, "_declared_tools_unattended", False)),
-            ops=getattr(parent_session, "_declared_tool_ops", None),
-        )
+        # Carry ``_declared_tools_respect_deferral`` down so a broad security
+        # allowlist on the parent does not un-defer ``DEFERRED_TOOLS`` (such as
+        # ``team``) on every child unless the child's own role allowlist pinned
+        # them above.
+        inv_kwargs: dict[str, Any] = {
+            "unattended": bool(getattr(parent_session, "_declared_tools_unattended", False)),
+            "ops": getattr(parent_session, "_declared_tool_ops", None),
+        }
+        if getattr(parent_session, "_declared_tools_respect_deferral", False):
+            inv_kwargs["respect_deferral"] = True
+        child.set_tool_inventory(declared, **inv_kwargs)
     # Record the denial on the child so its OWN children inherit it (see the
     # ``restricted`` computation above). Set UNCONDITIONALLY, outside the
     # ``mcp is not None`` branch below: a child built with no MCP surface --
@@ -5616,6 +6100,12 @@ async def _construct_child_session(
     except Exception:  # noqa: BLE001 — a child must build without the watcher
         logger.warning("config watcher could not be attached to the child", exc_info=True)
     child._saver_agent_pin_value = agent_pin
+    if subagent_budget is not None:
+        child._subagent_request_budget = subagent_budget
+    if uninstall_subagent_budget is not None:
+        child.add_dispose_hook(uninstall_subagent_budget)
+    if parent_subagent_max is not None and apply_subagent_budget:
+        child._subagent_max_requests = parent_subagent_max
     if child_stream is not parent_stream:
         child_stream._saver_parent_value = saver_on(parent_session)
     await child.async_init()

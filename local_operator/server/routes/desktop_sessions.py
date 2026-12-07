@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import inspect
 import json
 import logging
 import pathlib
@@ -74,6 +75,7 @@ from local_operator.server.models.desktop_sessions import (
     DraftReceipt,
     HistoryPage,
     HistoryRowRange,
+    HistorySpanPage,
     InterruptReceipt,
     JobCancelReceipt,
     MessageAdmission,
@@ -119,6 +121,7 @@ from local_operator.server.utils.desktop_sessions import (
     PeerAttachmentRetryable,
     PeerAttachmentUnavailable,
     PeerSessionUnreachable,
+    PreEncodedFrame,
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
@@ -126,6 +129,7 @@ from local_operator.server.utils.desktop_sessions import (
     resolve_working_directory,
     temporary_deleted_refusal,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
     STORE_OUT_OF_SPACE,
@@ -149,6 +153,13 @@ from local_operator.session.catalog import (
 )
 from local_operator.session.checkpoint_naming import MAX_WARM_IDS
 from local_operator.session.cold_model import synthesise_cold_state
+from local_operator.session.condensed_reader import (
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    SPAN_MAX_LIMIT,
+    SPAN_MAX_MAX_BYTES,
+    SPAN_MIN_MAX_BYTES,
+)
 from local_operator.session.errors import (
     MoveIndeterminate,
     OperatorAuthorityRequired,
@@ -192,6 +203,9 @@ if TYPE_CHECKING:
 
     class _EventsSessionOptions(TypedDict, total=False):
         ingress_trace: open_trace.DesktopEventsIngressTrace
+
+    class _DeltaResumeOptions(TypedDict, total=False):
+        delta_resume: bool
 
 
 logger = logging.getLogger(__name__)
@@ -1313,28 +1327,40 @@ class Image(Input):
         return value
 
 
-class PromptImage(Image):
-    """An image on the MESSAGE route, with optional file provenance.
+class PromptImage(Input):
+    """An image on the MESSAGE route: either legacy inline ``data_b64`` OR a
+    content-addressed ``digest`` pre-staged via ``POST /v1/desktop/attachments``.
 
-    Separate from :class:`Image` rather than a field on it because the ANSWER
-    route's body is compared key-for-key with what was sent (its own tests pin
-    ``model_dump`` equality), and a new null key on every answer image would
-    change a wire shape that has nothing to do with documents. The wrap
-    serializer drops the key when unset, so a composer that pasted a
-    screenshot sends the exact frame it always did.
-
-    ``origin_path`` is the client's absolute path for a dropped/picked file:
-    provenance and display only (``ImageContent.path``). No serializer reads
-    it.
+    Separate from :class:`Image` and :class:`AnswerImage` so the ANSWER route's
+    strict ``model_dump`` equality contract stays untouched. Exactly one of
+    ``data_b64`` or ``digest`` must be provided. Absent optional keys are
+    omitted on dump so legacy inline payloads remain byte-identical.
     """
 
+    data_b64: str | None = Field(default=None, max_length=1_000_000)
+    digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    bytes: int | None = Field(default=None, ge=1)
     origin_path: str | None = Field(default=None, max_length=4096)
 
+    @model_validator(mode="after")
+    def _require_exactly_one_source(self) -> "PromptImage":
+        has_data = self.data_b64 is not None
+        has_digest = self.digest is not None
+        if has_data == has_digest:
+            raise ValueError("Provide exactly one of data_b64 or digest")
+        if self.data_b64 is not None:
+            if not self.data_b64 or not base64.b64decode(self.data_b64, validate=True):
+                raise ValueError("An image must contain base64 data")
+        return self
+
     @model_serializer(mode="wrap")
-    def _omit_absent_origin(self, handler: Any, info: Any) -> Any:
+    def _omit_absent_fields(self, handler: Any, info: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and data.get("origin_path") is None:
-            data.pop("origin_path", None)
+        if isinstance(data, dict):
+            for key in ("data_b64", "digest", "bytes", "origin_path"):
+                if data.get(key) is None:
+                    data.pop(key, None)
         return data
 
 
@@ -1777,6 +1803,22 @@ class Interrupt(Input):
     request_id: RequestID
 
 
+def _bump_list_epoch(pool: Any) -> None:
+    """Advance ``pool``'s listing mutation epoch when supported (no-op on test doubles)."""
+    bump = getattr(pool, "bump_list_epoch", None)
+    if callable(bump):
+        bump()
+
+
+def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
+    """Schedule coalesced background watch refresh; returns awaitable only for legacy doubles."""
+    schedule = getattr(bridge, "schedule_refresh_watch", None)
+    if callable(schedule):
+        schedule()
+        return None
+    return cast(Awaitable[None], bridge.refresh_watch())
+
+
 def host(request: Request) -> DesktopSessions:
     pool = getattr(request.app.state, "desktop_sessions", None)
     if pool is None:
@@ -1790,6 +1832,7 @@ def host(request: Request) -> DesktopSessions:
             # (and with the same 503) as one built before it.
             retiring=lambda: bool(getattr(request.app.state, RETIRING_STATE_ATTR, False))
             or stopping(request.app),
+            executors=getattr(request.app.state, "executors", None),
         )
         request.app.state.desktop_sessions = pool
     return pool
@@ -1798,7 +1841,10 @@ def host(request: Request) -> DesktopSessions:
 def receipts(request: Request) -> DesktopReceipts:
     value = getattr(request.app.state, "desktop_receipts", None)
     if value is None:
-        value = DesktopReceipts(request.app.state.config_manager.config_dir)
+        value = DesktopReceipts(
+            request.app.state.config_manager.config_dir,
+            executors=getattr(request.app.state, "executors", None),
+        )
         request.app.state.desktop_receipts = value
     return value
 
@@ -2232,7 +2278,8 @@ async def _queue_or_refuse(
         # this send would answer "queued" for a message delivered urgently.
         # Refuse, never downgrade.
         raise error
-    if body.images or body.files or body.audio:
+    if body.audio:
+        # Audio stays unspooled (see attached.py contract).
         raise error
     from local_operator.session.runtime.inbox import (
         SOURCE_USER,
@@ -2241,12 +2288,62 @@ async def _queue_or_refuse(
         append_for_successor,
         live_inbox_owner,
     )
+    from local_operator.session.runtime.types import INBOX_IMAGE_REFS_CAPABILITY
     from local_operator.wakes.spooled import await_spool_write
 
     root = store_root(request)
     owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
     if owner is None:
         raise error
+    image_refs: tuple[dict[str, Any], ...] = ()
+    file_refs: tuple[dict[str, Any], ...] = ()
+    if body.images or body.files:
+        owner_caps = getattr(owner, "capabilities", ()) or ()
+        if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
+            raise error
+
+        def _stage_refs() -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]] | None:
+            from local_operator.session.attachments import AttachmentStore
+
+            allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+            store = AttachmentStore(root / "attachments")
+            staged_images: list[dict[str, Any]] = []
+            for img in body.images:
+                if img.digest is not None:
+                    if not store.has(img.digest):
+                        return None
+                    stored_mime = (store.mime_type_for(img.digest) or "").strip().lower()
+                    if stored_mime not in allowed_image_mimes:
+                        return None
+                    entry: dict[str, Any] = {
+                        "digest": img.digest,
+                        "mime_type": stored_mime,
+                    }
+                    size = img.bytes or store.size_for(img.digest)
+                    if size is not None:
+                        entry["bytes"] = size
+                    if img.origin_path:
+                        entry["origin_path"] = img.origin_path
+                    staged_images.append(entry)
+                elif img.data_b64 is not None:
+                    ref = store.put(img.data_b64, img.mime_type)
+                    if ref is None:
+                        return None
+                    entry = {
+                        "digest": ref.digest,
+                        "mime_type": ref.mime_type,
+                        "bytes": ref.bytes,
+                    }
+                    if img.origin_path:
+                        entry["origin_path"] = img.origin_path
+                    staged_images.append(entry)
+            staged_files = [f.model_dump() for f in body.files]
+            return tuple(staged_images), tuple(staged_files)
+
+        staged = await asyncio.to_thread(_stage_refs)
+        if staged is None:
+            raise error
+        image_refs, file_refs = staged
     line = InboxLine(
         text=body.text,
         sender={"input_surface": "desktop"},
@@ -2260,6 +2357,8 @@ async def _queue_or_refuse(
         source=SOURCE_USER,
         command_id=body.request_id,
         inline_ui=body.inline_ui,
+        image_refs=image_refs,
+        file_refs=file_refs,
     )
     try:
         written = await await_spool_write(
@@ -2529,6 +2628,7 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
             AttachmentMissing,
             AttachmentUnavailable,
             AudioInputUnsupported,
+            ChildInputRefused,
             DocumentCarriageUnsupported,
             ForkRefused,
             ProfileRegistryUnavailable,
@@ -2588,6 +2688,22 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
                 409,
                 _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
                 | {"reason": error.reason},
+            ) from None
+        if isinstance(error, ChildInputRefused):
+            # THE SUBAGENT COMPOSER'S REFUSALS (docs/SUBAGENT_COMPOSER.md §3.3),
+            # one arm for the family: ``unknown_job``/``foreign_job`` are 404s
+            # (the id names nothing of this conversation's), ``child_not_live``
+            # is a 409 carrying ``resumable`` so the reader can offer "send to
+            # resume", ``model_refused`` a 409 the owner decided. Above the
+            # ``RuntimeError`` arm by construction (a ``ValueError``), for the
+            # reason ``ForkRefused`` states: a 503 would say something false
+            # about the transport. ``code`` is the contract token the renderer
+            # keys on; ``message`` the sentence rebuilt on this side.
+            status = 404 if error.code in ("unknown_job", "foreign_job") else 409
+            raise HTTPException(
+                status,
+                _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+                | {"resumable": error.resumable},
             ) from None
         if isinstance(error, AsideAdoptRefused):
             # The aside adopt's typed refusal (decision D3), in ``ForkRefused``'s
@@ -3435,6 +3551,7 @@ async def create_session(body: CreateSession, request: Request):
             await asyncio.to_thread(
                 _seed_created_peer_row, host(request).root, body.peer, peer_reply
             )
+            _bump_list_epoch(host(request))
             return created
         pool = host(request)
         target = body.target.model_dump() if body.target else None
@@ -3845,6 +3962,9 @@ async def snapshot(
     request: Request,
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -3900,30 +4020,46 @@ async def snapshot(
     # embedded page as from ``/history``, or the two frames would disagree about
     # the same rows. The flag is additive and defaults off, exactly as on
     # ``/history``.
-    async with (
-        errors(request),
-        host(request).session(session_id, read=True, allow_draft=True) as bridge,
-    ):
-        frame = await bridge.snapshot(
-            **inline_ui_opt_in(inline_ui),
-            entry_times=bool(entry_ts),
-            open_frame=bool(open_frame),
-            **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
-            peer_journal_source=bool(peer_journal_source),
-            **supplement_read_options(bool(supplements)),
-            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-        )
-        # The temporary-chat object rides on the snapshot so an open chat shows
-        # its pill and countdown without a list read. ``null`` for every other
-        # conversation (a peer's id has no local mark, so it reads ``null`` too).
-        payload = frame.get("payload") if isinstance(frame, dict) else None
-        if isinstance(payload, dict):
+    pool = host(request)
+    release_paint_hold = (
+        transcript_index.hold_paint(pool.root, session_id)
+        if (open_frame == 1 or condensed == 1)
+        else None
+    )
+    try:
+        async with (
+            errors(request),
+            pool.session(session_id, read=True, allow_draft=True) as bridge,
+        ):
             from local_operator.session.temporary import RowProjector
 
-            payload["temporary"] = await asyncio.to_thread(
-                RowProjector(host(request).root).info, session_id
+            frame, temporary_info = await asyncio.gather(
+                bridge.snapshot(
+                    **inline_ui_opt_in(inline_ui),
+                    entry_times=bool(entry_ts),
+                    open_frame=bool(open_frame),
+                    condensed=bool(condensed),
+                    display_mode=display_mode,
+                    hide_cross_session=bool(hide_cross_session),
+                    **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+                    peer_journal_source=bool(peer_journal_source),
+                    **supplement_read_options(bool(supplements)),
+                    **cast(
+                        "DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}
+                    ),
+                ),
+                asyncio.to_thread(RowProjector(pool.root).info, session_id),
             )
-        return reply(frame)
+            # The temporary-chat object rides on the snapshot so an open chat shows
+            # its pill and countdown without a list read. ``null`` for every other
+            # conversation (a peer's id has no local mark, so it reads ``null`` too).
+            payload = frame.get("payload") if isinstance(frame, dict) else None
+            if isinstance(payload, dict):
+                payload["temporary"] = temporary_info
+            return reply(frame)
+    finally:
+        if release_paint_hold is not None:
+            release_paint_hold()
 
 
 async def _remote_open_refusal(request: Request, session_id: str) -> None:
@@ -3972,9 +4108,12 @@ async def history(
     around_id: str | None = Query(default=None, max_length=128),
     before: int | None = Query(default=None, ge=0, le=500),
     after: int | None = Query(default=None, ge=0, le=500),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int | None = Query(default=None, ge=1, le=500),
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -4041,6 +4180,9 @@ async def history(
                 limit=limit,
                 entry_times=bool(entry_ts),
                 open_frame=bool(open_frame),
+                condensed=bool(condensed),
+                display_mode=display_mode,
+                hide_cross_session=bool(hide_cross_session),
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=bool(peer_journal_source),
                 # Passed explicitly rather than unpacked: ``None`` IS "absent"
@@ -4051,6 +4193,53 @@ async def history(
                 expected_journal_generation=expected_journal_generation,
                 **supplement_read_options(bool(supplements)),
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+            )
+        )
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/history/span",
+    response_model=CRUDResponse[HistorySpanPage],
+)
+async def history_span(
+    session_id: str,
+    request: Request,
+    from_id: str = Query(..., min_length=1, max_length=128),
+    to_id: str = Query(..., min_length=1, max_length=128),
+    after_id: str | None = Query(default=None, min_length=1, max_length=128),
+    limit: int = Query(default=SPAN_DEFAULT_LIMIT, ge=1, le=SPAN_MAX_LIMIT),
+    max_bytes: int = Query(
+        default=SPAN_DEFAULT_MAX_BYTES, ge=SPAN_MIN_MAX_BYTES, le=SPAN_MAX_MAX_BYTES
+    ),
+    entry_ts: int = Query(default=0, ge=0),
+    journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
+    supplements: int = Query(default=0, ge=0),
+    inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
+):
+    """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand.
+
+    Sits behind the exact same desktop admission door as ``/history`` and
+    ``/history/rows/{ref}``: bearer auth, session placement, read admission,
+    and draft tolerance. ``entry_ts`` is accepted for symmetry with ``/history``
+    (local journal rows always carry ``ts_source: "entry"``).
+    """
+    _ = entry_ts
+    async with (
+        errors(request),
+        host(request).session(session_id, read=True, allow_draft=True) as bridge,
+    ):
+        return reply(
+            await bridge.history_span(
+                from_id=from_id,
+                to_id=to_id,
+                after_id=after_id,
+                limit=limit,
+                max_bytes=max_bytes,
+                journal_order=bool(journal_order),
+                **supplement_read_options(bool(supplements)),
+                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+                **inline_ui_opt_in(inline_ui),
             )
         )
 
@@ -4316,6 +4505,241 @@ async def child_trajectory_release(session_id: str, child_id: str, request: Requ
     """
     async with errors(request):
         return reply(await host(request).unload_child_trajectory(session_id, child_id))
+
+
+# -- the subagent composer (docs/SUBAGENT_COMPOSER.md §3.6) -------------------------
+#
+# Five routes that make the child reader's composer the parent's composer: the
+# body is ``Prompt`` verbatim (plus ``resume``/``model``) so ``MessageInput``
+# needs no second serialiser, and each route is one control op on the PARENT
+# runtime (``child_input``/``child_set_model``/``child_recall``/``child_pause``/
+# ``child_status``), reached through the same bridge every other control route
+# takes. Containment is the OWNER's: ``SubagentComms`` answers ``unknown_job``
+# or ``foreign_job`` for an id outside this conversation's subtree, and the
+# ladder maps those to 404 (``errors()``'s ``ChildInputRefused`` arm).
+
+
+class ChildMessage(Prompt):
+    """``Prompt`` plus the two child-only fields.
+
+    ``mode`` is accepted and ignored: a live child is ALWAYS mid-turn, so every
+    send is a steer and ``delivery`` is the whole of the send/steer/queue
+    vocabulary (§3.1). ``resume`` is EXPLICIT — the client sends it when its
+    snapshot shows the child settled; without it a settled target answers 409
+    ``child_not_live`` with ``resumable: true`` rather than spending a relaunch
+    the user did not see coming. ``model`` is read on a resume only.
+    """
+
+    resume: Annotated[bool, Field(strict=True)] = False
+    model: str | None = Field(default=None, max_length=200)
+
+
+class ChildMessageReceipt(BaseModel):
+    status: Literal["admitted"] = "admitted"
+    command_id: str
+    #: Canonical AFTER the call: a resume answers the NEW job id.
+    job_id: str
+    outcome: Literal["injected", "queued", "resumed"]
+    resumed_from: str | None = None
+    detail: str = ""
+
+
+class ChildModelRequest(Input):
+    request_id: RequestID
+    provider: str | None = Field(default=None, max_length=100)
+    model_id: str | None = Field(default=None, max_length=200)
+    effort: str | None = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def _pair_or_effort(self) -> "ChildModelRequest":
+        pair = bool(self.provider and self.model_id)
+        if (self.provider is None) != (self.model_id is None):
+            raise ValueError("provider and model_id must be given together")
+        if not pair and not self.effort:
+            raise ValueError("provide provider+model_id or effort")
+        return self
+
+
+class ChildModelReceipt(BaseModel):
+    detail: str = ""
+    model_label: str = ""
+    effort: str = ""
+    effort_choices: list[str] = Field(default_factory=list)
+
+
+class ChildRecallRequest(Input):
+    request_id: RequestID
+    command_id: str = Field(min_length=1, max_length=128)
+
+
+class ChildRecallReceipt(BaseModel):
+    recalled: bool
+
+
+class ChildPauseRequest(Input):
+    request_id: RequestID
+    reason: str = Field(default="", max_length=500)
+
+
+class ChildPauseReceipt(BaseModel):
+    detail: str = "paused"
+    job_id: str
+    outcome: str = ""
+
+
+class ChildStatus(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    job_id: str
+    status: str
+    live: bool
+    paused: bool
+    resumable: bool
+    streaming: bool
+    queued_steers: int
+    input_ready: bool
+    model: dict[str, Any]
+    effort: str
+    effort_choices: list[str]
+    audio_capable: bool
+    session_id: str | None = None
+    label: str = ""
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/messages",
+    response_model=CRUDResponse[ChildMessageReceipt],
+)
+async def child_message(session_id: str, child_id: str, body: ChildMessage, request: Request):
+    """Message ONE subagent from the child reader's composer (op ``child_input``).
+
+    The row the child reads is a real user row with the ``<operator-message>``
+    envelope and the ``hub_receipt{actor: operator}`` marker — never a parent
+    aside — and the parent is told once, as an aside, that the operator spoke to
+    its child. Attachments ride exactly as the parent's ``/prompt``: images
+    inline, ``files`` as digests the owner resolves (``attachment_missing`` 409
+    when one is gone), one recording. The receipt journal is the prompt route's,
+    keyed by ``request_id``, so a retry under the same id is answered from the
+    first admission rather than steering the child twice.
+    """
+    async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+        pool = host(request)
+        session_cm = (
+            pool.session(session_id, join_warm=True)
+            if isinstance(pool, DesktopSessions)
+            else pool.session(session_id)
+        )
+        async with session_cm as bridge:
+
+            async def admit(inline_ui: bool) -> dict[str, Any]:
+                assert bridge.remote is not None
+                images = await bridge.prepare_peer_images(
+                    [image.model_dump() for image in body.images]
+                )
+                outcome = await bridge.remote.admit_child_input(
+                    child_id,
+                    body.text,
+                    command_id=body.request_id,
+                    images=images,
+                    files=[reference.model_dump() for reference in body.files],
+                    audio=[block.model_dump() for block in body.audio],
+                    input_mode=body.input_mode,
+                    input_path=body.input_path,
+                    delivery=body.delivery,
+                    resume=body.resume,
+                    model=body.model,
+                    **inline_ui_opt_in(inline_ui),
+                )
+                await bridge.refresh_watch()
+                return {
+                    "status": "admitted",
+                    "command_id": body.request_id,
+                    "job_id": str(outcome.get("job_id") or child_id),
+                    "outcome": str(outcome.get("outcome") or "injected"),
+                    "resumed_from": outcome.get("resumed_from"),
+                    "detail": str(outcome.get("detail") or ""),
+                }
+
+            return reply(
+                await receipts(request).run_prompt(
+                    session_id + ":child:" + body.request_id, body.model_dump(), admit
+                )
+            )
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/model",
+    response_model=CRUDResponse[ChildModelReceipt],
+)
+async def child_model(session_id: str, child_id: str, body: ChildModelRequest, request: Request):
+    """``/model`` or ``/effort`` on ONE subagent, as the operator (op ``child_set_model``).
+
+    Bypasses ``subagents.model_choice`` — that gate governs the delegating
+    MODEL, not the human (§3.4). A settled child answers 409 ``child_not_live``:
+    pick the model on the resume (``messages`` body ``model``) instead.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply(
+            await bridge.remote.child_set_model(
+                child_id, provider=body.provider, model_id=body.model_id, effort=body.effort
+            )
+        )
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/recall",
+    response_model=CRUDResponse[ChildRecallReceipt],
+)
+async def child_recall(session_id: str, child_id: str, body: ChildRecallRequest, request: Request):
+    """Unsend a queued operator steer to a child by its ``command_id`` (op ``child_recall``).
+
+    ``recalled: false`` is an answer, not an error: the row was already drained
+    at a boundary, and the composer keeps nothing to put back.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply({"recalled": await bridge.remote.child_recall(child_id, body.command_id)})
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/pause",
+    response_model=CRUDResponse[ChildPauseReceipt],
+)
+async def child_pause(session_id: str, child_id: str, body: ChildPauseRequest, request: Request):
+    """The composer's Stop on a child: pause, resumable (op ``child_pause``).
+
+    Decided in the contract (§9): Stop on a child is a pause, never a cancel,
+    so "stop, then continue with a correction" is one composer gesture.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply(await bridge.remote.child_pause(child_id, reason=body.reason))
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/status",
+    response_model=CRUDResponse[ChildStatus],
+)
+async def child_status(session_id: str, child_id: str, request: Request):
+    """The composer's on-demand snapshot (op ``child_status``): liveness, model,
+    effort and its rungs, audio capability. Per-model rungs live here rather
+    than on every roster row (§3.5)."""
+    async with errors(request), host(request).session(session_id, read=True) as bridge:
+        assert bridge.remote is not None
+        return reply(await bridge.remote.child_status(child_id))
 
 
 def _peer_file_response(result: PeerAttachmentFile, request: Request) -> Response:
@@ -4629,6 +5053,7 @@ async def upload_attachment(
     file: UploadFile = File(...),
     name: str | None = Form(default=None),
     origin_path: str | None = Form(default=None),
+    kind: Literal["file", "image"] = Form(default="file"),
 ):
     """Store one composer attachment and return its digest-bearing reference.
 
@@ -4687,9 +5112,40 @@ async def upload_attachment(
                 )
             ).envelope(code="attachment_too_large"),
         )
-    mime_type = sniff_document_mime(raw, display_name)
     store = AttachmentStore()
-    ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
+    width: int | None = None
+    height: int | None = None
+    if kind == "image":
+        allowed_image_mimes = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+        def _normalize_and_store() -> tuple[Any, int | None, int | None, str | None]:
+            from local_operator.imaging import bound_image_for_model
+            from local_operator.media import sniff_image
+
+            info = sniff_image(raw)
+            if info is None or info.mime_type not in allowed_image_mimes:
+                return None, None, None, "unsupported_image_type"
+            try:
+                bounded, wire_mime, _summary = bound_image_for_model(raw, info)
+            except ValueError:
+                return None, None, None, "invalid_image"
+            if wire_mime not in allowed_image_mimes:
+                return None, None, None, "unsupported_image_type"
+            out_info = sniff_image(bounded)
+            out_w = out_info.width if out_info is not None else info.width
+            out_h = out_info.height if out_info is not None else info.height
+            stored = store.put_bytes(bounded, wire_mime)
+            return stored, out_w, out_h, None
+
+        ref, width, height, err_code = await asyncio.to_thread(_normalize_and_store)
+        if err_code is not None:
+            raise HTTPException(
+                400,
+                _wd.desktop_refusal(error=err_code).envelope(code=err_code),
+            )
+    else:
+        mime_type = sniff_document_mime(raw, display_name)
+        ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
     if ref is None:
         raise HTTPException(
             503,
@@ -4705,6 +5161,8 @@ async def upload_attachment(
             bytes=ref.bytes,
             path=origin_path or None,
             stored_path=str(store.path_for(ref.digest)),
+            width=width,
+            height=height,
         )
     )
 
@@ -4966,6 +5424,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
     # announcement is the first thing the handler does, and it must not be the
     # one step that answers a bare 500 (review round 1, R6-note).
     async with errors(request):
+        # Durable one-way Guard work seal: refuse new turns before announcing admission.
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
         announced = await host(request).announce_admission(
             session_id, request_id=body.request_id, mode=body.mode
         )
@@ -4978,7 +5450,17 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         admitted = False
         try:
             try:
-                async with host(request).session(session_id) as bridge:
+                # ``admit_prompt`` binds/engages via ``_ensure_bound`` right below,
+                # so opt into ``join_warm`` on real ``DesktopSessions`` pools to
+                # avoid preempting an already-in-flight warm with a redundant
+                # ``attach_existing`` probe.
+                pool = host(request)
+                session_cm = (
+                    pool.session(session_id, join_warm=True)
+                    if isinstance(pool, DesktopSessions)
+                    else pool.session(session_id)
+                )
+                async with session_cm as bridge:
 
                     async def admit(inline_ui: bool):
                         nonlocal admitted
@@ -4990,9 +5472,22 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         # owner will, stages THOSE bytes, and returns the list to
                         # admit — the owner journals what it receives, so sending
                         # anything else is the defect. Local sessions are untouched.
-                        images = await bridge.prepare_peer_images(
-                            [image.model_dump() for image in body.images]
-                        )
+                        raw_images = [image.model_dump() for image in body.images]
+                        if (
+                            raw_images
+                            and getattr(bridge, "remote_row", None) is not None
+                            and any(
+                                img.get("digest") and not img.get("data_b64") for img in raw_images
+                            )
+                        ):
+                            from local_operator.session.attached import (
+                                _hydrate_image_refs_inline,
+                            )
+
+                            raw_images = await _hydrate_image_refs_inline(
+                                raw_images, root=store_root(request)
+                            )
+                        images = await bridge.prepare_peer_images(raw_images)
                         detail, duplicate = await bridge.remote.admit_prompt(
                             body.text,
                             command_id=body.request_id,
@@ -5027,9 +5522,13 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         )
                         admitted = True
                         # Admission can bind a cold viewer while an event
-                        # subscription is already open. Apply only its still-live
-                        # lease, never resurrect one.
-                        await bridge.refresh_watch()
+                        # subscription is already open. Apply its still-live
+                        # lease in the background so HTTP 200 never stalls up
+                        # to 5 s waiting for a watch-ack round trip.
+                        pending_watch = _schedule_bridge_refresh_watch(bridge)
+                        if pending_watch is not None:
+                            await pending_watch
+                        _bump_list_epoch(pool)
                         return {
                             "status": "admitted",
                             "command_id": body.request_id,
@@ -5074,6 +5573,7 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:
             # ``announced`` rather than an unconditional publish: a request this
@@ -5148,6 +5648,134 @@ def desktop_viewer_must_submit(receipt_type: Any) -> bool:
     )
 
 
+_MODEL_NON_SWITCH_SUBCOMMANDS = frozenset(
+    {"saved", "default", "list", "status", "clear", "reset", "--all"}
+)
+_EFFORT_NON_SWITCH_SUBCOMMANDS = frozenset({"status", "show", "list"})
+_FAST_SWITCH_TOKENS = frozenset({"on", "off", "true", "false"})
+
+
+def _is_deferrable_setting_switch(command: str, args: str) -> bool:
+    """Whether ``/command args`` is a setting-switch mutation eligible for fast deferral.
+
+    Read-only or config-persisting forms (e.g. ``/model saved``, ``/model
+    default``, ``/effort status``, ``/fast status``) stay synchronous on the
+    owner so their exact reply text is preserved.
+    """
+    trimmed = (args or "").strip()
+    if not trimmed:
+        return False
+    first = trimmed.split(None, 1)[0].lower()
+    if command == "model":
+        return first not in _MODEL_NON_SWITCH_SUBCOMMANDS
+    if command == "effort":
+        return first not in _EFFORT_NON_SWITCH_SUBCOMMANDS
+    if command == "fast":
+        return first in _FAST_SWITCH_TOKENS
+    return False
+
+
+def _parse_cold_setting_switch(command: str, args: str) -> tuple[str, Any, str | None] | None:
+    """Parse ``(kind, value, effort)`` for cold ``SettingsApplier`` delegation, or ``None``."""
+    parts = (args or "").strip().split()
+    if not parts:
+        return None
+    if command == "model":
+        if len(parts) > 2:
+            return None
+        return ("model", parts[0], parts[1].lower() if len(parts) == 2 else None)
+    if command == "effort":
+        if len(parts) != 1:
+            return None
+        return ("effort", parts[0].lower(), None)
+    if command == "fast":
+        if len(parts) != 1:
+            return None
+        token = parts[0].lower()
+        if token not in _FAST_SWITCH_TOKENS:
+            return None
+        return ("fast", token in {"on", "true"}, None)
+    return None
+
+
+def _resolved_model_selector(candidate: str | None) -> str | None:
+    """Return a well-formed ``provider/model_id`` selector, or ``None``.
+
+    ``BridgeDriver.current()`` returns ``Current(model="/")`` on a fresh
+    unconfigured install where neither the session nor ``config.yml`` specifies
+    a default model. Passing ``"/"`` to ``_validate_model`` would refuse valid
+    ``/effort`` picks as ``model_unknown: "/"``, so any candidate missing either
+    side of ``/`` is treated as unresolved.
+    """
+    if not candidate:
+        return None
+    provider, sep, model_id = candidate.partition("/")
+    if not sep or not provider.strip() or not model_id.strip():
+        return None
+    return f"{provider.strip()}/{model_id.strip()}"
+
+
+def _cold_queued_command_payload(
+    command_name: str,
+    session_id: str,
+    kind: str,
+    slot: Mapping[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
+    """Build the immediate ``CommandReceipt`` payload for a queued cold setting switch."""
+    intent_id = f"{session_id}:{kind}:{slot.get('generation', 0)}"
+    queued_outcome = SlashResult(
+        kind="notice",
+        text="queued",
+        style="info",
+        data={
+            "queued": True,
+            "request_id": request_id,
+            "intent_id": intent_id,
+        },
+    )
+    return {
+        "command": command_name,
+        "result": queued_outcome.model_dump(mode="json"),
+    }
+
+
+def _has_runtime_record(root: pathlib.Path, session_id: str) -> bool:
+    """Whether a live PID or non-stale discovery record exists for ``session_id``.
+
+    Guards cold ``SettingsApplier`` delegation so sessions with an existing
+    (possibly mute/busy or freshly gone) runtime record keep the exact owner
+    dial + ``503 runtime_busy`` / ``runtime_unreachable`` classification.
+    """
+    from local_operator.mobile import attach_client
+    from local_operator.session.runtime import registry
+
+    record, owner_pid = attach_client.find_runtime_record(root, session_id)
+    if record is not None or owner_pid is not None:
+        return True
+    try:
+        for rec, state in registry.scan(root, check_zombie=False, reap=False):
+            if getattr(rec, "session_id", None) == session_id and state != "stale":
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _route_shared_slash_supports_defer(remote: Any) -> bool:
+    """Whether ``remote.route_shared_slash`` accepts ``defer_ok`` and ``request_id``."""
+    method = getattr(remote, "route_shared_slash", None)
+    if not callable(method):
+        return False
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "defer_ok" in params and "request_id" in params
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/commands", response_model=CRUDResponse[CommandReceipt]
 )
@@ -5197,26 +5825,162 @@ async def command(session_id: str, body: Command, request: Request):
         # — the `/mcp logout` / `/login openai` class where a control was accepted
         # as a message while the route would still have run it.
         raise HTTPException(422, refusal)
-    async with errors(request), host(request).session(session_id) as bridge:
+    if spec.name not in (
+        "guard",
+        "help",
+        "session",
+        "new",
+        "fork",
+        "status",
+        "cost",
+        "context",
+        "exit",
+        "quit",
+        "export",
+    ):
+        from local_operator.guard.session_scope import is_session_sealed
 
-        async def execute():
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+    pool = host(request)
+    async with errors(request), pool.session(session_id) as bridge:
+        receipt_key = session_id + ":" + body.request_id
+        is_native_only = (
+            (spec.name == "team" and (body.args == "chart" or body.args.startswith("chart ")))
+            or (
+                spec.name == "approvals"
+                and (body.args == "default" or body.args.startswith("default "))
+            )
+            or spec.name not in OWNER_COMMANDS
+            or (
+                not body.args
+                and spec.name
+                in {"rename", "model", "effort", "fast", "approvals", "team", "agent", "loop"}
+            )
+        )
+        deferrable = (
+            not is_native_only
+            and _is_deferrable_setting_switch(spec.name, body.args)
+            and not body.bridge_ack
+            and not body.images
+        )
+        # On genuinely cold local sessions (no bound owner AND no live/stale
+        # runtime record on disk) with a configured SettingsApplier, run the
+        # replay-before-validation check, ``seen_request`` guard, and offline
+        # model/effort/fast validation BEFORE claiming ``DesktopReceipts`` so a
+        # 422 or 409 refusal never strands an unfinished ``NULL`` receipt row.
+        applier = getattr(request.app.state, "settings_applier", None) or getattr(
+            request.app.state, "settings_intents", None
+        )
+        cold_submit: tuple[Any, str, Any, str | None, Any] | None = None
+        if (
+            deferrable
+            and applier is not None
+            and bridge.remote is not None
+            and bool(getattr(bridge.remote, "is_cold", False))
+            and getattr(bridge, "remote_row", None) is None
+        ):
+            parsed = _parse_cold_setting_switch(spec.name, body.args)
             if (
-                (spec.name == "team" and (body.args == "chart" or body.args.startswith("chart ")))
-                or (
-                    spec.name == "approvals"
-                    and (body.args == "default" or body.args.startswith("default "))
-                )
-                or spec.name not in OWNER_COMMANDS
-                or (
-                    not body.args
-                    and spec.name
-                    in {"rename", "model", "effort", "fast", "approvals", "team", "agent", "loop"}
+                parsed is not None
+                and not await run_interactive(request.app, receipts(request).recorded, receipt_key)
+                and not await run_interactive(
+                    request.app, _has_runtime_record, store_root(request), session_id
                 )
             ):
+                from local_operator.model.effort import TIER_EFFORTS
+                from local_operator.server.routes import desktop_settings_intents
+                from local_operator.server.utils.settings_intents import (
+                    ACTIVE_STATES,
+                    Current,
+                )
+
+                kind, value, effort_arg = parsed
+                existing = (await applier.snapshot(session_id)).get(session_id, {})
+                replay = existing.get(kind)
+                if replay is None or replay.get("request_id") != body.request_id:
+                    seen_fn = getattr(applier, "seen_request", None)
+                    if seen_fn is not None and await seen_fn(session_id, body.request_id):
+                        raise desktop_settings_intents._generation_moved()
+                if replay is not None and replay.get("request_id") == body.request_id:
+                    # Replay precedes catalogue/target validation (matching
+                    # ``desktop_settings_intents.submit_settings_intent``): a
+                    # cached row disappearing after durable admission must not
+                    # turn a retry into a refusal.
+                    return reply(
+                        _cold_queued_command_payload(
+                            spec.name, session_id, kind, replay, body.request_id
+                        )
+                    )
+                try:
+                    current = await applier.driver.current(session_id)
+                except Exception:  # noqa: BLE001 — validate what we can without a reading
+                    current = Current()
+                model_slot = existing.get("model")
+                raw_target = (
+                    str(model_slot["value"])
+                    if model_slot and model_slot.get("state") in ACTIVE_STATES
+                    else current.model
+                )
+                target = _resolved_model_selector(raw_target)
+                if kind == "model":
+                    await desktop_settings_intents._validate_model(str(value), effort_arg)
+                elif kind == "effort":
+                    if target is not None:
+                        await desktop_settings_intents._validate_model(target, str(value))
+                    elif str(value) not in TIER_EFFORTS:
+                        raise HTTPException(
+                            422,
+                            _wd.effort_not_in_levels(
+                                model=spec.name,
+                                levels=", ".join(TIER_EFFORTS),
+                                effort=str(value),
+                            ).envelope(code="effort_unsupported"),
+                        )
+                elif kind == "fast" and value is True:
+                    if target is not None:
+                        await desktop_settings_intents._validate_fast(target)
+                cold_submit = (applier, kind, value, effort_arg, current.of(kind))
+
+        async def execute():
+            if is_native_only:
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
+            if cold_submit is not None:
+                from local_operator.server.utils.desktop_receipts import Unclaimed
+                from local_operator.server.utils.settings_intents import RequestReplaced
+
+                cold_applier, kind, value, effort_arg, base = cold_submit
+                try:
+                    _created, slot, _slots = await cold_applier.submit(
+                        session_id,
+                        kind=kind,
+                        value=value,
+                        effort=effort_arg if kind == "model" else None,
+                        request_id=body.request_id,
+                        base=base,
+                    )
+                except RequestReplaced:
+                    # Release the unfinished receipt claim inside the journal's
+                    # lock so a concurrent superseding race never strands a NULL row.
+                    raise Unclaimed({"__generation_moved__": True}) from None
+                _bump_list_epoch(pool)
+                return _cold_queued_command_payload(
+                    spec.name, session_id, kind, slot, body.request_id
+                )
             assert bridge.remote is not None
             await bridge.remote.bind_runtime()
-            await bridge.refresh_watch()
+            pending_watch = _schedule_bridge_refresh_watch(bridge)
+            if pending_watch is not None:
+                await pending_watch
             # THE THIRD DOOR, AND THE ONE THAT ALREADY BOUNDS ON THIS SIDE:
             # ``decode_images`` IS the owner's ingest (``image_blocks``), so the
             # blocks sent here are the bytes the owner journals — whether the
@@ -5239,6 +6003,18 @@ async def command(session_id: str, body: Command, request: Request):
             if body.bridge_ack:
                 outcome = await bridge.remote.route_shared_slash(
                     spec.name, body.args, images=slash_images, bridge_ack=True
+                )
+            elif deferrable and _route_shared_slash_supports_defer(bridge.remote):
+                # Live/bound model, effort, and fast switches ride the runtime's
+                # ``switch_chain`` with ``defer_ok=True`` so busy turns ACK
+                # ``queued`` in milliseconds without bypassing ``require_owner_provider``
+                # admission (which runs inside ``route_shared_slash`` before send).
+                outcome = await bridge.remote.route_shared_slash(
+                    spec.name,
+                    body.args,
+                    images=slash_images,
+                    defer_ok=True,
+                    request_id=body.request_id,
                 )
             else:
                 outcome = await bridge.remote.route_shared_slash(
@@ -5311,13 +6087,15 @@ async def command(session_id: str, body: Command, request: Request):
                     "detail": admission.detail,
                     "duplicate": admission.duplicate,
                 }
+            _bump_list_epoch(pool)
             return {"command": spec.name, "result": result}
 
-        return reply(
-            await receipts(request).run(
-                session_id + ":" + body.request_id, body.model_dump(), execute
-            )
-        )
+        receipt_outcome = await receipts(request).run(receipt_key, body.model_dump(), execute)
+        if receipt_outcome.get("__generation_moved__"):
+            from local_operator.server.routes import desktop_settings_intents
+
+            raise desktop_settings_intents._generation_moved()
+        return reply(receipt_outcome)
 
 
 async def decode_images(images: list[Image]):
@@ -5772,6 +6550,19 @@ async def answer(session_id: str, body: Answer, request: Request):
     # ``answer_gate`` is the only consumer; the queued-ask branch below answers
     # from the ask log and is not subject to it.
     deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        raise HTTPException(
+            409,
+            {
+                "code": "session_guard_sealed",
+                "text": (
+                    "This Guard work session is finished and read-only. "
+                    "Start a new session to continue."
+                ),
+            },
+        )
     # A queued ask is addressed by durable ID, not by the display epoch. Its
     # control transport must remain usable when an older owner's canonical
     # snapshot exceeds the line limit; the pool still owns lookup and retirement.
@@ -5897,6 +6688,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     probe = getattr(bridge.remote, "ask_consent_bearing", None)
                     stamped = bool(callable(probe) and probe())
                 consent_bearing = stamped
+            _bump_list_epoch(host(request))
             return reply({"detail": str(detail), "consent_bearing": consent_bearing})
         if body.epoch != bridge.remote.frontend_state.epoch:
             raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
@@ -5949,6 +6741,7 @@ async def answer(session_id: str, body: Answer, request: Request):
             ) from None
         except RuntimeError:
             raise HTTPException(409, _wd.question_no_longer_pending().envelope()) from None
+        _bump_list_epoch(host(request))
         return reply({"detail": detail})
 
 
@@ -6008,6 +6801,7 @@ async def seen(session_id: str, body: Seen, request: Request):
         # below stays byte-identical for local ids.
         forwarded = await _remote_receipt(request, session_id, body.completion_token)
         if forwarded is not None:
+            _bump_list_epoch(host(request))
             return reply(forwarded)
         return reply(await host(request).acknowledge_attention(session_id, body.completion_token))
 
@@ -6243,6 +7037,7 @@ async def archive(session_id: str, body: Archive, request: Request):
             request, session_id, action="archive" if body.archived else "unarchive"
         )
         if remote is not None:
+            _bump_list_epoch(host(request))
             return reply(remote)
         return reply(await host(request).set_archived(session_id, body.archived))
 
@@ -6333,6 +7128,7 @@ async def delete_session_route(session_id: str, body: ConfirmDeletion, request: 
             request, session_id, action="delete", confirm=bool(body.confirmed)
         )
         if remote is not None:
+            _bump_list_epoch(host(request))
             return reply(remote)
         result = await host(request).delete(session_id)
     if result.get("deleted"):
@@ -6723,6 +7519,7 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
                     "background_jobs": _running_work_counts(bridge.remote.frontend_state)[1],
                 }
             receipt = await bridge.remote.interrupt()
+            _bump_list_epoch(host(request))
             # Read AGAIN, after the press: "what survived" is a different question
             # from "was there work", and the children settle in between.
             children_running, background_jobs = _running_work_counts(bridge.remote.frontend_state)
@@ -6810,7 +7607,9 @@ async def cancel_job(session_id: str, job_id: JobId, request: Request) -> Any:
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(await _cancel_job_on_owner(bridge, session_id, job_id))
+        cancelled = await _cancel_job_on_owner(bridge, session_id, job_id)
+        _bump_list_epoch(host(request))
+        return reply(cancelled)
 
 
 async def _cancel_job_on_owner(bridge: Any, session_id: str, job_id: str) -> dict[str, Any]:
@@ -7043,11 +7842,11 @@ async def supplement_cancel(
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
-                bridge.remote, session_id=session_id, op="cancel", anchor=body.anchor, job=job
-            )
+        outcome = await _supplement_receipt(
+            bridge.remote, session_id=session_id, op="cancel", anchor=body.anchor, job=job
         )
+        _bump_list_epoch(host(request))
+        return reply(outcome)
 
 
 @router.post(
@@ -7079,10 +7878,23 @@ async def supplement_steer(
     non-blank) and again by the runtime's dispatch, which is the owner of the
     spend this op authorises.
     """
-    async with errors(request), host(request).session(session_id) as bridge:
-        assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
+    async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+        async with host(request).session(session_id) as bridge:
+            assert bridge.remote is not None
+            outcome = await _supplement_receipt(
                 bridge.remote,
                 session_id=session_id,
                 op="steer",
@@ -7090,7 +7902,8 @@ async def supplement_steer(
                 job=job,
                 text=body.text,
             )
-        )
+            _bump_list_epoch(host(request))
+            return reply(outcome)
 
 
 @router.post(
@@ -7110,13 +7923,27 @@ async def supplement_restart(
     ``supplement_cancel`` for the family's authorisation, response policy and
     refusals, and ``SupplementReceipt`` for the vocabulary.
     """
-    async with errors(request), host(request).session(session_id) as bridge:
-        assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
+    async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+        async with host(request).session(session_id) as bridge:
+            assert bridge.remote is not None
+            outcome = await _supplement_receipt(
                 bridge.remote, session_id=session_id, op="restart", anchor=body.anchor, job=job
             )
-        )
+            _bump_list_epoch(host(request))
+            return reply(outcome)
 
 
 @router.post(
@@ -7211,7 +8038,9 @@ async def move(session_id: str, body: MoveSession, request: Request):
 
         async def execute():
             try:
-                return (await move_session(bridge, body.cwd)).model_dump(mode="json")
+                moved = (await move_session(bridge, body.cwd)).model_dump(mode="json")
+                _bump_list_epoch(host(request))
+                return moved
             except RuntimeError as error:
                 raise HTTPException(409, str(error)) from None
 
@@ -7250,8 +8079,12 @@ def _sse_data(frame: Any) -> str:
 
     ``wire_json`` is shared with ``session.row_clip`` on purpose: the row and
     page budgets are counted in exactly this encoding, so the bound and the
-    record it bounds cannot drift apart.
+    record it bounds cannot drift apart. Pre-encoded fan-out frames
+    (:class:`PreEncodedFrame`) already carry the exact wire chunk and return
+    in O(1) without re-serializing per subscriber.
     """
+    if isinstance(frame, PreEncodedFrame):
+        return frame.sse_chunk
     return "data: " + wire_json(frame) + "\n\n"
 
 
@@ -7264,6 +8097,9 @@ async def events(
     frontend_replace: int = Query(default=0, ge=0),
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -7275,11 +8111,16 @@ async def events(
     # Viewer-declared (QA F5 on #3762): a client that can paint nested
     # write/edit binding rows sends 1; default 0 serves today's rows exactly.
     diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
+    # Opt-in snapshot-free delta resume on warm revisit when epoch + after_seq
+    # match the bridge's replay ring buffer (gap == False). Annotated default
+    # ``False`` keeps direct Python calls to ``routes.events(...)`` falsy
+    # instead of receiving a truthy ``Query`` sentinel.
+    delta_resume: Annotated[bool, Query()] = False,
 ):
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)
-        if open_trace.enabled() and scope is not None and open_frame == 1
+        if open_trace.enabled() and scope is not None and (open_frame == 1 or condensed == 1)
         else None
     )
     if ingress_trace is not None:
@@ -7391,7 +8232,21 @@ async def events(
         release_paint()
         await context.__aexit__(None, None, None)
 
+    query_params = getattr(request, "query_params", None)
+    # On real HTTP requests, require ``after_seq`` to be present in query params.
+    # For direct Python calls without ``query_params``, require an explicit ``int``
+    # (never ``None`` or an un-injected ``fastapi.params.Query`` sentinel).
+    is_explicit_int = isinstance(after_seq, int) and not isinstance(after_seq, bool)
+    has_after_seq = ("after_seq" in query_params) if query_params is not None else is_explicit_int
+    effective_after_seq = after_seq if is_explicit_int else 0
+    delta_resume_opts: _DeltaResumeOptions = (
+        {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
+    )
+
     async def stream():
+        # One HTTP request owns the correlation; the bridge and its cold/attach
+        # tasks may be reused by another stream of this same session.
+        wire_open_id = ingress_trace.open_id if ingress_trace is not None else None
         try:
             # THE GENERATOR IS CLOSED BEFORE THE RELEASE, AND THAT ORDER IS THE
             # FIX (F-A). On a CANCELLED teardown -- which is what an SSE client's
@@ -7419,20 +8274,30 @@ async def events(
                 bridge.events(
                     sub,
                     epoch=epoch,
-                    after_seq=after_seq,
+                    after_seq=effective_after_seq,
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
+                    condensed=bool(condensed),
+                    display_mode=display_mode,
+                    hide_cross_session=bool(hide_cross_session),
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
+                    **delta_resume_opts,
                     peer_journal_source=bool(peer_journal_source),
+                    trace_open_id=wire_open_id,
                 )
             ) as frames:
                 try:
                     async for frame in frames:
                         if not inline_ui:
-                            frame = without_desktop_inline_ui(frame)
+                            if isinstance(frame, PreEncodedFrame):
+                                frame = frame.without_inline_ui()
+                            else:
+                                frame = without_desktop_inline_ui(frame)
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
-                        if isinstance(frame, dict) and frame.get("type") == "snapshot":
+                        kind = frame.get("type") if isinstance(frame, dict) else ""
+                        is_snapshot = kind == "snapshot"
+                        if is_snapshot:
                             # The one frame proportional to the session (bounded
                             # state + a history page): encode it in a thread so a
                             # large session's open does not spend loop time here
@@ -7442,17 +8307,30 @@ async def events(
                         else:
                             text = _sse_data(frame)
                         if ser_at:
+                            # Only the first authoritative snapshot is on the
+                            # open's critical path. Resyncs and heartbeats keep
+                            # their existing uncorrelated rows.
+                            fields = {}
+                            if is_snapshot and wire_open_id is not None:
+                                fields["open_id"] = wire_open_id
+                                wire_open_id = None
                             open_trace.mark(
                                 "a.wire.frame",
                                 (time.monotonic() - ser_at) * 1000,
                                 session=session_id,
-                                kind=frame.get("type") if isinstance(frame, dict) else "",
+                                kind=kind,
                                 chars=len(text),
+                                **fields,
                             )
                         yield text
-                        if isinstance(frame, dict) and frame.get("type") == "snapshot":
-                            # Written: the first paint no longer needs the GIL to
-                            # itself, so a deferred scan may start now.
+                        if is_snapshot or (
+                            kind == "open"
+                            and isinstance(frame, dict)
+                            and bool((frame.get("payload") or {}).get("delta_resumed"))
+                        ):
+                            # Written: the first paint (or snapshot-free delta
+                            # resume) no longer needs the GIL to itself, so a
+                            # deferred scan may start now.
                             release_paint()
                 finally:
                     # STAMPED BEFORE THE GENERATOR IS CLOSED, AND THE ORDER IS
@@ -7517,6 +8395,7 @@ def feed(request: Request) -> DesktopFeed:
             # bridges that will actually announce — see
             # ``DesktopSessions.bridged_notify_sessions``.
             bridged=pool.bridged_notify_sessions,
+            executors=getattr(request.app.state, "executors", None),
         )
         request.app.state.desktop_feed = value
     return value

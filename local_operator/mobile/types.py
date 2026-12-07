@@ -249,6 +249,105 @@ def _has_image_data(images: Any) -> bool:
     )
 
 
+#: The operator→subagent family (docs/SUBAGENT_COMPOSER.md §3.3): job-addressed
+#: ops on the PARENT runtime. One tuple so the relay's passthrough, the
+#: validator and the attach client agree on the membership.
+CHILD_OPS: tuple[str, ...] = (
+    "child_input",
+    "child_set_model",
+    "child_recall",
+    "child_pause",
+    "child_status",
+)
+
+#: Attachment ceilings for ``child_input`` (§3.3). Shape-level: the byte bound
+#: is the 900 kB frame fit, these only stop a client from naming more parts
+#: than a composer can show.
+CHILD_INPUT_MAX_IMAGES = 8
+CHILD_INPUT_MAX_FILES = 8
+CHILD_INPUT_MAX_AUDIO = 1
+
+
+def _validate_child_op(op: str, frame: dict[str, Any]) -> None:
+    """Shape-check one child-addressed op (docs/SUBAGENT_COMPOSER.md §3.3).
+
+    ``job_id`` as ``job_cancel`` checks it; ``child_input`` reuses the
+    ``prompt|steer`` text/images/annotation/delivery/``command_id`` rules
+    exactly, because the row it produces is a user row of the same shape;
+    ``child_set_model`` needs the provider+model pair together or ``effort``
+    alone. Whether the id names a live child is the runtime's question.
+    """
+    if not isinstance(frame.get("job_id"), str) or not frame["job_id"]:
+        raise ValueError("job_id must be a non-empty string")
+    if op == "child_input":
+        text = frame.get("text", "")
+        images = frame.get("images", [])
+        files = frame.get("files", [])
+        audio = frame.get("audio", [])
+        has_media = (
+            _has_image_data(images)
+            or (isinstance(files, list) and bool(files))
+            or (isinstance(audio, list) and bool(audio))
+        )
+        if not isinstance(text, str) or (not text.strip() and not has_media):
+            raise ValueError("text must be a non-empty string")
+        if not isinstance(images, list) or not all(isinstance(item, dict) for item in images):
+            raise ValueError("images must be a list of objects")
+        if len(images) > CHILD_INPUT_MAX_IMAGES:
+            raise ValueError(f"at most {CHILD_INPUT_MAX_IMAGES} images per message")
+        if not isinstance(files, list) or not all(isinstance(item, dict) for item in files):
+            raise ValueError("files must be a list of objects")
+        if len(files) > CHILD_INPUT_MAX_FILES:
+            raise ValueError(f"at most {CHILD_INPUT_MAX_FILES} files per message")
+        if not isinstance(audio, list) or not all(isinstance(item, dict) for item in audio):
+            raise ValueError("audio must be a list of objects")
+        if len(audio) > CHILD_INPUT_MAX_AUDIO:
+            raise ValueError(f"at most {CHILD_INPUT_MAX_AUDIO} recording per message")
+        _input_annotation(frame)
+        _delivery(frame)
+        if "resume" in frame and not isinstance(frame.get("resume"), bool):
+            raise ValueError("resume must be a boolean")
+        if "model" in frame and frame.get("model") is not None:
+            model = frame.get("model")
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("model must be 'provider/model_id' or 'inherit'")
+            if model != "inherit" and "/" not in model:
+                raise ValueError("model must be 'provider/model_id' or 'inherit'")
+        if "inline_ui" in frame and not isinstance(frame.get("inline_ui"), bool):
+            raise ValueError("inline_ui must be a boolean")
+        if "command_id" in frame:
+            ContinuationCommand.from_json(
+                {
+                    "command_id": frame.get("command_id"),
+                    "session_id": frame.get("session_id", "control-session"),
+                    "text": text,
+                    "images": images,
+                }
+            )
+    elif op == "child_set_model":
+        provider = frame.get("provider")
+        model_id = frame.get("model_id")
+        effort = frame.get("effort")
+        has_pair = isinstance(provider, str) and provider.strip() and isinstance(model_id, str)
+        has_pair = bool(has_pair and str(model_id).strip())
+        half_pair = (provider is not None or model_id is not None) and not has_pair
+        if half_pair:
+            raise ValueError("provider and model_id must be given together")
+        has_effort = isinstance(effort, str) and bool(effort.strip())
+        if effort is not None and not has_effort:
+            raise ValueError("effort must be a non-empty string")
+        if not has_pair and not has_effort:
+            raise ValueError("child_set_model needs provider+model_id or effort")
+        if "request_id" in frame and not isinstance(frame.get("request_id"), str):
+            raise ValueError("request_id must be a string")
+    elif op == "child_recall":
+        if not isinstance(frame.get("command_id"), str) or not frame["command_id"]:
+            raise ValueError("command_id must be a non-empty string")
+    elif op == "child_pause":
+        if "reason" in frame and not isinstance(frame.get("reason"), str):
+            raise ValueError("reason must be a string")
+
+
 def validate_control_frame(frame: dict[str, Any]) -> None:
     """Reject malformed authenticated mutations before dispatch side effects."""
     if not isinstance(frame, dict):
@@ -525,10 +624,15 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
         # closed — an older runtime answers `unknown op`, which the caller reads
         # as "this session cannot be re-homed" and reports as zero moved
         # sessions. Additive; no PROTOCOL_VERSION bump.
-        for name in ("expected", "provider", "model_id"):
+        for name in ("expected", "provider"):
             value = frame.get(name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-empty string")
+        model_id = frame.get("model_id")
+        # Empty is an intentional omission; a missing field or whitespace is
+        # still malformed. Older runtimes reject empty rather than mis-pin it.
+        if not isinstance(model_id, str) or (model_id and not model_id.strip()):
+            raise ValueError("model_id must be a model ID or an empty string")
     elif op == "peer_set_model":
         # Another local lop session switching THIS one's model (`send model=` /
         # `lop model`). SHAPE only: whether the pair is servable is the
@@ -554,6 +658,8 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
         # than forwarded to a lookup for "".
         if not isinstance(frame.get("job_id"), str) or not frame["job_id"]:
             raise ValueError("job_id must be a non-empty string")
+    elif op in CHILD_OPS:
+        _validate_child_op(op, frame)
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +778,18 @@ ControlOp = Literal[
     # the ask ops: an OLD registrant answers `unknown op` gracefully — no
     # ``PROTOCOL_VERSION`` bump.
     "job_cancel",  # {job_id}
+    # The operator→subagent family (docs/SUBAGENT_COMPOSER.md §3.3): message,
+    # re-model, recall, pause and inspect ONE child by job id, on the PARENT
+    # runtime. Job-addressed like `job_cancel`, implemented once in
+    # `SubagentComms`, reached by every surface through this wire. Additive:
+    # an OLD registrant answers `unknown op`, which each client renders as
+    # "this session's runtime predates subagent messaging".
+    # {job_id, command_id, text, images?, files?, audio?, delivery?, resume?, model?}
+    "child_input",
+    "child_set_model",  # {job_id, provider?, model_id?, effort?}
+    "child_recall",  # {job_id, command_id}
+    "child_pause",  # {job_id, reason?}
+    "child_status",  # {job_id} -> result payload
 ]
 
 # Events the registrant streams to the daemon.
@@ -842,6 +960,10 @@ class TranscriptEntry:
     calls_tools: bool = False
     custom_type: str = ""
     terminal: bool = False
+    # An Ask summary selected from the whole uncompressed argument list.
+    # False opts out of question captions; absent means an older/unknown row.
+    # Like summary, this must survive a frame cap dropping expansion details.
+    ask_caption_safe: bool | None = None
     # Durable replay keeps the marked source beside the display row. It is
     # never an ordinary row field on the wire; only negotiated overlays use it.
     _inline_ui_source: str | None = field(default=None, repr=False, compare=False)
@@ -864,6 +986,8 @@ class TranscriptEntry:
             data.pop("custom_type", None)
         if not self.terminal:
             data.pop("terminal", None)
+        if self.ask_caption_safe is None:
+            data.pop("ask_caption_safe", None)
         return data
 
 
@@ -946,6 +1070,15 @@ class SubagentRow:
     transcript: list[TranscriptEntry] = field(default_factory=list)
     todos: list[TodoPhase] = field(default_factory=list)
     activity: str = ""
+    #: The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5),
+    #: additive so an older phone ignores them. ``transcript_seq`` is the
+    #: child's retained-event count — the phone refetches the child page when
+    #: it or ``status`` moves instead of opening a second SSE route;
+    #: ``input_ready`` is "live or pending: a send lands without ``resume``".
+    transcript_seq: int = 0
+    streaming: bool = False
+    queued_steers: int = 0
+    input_ready: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -1457,11 +1590,16 @@ class SessionProjection:
     #: kinds without a tuned cap. SPARSE like ``supplements``: an empty map is
     #: popped so a frame without switches stays byte-identical.
     settings_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Only a live runtime can state its effective identity. An empty team in
+    #: that statement means unbound; omission is unknown (durable/older owner).
+    effective_identity: dict[str, str] | None = None
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
         if not self.settings_results:
             data.pop("settings_results", None)
+        if self.effective_identity is None:
+            data.pop("effective_identity", None)
         # THE ROWS SERIALISE THROUGH THEIR OWN ``to_json``, not through
         # ``asdict``'s walk of them. Every dataclass field survives ``asdict``
         # with its DEFAULT, so the condensation facts came out on every row of

@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import yaml
 
 from local_operator import keymap as _keymap
+from local_operator.config import DEFAULT_TOOL_APPROVAL_MODE
 from local_operator.config_writer import config_write_lock, serialized_config_write
 from local_operator.i18n import catalogues as _catalogues
 from local_operator.i18n import runtime as _i18n_runtime
@@ -80,6 +81,7 @@ from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
 from local_operator.i18n.keys import wire_voice as _wv
+from local_operator.i18n.keys import wire_vpn as _vpn
 from local_operator.i18n.messages import Msg as _Msg
 from local_operator.memory import DEFAULT_EXCLUDED_DEVICES, SCOPES
 from local_operator.memory_capture import (
@@ -151,6 +153,9 @@ _CHILD_SETTINGS_NAMESPACES = (
     # The per-runtime memory guard (``session.runtime_memory.*``): its own child
     # namespace so its rows never move the audited ``wire.settings`` hash.
     "wire.runtime_memory",
+    # Opt-in VPN keep-alive (``vpn.*``): its own child namespace so its rows
+    # never move the audited ``wire.settings`` hash.
+    "wire.vpn",
 )
 
 
@@ -1001,6 +1006,11 @@ SECTIONS: tuple[Section, ...] = (
     # LIVE: the one key here is read by the credential-write hook at the moment
     # a sign-in lands (`tunnels.install.auto_setup_enabled`), never cached.
     Section("phone_access", _t(_pa.title()), Scope.LIVE, _t(_pa.description())),
+    # LIVE: every settings write/reset reconciles the opt-in background VPN
+    # supervisor (`vpn.install.sync_vpn_service`), and the running supervisor
+    # re-reads `config.yml` on every cycle (retiring cleanly when turned off
+    # without dropping active human VPN tunnels).
+    Section("vpn", _t(_vpn.section_title()), Scope.LIVE, _t(_vpn.section_description())),
     # The static file routes' served roots (``server/utils/static_roots.py``).
     # LIVE: the roots are rebuilt from the config on every request, so an edit
     # lands on the next thumbnail or preview with no restart.
@@ -3484,7 +3494,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="approvals",
         label=_t(_ws.tool_approval_mode_label()),
         kind=Kind.ENUM,
-        default="ask",
+        default=DEFAULT_TOOL_APPROVAL_MODE,
         # 58 cells, and the number is the LADDER's, not a taste call. The detail
         # line composes ``<help> · default: <default>`` when the row is off its
         # default and sheds whole rungs to fit — so the budget that decides
@@ -5134,7 +5144,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="guardrails",
         label=_t(_gr.judge_timeout_s_label()),
         kind=Kind.FLOAT,
-        default=20.0,
+        default=30.0,
         help=_t(_gr.judge_timeout_s_help()),
         minimum=1.0,
         maximum=120.0,
@@ -5442,7 +5452,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="query_budget",
         label=_t(_ws.bash_query_budget_seconds_label()),
         kind=Kind.INT,
-        default=60,
+        default=120,
         help=(_t(_ws.bash_query_budget_seconds_help())),
     ),
     # -- shell_environment ----------------------------------------------
@@ -6982,6 +6992,65 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         synonyms=("idle", "push", "mobile", "presence"),
     ),
+    # -- opt-in VPN keep-alive ------------------------------------------------
+    # OFF by default. Literals mirror ``local_operator.vpn.settings`` (pinned
+    # by ``tests/unit/test_settings_io.py::_vpn_consumer_defaults``) so this
+    # module keeps ``local_operator.vpn`` off its import path.
+    Setting(
+        key="vpn.enabled",
+        path=("vpn", "enabled"),
+        section="vpn",
+        label=_t(_vpn.enabled_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_vpn.enabled_help()),
+        choices=_bool_choices(
+            _t(_vpn.enabled_choice_true_description()),
+            _t(_vpn.enabled_choice_false_description()),
+        ),
+        synonyms=("aws", "saml", "sso", "reconnect"),
+    ),
+    Setting(
+        key="vpn.profiles",
+        path=("vpn", "profiles"),
+        section="vpn",
+        label=_t(_vpn.profiles_label()),
+        kind=Kind.TEXT,
+        default="",
+        help=_t(_vpn.profiles_help()),
+        placeholder=_t(_vpn.profiles_placeholder()),
+        empty_unsets=True,
+        synonyms=("saml", "sso", "split"),
+    ),
+    Setting(
+        key="vpn.defer_while_active_s",
+        path=("vpn", "defer_while_active_s"),
+        section="vpn",
+        label=_t(_vpn.defer_while_active_s_label()),
+        kind=Kind.INT,
+        default=20,
+        help=_t(_vpn.defer_while_active_s_help()),
+        minimum=0,
+        maximum=600,
+        unit="seconds",
+        gated_by="vpn.enabled",
+        synonyms=("delay", "interrupt", "busy"),
+    ),
+    Setting(
+        key="vpn.prevent_idle_sleep",
+        path=("vpn", "prevent_idle_sleep"),
+        section="vpn",
+        label=_t(_vpn.prevent_idle_sleep_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_vpn.prevent_idle_sleep_help()),
+        choices=_bool_choices(
+            _t(_vpn.prevent_idle_sleep_choice_true_description()),
+            _t(_vpn.prevent_idle_sleep_choice_false_description()),
+        ),
+        gated_by="vpn.enabled",
+        synonyms=("power", "overnight"),
+    ),
 )
 
 #: ``key -> Setting`` for the lookups the CLI and the page both do.
@@ -7100,6 +7169,11 @@ def read_setting(manager: "ConfigManager", setting: Setting) -> Any:
         # Registry projections and the request parser must agree even for an
         # old file carrying only an explicit legacy boolean.
         return effective_account_selection_policy(manager.get_config().values)
+    if setting.key == "tool_approval_mode":
+        # Project exactly what the gate uses, not the registry's first-run
+        # default. Invalid or out-of-band values must display Ask, not Auto.
+        mode = manager.get_config_value(setting.key, "ask")
+        return "auto" if str(mode).strip().lower() == "auto" else "ask"
     raw = _walk(manager.get_config().values, setting.path)
     if raw is _MISSING:
         return setting.default
@@ -7135,15 +7209,22 @@ def read_setting(manager: "ConfigManager", setting: Setting) -> Any:
     return raw
 
 
+def setting_default(manager: "ConfigManager", setting: Setting) -> Any:
+    """The value a reset will actually restore for this config root."""
+    if setting.key == "tool_approval_mode":
+        return manager.tool_approval_default()
+    return setting.default
+
+
 def is_default(manager: "ConfigManager", setting: Setting) -> bool:
-    """Whether the stored value equals the shipped default.
+    """Whether the stored value equals the applicable default.
 
     Immediate-write's one real cost is undo, so the page marks changed rows and
     offers a reset on them. Compared by VALUE and not by presence: a user who
     explicitly typed the default has not changed anything, and highlighting the
     row would be a lie about the state of their config.
     """
-    return read_setting(manager, setting) == setting.default
+    return read_setting(manager, setting) == setting_default(manager, setting)
 
 
 # ---------------------------------------------------------------------------

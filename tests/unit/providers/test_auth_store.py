@@ -3829,9 +3829,9 @@ async def test_first_pick_prefers_definite_usable_capacity(
         account_preflight_key,
     )
 
-    store = AuthStore(tmp_path / "auth.db")
     path = tmp_path / "usage.db"
-    monkeypatch.setattr(store, "_usage_cache_store", lambda: UsageCacheStore(path))
+    cache = UsageCacheStore(path)
+    store = AuthStore(tmp_path / "auth.db", usage_cache=cache)
     now = store._now_ms()
     good = store.upsert_credential(
         "openai", {**_oauth(access="synthetic-good"), "email": "good@example.test"}
@@ -3839,7 +3839,6 @@ async def test_first_pick_prefers_definite_usable_capacity(
     spent = store.upsert_credential(
         "openai", {**_oauth(access="synthetic-spent"), "email": "spent@example.test"}
     )
-    cache = UsageCacheStore(path)
     reports = []
     for row in (good, spent):
         usable = row.id == good.id

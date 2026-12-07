@@ -210,10 +210,10 @@ def refusal_message(name: str, arguments: Any, raw: str | None = None) -> str | 
     the call. Other refusals (unparseable/invalid shape, size cap) keep the generic
     text the loop always gave: their internal wording is about retention, not the fact.
     """
-    from local_operator.memory import MemoryError, SensitiveValueError
-
     if not is_memory(name, arguments):
         return None
+    from local_operator.memory import MemoryError, SensitiveValueError
+
     try:
         _check(name, arguments, raw)
     except SensitiveValueError as exc:
