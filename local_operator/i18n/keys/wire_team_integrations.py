@@ -47,6 +47,10 @@ def ask_details_permissions(*, permissions: str) -> Msg:
     return Msg("wire.team_integrations.ask.details.permissions", {"permissions": permissions})
 
 
+def ask_details_settings(*, settings: str) -> Msg:
+    return Msg("wire.team_integrations.ask.details.settings", {"settings": settings})
+
+
 def ask_enable_hook_question(*, source: str, hook_name: str, app_name: str, org_name: str) -> Msg:
     return Msg(
         "wire.team_integrations.ask.enable_hook.question",
@@ -72,6 +76,13 @@ def ask_rotate_token_question(*, token_id: str, app_name: str, org_name: str) ->
     return Msg(
         "wire.team_integrations.ask.rotate_token.question",
         {"token_id": token_id, "app_name": app_name, "org_name": org_name},
+    )
+
+
+def ask_update_channel_question(*, channel: str, app_name: str, org_name: str) -> Msg:
+    return Msg(
+        "wire.team_integrations.ask.update_channel.question",
+        {"channel": channel, "app_name": app_name, "org_name": org_name},
     )
 
 

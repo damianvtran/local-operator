@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.team_integrations",
-  "history_sha256": "d28631961a6865a3e97468635bb2c92a589dd453da04656610dc33e2204ae4dc",
+  "history_sha256": "7cb6dfd60a57d8a502e0a899a89f2c95b8203a06241f7833afa5dc54ddaf184d",
   "entries": [
     {
       "locale": "ru",
@@ -106,6 +106,35 @@
       "status": "passed",
       "keys_audited": 24,
       "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: 'Включить автоматизацию {source} «{hook_name}» для «{app_name}» в {org_name}?' accurately conveys turning on the named automation for the app/org, uses impersonal infinitive register matching sibling questions and corpus 'Включить' / accusative 'автоматизацию {source}', uses Russian guillemets «…» and '?' with no leading space per ru.md, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized with 0 bidi controls. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered UI frame or native-speaker review claimed."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "2c6ebcacccd4dd5550f86e193aec7763e2f726290dbde81953b11e384f4c993c",
+      "target_sha256": "6e8b7d0b489e904e4c46f9e597d94e3cbe311075b857fe1ceb080f1ffba0dfbd",
+      "context_sha256": "223c51a67e239cc3d6bbe9fd03ae77270be70998b7c8e24a67f8616b791a0f9a",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-06",
+        "provenance": "Translated in commit c3738c6078f7e862407a41e51da05376d18e9ce8 on feat/team-integrations-update-channel (2026-12-06); translator agent/session and model were not named in the commit message or audit brief. The auditor authored no catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "dae2f1ad31c9",
+        "model": "openai/gpt-6.2-sol",
+        "fallback": "none observed in this session",
+        "date": "2026-12-06",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 26,
+      "note": "Independent delta audit at c3738c6078f7e862407a41e51da05376d18e9ce8: ask.details.settings and ask.update_channel.question; 24 prior message values equal to base ca02db929c4. Both preserve exact ICU arguments, channel/app/org scope, neutral decision wording, and the unchanged technical diff; NFC and no manual bidi controls. Neutral infinitive Обновить, glossary настройки and sibling «…» app-name framing; no space before colon or question mark. Verified render_message and actual ask_question(AskCopy(op=\"update_channel\", ...)) for localized titles, settings and cancel-first options in a synthetic isolated process with preview eligibility. No native speaker review or rendered terminal shaping claimed."
     }
   ]
 }

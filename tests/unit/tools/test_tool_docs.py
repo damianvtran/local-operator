@@ -760,7 +760,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``
     # and ``disable_hook`` to the op enum, description, and ``hook_id`` field.
-    "integrations": 558,
+    # 558 -> 650 (integrations update_channel): adds ``update_channel`` op plus
+    # ``wake_min_severity``, ``configured_mentions``, and
+    # ``allow_deterministic_runbooks`` fields.
+    "integrations": 650,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
