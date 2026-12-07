@@ -603,3 +603,28 @@ def test_a_receiver_refused_the_singleton_clears_its_record_and_exits_75(
     )
     assert asyncio.run(coroutine) == 75
     assert calls == ["start", "clear"]
+
+
+def test_batch_reader_requires_protocol_process_start_and_held_lock(tmp_path, monkeypatch):
+    path = rr.record_path(tmp_path)
+    record = {"pid": 42, "started_at": 3.0, "singleton": rr.SINGLETON_HELD}
+    state = {"process_start": "same process birth", "held": True}
+    monkeypatch.setattr(
+        rr, "_batch_reader_holds_lock", lambda root, pid: state["held"] and pid == 42
+    )
+    monkeypatch.setattr(
+        rr,
+        "_receiver_alive",
+        lambda pid, root, *, expected_start: (
+            expected_start == state["process_start"] and root == tmp_path and pid == 42
+        ),
+    )
+    rr._write(path, record)  # a legacy holder has no reader claim
+    assert rr.batch_release_reader(tmp_path) is None
+    record.update(owner_release_batch_reader=1, process_start=state["process_start"])
+    rr._write(path, record)
+    assert rr.batch_release_reader(tmp_path) == (42, 3.0)
+    state["held"] = False
+    assert rr.batch_release_reader(tmp_path) is None
+    state.update(held=True, process_start="recycled pid")
+    assert rr.batch_release_reader(tmp_path) is None

@@ -582,8 +582,8 @@ def static_feature_flags() -> dict[str, Any]:
         # B4b held messages (operator decision a-3f46): `GET
         # /v1/desktop/team-bridge/holds` and `POST …/holds/{id}/deliver|discard`.
         # The key says the ROUTES exist, never that the feature is on: the list
-        # answers `enabled` from `team_bridge.hold_release` (default off), and a
-        # UI without this key shows nothing new. 1 is the route-contract version.
+        # answers `enabled` from live release/review settings. Version 1 keeps
+        # the single-message routes; the live map can add batch support at 2.
         "team_bridge_hold_release": 1,
         # The chief-of-staff read grant (agent-server §17): `PUT`/`DELETE
         # /v1/desktop/team-bridge/conversations/{id}/cos-read`, both guarded
@@ -1487,8 +1487,10 @@ def live_feature_flags() -> dict[str, Any]:
     from local_operator.community import community_enabled
     from local_operator.references import at_references_enabled
     from local_operator.remote_compute import is_enabled as remote_compute_enabled
+    from local_operator.team_bridge.hold_release import batch_writer_reader
 
     return {
+        **({"team_bridge_hold_release": 2} if batch_writer_reader() is not None else {}),
         # LOCAL OPERATOR COMMUNITY (RFC v2.4 §7.2): the `/v1/desktop/community/*`
         # member door. CONDITIONAL, a live fact like ``remote_compute``: the
         # routes answer `community_disabled` while ``LOCAL_OPERATOR_COMMUNITY``

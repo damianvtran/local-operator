@@ -4707,12 +4707,11 @@ async def owner_audit_attachment(
 # writes sign a write-once local record and NEVER call the hub; the connector
 # consumes the record on its next pass (``server/utils/desktop_team_bridge_holds``).
 #
-# GATES. The router's desktop bearer (the chief of staff's ``bash`` has none);
-# the captured-owner receipt ``expected_account_id`` on every call, checked
-# against the SIGNED-IN account and the committed owner by the read slice's
-# resolver; the operator key's signature; and ``team_bridge.hold_release``
-# (off by default: the list answers ``enabled: false`` and writes refuse with
-# ``hold_release_off``). Every answer is ``private, no-store``.
+# GATES. The desktop bearer authenticates the transport, not human presence
+# or isolation from same-user code. The captured account must match the signed-in
+# account and committed owner. The local release/review settings default on;
+# the batch writer is a separate opt-in. The operator key signs each decision
+# or exact batch. Every answer is private, no-store.
 
 #: Machine codes → status for the hold routes. A code not listed is a bug here.
 _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
@@ -4720,6 +4719,7 @@ _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
     "hold_not_releasable": (409, "this message can't be delivered or discarded from here"),
     "snapshot_stale": (409, "this message changed since you saw it; reload and try again"),
     "already_decided": (409, "this message was already delivered or discarded"),
+    "batch_unavailable": (409, "batch release is unavailable on this machine"),
     "deliver_expired": (409, "this message is too old to deliver; you can still discard it"),
     "release_signing_unavailable": (
         409,
@@ -4758,6 +4758,62 @@ class TeamBridgeHoldDecision(_Strict):
             if value is not None and not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError("body_sha256 and hold_receipt must be lowercase sha256 hex")
         return self
+
+
+class TeamBridgeHoldBatchItem(_Strict):
+    message_id: str = Field(min_length=1, max_length=128, pattern=_CONVERSATION_MESSAGE_ID)
+    conversation_id: str = Field(min_length=1, max_length=128, pattern=CONVERSATION_ID_PATTERN)
+    body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    hold_receipt: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+async def _hold_batch_selection(
+    request: Request,
+) -> tuple[str, str, list[tuple[str, str, str, str]]]:
+    import json
+
+    from local_operator.team_bridge.hold_release import BATCH_MAX
+
+    class Selection(_Strict):
+        expected_account_id: str = Field(min_length=1, max_length=128)
+        action: Literal["deliver", "discard"]
+        items: list[TeamBridgeHoldBatchItem] = Field(min_length=1, max_length=BATCH_MAX)
+
+    def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate field")
+        return obj
+
+    # One page of 100 fixed-grammar items; 512 bytes per item covers the
+    # maximal IDs/hash and JSON keys with room for the enclosing request.
+    wire_budget = (BATCH_MAX + 1) * 512
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > wire_budget:
+            _raise_hold("invalid_request")
+        raw.extend(chunk)
+    try:
+        body = Selection.model_validate(json.loads(raw, object_pairs_hook=object_pairs))
+    except (ValueError, RecursionError):
+        _raise_hold("invalid_request")
+    if not is_account_id(body.expected_account_id):
+        _raise_hold("invalid_request")
+    items = []
+    seen = set()
+    for item in body.items:
+        if (
+            item.message_id in seen
+            or (item.body_sha256 is None) == (item.hold_receipt is None)
+            or (body.action == "deliver" and item.hold_receipt is not None)
+        ):
+            _raise_hold("invalid_request")
+        seen.add(item.message_id)
+        if item.body_sha256 is not None:
+            items.append((item.message_id, item.conversation_id, "body_sha256", item.body_sha256))
+        elif item.hold_receipt is not None:
+            items.append((item.message_id, item.conversation_id, "hold_receipt", item.hold_receipt))
+    return body.expected_account_id, body.action, items
 
 
 def _raise_hold(code: str) -> NoReturn:
@@ -4860,6 +4916,69 @@ async def _decide_hold(
     except holds.HoldRefused as refusal:
         _raise_hold(refusal.code)
     return reply(payload)
+
+
+@router.post("/v1/desktop/team-bridge/holds/batch", response_model=CRUDResponse[Any])
+async def decide_hold_batch(
+    request: Request,
+    response: Response,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Sign an exact frozen selection once; record all decisions, or none."""
+    from local_operator.server.utils import desktop_team_bridge_holds as holds
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+    from local_operator.team_bridge.read_context import (
+        ReadRefused,
+        resolve_read_context,
+        wire_for,
+    )
+    from local_operator.team_bridge.store import StoreRefused
+
+    response.headers["Cache-Control"] = OWNER_AUDIT_CACHE_CONTROL
+    if request.query_params:
+        _raise_hold("invalid_request")
+    account, word, items = await _hold_batch_selection(request)
+    root = config_manager.config_dir
+    wire = wire_for(root)
+
+    async def live_owner() -> Any:
+        context = await resolve_read_context(root, expected_account_id=account, wire=wire)
+        if context.read_only:
+            raise ReadRefused("history_context_unavailable")
+        return context.owner
+
+    try:
+        owner = await live_owner()
+        prepared = await asyncio.to_thread(
+            holds.prepare_batch,
+            root,
+            owner,
+            word=word,
+            account_id=account,
+            items=items,
+        )
+        if isinstance(prepared, dict):
+            if await live_owner() != owner:
+                _raise_hold("snapshot_stale")
+            return reply(prepared)
+        signature, key_id = await asyncio.to_thread(holds.sign_batch, root, owner, prepared)
+        # The OAuth/account check can await; do it after presence and before any
+        # write lock. The transaction independently fences the enrollment row.
+        if await live_owner() != owner:
+            _raise_hold("snapshot_stale")
+        return reply(
+            await asyncio.to_thread(holds.commit_batch, root, owner, prepared, signature, key_id)
+        )
+    except holds.HoldRefused as refusal:
+        _raise_hold(refusal.code)
+    except StoreRefused:
+        _raise_hold("state_unavailable")
+    except BridgeSignInRequired as exc:
+        _raise_sign_in(exc)
+    except BridgeRefusal as exc:
+        _raise_bridge(exc)
+    except ReadRefused as exc:
+        _raise_read(exc.code)
 
 
 @router.post("/v1/desktop/team-bridge/holds/{message_id}/deliver", response_model=CRUDResponse[Any])

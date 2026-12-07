@@ -4347,6 +4347,12 @@ def _replay_consumed_release(
 
     from local_operator.team_bridge import hold_release as hr
 
+    # The setting-off replay can be reached before the caller verifies a v1
+    # row. A batch marker never gets that shortcut: require this exact member.
+    if hr.is_batch_release(release) and not hr.verify_row(
+        release, hr.anchor_spki(store.config_dir)[0]
+    ):
+        return None
     deliver = release.get("word") == "deliver"
     committed = store.receipt_for_message(owner, envelope.message_id)
     if not (

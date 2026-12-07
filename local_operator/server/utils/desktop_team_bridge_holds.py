@@ -1,23 +1,23 @@
 """The desktop's B4b hold reads and Deliver/Discard writes, over the LOCAL bridge store.
 
 WHY A MODULE RATHER THAN CODE IN THE ROUTES (the ``desktop_approvals`` shape).
-Three routes answer from one seam, so the list, the releasability rule and the
+The routes answer from one seam, so the list, the releasability rule and the
 write cannot grow two policies. Operator decision a-3f46; B4b DESIGN §3, §7.1;
 DECISIONS Amendment 1.
 
-THE ROUTE NEVER CALLS THE HUB AND NEVER DELIVERS. It writes ONE signed,
-write-once ``owner_releases`` row. The connector's next pass consumes it inside
+THE WRITE NEVER DELIVERS OR MUTATES THE HUB. It records the signed word for
+one or more exact holds. The connector's next pass consumes each record inside
 screening (``screening._consume_owner_release``), re-verifying the signature
 and the decision, and then the existing spine admits, reserves, posts the card
 and wakes — or posts the reject. A second delivery path beside the connector's
 would have to rebuild claims, reservations and the at-least-once rules
 (DESIGN §3.1, option B, rejected).
 
-WHO CAN CALL THIS. The router is gated by the desktop bearer, which reaches the
-daemon through a descriptor, not the environment, so the chief of staff's
-``bash`` cannot present it (DESIGN §4). The bridge tool has no release op and
-there is no CLI write verb. On a ``file-only`` key host any process running as
-this user can read the key and sign; and on ANY host same-user code that writes
+WHO CAN CALL THIS. The router is gated by the desktop bearer. The bearer is
+transport authentication, not an operator gesture or a same-user boundary.
+The bridge tool has no release op and there is no CLI write verb. On a
+``file-only`` key host any process running as this user can read the key and
+sign; and on ANY host same-user code that writes
 the bridge store can forge an ordinary model allow without this path at all
 (security review S-9). The card discloses the first (D3).
 
@@ -34,8 +34,9 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from local_operator.team_bridge import hold_release as hr
 from local_operator.team_bridge.screening import HOLD_CODES
@@ -169,6 +170,7 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
             continue
         rows[bare] = {
             "message_id": bare,
+            "stored_key": stored,
             "conversation_id": conversation_id
             or (prior["conversation_id"] if prior is not None else ""),
             "seq": seq if seq is not None else (prior["seq"] if prior is not None else None),
@@ -227,6 +229,19 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
         held_at = float(decision["created_at"]) if decision is not None else row["created_at"]
         deliver_until = held_at + hr.DELIVER_WINDOW_S if eligible else None
         release = store.owner_release(owner, bare)
+        if (
+            release is not None
+            and hr.is_batch_release(release)
+            and not (
+                hr.verify_row(release, hr.anchor_spki(config_dir)[0])
+                and decision is not None
+                and hr.release_matches_decision(release, decision)
+            )
+        ):
+            # A corrupt/stale claimed batch must not appear as the person's
+            # recorded decision or invite a click that cannot overwrite it.
+            release = None
+            eligible = False
         # EVERY eligible hold can be discarded (operator report 2026-11-24):
         # a write-once conflict's Discard settles locally in ``decide``
         # (``hold_release.LOCAL_DISCARD_HOLD_CODES``) instead of being refused.
@@ -454,16 +469,76 @@ def decide(
     now = time.time() if now is None else float(now)
     existing = store.owner_release(owner, message_id)
     if existing is not None:
+        if hr.is_batch_release(existing) and not hr.verify_row(
+            existing, hr.anchor_spki(config_dir)[0]
+        ):
+            raise HoldRefused(409, "state_unavailable")
         if existing["word"] != word:
             raise HoldRefused(409, "already_decided")
         return _receipt(existing)
-    rows = _conversation_rows(store, owner)
+    row, decision, _held_key, _held_at, reason = _prepare_release(
+        config_dir,
+        store,
+        owner,
+        _conversation_rows(store, owner),
+        message_id=message_id,
+        conversation_id=conversation_id,
+        body_sha256=body_sha256,
+        word=word,
+        account_id=account_id,
+        now=now,
+        hold_receipt=hold_receipt,
+    )
+    signature, key_id = _sign(config_dir, word, hr.payload_for_row(row))
+    row.update(signature=signature, key_id=key_id)
+    try:
+        if reason is not None:
+            written = store.record_owner_release_local_terminal(
+                owner,
+                row,
+                outcome=OWNER_RELEASE_LOCAL_TERMINAL,
+                reason=reason,
+                deliver_until=float(decision["created_at"]) + hr.DELIVER_WINDOW_S,
+                now=now,
+            )
+        else:
+            written = store.record_owner_release(owner, row)
+    except StoreRefused as failure:
+        _refuse_store(failure)
+    if reason is not None:
+        hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
+        return _receipt(written)
+    hr.log_release(f"recorded word={word}")
+    # The next connector pass picks it up, rather than waiting for hold backoff.
+    try:
+        store.make_holds_due(owner, str(decision["hold_code"]), now=time.time())
+    except StoreRefused:
+        pass
+    return _receipt(written)
+
+
+def _prepare_release(
+    config_dir: Path,
+    store: Store,
+    owner: Any,
+    rows: dict[str, dict[str, Any]],
+    *,
+    message_id: str,
+    conversation_id: str,
+    body_sha256: str | None,
+    word: str,
+    account_id: str,
+    now: float,
+    hold_receipt: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], str, float, str | None]:
+    """One eligibility and signed-row builder, shared by the single and batch routes."""
     held = rows.get(message_id)
     decision = store.work_scope_decision(owner, message_id)
     if (
         held is None
         or held["hold_code"] not in hr.RELEASABLE_HOLD_CODES
         or decision is None
+        or held["hold_code"] != decision.get("hold_code")
         or not decision.get("eligible")
         or not hr.trusted_decision(decision)
     ):
@@ -503,24 +578,6 @@ def decide(
         # The committed receipt is no longer one a Deliver can commit over
         # (a reject, an owner-release head, damage): nothing to sign.
         raise HoldRefused(409, "hold_not_releasable")
-    message = hr.release_payload(
-        owner_key=_owner_key(owner),
-        generation=int(owner.enrollment_generation),
-        conversation_id=conversation_id,
-        message_id=message_id,
-        body_sha256=str(decision["body_sha256"]),
-        envelope_digest=str(decision["envelope_digest"]),
-        hold_code=str(decision["hold_code"]),
-        screener_provider=str(decision["screener_provider"]),
-        screener_model=str(decision["screener_model"]),
-        template_sha256=str(decision["template_sha256"]),
-        categories=hr.decoded_categories(decision),
-        screener_verdict=str(decision.get("screener_verdict") or ""),
-        screener_hop=-1 if decision.get("screener_hop") is None else int(decision["screener_hop"]),
-        screener_preferred=bool(decision.get("screener_preferred")),
-        word=word,
-        decided_at=now,
-    )
     # THE LOCAL TERMINAL (follow-on to PR #4358). A receipt-bound Discard means
     # the renderer sent a hold receipt instead of a body hash: no body was
     # presented, so no hub confirmation of the record was obtained. That is the
@@ -547,19 +604,11 @@ def decide(
     # settles; it is recorded under its own audit ``reason``.
     deliver_until = float(decision["created_at"]) + hr.DELIVER_WINDOW_S
     local_code = word == "discard" and str(decision["hold_code"]) in hr.LOCAL_DISCARD_HOLD_CODES
-    settle_locally = word == "discard" and (
-        local_code or (hold_receipt is not None and now > deliver_until)
-    )
-    try:
-        signature, key_id = hr.sign_release(config_dir, message)
-    except hr.ReleaseSigningUnavailable as exc:
-        # The one trace a failed click leaves: without it a refused Deliver or
-        # Discard is invisible in the logs. Closed codes only (content law).
-        # WARNING: the desktop sets no LOG_LEVEL, so its serve root drops INFO.
-        hr.log_release(
-            f"signing_unavailable word={word} reason={exc.reason}", level=logging.WARNING
-        )
-        raise HoldRefused(409, "release_signing_unavailable") from None
+    reason = None
+    if local_code:
+        reason = "write_once_conflict_committed_allow"
+    elif word == "discard" and hold_receipt is not None and now > deliver_until:
+        reason = "hub_unconfirmed_after_deliver_window"
     release_row = {
         "message_id": message_id,
         "conversation_id": conversation_id,
@@ -573,8 +622,8 @@ def decide(
         "word": word,
         "decided_at": now,
         "account_id": account_id,
-        "key_id": key_id,
-        "signature": signature,
+        "owner_key": _owner_key(owner),
+        "creator_generation": owner.enrollment_generation,
         "surface": "desktop",
         "screener_verdict": str(decision.get("screener_verdict") or ""),
         "screener_hop": (
@@ -582,47 +631,151 @@ def decide(
         ),
         "screener_preferred": 1 if decision.get("screener_preferred") else 0,
     }
+    return release_row, decision, held["stored_key"], held["created_at"], reason
+
+
+def _sign(config_dir: Path, word: str, message: bytes) -> tuple[str, str]:
     try:
-        if settle_locally:
-            row = store.record_owner_release_local_terminal(
-                owner,
-                release_row,
-                outcome=OWNER_RELEASE_LOCAL_TERMINAL,
-                # A persisted audit word (``owner_release_local_terminals.reason``,
-                # shipped in #4371), so it is kept as written. Read it as "no hub
-                # confirmation was obtained", never "the hub was verified to have
-                # failed" (S-1 above).
-                reason=(
-                    "write_once_conflict_committed_allow"
-                    if local_code
-                    else "hub_unconfirmed_after_deliver_window"
-                ),
-                deliver_until=deliver_until,
-                now=now,
-            )
-        else:
-            row = store.record_owner_release(owner, release_row)
+        return hr.sign_release(config_dir, message)
+    except hr.ReleaseSigningUnavailable as exc:
+        # Closed codes only; the desktop serve root drops INFO.
+        hr.log_release(
+            f"signing_unavailable word={word} reason={exc.reason}", level=logging.WARNING
+        )
+        raise HoldRefused(409, "release_signing_unavailable") from None
+
+
+def _refuse_store(failure: StoreRefused) -> NoReturn:
+    code = failure.code
+    if code not in {
+        "already_decided",
+        "snapshot_stale",
+        "hold_release_off",
+        "deliver_expired",
+        "release_signing_unavailable",
+        "batch_unavailable",
+    }:
+        code = "state_unavailable"
+    raise HoldRefused(409, code) from None
+
+
+@dataclass(frozen=True)
+class PreparedBatch:
+    batch_id: str
+    reader: tuple[int, float]
+    word: str
+    manifest: str
+    policy_epoch: int
+    selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]]
+
+
+def prepare_batch(
+    config_dir: Path,
+    owner: Any,
+    *,
+    word: str,
+    account_id: str,
+    items: list[tuple[str, str, str, str]],
+) -> PreparedBatch | dict[str, Any]:
+    """Freeze every checked item, or return a verified exact retry without signing."""
+    reader = hr.batch_writer_reader(config_dir)
+    if reader is None:
+        raise HoldRefused(409, "batch_unavailable")
+    if (
+        word not in hr.WORDS
+        or not 1 <= len(items) <= hr.BATCH_MAX
+        or len({item[0] for item in items}) != len(items)
+        or any(
+            kind not in ("body_sha256", "hold_receipt")
+            or (word == "deliver" and kind == "hold_receipt")
+            for _, _, kind, _ in items
+        )
+    ):
+        raise HoldRefused(422, "invalid_request")
+    selection = sorted(items)
+    batch_id = hr.batch_selection_id(
+        _owner_key(owner), owner.enrollment_generation, word, selection
+    )
+    store = Store(config_dir)
+    current = [store.owner_release(owner, item[0]) for item in selection]
+    if store.has_owner_release_batch(owner, batch_id):
+        spki, _key_id = hr.anchor_spki(config_dir)
+        previous = [row for row in current if row is not None]
+        if len(previous) != len(selection) or any(
+            row["signature"] != hr.BATCH_REF_PREFIX + batch_id or not hr.verify_row(row, spki)
+            for row in previous
+        ):
+            raise HoldRefused(409, "snapshot_stale")
+        return _batch_receipt(batch_id, previous)
+    if any(row is not None for row in current):
+        raise HoldRefused(409, "already_decided")
+    if not hr.any_enabled(config_dir):
+        raise HoldRefused(409, "hold_release_off")
+    policy = store.current_screening_policy(owner)
+    if policy is None:
+        raise HoldRefused(409, "state_unavailable")
+    holds = _conversation_rows(store, owner)
+    now = time.time()
+    selected = []
+    for message_id, conversation_id, kind, binding in selection:
+        item = _prepare_release(
+            config_dir,
+            store,
+            owner,
+            holds,
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body_sha256=binding if kind == "body_sha256" else None,
+            hold_receipt=binding if kind == "hold_receipt" else None,
+            word=word,
+            account_id=account_id,
+            now=now,
+        )
+        if item[-1] is not None and store.owner_release_local_terminal(owner, message_id):
+            raise HoldRefused(409, "state_unavailable")
+        selected.append(item)
+    manifest = hr.batch_manifest(
+        [item[0] for item in selected], selection, [item[1] for item in selected]
+    )
+    return PreparedBatch(batch_id, reader, word, manifest, int(policy["epoch"]), selected)
+
+
+def sign_batch(config_dir: Path, owner: Any, batch: PreparedBatch) -> tuple[str, str]:
+    if hr.batch_writer_reader(config_dir) != batch.reader:
+        raise HoldRefused(409, "batch_unavailable")
+    payload = hr.batch_payload(
+        _owner_key(owner), owner.enrollment_generation, owner.account_id, batch.word, batch.manifest
+    )
+    return _sign(config_dir, batch.word, payload)
+
+
+def commit_batch(
+    config_dir: Path,
+    owner: Any,
+    batch: PreparedBatch,
+    signature: str,
+    key_id: str,
+) -> dict[str, Any]:
+    for row, *_ in batch.selected:
+        row.update(signature=hr.BATCH_REF_PREFIX + batch.batch_id, key_id=key_id)
+    try:
+        rows = Store(config_dir).record_owner_release_batch(
+            owner,
+            batch_id=batch.batch_id,
+            manifest=batch.manifest,
+            signature=signature,
+            selected=batch.selected,
+            reader=batch.reader,
+            policy_epoch=batch.policy_epoch,
+        )
     except StoreRefused as failure:
-        if failure.code == "already_decided":
-            raise HoldRefused(409, "already_decided") from None
-        if failure.code == "snapshot_stale":
-            # #4570 security S-1: a re-drive replaced the decision row while
-            # this word was being signed; the renderer re-reads it.
-            raise HoldRefused(409, "snapshot_stale") from None
-        raise HoldRefused(409, "state_unavailable") from None
-    if settle_locally:
-        # Closed words only, like every release line; nothing for the
-        # connector to pick up, so the hold's backoff is left alone.
-        hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
-        return _receipt(row)
-    hr.log_release(f"recorded word={word}")
-    # The next connector pass picks it up: make the hold due now rather than
-    # after its doubling backoff (DESIGN §9.5).
-    try:
-        store.make_holds_due(owner, str(decision["hold_code"]), now=time.time())
-    except StoreRefused:
-        pass
-    return _receipt(row)
+        _refuse_store(failure)
+    hr.log_release(f"recorded_batch word={batch.word}")
+    return _batch_receipt(batch.batch_id, rows)
+
+
+def _batch_receipt(batch_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"batch_id": batch_id, "items": [_receipt(row) for row in rows]}
 
 
 def _owner_key(owner: Any) -> str:
