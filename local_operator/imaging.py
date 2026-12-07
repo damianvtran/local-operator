@@ -1365,3 +1365,143 @@ def downscale_context_frame(
                 retained -= len(evicted[0])
     _CONTEXT_FRAME_CACHE[key] = result
     return result
+
+
+#: Bounded LRU cache for :func:`perceptual_screen_thumbnail` keyed on
+#: ``(sha256(raw_bytes), width, height, crop_top_frac, crop_bottom_frac)``.
+#: Each entry is 576 bytes at default geometry (~1.2 MiB at capacity), so
+#: repeated history renders pay one SHA-256 lookup instead of re-decoding every
+#: retained screenshot on every turn.
+_PERCEPTUAL_THUMB_CACHE: OrderedDict[tuple[str, int, int, float, float], bytes] = OrderedDict()
+_PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES = 2048
+
+
+def perceptual_screen_thumbnail(
+    raw_bytes: bytes,
+    *,
+    width: int = 32,
+    height: int = 18,
+    crop_top_frac: float = 0.04,
+    crop_bottom_frac: float = 0.05,
+) -> bytes | None:
+    """Compute a clock-masked, low-resolution grayscale screen fingerprint.
+
+    Crops the top ``crop_top_frac`` (default 4%) and bottom ``crop_bottom_frac``
+    (default 5%) before downscaling so OS menubars, taskbars, status clocks, and
+    tray indicators that tick every second never defeat near-duplicate elision
+    or visual stall detection. Uses area-averaging (``BOX``, falling back to
+    ``BILINEAR``) into ``width * height`` 8-bit grayscale bytes (576 bytes at
+    32x18) so localized real UI edits (typed form text, dialogs, tab switches,
+    scrolls) stay distinct while 1-px cursor blinks and sub-pixel JPEG noise
+    average out.
+
+    Returns ``None`` cleanly when Pillow is unavailable, the pixel budget is
+    exceeded, crop fractions are invalid, or ``raw_bytes`` cannot be decoded.
+    """
+    if not raw_bytes or width <= 0 or height <= 0:
+        return None
+    top_frac = max(0.0, float(crop_top_frac))
+    bottom_frac = max(0.0, float(crop_bottom_frac))
+    if top_frac + bottom_frac >= 1.0:
+        return None
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return None
+
+    cache_key: tuple[str, int, int, float, float] | None = None
+    if pillow_image_module is _ORIGINAL_PILLOW_IMAGE_MODULE:
+        cache_key = (
+            hashlib.sha256(raw_bytes).hexdigest(),
+            width,
+            height,
+            top_frac,
+            bottom_frac,
+        )
+        cached = _PERCEPTUAL_THUMB_CACHE.get(cache_key)
+        if cached is not None:
+            _PERCEPTUAL_THUMB_CACHE.move_to_end(cache_key)
+            return cached
+
+    try:
+        with image_module.open(io.BytesIO(raw_bytes)) as img:
+            src_w, src_h = img.size
+            if src_w <= 0 or src_h <= 0 or src_w * src_h > IMAGE_MAX_PIXELS:
+                return None
+            top = int(src_h * top_frac)
+            bottom = src_h - int(src_h * bottom_frac)
+            if bottom <= top:
+                top, bottom = 0, src_h
+            resampling = getattr(image_module, "Resampling", image_module)
+            resample = getattr(resampling, "BOX", getattr(resampling, "BILINEAR", 2))
+            cropped = img.crop((0, top, src_w, bottom)) if (top > 0 or bottom < src_h) else img
+            gray: Any = None
+            resized: Any = None
+            try:
+                gray = cropped if cropped.mode == "L" else cropped.convert("L")
+                resized = gray.resize((width, height), resample)
+                thumb: bytes = resized.tobytes()
+            finally:
+                if resized is not None:
+                    resized.close()
+                if gray is not None and gray is not cropped:
+                    gray.close()
+                if cropped is not img:
+                    cropped.close()
+    except Exception:  # noqa: BLE001 — corrupt/unreadable images degrade cleanly
+        return None
+
+    if len(thumb) != width * height:
+        return None
+    if cache_key is not None:
+        _PERCEPTUAL_THUMB_CACHE[cache_key] = thumb
+        if len(_PERCEPTUAL_THUMB_CACHE) > _PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES:
+            _PERCEPTUAL_THUMB_CACHE.popitem(last=False)
+    return thumb
+
+
+def perceptual_frames_similar(
+    thumb_a: bytes,
+    thumb_b: bytes,
+    *,
+    max_mad: float = 1.0,
+    max_changed_frac: float = 0.006,
+    pixel_delta: int = 12,
+) -> tuple[bool, float]:
+    """Compare two equal-length grayscale screen thumbnails for visual stasis.
+
+    Requires BOTH low whole-frame mean absolute difference (``mad <= max_mad``)
+    AND a tiny fraction of locally changed cells
+    (``changed_frac <= max_changed_frac`` where a cell counts as changed when
+    ``abs(a - b) >= pixel_delta``). Requiring both catches localized UI edits
+    (such as typing in a form field or opening a small dialog) whose whole-frame
+    MAD is small but whose local cell diffs clearly exceed ``max_changed_frac``.
+
+    Returns ``(is_similar, mad)``. Empty or mismatched-length thumbnails return
+    ``(False, 255.0)``.
+    """
+    if not thumb_a or not thumb_b or len(thumb_a) != len(thumb_b):
+        return False, 255.0
+    n = len(thumb_a)
+    total_diff = 0
+    changed = 0
+    for a, b in zip(thumb_a, thumb_b, strict=True):
+        diff = a - b if a >= b else b - a
+        total_diff += diff
+        if diff >= pixel_delta:
+            changed += 1
+    mad = total_diff / n
+    changed_frac = changed / n
+    return (mad <= max_mad and changed_frac <= max_changed_frac, mad)
+
+
+def perceptual_screen_bucket_hash(thumb: bytes, *, quant_step: int = 16) -> str:
+    """Return a 16-hex SHA-256 digest of ``thumb`` quantized by ``quant_step``.
+
+    Bucket quantization absorbs 1-px cursor blinks, sub-pixel JPEG compression
+    jitter, and clock-masked idle frames while preserving distinct hashes across
+    meaningful screen transitions for fast equality and short-cycle stall checks.
+    """
+    if quant_step <= 0:
+        raise ValueError("quant_step must be positive")
+    quantized = bytes(b // quant_step for b in thumb)
+    return hashlib.sha256(quantized).hexdigest()[:16]

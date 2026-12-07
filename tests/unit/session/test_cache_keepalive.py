@@ -2637,3 +2637,161 @@ async def test_in_turn_keepalive_circuit_breaker_fallback_uses_provider_input_co
     finally:
         session._in_turn_active_tools.clear()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_in_turn_keepalive_anchor_persists_across_sequential_tools_and_clamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-turn keep-alive sleeps relative to the turn's actual start timestamp
+    (clamped to ``[1.0, interval_s]``) rather than restarting a fresh full
+    interval whenever ``_in_turn_active_tools`` briefly empties between
+    sequential tools or after a slow stream."""
+    import asyncio
+
+    # 1. Deterministic monotonic math on the real 230 s Anthropic 5m schedule.
+    clock = [1_000.0]
+    monkeypatch.setattr("local_operator.session.session.time.monotonic", lambda: clock[0])
+
+    unit_session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=lambda req, sig: None,  # type: ignore[arg-type,return-value]
+        tools=[],
+        transcript=Transcript(tmp_path / "anchor-math"),
+        system_blocks_provider=_provider({"goal": "anchor math"}),
+    )
+    try:
+        assert unit_session._in_turn_keepalive_interval_s() == 230.0
+        # Anchor unset -> full interval.
+        assert unit_session._in_turn_keepalive_next_delay_s() == pytest.approx(230.0)
+
+        # Turn starts at t=1000; 80 s slow stream elapses before tool 1 starts.
+        unit_session._in_turn_keepalive_anchor_mono = 1_000.0
+        clock[0] = 1_080.0
+        assert unit_session._in_turn_keepalive_next_delay_s() == pytest.approx(150.0)
+
+        # Tool 1 finishes at t=1160 (_stop_in_turn_keepalive without clear_tools):
+        # anchor MUST survive so sequential tool 2 sleeps only the remaining 70 s.
+        clock[0] = 1_160.0
+        await unit_session._stop_in_turn_keepalive()
+        assert unit_session._in_turn_keepalive_anchor_mono == 1_000.0
+        assert unit_session._in_turn_keepalive_next_delay_s() == pytest.approx(70.0)
+
+        # Overdue turn (250 s elapsed > 230 s) clamps cleanly to 1.0 s.
+        clock[0] = 1_250.0
+        assert unit_session._in_turn_keepalive_next_delay_s() == pytest.approx(1.0)
+
+        # Turn end (clear_tools=True) clears the anchor and ping counter.
+        unit_session._in_turn_keepalive_pings_sent = 2
+        await unit_session._stop_in_turn_keepalive(clear_tools=True)
+        assert unit_session._in_turn_keepalive_anchor_mono is None
+        assert unit_session._in_turn_keepalive_pings_sent == 0
+        assert unit_session._in_turn_keepalive_next_delay_s() == pytest.approx(230.0)
+    finally:
+        await unit_session.dispose()
+
+    # 2. End-to-end sequential tools in one turn: anchor survives the brief empty
+    #    gap between tool 1 and tool 2 so tool 2 fires within ~1 s instead of
+    #    resetting to a fresh 10 s interval.
+    monkeypatch.undo()
+    monkeypatch.setattr(Session, "_aida_is_hers", lambda self: False)
+    monkeypatch.setattr(Session, "_in_turn_keepalive_interval_s", lambda self: 10.0)
+
+    two_tool_turn = _sse(
+        [
+            (
+                "message_start",
+                {
+                    "message": {
+                        "id": "msg_seq1",
+                        "usage": {
+                            "input_tokens": 12,
+                            "cache_read_input_tokens": 180_000,
+                            "cache_creation_input_tokens": 5_000,
+                            "cache_creation": {
+                                "ephemeral_5m_input_tokens": 5_000,
+                                "ephemeral_1h_input_tokens": 0,
+                            },
+                        },
+                    }
+                },
+            ),
+            (
+                "content_block_start",
+                {
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "tu_seq1", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"cmd": "step1"}'},
+                },
+            ),
+            ("content_block_stop", {"index": 0}),
+            (
+                "content_block_start",
+                {
+                    "index": 1,
+                    "content_block": {"type": "tool_use", "id": "tu_seq2", "name": "bash"},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"cmd": "step2"}'},
+                },
+            ),
+            ("content_block_stop", {"index": 1}),
+            (
+                "message_delta",
+                {"delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 8}},
+            ),
+            ("message_stop", {}),
+        ]
+    )
+    final_turn = _anthropic_5m_sse(
+        2, input_tokens=15, cache_read=185_000, cache_write_5m=200, text="both done"
+    )
+
+    gate1 = asyncio.Event()
+    gate2 = asyncio.Event()
+    started: list[str] = []
+    wire = AnthropicInTurnWire(turn_scripts=[two_tool_turn, final_turn])
+    # Real ``bash`` is ``concurrency="exclusive"`` so sequential calls empty
+    # ``_in_turn_active_tools`` between step1 and step2.
+    seq_bash = _gated_bash({"step1": gate1, "step2": gate2}, started=started).model_copy(
+        update={"concurrency": "exclusive"}
+    )
+    session = Session(
+        model=ANTHROPIC_SONNET_SPEC,
+        stream_fn=wire,
+        tools=[seq_bash],
+        transcript=Transcript(tmp_path / "anchor-seq-e2e"),
+        system_blocks_provider=_provider({"goal": "sequential tools"}),
+    )
+    try:
+        turn_task = asyncio.create_task(session.prompt("run two sequential tools"))
+        await wait_for(lambda: "step1" in started, timeout=3.0)
+        assert "step2" not in started, "exclusive tools must execute sequentially"
+        assert session._in_turn_keepalive_anchor_mono is not None
+        # Simulate 9.5 s having elapsed since TurnStartEvent before step1 ends.
+        session._in_turn_keepalive_anchor_mono -= 9.5
+        gate1.set()
+        await wait_for(lambda: "step2" in started, timeout=3.0)
+        # Because the turn anchor survived the gap between step1 and step2,
+        # the clamped 1.0 s delay fires a ping during step2 (far under 10.0 s!).
+        await wait_for(lambda: len(wire.ping_bodies) >= 1, timeout=3.0)
+        gate2.set()
+        await turn_task
+        await _drain(session)
+        assert not wire.overlapped_turn_and_ping
+        assert session._in_turn_keepalive_anchor_mono is None
+        assert session._in_turn_keepalive_pings_sent == 0
+    finally:
+        gate1.set()
+        gate2.set()
+        await session.dispose()

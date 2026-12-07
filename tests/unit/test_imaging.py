@@ -1248,3 +1248,142 @@ def test_is_low_color_line_art_handles_bilevel_mode_1() -> None:
 
     dithered = Image.linear_gradient("L").resize((320, 200)).convert("1")
     assert _is_low_color_line_art(dithered) is False
+
+
+def _desktop_scene_image(width: int = 1280, height: int = 720) -> Image.Image:
+    """Synthetic realistic desktop screenshot with top/bottom OS bars and UI body."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (width, height), (242, 244, 248))
+    draw = ImageDraw.Draw(img)
+    # Top menu bar (inside top 4% = 0..28px) and bottom taskbar (bottom 5% = 684..720px).
+    draw.rectangle((0, 0, width, 26), fill=(32, 36, 44))
+    draw.rectangle((0, height - 34, width, height), fill=(28, 32, 40))
+    # App window chrome + sidebar + form card in the middle viewport.
+    draw.rectangle((60, 60, 300, 640), fill=(224, 228, 236))
+    draw.rectangle((320, 60, 1220, 640), fill=(255, 255, 255), outline=(180, 186, 196))
+    # Form input field (initially blank white with light border).
+    draw.rectangle((380, 180, 860, 224), fill=(255, 255, 255), outline=(140, 150, 165))
+    # Repeating content stripes lower in the page so scrolling produces visible shift.
+    for row in range(6):
+        y0 = 280 + row * 56
+        fill = (210, 220, 235) if row % 2 == 0 else (160, 175, 195)
+        draw.rectangle((380, y0, 1140, y0 + 28), fill=fill)
+    return img
+
+
+def _encode_image(img: Image.Image, fmt: str = "PNG", **kwargs: object) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def test_perceptual_screen_thumbnail_masks_clock_bars_and_degrades_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import ImageDraw
+
+    from local_operator.imaging import (
+        perceptual_frames_similar,
+        perceptual_screen_bucket_hash,
+        perceptual_screen_thumbnail,
+    )
+
+    base = _desktop_scene_image()
+    base_bytes = _encode_image(base, "PNG")
+    thumb_base = perceptual_screen_thumbnail(base_bytes)
+    assert thumb_base is not None
+    assert len(thumb_base) == 32 * 18
+
+    # 1. Positive control: clock ticks in top 4% bar + status indicator in bottom 5% bar
+    #    produce an IDENTICAL masked thumbnail, MAD=0.0, and identical bucket hash.
+    ticked = base.copy()
+    draw = ImageDraw.Draw(ticked)
+    draw.rectangle((1120, 4, 1260, 22), fill=(255, 255, 255))
+    draw.rectangle((1140, 692, 1265, 714), fill=(250, 200, 60))
+    thumb_ticked = perceptual_screen_thumbnail(_encode_image(ticked, "PNG"))
+    assert thumb_ticked is not None
+    assert thumb_ticked == thumb_base
+    similar, mad = perceptual_frames_similar(thumb_base, thumb_ticked)
+    assert similar is True
+    assert mad == 0.0
+    assert perceptual_screen_bucket_hash(thumb_ticked) == perceptual_screen_bucket_hash(thumb_base)
+
+    # 2. Positive control: 1-px blinking caret inside a form field + JPEG re-encoding
+    #    stays within similarity thresholds and keeps the same bucket hash.
+    caret = ticked.copy()
+    draw_caret = ImageDraw.Draw(caret)
+    draw_caret.line((392, 190, 392, 212), fill=(20, 20, 20), width=1)
+    thumb_caret = perceptual_screen_thumbnail(_encode_image(caret, "JPEG", quality=85))
+    assert thumb_caret is not None
+    similar_caret, mad_caret = perceptual_frames_similar(thumb_base, thumb_caret)
+    assert similar_caret is True
+    assert mad_caret <= 1.0
+    assert perceptual_screen_bucket_hash(thumb_caret) == perceptual_screen_bucket_hash(thumb_base)
+
+    # 3. Edge cases & graceful degradation: empty, corrupt, invalid crop, missing Pillow.
+    assert perceptual_screen_thumbnail(b"") is None
+    assert perceptual_screen_thumbnail(b"not-a-valid-image") is None
+    assert perceptual_screen_thumbnail(base_bytes, crop_top_frac=0.6, crop_bottom_frac=0.5) is None
+    assert perceptual_frames_similar(b"", thumb_base) == (False, 255.0)
+    assert perceptual_frames_similar(thumb_base[:10], thumb_base) == (False, 255.0)
+    with pytest.raises(ValueError, match="quant_step"):
+        perceptual_screen_bucket_hash(thumb_base, quant_step=0)
+
+    monkeypatch.setattr(imaging, "pillow_image_module", lambda: None)
+    assert perceptual_screen_thumbnail(base_bytes) is None
+
+
+def test_perceptual_frames_similar_rejects_real_ui_changes() -> None:
+    """Negative controls: small real UI progress must NEVER be elided as unchanged."""
+    from PIL import ImageDraw
+
+    from local_operator.imaging import (
+        perceptual_frames_similar,
+        perceptual_screen_bucket_hash,
+        perceptual_screen_thumbnail,
+    )
+
+    base = _desktop_scene_image()
+    thumb_base = perceptual_screen_thumbnail(_encode_image(base, "PNG"))
+    assert thumb_base is not None
+
+    # 1. Typing text inside the form field (dark glyph strokes spanning ~240x18 px).
+    typed = base.copy()
+    draw = ImageDraw.Draw(typed)
+    for x in range(390, 630, 8):
+        draw.rectangle((x, 192, x + 5, 212), fill=(20, 24, 32))
+    thumb_typed = perceptual_screen_thumbnail(_encode_image(typed, "PNG"))
+    assert thumb_typed is not None
+    similar_typed, _mad_typed = perceptual_frames_similar(thumb_base, thumb_typed)
+    assert similar_typed is False
+    assert perceptual_screen_bucket_hash(thumb_typed) != perceptual_screen_bucket_hash(thumb_base)
+
+    # 2. Opening a small modal dialog (260x140 px).
+    dialog = base.copy()
+    draw = ImageDraw.Draw(dialog)
+    draw.rectangle((500, 260, 760, 400), fill=(48, 56, 72), outline=(15, 20, 30))
+    thumb_dialog = perceptual_screen_thumbnail(_encode_image(dialog, "PNG"))
+    assert thumb_dialog is not None
+    similar_dialog, _mad_dialog = perceptual_frames_similar(thumb_base, thumb_dialog)
+    assert similar_dialog is False
+
+    # 3. Switching tabs (different content pane).
+    switched = base.copy()
+    draw = ImageDraw.Draw(switched)
+    draw.rectangle((320, 60, 1220, 640), fill=(36, 40, 48))
+    thumb_switched = perceptual_screen_thumbnail(_encode_image(switched, "PNG"))
+    assert thumb_switched is not None
+    similar_switched, _mad_switched = perceptual_frames_similar(thumb_base, thumb_switched)
+    assert similar_switched is False
+
+    # 4. Scrolling the page body vertically by 40 px.
+    scrolled = base.copy()
+    body = scrolled.crop((320, 100, 1220, 640))
+    scrolled.paste(body, (320, 60))
+    draw = ImageDraw.Draw(scrolled)
+    draw.rectangle((320, 600, 1220, 640), fill=(42, 92, 168))
+    thumb_scrolled = perceptual_screen_thumbnail(_encode_image(scrolled, "PNG"))
+    assert thumb_scrolled is not None
+    similar_scrolled, _mad_scrolled = perceptual_frames_similar(thumb_base, thumb_scrolled)
+    assert similar_scrolled is False
