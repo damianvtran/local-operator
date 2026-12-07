@@ -37,6 +37,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -76,6 +77,7 @@ from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
 from local_operator.paths import config_dir
 from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.runtime import registry as _registry
 from local_operator.session.runtime.registry import scan
 from local_operator.session.runtime.types import (
     ASK_ATTACHMENTS_CAPABILITY,
@@ -86,6 +88,7 @@ from local_operator.session.runtime.types import (
     DESKTOP_WATCH_CAPABILITY,
     EVENT_MUTE_CAPABILITY,
     EXCLUSIVE_MOVE_CAPABILITY,
+    HEARTBEAT_TIMEOUT_S,
     MESH_PEER_MESSAGE_CAPABILITY,
     OPERATOR_SIGNATURE_CAPABILITY,
     drain_phrase_for_frame,
@@ -991,6 +994,9 @@ def _decode_quietly(data_b64: str) -> bytes:
         return b""
 
 
+_DEFAULT_REGISTRY_SCAN = scan
+
+
 def find_runtime_record(
     config_dir: Path, session_id: str, *, check_zombie: bool = True
 ) -> tuple[SessionRecord | None, int | None]:
@@ -1017,9 +1023,34 @@ def find_runtime_record(
     """
     from local_operator.resume import live_runtime_pid
 
+    # Keep ``check_zombie`` strict upfront: ``live_runtime_pid`` verifies both
+    # zombie state and the ``.execution-lease`` birth token (on macOS via
+    # ``sysctl(KERN_PROC_PID)``, ~90 us without spawning ``ps`` unless sysctl
+    # fails), which non-dialing callers depend on. Passing ``check_zombie=False``
+    # skips that probe for callers that explicitly opt out. Then read
+    # ``run/mobile/<owner>.json`` directly in O(1) to avoid globbing/parsing
+    # the entire run directory and probing unrelated quiet siblings; any miss,
+    # mismatch, stale heartbeat, or monkeypatched ``scan`` falls back to
+    # ``scan(config_dir)``.
     owner = live_runtime_pid(config_dir, session_id, check_zombie=check_zombie)
     if owner is None:
         return None, None
+    if scan is _DEFAULT_REGISTRY_SCAN:
+        try:
+            raw_record = json.loads(_registry.record_path(owner, root=config_dir).read_text())
+            direct: SessionRecord | None = SessionRecord.from_json(raw_record)
+        except Exception:  # noqa: BLE001 — fall back to scan on miss/torn/unparseable
+            direct = None
+        if (
+            direct is not None
+            and direct.pid == owner
+            and direct.session_id == session_id
+            and direct.control_port > 0
+        ):
+            now = time.time()
+            age = max(0.0, now - direct.heartbeat_at)
+            if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
+                return (direct, owner) if direct.protocol >= 2 else (None, owner)
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:

@@ -40,8 +40,10 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import uuid
+from array import array
 from collections.abc import Iterable, Iterator, Mapping, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -760,6 +762,293 @@ def _skeleton(entry: "TranscriptEntry") -> "TranscriptEntry | None":
     if small_provider:
         kept["provider_payload"] = small_provider
     return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=kept)
+
+
+_PREFIX_SAVE_LOCK = threading.Lock()
+_PENDING_PREFIX_SAVES: dict[Path, threading.Thread] = {}
+_TAIL_WITNESS_BYTES = 4096
+
+
+class _TailWitnessHandle:
+    """Minimal seekable read-only shim holding the pre-read prefix tail bytes.
+
+    Captures the final ``min(4096, prefix_end)`` bytes synchronously under the
+    open journal FD during ``Transcript.__init__`` so the background prefix
+    cache writer never keeps a file descriptor open and cannot race a later
+    inode swap or truncation.
+    """
+
+    def __init__(self, prefix_end: int, tail_bytes: bytes) -> None:
+        self._start = prefix_end - len(tail_bytes)
+        self._tail = tail_bytes
+        self._pos = self._start
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        elif whence == 2:
+            self._pos = self._start + len(self._tail) + offset
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        rel = self._pos - self._start
+        if rel < 0 or rel > len(self._tail):
+            return b""
+        chunk = self._tail[rel:] if size < 0 else self._tail[rel : rel + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefixSaveSnapshot:
+    """Detached immutable copy of ``_PrefixSink`` fields for off-thread saving."""
+
+    offsets: array[int]
+    lengths: array[int]
+    ts: array[float]
+    ids: list[str]
+    compactions: list[TranscriptEntry]
+    residue_index: list[int]
+    injection_ids: set[str]
+    has_message: bool
+    has_assistant: bool
+    has_non_bookkeeping: bool
+    has_channel_activity: bool
+    latest_by_type: dict[str, TranscriptEntry]
+    latest_custom_entries: dict[str, TranscriptEntry]
+    latest_user: TranscriptEntry | None
+    prefix_end: int
+    identity: tuple[int, int]
+    skip_bytes: int
+    residue_bytes: int
+    first_context_tokens: int
+    _residue_zlib: bytes | None
+    _residue_cache: list[TranscriptEntry] | None
+
+    @property
+    def residue(self) -> list[TranscriptEntry]:
+        return [] if self._residue_cache is None else self._residue_cache
+
+
+def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
+    raw_zlib = sink._residue_zlib
+    raw_cache = sink._residue_cache
+    return _PrefixSaveSnapshot(
+        offsets=array(sink.offsets.typecode, sink.offsets),
+        lengths=array(sink.lengths.typecode, sink.lengths),
+        ts=array(sink.ts.typecode, sink.ts),
+        ids=list(sink.ids),
+        compactions=list(sink.compactions),
+        residue_index=list(sink.residue_index),
+        injection_ids=set(sink.injection_ids),
+        has_message=bool(sink.has_message),
+        has_assistant=bool(sink.has_assistant),
+        has_non_bookkeeping=bool(sink.has_non_bookkeeping),
+        has_channel_activity=bool(sink.has_channel_activity),
+        latest_by_type=dict(sink.latest_by_type),
+        latest_custom_entries=dict(sink.latest_custom_entries),
+        latest_user=sink.latest_user,
+        prefix_end=int(sink.prefix_end),
+        identity=(int(sink.identity[0]), int(sink.identity[1])),
+        skip_bytes=int(sink.skip_bytes),
+        residue_bytes=int(sink.residue_bytes),
+        first_context_tokens=int(sink.first_context_tokens),
+        _residue_zlib=bytes(raw_zlib) if isinstance(raw_zlib, (bytes, bytearray)) else None,
+        _residue_cache=list(raw_cache) if raw_cache is not None else None,
+    )
+
+
+def _schedule_prefix_cache_save(
+    cache_path: Path,
+    handle: BinaryIO,
+    sink: _PrefixSink,
+    admitted_command_ids: set[str],
+    first_context_tokens: int,
+) -> threading.Thread | None:
+    """Persist the witnessed prefix sidecar on a single-flight daemon thread.
+
+    Moving zlib compression, JSON serialization, and atomic write off
+    ``Transcript.__init__`` keeps cold runtime boots responsive. Returns the
+    in-flight thread (new or already running for ``cache_path``) so
+    :meth:`Transcript.close` can join it cleanly without leaving stray threads.
+    """
+    prefix_end = int(sink.prefix_end)
+    if prefix_end <= 0 or not sink.ids:
+        return None
+    with _PREFIX_SAVE_LOCK:
+        existing = _PENDING_PREFIX_SAVES.get(cache_path)
+        if existing is not None and existing.is_alive():
+            return existing
+        tail_len = min(_TAIL_WITNESS_BYTES, prefix_end)
+        handle.seek(prefix_end - tail_len)
+        tail_bytes = handle.read(tail_len)
+        if len(tail_bytes) != tail_len:
+            return None
+        snapshot = _snapshot_prefix_for_save(sink)
+        admitted_copy = set(admitted_command_ids)
+        witness_handle = _TailWitnessHandle(prefix_end, tail_bytes)
+        first_ctx = int(first_context_tokens)
+
+        def _worker() -> None:
+            try:
+                from local_operator.session import prefix_cache
+
+                prefix_cache.save_prefix_cache(
+                    cache_path,
+                    witness_handle,  # type: ignore[arg-type]
+                    snapshot,
+                    admitted_copy,
+                    first_ctx,
+                )
+            except Exception:  # noqa: BLE001 — best-effort sidecar must never crash thread
+                logger.debug("deferred prefix_cache save failed for %s", cache_path, exc_info=True)
+            finally:
+                with _PREFIX_SAVE_LOCK:
+                    if _PENDING_PREFIX_SAVES.get(cache_path) is threading.current_thread():
+                        _PENDING_PREFIX_SAVES.pop(cache_path, None)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"lop-prefix-save-{cache_path.stem[:12]}",
+            daemon=True,
+        )
+        _PENDING_PREFIX_SAVES[cache_path] = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            # Interpreter shutdown or thread exhaustion: drop entry cleanly.
+            _PENDING_PREFIX_SAVES.pop(cache_path, None)
+            return None
+        return thread
+
+
+def flush_pending_prefix_saves(timeout_s: float = 5.0) -> bool:
+    """Wait up to ``timeout_s`` for any deferred prefix cache writes to finish.
+
+    Returns ``True`` when all observed in-flight writes finished within the
+    deadline, ``False`` if any remained alive.
+    """
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    with _PREFIX_SAVE_LOCK:
+        threads = list(_PENDING_PREFIX_SAVES.values())
+    all_done = True
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if thread.is_alive():
+                all_done = False
+            continue
+        thread.join(timeout=remaining)
+        if thread.is_alive():
+            all_done = False
+    return all_done
+
+
+def read_appended_entries_since(
+    directory: Path,
+    *,
+    expected_ino: int | None,
+    offset: int,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[list[TranscriptEntry], int, int] | None:
+    """Read complete JSONL entries appended to a plain transcript past ``offset``.
+
+    Returns ``(entries, inode, new_offset)`` when the session currently holds a
+    plain transcript whose inode matches ``expected_ino`` (or any plain inode
+    when ``expected_ino is None`` and ``offset == 0`` for a newly created
+    journal) and whose unread growth ``size - offset`` fits inside
+    ``max_bytes``. Returns ``None`` on archive-only sessions, inode change,
+    truncation, growth past ``max_bytes``, or I/O error.
+    """
+    if offset < 0 or max_bytes <= 0:
+        return None
+    if expected_ino is None and offset != 0:
+        return None
+    try:
+        observed = compression.observe_transcript_source(directory, plain_only=True)
+    except OSError:
+        return None
+    if observed is None:
+        return None
+    _name, st = observed
+    if expected_ino is not None and st.st_ino != expected_ino:
+        return None
+    if st.st_size < offset:
+        return None
+    if st.st_size == offset:
+        return ([], st.st_ino, offset)
+    if st.st_size - offset > max_bytes:
+        return None
+    try:
+        resolved = compression.transcript_for_read(directory, read_only=True)
+    except OSError:
+        return None
+    if resolved is None:
+        return None
+    try:
+        with resolved.open("rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if fst.st_ino != st.st_ino or fst.st_size < offset:
+                return None
+            unread = fst.st_size - offset
+            if unread == 0:
+                return ([], fst.st_ino, offset)
+            if unread > max_bytes:
+                return None
+            if offset > 0:
+                # Verify ``offset`` sits cleanly on a JSONL line boundary. A
+                # stat captured mid-line would seek past the row's opening
+                # bytes and silently drop the completed row via JSON error.
+                handle.seek(offset - 1)
+                if handle.read(1) != b"\n":
+                    return None
+            handle.seek(offset)
+            chunk = handle.read(unread)
+    except OSError:
+        return None
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        # Only an incomplete trailing line has been flushed so far.
+        return ([], st.st_ino, offset)
+    complete = chunk[: last_nl + 1]
+    entries: list[TranscriptEntry] = []
+    for raw_line in complete.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            entry = TranscriptEntry.from_json(raw_line.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 — skip malformed tail lines individually
+            continue
+        if entry is not None:
+            entries.append(entry)
+    return (entries, st.st_ino, offset + len(complete))
+
+
+def read_appended_messages_since(
+    directory: Path,
+    *,
+    expected_ino: int | None,
+    offset: int,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> tuple[list[AgentMessage], int, int] | None:
+    """Rehydrate replayable message rows appended past ``offset`` (bounded)."""
+    result = read_appended_entries_since(
+        directory, expected_ino=expected_ino, offset=offset, max_bytes=max_bytes
+    )
+    if result is None:
+        return None
+    entries, ino, new_offset = result
+    messages: list[AgentMessage] = []
+    for entry in entries:
+        if entry.type != ENTRY_MESSAGE:
+            continue
+        msg = _entry_to_message(entry)
+        if msg is not None:
+            messages.append(msg)
+    return (messages, ino, new_offset)
 
 
 class _PrefixSink:
@@ -4103,6 +4392,9 @@ class Transcript:
         #: resident (no compaction, a lockless/read-only open, an unresolvable
         #: anchor). See :class:`_PrefixSink` and :meth:`entries`.
         self._prefix: _PrefixSink | None = None
+        #: Background daemon thread persisting ``<sid>.prefix.v1.bin`` on first
+        #: cold binary open; joined in :meth:`close` (never in ``__del__``).
+        self._prefix_save_thread: threading.Thread | None = None
         #: Id the row at the suffix cut must carry when the cut is the anchor
         #: rather than the compaction row itself (set by ``_suffix_cut``,
         #: checked in ``_load_rows``); ``None`` when there is nothing to check.
@@ -4184,6 +4476,23 @@ class Transcript:
 
     # -- lifetime -----------------------------------------------------------
 
+    def _join_prefix_save_thread(
+        self, timeout_s: float = 5.0, *, cache_path: Path | None = None
+    ) -> None:
+        """Join any deferred prefix sidecar write before close or sync rewrite."""
+        current = threading.current_thread()
+        thread = getattr(self, "_prefix_save_thread", None)
+        if thread is not None:
+            self._prefix_save_thread = None
+            if thread.is_alive() and thread is not current:
+                thread.join(timeout=timeout_s)
+        if cache_path is not None:
+            with _PREFIX_SAVE_LOCK:
+                pending = _PENDING_PREFIX_SAVES.get(cache_path)
+            if pending is not None and pending is not thread and pending is not current:
+                if pending.is_alive():
+                    pending.join(timeout=timeout_s)
+
     def close(self) -> None:
         """Release this instance's hold on the session's writer lock.
 
@@ -4196,6 +4505,7 @@ class Transcript:
         of two ``Transcript`` objects on the same directory keep the lock for
         the one that is still open.
         """
+        self._join_prefix_save_thread(timeout_s=5.0)
         self._release_writer_lock(finalising=False)
 
     def __del__(self) -> None:
@@ -5302,6 +5612,7 @@ class Transcript:
         cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
         if cache_path is None:
             return
+        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
         try:
             with self.path.open("rb") as fh:
                 st = os.fstat(fh.fileno())
@@ -5338,7 +5649,7 @@ class Transcript:
                     self._reset_loaded_state()
                     return False
                 if cache_path is not None and self._prefix is not None:
-                    prefix_cache.save_prefix_cache(
+                    self._prefix_save_thread = _schedule_prefix_cache_save(
                         cache_path,
                         handle,
                         self._prefix,
@@ -6740,6 +7051,7 @@ class Transcript:
 
                     cache_path = prefix_cache.cache_path_for_session_dir(self.directory)
                     if cache_path is not None:
+                        self._join_prefix_save_thread(timeout_s=5.0, cache_path=cache_path)
                         prefix_cache.save_prefix_cache(
                             cache_path,
                             check,
