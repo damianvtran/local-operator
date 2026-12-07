@@ -39,6 +39,8 @@ import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
 from local_operator.harness.types import Message, StreamEndEvent, StreamTextDelta
+from local_operator.i18n.keys import session_attachment as attachment_keys
+from local_operator.i18n.messages import render_resolved
 from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     read_session_attachment,
@@ -873,10 +875,13 @@ def test_moved_team_reopen_refuses_unverified_authority(tmp_path, registries, da
     else:
         agents, _ = registries
         agents.create_agent(_role_fields(name="manager", tags=["role", "tools:edit"]))
-        reason = "lopdev: team definition is unavailable"
+        # A pin mismatch proves neither that the definition is missing nor that
+        # it changed in a way this notice can diagnose.
+        reason = render_resolved(attachment_keys.team_restore_unverified())
 
-    with pytest.raises(TeamIdentityRefused, match=reason) as refusal:
+    with pytest.raises(TeamIdentityRefused) as refusal:
         _session(tmp_path, registries, directory=directory)
+    assert str(refusal.value) == reason
     assert "tool pins" not in str(refusal.value)
 
 
@@ -890,7 +895,9 @@ def test_local_restore_does_not_reauthorize_manager_pins(tmp_path, registries):
     resumed = _session(tmp_path, registries)
     assert resumed.active_team is None
     assert "edit" not in resumed._deferral_pins
-    assert resumed.attachment_restore_notice.startswith("ceiling: team definition is unavailable")
+    assert resumed.attachment_restore_notice == render_resolved(
+        attachment_keys.team_restore_unverified()
+    )
     assert "tool pins" not in resumed.attachment_restore_notice
 
 
