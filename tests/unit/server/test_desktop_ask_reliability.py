@@ -36,8 +36,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -610,6 +613,42 @@ async def _no_ask(_questions: Any) -> Any:
     return None
 
 
+@contextmanager
+def _patched_bridge_store(account_id: str) -> Iterator[None]:
+    """Patch ``team_bridge.store.Store`` without poisoning lazily imported modules.
+
+    ``Session.reconcile_asks()`` and ``Session.dispose()`` can lazily import
+    submodules such as ``local_operator.team_bridge.pending_turn`` that execute
+    ``from .store import Store`` at module scope. A bare ``monkeypatch.setattr``
+    on ``store.Store`` leaves those module globals bound to ``_FakeBridgeStore``
+    after teardown, causing ``AttributeError`` in unrelated tests later on the
+    same pytest-xdist worker.
+    """
+    import local_operator.team_bridge.pending_turn  # noqa: F401
+    import local_operator.team_bridge.store as bridge_store
+
+    real_store = bridge_store.Store
+
+    class _FakeBridgeStore:
+        def __init__(self, _config_dir: Path) -> None:
+            pass
+
+        def active_owner(self) -> Any:
+            return SimpleNamespace(account_id=account_id)
+
+    setattr(bridge_store, "Store", _FakeBridgeStore)
+    try:
+        yield
+    finally:
+        setattr(bridge_store, "Store", real_store)
+        for name, mod in list(sys.modules.items()):
+            if not name.startswith("local_operator.") or mod is None:
+                continue
+            for attr, val in list(vars(mod).items()):
+                if val is _FakeBridgeStore:
+                    setattr(mod, attr, real_store)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "op",
@@ -652,14 +691,6 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
 
     session.bridge_runtime = cast(Any, SimpleNamespace(config_dir=tmp_path))
 
-    class _FakeBridgeStore:
-        def __init__(self, _config_dir: Path) -> None:
-            pass
-
-        def active_owner(self) -> Any:
-            return SimpleNamespace(account_id="acct-1")
-
-    monkeypatch.setattr("local_operator.team_bridge.store.Store", _FakeBridgeStore)
     monkeypatch.setattr("local_operator.team_bridge.authority.authority_fence", lambda _rt: None)
 
     class _EmptyIssuance:
@@ -688,53 +719,58 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
         monkeypatch.setattr(session, "bridge_decide", lambda _a, _q, _w: {"ok": True})
 
     handle = ServingSessionHandle(session, loop, cwd=str(tmp_path))
-    try:
-        if op == "ask_respond":
-            result = await asyncio.wait_for(
-                handle.ask_respond(ask_id, {"q0": ["yes"]}, by="desktop"), timeout=2.0
-            )
-            assert result == "answered"
-        elif op == "ask_revise":
-            result = await asyncio.wait_for(
-                handle.ask_revise(ask_id, {"q0": ["yes"]}, by="desktop"), timeout=2.0
-            )
-            assert result == "answered"
-        elif op == "ask_decline":
-            result = await asyncio.wait_for(handle.ask_decline(ask_id, by="desktop"), timeout=2.0)
-            assert result == "declined"
-        elif op == "bridge_decide":
-            result = await asyncio.wait_for(
-                handle.bridge_decide(ask_id, "bmsg_1", "approve"), timeout=2.0
-            )
-            assert result == "decided"
-        else:
-            result = await asyncio.wait_for(
-                handle.ask_dismiss(ask_id, by="desktop", reason="moot"), timeout=2.0
-            )
-            assert result == "dismissed"
+    with _patched_bridge_store("acct-1"):
+        try:
+            if op == "ask_respond":
+                result = await asyncio.wait_for(
+                    handle.ask_respond(ask_id, {"q0": ["yes"]}, by="desktop"), timeout=2.0
+                )
+                assert result == "answered"
+            elif op == "ask_revise":
+                result = await asyncio.wait_for(
+                    handle.ask_revise(ask_id, {"q0": ["yes"]}, by="desktop"), timeout=2.0
+                )
+                assert result == "answered"
+            elif op == "ask_decline":
+                result = await asyncio.wait_for(
+                    handle.ask_decline(ask_id, by="desktop"), timeout=2.0
+                )
+                assert result == "declined"
+            elif op == "bridge_decide":
+                result = await asyncio.wait_for(
+                    handle.bridge_decide(ask_id, "bmsg_1", "approve"), timeout=2.0
+                )
+                assert result == "decided"
+            else:
+                result = await asyncio.wait_for(
+                    handle.ask_dismiss(ask_id, by="desktop", reason="moot"), timeout=2.0
+                )
+                assert result == "dismissed"
 
-        # ACK returned BEFORE release_standing was set!
-        assert not release_standing.is_set()
-        await asyncio.wait_for(standing_entered.wait(), timeout=2.0)
-        assert standing_calls == 1
+            # ACK returned BEFORE release_standing was set!
+            assert not release_standing.is_set()
+            await asyncio.wait_for(standing_entered.wait(), timeout=2.0)
+            assert standing_calls == 1
 
-        # Trigger two overlapping scheduled reconciles while maintenance is parked:
-        # single-flight coalescing must collapse them into at most ONE trailing rerun.
-        await session.reconcile_asks(schedule_bridge_maintenance=True)
-        await session.reconcile_asks(schedule_bridge_maintenance=True)
-        task = session._bridge_ask_maintenance_task
-        assert task is not None
+            # Trigger two overlapping scheduled reconciles while maintenance is parked:
+            # single-flight coalescing must collapse them into at most ONE trailing rerun.
+            await session.reconcile_asks(schedule_bridge_maintenance=True)
+            await session.reconcile_asks(schedule_bridge_maintenance=True)
+            task = session._bridge_ask_maintenance_task
+            assert task is not None
 
-        release_standing.set()
-        await asyncio.wait_for(task, timeout=2.0)
-        assert standing_calls == 2, f"expected 1 initial + 1 coalesced rerun, got {standing_calls}"
-        assert len(scan_threads) == 2
-        assert all(
-            t is not loop_thread for t in scan_threads
-        ), "24 h transcript repair scan must run off the session event loop"
-    finally:
-        release_standing.set()
-        await session.dispose()
+            release_standing.set()
+            await asyncio.wait_for(task, timeout=2.0)
+            assert (
+                standing_calls == 2
+            ), f"expected 1 initial + 1 coalesced rerun, got {standing_calls}"
+            assert len(scan_threads) == 2
+            assert all(
+                t is not loop_thread for t in scan_threads
+            ), "24 h transcript repair scan must run off the session event loop"
+        finally:
+            release_standing.set()
+            await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -752,15 +788,6 @@ async def test_background_bridge_maintenance_cancels_cleanly_on_session_dispose(
     never = asyncio.Event()
     cancelled = False
 
-    class _FakeBridgeStore:
-        def __init__(self, _config_dir: Path) -> None:
-            pass
-
-        def active_owner(self) -> Any:
-            return SimpleNamespace(account_id="acct-cancel")
-
-    monkeypatch.setattr("local_operator.team_bridge.store.Store", _FakeBridgeStore)
-
     async def _blocked_standing(_owner: Any) -> dict[str, Any]:
         nonlocal cancelled
         entered.set()
@@ -773,12 +800,14 @@ async def test_background_bridge_maintenance_cancels_cleanly_on_session_dispose(
 
     monkeypatch.setattr(session, "_refresh_stale_pending_standing", _blocked_standing)
 
-    await session.reconcile_asks(schedule_bridge_maintenance=True)
-    await asyncio.wait_for(entered.wait(), timeout=2.0)
-    task = session._bridge_ask_maintenance_task
-    assert task is not None and not task.done()
-
-    await session.dispose()
+    with _patched_bridge_store("acct-cancel"):
+        try:
+            await session.reconcile_asks(schedule_bridge_maintenance=True)
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            task = session._bridge_ask_maintenance_task
+            assert task is not None and not task.done()
+        finally:
+            await session.dispose()
     assert cancelled is True
     assert task.done()
     assert session._bridge_ask_maintenance_task is None
@@ -797,15 +826,6 @@ async def test_default_reconcile_asks_remains_synchronous_for_direct_callers(
 
     events: list[str] = []
 
-    class _FakeBridgeStore:
-        def __init__(self, _config_dir: Path) -> None:
-            pass
-
-        def active_owner(self) -> Any:
-            return SimpleNamespace(account_id="acct-sync")
-
-    monkeypatch.setattr("local_operator.team_bridge.store.Store", _FakeBridgeStore)
-
     async def _sync_standing(_owner: Any) -> dict[str, Any]:
         events.append("standing")
         return {}
@@ -815,12 +835,13 @@ async def test_default_reconcile_asks_remains_synchronous_for_direct_callers(
 
     monkeypatch.setattr(session, "_refresh_stale_pending_standing", _sync_standing)
     monkeypatch.setattr(session, "_retry_pending_bridge_issuances", _sync_retry)
-    try:
-        await session.reconcile_asks()
-        assert events == ["standing", "retry"]
-        assert session._bridge_ask_maintenance_task is None
-    finally:
-        await session.dispose()
+    with _patched_bridge_store("acct-sync"):
+        try:
+            await session.reconcile_asks()
+            assert events == ["standing", "retry"]
+            assert session._bridge_ask_maintenance_task is None
+        finally:
+            await session.dispose()
 
 
 def _install_test_operator_key(config_root: Path) -> Any:
