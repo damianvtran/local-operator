@@ -1361,12 +1361,22 @@ class ServingSessionHandle(SessionHandle):
         A widened team definition names what widened and its one-step repair
         (``Session.attachment_refusal_detail``, move_team "Local
         re-derivation"), so exec, the desktop and an attached viewer can show
-        it; every other miss keeps the bare sentence.
+        it. Other verified held-team refusals use localized copy, never in
+        place of widening detail.
         """
         from local_operator.session.errors import AttachmentUnavailable
 
         detail = getattr(self._session, "attachment_refusal_detail", "")
-        return AttachmentUnavailable(detail=detail if isinstance(detail, str) else "")
+        copy = (
+            getattr(self._session, "_unresolved_team_restore_copy", None)
+            if getattr(self._session, "active_team", None) is None
+            and not getattr(self._session, "_unresolved_agent", "")
+            and getattr(self._session, "_unresolved_team", "")
+            else None
+        )
+        return AttachmentUnavailable(
+            detail=detail if isinstance(detail, str) else "", team_restore_copy=copy
+        )
 
     def __init__(
         self,

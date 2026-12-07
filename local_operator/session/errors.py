@@ -5,6 +5,8 @@ Never certify a message by its wording: an arbitrary RuntimeError may contain
 socket addresses, credentials or another conversation's identity.
 """
 
+from typing import TYPE_CHECKING
+
 # The two departure phrases, imported rather than retyped, so the sentence this
 # module picks and the phrase the runtime publishes cannot drift apart: the
 # table below is keyed on them, and a reworded phrase must fail at import time
@@ -16,11 +18,14 @@ from local_operator.session.runtime.types import (
     LEAVING_ON_SIGNAL,
 )
 
+if TYPE_CHECKING:
+    from local_operator.i18n.messages import Msg
+
 
 class AttachmentUnavailable(ValueError):
     code = "unresolved_attachment"
 
-    def __init__(self, detail: str = "") -> None:
+    def __init__(self, detail: str = "", *, team_restore_copy: "Msg | None" = None) -> None:
         # Keyed (``session.attachment.refusal``) and rebuilt from ``code`` on
         # the viewer (:func:`admission_error`), so the peer and the owner read
         # the same remedy. It names the explicit re-attach (``/team <name>``)
@@ -39,7 +44,9 @@ class AttachmentUnavailable(ValueError):
         # and is sanitised again by :func:`admission_error`, the same carriage
         # ``error_name``/``error_report`` use; absent, the sentence is bare.
         self.detail = detail
-        sentence = render_resolved(session_attachment.refusal())
+        sentence = render_resolved(
+            (team_restore_copy if not detail else None) or session_attachment.refusal()
+        )
         # i18n: ignore technical diagnostic appended verbatim (local definition names)
         super().__init__(f"{sentence} ({detail})" if detail else sentence)
 

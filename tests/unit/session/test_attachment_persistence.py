@@ -396,9 +396,10 @@ class TestTheStaleName:
         assert resumed.active_team_name == ""
         assert resumed._goal_state.team_brief == ""
         assert "lopdev" in resumed.attachment_restore_notice
-        # Names the recovery step, the way every sibling miss-notice does.
-        assert "/team" in resumed.attachment_restore_notice
-        assert "re-attach" in resumed.attachment_restore_notice
+        # A completed lookup establishes absence here, not deletion or drift.
+        assert resumed.attachment_restore_notice == (
+            "Team lopdev isn’t available here yet — wait for definitions to sync, then try again."
+        )
 
     def test_a_deleted_agent_degrades_the_same_way(self, tmp_path, registries):
         first = _session(tmp_path, registries)
@@ -450,12 +451,14 @@ class TestTheStaleName:
             def get_team_by_name(self, name: str, *, require_loaded=False) -> Any:
                 raise RuntimeError("registry down")
 
-        for registry in (TeamRegistry(tmp_path / "elsewhere"), None, Raises()):
+        for registry in (None, Raises()):
             session = resumed_with(registry)
             assert session.active_team is None
+            assert session._unresolved_team_restore_copy is None
             assert session.attachment_restore_notice == (
                 "lopdev: team definition is unavailable; re-attach via /team"
             )
+            assert "registry down" not in session.attachment_restore_notice
 
     def test_the_notice_fits_one_line_on_a_standard_terminal(self, tmp_path, registries):
         """It wrapped to two lines at 100 columns, which is where it is read."""
@@ -852,10 +855,11 @@ def test_moved_team_reopen_refuses_unverified_authority(tmp_path, registries, da
     else:
         agents, _ = registries
         agents.create_agent(_role_fields(name="manager", tags=["role", "tools:edit"]))
-        reason = "lopdev: would grant tool pins: edit"
+        reason = "lopdev: team definition is unavailable"
 
-    with pytest.raises(TeamIdentityRefused, match=reason):
+    with pytest.raises(TeamIdentityRefused, match=reason) as refusal:
         _session(tmp_path, registries, directory=directory)
+    assert "tool pins" not in str(refusal.value)
 
 
 def test_local_restore_does_not_reauthorize_manager_pins(tmp_path, registries):
@@ -868,7 +872,8 @@ def test_local_restore_does_not_reauthorize_manager_pins(tmp_path, registries):
     resumed = _session(tmp_path, registries)
     assert resumed.active_team is None
     assert "edit" not in resumed._deferral_pins
-    assert "would grant tool pins: edit" in resumed.attachment_restore_notice
+    assert resumed.attachment_restore_notice.startswith("ceiling: team definition is unavailable")
+    assert "tool pins" not in resumed.attachment_restore_notice
 
 
 def _legacy_session_dir(tmp_path: Path, *, team: str = "lopdev", sid: str = "000000000001") -> Path:
@@ -1531,3 +1536,149 @@ def test_attachment_unavailable_names_the_reattach_remedy_and_keeps_its_code() -
     assert "Choose an available profile" not in text
     decoded = admission_error(raised.code)
     assert isinstance(decoded, AttachmentUnavailable) and str(decoded) == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("contraction", "team_definition_changed"),
+        ("absent-definition", "team_definition_missing"),
+        ("absent-authority", "team_authority_missing"),
+        ("corrupt-authority", "team_authority_missing"),
+        ("corrupt-ceiling", "team_authority_missing"),
+        ("replacement", "team_authority_missing"),
+        ("registry-error", None),
+        ("intact-move", None),
+        ("changed-after-move", "team_definition_changed"),
+    ],
+)
+async def test_bound_team_restore_reason(tmp_path, registries, monkeypatch, case, reason):
+    from shutil import copyfile
+
+    from local_operator.network.move_team import (
+        KEY,
+        LOCAL_BINDING_NAME,
+        TeamIdentityRefused,
+        check_arrival,
+        restore_bound,
+        source_offer,
+    )
+    from local_operator.session.placement import MeshStamp, write_stamp_into
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    team = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    source = _session(tmp_path, registries)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    directory = tmp_path / "sess"
+    journal = directory / LOCAL_BINDING_NAME
+
+    try:
+        if case in {"intact-move", "changed-after-move"}:
+            offer = source_offer(tmp_path, directory, supported=True)
+            arrival = tmp_path / "arrived"
+            arrival.mkdir()
+            copyfile(directory / ATTACHMENT_SIDECAR_NAME, arrival / ATTACHMENT_SIDECAR_NAME)
+            binding = check_arrival(tmp_path, arrival, offer)
+            assert binding is not None
+            write_stamp_into(arrival, MeshStamp(session_id="000000000000", origin={KEY: binding}))
+            if case == "changed-after-move":
+                teams.save_team(team.model_copy(update={"members": []}))
+                with pytest.raises(TeamIdentityRefused) as refused:
+                    _session(tmp_path, registries, directory=arrival)
+                assert refused.value.restore_reason == reason
+                assert str(refused.value) == (
+                    "Team lopdev changed and isn’t active here — review it, "
+                    "then run /team lopdev to re-attach."
+                )
+                assert not (arrival / LOCAL_BINDING_NAME).exists()
+            else:
+                resumed = _session(tmp_path, registries, directory=arrival)
+                try:
+                    assert resumed.active_team_name == "lopdev"
+                    assert resumed.attachment_restore_notice == ""
+                finally:
+                    await resumed.dispose()
+            return
+        if case == "contraction":
+            teams.save_team(team.model_copy(update={"members": []}))
+        elif case in {"absent-definition", "replacement"}:
+            teams.delete_team(team.id)
+            if case == "replacement":
+                teams.save_team(team.model_copy(update={"id": "t-replacement"}))
+        elif case == "absent-authority":
+            journal.unlink()
+        elif case == "corrupt-authority":
+            journal.write_text("{", encoding="utf-8")
+        elif case == "corrupt-ceiling":
+            binding = json.loads(journal.read_text(encoding="utf-8"))
+            binding[KEY]["delegation"]["roles"]["auditor"]["digest"] = "invalid"
+            journal.write_text(json.dumps(binding), encoding="utf-8")
+            teams.save_team(team.model_copy(update={"members": []}))
+        elif case == "registry-error":
+
+            def unavailable(*_args, **_kwargs):
+                raise RuntimeError("private/registry-detail")
+
+            monkeypatch.setattr(teams, "get_team_by_name", unavailable)
+
+        before = journal.read_bytes() if journal.exists() else None
+        with pytest.raises(TeamIdentityRefused) as raised:
+            resolved = restore_bound(directory, "lopdev", teams)
+            source.attach_team(resolved, _verified_bound=True)
+        assert raised.value.restore_reason == reason
+        assert (journal.read_bytes() if journal.exists() else None) == before
+        assert not source._stream_fn.requests
+        assert source.active_team_name == "lopdev", "a refusal did not invent a warm detach"
+    finally:
+        await source.dispose()
+
+
+@pytest.mark.asyncio
+async def test_changed_team_owner_refusal_does_not_dispatch(tmp_path, registries):
+    import asyncio
+
+    from local_operator.network.move_team import LOCAL_BINDING_NAME
+    from local_operator.session.errors import AttachmentUnavailable, admission_error
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    original = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    source = _session(tmp_path, registries)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    await source.dispose()
+    teams.save_team(original.model_copy(update={"members": []}))
+
+    resumed = _session(tmp_path, registries)
+    journal = tmp_path / "sess" / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
+    handle = ServingSessionHandle(
+        resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+    )
+    try:
+        expected = (
+            "Team lopdev changed and isn’t active here — review it, "
+            "then run /team lopdev to re-attach."
+        )
+        children = handle.subagent_counts()
+        entries = resumed.transcript.entries()
+        assert resumed.attachment_restore_notice == expected
+        assert resumed.active_team is None
+        assert "Only the operator can re-attach" in resumed._attachment_state_notice()
+        with pytest.raises(AttachmentUnavailable) as refusal:
+            await handle.prompt("not admitted", owner_typed=True)
+        assert str(refusal.value) == expected
+        assert refusal.value.code == "unresolved_attachment"
+        assert str(admission_error(refusal.value.code)) == str(AttachmentUnavailable())
+        assert not resumed._stream_fn.requests
+        assert resumed.transcript.entries() == entries
+        assert handle.subagent_counts() == children
+        assert journal.read_bytes() == before
+    finally:
+        await handle.dispose()

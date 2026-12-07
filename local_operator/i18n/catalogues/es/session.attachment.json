@@ -3,5 +3,8 @@
   "session.attachment.reason_authority": "no se pudo verificar en este dispositivo su autorización registrada (la sesión es anterior a la comprobación de autorización de equipos o llegó sin un registro del equipo).",
   "session.attachment.reason_unavailable": "su definición o su autorización registrada no están disponibles en este dispositivo.",
   "session.attachment.agent_unrestored": "El perfil {agent} no está vinculado: su definición no está disponible en este dispositivo. Solo el operador puede volver a vincularlo, ejecutando /agent {agent} en el campo de texto de esta sesión.",
-  "session.attachment.refusal": "No se pudo restaurar el equipo o el perfil de esta sesión, así que el mensaje no se envió. Vuelve a vincularlo ejecutando /team <name> o /agent <name> en esta sesión, o desvincúlalo con /team clear o /agent clear."
+  "session.attachment.refusal": "No se pudo restaurar el equipo o el perfil de esta sesión, así que el mensaje no se envió. Vuelve a vincularlo ejecutando /team <name> o /agent <name> en esta sesión, o desvincúlalo con /team clear o /agent clear.",
+  "session.attachment.team_definition_changed": "La definición del equipo {team} cambió y el equipo no está activo aquí. Revisa su definición y luego ejecuta /team {team} para volver a vincularlo.",
+  "session.attachment.team_definition_missing": "El equipo {team} aún no está disponible aquí. Espera a que se sincronicen las definiciones y vuelve a intentarlo.",
+  "session.attachment.team_authority_missing": "El equipo {team} no está activo aquí porque no se pudo verificar su vínculo. Para vincularlo manualmente, ejecuta /team {team}."
 }

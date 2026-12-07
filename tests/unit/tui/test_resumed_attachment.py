@@ -149,7 +149,9 @@ async def _with_history(session: Session, turns: int) -> None:
 #: renamed or deleted"; ``test_attachment_persistence.py`` pins the same string
 #: at the session layer. Pinned here too so a TUI that drops or rewrites the
 #: session's notice on adopt fails loudly instead of matching nothing.
-STALE_TEAM_NOTICE = "lopdev: team definition is unavailable; re-attach via /team"
+STALE_TEAM_NOTICE = (
+    "Team lopdev isn’t available here yet — wait for definitions to sync, then try again."
+)
 
 
 def _restore_notice(app: OperatorApp, session: Session) -> Any:
@@ -305,7 +307,7 @@ async def test_a_stale_team_leaves_the_segment_blank_and_says_why(tmp_path) -> N
         assert app._status is not None
         assert app._status._team == ""
         notices = [(n.text() or "") for n in app.query(NoticeBlock)]
-        assert any("lopdev" in text and "re-attach" in text for text in notices), notices
+        assert notices.count(STALE_TEAM_NOTICE) == 1, notices
 
 
 @pytest.mark.asyncio
