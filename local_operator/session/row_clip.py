@@ -82,7 +82,7 @@ class RowRangeUnsatisfiable(ValueError):
 
 
 #: Envelope keys a withheld row keeps; the rest of a non-message payload goes.
-_ENVELOPE_KEYS: Final = ("id", "ts", "ts_source", "type", "journal_seq")
+_ENVELOPE_KEYS: Final = ("id", "ts", "ts_source", "type", "journal_seq", "invocation_start")
 
 #: THE REF KEY IS PER PROCESS, and that is a deliberate trade. A ref is a
 #: capability to read one row of one session; a key that never touches disk

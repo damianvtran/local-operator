@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "6c698d7fdf1fe1bc754a92479cb4711990cde392",
-		"revisionNote": "Pinned to Desktop main (6c698d7fdf1f) after damianvtran/local-operator-ui#2230 added bordered timed-out ask cards and calm standalone Asked/Wake disclosures.",
-		"sha256": "acc6dfabba34b3a972ff257346117c5a2ee079f754e60986fdb51069ce37b4d3",
-		"sourceHash": "3b3bf4673b2ca62b9b049e686151e9ab42747ee2c9f17f18bcc223542d00876c"
+		"revision": "4e4037d7261631c721139d31ca77cc920a2bd73f",
+		"revisionNote": "Pinned to Desktop main (4e4037d72616, PR #2276) after separating wake/scheduled-task invocations in turn collapse timing and intents.",
+		"sha256": "e2b06b1892835346a3bc7bc2e3dc337b687b43d5cd20e3382b3a448e050d7ccd",
+		"sourceHash": "4c94df740fee5453749b9b91379f69caa40087c76594777db8090e292fabac43"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

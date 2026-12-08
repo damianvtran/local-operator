@@ -1163,4 +1163,226 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		expect(hidden.has("call:c1")).toBe(true);
 		expect(hidden.has("call:c2")).toBe(true);
 	});
+
+	it("separates wake and scheduled-task invocations via invocation_start across R2, R3, R5, R6, D1, and busy-control", () => {
+		const wireEntry = (overrides: Partial<TranscriptEntry>): TranscriptEntry => ({
+			id: "e0",
+			kind: "assistant",
+			text: "",
+			tool_call_id: "",
+			tool_name: "",
+			tool_state: "done",
+			summary: "",
+			intent: "",
+			diff_added: 0,
+			diff_removed: 0,
+			elapsed_s: 0,
+			error: "",
+			details: {},
+			final: true,
+			...overrides,
+		});
+
+		// 1. toCondenseRecords forwards invocation_start across blank/reasoning rows and clears on user.
+		const mapped = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "Start", invocation_start: true }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Ready.", stop_reason: "stop" }),
+			wireEntry({ id: "r1", kind: "reasoning", text: "", final: false, invocation_start: true }),
+			wireEntry({ id: "n-empty", kind: "notice", text: "   " }),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "c1",
+				tool_name: "bash",
+				elapsed_s: 2,
+				intent: "Checking status",
+			}),
+		]);
+		expect(mapped.find((r) => r.id === "u1")?.invocationStart).toBeUndefined();
+		expect(mapped.find((r) => r.id === "call:c1")?.invocationStart).toBe(true);
+
+		// 2. Two wakes separated by invocation_start: active second wake isolates intents/duration,
+		//    and stays split even when activeBlocked=true (R5: parked on approval/ask gate).
+		const twoWakes: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Monitor" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Watching.", stop_reason: "stop" }),
+			wireEntry({
+				id: "w1",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Morning wake",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "c1",
+				tool_name: "bash",
+				elapsed_s: 3600,
+				intent: "Old morning check",
+			}),
+			wireEntry({
+				id: "w2",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Afternoon wake",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "c2",
+				tool_name: "read",
+				tool_state: "running",
+				elapsed_s: 2,
+				intent: "Reading fresh logs",
+			}),
+		];
+		const rows2 = buildRows(toCondenseRecords(twoWakes), []);
+		const livePlan = collapsePlan(rows2, { live: true, activeTurn: true, activeBlocked: false });
+		expect(livePlan.runs[0].segments).toHaveLength(2);
+		expect(livePlan.runs[0].segments[0].active).toBe(false);
+		expect(livePlan.runs[0].segments[0].turnActive).toBe(false);
+		expect(livePlan.runs[0].segments[0].facts.intents).toEqual(["Old morning check"]);
+		expect(livePlan.runs[0].segments[0].facts.durationS).toBe(3600);
+		expect(livePlan.runs[0].segments[1].active).toBe(true);
+		expect(livePlan.runs[0].segments[1].facts.intents).toEqual(["Reading fresh logs"]);
+		expect(livePlan.runs[0].segments[1].facts.rawWorkedS).toBe(2);
+
+		// R5: activeBlocked suppresses shimmer (`active: false`) without merging the wake back.
+		const blockedPlan = collapsePlan(rows2, { live: true, activeTurn: true, activeBlocked: true });
+		expect(blockedPlan.runs[0].segments).toHaveLength(2);
+		expect(blockedPlan.runs[0].segments[1].active).toBe(false);
+		expect(blockedPlan.runs[0].segments[1].facts.intents).toEqual(["Reading fresh logs"]);
+
+		// 3. R6: 3 consecutive hidden wakes (non-quiet-group prefix) stay separated into 3 bars.
+		const threeHidden: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Monitor" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Ok.", stop_reason: "stop" }),
+			wireEntry({
+				id: "t1",
+				kind: "tool",
+				tool_call_id: "h1",
+				tool_name: "bash",
+				elapsed_s: 1,
+				intent: "Hidden 1",
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "h2",
+				tool_name: "read",
+				elapsed_s: 2,
+				intent: "Hidden 2",
+				invocation_start: true,
+			}),
+			wireEntry({
+				id: "t3",
+				kind: "tool",
+				tool_call_id: "h3",
+				tool_name: "grep",
+				tool_state: "running",
+				intent: "Hidden 3",
+				invocation_start: true,
+			}),
+		];
+		const plan3 = collapsePlan(buildRows(toCondenseRecords(threeHidden), []), {
+			live: true,
+			activeTurn: true,
+		});
+		expect(plan3.runs[0].segments.map((s) => s.facts.intents)).toEqual([
+			["Hidden 1"],
+			["Hidden 2"],
+			["Hidden 3"],
+		]);
+		expect(plan3.runs[0].segments.map((s) => s.key)).toEqual([
+			"qg:call:h1",
+			"seg:call:h2",
+			"qg:call:h3",
+		]);
+
+		// 4. R2 + D1: Answering hidden wake after prior wake keeps local null label and stampTs.
+		const t0 = 1_700_000_000_000;
+		const r2d1Records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: t0, text: "Go" },
+			{ kind: "wake", id: "w1", ts: t0 + 1000, text: "Wake 1", invocationStart: true },
+			{
+				kind: "tool",
+				id: "call:c1",
+				ts: t0 + 2000,
+				toolName: "bash",
+				phase: "done",
+				isError: false,
+				stopped: false,
+				neverSent: false,
+				notRunReason: null,
+				durationS: 5,
+				intent: "Old wake work",
+			},
+			{
+				kind: "tool",
+				id: "call:c2",
+				ts: t0 + 14_400_000,
+				toolName: "read",
+				phase: "done",
+				isError: false,
+				stopped: false,
+				neverSent: false,
+				notRunReason: null,
+				durationS: 2,
+				intent: "Fresh answering work",
+				invocationStart: true,
+			},
+			{
+				kind: "assistant",
+				id: "a2",
+				ts: t0 + 14_405_000,
+				text: "Answer",
+				streaming: false,
+				stopReason: "stop",
+			},
+		];
+		const r2d1Plan = collapsePlan(buildRows(r2d1Records, []), { live: false });
+		expect(r2d1Plan.runs[0].segments).toHaveLength(2);
+		expect(r2d1Plan.runs[0].segments[0].labelKind).toEqual({ kind: "wake" });
+		expect(r2d1Plan.runs[0].segments[0].stampTs).toBeNull();
+		expect(r2d1Plan.runs[0].segments[1].labelKind).toBeNull();
+		expect(r2d1Plan.runs[0].segments[1].stampTs).toBe(t0 + 14_405_000);
+
+		// 5. Negative control: mid-turn busy=true wake without invocation_start stays ONE bar.
+		const busyMidTurn: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Go" }),
+			wireEntry({
+				id: "w1",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Wake 1",
+				details: { notice_kind: "wake" },
+				invocation_start: true,
+			}),
+			wireEntry({ id: "t1", kind: "tool", tool_call_id: "b1", tool_name: "bash", elapsed_s: 2 }),
+			wireEntry({
+				id: "w-busy",
+				kind: "notice",
+				custom_type: "wake_prompt",
+				text: "Busy mid-turn wake",
+				details: { notice_kind: "wake" },
+			}),
+			wireEntry({
+				id: "t2",
+				kind: "tool",
+				tool_call_id: "b2",
+				tool_name: "read",
+				tool_state: "running",
+			}),
+		];
+		const busyPlan = collapsePlan(buildRows(toCondenseRecords(busyMidTurn), []), {
+			live: true,
+			activeTurn: true,
+		});
+		expect(busyPlan.runs[0].segments).toHaveLength(1);
+	});
 });

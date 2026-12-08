@@ -38,7 +38,16 @@ import json
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Final, Iterable, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Final,
+    Iterable,
+    Literal,
+    Mapping,
+    Sequence,
+)
 
 from local_operator.harness.rows import is_harness_chrome, is_harness_injection
 from local_operator.session.row_clip import clip_row, wire_size
@@ -168,6 +177,236 @@ _KEPT_CUSTOM_TYPE = "completion_attention"
 #: output (about 700 KB on this machine) and the desktop renders a constant line
 #: for the row; the preview exists for a surface that wants a caption.
 _COMPACTION_PREVIEW_CHARS = 200
+
+#: Message-row custom types that paint as invocation trigger receipts.
+_INVOCATION_RECEIPT_CUSTOM_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "wake_prompt",
+        "peer_message",
+        "hub_message",
+        "job_result",
+        "monitor_prompt",
+        "team_bridge_message",
+    }
+)
+
+
+def attention_started_info(entry: Mapping[str, Any]) -> tuple[str, int] | None:
+    """Return ``(opener, input_count)`` iff ``entry`` is an ``attention_started`` row.
+
+    Used by every desktop history reader (open-frame, bare history, condensed
+    reader, history spans) so execution-invocation boundaries derive from ONE
+    rule over the already-persisted journal marker.
+    """
+    if str(entry.get("type") or "") != "custom":
+        return None
+    payload = entry.get("payload")
+    if not isinstance(payload, Mapping) or payload.get("custom_type") != "attention_started":
+        return None
+    details = payload.get("details")
+    if not isinstance(details, Mapping):
+        return ("", 1)
+    opener = str(details.get("opener") or "")
+    raw_count = details.get("input_count")
+    count = (
+        raw_count
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 1
+        else 1
+    )
+    return (opener, count)
+
+
+def is_job_result_wire_row(entry: Mapping[str, Any]) -> bool:
+    """Whether a desktop wire row is a ``job_result`` custom message."""
+    if str(entry.get("type") or "") != "message":
+        return False
+    payload = entry.get("payload")
+    return (
+        isinstance(payload, Mapping)
+        and str(payload.get("kind") or "") == "custom"
+        and str(payload.get("custom_type") or "") == "job_result"
+    )
+
+
+def _assistant_has_visible_text(payload: Mapping[str, Any]) -> bool:
+    """Whether a durable assistant payload paints visible prose (not tool-call-only shell)."""
+    content = payload.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, Mapping):
+                btype = block.get("type")
+                if btype in (None, "text"):
+                    text = block.get("text")
+                    if isinstance(text, str) and text.strip():
+                        return True
+    return False
+
+
+def invocation_boundary_action(entry: Mapping[str, Any]) -> Literal["stamp", "clear", "skip"]:
+    """How a paintable desktop wire row interacts with a pending ``attention_started``.
+
+    Mirrors Desktop ``transcript-reducer.ts::isInvocationStartCandidate`` plus
+    user-turn clear:
+    - ``"stamp"``: attach sparse ``"invocation_start": True`` and disarm pending.
+    - ``"clear"``: disarm pending without stamping (ordinary user prompt / operator
+      instruction already opens a new TurnRun or splits quiet groups).
+    - ``"skip"``: leave pending armed for the next paintable row (empty tool-call-only
+      assistant shells dropped by Desktop ``buildRows``, hidden wakes, silent customs,
+      and bookkeeping/compaction rows never consume the invocation boundary).
+    """
+    if str(entry.get("type") or "") != "message":
+        return "skip"
+    payload = entry.get("payload")
+    if not isinstance(payload, Mapping):
+        return "skip"
+    if str(payload.get("kind") or "") == "custom":
+        ctype = str(payload.get("custom_type") or "")
+        if ctype not in _INVOCATION_RECEIPT_CUSTOM_TYPES:
+            return "skip"
+        details = payload.get("details")
+        details_map = details if isinstance(details, Mapping) else {}
+        if ctype == "wake_prompt":
+            if details_map.get("hidden") is True or details_map.get("wake_catchup"):
+                return "skip"
+            return "stamp" if str(details_map.get("text") or "").strip() else "skip"
+        if ctype == "hub_message":
+            if str(details_map.get("actor") or "").strip() == "operator":
+                return "clear"
+            body = str(details_map.get("body") or details_map.get("text") or "").strip()
+            return "stamp" if body else "skip"
+        if ctype == "peer_message":
+            return "stamp"
+        if ctype == "job_result" and (
+            details_map.get("material") == "music" or details_map.get("tracks")
+        ):
+            return "stamp"
+        raw_t = (
+            details_map.get("text")
+            if details_map.get("text") is not None
+            else details_map.get("detail")
+        )
+        return "stamp" if (raw_t is not None and str(raw_t).strip()) else "skip"
+
+    role = str(payload.get("role") or "")
+    if role == "user":
+        from local_operator.harness.hub_receipts import hub_receipt_marker
+
+        hub = hub_receipt_marker(payload)
+        if hub is not None:
+            return "clear" if str(hub.get("actor") or "").strip() == "operator" else "stamp"
+        if is_harness_injection(payload) or _is_chrome_text(payload):
+            return "skip"
+        return "clear"
+    if role == "tool":
+        provider = payload.get("provider_payload")
+        details = provider.get("details") if isinstance(provider, Mapping) else None
+        if isinstance(details, Mapping):
+            gate = details.get("ask_gate")
+            if isinstance(gate, Mapping) and gate.get("hidden"):
+                return "skip"
+        return "stamp"
+    if role == "assistant":
+        return (
+            "stamp"
+            if (_assistant_has_visible_text(payload) or bool(payload.get("inline_ui")))
+            else "skip"
+        )
+    return "skip"
+
+
+def _is_bookkeeping_custom_row(entry: Mapping[str, Any]) -> bool:
+    """Whether an unstripped wire row is a silent bookkeeping ``type=="custom"`` row."""
+    if str(entry.get("type") or "") != "custom":
+        return False
+    payload = entry.get("payload")
+    if not isinstance(payload, Mapping):
+        return True
+    ctype = str(payload.get("custom_type") or "")
+    return ctype not in (_KEPT_CUSTOM_TYPE, "supplement_v1", _DIFF_BINDING_TYPE)
+
+
+def find_preceding_job_result_match(
+    emitted: Sequence[Mapping[str, Any]],
+    *,
+    max_back: int = 1,
+) -> tuple[int | None, int, bool]:
+    """Match contiguous preceding ``job_result`` rows bounded by ``max_back``.
+
+    Returns ``(earliest_idx, matched_count, reached_start)`` where
+    ``reached_start`` is ``True`` iff the backward walk reached the beginning of
+    ``emitted`` without hitting any non-bookkeeping non-``job_result`` row —
+    allowing incremental splicers to detect when a batched ``job_result``
+    (``input_count > matched_count``) straddles into an earlier cached page.
+    """
+    limit = max(1, max_back)
+    idx = len(emitted) - 1
+    found: int | None = None
+    steps = 0
+    while idx >= 0 and steps < limit:
+        row = emitted[idx]
+        if _is_bookkeeping_custom_row(row):
+            idx -= 1
+            continue
+        if not is_job_result_wire_row(row) or row.get("invocation_start") is True:
+            return found, steps, False
+        found = idx
+        idx -= 1
+        steps += 1
+    while idx >= 0 and _is_bookkeeping_custom_row(emitted[idx]):
+        idx -= 1
+    return found, steps, idx < 0
+
+
+def find_preceding_job_result_index(
+    emitted: Sequence[Mapping[str, Any]],
+    *,
+    max_back: int = 1,
+) -> int | None:
+    """Return the earliest contiguous preceding ``job_result`` row index (bounded by ``max_back``).
+
+    ``session.py`` writes ``attention_started(opener="job_result")`` immediately
+    AFTER the already-durable ``job_result`` entry(ies). Stamping that preceding
+    ``job_result`` keeps it attached to its own invocation's tools instead of
+    stranding it inside the prior invocation's collapsed bar.
+    """
+    found, _matched, _reached_start = find_preceding_job_result_match(emitted, max_back=max_back)
+    return found
+
+
+def stamp_invocation_starts(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return shallow-copied desktop wire rows with sparse ``invocation_start: True`` stamps.
+
+    Tracks ``attention_started`` markers in chronological order (including the
+    ``opener == "job_result"`` preceding-entry rule) without mutating caller dicts.
+    """
+    out: list[dict[str, Any]] = []
+    pending = False
+    for raw in entries:
+        att = attention_started_info(raw)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_index(out, max_back=input_count)
+                if target is not None:
+                    out[target] = {**out[target], "invocation_start": True}
+                    pending = False
+                    out.append(dict(raw))
+                    continue
+            pending = True
+            out.append(dict(raw))
+            continue
+        row = dict(raw)
+        if pending:
+            action = invocation_boundary_action(row)
+            if action == "stamp":
+                row["invocation_start"] = True
+                pending = False
+            elif action == "clear":
+                pending = False
+        out.append(row)
+    return out
 
 
 @dataclass(frozen=True)
@@ -763,7 +1002,26 @@ def align_page(
         if is_user_row(paintable[position][1]):
             return order[paintable[position][0] :], True
     # No user row in reach: exactly the rows asked for, and say the head is cut.
-    return order[paintable[base][0] :], False
+    # If an ``attention_started`` sits immediately before this non-user cut —
+    # possibly separated by contiguous ``"skip"`` rows such as an empty
+    # tool-call-only assistant shell on a hidden wake — walk back across those
+    # skip rows and include the marker (and paired shell) in the raw slice so
+    # ``build_frame`` preserves ``invocation_start: True`` on the opening tool
+    # result when older pages are later prepended above it.
+    cut_raw = paintable[base][0]
+    probe_pos = base
+    while True:
+        prev_paint_raw = paintable[probe_pos - 1][0] if probe_pos > 0 else -1
+        for probe in range(paintable[probe_pos][0] - 1, prev_paint_raw, -1):
+            if attention_started_info(order[probe]) is not None:
+                cut_raw = probe
+                break
+        else:
+            if probe_pos > 0 and invocation_boundary_action(paintable[probe_pos - 1][1]) == "skip":
+                probe_pos -= 1
+                continue
+        break
+    return order[cut_raw:], False
 
 
 def served_bytes(entries: Sequence[Mapping[str, Any]], *, memo: StripMemo | None = None) -> int:
@@ -925,7 +1183,6 @@ def build_frame(
     ordered = list(raw_entries)
     raw_rows = len(ordered)
     strip = _stripper(supplements, memo, diff_bindings)
-    dropped = sum(1 for raw in ordered if strip(raw) is None)
     # FROM THE NEWEST END, because the caps decide what a page can hold and the
     # rows a reader cannot lose are the recent ones: a page truncated at its
     # OLDEST end is a page with a short tail, which is the defect this contract
@@ -933,8 +1190,46 @@ def build_frame(
     # exceeds the cap by itself is still served, because a page with no rows is
     # not a smaller page, it is a blank transcript, and today's reader serves
     # that row too.
-    pairs = [(raw, stripped) for raw in ordered if (stripped := strip(raw)) is not None]
-    painted = [stripped for _, stripped in pairs]
+    #
+    # Track ``attention_started`` across the raw stream before dropping it so
+    # each invocation's first paintable work/trigger row receives a sparse
+    # ``"invocation_start": True`` stamp (never mutating ``StripMemo`` dicts in
+    # place!). Already-durable ``job_result`` openers write ``attention_started``
+    # immediately AFTER the ``job_result`` row, so stamp that preceding row.
+    dropped = 0
+    pairs: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    painted: list[dict[str, Any]] = []
+    pending_invocation_start = False
+    for raw in ordered:
+        att = attention_started_info(raw)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_index(painted, max_back=input_count)
+                if target is not None:
+                    stamped_prev = {**painted[target], "invocation_start": True}
+                    painted[target] = stamped_prev
+                    pairs[target] = (pairs[target][0], stamped_prev)
+                    pending_invocation_start = False
+                else:
+                    pending_invocation_start = True
+            else:
+                pending_invocation_start = True
+            dropped += 1
+            continue
+        stripped = strip(raw)
+        if stripped is None:
+            dropped += 1
+            continue
+        if pending_invocation_start:
+            action = invocation_boundary_action(stripped)
+            if action == "stamp":
+                stripped = {**stripped, "invocation_start": True}
+                pending_invocation_start = False
+            elif action == "clear":
+                pending_invocation_start = False
+        pairs.append((raw, stripped))
+        painted.append(stripped)
     size_of = memo.wire_size if memo is not None else wire_size
     sizes = [size_of(entry) for entry in painted]
     # A ROW OVER THE WHOLE PAGE BUDGET IS PROJECTED, NOT DROPPED. Such a row can
