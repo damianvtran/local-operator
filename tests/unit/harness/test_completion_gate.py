@@ -55,6 +55,9 @@ class TestDetectSelfReportedCaveats:
             "The draft entries are still in browser local storage.",
             "I never opened the saved file in the editor.",
             "I also didn't compare the final output against the reference.",
+            "The arrow tail does not visibly pass through the ring.",
+            "The header label is not visibly centered on the slide.",
+            "The updated chart did not visibly appear in the preview.",
         ],
     )
     def test_catches_self_reported_defect_and_unverified_phrases(self, draft: str) -> None:
@@ -88,6 +91,10 @@ class TestDetectSelfReportedCaveats:
             "Other files were not changed.",
             "Existing settings were not modified.",
             "Other slides were not updated.",
+            "The text does not visibly overlap any adjacent element.",
+            "The chart legend is not visibly clipped or cut off.",
+            "The rendered layout is not visibly broken or distorted.",
+            "The header does not visibly collide with the body text.",
         ],
     )
     def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
@@ -246,12 +253,14 @@ class TestBuildWarmCompletionAuditPrompt:
         assert ("screenshot" in prompt.lower()) is has_visual_surface
         assert "ONE compound check" in prompt
         assert "in-place updates" in prompt
+        assert "Fix, do not caveat" in prompt
+        assert "no tool calls" not in prompt
         if caveat_signals:
-            assert "Fix, do not caveat" in prompt
-            assert "no tool calls" not in prompt
+            assert "skip re-reading items already verified verbatim" not in prompt
         else:
-            assert "Fast exit if already verified" in prompt
-            assert "after your last edit/action" in prompt
+            assert "Verify persisted deliverables directly" in prompt
+            assert "skip re-reading items already verified verbatim after your final edit" in prompt
+            assert "visual defect/overlap" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
@@ -269,8 +278,9 @@ class TestAutonomousSystemPromptGuidance:
         assert "**Fix before stopping.**" in autonomous_workspace
         assert "update\n  existing target files in place" in autonomous_workspace
         assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
-        assert "state-changing actions on open web apps" in autonomous_workspace
+        assert "Playwright/CDP automation" in autonomous_workspace
         assert "live browser UI" in autonomous_workspace
+        assert "never\n  patch installed apps unless asked" in autonomous_workspace
         assert "`sleep` turns" in autonomous_workspace
 
         # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.

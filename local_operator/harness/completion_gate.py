@@ -90,6 +90,19 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         True,
         False,
     ),
+    # Visual requirement reported as not visibly satisfied (excluding positive
+    # defect-absence claims such as "does not visibly overlap" or "is not visibly
+    # clipped").
+    (
+        re.compile(
+            r"\b(?:does|did|is|are)\s+not\s+visibly\s+"
+            r"(?!clip|clipped|overlap|overlapping|cut\s+off|truncat|break|broken|"
+            r"misalign|distort|bleed|fail|error|conflict|collide|obscure|block)\w+\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+    ),
     # Stale, outdated, unchanged, or erroneous retained state/values. Requires an
     # explicit stale/negative indicator (or bleed-through "shows through") so
     # benign preservation claims like "still has its original permissions" or
@@ -388,16 +401,16 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Fast exit if already verified: if you ALREADY ran a direct check of the "
-                    "final saved deliverables after your last edit/action and every requirement "
-                    "passed, reply concisely now with no tool calls."
+                    "1. Verify persisted deliverables directly: run ONE compound check of actual "
+                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
+                    f"live app/browser state{visual_clause}) against EVERY requirement — skip "
+                    "re-reading items already verified verbatim after your final edit."
                 ),
                 (
-                    "2. Otherwise verify & fix now: run ONE compound check of actual saved "
-                    "outputs (exact requested paths/in-place updates, formats/values/errors, live "
-                    f"app/browser state{visual_clause}) against EVERY requirement; fix any unmet "
-                    "item, partial update, stale artifact, or wrong filename and re-verify "
-                    "instead of caveating it."
+                    "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
+                    "graphic/chart/formula/field, visual defect/overlap, unpersisted state, or "
+                    "wrong filename now and re-verify instead of caveating it, then conclude "
+                    "concisely."
                 ),
             ]
         )

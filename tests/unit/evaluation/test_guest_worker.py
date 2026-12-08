@@ -4641,9 +4641,10 @@ class TestMatchedEvaluationHooks:
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "state-changing actions" in kickoff
         assert "live browser UI" in kickoff
-        assert "Batch predictable GUI" in kickoff
+        assert "Playwright/CDP" in kickoff
+        assert "batched `mcp__desktop_actions` calls" in kickoff
+        assert "Do not modify installed application source code" in kickoff
         assert "update it in place" in kickoff
         assert "best-effort preferences" in kickoff
 
