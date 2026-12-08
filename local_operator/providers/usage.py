@@ -77,6 +77,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -279,7 +280,8 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
 #: the UI, so a hand-written duplicate that drifted one way would silently unreach
 #: a provider with a working fetcher, and the other way would advertise a provider
 #: no fetcher serves.
-USAGE_PROVIDERS: frozenset[str] = frozenset(_FETCHERS)
+PASSIVE_USAGE_PROVIDERS: frozenset[str] = frozenset({"meta-muse", "google-ai-ultra"})
+USAGE_PROVIDERS: frozenset[str] = frozenset(_FETCHERS) | PASSIVE_USAGE_PROVIDERS
 
 
 @dataclass
@@ -2921,6 +2923,68 @@ async def fetch_usage(
 META_MUSE_ALLOWANCE_NOTE = (
     "Stale sign-in allowance; current usage unknown; refresh does not query Muse."
 )
+
+
+def google_ai_ultra_observation(credential: Mapping[str, Any]) -> tuple[int, int | None] | None:
+    """Return a current-timing or historical observation, never a guessed reset."""
+    raw = credential.get("allowance_observation")
+    if not isinstance(raw, dict):
+        return None
+    observed = raw.get("observed_at")
+    resets = raw.get("resets_at")
+    now = int(time.time() * 1000)
+    if type(observed) is not int or not 0 < observed <= now:
+        return None
+    if type(resets) is int:
+        return (observed, resets) if resets > now else None
+    return observed, None
+
+
+def google_ai_ultra_usage_report(credential: Mapping[str, Any]) -> UsageReport:
+    from local_operator.i18n.keys import providers_google_ai_ultra as k
+    from local_operator.i18n.messages import render_resolved
+
+    report = UsageReport(provider="google-ai-ultra", fetched_at=0)
+    observed = google_ai_ultra_observation(credential)
+    if observed is None:
+        report.notes = render_resolved(k.usage_allowance_unknown())
+        return report
+    report.fetched_at, resets = observed
+    if resets is None:
+        # Unbounded history is not a current quota verdict: do not paint a
+        # perpetually exhausted meter when Google supplied no reset timing.
+        report.notes = render_resolved(k.usage_exhaustion_observed())
+    else:
+        report.limits = [
+            UsageLimit(
+                id="google-ai-ultra:monthly",
+                label=render_resolved(k.usage_monthly_allowance()),
+                amount=UsageAmount(used_fraction=1.0, unit="percent"),
+                window="monthly",
+                status="exhausted",
+                shared=True,
+                resets_at_ms=resets,
+            )
+        ]
+    return report
+
+
+def passive_usage_note(report: UsageReport) -> str | None:
+    """Allowlist only local explanatory copy, no provider prose or identity."""
+    if report.provider == "meta-muse" and report.notes in META_MUSE_USAGE_NOTES:
+        return report.notes
+    if report.provider == "google-ai-ultra":
+        from local_operator.i18n.keys import providers_google_ai_ultra as k
+        from local_operator.i18n.messages import render_resolved
+
+        if report.notes in (
+            render_resolved(k.usage_allowance_unknown()),
+            render_resolved(k.usage_exhaustion_observed()),
+        ):
+            return report.notes
+    return None
+
+
 META_MUSE_PASSIVE_NOTE = "Last response allowance; refresh does not query Muse."
 META_MUSE_STALE_NOTE = (
     "Stale response allowance; current usage unknown; refresh does not query Muse."

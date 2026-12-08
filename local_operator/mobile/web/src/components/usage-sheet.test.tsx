@@ -72,6 +72,18 @@ it("headings use the display name, never the raw provider id", async () => {
 	expect(screen.queryByText("anthropic")).toBeNull();
 });
 
+it("shows the daemon's passive allowance note instead of a stale balance warning", async () => {
+	const notes = "Google reported monthly exhaustion. No current allowance or reset is known.";
+	vi.mocked(getUsage).mockResolvedValue(envelope([report({
+		provider: "google-ai-ultra", provider_name: "Google AI Ultra", limits: [],
+		state: "unavailable", notes,
+	})]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	expect(await screen.findByText(notes)).toBeTruthy();
+	expect(screen.queryByText(/last known/i)).toBeNull();
+	expect(screen.queryByText(/0 credits/)).toBeNull();
+});
+
 it("labels accounts only when a provider has several, in login order", async () => {
 	vi.mocked(getUsage).mockResolvedValue(envelope([
 		report({ provider: "anthropic", account_index: 1, account_count: 2, limits: [limit({ amount: { used: null, limit: null, remaining: null, used_fraction: 1, unit: "percent" }, exhausted: true })] }),

@@ -94,6 +94,13 @@ SupportedHostingProviders = [
         recommended=True,
     ),
     ProviderDetail(
+        id="google-ai-ultra",
+        name="Google AI Ultra",
+        description="",
+        url="https://ai.dev/connect",
+        requiredCredentials=[],
+    ),
+    ProviderDetail(
         id="google-vertex",
         name="Google Vertex AI",
         description="Google Cloud Vertex AI for Gemini models via SSO, API key, or service account",
@@ -504,6 +511,8 @@ def _dispatch_model_info(hosting: str, model: str) -> ModelInfo:
     elif hosting == "deepseek":
         if model in deepseek_models:
             return deepseek_models[model]
+    elif hosting == "google-ai-ultra":
+        return google_ai_ultra_models.get(model, unknown_model_info)
     elif hosting in ("google", "google-vertex"):
         if model in google_models:
             return google_models[model]
@@ -3648,12 +3657,44 @@ def meta_muse_family_model_info(model_id: str) -> Optional[ModelInfo]:
     )
 
 
+def _ultra_models() -> dict[str, ModelInfo]:
+    from local_operator.model.google_ai_ultra import (
+        CONTEXT_WINDOW,
+        DEFAULT_MODEL,
+        MAX_OUTPUT_TOKENS,
+        MODELS,
+    )
+
+    # These capabilities describe what this wire supports, not what a Gemini
+    # API key unlocks. Google reports automatic cached-input usage on this route.
+    return {
+        model_id: ModelInfo(
+            id=model_id,
+            name=row.name,
+            description="",
+            context_window=CONTEXT_WINDOW,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            supports_images=False,
+            supports_audio_input=False,
+            supports_tools=True,
+            reasoning=True,
+            reasoning_default_effort=row.default_thinking,
+            supports_prompt_cache=True,
+            recommended=model_id == DEFAULT_MODEL,
+        )
+        for model_id, row in MODELS.items()
+    }
+
+
+google_ai_ultra_models = _ultra_models()
+
 _STATIC_MODEL_MAPS: Dict[str, Dict[str, "ModelInfo"]] = {
     "meta-muse": meta_muse_models,
     "anthropic": anthropic_models,
     "bedrock": bedrock_models,
     "openai": openai_models,
     "google": google_models,
+    "google-ai-ultra": google_ai_ultra_models,
     # Vertex AI serves the same Gemini models as AI Studio, so prefix its
     # static rows with ``Vertex `` (rather than a trailing ``(Vertex)``
     # parenthesised qualifier, which ``model/naming._drop_qualifier`` strips for

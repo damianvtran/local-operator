@@ -47103,7 +47103,7 @@ class OperatorApp(App[None]):
         elif command == "/search":
             self._cmd_search(arg, notice)
         elif command == "/accounts":
-            self._cmd_accounts(notice)
+            self._cmd_accounts(notice, arg)
         elif command == "/failovers":
             self._cmd_failovers(notice)
         elif command == "/unread":
@@ -53570,12 +53570,31 @@ class OperatorApp(App[None]):
             return []
         return self._providers.usage_reportable_providers()
 
-    def _cmd_accounts(self, notice: NoticeFn) -> None:
-        """``/accounts`` — list stored credentials (OAuth + pasted keys)."""
+    def _cmd_accounts(self, notice: NoticeFn, arg: str = "") -> None:
+        """List accounts or explicitly select/remove an Ultra account."""
         if self._providers is None:
             notice("run: local-operator login status (TUI lacks the provider facade)", "warning")
             return
+        from local_operator.i18n.keys import providers_google_ai_ultra, wire_errors_auth
+        from local_operator.i18n.messages import render_resolved
+
         try:
+            if arg.strip():
+                fields = arg.split()
+                if (
+                    len(fields) != 2
+                    or fields[0] not in {"select", "remove"}
+                    or not fields[1].isascii()
+                    or not fields[1].isdigit()
+                    or len(fields[1]) > 19
+                ):
+                    notice(render_resolved(providers_google_ai_ultra.accounts_actions()))
+                    return
+                if not self._providers.change_google_ai_ultra_account(
+                    int(fields[1]), remove=fields[0] == "remove"
+                ):
+                    notice(render_resolved(wire_errors_auth.account_not_found()), "error")
+                    return
             rows = self._providers.credentials()
             if not rows:
                 # No terminal period: the app's short notices do not carry one
@@ -53591,15 +53610,32 @@ class OperatorApp(App[None]):
             # not an account label). Imported here for the same reason
             # ``auth_cli`` imports it locally: the store module stays off this
             # app's import graph.
-            from local_operator.providers.auth_store import credential_identity
+            from local_operator.providers.auth_store import (
+                AuthStore,
+                credential_identity,
+            )
 
+            selected = AuthStore.google_ai_ultra_account(rows)
             items: list[tuple[str, str]] = []
             for row in rows:
                 identity = credential_identity(row) or "-"
                 if row.credential_type == "oauth":
                     expires = row.data.get("expires")
                     state = "expired" if expires is not None and int(expires) < now_ms else "active"
+                    if (
+                        row.provider == "google-ai-ultra"
+                        and AuthStore._grant_dead_at(row.data) is not None
+                    ):
+                        from local_operator.providers.auth_cli import (
+                            _sign_in_required_state,
+                        )
+
+                        state = _sign_in_required_state(None)
                     detail = f"oauth · {state} · {identity}"
+                    if selected is not None and row.id == selected.id:
+                        detail += (
+                            f" · {render_resolved(providers_google_ai_ultra.accounts_selected())}"
+                        )
                 else:
                     source = row.data.get("source") or "stored"
                     detail = f"api_key ({source}) · {identity}"
@@ -53607,8 +53643,12 @@ class OperatorApp(App[None]):
             block = RichBlock(_tree_listing(items, "stored credentials")) if items else None
             if block is not None:
                 self._append_block(block)
-        except Exception as error:
-            notice(f"accounts failed: {error}", "error")
+            if selected is not None:
+                notice(render_resolved(providers_google_ai_ultra.accounts_actions()))
+        except Exception:
+            # Storage exceptions may quote credential metadata. Keep account
+            # diagnostics local and do not echo raw errors into the transcript.
+            notice(render_resolved(wire_errors_auth.store_unreadable()), "error")
 
     def _account_counts(self) -> dict[str, int]:
         """How many stored credentials each provider has, keyed by STORAGE id.

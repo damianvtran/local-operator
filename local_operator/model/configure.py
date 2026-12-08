@@ -2089,6 +2089,8 @@ def _oauth_listing_token(
         from local_operator.providers.registry import credential_provider_id
 
         storage = credential_provider_id(provider)
+        if storage == "google-ai-ultra":
+            return "", False, None  # The fixed plan catalogue needs no credentials.
         store = (
             shared_auth_store(db_path=base / "auth.db", config_dir=base)
             if base is not None

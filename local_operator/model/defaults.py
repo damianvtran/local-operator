@@ -37,6 +37,8 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from local_operator.model import google_ai_ultra
+
 if TYPE_CHECKING:
     from local_operator.providers.auth_store import AuthStore
 
@@ -94,6 +96,9 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
     # AI Studio offers Neon on paid tiers only; free-tier keys can explicitly
     # select gemini-3.8-flash. The key itself does not disclose its billing tier.
     "google": SuggestedModel("gemini-4-neon", "Gemini 4 Neon"),
+    "google-ai-ultra": SuggestedModel(
+        google_ai_ultra.DEFAULT_MODEL, google_ai_ultra.MODELS[google_ai_ultra.DEFAULT_MODEL].name
+    ),
     # Key auth uses the publisher-only endpoint (including Express Mode). The
     # express-mode docs list 2.5 Flash but not Neon; Cloud login can use Neon.
     "google-vertex": SuggestedModel("gemini-2.5-flash", "Vertex Gemini 2.5 Flash"),

@@ -67,6 +67,7 @@ NOT_SHIPPED = (
     "node_modules/",
     ".pnpm-store/",
     "*.tsbuildinfo",
+    ".DS_Store",  # Finder metadata, ignored by mobile/web/.gitignore
     *BENCH_ONLY,
 )
 

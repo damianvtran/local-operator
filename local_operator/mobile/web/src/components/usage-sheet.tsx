@@ -460,9 +460,10 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 			busy={mine.kind === "busy"} onCancel={dismiss}
 			onConfirm={() => onResetConfirm(key, mine.target)} />}
 		{account.rows.map((row, index) => <LimitRow key={index} row={row} dim={dim} now={now} locale={locale} />)}
-		{(account.reauth || account.state === "unavailable" || account.continues || account.familyRestricted) && <div className="flex flex-col gap-1">
+		{(account.reauth || account.state === "unavailable" || account.continues || account.familyRestricted || account.report.notes) && <div className="flex flex-col gap-1">
 			{account.reauth && <Note glyph="↻" tone="text-warning">{t("relay.shell.usage.reauth")}</Note>}
-			{!account.reauth && account.state === "unavailable" && <Note glyph="⚠" tone="text-ink-dim">{t("relay.shell.usage.last_known")}</Note>}
+			{!account.reauth && account.report.notes && <Note glyph="ⓘ" tone="text-ink-muted">{account.report.notes}</Note>}
+			{!account.reauth && account.state === "unavailable" && !account.report.notes && <Note glyph="⚠" tone="text-ink-dim">{t("relay.shell.usage.last_known")}</Note>}
 			{account.continues && <Note glyph="→" tone="text-ink-muted">{t("relay.shell.usage.continue")}</Note>}
 			{account.familyRestricted && <Note glyph="⚠" tone="text-warning">{t("relay.shell.usage.family_caps")}</Note>}
 		</div>}

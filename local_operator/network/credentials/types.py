@@ -224,7 +224,9 @@ def secret_name_from_key(key: str) -> str:
 #: ref or this host's ambient AWS role. Lending it would hand a borrower a
 #: string that resolves to nothing (or, worse, to the BORROWER's own AWS
 #: identity under the owner's label).
-DEVICE_BOUND_PROVIDERS: frozenset[str] = frozenset({"kimi", "bedrock"})
+#: Google AI Ultra's refresh token is bound to the enrolled DPoP key. Neither
+#: proof key nor bearer may be exported through the mesh; sign in on that device.
+DEVICE_BOUND_PROVIDERS: frozenset[str] = frozenset({"kimi", "bedrock", "google-ai-ultra"})
 
 
 def is_device_bound_provider(provider: str) -> bool:

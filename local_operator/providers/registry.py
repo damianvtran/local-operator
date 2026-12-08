@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 #: and events as ``anthropic``, different transport, auth and framing. Code that
 #: asks "is this the Anthropic Messages shape?" uses
 #: :func:`is_anthropic_messages_wire`, not ``wire == "anthropic"``.
-WireFormat = Literal["openai-compat", "anthropic", "google", "mock", "bedrock"]
+WireFormat = Literal["openai-compat", "anthropic", "google", "google-ai-ultra", "mock", "bedrock"]
 
 # A login yields either the OAuth credentials mapping or, for paste-a-key
 # providers, the bare key string.
@@ -778,6 +778,24 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         wire="google",
     ),
     ProviderDefinition(
+        id="google-ai-ultra",
+        name="Google AI Ultra",
+        search_aliases=("google", "gemini", "ultra"),
+        login=_lazy_login(
+            "local_operator.providers.oauth.google_ai_ultra", "login_google_ai_ultra"
+        ),
+        refresh_token=_lazy_refresh(
+            "local_operator.providers.oauth.google_ai_ultra", "refresh_google_ai_ultra"
+        ),
+        get_api_key=_oauth_api_key,
+        # Desktop redirects use the port assigned to this particular loopback
+        # listener. Neither the credential namespace nor the wire is shared
+        # with the metered AI Studio / Vertex providers.
+        callback_port=0,
+        base_url="https://generativelanguage.googleapis.com",
+        wire="google-ai-ultra",
+    ),
+    ProviderDefinition(
         id="google-vertex",
         search_aliases=(
             "vertex",
@@ -1431,6 +1449,7 @@ SUBSCRIPTION_LOGIN_FLAVOURS: frozenset[str] = frozenset(
         "openai",
         "openai-device",
         "meta-muse",
+        "google-ai-ultra",
         "xai-oauth",
         "zai",
         "zai-oauth",

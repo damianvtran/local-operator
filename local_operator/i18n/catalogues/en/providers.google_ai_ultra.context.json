@@ -1,0 +1,78 @@
+{
+  "providers.google_ai_ultra.login.description": {
+    "role": "description",
+    "tone": "plain",
+    "maxCells": 36,
+    "note": "Login option description in terminal and server catalogue."
+  },
+  "providers.google_ai_ultra.oauth.client_not_configured": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Local packaging/configuration error before opening the browser; not a Google response."
+  },
+  "providers.google_ai_ultra.oauth.client_changed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "A saved grant belongs to a different registered desktop client; no request was sent."
+  },
+  "providers.google_ai_ultra.oauth.exchange_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Provider declined the OAuth request or returned an invalid token or identity. Does not expose provider response text."
+  },
+  "providers.google_ai_ultra.inference.plan_unavailable": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Plan request was denied by Google (HTTP 402 or 403)."
+  },
+  "providers.google_ai_ultra.inference.allowance_exhausted": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Google explicitly reported that the pooled allowance is exhausted, not a short rate limit. {url} is the official Antigravity URL for this contextual remedy."
+  },
+  "providers.google_ai_ultra.inference.request_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Sanitized provider refusal. {status} is the numeric HTTP status code."
+  },
+  "providers.google_ai_ultra.inference.stream_incomplete": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Provider stream failed or ended without a usable final response."
+  },
+  "providers.google_ai_ultra.accounts.select_help": {
+    "role": "help text",
+    "tone": "plain",
+    "note": "CLI option for selecting an existing account. Keep the lop login-status command verbatim."
+  },
+  "providers.google_ai_ultra.accounts.remove_help": {
+    "role": "help text",
+    "tone": "plain",
+    "note": "CLI option for removing one account instead of signing out of all accounts."
+  },
+  "providers.google_ai_ultra.accounts.actions": {
+    "role": "help text",
+    "tone": "plain",
+    "note": "Help shown below the terminal account list. Keep /accounts select ID and /accounts remove ID verbatim."
+  },
+  "providers.google_ai_ultra.accounts.selected": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Short account-list marker: this account is chosen for Google AI Ultra requests."
+  },
+  "providers.google_ai_ultra.usage.exhaustion_observed": {
+    "role": "usage text",
+    "tone": "plain",
+    "note": "Past observation, not a current allowance balance or known reset."
+  },
+  "providers.google_ai_ultra.usage.allowance_unknown": {
+    "role": "usage text",
+    "tone": "plain",
+    "note": "No balance or reset is currently known; this is not a failure."
+  },
+  "providers.google_ai_ultra.usage.monthly_allowance": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Short row label for the shared Google AI Ultra monthly allowance; a positive reset time was observed."
+  }
+}

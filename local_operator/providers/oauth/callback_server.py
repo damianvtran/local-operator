@@ -765,6 +765,9 @@ class CallbackFlowOptions:
     #: without it — the trough is omitted rather than faked (mirrors how the
     #: MCP flow treats its server URL).
     provider_label: str | None = None
+    #: Strict callbacks authenticate denials too and never relay arbitrary query
+    #: values to a host or to the browser (where they could expose a credential).
+    callback_denial_message: str | None = None
 
     def __post_init__(self) -> None:
         # A port ladder and a pinned literal URI are mutually exclusive by
@@ -1088,9 +1091,34 @@ class OAuthCallbackFlow(ABC):
 
         opts = self.options
         if path == opts.callback_path and method == "GET":
-            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(target).query))
+            denial = opts.callback_denial_message
+            fields = urllib.parse.parse_qsl(
+                urllib.parse.urlsplit(target).query, keep_blank_values=denial is not None
+            )
+            query = dict(fields)
             error = query.get("error")
-            if error:
+            if denial is not None and (
+                not self._sent_state
+                or not secrets.compare_digest(
+                    query.get("state", "").encode(), self._sent_state.encode()
+                )
+                or len(fields) != len(query)
+                or (error and "code" in query)
+            ):
+                # This applies before treating even a denial as Google's answer.
+                self._finish_error(
+                    "Authorization callback state mismatch — stale tab or forged redirect. "
+                    "Restart the login."
+                )
+                await self._respond(
+                    writer, 200, self._page("Sign-in failed", denial, tone="danger")
+                )
+            elif error and denial is not None:
+                self._finish_error(denial)
+                await self._respond(
+                    writer, 200, self._page("Sign-in failed", denial, tone="danger")
+                )
+            elif error:
                 desc = query.get("error_description", "")
                 # The raw error code is preserved verbatim (it is the string a
                 # user searches for), but a bare `access_denied` left the
