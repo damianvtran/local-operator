@@ -254,13 +254,16 @@ async def test_team_pasted_and_entered_at_t0_on_a_cold_viewer_binds_then_runs(
             members=[TeamMember(role="coder")],
         )
     )
-    app, handle, server, engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, handle, server, engagements = _rig(isolated, monkeypatch, land=land)
     try:
         async with app.run_test(size=(110, 30)) as pilot:
             session = await _boot(app, pilot)
             await _paste_and_enter(app, pilot, "/team lopdev ship the team fix")
-            # Nothing was refused before the engage landed.
+            # Still cold while the runtime is held back; nothing was refused.
+            assert session.is_cold, "runtime landed before the cold submit"
             assert "but not run one" not in _transcript_text(app), _transcript_text(app)
+            land.set()
 
             routed = await _until(
                 pilot,
@@ -287,11 +290,14 @@ async def test_team_pasted_and_entered_at_t0_on_a_cold_viewer_binds_then_runs(
 async def test_agent_entered_at_t0_on_a_cold_viewer_binds_then_routes(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, handle, server, engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, handle, server, engagements = _rig(isolated, monkeypatch, land=land)
     try:
         async with app.run_test(size=(110, 30)) as pilot:
-            await _boot(app, pilot)
+            session = await _boot(app, pilot)
             await _paste_and_enter(app, pilot, "/agent reviewer look at this")
+            assert session.is_cold, "runtime landed before the cold submit"
+            land.set()
             routed = await _until(
                 pilot,
                 lambda: any(c[0] == "run_slash_authoritative" for c in handle.calls),
@@ -321,17 +327,19 @@ async def test_credential_on_a_cold_viewer_opens_the_paste_only_after_binding(
     value exists; once it does, the paste lands there. Asserted by length on
     the owner's side — the value is a placeholder and is never printed.
     """
-    app, handle, server, engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, handle, server, engagements = _rig(isolated, monkeypatch, land=land)
     try:
         async with app.run_test(size=(110, 30)) as pilot:
             session = await _boot(app, pilot)
             await _paste_and_enter(app, pilot, "/credential DEMO_TOKEN")
             # The old path opened the prompt HERE, on a session with no store.
-            # The invariant is "never open before bound" rather than "not open
-            # yet": the mount engage (#622) may already have landed.
-            if app._key_prompt is not None:
-                assert session.is_cold is False, "a paste prompt opened on a cold viewer"
+            # With ``land`` held, the viewer is provably cold right now, so the
+            # masked prompt must not have opened yet.
+            assert session.is_cold, "runtime landed before the cold submit"
+            assert app._key_prompt is None, "a paste prompt opened on a cold viewer"
             assert "not reachable" not in _transcript_text(app), _transcript_text(app)
+            land.set()
 
             opened = await _until(pilot, lambda: app._key_prompt is not None)
             assert opened, f"the prompt never opened; transcript:\n{_transcript_text(app)}"
@@ -518,7 +526,8 @@ async def test_a_busy_runtime_is_reported_as_reachable_later_not_as_a_boot_failu
         RuntimeUnresponsiveError,
     )
 
-    app, _handle, server, _engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, _handle, server, _engagements = _rig(isolated, monkeypatch, land=land)
     server.start()
     try:
         async with app.run_test(size=(110, 30)) as pilot:
@@ -551,7 +560,8 @@ async def test_a_stopped_session_keeps_its_own_reason_instead_of_the_reassurance
     that never ends. The reassurance rides ``RuntimeUnresponsiveError`` only,
     so everything else relays what it was given.
     """
-    app, _handle, server, _engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, _handle, server, _engagements = _rig(isolated, monkeypatch, land=land)
     server.start()
     try:
         async with app.run_test(size=(110, 30)) as pilot:
@@ -575,7 +585,8 @@ async def test_a_vetted_configuration_error_keeps_its_own_sentence(
     """An actionable error is text the user must act on, and stays a warning."""
     from local_operator.session.runtime.launch import ActionableConnectionError
 
-    app, _handle, server, _engagements = _rig(isolated, monkeypatch)
+    land = asyncio.Event()
+    app, _handle, server, _engagements = _rig(isolated, monkeypatch, land=land)
     server.start()
     try:
         async with app.run_test(size=(110, 30)) as pilot:

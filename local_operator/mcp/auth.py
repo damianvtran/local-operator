@@ -4022,11 +4022,17 @@ def _acquire_locked_fd(path: str, cancelled: threading.Event) -> int | None:
     sleep_s = _LOCK_RETRY_SLEEP_S
     try:
         while True:
+            if cancelled.is_set():
+                break
             if _try_lock_exclusive(fd):
+                if cancelled.is_set():
+                    _unlock(fd)
+                    break
                 return fd
             if cancelled.is_set() or time.monotonic() >= deadline:
                 break
-            time.sleep(sleep_s)
+            if cancelled.wait(sleep_s):
+                break
             # Gentle geometric backoff: keeps pickup fast for the common
             # released-in-a-moment case, then stops burning wakeups once the
             # holder is evidently not finishing soon.

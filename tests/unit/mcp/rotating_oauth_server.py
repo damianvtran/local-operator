@@ -53,6 +53,7 @@ class FakeTokenEndpoint:
         access_token: str = "access-0",
         refresh_token: str = "refresh-0",
         response_delay_s: float = 0.0,
+        response_gate: asyncio.Event | None = None,
         on_reject: Callable[[], Awaitable[None]] | None = None,
         commit_then_fail_status: int | None = None,
         refuse_before_rotation: tuple[int, str] | None = None,
@@ -63,6 +64,10 @@ class FakeTokenEndpoint:
         self.access_token = access_token
         self.refresh_token = refresh_token
         self.response_delay_s = response_delay_s
+        #: When set, the server holds its HTTP response after committing the
+        #: rotation until the test signals this event, letting detachment tests
+        #: prove the caller returned without wall-clock sleeps.
+        self.response_gate = response_gate
         #: Awaited just before an ``invalid_grant`` response is written. Lets a
         #: test model the SIBLING process that persists its own rotation while
         #: our request is in flight — the window D3 is about.
@@ -153,6 +158,8 @@ class FakeTokenEndpoint:
                 # AFTER the rotation above: a client that walks away now has had
                 # its token spent and its rotation performed.
                 await asyncio.sleep(self.response_delay_s)
+            if self.response_gate is not None:
+                await self.response_gate.wait()
             self._write(writer, status, payload, headers_out)
         except Exception:  # noqa: BLE001 — a fixture must never fail a test by raising
             pass

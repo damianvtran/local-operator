@@ -489,7 +489,15 @@ async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, 
             loop_id = request_id()
             started = await command("loop", "2", loop_id)
             assert started["data"]["status"] == "running"
-            await until(lambda: handle._goal_loop.state["status"] == "completed")
+            # Wait for ``GoalLoop.run``'s ``finally`` checkpoint to finish too:
+            # ``publish(status=...)`` fires before ``await self.checkpoint()``,
+            # so ``running`` stays True briefly after the terminal status lands.
+            await until(
+                lambda: (
+                    handle._goal_loop.state["status"] == "completed"
+                    and not handle._goal_loop.running
+                )
+            )
             await command("loop", "2", loop_id)
             kinds = _census(stream)
             assert user_turns(kinds) == 2, (
@@ -607,7 +615,12 @@ async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, 
             )
 
             await command("loop", "Verify the fixture goal")
-            await until(lambda: handle._goal_loop.state["status"] == "achieved")
+            await until(
+                lambda: (
+                    handle._goal_loop.state["status"] == "achieved"
+                    and not handle._goal_loop.running
+                )
+            )
             assert session.goal == "Complete two steps"
             kinds = _census(stream)
             assert (
