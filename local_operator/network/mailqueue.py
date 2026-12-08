@@ -414,7 +414,10 @@ def _mark_unconfirmed(dir_fd: int, name: str, entry: dict[str, Any], cause: str)
     """Record on the stored copy that an attempt may have delivered it.
 
     WHY (review W2-M1): after an ambiguous attempt the owner may hold the
-    message, so an expiry must not say "NOT delivered". The fact has to survive a
+    message, and the expiry notice says so (UNCONFIRMED, with the last cause).
+    INFORMATIONAL ONLY (review W3-M1): it is written after the attempt and may
+    fail, so no notice ever treats its ABSENCE as proof of non-delivery
+    (:func:`notice_text`); a failure here is logged, never raised. The fact has to survive a
     relay restart, so it is written into the record itself — OUTSIDE
     ``_BOUND_FIELDS``, because it changes nothing about who sent what where (a
     hand-edit could only change the notice's wording). Under the device lock, and
@@ -1032,10 +1035,51 @@ def _unconfirmed(entry: dict[str, Any]) -> dict[str, Any] | None:
     return mark if attempts >= 1 else None
 
 
-def notice_text(entry: dict[str, Any], why: str) -> str:
+def _peek_advice(device: object, session_id: object) -> str:
+    return (
+        f"Check `lop network sessions --peer {device} --peek {session_id}` "
+        "before sending it again."
+    )
+
+
+def notice_text(entry: dict[str, Any], why: str, *, refused: bool = False) -> str:
+    """The sender's notice for a queued message the queue has stopped trying.
+
+    NO TERMINAL NOTICE CLAIMS NON-DELIVERY (PR #4956 review W3-M1/W3-M2). The
+    "unconfirmed" mark is best effort and written AFTER an attempt: a failed
+    write, a crash between the handover and the mark, or an identical ``--queue``
+    retry that reused this id and went unanswered all leave a record the owner
+    may hold with no mark on it. Absence of a mark is therefore not evidence the
+    message never arrived, so every notice says "no confirmed delivery" and asks
+    the agent to LOOK before resending — never "NOT delivered … send it again",
+    which is how one message becomes two. A mark, when present, still earns the
+    stronger UNCONFIRMED wording (an attempt is KNOWN to have been handed over).
+
+    ``refused`` is the owner's own answer at flush time: the notice states the
+    refusal (``why`` already attributes it and quotes only the peer's words) and
+    that this device has no confirmation about EARLIER attempts — the owner's
+    duplicate gate does not run before every refusal, so a copy from an earlier
+    attempt may exist there all the same.
+    """
     # Model-facing English, like the mobility arrival note: it is read by the
     # sending AGENT on its next turn, and names the id it was given.
+    session_id = entry.get("session_id")
+    device = entry.get("device_name") or entry.get("device_id")
+    message_id = entry.get("message_id")
     mark = _unconfirmed(entry)
+    if refused:
+        earlier = ""
+        if mark is not None:
+            from local_operator.ansi import sanitize_prompt_line
+
+            cause = sanitize_prompt_line(str(mark.get("last_cause") or ""), limit=_CAUSE_MAX_CHARS)
+            earlier = f" (an earlier attempt is UNCONFIRMED; last cause: {cause})"
+        return (
+            f"[mesh send queue] your message to {session_id} on {device} (id {message_id}) "
+            f"was refused and the queue has stopped trying: {why}. This device has no "
+            f"confirmation about earlier attempts, so {device} may already have it"
+            f"{earlier}. {_peek_advice(device, session_id)}"
+        )
     if mark is not None:
         # UNCONFIRMED IS NOT "NOT DELIVERED" (review W2-M1): at least one attempt
         # was handed over and never answered, so the owner may hold it. Telling
@@ -1043,19 +1087,18 @@ def notice_text(entry: dict[str, Any], why: str) -> str:
         # to look first. ``last_cause`` is this device's own sentence (S4).
         from local_operator.ansi import sanitize_prompt_line
 
-        device = entry.get("device_name") or entry.get("device_id")
         cause = sanitize_prompt_line(str(mark.get("last_cause") or ""), limit=_CAUSE_MAX_CHARS)
         return (
-            f"[mesh send queue] your message to {entry.get('session_id')} on {device} "
-            f"(id {entry.get('message_id')}) is UNCONFIRMED and the queue has stopped "
-            f"trying: {why}. {device} may already have it (last cause: {cause}). Check "
-            f"`lop network sessions --peer {device} --peek {entry.get('session_id')}` "
-            "before sending it again."
+            f"[mesh send queue] your message to {session_id} on {device} "
+            f"(id {message_id}) is UNCONFIRMED and the queue has stopped "
+            f"trying: {why}. {device} may already have it (last cause: {cause}). "
+            f"{_peek_advice(device, session_id)}"
         )
     return (
-        f"[mesh send queue] your message to {entry.get('session_id')} on "
-        f"{entry.get('device_name') or entry.get('device_id')} (id {entry.get('message_id')}) "
-        f"was NOT delivered and has been dropped: {why}. Send it again if it still matters."
+        f"[mesh send queue] your message to {session_id} on {device} (id {message_id}) "
+        f"has no confirmed delivery and the queue has stopped trying: {why}. This device "
+        f"has no confirmation about earlier attempts, so {device} may already have it. "
+        f"{_peek_advice(device, session_id)}"
     )
 
 
@@ -1081,11 +1124,12 @@ def _role_words() -> dict[str, tuple[str, ...]]:
     return role_word_set(TeamRegistry(config_dir()))
 
 
-def notify_sender(entry: dict[str, Any], why: str) -> str:
+def notify_sender(entry: dict[str, Any], why: str, *, refused: bool = False) -> str:
     """Tell the sending session, quietly; returns the outcome word (never raises).
 
     The local ``send`` path, so a live sender gets a mailbox row and a cold one a
     spooled quiet note. With no sender session there is nobody to tell: logged.
+    ``refused`` selects :func:`notice_text`'s owner-refusal wording.
     """
     import asyncio
 
@@ -1113,7 +1157,7 @@ def notify_sender(entry: dict[str, Any], why: str) -> str:
             deliver_peer_message_outcome(
                 record,
                 session_id=sender_sid,
-                text=notice_text(entry, why),
+                text=notice_text(entry, why, refused=refused),
                 mode="mailbox",
                 wake=False,
                 sender={"conversation_name": "mesh send queue"},
@@ -1151,9 +1195,9 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
     # waiting for the owner's admission reply raise the same code, but only the
     # second can leave a row on the owner. ``deliver_queued`` says when the frame
     # was handed over; from then on any outcome that is not an answer is
-    # AMBIGUOUS (kept, same id, marked unconfirmed), never plain silence — or an
-    # expiry would tell the sender "NOT delivered" about a message the owner may
-    # hold, and a blind resend under a new id is a second row.
+    # AMBIGUOUS (kept, same id, marked unconfirmed), never plain silence — so it
+    # is replayed under its stored id (the owner's duplicate gate makes it one
+    # row) and an expiry names the handover as its last cause.
     handed: list[bool] = []
     try:
         result = asyncio.run(
@@ -1179,9 +1223,14 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
             if handed:
                 return "ambiguous", handed_over_cause(device)
             return "silent", refusal.sentence
+        # Quote ONLY the peer's own words when the refusal carries them (review
+        # n1): ``refusal.sentence`` is this device's "<peer> refused the message:
+        # …" framing, which inside the quote read as the peer's speech.
+        words = getattr(refusal, "peer_words", None)
+        quoted = words if isinstance(words, str) else refusal.sentence
         return (
             "refused",
-            f"{device} refused it ({refusal.code}): {peer_said(device, refusal.sentence)}",
+            f"{device} refused it ({refusal.code}): {peer_said(device, quoted)}",
         )
     except Exception as exc:  # noqa: BLE001 — an unexpected fault retries until expiry
         logger.warning("mesh send queue: attempt failed", exc_info=True)
@@ -1305,7 +1354,7 @@ def flush_device(
                     why,
                 )
                 if verdict == "refused":
-                    notify_sender(entry, why)
+                    notify_sender(entry, why, refused=True)
         finally:
             os.close(dfd)
     finally:

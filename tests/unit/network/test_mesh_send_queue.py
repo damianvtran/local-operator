@@ -252,6 +252,29 @@ def _sender_inbox(root: Path) -> str:
     )
 
 
+def _stored(fragment: str) -> str:
+    """``fragment`` as it appears inside the inbox's JSON-encoded notice text."""
+    return json.dumps(fragment)[1:-1]
+
+
+def _assert_conservative(told: str, *, refused: bool = False) -> None:
+    """No terminal notice claims non-delivery or advises a blind resend (W3-M1/M2).
+
+    The "unconfirmed" mark is best effort and written after the attempt, so its
+    absence proves nothing: every notice says there is no confirmation and asks
+    the agent to LOOK (``--peek``) before sending again.
+    """
+    assert told, "the sender was not told"
+    assert "NOT delivered" not in told, told
+    assert "Send it again" not in told and "if it still matters" not in told, told
+    assert "--peek " in told and "before sending it again" in told, told
+    assert "no confirmation about earlier attempts" in told or "UNCONFIRMED" in told, told
+    if refused:
+        assert "was refused" in told, told
+    else:
+        assert "was refused" not in told, told
+
+
 def test_an_expired_message_is_dropped_unsent_and_the_sender_is_told(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,6 +290,7 @@ def test_an_expired_message_is_dropped_unsent_and_the_sender_is_told(
     told = _sender_inbox(root)
     assert "expired" in told and "ROW_TTL_S" in told and entry["message_id"] in told
     assert mailqueue.notice_message_id(entry["message_id"]) in told
+    _assert_conservative(told)
 
 
 def test_a_member_removed_while_queued_gets_nothing_and_the_sender_is_told(
@@ -281,6 +305,7 @@ def test_a_member_removed_while_queued_gets_nothing_and_the_sender_is_told(
     assert mailqueue.pending(root, PEER) == []
     told = _sender_inbox(root)
     assert "no longer an active member" in told and entry["message_id"] in told
+    _assert_conservative(told)
 
 
 def test_authority_narrowed_while_queued_is_rechecked_before_the_attempt(
@@ -982,13 +1007,16 @@ def test_an_owner_refusal_drops_the_record_and_tells_the_sender_once_quoted_and_
     entry, _ = _enqueue(root)
     long_reason = "node may not do that here \x1b[31m" + "x" * 1000
     _attempt_raising(monkeypatch, MeshRefusal("not_authorised", long_reason))
-    told: list[tuple[str, str]] = []
+    told: list[tuple[str, str, Any]] = []
     monkeypatch.setattr(
-        mailqueue, "notify_sender", lambda e, why: told.append((e["message_id"], why)) or "ok"
+        mailqueue,
+        "notify_sender",
+        lambda e, why, **kw: told.append((e["message_id"], why, kw.get("refused"))) or "ok",
     )
     assert mailqueue.flush_device(_quiet_server(root), PEER) == (1, False)
     assert mailqueue.pending(root, PEER) == []
     assert len(told) == 1 and told[0][0] == entry["message_id"]
+    assert told[0][2] is True, "an owner refusal must use the refusal wording"
     why = told[0][1]
     assert "macbook refused it (not_authorised)" in why and 'macbook said: "' in why
     assert "\x1b" not in why and len(why) < 320 and "did not answer" not in why
@@ -1557,6 +1585,9 @@ def _gate_stream_send(server_b: relay.RelayServer, server_a: relay.RelayServer) 
     * ``"push_error"`` — the owner never sees it and pushes ``state["error"]`` as
       its own answer to the inner request, then acks the send: an owner-runtime
       error push (legacy, uncoded — or carrying a FORGED ``mesh_no_reply``);
+    * ``"relay_error"`` — the OWNER RELAY answers the forwarded send with its own
+      ``error`` reply carrying ``state["error"]`` (e.g. a ``code`` it chose); the
+      owner never sees the frame: no row;
     * ``None`` — everything passes.
     """
     state: dict[str, Any] = {"mode": None, "sends": 0, "error": {}, "committed": set()}
@@ -1580,6 +1611,8 @@ def _gate_stream_send(server_b: relay.RelayServer, server_a: relay.RelayServer) 
             return real_dispatch(link, frame)
         if mode == "stall_drop":
             return {"op": "ack", "req": frame.get("req"), "detail": {}}
+        if mode == "relay_error":
+            return {"op": "error", "req": frame.get("req"), **state["error"]}
         carried = frame.get("frame")
         inner: dict[str, Any] = carried if isinstance(carried, dict) else {}
         error = {"op": "error", "req": inner.get("req"), **state["error"]}
@@ -1782,7 +1815,11 @@ def test_an_owner_error_push_is_terminal_even_when_it_forges_the_no_reply_marker
         told = _sender_inbox(rig.server_a.root)
         notice = mailqueue.notice_message_id(rig.message_id)
         assert told.count(rig.message_id + ")") == 1, told  # one notice, once
-        assert notice in told and "NOT delivered" in told and "UNCONFIRMED" not in told
+        assert notice in told and "UNCONFIRMED" not in told
+        _assert_conservative(told, refused=True)
+        # n1: the quote holds the owner's words only, never this device's framing.
+        assert _stored('said: "this window is not engaged"') in told, told
+        assert _stored(' said: "device-b refused') not in told and "refused the message" not in told
         mailqueue.flush_once(rig.server_a)  # nothing left to retry, nobody told twice
         assert rig.gate["sends"] == 1 and _sender_inbox(rig.server_a.root) == told
         assert rig.rows() == 0
@@ -1951,12 +1988,18 @@ def test_an_admission_stall_that_never_commits_expires_unconfirmed(
         rig.close()
 
 
-def test_a_record_that_only_met_a_down_link_still_expires_not_delivered(
+def test_a_record_that_only_met_a_down_link_expires_without_claiming_non_delivery(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Silence BEFORE anything was sent stays silence: unmarked, and "NOT delivered"."""
+    """Silence BEFORE anything was sent stays silence: unmarked, kept, then expired.
+
+    DELIBERATELY CHANGED in round 3 (was ``…_still_expires_not_delivered``): an
+    unmarked record is not proof of non-delivery (review W3-M1/W3-M2 — the mark
+    is best effort and written after the attempt), so even this expiry says "no
+    confirmed delivery" and asks the agent to look before resending.
+    """
     rig = _QueueRig(request, monkeypatch, capsys, "link-down", "never left this device")
     try:
         _silence(rig.server_a, monkeypatch)
@@ -1969,7 +2012,8 @@ def test_a_record_that_only_met_a_down_link_still_expires_not_delivered(
         assert rig.pending_ids() == []
         told = _sender_inbox(rig.server_a.root)
         assert told.count(rig.message_id + ")") == 1, told
-        assert "NOT delivered" in told and "UNCONFIRMED" not in told
+        assert "UNCONFIRMED" not in told
+        _assert_conservative(told)
     finally:
         rig.close()
 
@@ -2049,7 +2093,7 @@ def test_an_owner_answer_after_the_handover_is_still_terminal(
     store.save(_record(), root)
     _enqueue(root)
     _attempt_raising(monkeypatch, MeshRefusal("not_authorised", "no"), handed_over=True)
-    monkeypatch.setattr(mailqueue, "notify_sender", lambda _e, _why: "ok")
+    monkeypatch.setattr(mailqueue, "notify_sender", lambda _e, _why, **_kw: "ok")
     assert mailqueue.flush_device(_quiet_server(root), PEER) == (1, False)
     assert mailqueue.pending(root, PEER) == []
 
@@ -2299,3 +2343,250 @@ def test_m_a_a_queue_write_failure_is_a_refusal_sentence(
     assert refused.value.code == "peer_unreachable"
     assert "it was NOT queued" in refused.value.sentence
     assert "No space left on device" in refused.value.sentence
+
+
+# ---------------------------------------------------------------------------
+# Round 3 (PR #4956 W3-M1/W3-M2, m1, m2): no terminal notice claims
+# non-delivery, and a peer-supplied "no reply" code is the peer's answer
+# ---------------------------------------------------------------------------
+
+
+def _expire(rig: _QueueRig) -> str:
+    """One pass at a moment past the record's expiry; returns the sender's inbox."""
+    attempts = len(rig.verdicts)
+    rig.gate["mode"] = None
+    mailqueue.flush_once(rig.server_a, now=time.time() + mailqueue._bounds()[2] + 60)
+    assert len(rig.verdicts) == attempts, "an expired record was replayed"
+    assert rig.pending_ids() == []
+    told = _sender_inbox(rig.server_a.root)
+    assert told.count(rig.message_id + ")") == 1, told  # one notice, once
+    return told
+
+
+def test_w3_a_lost_ack_whose_mark_cannot_be_written_never_expires_as_not_delivered(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """(a) The owner commits, its ack is lost, and the mark write gets a REAL EACCES.
+
+    The record survives UNMARKED although the owner holds the message: the
+    expiry notice must still not say "NOT delivered … Send it again".
+    """
+    import stat as stat_mod
+
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "mark-eacces", "committed, its mark refused")
+    try:
+        ((path, _entry),) = mailqueue.pending(rig.server_a.root)
+        device_dir = path.parent
+        mode = stat_mod.S_IMODE(device_dir.stat().st_mode)
+        rig.gate["mode"] = "commit"
+        device_dir.chmod(0o500)  # the mark's stage file cannot be created: EACCES
+        try:
+            mailqueue.flush_once(rig.server_a)
+        finally:
+            device_dir.chmod(mode)
+        assert rig.gate["sends"] == 1 and rig.verdicts[-1][0] == "ambiguous", rig.verdicts
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1), "the owner did not commit"
+        ((_path, entry),) = mailqueue.pending(rig.server_a.root)
+        assert "unconfirmed" not in entry, "the mark was written; this test proves nothing"
+        told = _expire(rig)
+        assert "UNCONFIRMED" not in told  # no mark to quote
+        _assert_conservative(told)
+        assert rig.rows() == 1
+    finally:
+        rig.close()
+
+
+class _Crash(BaseException):
+    """The process dying between the handover and the mark (never caught as Exception)."""
+
+
+def test_w3_a_crash_between_the_handover_and_the_mark_never_expires_as_not_delivered(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(b) Handed over, then the relay dies before ``_mark_unconfirmed``; reopened later."""
+    store.save(_record(), root)
+    _seed_sender(root)
+    entry, _ = _enqueue(root)
+    _attempt_raising(
+        monkeypatch, MeshRefusal(mailqueue.CODE_PEER_NO_REPLY, "no reply"), handed_over=True
+    )
+    real_mark = mailqueue._mark_unconfirmed  # noqa: SLF001
+
+    def _die(*_a: Any, **_k: Any) -> bool:
+        raise _Crash()
+
+    monkeypatch.setattr(mailqueue, "_mark_unconfirmed", _die)
+    with pytest.raises(_Crash):
+        mailqueue.flush_device(_quiet_server(root), PEER)
+    # The "restarted" relay: the real code again, and the record as the crash left it.
+    monkeypatch.setattr(mailqueue, "_mark_unconfirmed", real_mark)
+    _no_attempt(monkeypatch)
+    ((_path, kept),) = mailqueue.pending(root, PEER)
+    assert kept["message_id"] == entry["message_id"] and "unconfirmed" not in kept
+    expired = time.time() + mailqueue._bounds()[2] + 60  # noqa: SLF001
+    assert mailqueue.flush_device(_no_dial_server(root), PEER, now=expired) == (1, False)
+    told = _sender_inbox(root)
+    assert told.count(entry["message_id"] + ")") == 1, told
+    _assert_conservative(told)
+
+
+def test_w3_m1_an_identical_retry_reusing_the_queued_id_whose_reply_is_lost_is_never_not_delivered(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """(c) Queued id X; an IDENTICAL ``--queue`` retry reuses X; owner commits; reply lost.
+
+    The retry raises ``peer_no_reply`` (not queued again — X is already there);
+    X then expires. Before round 3 nothing marked X and the notice said "NOT
+    delivered … Send it again" about a message the owner held.
+    """
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "reuse-lost", "queued, then retried identically")
+    try:
+        # The rig serves B's sessions IN THIS PROCESS and serving the dial points
+        # the config env at B; the queue the CLI marks afterwards is A's.
+        real_direct = net_cli._pilot_mailbox_direct  # noqa: SLF001
+
+        async def _direct_as_a(*args: Any, **kw: Any) -> Any:
+            try:
+                return await real_direct(*args, **kw)
+            finally:
+                os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(rig.server_a.root)
+
+        monkeypatch.setattr(net_cli, "_pilot_mailbox_direct", _direct_as_a)
+        rig.gate["mode"] = "commit"
+        with pytest.raises(MeshRefusal) as lost:
+            rig.cli()  # identical sender, target and words: reuses X
+        assert lost.value.code == mailqueue.CODE_PEER_NO_REPLY, lost.value
+        assert rig.message_id in lost.value.sentence, "the retry did not reuse the queued id"
+        assert rig.gate["sends"] == 1
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1), "the owner did not commit"
+        assert rig.pending_ids() == [rig.message_id]
+        ((_path, entry),) = mailqueue.pending(rig.server_a.root)
+        assert entry["unconfirmed"]["attempts"] == 1, entry  # informational mark
+        told = _expire(rig)
+        _assert_conservative(told)
+        assert "UNCONFIRMED" in told and "may already have it" in told
+        assert rig.rows() == 1
+    finally:
+        rig.close()
+
+
+_PEER_NO_ANSWER_CODES = ("peer_no_reply", "peer_unreachable", "session_unreachable")
+
+
+@pytest.mark.parametrize("code", _PEER_NO_ANSWER_CODES)
+@pytest.mark.parametrize("path", ["owner-push", "owner-relay-error"])
+def test_m1_a_peer_asserting_no_reply_or_unreachable_has_answered(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    path: str,
+) -> None:
+    """(e) A ``mesh_refusal_code`` is the PEER's word: terminal, attributed, never retried.
+
+    Only THIS relay's stripped-then-asserted ``mesh_no_reply`` is a no-reply.
+    """
+    words = "that session is gone from here"
+    rig = _QueueRig(request, monkeypatch, capsys, f"says-{code[:12]}", "answered by the peer")
+    try:
+        if path == "owner-push":
+            rig.gate["mode"] = "push_error"
+            rig.gate["error"] = {"message": words, "mesh_refusal_code": code}
+        else:
+            rig.gate["mode"] = "relay_error"
+            rig.gate["error"] = {"code": code, "message": words}
+        mailqueue.flush_once(rig.server_a)
+        assert rig.gate["sends"] == 1
+        verdict, why = rig.verdicts[-1]
+        assert verdict == "refused", rig.verdicts
+        assert "refused it (message_refused)" in why and f'said: "{words}"' in why, why
+        assert rig.pending_ids() == [], "a peer's answer was kept for a retry"
+        mailqueue.flush_once(rig.server_a)  # nothing left to retry
+        assert rig.gate["sends"] == 1
+        told = _sender_inbox(rig.server_a.root)
+        assert told.count(rig.message_id + ")") == 1, told
+        _assert_conservative(told, refused=True)
+        assert _stored(f'said: "{words}"') in told and "refused the message" not in told
+        assert rig.rows() == 0
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize("code", [*_PEER_NO_ANSWER_CODES, "relay_unavailable", ""])
+def test_m1_the_mailbox_send_reports_any_peer_code_as_an_answer(code: str) -> None:
+    """The live CLI keeps its sentence; only the code changes, and never to silence."""
+    import asyncio
+
+    from local_operator.network.projection import RemoteStreamRefusal
+
+    async def deliver(*_a: Any, **_k: Any) -> Any:
+        raise RemoteStreamRefusal(code, "that session is gone from here")
+
+    mode = net_cli._MailboxMode(wake=True, now=False, sender={})  # noqa: SLF001
+    with pytest.raises(MeshRefusal) as answered:
+        asyncio.run(
+            net_cli._deliver_mailbox(deliver, TARGET_SESSION, "macbook", "hi", mode)  # noqa: SLF001
+        )
+    expected = "not_authorised" if code == "" else "message_refused"
+    assert answered.value.code == expected
+    assert mailqueue.classify_refusal(answered.value.code) == "answered"
+    assert net_cli._queue_worthy(answered.value) is False  # noqa: SLF001
+    assert answered.value.sentence == "macbook refused the message: that session is gone from here"
+    assert getattr(answered.value, "peer_words", None) == "that session is gone from here"
+
+
+def test_m2_an_owner_typed_admission_refusal_is_an_answer() -> None:
+    """(f) unit: ``attachment_missing`` decodes to a ``ValueError``; it is terminal."""
+    import asyncio
+
+    from local_operator.session.errors import AttachmentMissing
+
+    async def deliver(*_a: Any, **_k: Any) -> Any:
+        raise AttachmentMissing(filename="plan.pdf")
+
+    mode = net_cli._MailboxMode(wake=True, now=False, sender={})  # noqa: SLF001
+    with pytest.raises(MeshRefusal) as answered:
+        asyncio.run(
+            net_cli._deliver_mailbox(deliver, TARGET_SESSION, "macbook", "hi", mode)  # noqa: SLF001
+        )
+    assert answered.value.code == "attachment_missing"
+    assert mailqueue.classify_refusal(answered.value.code) == "answered"
+    assert net_cli._queue_worthy(answered.value) is False  # noqa: SLF001
+    assert "plan.pdf" in answered.value.sentence
+
+
+def test_m2_a_queued_copy_the_owner_refuses_for_a_missing_attachment_is_dropped(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """(f) real rig: the owner's ``error_code: attachment_missing`` push is terminal."""
+    rig = _QueueRig(request, monkeypatch, capsys, "attach-missing", "refers to a missing file")
+    try:
+        rig.gate["mode"] = "push_error"
+        rig.gate["error"] = {
+            "message": "missing",
+            "error_code": "attachment_missing",
+            "error_name": "plan.pdf",
+        }
+        mailqueue.flush_once(rig.server_a)
+        assert rig.gate["sends"] == 1
+        verdict, why = rig.verdicts[-1]
+        assert verdict == "refused" and "(attachment_missing)" in why, rig.verdicts
+        assert rig.pending_ids() == []
+        mailqueue.flush_once(rig.server_a)
+        assert rig.gate["sends"] == 1, "an owner answer was retried"
+        told = _sender_inbox(rig.server_a.root)
+        assert told.count(rig.message_id + ")") == 1, told
+        _assert_conservative(told, refused=True)
+        assert "plan.pdf" in told
+    finally:
+        rig.close()

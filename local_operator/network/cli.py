@@ -8751,6 +8751,22 @@ def _cmd_pilot(
             raise
         payload, lines = _queue_unanswered(silent, mailbox, peer=peer, text=text)
         return _emit(args, payload, lines)
+    except _MeshRefusal as refusal:
+        # An identical ``--queue`` retry that REUSED a queued id and was handed
+        # over unanswered (review W3-M1): the owner may now hold that queued id.
+        # Informational only — the expiry notice never claims non-delivery either
+        # way (``mailqueue.notice_text``) — and best effort; the refusal stands.
+        if mailbox is not None and mailbox.queued_device and mailbox.handed_over:
+            from local_operator.network import mailqueue
+
+            if mailqueue.classify_refusal(refusal.code) == "ambiguous":
+                mailqueue.mark_unconfirmed(
+                    None,
+                    mailbox.queued_device,
+                    str(mailbox.message_id),
+                    mailqueue.handed_over_cause(peer),
+                )
+        raise
     if mailbox is not None and mailbox.queued_device and payload.get("ok"):
         # This retry reused a still-queued message's id and landed now: the queued
         # copy is spent (the flusher would only be told "duplicate").
@@ -9371,6 +9387,38 @@ class _PeerSilent(_MeshRefusal):
         self.device_id = device_id
 
 
+class _PeerAnswer(_MeshRefusal):
+    """An OWNER's answer to a mailbox send, with the owner's own words kept apart.
+
+    ``sentence`` is this device's framing ("<peer> refused the message: …"),
+    unchanged for the live CLI; ``peer_words`` is only what the peer sent, so a
+    queued copy's notice quotes the peer and nothing of ours inside the quote
+    (PR #4956 review n1, ``mailqueue._attempt``).
+    """
+
+    def __init__(self, code: str, sentence: str, *, peer_words: str) -> None:
+        super().__init__(code, sentence)
+        self.peer_words = peer_words
+
+
+def _peer_answer_code(code: str) -> str:
+    """The code an OWNER-supplied refusal is reported under: always an answer.
+
+    WHY (PR #4956 review m1): a peer can write any ``mesh_refusal_code``,
+    including ``peer_no_reply``/``peer_unreachable``/``session_unreachable``.
+    Taken at face value those read as this device's own transport facts
+    (ambiguous or silent) and bought the peer a day of retries of a message it
+    had in fact answered. Only THIS device's relay may say "no reply"
+    (``RemoteNoReply``); any code a peer supplies that does not classify as an
+    answer becomes the ``message_refused`` family. An answer code passes through.
+    """
+    from local_operator.network import mailqueue
+
+    if code and mailqueue.classify_refusal(code) == "answered":
+        return code
+    return "message_refused"
+
+
 def _queue_worthy(refusal: _MeshRefusal) -> bool:
     """Whether a refusal from the mailbox dial is the PEER'S silence (queueable).
 
@@ -9478,8 +9526,8 @@ def _queue_unanswered(
         ) from fault
     if mailbox.handed_over:
         # The live attempt handed the frame over before it went unanswered, so
-        # the owner may already hold it under this id: an expiry must say
-        # UNCONFIRMED, not "NOT delivered" (``mailqueue.notice_text``). Also when
+        # the owner may already hold it under this id: an expiry then names the
+        # handover (UNCONFIRMED, ``mailqueue.notice_text``). Also when
         # ``already`` — an identical queued copy lent its id to this attempt.
         # Best effort (never raises): the message IS queued either way.
         mailqueue.mark_unconfirmed(
@@ -9687,8 +9735,12 @@ async def _deliver_mailbox(
         # ``ConnectionError`` subclass so bind teardown still runs. Read as the
         # generic ``ConnectionError`` below it became ``session_unreachable``,
         # and the send queue then retried an owner's "no" for 24 h as silence.
-        raise MeshRefusal(
-            str(exc.code or "not_authorised"), f"{peer} refused the message: {exc}"
+        # Its CODE is the peer's too, so a peer-asserted no-reply or
+        # unreachable is still an answer (``_peer_answer_code``, review m1).
+        raise _PeerAnswer(
+            _peer_answer_code(str(exc.code or "not_authorised")),
+            f"{peer} refused the message: {exc}",
+            peer_words=str(exc),
         ) from exc
     except ConnectionError as exc:
         raise MeshRefusal("session_unreachable", str(exc)) from exc
@@ -9710,7 +9762,19 @@ async def _deliver_mailbox(
         ) from exc
     except RuntimeError as exc:
         # The owner's own refusal (unengaged window, retiring runtime, …).
-        raise MeshRefusal("message_refused", f"{peer} refused the message: {exc}") from exc
+        raise _PeerAnswer(
+            "message_refused", f"{peer} refused the message: {exc}", peer_words=str(exc)
+        ) from exc
+    except ValueError as exc:
+        # The owner's TYPED refusal (review m2): an ``error_code`` push such as
+        # ``attachment_missing`` decodes to a ``ValueError`` subclass
+        # (``session.errors.admission_error``). It is an answer — terminal, never
+        # the generic fault a queued copy would retry as ambiguous for a day.
+        raise _PeerAnswer(
+            _peer_answer_code(str(getattr(exc, "code", "") or "message_refused")),
+            f"{peer} refused the message: {exc}",
+            peer_words=str(exc),
+        ) from exc
     delivery = reply.get("delivery") if isinstance(reply.get("delivery"), dict) else {}
     duplicate = bool(delivery.get("duplicate"))
     payload.update(
