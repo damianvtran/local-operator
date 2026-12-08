@@ -555,6 +555,10 @@ class FakeClient:
         FakeClient.behavior["last_update"] = (conversation_id, fields)
         return self._answer("conversation_update")
 
+    async def conversation_message_edit(self, conversation_id, message_id, **fields):
+        FakeClient.behavior["last_edit"] = (conversation_id, message_id, fields)
+        return self._answer("conversation_message_edit")
+
     async def conversation_rename(
         self,
         conversation_id: str,
@@ -5094,3 +5098,125 @@ async def test_metadata_update_refusals_pass_through(api, status, code, details)
     if details:
         expected["details"] = details
     assert response.json()["detail"] == expected
+
+
+# -- Human message edit (client design §3, slice S1) ---------------------------
+
+EDIT = "/v1/desktop/team-bridge/conversations/bcv_abc12345/messages/bcmsg_orig01"
+EDIT_BODY = {
+    "expected_account_id": "acc_1",
+    "tenant_id": "tnt_1",
+    "body": "corrected text",
+    "expected_revision": 1,
+    "client_ref": "edit_1",
+}
+
+
+async def test_edit_route_relays_the_person_edit_unchanged(api):
+    client, root, _d = api
+    answer = {"message": {"id": "bcmsg_orig01"}, "revision": {"revision": 2}}
+    FakeClient.behavior["conversation_message_edit"] = answer
+    before = sorted(p.relative_to(root) for p in root.rglob("*")) if root.exists() else []
+    body = {**EDIT_BODY, "expected_body_sha256": "a" * 64}
+    response = await client.patch(EDIT, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == answer
+    assert FakeClient.behavior["last_edit"] == ("bcv_abc12345", "bcmsg_orig01", body)
+    # Pass-through: the route stores nothing.
+    after = sorted(p.relative_to(root) for p in root.rglob("*")) if root.exists() else []
+    assert after == before
+
+
+async def test_edit_route_requires_desktop_bearer(api):
+    """An agent-shaped call (no desktop bearer, or a wrong one) never reaches the hub.
+
+    The bearer arrives by descriptor, never by environment, so a tool call cannot
+    carry it: this is the local half of "agents can never edit".
+    """
+    client, _root, _d = api
+    original = client.headers["Authorization"]
+    client.headers["Authorization"] = "Bearer an-agent-token"
+    wrong = await client.patch(EDIT, json=EDIT_BODY)
+    del client.headers["Authorization"]
+    absent = await client.patch(EDIT, json=EDIT_BODY)
+    client.headers["Authorization"] = original
+    assert wrong.status_code == 401
+    assert absent.status_code == 401
+    assert FakeClient.instances == []
+    assert "last_edit" not in FakeClient.behavior
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        (EDIT + "?scope=account", EDIT_BODY),
+        (EDIT + "?tenant_id=tnt_1", EDIT_BODY),
+        (EDIT + "?expected_account_id=acc_1", EDIT_BODY),
+        ("/v1/desktop/team-bridge/conversations/bcv_abc12345/messages/not-a-message", EDIT_BODY),
+        ("/v1/desktop/team-bridge/conversations/nope/messages/bcmsg_orig01", EDIT_BODY),
+        (EDIT, {**EDIT_BODY, "actor_endpoint_id": "bep_1"}),
+        (EDIT, {**EDIT_BODY, "endpoint_id": "bep_1"}),
+        (EDIT, {**EDIT_BODY, "expected_revision": 0}),
+        (EDIT, {**EDIT_BODY, "expected_revision": True}),
+        (EDIT, {**EDIT_BODY, "expected_revision": "1"}),
+        (EDIT, {k: v for k, v in EDIT_BODY.items() if k != "expected_revision"}),
+        (EDIT, {k: v for k, v in EDIT_BODY.items() if k != "client_ref"}),
+        (EDIT, {**EDIT_BODY, "client_ref": ""}),
+        (EDIT, {**EDIT_BODY, "expected_body_sha256": "XYZ"}),
+        (EDIT, {**EDIT_BODY, "tenant_id": None}),
+    ],
+)
+async def test_edit_route_refuses_scope_and_query_receipt(api, path, body):
+    client, _root, _d = api
+    calls = FakeClient.calls
+    response = await client.patch(path, json=body)
+    assert response.status_code == 422, response.text
+    assert FakeClient.calls == calls
+    assert "last_edit" not in FakeClient.behavior
+
+
+@pytest.mark.parametrize(
+    "status,code,details",
+    [
+        (403, "edit_not_permitted", {"rule": "agent_actor"}),
+        (403, "edit_not_permitted", {"rule": "not_author"}),
+        (409, "edit_window_closed", None),
+        (409, "edit_conflict", {"current_revision": 3}),
+        (404, "message_not_found", None),
+    ],
+)
+async def test_edit_refusals_pass_through(api, status, code, details):
+    client, _root, _d = api
+    FakeClient.behavior["conversation_message_edit"] = BridgeRefusal(
+        code, "refused", http_status=status, details=details
+    )
+    response = await client.patch(EDIT, json=EDIT_BODY)
+    assert response.status_code == status, response.text
+    expected = {"code": code, "message": "refused"}
+    if details:
+        expected["details"] = details
+    assert response.json()["detail"] == expected
+
+
+async def test_capability_absent_status_has_no_message_edit_key(api):
+    client, _root, discipline = api
+    base: dict[str, Any] = dict(_status_check().payload or {})
+    for block in (None, {"version": 1, "enabled": False, "window_seconds": 60}):
+        payload = dict(base) if block is None else {**base, "message_edit": block}
+        discipline.check_result = _status_check(payload=payload)
+        result = (await client.get("/v1/desktop/team-bridge/status")).json()["result"]
+        assert "message_edit" not in result["status"]
+    on = {"version": 1, "enabled": True, "window_seconds": 86400, "junk": "x"}
+    discipline.check_result = _status_check(payload={**base, "message_edit": on})
+    result = (await client.get("/v1/desktop/team-bridge/status")).json()["result"]
+    assert result["status"]["message_edit"] == {
+        "version": 1,
+        "enabled": True,
+        "window_seconds": 86400,
+    }
+
+
+async def test_message_edit_daemon_feature_key_is_advertised():
+    from local_operator.server.features import static_feature_flags
+
+    assert static_feature_flags()["team_bridge_message_edit"] == 1
