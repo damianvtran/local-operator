@@ -79,7 +79,7 @@ SESSION_ID = _NETWORK_CREDENTIALS_SESSION_ID
 #: catalogue by AGENTS.md's i18n rule), so the label adds no untranslated prose.
 SESSION_TITLE = "/network"
 
-#: The item key's namespace: ``mesh-repair:<network>:<credential key>:<generation>``.
+#: The item key's namespace: ``mesh-repair:<network>:<credential key>``.
 KEY_PREFIX = "mesh-repair"
 
 #: ``dismissed_via`` for an item THIS module closed because the window shows the
@@ -105,9 +105,9 @@ _GRANT_EVENT = b'"credential.grant"'
 _STANDING_PAGES_MAX = 5
 
 
-def item_key(network_id: str, key: str, generation: str) -> str:
-    """The item's collapse key: one row per ``(network, credential key, episode)``."""
-    return f"{KEY_PREFIX}:{network_id}:{key}:{generation}"
+def item_key(network_id: str, key: str) -> str:
+    """The item's collapse key: one durable row per ``(network, credential key)``."""
+    return f"{KEY_PREFIX}:{network_id}:{key}"
 
 
 def _generation_rank(generation: str) -> int:
@@ -116,20 +116,25 @@ def _generation_rank(generation: str) -> int:
     return int(digits) if digits.isdigit() else -1
 
 
-def _split_item_key(value: str) -> tuple[str, str, str] | None:
-    """``(network, credential key, generation)`` back out of an item key, or ``None``.
+def _split_item_key(value: str) -> tuple[str, str, str | None] | None:
+    """``(network, credential key, legacy_generation)`` back out of an item key, or ``None``.
 
-    The credential key may itself contain ``:`` (``mcp:https://…``), so the network
-    is split off the front and the generation off the back.
+    The credential key may itself contain ``:`` (``mcp:https://…``), so the
+    network is split off the front. Historical generation-suffixed rows
+    (``mesh-repair:<network>:<key>:g<seq>``) return their ``"g<seq>"`` token in
+    the third slot so :func:`publish_notices` can retire them; current stable
+    rows return ``None`` in the third slot.
     """
     if not value.startswith(KEY_PREFIX + ":"):
         return None
     rest = value[len(KEY_PREFIX) + 1 :]
-    network_id, _, tail = rest.partition(":")
-    key, _, generation = tail.rpartition(":")
-    if not network_id or not key or _generation_rank(generation) < 0:
+    network_id, sep, tail = rest.partition(":")
+    if not network_id or not sep or not tail:
         return None
-    return network_id, key, generation
+    prefix, gen_sep, maybe_gen = tail.rpartition(":")
+    if gen_sep and prefix and _generation_rank(maybe_gen) >= 0:
+        return network_id, prefix, maybe_gen
+    return network_id, tail, None
 
 
 @dataclass(frozen=True)
@@ -310,9 +315,16 @@ def publish_notices(
     plan: Mapping[tuple[str, str], PlannedItem],
     repaired: Iterable[str],
     *,
-    episodes: dict[tuple[str, str], tuple[str, str, str]] | None = None,
+    episodes: dict[tuple[str, str], tuple[str, str]] | None = None,
+    now: int | None = None,
 ) -> PublishResult:
     """Make ``notifications.db`` hold exactly ``plan``'s items. NEVER RAISES.
+
+    Each ``(network, credential key)`` maps to ONE stable key
+    (``mesh-repair:<network>:<key>``), so repeated grant->break cycles update or
+    reopen a single row rather than spawning a fresh row per generation. Any
+    legacy generation-suffixed ``mesh-repair:<network>:<key>:g<seq>`` rows found
+    standing are retired with ``dismissed_via=mesh_repair`` on publish.
 
     ``repaired`` is :func:`repair.repaired_keys` — the keys the window shows
     repaired; a standing item for one of them is dismissed with
@@ -321,17 +333,10 @@ def publish_notices(
     the window is left alone: closing needs positive evidence.
 
     ``episodes`` is the caller's memory, per key with a live item, of the
-    ``(generation, title, body)`` it last raised (``""`` text for an item a previous
-    process raised). Two jobs. An item already raised with exactly this text is
-    not handed to the store again — ``notify`` takes a write transaction even to
-    answer ``unchanged``. And GENERATIONS ONLY MOVE FORWARD while a key stays
-    open: the token is the seq of the grant before the episode, and that grant can
-    age out of the 500-row window while the episode is still open, which would
-    otherwise read as ``g0`` — a NEW item for an old episode, a second banner, and
-    the first item stranded. A token lower than the one already raised (in ``episodes`` or on a
-    standing row) is that aging, never a new episode, because a grant cannot
-    un-happen; a HIGHER token is a real repair-then-break, and the older standing
-    row is closed as repaired.
+    ``(title, body)`` it last raised (``("", "")`` for an item a previous process
+    raised). An item already raised with identical text is not handed to the
+    store again — ``notify`` takes a write transaction even to answer
+    ``unchanged``.
 
     ``NotifyRefused`` (the store's hourly new-item cap) and
     ``NotificationStoreBusy`` stop the pass with a named outcome; anything else is
@@ -341,42 +346,36 @@ def publish_notices(
         NotificationStore,
         NotificationStoreBusy,
         NotifyRefused,
+        now_ms,
     )
 
     result = PublishResult()
     episodes = episodes if episodes is not None else {}
     repaired_set = set(repaired)
+    stamp = now if now is not None else now_ms()
     try:
         notifications = NotificationStore(config_dir)
-        standing = _standing_items(notifications)
-        # THE FLOOR ALSO COUNTS DISMISSED ROWS (#3522 round 1, M1). Without them a
-        # restart with the episode's grant aged out of the window read ``g0``, found
-        # no live row (the operator had dismissed it) and raised a NEW high item and
-        # a banner for an episode they had already said they know about. With the
-        # dismissed row's token as the floor, the raise lands on that row: same
-        # content → ``unchanged``, new asker → ``absorbed`` silently (contract §1.3).
-        dismissed = (
-            _standing_items(notifications, state="dismissed") if (plan or repaired_set) else {}
+        standing_stable, standing_legacy = _partition_items(notifications, state="all")
+        dismissed_stable, _ = (
+            _partition_items(notifications, state="dismissed")
+            if (plan or repaired_set)
+            else ({}, [])
         )
+        # Retire any historical generation-suffixed ``mesh-repair:<net>:<cred>:g*``
+        # rows so upgrading to stable keys cleans up prior duplicates on first publish.
+        for legacy_row in standing_legacy:
+            result.closed += _close(notifications, legacy_row, now=stamp)
         for (network_id, key), item in plan.items():
-            rows = standing.get((network_id, key), [])
-            generation = item.generation
-            known = [gen for gen, _ in rows]
-            known.extend(gen for gen, _ in dismissed.get((network_id, key), []))
             remembered = episodes.get((network_id, key))
-            if remembered is not None:
-                known.append(remembered[0])
-            newest = max(known, key=_generation_rank, default="")
-            if newest and _generation_rank(generation) < _generation_rank(newest):
-                generation = newest
-            for gen, row in rows:
-                if _generation_rank(gen) < _generation_rank(generation):
-                    result.closed += _close(notifications, row)
-            if remembered == (generation, item.title, item.body):
+            has_repaired_dismissed = any(
+                str(row.get("dismissed_via") or "") == DISMISSED_VIA
+                for row in dismissed_stable.get((network_id, key), [])
+            )
+            if remembered == (item.title, item.body) and not has_repaired_dismissed:
                 result.unchanged += 1
                 continue
-            action = _raise(notifications, item, generation)
-            episodes[(network_id, key)] = (generation, item.title, item.body)
+            action = _raise(notifications, item, now=stamp)
+            episodes[(network_id, key)] = (item.title, item.body)
             if action == "created":
                 result.created += 1
             elif action == "reopened":
@@ -385,35 +384,33 @@ def publish_notices(
                 result.updated += 1
             else:
                 result.unchanged += 1
-        for (network_id, key), rows in standing.items():
+        for (network_id, key), rows in standing_stable.items():
             if (network_id, key) in plan:
                 continue
             if key in repaired_set:
-                for _, row in rows:
-                    result.closed += _close(notifications, row)
+                for row in rows:
+                    result.closed += _close(notifications, row, now=stamp)
                 episodes.pop((network_id, key), None)
             else:
                 # Standing but no longer open in the window (it aged out, or a
                 # previous process raised it): remembered, so that the grant which
                 # eventually repairs it still wakes a derivation (see ``_tick``).
-                newest = max((gen for gen, _ in rows), key=_generation_rank)
-                episodes.setdefault((network_id, key), (newest, "", ""))
+                episodes.setdefault((network_id, key), ("", ""))
         # A RENEWAL REPAIRS AN OPERATOR-DISMISSED ROW TOO (#3522 round 2, review m1).
-        # Without this, "operator dismisses → signs in → the same login breaks again"
-        # raised nothing when no peer borrowed in between: the dismissed row still
-        # held the current generation, so the new episode's raise landed on it and
-        # was absorbed silently, while the doctor row showed the break. Marking the
-        # row REPAIRED (once the owner's own sign-in proves it was) makes the next
-        # break a new episode, which reopens the row at ``high``.
-        for episode_key, rows in dismissed.items():
+        # Without this, "operator dismisses -> signs in -> the same login breaks again"
+        # raised nothing: the dismissed row stayed ``explicit``, so the new episode's
+        # raise landed on it and was absorbed silently, while the doctor row showed the
+        # break. Marking the row REPAIRED (once the owner's own sign-in proves it was)
+        # lets the next break reopen the single row (subject to BANNER_COOLDOWN_MS).
+        for episode_key, rows in dismissed_stable.items():
             if episode_key[1] not in repaired_set:
                 continue
-            for _, row in rows:
-                result.closed += _mark_repaired(notifications, row)
+            for row in rows:
+                result.closed += _mark_repaired(notifications, row, now=stamp)
             episodes.pop(episode_key, None)
         # Nothing to close and nothing open: forgotten, so a lingering key cannot keep
         # every later grant row paying for a derivation.
-        for stale in [k for k in episodes if k not in plan and k not in standing]:
+        for stale in [k for k in episodes if k not in plan and k not in standing_stable]:
             episodes.pop(stale, None)
     except NotifyRefused:
         logger.debug("credential repair inbox: the store refused a new item (hourly cap)")
@@ -429,15 +426,16 @@ def publish_notices(
     return result
 
 
-def _standing_items(
+def _partition_items(
     notifications: Any, state: str = "all"
-) -> dict[tuple[str, str], list[tuple[str, dict[str, Any]]]]:
-    """The repair items in ``state``, grouped ``(network, key) → [(generation, row)]``.
+) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Repair items in ``state``, split into stable rows and legacy ``:g*`` rows.
 
     ``all`` is the NOT-dismissed rows (the store's own meaning); ``dismissed`` is
-    read only for the generation floor in :func:`publish_notices`.
+    read only when checking for repaired tombstones in :func:`publish_notices`.
     """
-    grouped: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
+    stable: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    legacy: list[dict[str, Any]] = []
     cursor: str | None = None
     for _ in range(_STANDING_PAGES_MAX):
         rows, cursor = notifications.list_items(
@@ -447,14 +445,17 @@ def _standing_items(
             parts = _split_item_key(str(row.get("key") or ""))
             if parts is None:
                 continue
-            network_id, key, generation = parts
-            grouped.setdefault((network_id, key), []).append((generation, row))
+            network_id, key, legacy_gen = parts
+            if legacy_gen is not None:
+                legacy.append(row)
+            else:
+                stable.setdefault((network_id, key), []).append(row)
         if cursor is None:
             break
-    return grouped
+    return stable, legacy
 
 
-def _close(notifications: Any, row: Mapping[str, Any]) -> int:
+def _close(notifications: Any, row: Mapping[str, Any], *, now: int | None = None) -> int:
     """Dismiss one standing item as REPAIRED, token-bound (``store.apply``).
 
     The ``(id, revision)`` pair is the store's optimistic token, so an operator's
@@ -462,12 +463,12 @@ def _close(notifications: Any, row: Mapping[str, Any]) -> int:
     skipped, and the next pass sees the row's new state.
     """
     applied = notifications.apply(
-        "dismiss", ids=[(str(row["id"]), int(row["revision"]))], via=DISMISSED_VIA
+        "dismiss", ids=[(str(row["id"]), int(row["revision"]))], via=DISMISSED_VIA, now=now
     )
     return len(applied.changed)
 
 
-def _mark_repaired(notifications: Any, row: Mapping[str, Any]) -> int:
+def _mark_repaired(notifications: Any, row: Mapping[str, Any], *, now: int | None = None) -> int:
     """Re-file a DISMISSED row as repaired (``dismissed_via=mesh_repair``); 0 if already.
 
     ONE token-bound store write (``refile_dismissal``), never an undismiss and a
@@ -478,20 +479,29 @@ def _mark_repaired(notifications: Any, row: Mapping[str, Any]) -> int:
     """
     if str(row.get("dismissed_via") or "") == DISMISSED_VIA:
         return 0
-    refiled = notifications.refile_dismissal(str(row["id"]), int(row["revision"]), DISMISSED_VIA)
+    refiled = notifications.refile_dismissal(
+        str(row["id"]), int(row["revision"]), DISMISSED_VIA, now=now
+    )
     return 1 if refiled else 0
 
 
-def _raise(notifications: Any, item: PlannedItem, generation: str) -> str:
-    """Create or update one item; ``high`` only when the operator has not been told.
+def _raise(notifications: Any, item: PlannedItem, *, now: int) -> str:
+    """Create or update one stable item; ``high`` only when the operator has not been told.
 
     A FIRST raise is ``high`` — the banner ladder's one banner for it. A later
     revision (a second asker joined) is ``normal``: the reel and the badge carry
     it, and the operator is not bannered again for the same dead login. A retry
     with the same text keeps the row's own priority, so the content hash matches
     and the store writes nothing.
+
+    When a row THIS module closed as repaired breaks again, ``store.reopen``
+    brings it back live & unread BEFORE ``notify`` updates it. Banner re-arming
+    is gated on :data:`BANNER_COOLDOWN_MS` (30 min since ``dismissed_at``) so a
+    flapping MCP grant cannot spam OS banners across rapid grant->break cycles.
     """
-    key = item_key(item.network_id, item.key, generation)
+    from local_operator.notifications.store import BANNER_COOLDOWN_MS
+
+    key = item_key(item.network_id, item.key)
     existing = notifications.get_by_key(SESSION_ID, key)
     repaired_before = existing is not None and (
         existing.get("dismissed") and str(existing.get("dismissed_via") or "") == DISMISSED_VIA
@@ -503,24 +513,13 @@ def _raise(notifications: Any, item: PlannedItem, generation: str) -> str:
     else:
         priority = "normal"
     if repaired_before and existing is not None:
-        # A key this module closed as repaired is open again under the SAME token
-        # (only possible for ``g0``, once the closing grant has itself left the
-        # window): a new episode, so the row comes back — undismissed, unread AND
-        # bannerable, in one transaction (``store.reopen``). Its revision is the
-        # one the previous episode's banner claimed, so an undismiss alone left a
-        # live row no banner leg would raise (#3522 follow-up, QA Q3).
-        #
-        # BEFORE THE NOTIFY, so it holds WHATEVER THE STORE ANSWERS (#3534 review
-        # m1): a row a second asker had dropped to ``normal`` comes back through
-        # the store's own ``revived`` (a priority escalation), not ``absorbed``,
-        # and kept the previous banner's cooldown — the new break was not bannered
-        # for up to 30 minutes. Reopened first, the notify below lands on a live
-        # row whose watermark is already released: same text answers
-        # ``unchanged``, new text ``updated``, and either revision banners once.
-        # ``expect_via`` makes the store itself refuse a row the operator, not
-        # this module, dismissed.
+        dismissed_at = existing.get("dismissed_at")
+        rearm_banner = dismissed_at is None or now - int(dismissed_at) >= BANNER_COOLDOWN_MS
         reopened = notifications.reopen(
-            str(existing["id"]), int(existing["revision"]), expect_via=DISMISSED_VIA
+            str(existing["id"]),
+            int(existing["revision"]),
+            expect_via=DISMISSED_VIA,
+            rearm_banner=rearm_banner,
         )
     else:
         reopened = False
@@ -531,6 +530,7 @@ def _raise(notifications: Any, item: PlannedItem, generation: str) -> str:
         priority=priority,
         key=key,
         session_title=SESSION_TITLE,
+        now=now,
     )
     if reopened:
         return "reopened"
@@ -550,7 +550,7 @@ class _Doorbell:
     #: The plan (and repaired set) the store was last brought in line with; a
     #: derivation that reproduces it writes nothing.
     published: tuple[Any, ...] | None = None
-    episodes: dict[tuple[str, str], tuple[str, str, str]] = field(default_factory=dict)
+    episodes: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     #: A derivation is OWED: a pass consumed the doorbell's change and did not finish
     #: (gated, busy, refused, failed). Without this the offset had already moved past

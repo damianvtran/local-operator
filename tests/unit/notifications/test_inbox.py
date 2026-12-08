@@ -519,13 +519,14 @@ def test_the_session_door_never_reads_a_new_item_from_presence(tmp_path: Path, m
     assert store.counts()[0] == 2
 
 
-def test_a_notify_wake_may_end_quietly_once_an_item_was_posted(tmp_path: Path) -> None:
+def test_a_notify_wake_may_end_quietly_with_or_without_an_item(tmp_path: Path) -> None:
     from tests.unit.session.test_session import ScriptedStream, make_session
 
     session = make_session(tmp_path, ScriptedStream([]))
     session._run_notify_requested = True
-    refusal = asyncio.run(session._quiet_end_refusal())
-    assert refusal is not None
+    # Deliberate ``no_reply()`` is always allowed on a quiet wake/monitor tick,
+    # even when ``notify=True`` and nothing actionable was posted.
+    assert asyncio.run(session._quiet_end_refusal()) is None
     session._run_notified = True
     assert asyncio.run(session._quiet_end_refusal()) is None
 

@@ -90,7 +90,7 @@ def test_reconcile_arms_one_cadence_and_is_idempotent(isolated_root: Path) -> No
     first = proactive.reconcile([], config_dir=isolated_root, session_id=SID)
     assert [row.id for row in first.schedules] == ["librarian-cadence"]
     assert first.changed is True
-    assert first.schedules[0].notify is True
+    assert first.schedules[0].notify is False
     second = proactive.reconcile(first.schedules, config_dir=isolated_root, session_id=SID)
     assert second.schedules == first.schedules
     assert second.changed is False
@@ -159,6 +159,7 @@ def test_extras_are_bounded_by_the_daily_budget(isolated_root: Path) -> None:
     result = proactive.reconcile([], config_dir=isolated_root, session_id=SID)
     extras = [row for row in result.schedules if row.id.startswith("librarian-extra-")]
     assert len(extras) == 1 and extras[0].message.startswith("look at the deck")
+    assert extras[0].notify is False
     assert proactive.QUIET_REPLY in extras[0].message
     assert not state.extras_path(isolated_root).exists()
     # A second request in the same local day is refused, and the note says why.
@@ -210,7 +211,38 @@ async def test_ensure_armed_is_idempotent_for_a_session_with_no_owner(
 ) -> None:
     _seed(isolated_root)
     assert await proactive.ensure_armed(isolated_root, SID) == "armed"
+    entry = json.loads((isolated_root / "wakes" / f"{SID}.json").read_text())
+    assert entry["schedules"][0]["notify"] is False
     assert await proactive.ensure_armed(isolated_root, SID) == "present"
+
+
+@pytest.mark.asyncio
+async def test_ensure_armed_migrates_legacy_notify_true_cadence_to_false(
+    isolated_root: Path,
+) -> None:
+    """An older install's ``notify=True`` cadence row migrates to ``notify=False`` on boot."""
+    from local_operator.wakes.arm import arm_wake
+
+    _seed(isolated_root)
+    base = int(datetime(2023, 11, 14, 12, 0).timestamp() * 1000)
+    candidate = proactive.cadence_schedule(
+        base, proactive.DEFAULT_CADENCE_AT, config_dir=isolated_root
+    )
+    await arm_wake(
+        isolated_root,
+        SID,
+        {
+            "message": candidate.message,
+            "at": datetime.fromtimestamp(candidate.next_due_at / 1000.0).astimezone().isoformat(),
+            "notify": True,
+        },
+        wake_id=proactive.CADENCE_ID,
+        now_ms=base,
+    )
+    assert await proactive.ensure_armed(isolated_root, SID, now_ms=base) == "armed"
+    entry = json.loads((isolated_root / "wakes" / f"{SID}.json").read_text())
+    assert entry["schedules"][0]["notify"] is False
+    assert await proactive.ensure_armed(isolated_root, SID, now_ms=base) == "present"
 
 
 @pytest.mark.asyncio

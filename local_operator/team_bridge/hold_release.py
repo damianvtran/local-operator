@@ -1135,34 +1135,35 @@ def raise_notice(
     return "raised"
 
 
+#: ``dismissed_via`` on a held-message notice this module retired after Deliver/Discard.
+HOLD_RESOLVED_VIA = "team_bridge_hold_resolved"
+
+
 def clear_notice(
     store: Any, owner: Any, *, config_dir: Path, session_id: str, message_id: str, word: str
 ) -> None:
-    """The keyed ``low`` update after Deliver/Discard (hold_alert's clearing pattern)."""
+    """Dismiss the standing held-message notice after Deliver/Discard.
 
-    from local_operator.i18n.keys import cli_team_bridge_hold as _k
-    from local_operator.i18n.text import tr
+    Token-bound (``NotificationStore.apply``) rather than a keyed ``low``
+    ``notify`` update: writing a ``low`` update bumped ``revision`` 1->2 and
+    created a brand-new unread self-receipt on every resolved hold. Dismissing
+    retires live notices without touching rows the operator already dismissed.
+    """
+    _ = (session_id, word)
     from local_operator.notifications.store import NotificationStore
 
     try:
         decision = store.work_scope_decision(owner, message_id)
         if decision is None or decision.get("notified_at") is None:
             return
-        t = tr("cli.team_bridge_hold")
-        title, body = (
-            (_k.delivered_title(), _k.delivered_body())
-            if word == "deliver"
-            else (_k.discarded_title(), _k.discarded_body())
-        )
         notifications = NotificationStore(config_dir)
-        for item in notifications.find_by_key(notice_key(owner.endpoint_id, message_id)):
-            notifications.notify(
-                item["session_id"],
-                title=t(title),
-                body_md=t(body),
-                priority="low",
-                key=notice_key(owner.endpoint_id, message_id),
-            )
+        live = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(notice_key(owner.endpoint_id, message_id))
+            if not item.get("dismissed")
+        ]
+        if live:
+            notifications.apply("dismiss", ids=live, via=HOLD_RESOLVED_VIA)
         store.mark_work_scope_cleared(owner, message_id, now=time.time())
     except Exception:  # noqa: BLE001 — chrome; the decision already stands
         logger.info("bridge: hold notice code=clear_failed")

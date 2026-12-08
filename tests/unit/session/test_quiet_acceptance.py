@@ -442,7 +442,7 @@ async def test_delivered_notification_exception_never_overrides_a_person(tmp_pat
         session._run_triggers = {"wake_prompt"}
         session._run_notify_requested = True
         session._run_notified = False
-        assert await session._quiet_end_refusal()
+        assert await session._quiet_end_refusal() is None
         session._run_notified = True
         assert await session._quiet_end_refusal() is None
         session._run_triggers.add("user")

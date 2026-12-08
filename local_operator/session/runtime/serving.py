@@ -1622,6 +1622,11 @@ class ServingSessionHandle(SessionHandle):
         self._rehome_retry_task: asyncio.Task[None] | None = None
         # request_id -> Future the gate/ask call is parked on.
         self._pending_futures: dict[str, asyncio.Future[Any]] = {}
+        # request_id -> gate kind ("approval" | "ask") for local inbox rows
+        # minted by this runtime handle so teardown/exit can dismiss any row
+        # whose gate did not finish its own ``finally`` block.
+        self._active_gate_items: dict[str, str] = {}
+        self._gate_clear_task: asyncio.Task[None] | None = None
         #: Set by :meth:`refuse_gates_for_exit` once a SIGNAL has committed this
         #: runtime to leaving: every gate opened afterwards answers at once with
         #: the deny/escape answer instead of parking. See that method for why;
@@ -1951,12 +1956,14 @@ class ServingSessionHandle(SessionHandle):
             # second one after the operator dismissed the first, or a parallel
             # batch opening two at once — are two waits, and keying on the tool
             # collapsed them into one row that could never come back.
-            await self._raise_gate_item("approval", tool_name, description, request_id)
-            # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
-            # wait begins, so this is the wait that applies even if a surface
-            # attaches later and flips the policy (see `_record_gate_timeout`).
-            timeout_s = self._gate_timeout_s()
+            self._active_gate_items[request_id] = "approval"
+            timeout_s: float | None = None
             try:
+                await self._raise_gate_item("approval", tool_name, description, request_id)
+                # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
+                # wait begins, so this is the wait that applies even if a surface
+                # attaches later and flips the policy (see `_record_gate_timeout`).
+                timeout_s = self._gate_timeout_s()
                 return await asyncio.wait_for(future, timeout=timeout_s)
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
@@ -1966,6 +1973,8 @@ class ServingSessionHandle(SessionHandle):
                 self._fold.pop_pending(request_id)
                 self._notify()
                 self._announce_settled()
+                await self._clear_gate_item("approval", request_id)
+                self._active_gate_items.pop(request_id, None)
 
         async def ask_gate(questions: list[Any]) -> dict[str, list[str]] | None:
             if not questions:
@@ -2049,11 +2058,13 @@ class ServingSessionHandle(SessionHandle):
                 # with the SAME empty detail a secret question gets — the
                 # shared vocabulary names the wait, never the credential. The
                 # per-question ``request_id`` is the wait this row belongs to.
-                await self._raise_gate_item("ask", prose, announced, request_id)
-                # Read once per question, for the same reason as the approval
-                # gate: the deadline `wait_for` enforces is fixed right here.
-                timeout_s = self._gate_timeout_s()
+                self._active_gate_items[request_id] = "ask"
+                timeout_s: float | None = None
                 try:
+                    await self._raise_gate_item("ask", prose, announced, request_id)
+                    # Read once per question, for the same reason as the approval
+                    # gate: the deadline `wait_for` enforces is fixed right here.
+                    timeout_s = self._gate_timeout_s()
                     answer = await asyncio.wait_for(future, timeout=timeout_s)
                 except TimeoutError:
                     await self._record_gate_timeout(
@@ -2069,6 +2080,8 @@ class ServingSessionHandle(SessionHandle):
                     self._fold.pop_pending(request_id)
                     self._notify()
                     self._announce_settled()
+                    await self._clear_gate_item("ask", request_id)
+                    self._active_gate_items.pop(request_id, None)
                 if not answer:
                     # The user answered nothing on this question. On the FIRST
                     # question that is "escaped" — fall back to the model's
@@ -2757,6 +2770,12 @@ class ServingSessionHandle(SessionHandle):
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
         self._accepted_steers.clear()
+        self._deny_pending_gates()
+        gate_clear = self._gate_clear_task
+        if gate_clear is not None and not gate_clear.done():
+            await asyncio.gather(gate_clear, return_exceptions=True)
+        self._gate_clear_task = None
+        await self._clear_active_gate_items()
         await self._session.dispose()
 
     def is_busy(self, *, _exclude_task: asyncio.Task[Any] | None = None) -> bool:
@@ -4109,7 +4128,12 @@ class ServingSessionHandle(SessionHandle):
         settled, for the log.
         """
         self._gates_closed_for_exit = True
-        return self._deny_pending_gates()
+        denied = self._deny_pending_gates()
+        if self._active_gate_items and not self._loop.is_closed():
+            # Schedule dismissal for any runtime-minted gate rows whose wait
+            # may not unwind before exit; ``dispose`` awaits completion.
+            self._loop.call_soon_threadsafe(self._schedule_exit_gate_clear)
+        return denied
 
     def reopen_gates_after_yield(self) -> None:
         """Let gates park again: an unattended signal drain admitted the owner's prompt.
@@ -8826,6 +8850,29 @@ class ServingSessionHandle(SessionHandle):
         if raiser is None:
             return
         await raiser(kind, gate_title, gate_detail, wait_id)
+
+    async def _clear_gate_item(self, kind: str, wait_id: str) -> None:
+        """Dismiss the inbox row raised for a local gate once it settles."""
+        clearer: Callable[[str, str], Awaitable[None]] | None = getattr(
+            self._session, "clear_gate_item", None
+        )
+        if clearer is None:
+            return
+        await clearer(kind, wait_id)
+
+    async def _clear_active_gate_items(self) -> None:
+        """Dismiss any still-open local gate rows minted by this handle."""
+        for request_id, kind in list(self._active_gate_items.items()):
+            await self._clear_gate_item(kind, request_id)
+            self._active_gate_items.pop(request_id, None)
+
+    def _schedule_exit_gate_clear(self) -> None:
+        """Loop-thread helper triggered by :meth:`refuse_gates_for_exit`."""
+        if not self._active_gate_items or self._loop.is_closed():
+            return
+        if self._gate_clear_task is not None and not self._gate_clear_task.done():
+            return
+        self._gate_clear_task = self._loop.create_task(self._clear_active_gate_items())
 
     def reannounce_pending(self) -> None:
         """Re-run the announcement for a gate that is STILL parked.

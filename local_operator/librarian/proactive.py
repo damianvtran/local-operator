@@ -503,11 +503,11 @@ def cadence_schedule(
         next_due_at=due,
         every_ms=None,
         created_at=created_at,
-        # NOTIFY IS THE POINT OF THIS ROW: with no surface attached, a pass
-        # that finds work must be able to reach the operator. Whether it
-        # ACTUALLY banners is decided at settle time by the reply-aware veto,
-        # which reads the sentinel: a quiet day stays silent.
-        notify=True,
+        # PASSIVE MAINTENANCE BY DEFAULT: the 03:30 AM library pass should never
+        # fire OS/push completion banners on its own. Librarian writes her
+        # passive transcript receipt or calls ``notify()`` explicitly if an
+        # actionable finding warrants operator attention.
+        notify=False,
     )
 
 
@@ -622,7 +622,7 @@ def reconcile(
                     next_due_at=due,
                     every_ms=None,
                     created_at=now,
-                    notify=True,
+                    notify=False,
                 )
             )
         if taken:
@@ -875,7 +875,7 @@ async def _drain_tray_external(root: Path, session_id: str, pol: CadencePolicy, 
                 {
                     "message": with_quiet_clause(message or DEFAULT_EXTRA_MESSAGE),
                     "at": _iso_due(due),
-                    "notify": True,
+                    "notify": False,
                 },
                 wake_id=wake_id,
                 now_ms=now,
@@ -964,7 +964,11 @@ async def ensure_armed(
                     root,
                     session_id,
                     CADENCE_ID,
-                    {"message": candidate.message, "at": _iso_due(candidate.next_due_at)},
+                    {
+                        "message": candidate.message,
+                        "at": _iso_due(candidate.next_due_at),
+                        "notify": candidate.notify,
+                    },
                     now_ms=now,
                 )
                 result = "armed"
@@ -977,7 +981,7 @@ async def ensure_armed(
                     {
                         "message": candidate.message,
                         "at": _iso_due(candidate.next_due_at),
-                        "notify": True,
+                        "notify": False,
                     },
                     wake_id=CADENCE_ID,
                     now_ms=now,

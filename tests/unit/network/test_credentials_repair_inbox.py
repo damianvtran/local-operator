@@ -271,7 +271,7 @@ def test_row2_the_owner_is_asked_once_and_the_doctor_row_is_untouched(
     items = _items(rig)
     assert len(items) == 1, items
     item = items[0]
-    assert item["key"] == f"mesh-repair:{rig.network_id}:{MCP_KEY}:g0"
+    assert item["key"] == f"mesh-repair:{rig.network_id}:{MCP_KEY}"
     assert item["read"] is False and item["dismissed"] is False
     assert item["priority"] == "high"
     # D2: the body's quoting in the title, not the CLI's backticks.
@@ -823,35 +823,62 @@ def _planned(generation: str, body: str = "laptop needs it") -> dict[Any, Any]:
 
 
 def test_an_aged_out_grant_never_reads_as_a_new_episode(tmp_path: Any) -> None:
-    """The design's ``g<seq>`` token, corrected: it may only move FORWARD while open.
-
-    The token is the seq of the grant before the episode. When that grant ages out of
-    the 500-row window mid-episode the derivation reads ``g0``; taken at face value
-    that is a second item (and a second banner) for one dead login, with the first
-    stranded. A lower token is aging; a higher one is a real repair-then-break.
-    """
+    """Stable key ``mesh-repair:<net>:<cred>`` deduplicates across aging AND grant->break cycles."""
     episodes: dict[Any, Any] = {}
     first = repair_inbox.publish_notices(tmp_path, _planned("g7"), [], episodes=episodes)
     assert first.created == 1
     store = NotificationStore(tmp_path)
     (item,) = store.list_items(state="all", session_id=repair_inbox.SESSION_ID)[0]
+    assert item["key"] == "mesh-repair:n_x:openai"
 
-    # The grant aged out: g0 now. Same item, nothing new — with or without the memo
-    # (a restarted relay finds the standing row instead).
+    # The grant aged out: g0 now. Same stable item, nothing new — with or without the memo.
     for memo in (episodes, {}):
         aged = repair_inbox.publish_notices(tmp_path, _planned("g0"), [], episodes=memo)
         assert aged.created == 0, aged
         rows = store.list_items(state="all", session_id=repair_inbox.SESSION_ID)[0]
         assert [r["key"] for r in rows] == [item["key"]]
 
-    # Repaired (grant seq 9), then broken again: the old row is closed as repaired
-    # and the new episode is a new item.
+    # Repaired (grant seq 9), then broken again between ticks: stable key keeps
+    # ONE row instead of spawning a fresh row per generation.
     again = repair_inbox.publish_notices(tmp_path, _planned("g9"), [], episodes=episodes)
-    assert (again.created, again.closed) == (1, 1), again
+    assert (again.created, again.closed) == (0, 0), again
     (live,) = store.list_items(state="all", session_id=repair_inbox.SESSION_ID)[0]
-    assert live["key"].endswith(":g9")
-    (closed,) = store.list_items(state="dismissed", session_id=repair_inbox.SESSION_ID)[0]
-    assert closed["id"] == item["id"] and closed["dismissed_via"] == "mesh_repair"
+    assert live["id"] == item["id"] and live["key"] == "mesh-repair:n_x:openai"
+    assert store.list_items(state="dismissed", session_id=repair_inbox.SESSION_ID)[0] == []
+
+
+def test_legacy_generation_suffixed_rows_are_retired_on_publish(tmp_path: Any) -> None:
+    """Historical ``mesh-repair:<net>:<cred>:g*`` rows are dismissed on publish."""
+    store = NotificationStore(tmp_path)
+    legacy_open = store.notify(
+        repair_inbox.SESSION_ID,
+        title="Run '/login openai' on this device",
+        body_md="- laptop needs it",
+        priority="high",
+        key="mesh-repair:n_x:openai:g7",
+        session_title=repair_inbox.SESSION_TITLE,
+    )
+    legacy_stale = store.notify(
+        repair_inbox.SESSION_ID,
+        title="Run '/mcp login foo' on this device",
+        body_md="- laptop needs it",
+        priority="high",
+        key="mesh-repair:n_x:mcp:https://example.test/mcp:g3",
+        session_title=repair_inbox.SESSION_TITLE,
+    )
+
+    res = repair_inbox.publish_notices(tmp_path, _planned("g8"), [], episodes={})
+    assert (res.created, res.closed) == (1, 2), res
+    (live,) = store.list_items(state="all", session_id=repair_inbox.SESSION_ID)[0]
+    assert live["key"] == "mesh-repair:n_x:openai"
+    dismissed = {
+        r["id"]: r["dismissed_via"]
+        for r in store.list_items(state="dismissed", session_id=repair_inbox.SESSION_ID)[0]
+    }
+    assert dismissed == {
+        legacy_open.item_id: repair_inbox.DISMISSED_VIA,
+        legacy_stale.item_id: repair_inbox.DISMISSED_VIA,
+    }
 
 
 def test_an_operator_dismissal_holds_for_the_episode(tmp_path: Any) -> None:
@@ -1304,34 +1331,54 @@ def _row(store: NotificationStore) -> dict[str, Any]:
     return row
 
 
-def test_Q3_a_re_break_after_a_sign_in_is_bannered_again(tmp_path: Any) -> None:
-    """QA Q3: sign in → the same login breaks again, no peer borrow in between.
+def test_Q3_a_re_break_after_a_sign_in_respects_banner_cooldown_then_banners_again(
+    tmp_path: Any,
+) -> None:
+    """Re-break reopens the single row; banner re-arming obeys ``BANNER_COOLDOWN_MS``.
 
-    Nothing advances the generation, so the break reuses the ``g0`` row the sign-in
-    closed. Its revision is the one the FIRST banner claimed; reopening it without
-    releasing that watermark gave an item and a badge but no banner leg would
-    raise it. The re-break is a new episode and must banner — exactly once.
+    Inside the 30-minute cooldown after dismissal, reopening brings the single
+    row back live & unread in the inbox WITHOUT re-arming OS banner delivery (so
+    flapping grants cannot spam banners). Once ``BANNER_COOLDOWN_MS`` has
+    elapsed since dismissal, a genuinely new break re-arms the banner once.
     """
+    from local_operator.notifications.store import BANNER_COOLDOWN_MS
+
+    t0 = 1_700_000_000_000
     episodes: dict[Any, Any] = {}
-    repair_inbox.publish_notices(tmp_path, _planned("g0"), [], episodes=episodes)
+    repair_inbox.publish_notices(tmp_path, _planned("g0"), [], episodes=episodes, now=t0)
     store = NotificationStore(tmp_path)
     first = _row(store)
-    assert store.claim_delivery(first["id"], "feed"), "the first break's banner"
+    assert store.claim_delivery(first["id"], "feed", now=t0), "the first break's banner"
 
-    # The sign-in: the window shows the key repaired, nothing is open.
-    closed = repair_inbox.publish_notices(tmp_path, {}, ["openai"], episodes=episodes)
+    # Rapid flap: repaired at t0 + 1 min, broken again at t0 + 2 min (< 30 min).
+    t_close = t0 + 60_000
+    closed = repair_inbox.publish_notices(tmp_path, {}, ["openai"], episodes=episodes, now=t_close)
     assert closed.closed == 1, closed
     assert _row(store)["dismissed_via"] == repair_inbox.DISMISSED_VIA
 
-    # The same login breaks again, still ``g0``.
-    again = repair_inbox.publish_notices(tmp_path, _planned("g0"), [], episodes=episodes)
+    t_flap = t_close + 60_000
+    flap = repair_inbox.publish_notices(tmp_path, _planned("g1"), [], episodes=episodes, now=t_flap)
+    assert flap.reopened == 1, flap
+    assert _row(store)["id"] == first["id"]
+    assert not _row(store)["dismissed"] and not _row(store)["read"]
+    assert store.undelivered() == [], "flap inside cooldown must not re-arm banner"
+    assert store.claim_delivery(first["id"], "feed", now=t_flap) is False
+
+    # Repaired again, then a genuinely separate outage past BANNER_COOLDOWN_MS.
+    t_close2 = t_flap + 60_000
+    closed2 = repair_inbox.publish_notices(
+        tmp_path, {}, ["openai"], episodes=episodes, now=t_close2
+    )
+    assert closed2.closed == 1, closed2
+    t_later = t_close2 + BANNER_COOLDOWN_MS
+    again = repair_inbox.publish_notices(
+        tmp_path, _planned("g2"), [], episodes=episodes, now=t_later
+    )
     assert again.reopened == 1, again
 
     pending = store.undelivered()
-    print(f"Q3 undelivered after re-break: {[(r['key'], r['revision']) for r in pending]}")
     assert [r["id"] for r in pending] == [first["id"]]
-    claims = [store.claim_delivery(first["id"], "feed") for _ in range(3)]
-    print(f"Q3 claim_delivery x3: {claims}")
+    claims = [store.claim_delivery(first["id"], "feed", now=t_later) for _ in range(3)]
     assert claims == [True, False, False]
 
 
@@ -1438,38 +1485,55 @@ def test_m2_the_body_shows_scheme_host_and_path_only() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_review_m1_a_re_break_through_revived_is_bannered_inside_the_cooldown(
+def test_review_m1_a_re_break_after_second_asker_honors_cooldown_and_rearms_after(
     tmp_path: Any,
 ) -> None:
-    """The reviewer's sequence: a second asker had dropped the row to ``normal``.
+    """A second asker dropped priority to ``normal`` before repair; re-break checks cooldown.
 
-    Then repair → re-break inside 30 minutes of the first banner. The re-raise is a
-    priority escalation, so the store answers ``revived``, not ``absorbed``; the
-    reopen used to run only on ``absorbed``, and the previous banner's cooldown
-    refused the new episode's claim (``claim2=False``) until it ran out.
+    Inside ``BANNER_COOLDOWN_MS``, reopening restores ``high`` and unread in the
+    inbox without firing another banner (even though ``normal`` -> ``high`` bumps
+    ``revision``). Past ``BANNER_COOLDOWN_MS``, reopening releases the watermark
+    and banners once.
     """
+    from local_operator.notifications.store import BANNER_COOLDOWN_MS
+
+    t0 = 1_700_000_000_000
     episodes: dict[Any, Any] = {}
-    repair_inbox.publish_notices(tmp_path, _planned("g0", "laptop"), [], episodes=episodes)
+    repair_inbox.publish_notices(tmp_path, _planned("g0", "laptop"), [], episodes=episodes, now=t0)
     store = NotificationStore(tmp_path)
     item = _row(store)
-    assert store.claim_delivery(item["id"], "feed"), "the first break's banner"
+    assert store.claim_delivery(item["id"], "feed", now=t0), "the first break's banner"
     joined = repair_inbox.publish_notices(
-        tmp_path, _planned("g0", "laptop, desk"), [], episodes=episodes
+        tmp_path, _planned("g0", "laptop, desk"), [], episodes=episodes, now=t0 + 1_000
     )
     assert joined.updated == 1 and _row(store)["priority"] == "normal", joined
 
-    repair_inbox.publish_notices(tmp_path, {}, ["openai"], episodes=episodes)
+    # Even if Episode 1 lasted hours before closing, an immediate flap right
+    # after repair is inside BANNER_COOLDOWN_MS since dismissed_at -> no banner.
+    t_close = t0 + 2 * BANNER_COOLDOWN_MS
+    repair_inbox.publish_notices(tmp_path, {}, ["openai"], episodes=episodes, now=t_close)
     assert _row(store)["dismissed_via"] == repair_inbox.DISMISSED_VIA
-    again = repair_inbox.publish_notices(
-        tmp_path, _planned("g0", "laptop, desk"), [], episodes=episodes
+    t_flap = t_close + 60_000
+    flap = repair_inbox.publish_notices(
+        tmp_path, _planned("g1", "laptop, desk"), [], episodes=episodes, now=t_flap
     )
-
     row = _row(store)
-    claims = [store.claim_delivery(item["id"], "feed") for _ in range(2)]
-    print(f"m1 rebreak: {again} priority={row['priority']} claims={claims}")
-    assert again.reopened == 1, again
+    assert flap.reopened == 1, flap
     assert row["priority"] == "high" and not row["dismissed"] and not row["read"]
-    assert claims == [True, False]
+    assert store.claim_delivery(item["id"], "feed", now=t_flap) is False
+
+    # Close again and wait out BANNER_COOLDOWN_MS -> re-arms and banners once.
+    t_close2 = t_flap + 60_000
+    repair_inbox.publish_notices(tmp_path, {}, ["openai"], episodes=episodes, now=t_close2)
+    t_later = t_close2 + BANNER_COOLDOWN_MS
+    again = repair_inbox.publish_notices(
+        tmp_path, _planned("g2", "laptop, desk"), [], episodes=episodes, now=t_later
+    )
+    assert again.reopened == 1, again
+    assert [store.claim_delivery(item["id"], "feed", now=t_later) for _ in range(2)] == [
+        True,
+        False,
+    ]
 
 
 def test_review_n1_reopen_refuses_a_row_it_did_not_close(tmp_path: Any) -> None:

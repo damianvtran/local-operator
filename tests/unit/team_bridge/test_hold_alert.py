@@ -78,6 +78,10 @@ def _items(root: Path) -> list[dict[str, Any]]:
     return NotificationStore(root).list_items(state="all")[0]
 
 
+def _dismissed(root: Path) -> list[dict[str, Any]]:
+    return NotificationStore(root).list_items(state="dismissed")[0]
+
+
 async def _tick(root: Path, clock: Clock, now: float) -> str:
     return await hold_alert.tick(_owner(), root, now=now, monotonic=clock)
 
@@ -227,7 +231,7 @@ def test_a_changed_count_revises_the_same_item(tmp_path: Path) -> None:
     assert item["revision"] == 2 and "2" in item["body_md"]
 
 
-def test_a_drained_queue_sends_one_low_cleared_update_then_nothing(tmp_path: Path) -> None:
+def test_a_drained_queue_dismisses_the_standing_alert_then_nothing(tmp_path: Path) -> None:
     store = _enrolled(tmp_path)
     now = 10 * HOUR
     stored = _composite("bcmsg_a")
@@ -238,12 +242,14 @@ def test_a_drained_queue_sends_one_low_cleared_update_then_nothing(tmp_path: Pat
 
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
-    [cleared] = _items(tmp_path)
-    assert cleared["priority"] == "low" and cleared["revision"] == 2
+    assert _items(tmp_path) == []
+    [cleared] = _dismissed(tmp_path)
+    assert cleared["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA and cleared["revision"] == 1
+    assert NotificationStore(tmp_path).list_items(state="unread")[0] == []
 
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"
-    assert _items(tmp_path)[0]["revision"] == 2
+    assert _dismissed(tmp_path)[0]["revision"] == 1
 
 
 def test_nothing_standing_and_nothing_held_sends_nothing(tmp_path: Path) -> None:
@@ -274,11 +280,12 @@ def test_a_restart_clears_an_alert_the_previous_process_left_standing(tmp_path: 
 
     assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
 
-    [item] = _items(tmp_path)
-    assert item["priority"] == "low" and item["revision"] == 2
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)
+    assert item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA and item["revision"] == 1
     clock.value += hold_alert.THROTTLE_S
-    assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"  # an already-low item stays
-    assert _items(tmp_path)[0]["revision"] == 2
+    assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"  # already dismissed stays
+    assert _dismissed(tmp_path)[0]["revision"] == 1
 
 
 def test_disabling_the_alert_clears_the_one_this_process_raised(tmp_path: Path) -> None:
@@ -292,8 +299,9 @@ def test_disabling_the_alert_clears_the_one_this_process_raised(tmp_path: Path) 
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "disabled"
 
-    [item] = _items(tmp_path)
-    assert item["priority"] == "low" and item["revision"] == 2
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)
+    assert item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA and item["revision"] == 1
     assert hold_alert._raised == {}
 
 
@@ -306,7 +314,8 @@ def test_disabling_after_a_restart_clears_a_standing_alert_too(tmp_path: Path) -
     _threshold(tmp_path, 0)
     assert asyncio.run(_tick(tmp_path, clock, now)) == "disabled"
 
-    assert _items(tmp_path)[0]["priority"] == "low"
+    assert _items(tmp_path) == []
+    assert _dismissed(tmp_path)[0]["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_the_clear_goes_to_the_session_that_raised_it_after_the_designation_moves(
@@ -324,8 +333,9 @@ def test_the_clear_goes_to_the_session_that_raised_it_after_the_designation_move
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
 
-    [item] = _items(tmp_path)
-    assert item["session_id"] == "sess_old" and item["priority"] == "low"
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_a_restart_after_the_designation_moved_still_clears_the_old_sessions_alert(
@@ -342,8 +352,9 @@ def test_a_restart_after_the_designation_moved_still_clears_the_old_sessions_ale
 
     assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
 
-    [item] = _items(tmp_path)  # nothing was created in sess_new
-    assert item["session_id"] == "sess_old" and item["priority"] == "low"
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)  # nothing was created in sess_new
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"
 
@@ -360,8 +371,9 @@ def test_disabling_after_the_designation_moved_clears_the_old_sessions_alert(
 
     assert asyncio.run(_tick(tmp_path, clock, now)) == "disabled"
 
-    [item] = _items(tmp_path)
-    assert item["session_id"] == "sess_old" and item["priority"] == "low"
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_disabling_with_no_designated_session_still_clears_a_stranded_alert(
@@ -378,8 +390,9 @@ def test_disabling_with_no_designated_session_still_clears_a_stranded_alert(
 
     assert asyncio.run(_tick(tmp_path, clock, now)) == "disabled"
 
-    [item] = _items(tmp_path)
-    assert item["session_id"] == "sess_old" and item["priority"] == "low"
+    assert _items(tmp_path) == []
+    [item] = _dismissed(tmp_path)
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_a_restart_after_a_move_leaves_a_dismissed_old_alert_dismissed(tmp_path: Path) -> None:
@@ -388,14 +401,16 @@ def test_a_restart_after_a_move_leaves_a_dismissed_old_alert_dismissed(tmp_path:
     clock = Clock()
     stored = _raise_then_forget(tmp_path, store, clock, now)
     [raised] = _items(tmp_path)
-    NotificationStore(tmp_path).apply("dismiss", ids=[(raised["id"], raised["revision"])])
+    NotificationStore(tmp_path).apply(
+        "dismiss", ids=[(raised["id"], raised["revision"])], via="explicit"
+    )
     store.update_designated_session(_owner(), "sess_new")
     store.delete_hold(_owner(), stored)
 
     asyncio.run(_tick(tmp_path, clock, now))
 
-    [item] = NotificationStore(tmp_path).list_items(state="dismissed")[0]
-    assert item["session_id"] == "sess_old" and item["priority"] == "low"
+    [item] = _dismissed(tmp_path)
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == "explicit"
     assert NotificationStore(tmp_path).list_items(state="unread")[0] == []
 
 
@@ -412,9 +427,10 @@ def test_a_session_change_while_held_moves_the_alert_and_clears_the_old_one(
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "raised"
 
-    by_session = {item["session_id"]: item for item in _items(tmp_path)}
-    assert by_session["sess_new"]["priority"] == "normal"
-    assert by_session["sess_old"]["priority"] == "low"
+    [live] = _items(tmp_path)
+    assert live["session_id"] == "sess_new" and live["priority"] == "normal"
+    [old] = _dismissed(tmp_path)
+    assert old["session_id"] == "sess_old" and old["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_a_pruned_alert_is_not_recreated_as_a_stray_cleared_item(tmp_path: Path) -> None:
@@ -433,22 +449,26 @@ def test_a_pruned_alert_is_not_recreated_as_a_stray_cleared_item(tmp_path: Path)
     assert hold_alert._raised == {}
 
 
-def test_a_dismissed_alert_is_still_cleared_quietly_without_reviving(tmp_path: Path) -> None:
+def test_a_dismissed_alert_is_left_untouched_when_holds_drain(tmp_path: Path) -> None:
     store = _enrolled(tmp_path)
     now = 10 * HOUR
     clock = Clock()
     stored = _raise_then_forget(tmp_path, store, clock, now)
     notifications = NotificationStore(tmp_path)
     [item] = _items(tmp_path)
-    notifications.apply("dismiss", ids=[(item["id"], item["revision"])])
+    notifications.apply("dismiss", ids=[(item["id"], item["revision"])], via="explicit")
     store.delete_hold(_owner(), stored)
 
-    assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
+    assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"
 
     assert notifications.list_items(state="unread")[0] == []  # still dismissed
+    [kept] = _dismissed(tmp_path)
+    assert kept["dismissed_via"] == "explicit" and kept["revision"] == 1
 
 
-def test_a_later_incident_revives_a_dismissed_alert(tmp_path: Path) -> None:
+def test_a_later_incident_reopens_a_cleared_alert_but_respects_manual_dismissal(
+    tmp_path: Path,
+) -> None:
     store = _enrolled(tmp_path)
     now = 10 * HOUR
     stored = _composite("bcmsg_a")
@@ -457,17 +477,32 @@ def test_a_later_incident_revives_a_dismissed_alert(tmp_path: Path) -> None:
     asyncio.run(_tick(tmp_path, clock, now))
     clock.value += hold_alert.THROTTLE_S
     store.delete_hold(_owner(), stored)
-    asyncio.run(_tick(tmp_path, clock, now))  # cleared (low)
+    assert asyncio.run(_tick(tmp_path, clock, now)) == "cleared"
     notifications = NotificationStore(tmp_path)
-    [item] = _items(tmp_path)
-    notifications.apply("dismiss", ids=[(item["id"], item["revision"])])
+    assert _items(tmp_path) == []
+    [cleared] = _dismissed(tmp_path)
+    assert cleared["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
-    _raw_hold(tmp_path, _composite("bcmsg_c"), "provider_error", created_at=now - 3 * HOUR)
+    # A brand-new long-hold episode reopens the row this module cleared (even
+    # when count and threshold match the prior episode).
+    second = _composite("bcmsg_c")
+    _raw_hold(tmp_path, second, "provider_error", created_at=now - 3 * HOUR)
     clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "raised"
 
-    [revived] = notifications.list_items(state="unread")[0]
-    assert revived["priority"] == "normal" and revived["key"] == KEY
+    [reopened] = notifications.list_items(state="unread")[0]
+    assert reopened["id"] == cleared["id"]
+    assert reopened["priority"] == "normal" and reopened["key"] == KEY
+    assert reopened["dismissed"] is False
+
+    # Operator manual dismissal is NOT overridden by subsequent ticks.
+    notifications.apply("dismiss", ids=[(reopened["id"], reopened["revision"])], via="explicit")
+    _raw_hold(tmp_path, _composite("bcmsg_d"), "provider_error", created_at=now - 3 * HOUR)
+    clock.value += hold_alert.THROTTLE_S
+    asyncio.run(_tick(tmp_path, clock, now))
+    assert notifications.list_items(state="unread")[0] == []
+    [kept] = _dismissed(tmp_path)
+    assert kept["dismissed_via"] == "explicit"
 
 
 def test_threshold_zero_disables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

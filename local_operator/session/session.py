@@ -4883,6 +4883,13 @@ class Session:
         #: drain (``_opening_drain_held_input``) so such a run keeps its call.
         self._steering_held_unanswered: bool = False
         self._run_notify_requested: bool = False
+        #: Set when a consumed ``wake_prompt`` carries ``notify=True`` AND
+        #: ``one_shot=True`` (``every_ms is None``). Keeps accidental
+        #: wordless-stop recovery active for one-shot reminders in
+        #: :meth:`_silent_end_is_a_failure` without blocking deliberate
+        #: ``no_reply()`` calls on quiet wakes. Reset beside
+        #: ``_run_notify_requested``.
+        self._run_one_shot_notify_requested: bool = False
         #: Set when THIS run posted an inbox item through ``notify`` (any
         #: priority; ``docs/design/notifications-inbox.md`` §3.4). Reset with
         #: ``_run_notify_requested``. It is what lets a ``notify:true`` wake turn
@@ -22246,6 +22253,8 @@ class Session:
             if isinstance(details, Mapping):
                 if details.get("notify"):
                     self._run_notify_requested = True
+                    if custom_type == WAKE_PROMPT_MESSAGE_TYPE and details.get("one_shot"):
+                        self._run_one_shot_notify_requested = True
                 wake_id = details.get("wake_id")
                 if isinstance(wake_id, str) and wake_id:
                     self._run_wake_ids.add(wake_id)
@@ -23339,6 +23348,46 @@ class Session:
                 exc_info=True,
             )
 
+    async def clear_gate_item(self, kind: str, wait_id: str) -> None:
+        """Dismiss the inbox row raised for a local gate once that gate settles.
+
+        A parked approval or ask raises a ``high`` row under
+        ``gate:{kind}:{wait_id}`` so an away operator sees the pending wait in
+        their inbox. Once the gate settles (answered, timed out, cancelled, or
+        closed on exit) leaving that row live and unread floods the inbox with
+        already-answered waits. Uses token-bound ``store.apply("dismiss", ...)``
+        off-loop with ``via="gate_settled"`` so any prior manual dismissal by
+        the operator is left untouched; never raises.
+        """
+        try:
+            owner = self._notification_owner()
+            if owner is None:
+                return
+            from local_operator.notifications.store import NotificationStore
+
+            root = Path(owner._config_dir)
+            key = f"gate:{kind}:{wait_id}"
+
+            def _dismiss() -> None:
+                store = NotificationStore(root)
+                row = store.get_by_key(owner.session_id, key)
+                if row is None or row.get("dismissed"):
+                    return
+                store.apply(
+                    "dismiss",
+                    ids=[(str(row["id"]), int(row["revision"]))],
+                    via="gate_settled",
+                )
+
+            await asyncio.to_thread(_dismiss)
+        except Exception:  # noqa: BLE001 — the gate already settled; stale row is chrome
+            logger.warning(
+                "gate item: could not clear the %s item for %s",
+                kind,
+                self.session_id,
+                exc_info=True,
+            )
+
     def _fold_notify_into_open_ask(self, title: str, body: str, priority: str) -> str | None:
         """The suppression sentence when ``notify`` duplicates an open ask, else ``None``.
 
@@ -23560,14 +23609,16 @@ class Session:
           (``_has_awaiting_user``): user semantics win, and a refusal is never
           coerced into a message — the model reads the sentence and writes
           text on the next, one extra, call;
-        * the wake/monitor delivery said ``notify``: the operator expected to
-          be told, so the sentence path (and Aida's cadence sentence) stays.
+        * an active runtime goal still requires work.
 
         Everything else — peer, hub_message, job_result, a ``session_incident``
-        notice, session_state, resume catch-up, wake/monitor with
-        ``notify=false`` — may end quietly: an incident notice's
-        operator-visible row is already published, so silence about it loses
-        nothing (pinned by test).
+        notice, session_state, resume catch-up, and ANY wake/monitor tick
+        (including ``notify=true`` wakes when nothing actionable changed) — may
+        end quietly via deliberate ``no_reply()``. Ending quietly sets
+        ``notify=False`` on the end event and writes nothing to ``attention.db``
+        or ``notifications.db``, avoiding forced chatter on quiet polling ticks.
+        One-shot ``notify=true`` wakes still retain accidental wordless-stop
+        recovery in :meth:`_silent_end_is_a_failure`.
 
         EXCEPT A BODY TURN'S HELD PERSON. While a Team Bridge body turn runs,
         a queued person row is held off it (``_drain_steering``) and gets its
@@ -23586,13 +23637,6 @@ class Session:
             )
         ):
             return "A person asked this turn; answer them in one line."
-        # A ``notify:true`` delivery is answered by an inbox item as well as by
-        # text: the operator asked to be told, and the item (with its own
-        # banner per priority) tells them, durably, before the turn ends
-        # (docs/design/notifications-inbox.md §3.4). The person-asked rule above
-        # still wins — a human waiting on words gets words.
-        if self._run_notify_requested and not self._run_notified:
-            return "This wake or monitor asked to tell the user; say what they need to know."
         # Only the live runtime objective is an obligation. Agent personality,
         # proactive defaults and profile prose do not make peer pings actionable.
         if self.goal_status in {"", "active"} and self.goal.strip():
@@ -23600,18 +23644,15 @@ class Session:
         return None
 
     async def _silent_end_is_a_failure(self) -> bool:
-        """Whether THIS run must not end silently -- the loop's recovery bit.
+        """Whether THIS run must not end with an accidental wordless stop.
 
-        The quiet-end rule, INVERTED (see ``_quiet_end_refusal`` above), read
-        at the one place a turn's config is built: a run whose words someone
-        is waiting on -- a person asked or awaits, a notify wake -- is a run
-        where a wordless stop is a LOST ANSWER, and the loop recovers it with
-        one bounded re-ask (``LoopConfig.recover_wordless_stop``). Every
-        internal arrival -- peer, hub_message, job_result, session_state,
-        catch-up, a non-notify wake -- may end quietly, and the bare stop
-        stays its legitimate ending: those runs are exactly where an extra
-        provider call would be noise (the session cells that pin delivery,
-        wake and latch request counts measure this half).
+        Read at the one place a turn's config is built: a run whose words
+        someone is waiting on (a person asked or awaits, an active runtime goal,
+        or a one-shot ``notify=true`` wake reminder) is a run where an
+        accidental empty stop without ``no_reply()`` is a LOST ANSWER, and the
+        loop recovers it with one bounded re-ask
+        (``LoopConfig.recover_wordless_stop``). Recurring wakes/monitors and
+        internal arrivals may end quietly without paying an extra provider call.
 
         The env kill switch is checked FIRST and turns the recovery off
         entirely: it exists so the pre-quiet-turn world (where a plain stop
@@ -23623,7 +23664,7 @@ class Session:
 
         if not builtin.no_reply_enabled():
             return False
-        return (await self._quiet_end_refusal()) is not None
+        return (await self._quiet_end_refusal()) is not None or self._run_one_shot_notify_requested
 
     async def _publish_attention_outcome(self) -> None:
         from local_operator.session.attention import (
@@ -23819,42 +23860,6 @@ class Session:
                     "needs_user": needs_user,
                 },
             )
-            # A notify-requested delivery owes a durable inbox entry as well as
-            # the completion signal. The normal-priority item deliberately does
-            # NOT banner: this run's already-finalized completion owns the OS
-            # route. High explicit notify items retain their own delivery ladder.
-            # Use the tool's authority gate, not the broader gate-item door, so
-            # delegated agents cannot turn a wake into operator attention.
-            if (
-                kind == "complete"
-                and notify
-                and self._run_notify_requested
-                and not self._run_notified
-                and messages
-                and isinstance(messages[-1], Message)
-            ):
-                door = self._notify_tool_callable()
-                if door is not None:
-                    try:
-                        from local_operator.tui.notify import scrub_banner_text
-
-                        text = scrub_banner_text(
-                            self._redact_tool_result_text(messages[-1].text)
-                        ).strip()
-                        if text:
-                            await door(
-                                title=text.splitlines()[0],
-                                body=text,
-                                priority="normal",
-                                key=f"completion:{token}",
-                                links=[],
-                                anchor_id=anchor,
-                                raise_banner=False,
-                            )
-                    except Exception:  # noqa: BLE001 — preserve completion on an inbox outage
-                        logger.warning(
-                            "notify: could not persist delivery completion", exc_info=True
-                        )
             try:
                 # BOUNDED WAIT, NOT A BOUNDED THREAD: ``wait_for`` cancels our
                 # await, but a running worker thread cannot be killed. The
@@ -25327,6 +25332,7 @@ class Session:
         # exactly once, at turn end, by ``_finalize_attention_notify``.
         self._run_triggers = set()
         self._run_notify_requested = False
+        self._run_one_shot_notify_requested = False
         self._run_notified = False
         self._run_notified_banner = False
         self._run_input_types = set()
@@ -43302,6 +43308,11 @@ class Session:
             # §14.4: the delivery's control parameter, read by the trigger
             # record at fold-in; never re-derived later.
             "notify": bool(due.schedule.notify),
+            # Distinguish one-shot reminders from recurring polling wakes so
+            # ``_silent_end_is_a_failure`` retains wordless-stop recovery for
+            # one-shot ``notify=True`` wakes without blocking deliberate
+            # ``no_reply()`` on quiet ticks.
+            "one_shot": due.schedule.every_ms is None,
         }
         if due.schedule.hidden:
             # The DISPLAY half of a hidden row: every replay surface (TUI

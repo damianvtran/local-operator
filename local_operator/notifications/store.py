@@ -1969,27 +1969,34 @@ class NotificationStore:
 
         return self._write(body, "release")
 
-    def reopen(self, item_id: str, revision: int, *, expect_via: str) -> bool:
-        """Bring a dismissed row back as a NEW EPISODE: live, unread AND unbannered.
+    def reopen(
+        self,
+        item_id: str,
+        revision: int,
+        *,
+        expect_via: str,
+        rearm_banner: bool = True,
+    ) -> bool:
+        """Bring a dismissed row back as a NEW EPISODE: live, unread, and optionally unbannered.
 
-        For a producer that closed a keyed row itself (the credential repair
-        inbox's ``mesh_repair``) and later finds the same key broken again under
-        the same key — the collapse rule answers ``absorbed`` for an unchanged
-        text, so the producer has to revive the row by hand.
+        For a producer that closed a keyed row itself (e.g. the credential repair
+        inbox's ``mesh_repair`` or team bridge's ``team_bridge_hold_cleared``) and
+        later finds the same condition open again under the same key — the collapse
+        rule answers ``absorbed`` for an unchanged text, so the producer has to
+        revive the row by hand.
 
         ONE TRANSACTION (#3522 follow-up, review m1 = QA Q4). It used to be an
         ``undismiss`` then an ``unread``, two commits; a reader between them saw
         a live row in a state no producer intended.
 
-        THE DELIVERY WATERMARK IS RELEASED (#3522 follow-up, QA Q3). The row
-        keeps its revision (the text did not change), and that revision was
-        bannered for the PREVIOUS episode, so ``undelivered`` skipped it and
-        ``claim_delivery`` refused it: an item and a badge, no banner, for a
-        login that died again. ``delivered_at`` goes too, as in
-        :meth:`release_delivery` — the cooldown suppresses repeat updates of ONE
-        episode, and the operator was told this one was over. The ladder's rules
-        are otherwise untouched: the reopened revision banners once, through the
-        same ``claim_delivery`` every other item uses.
+        THE DELIVERY WATERMARK IS RELEASED ONLY WHEN ``rearm_banner`` IS TRUE.
+        When ``rearm_banner=True`` (default), ``delivered_rev``, ``delivered_by``,
+        and ``delivered_at`` are cleared so the reopened episode banners once
+        through ``claim_delivery``. When ``rearm_banner=False`` (e.g. a flapping
+        credential re-breaking inside ``BANNER_COOLDOWN_MS``), ``delivered_rev``
+        and ``delivered_by`` stay intact and ``delivered_at`` is pinned to at
+        least ``dismissed_at`` so a subsequent revision bump still honors the
+        banner cooldown instead of spamming OS banners.
 
         Token-bound on ``(id, revision)`` like :meth:`apply`; True when it wrote.
         A live row is left alone (``False``): reopening is for a settled row, and
@@ -2004,18 +2011,30 @@ class NotificationStore:
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
-                "SELECT revision, dismissed_at, dismissed_via FROM items WHERE id=?", (item_id,)
+                "SELECT revision, dismissed_at, dismissed_via, delivered_at FROM items WHERE id=?",
+                (item_id,),
             ).fetchone()
             if row is None or int(row["revision"]) != int(revision):
                 return False
             if row["dismissed_at"] is None or str(row["dismissed_via"] or "") != expect_via:
                 return False
-            conn.execute(
-                "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
-                "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, delivered_rev=0, "
-                "delivered_by='', delivered_at=NULL WHERE id=?",
-                (self._next_seq(conn), item_id),
-            )
+            if rearm_banner:
+                conn.execute(
+                    "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
+                    "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, delivered_rev=0, "
+                    "delivered_by='', delivered_at=NULL WHERE id=?",
+                    (self._next_seq(conn), item_id),
+                )
+            else:
+                dismissed_at = int(row["dismissed_at"])
+                prev_delivered = int(row["delivered_at"]) if row["delivered_at"] is not None else 0
+                cooldown_anchor = max(prev_delivered, dismissed_at)
+                conn.execute(
+                    "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
+                    "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, "
+                    "delivered_at=? WHERE id=?",
+                    (self._next_seq(conn), cooldown_anchor, item_id),
+                )
             return True
 
         return self._write(body, "reopen")

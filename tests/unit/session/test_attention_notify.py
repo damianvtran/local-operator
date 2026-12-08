@@ -353,33 +353,26 @@ async def test_a_discretionary_wake_notifies(tmp_path: Path, standalone: bool) -
         ends = _ends(events)
         assert len(ends) == 1
         assert ends[0].notify is True
-        # A requested wake is durable user attention, not just a transient end
-        # event: an unattached runtime must leave an inbox item for the existing
-        # delivery ladder without asking the model to call notify a second time.
+        # Message completions live in attention.db (and the session unread badge),
+        # never auto-persisted as ``completion:<token>`` rows in notifications.db.
         from local_operator.notifications.store import NotificationStore
 
         items, _ = NotificationStore(session._config_dir).list_items()
-        assert len(items) == 1
-        assert items[0]["body_md"] == "done"
-        assert items[0]["priority"] == "normal"
-        assert items[0]["anchor_id"] == ends[0].messages[-1].id
+        assert items == []
     finally:
         await session.dispose()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "text",
-    ["  \n\n", "\n# **Build result**\n\n" + "result " * 900, "A" * 180 + "\n\n**Long heading**"],
-)
-async def test_delivery_inbox_uses_existing_content_limits(tmp_path: Path, text: str) -> None:
-    from local_operator.notifications.store import (
-        BODY_MAX,
-        TITLE_MAX,
-        NotificationStore,
-    )
+async def test_notify_wake_writing_text_emits_attention_only_and_zero_inbox_rows(
+    tmp_path: Path,
+) -> None:
+    """A ``notify=True`` wake writing text publishes to ``attention.db`` with 0 inbox rows."""
+    from local_operator.notifications.store import NotificationStore
 
-    stream = ScriptedStream([[StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]])
+    stream = ScriptedStream(
+        [[StreamTextDelta(delta="Build passed on main."), StreamEndEvent(stop_reason="stop")]]
+    )
     session = make_session(tmp_path, stream)
     session._config_dir = tmp_path / "config"
     try:
@@ -387,13 +380,70 @@ async def test_delivery_inbox_uses_existing_content_limits(tmp_path: Path, text:
         await session._deliver_wake(
             DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
         )
-        await wait_for(lambda: bool(stream.requests))
-        await wait_for(lambda: not session._turn_lock.locked())
-        items, _ = NotificationStore(session._config_dir).list_items()
-        assert len(items) == bool(text.strip())
-        if items:
-            assert items[0]["body_md"] == text.strip()[:BODY_MAX]
-            assert items[0]["title"] == text.strip().splitlines()[0][:TITLE_MAX]
+        await _wait_published(session, stream)
+        state = await session.refresh_attention()
+        assert state["kind"] == "complete" and state["notify"] is True
+        assert NotificationStore(session._config_dir).list_items()[0] == []
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_one_shot_vs_recurring_notify_wake_wordless_stop_recovery(tmp_path: Path) -> None:
+    """One-shot ``notify=True`` wakes retain wordless-stop recovery; recurring ones do not."""
+    from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+
+    session = make_session(tmp_path, ScriptedStream([]))
+    try:
+        one_shot = WakeSchedule(
+            id="w-once",
+            message="remind me",
+            next_due_at=0,
+            every_ms=None,
+            created_at=0,
+            notify=True,
+        )
+        recurring = WakeSchedule(
+            id="w-poll",
+            message="check status",
+            next_due_at=0,
+            every_ms=300_000,
+            created_at=0,
+            notify=True,
+        )
+        session._run_triggers = set()
+        session._run_notify_requested = False
+        session._run_one_shot_notify_requested = False
+        session._note_run_input(
+            CustomMessage(
+                custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+                attribution="user",
+                details={
+                    "wake_id": one_shot.id,
+                    "notify": True,
+                    "one_shot": one_shot.every_ms is None,
+                },
+            )
+        )
+        assert await session._quiet_end_refusal() is None
+        assert await session._silent_end_is_a_failure() is True
+
+        session._run_triggers = set()
+        session._run_notify_requested = False
+        session._run_one_shot_notify_requested = False
+        session._note_run_input(
+            CustomMessage(
+                custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+                attribution="user",
+                details={
+                    "wake_id": recurring.id,
+                    "notify": True,
+                    "one_shot": recurring.every_ms is None,
+                },
+            )
+        )
+        assert await session._quiet_end_refusal() is None
+        assert await session._silent_end_is_a_failure() is False
     finally:
         await session.dispose()
 
@@ -1253,47 +1303,61 @@ async def test_a_user_turn_refuses_the_quiet_call_and_answers_in_text(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_a_notify_requested_wake_refuses_the_quiet_call(tmp_path: Path) -> None:
-    """A delivery that asked to tell the user keeps its sentence path: the
-    refusal names the ask, and the run notifies (§4)."""
+async def test_a_notify_requested_wake_accepts_deliberate_no_reply_silently(
+    tmp_path: Path,
+) -> None:
+    """Deliberate ``no_reply()`` on a ``notify=True`` wake succeeds silently with
+    ``notify=False``, 0 ``attention.db`` rows, and 0 ``notifications.db`` rows."""
+    from local_operator.notifications.store import NotificationStore
+
     stream = ScriptedStream(
         [
             [
                 StreamToolCallDelta(index=0, id="q1", name="no_reply", argument_delta="{}"),
                 StreamEndEvent(stop_reason="toolUse"),
-            ],
-            [StreamTextDelta(delta="The build is green."), StreamEndEvent(stop_reason="stop")],
+            ]
         ]
     )
     session = _quiet_session(tmp_path, stream)
+    session._config_dir = tmp_path / "config"
+    events: list[Any] = []
+    session.subscribe(events.append)
     try:
         schedule = WakeSchedule(
-            id="w-notify", message="report the build", next_due_at=0, created_at=0, notify=True
+            id="w-notify",
+            message="check build",
+            next_due_at=0,
+            every_ms=300_000,
+            created_at=0,
+            notify=True,
         )
         await session._deliver_wake(
-            DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+            DueWake(schedule=schedule, occurrence=1, planned_total=1, final=False)
         )
-        await wait_for(lambda: len(stream.requests) >= 2)
+        await wait_for(lambda: bool(stream.requests))
         await wait_for(lambda: session._attention_run_settled)
 
+        assert len(stream.requests) == 1
         results = [
             message
             for message in session._context.messages
             if getattr(message, "role", None) == "tool"
         ]
-        assert results and results[-1].is_error
-        assert "asked to tell the user" in results[-1].text
+        assert results and not results[-1].is_error
+        ends = _ends(events)
+        assert ends and ends[-1].notify is False
         state = await session.refresh_attention()
-        assert state["kind"] == "complete" and state["notify"] is True
+        assert state["completion_token"] is None
+        assert NotificationStore(session._config_dir).list_items()[0] == []
     finally:
         await session.dispose()
 
 
 @pytest.mark.asyncio
 async def test_the_refusal_rule_is_the_denylist(tmp_path: Path) -> None:
-    """R4, pinned at the seam that decides it: refuse iff a person asked or a
-    delivery asked to notify — everything else, including every ``internal``
-    run, may end quietly."""
+    """R4, pinned at the seam that decides it: refuse iff a person asked or an
+    active runtime goal requires work — wakes (including ``notify=True``) and
+    ``internal`` runs may end quietly via deliberate ``no_reply()``."""
     session = make_session(tmp_path, ScriptedStream([[StreamEndEvent(stop_reason="stop")]]))
     try:
         session._run_triggers = {"internal"}
@@ -1306,9 +1370,7 @@ async def test_the_refusal_rule_is_the_denylist(tmp_path: Path) -> None:
 
         session._run_triggers = {"wake_prompt"}
         session._run_notify_requested = True
-        assert await session._quiet_end_refusal() == (
-            "This wake or monitor asked to tell the user; say what they need to know."
-        )
+        assert await session._quiet_end_refusal() is None
     finally:
         await session.dispose()
 
