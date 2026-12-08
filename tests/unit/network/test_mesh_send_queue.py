@@ -940,11 +940,15 @@ def test_an_owner_refusal_on_the_stream_is_an_answer_not_a_lost_link() -> None:
     assert net_cli._queue_worthy(lost.value) is True  # noqa: SLF001
 
 
-def _attempt_raising(monkeypatch: pytest.MonkeyPatch, refusal: MeshRefusal) -> list[Any]:
+def _attempt_raising(
+    monkeypatch: pytest.MonkeyPatch, refusal: BaseException, *, handed_over: bool = False
+) -> list[Any]:
     calls: list[Any] = []
 
-    async def _deliver(entry: dict[str, Any], _config_dir: Path) -> Any:
+    async def _deliver(entry: dict[str, Any], _config_dir: Path, **kw: Any) -> Any:
         calls.append(entry["message_id"])
+        if handed_over:
+            kw["on_handover"]()
         raise refusal
 
     monkeypatch.setattr(net_cli, "deliver_queued", _deliver)
@@ -1160,9 +1164,9 @@ def test_an_owner_that_refuses_is_never_queued_and_a_queued_copy_it_refuses_is_d
         # the config env at B; the flusher (and its sender notice) is A's.
         real_deliver = net_cli.deliver_queued
 
-        async def _deliver_as_a(entry: dict[str, Any], config_dir: Path) -> Any:
+        async def _deliver_as_a(entry: dict[str, Any], config_dir: Path, **kw: Any) -> Any:
             try:
-                return await real_deliver(entry, config_dir)
+                return await real_deliver(entry, config_dir, **kw)
             finally:
                 os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(server_a.root)
 
@@ -1546,6 +1550,10 @@ def _gate_stream_send(server_b: relay.RelayServer, server_a: relay.RelayServer) 
       message: a row exists) but its ack is never sent, and the owner's reply
       push never reaches A: a lost ACK after an owner row;
     * ``"drop"`` — the frame is swallowed before the owner sees it: no row;
+    * ``"stall"`` — the owner relay acks the send and the owner admits it (a
+      row), but the owner's admission REPLY never reaches A: the sender's wait
+      for it times out (``PILOT_REPLY_TIMEOUT_S``) with no ``mesh_no_reply``;
+    * ``"stall_drop"`` — as ``"stall"``, but the owner never sees it: no row;
     * ``"push_error"`` — the owner never sees it and pushes ``state["error"]`` as
       its own answer to the inner request, then acks the send: an owner-runtime
       error push (legacy, uncoded — or carrying a FORGED ``mesh_no_reply``);
@@ -1567,6 +1575,11 @@ def _gate_stream_send(server_b: relay.RelayServer, server_a: relay.RelayServer) 
             return None
         if mode == "drop":
             return None
+        if mode == "stall":
+            state["committed"].add(str(frame.get("stream") or ""))
+            return real_dispatch(link, frame)
+        if mode == "stall_drop":
+            return {"op": "ack", "req": frame.get("req"), "detail": {}}
         carried = frame.get("frame")
         inner: dict[str, Any] = carried if isinstance(carried, dict) else {}
         error = {"op": "error", "req": inner.get("req"), **state["error"]}
@@ -1859,6 +1872,203 @@ def test_expiry_after_an_ambiguous_attempt_says_unconfirmed_without_replay_advic
         assert " said: " not in told  # S4: the relay's sentence is never the peer's
     finally:
         rig.close()
+
+
+#: The sender's wait for the owner's admission reply in the stall tests: long
+#: enough for a loopback admission (A's relay answers its own hop within
+#: ``op_wait_s`` = 1.0 s first), short enough that a stall is heard as one.
+_STALL_REPLY_S = 3.0
+
+
+def test_an_admission_stall_after_the_send_keeps_it_unconfirmed_and_replays_one_row(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Owner admits it but its reply misses the reply timeout → KEPT, UNCONFIRMED → one row.
+
+    The timeout raises the same ``session_unreachable`` as a dial that never got
+    through; only the handover tells them apart, and only after it may the owner
+    hold the message.
+    """
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "stalled", "admitted while its reply stalled")
+    try:
+        monkeypatch.setattr(net_cli, "PILOT_REPLY_TIMEOUT_S", _STALL_REPLY_S)
+        rig.gate["mode"] = "stall"
+        mailqueue.flush_once(rig.server_a)
+        assert rig.gate["sends"] == 1, "the owner relay was never handed the frame"
+        verdict, cause = rig.verdicts[-1]
+        assert verdict == "ambiguous" and "did not confirm it" in cause, rig.verdicts
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1), "the owner did not commit"
+        assert rig.pending_ids() == [rig.message_id], "an admitted message was dropped"
+        ((_path, entry),) = mailqueue.pending(rig.server_a.root)
+        assert entry["unconfirmed"]["attempts"] == 1
+        assert "did not confirm it" in entry["unconfirmed"]["last_cause"]
+        assert _sender_inbox(rig.server_a.root).count(rig.message_id) == 0, "nobody told yet"
+
+        rig.gate["mode"] = None
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts[-1] == ("delivered", "duplicate"), rig.verdicts
+        assert rig.pending_ids() == []
+        time.sleep(0.5)
+        assert rig.rows() == 1, "a replay of the same id made a second row"
+    finally:
+        rig.close()
+
+
+def test_an_admission_stall_that_never_commits_expires_unconfirmed(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A handed-over send that times out is never "NOT delivered" on expiry (W2 follow-on).
+
+    Negative control: before the handover was tracked this attempt read as plain
+    silence, the record stayed unmarked, and the expiry notice said "NOT
+    delivered … Send it again" about a message the owner may have held.
+    """
+    rig = _QueueRig(request, monkeypatch, capsys, "stall-expires", "stalled then expired")
+    try:
+        monkeypatch.setattr(net_cli, "PILOT_REPLY_TIMEOUT_S", _STALL_REPLY_S)
+        rig.gate["mode"] = "stall_drop"
+        mailqueue.flush_once(rig.server_a)
+        assert rig.gate["sends"] == 1 and rig.verdicts[-1][0] == "ambiguous", rig.verdicts
+        assert rig.pending_ids() == [rig.message_id]
+        rig.gate["mode"] = None
+        attempts = len(rig.verdicts)
+        mailqueue.flush_once(rig.server_a, now=time.time() + mailqueue._bounds()[2] + 60)
+        assert len(rig.verdicts) == attempts, "an expired record was replayed"
+        assert rig.pending_ids() == []
+        told = _sender_inbox(rig.server_a.root)
+        assert told.count(rig.message_id + ")") == 1, told
+        assert "UNCONFIRMED" in told and "may already have it" in told
+        assert "Send it again if it still matters" not in told and "NOT delivered" not in told
+        assert "before sending it again" in told
+        assert rig.rows() == 0
+    finally:
+        rig.close()
+
+
+def test_a_record_that_only_met_a_down_link_still_expires_not_delivered(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Silence BEFORE anything was sent stays silence: unmarked, and "NOT delivered"."""
+    rig = _QueueRig(request, monkeypatch, capsys, "link-down", "never left this device")
+    try:
+        _silence(rig.server_a, monkeypatch)
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts and rig.verdicts[-1][0] == "silent", rig.verdicts
+        assert rig.gate["sends"] == 0
+        ((_path, entry),) = mailqueue.pending(rig.server_a.root)
+        assert "unconfirmed" not in entry
+        mailqueue.flush_once(rig.server_a, now=time.time() + mailqueue._bounds()[2] + 60)
+        assert rig.pending_ids() == []
+        told = _sender_inbox(rig.server_a.root)
+        assert told.count(rig.message_id + ")") == 1, told
+        assert "NOT delivered" in told and "UNCONFIRMED" not in told
+    finally:
+        rig.close()
+
+
+def test_a_live_queue_send_that_stalls_after_the_send_is_queued_unconfirmed(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--queue``: the live attempt's own post-handover timeout queues a MARKED copy.
+
+    The live refusal is unchanged (still queued as before, same receipt); only
+    the stored record learns the owner may hold it.
+    """
+    rig = _QueueRig(request, monkeypatch, capsys, "live-stall", "the first queued one")
+    try:
+        monkeypatch.setattr(net_cli, "PILOT_REPLY_TIMEOUT_S", _STALL_REPLY_S)
+        rig.gate["mode"] = "stall_drop"
+        # The rig serves B's sessions IN THIS PROCESS and serving the dial points
+        # the config env at B; the queue the CLI writes afterwards is A's.
+        real_direct = net_cli._pilot_mailbox_direct  # noqa: SLF001
+
+        async def _direct_as_a(*args: Any, **kw: Any) -> Any:
+            try:
+                return await real_direct(*args, **kw)
+            finally:
+                os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(rig.server_a.root)
+
+        monkeypatch.setattr(net_cli, "_pilot_mailbox_direct", _direct_as_a)
+        live = "sent live, its admission stalled"
+        rig.cli(live)
+        queued = json.loads(capsys.readouterr().out)
+        assert queued["outcome"] == "queued_for_peer", queued
+        assert rig.gate["sends"] == 1
+        marks = {
+            str(e["message_id"]): e.get("unconfirmed")
+            for _p, e in mailqueue.pending(rig.server_a.root)
+        }
+        assert marks[rig.message_id] is None, "the link-down copy was marked"
+        mark = marks[str(queued["message_id"])]
+        assert mark is not None and mark["attempts"] == 1, marks
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        MeshRefusal("session_unreachable", "too busy to confirm the message within 60s"),
+        MeshRefusal("relay_unavailable", "this device's relay did not answer"),
+        TimeoutError(),
+        OSError("owner connection lost"),
+    ],
+    ids=["reply-timeout", "local-relay", "act-bound", "unexpected"],
+)
+@pytest.mark.parametrize("handed_over", [True, False], ids=["after-send", "before-send"])
+def test_a_non_answer_is_ambiguous_exactly_when_the_frame_was_handed_over(
+    root: Path, monkeypatch: pytest.MonkeyPatch, raised: BaseException, handed_over: bool
+) -> None:
+    store.save(_record(), root)
+    entry, _ = _enqueue(root)
+    calls = _attempt_raising(monkeypatch, raised, handed_over=handed_over)
+    assert mailqueue.flush_device(_quiet_server(root), PEER) == (0, True)
+    assert calls == [entry["message_id"]]
+    ((_path, kept),) = mailqueue.pending(root, PEER)
+    assert kept["message_id"] == entry["message_id"]
+    if handed_over:
+        assert kept["unconfirmed"]["attempts"] == 1
+        assert kept["unconfirmed"]["last_cause"] == mailqueue.handed_over_cause("macbook")
+    else:
+        assert "unconfirmed" not in kept
+
+
+def test_an_owner_answer_after_the_handover_is_still_terminal(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.save(_record(), root)
+    _enqueue(root)
+    _attempt_raising(monkeypatch, MeshRefusal("not_authorised", "no"), handed_over=True)
+    monkeypatch.setattr(mailqueue, "notify_sender", lambda _e, _why: "ok")
+    assert mailqueue.flush_device(_quiet_server(root), PEER) == (1, False)
+    assert mailqueue.pending(root, PEER) == []
+
+
+@pytest.mark.parametrize("handed_over", [True, False])
+def test_the_cli_queue_marks_its_copy_only_after_a_handover(
+    root: Path, monkeypatch: pytest.MonkeyPatch, handed_over: bool
+) -> None:
+    store.save(_record(), root)
+    monkeypatch.setattr(mailqueue, "flusher_live", lambda _root: True)
+    mode = _mode()
+    mode.handed_over = handed_over
+    payload, lines = net_cli._queue_unanswered(  # noqa: SLF001
+        _silent("session_unreachable"), mode, peer=PEER, text="hi"
+    )
+    assert payload["outcome"] == "queued_for_peer"  # the receipt is unchanged
+    assert lines[0].startswith("queued — macbook isn't answering")
+    ((_path, kept),) = mailqueue.pending(root, PEER)
+    assert ("unconfirmed" in kept) is handed_over
 
 
 def test_a_peer_supplied_peer_unreachable_engage_code_is_an_answer(

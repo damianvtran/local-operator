@@ -9314,9 +9314,26 @@ class _MailboxMode:
     queued copy are one message to the receiver's duplicate gate (minting per
     attempt would make a lost ack plus a replay two rows). ``queued_device`` is
     set when this call reuses the id of an identical message already queued.
+
+    ``handed_over`` turns True the moment ``_deliver_mailbox`` hands the frame
+    to the owner's connection (``on_handover`` is told at the same instant).
+    From then on the owner MAY hold the message whatever the attempt reports
+    next — a reply timeout, a lost connection, the act's own bound — so a
+    queued copy is marked unconfirmed rather than "NOT delivered" on expiry.
+    Everything before it (catalogue, engage, locate, connect) wrote nothing.
     """
 
-    __slots__ = ("wake", "now", "queue", "message_id", "sender", "queued_device", "address")
+    __slots__ = (
+        "wake",
+        "now",
+        "queue",
+        "message_id",
+        "sender",
+        "queued_device",
+        "address",
+        "handed_over",
+        "on_handover",
+    )
 
     def __init__(
         self,
@@ -9335,6 +9352,8 @@ class _MailboxMode:
         self.queued_device = ""
         #: The exact session id ``--queue`` was armed for (``_arm_queue``).
         self.address = ""
+        self.handed_over = False
+        self.on_handover: Callable[[], None] | None = None
 
 
 class _PeerSilent(_MeshRefusal):
@@ -9457,6 +9476,18 @@ def _queue_unanswered(
         raise refuse(
             f"the send queue could not be written ({fault.strerror or type(fault).__name__})"
         ) from fault
+    if mailbox.handed_over:
+        # The live attempt handed the frame over before it went unanswered, so
+        # the owner may already hold it under this id: an expiry must say
+        # UNCONFIRMED, not "NOT delivered" (``mailqueue.notice_text``). Also when
+        # ``already`` — an identical queued copy lent its id to this attempt.
+        # Best effort (never raises): the message IS queued either way.
+        mailqueue.mark_unconfirmed(
+            root,
+            target.device_id,
+            str(entry["message_id"]),
+            mailqueue.handed_over_cause(target.device_name),
+        )
     payload: dict[str, Any] = {
         "session_id": str(entry["session_id"]),
         "peer": target.device_name,
@@ -9501,14 +9532,20 @@ def queued_receipt_lines(payload: dict[str, Any]) -> list[str]:
 
 
 async def deliver_queued(
-    entry: dict[str, Any], config_dir: Path
+    entry: dict[str, Any],
+    config_dir: Path,
+    *,
+    on_handover: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], list[str]] | None:
     """Replay ONE queued message through the view-free mailbox dial.
 
     The flusher's attempt (``mailqueue._attempt``): the same
     ``_pilot_mailbox_direct`` a live send makes, with the STORED id and sender,
     so the receiver's duplicate gate makes any number of replays one row.
-    ``None`` is that function's "owner has no mesh mailbox".
+    ``None`` is that function's "owner has no mesh mailbox". ``on_handover``
+    is called once the frame is handed to the owner's connection (see
+    ``_MailboxMode.handed_over``): the flusher's only way to tell a timeout
+    BEFORE anything was sent from one after, since both raise the same.
     """
     from types import SimpleNamespace
 
@@ -9528,6 +9565,7 @@ async def deliver_queued(
         message_id=str(entry.get("message_id") or "") or None,
         sender=dict(entry.get("sender") or {}),
     )
+    mode.on_handover = on_handover
     return await _pilot_mailbox_direct(
         row, session_id, device, str(entry.get("text") or ""), mode, config_dir, peer=device_id
     )
@@ -9617,6 +9655,14 @@ async def _deliver_mailbox(
         "wake": bool(mode.wake),
         "message_id": message_id,
     }
+    # THE HANDOVER POINT: past here the frame is written (``_request_frame``
+    # writes before it waits, and a ``peer_message`` needs no operator signature
+    # round-trip first), so every outcome but an answer may leave a row on the
+    # owner. Recorded on the mode, never in the refusal's code, so a live send's
+    # refusal and receipt stay exactly what they were.
+    mode.handed_over = True
+    if mode.on_handover is not None:
+        mode.on_handover()
     try:
         reply = await asyncio.wait_for(
             deliver(

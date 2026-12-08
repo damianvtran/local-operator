@@ -128,6 +128,15 @@ CODE_PEER_NO_REPLY = "peer_no_reply"
 AMBIGUOUS_CODES = frozenset({CODE_PEER_NO_REPLY})
 
 
+def handed_over_cause(device: str) -> str:
+    """The unconfirmed record's cause once the frame was handed to ``device``.
+
+    THIS device's own words (review S4), never the attempt's refusal sentence:
+    after a handover that sentence can carry connection text from the far side.
+    """
+    return f"it was handed to {device}, which did not confirm it before the attempt ended"
+
+
 def classify_refusal(code: str) -> str:
     """``"silent"``, ``"local"``, ``"ambiguous"`` or ``"answered"`` for one code.
 
@@ -912,6 +921,35 @@ def enqueue(
     return entry, False
 
 
+def mark_unconfirmed(root: Path | None, device_id: str, message_id: str, cause: str) -> bool:
+    """Mark one queued id unconfirmed (the CLI's own attempt may have landed it).
+
+    The ``--queue`` path's twin of the flusher's mark: a live attempt that handed
+    the frame over and then went unanswered queues a copy the owner may already
+    hold. Never raises — the message is queued either way, and a mark that could
+    not be written only costs the expiry notice its "may already have it".
+    """
+    try:
+        qfd = _open_queue(root, create=False)
+        if qfd is None:
+            return False
+        try:
+            dfd = _open_device(qfd, device_id, create=False)
+            if dfd is None:
+                return False
+            try:
+                name = f"{message_id}.json"
+                entry = _read_entry(dfd, name)
+                return entry is not None and _mark_unconfirmed(dfd, name, entry, cause)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(qfd)
+    except (MeshRefusal, OSError):
+        logger.warning("mesh send queue: could not mark %s unconfirmed", message_id, exc_info=True)
+        return False
+
+
 def drop_message(root: Path | None, device_id: str, message_id: str) -> None:
     """Drop one queued id (a CLI retry that reused it was just delivered)."""
     try:
@@ -1109,14 +1147,26 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
 
     device_id = str(entry.get("device_id") or "")
     device = str(entry.get("device_name") or device_id)
+    # BEFORE OR AFTER THE SEND. A timeout during engage/locate/connect and one
+    # waiting for the owner's admission reply raise the same code, but only the
+    # second can leave a row on the owner. ``deliver_queued`` says when the frame
+    # was handed over; from then on any outcome that is not an answer is
+    # AMBIGUOUS (kept, same id, marked unconfirmed), never plain silence — or an
+    # expiry would tell the sender "NOT delivered" about a message the owner may
+    # hold, and a blind resend under a new id is a second row.
+    handed: list[bool] = []
     try:
         result = asyncio.run(
             asyncio.wait_for(
-                cli.deliver_queued(entry, Path(server.root)),
+                cli.deliver_queued(
+                    entry, Path(server.root), on_handover=lambda: handed.append(True)
+                ),
                 timeout=cli.PILOT_ACT_TIMEOUT_S,
             )
         )
     except TimeoutError:
+        if handed:
+            return "ambiguous", handed_over_cause(device)
         return "silent", "the delivery attempt timed out"
     except MeshRefusal as refusal:
         kind = classify_refusal(refusal.code)
@@ -1126,6 +1176,8 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
             # this device's own words, not the relay's prose as the peer's (S4).
             return "ambiguous", (f"this device's relay handed it to {device} and got no reply")
         if kind != "answered":
+            if handed:
+                return "ambiguous", handed_over_cause(device)
             return "silent", refusal.sentence
         return (
             "refused",
@@ -1133,6 +1185,8 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
         )
     except Exception as exc:  # noqa: BLE001 — an unexpected fault retries until expiry
         logger.warning("mesh send queue: attempt failed", exc_info=True)
+        if handed:
+            return "ambiguous", handed_over_cause(device)
         return "silent", f"{type(exc).__name__}: {exc}"
     if result is None:
         return "refused", (
