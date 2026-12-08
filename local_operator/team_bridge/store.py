@@ -2597,6 +2597,12 @@ BODY_TERMINAL_CODES = (
     # a WOKEN row nobody consumed — a missed delivery; this one was never meant
     # to wake anyone, so counting it as missed would be a false alarm.
     "ambient_not_shown",
+    # The designated session read this exact message's SCREENED body through
+    # ``channel_history`` / ``channel_thread`` after its card landed (a card that
+    # reaches a busy session is read by that turn, which then reads and answers
+    # the message). Serving the body again in a later turn would re-bill it and
+    # risk a second reply. Distinct from ``completed``: no body frame was injected.
+    "read_in_session",
 )
 
 
@@ -5812,6 +5818,136 @@ class Store:
                 ),
             )
             return cursor.rowcount == 1
+
+    def settle_read_body_reservations(
+        self,
+        owner: OwnerSnapshot,
+        session_id: str,
+        *,
+        conversation_id: str,
+        read_bodies: Mapping[str, str],
+        now: float,
+    ) -> list[str]:
+        """Retire reservations whose screened body ``session_id`` just read itself.
+
+        INVARIANT: a session that already holds the screened body must not be
+        handed it again in a second turn (that re-bills it and risks a double
+        reply). ``read_bodies`` maps ``message_id`` -> sha256 of the body a read
+        tool actually returned NON-NULL (the hub serves a body only for a message
+        this endpoint admitted). Settled with ``read_in_session``, never silently
+        and never as ``completed`` (no body frame was injected).
+
+        WHAT THIS CAN NEVER DO, each by a predicate on the UPDATE itself:
+
+        * it settles the EXACT ``(owner, conversation_id, message_id)`` rows named,
+          for the live generation and credential, and only rows ``session_id``
+          itself serves (routed session, else designated) — never another
+          session's, never "everything up to seq N";
+        * the returned body must hash to the reservation's own ``body_sha256``:
+          the text the session read is the text screening admitted;
+        * only after the card was handed off (``card_posted_at``): this never
+          changes WHEN a card posts, it only stops a presented one being re-served;
+        * only an unclaimed row (``pending``, or a claim whose lease EXPIRED — the
+          reader's own eligibility). A live body turn's claim is untouched; it
+          completes normally and this call is a no-op, and if this wins first the
+          turn's claim finds nothing pending. ``deferred`` rows stay the digest's.
+
+        Returns the message ids settled (usually none). Read-only probe first, so
+        the common history read with no reservation takes no write lock.
+        """
+
+        wanted = {mid: digest for mid, digest in read_bodies.items() if mid and digest}
+        if not wanted:
+            return []
+        moment = float(now)
+
+        def serving_predicate(conn: sqlite3.Connection) -> str:
+            # An old-shape table (no routed column) is designated-only, exactly
+            # like the eligibility reader.
+            if self._has_routed_session_column(conn):
+                return "COALESCE(routed_session, designated_session) = ? "
+            return "designated_session = ? "
+
+        def expired_arm(conn: sqlite3.Connection) -> str:
+            return (
+                "(state = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at < ?"
+                + (" AND wake_class IS NULL" if self._has_wake_class_column(conn) else "")
+                + ")"
+            )
+
+        def has_card_column(conn: sqlite3.Connection) -> bool:
+            return any(
+                row[1] == "card_posted_at"
+                for row in conn.execute("PRAGMA table_info(body_reservations)")
+            )
+
+        select = (
+            "SELECT 1 FROM body_reservations WHERE owner_key = ? AND credential_id = ? "
+            "AND enrollment_generation = ? AND conversation_id = ? AND message_id = ? "
+            "AND body_sha256 = ? AND card_posted_at IS NOT NULL AND {serving}"
+            "AND (state = 'pending' OR {expired}) LIMIT 1"
+        )
+        with self._connect_readonly() as probe:
+            if probe is None or not has_card_column(probe):
+                return []
+            if self._live_generation(probe, owner) != owner.enrollment_generation:
+                return []
+            probe_sql = select.format(serving=serving_predicate(probe), expired=expired_arm(probe))
+            if not any(
+                probe.execute(
+                    probe_sql,
+                    (
+                        _owner_key(owner),
+                        owner.credential_id,
+                        owner.enrollment_generation,
+                        conversation_id,
+                        message_id,
+                        digest,
+                        session_id,
+                        moment,
+                    ),
+                ).fetchone()
+                for message_id, digest in wanted.items()
+            ):
+                return []
+
+        settled: list[str] = []
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            if not has_card_column(conn):
+                return []
+            update = (
+                "UPDATE body_reservations SET state = 'retired', "
+                "terminal_code = 'read_in_session', claim_token = NULL, "
+                "turn_token = NULL, claim_expires_at = NULL, updated_at = ? "
+                "WHERE owner_key = ? AND credential_id = ? AND enrollment_generation = ? "
+                "AND conversation_id = ? AND message_id = ? AND body_sha256 = ? "
+                "AND card_posted_at IS NOT NULL AND "
+                + serving_predicate(conn)
+                + "AND (state = 'pending' OR "
+                + expired_arm(conn)
+                + ")"
+            )
+            for message_id, digest in wanted.items():
+                cursor = conn.execute(
+                    update,
+                    (
+                        moment,
+                        _owner_key(owner),
+                        owner.credential_id,
+                        owner.enrollment_generation,
+                        conversation_id,
+                        message_id,
+                        digest,
+                        session_id,
+                        moment,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    settled.append(message_id)
+        return settled
 
     def per_call_admission_state(
         self,

@@ -5006,6 +5006,7 @@ async def execute_bridge(
             restored = await _restore_own_bodies(
                 runtime, channel_id, result["messages"], endpoint_id
             )
+            await _settle_read_bodies(runtime, channel_id, result["messages"], restored)
             await _annotate_body_state(runtime, result["messages"])
             _mark_non_member_senders(result["messages"])
             _label_own_session_posts(runtime, endpoint_id, channel_id, result["messages"])
@@ -5084,6 +5085,7 @@ async def execute_bridge(
             if isinstance(replies, list):
                 thread_rows.extend(replies)
         restored = await _restore_own_bodies(runtime, channel_id, thread_rows, endpoint_id)
+        await _settle_read_bodies(runtime, channel_id, thread_rows, restored)
         await _annotate_body_state(runtime, thread_rows)
         _mark_non_member_senders(thread_rows)
         _label_own_session_posts(runtime, endpoint_id, channel_id, thread_rows)
@@ -5311,6 +5313,68 @@ def _hub_body_state(value: Any) -> dict[str, str] | None:
     ):
         kept["since"] = since
     return kept
+
+
+async def _settle_read_bodies(
+    runtime: BridgeRuntime, channel_id: str, rows: list[Any], restored: set[str]
+) -> None:
+    """Retire the pending body reservations for messages this read returned whole.
+
+    WHY: a card that reaches a session mid-turn is read by THAT turn, which calls
+    ``channel_history``/``channel_thread`` and answers. The body follow-up queued
+    behind the turn then serves the same message again in a turn of its own — a
+    second billed turn and a second reply (one mention, two turns). Once the
+    session holds the screened body there is nothing left for that turn to
+    deliver, so the reservation is retired as ``read_in_session``.
+
+    SCREENING BOUNDARY: this only ever SETTLES; it never creates or widens a
+    reservation, card or wake. It acts on a row's own non-null ``body`` — which
+    the hub serves only for a message this endpoint admitted — so an unadmitted
+    row (``body: null``) settles nothing, and an own post restored by
+    :func:`_restore_own_bodies` (never reserved, never screened) is skipped. The
+    store matches each id against the reservation's own digest of the screened
+    text, so only the exact message the session read is touched. Best-effort: a
+    store that cannot answer leaves the reservation pending (a second turn is
+    the safe failure), and a read is never failed or slowed by it.
+    """
+
+    import asyncio
+
+    from .store import Store
+
+    read: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") in restored:
+            continue
+        message_id, body = row.get("id"), row.get("body")
+        if (
+            not isinstance(message_id, str)
+            or _CONVERSATION_MESSAGE_ID.fullmatch(message_id) is None
+            or not isinstance(body, str)
+            or row.get("conversation_id", channel_id) != channel_id
+        ):
+            continue
+        try:
+            read[message_id] = body_digest(body)
+        except UnicodeError:  # a lone surrogate cannot be hashed: not the screened text
+            continue
+    if not read:
+        return
+    try:
+        settled = await asyncio.to_thread(
+            Store(Path(runtime.config_dir)).settle_read_body_reservations,
+            runtime.owner,
+            runtime.session_id,
+            conversation_id=channel_id,
+            read_bodies=read,
+            now=time.time(),
+        )
+    except Exception:  # noqa: BLE001 — settling never fails a read
+        logger.debug("bridge: read-settle unavailable code=store_unavailable")
+        return
+    if settled:
+        # Closed structural line: a count, never a message id or any text.
+        logger.info("bridge: body reservation settled code=read_in_session n=%d", len(settled))
 
 
 async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
