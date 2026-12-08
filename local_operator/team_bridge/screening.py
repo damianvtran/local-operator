@@ -4759,6 +4759,9 @@ def _copy_work_scope_decision(
             # The same bytes and envelope, so the source's reason describes
             # this copy too (owner audit only, finding d).
             screener_reason=source.get("screener_reason"),
+            # THIS message's sender class, never the source row's: the same
+            # bytes can be re-sent by a different class of sender.
+            sender_kind=envelope.sender_kind,
         )
     except StoreRefused:
         pass
@@ -4888,6 +4891,7 @@ def _record_review_decision(
             hold_code=code,
             # Owner audit only (finding d): stored capped, never logged or sent.
             screener_reason=screener_reason,
+            sender_kind=envelope.sender_kind,
         )
     except StoreRefused:
         logger.info("bridge: review decision unrecorded code=store_refused")
@@ -5199,6 +5203,7 @@ def _commit_work_scope_hold(
             ),
             # Owner audit only (finding d): stored capped, never logged or sent.
             screener_reason=screener_reason,
+            sender_kind=envelope.sender_kind,
         )
     except StoreRefused:
         pass

@@ -3941,7 +3941,9 @@ class Store:
             # already visible as a Deliver/Discard item in a desktop holds list,
             # but no such list ships (the owner-audit view has no holds tab), and
             # a review hold gets no per-message notice either
-            # (``hold_release`` notices only the work-scope class). Excluded
+            # (``hold_release`` then noticed only the work-scope class; a
+            # person's review hold now gets one, an agent's stays badge-only,
+            # and the count here is the net under both). Excluded
             # here, nine review holds sat for up to 18 days invisible to every
             # alert. The re-banner concern that drove the exclusion is bounded by
             # this rollup's own contract: it moves only when the COUNT of holds
@@ -3974,6 +3976,34 @@ class Store:
             except sqlite3.OperationalError:
                 noticed = set()  # a store that predates B4b has no such notice
                 reviewed = set()
+            # PERSON-CLASS review holds (``hold_release.person_notice_class``: a
+            # human sender's review hold) are the one review class with a
+            # per-message notice of its own, so they follow the work-scope
+            # contract above: a RECORDED notice leaves this count, and a hold
+            # whose notice was refused, unrecorded, over the cap or overflowed
+            # keeps ``notified_at`` NULL and counts at the owner's NORMAL
+            # threshold, not the daily rollup. Its own ``try``: a store that has
+            # not written since the upgrade has no ``sender_kind`` column (the
+            # ALTER runs only on write paths), and folding this into the query
+            # above would empty ``reviewed`` too and drop EVERY review hold to
+            # the normal threshold in one burst. On error every row is non-person.
+            person: set[str] = set()
+            person_noticed: set[str] = set()
+            try:
+                person_codes = sorted(_hr.PERSON_NOTICE_HOLD_CODES)
+                for r in conn.execute(
+                    "SELECT message_id, notified_at FROM work_scope_decisions "
+                    "WHERE owner_key = ? AND sender_kind = 'human' "
+                    "AND hold_code IN ({})".format(",".join("?" * len(person_codes))),
+                    (_owner_key(owner), *person_codes),
+                ).fetchall():
+                    person.add(str(r["message_id"]))
+                    if r["notified_at"] is not None:
+                        person_noticed.add(str(r["message_id"]))
+            except sqlite3.OperationalError:
+                person = set()
+                person_noticed = set()
+            noticed |= person_noticed
             # #4371 QA Q1: a hold whose owner release is SETTLED LOCALLY
             # (``OWNER_RELEASE_LOCAL_TERMINAL``) is something the person already
             # answered and nothing else will move, so alerting "long-held" for
@@ -4007,7 +4037,11 @@ class Store:
             created = _status_timestamp(row["created_at"])
             if created is None:
                 continue
-            if bare in reviewed and row["hold_code"] in _hr.REVIEW_HOLD_CODES:
+            if (
+                bare in reviewed
+                and bare not in person
+                and row["hold_code"] in _hr.REVIEW_HOLD_CODES
+            ):
                 # Only a review hold WITH its decision row is delayed: with
                 # ``review_held: false`` none is written, the hold has no exit
                 # at all, and it keeps the ordinary threshold.
@@ -11550,6 +11584,15 @@ class Store:
         # never logged, never put in a prompt, never published to the hub, and
         # it is NOT part of the signed release payload (``hold_release``).
         ("work_scope_decisions", "screener_reason", "TEXT"),
+        # The hub-stated sender CLASS (``human`` | ``agent``) the envelope carried
+        # when the decision was written; NULL on a legacy row and on an unknown
+        # kind. It decides ONE thing: whether a review hold on a person's message
+        # raises an owner notice (``hold_release.person_notice_class``). It is
+        # deliberately NOT in ``hold_release._BOUND_FIELDS`` or
+        # ``batch_decision_token``, so signed releases and batch manifests stay
+        # byte-identical. Written at insert (and by the one-shot backfill, which
+        # touches only never-notified rows); never updated afterwards.
+        ("work_scope_decisions", "sender_kind", "TEXT"),
         ("owner_releases", "screener_verdict", "TEXT NOT NULL DEFAULT ''"),
         ("owner_releases", "screener_hop", "INTEGER NOT NULL DEFAULT -1"),
         ("owner_releases", "screener_preferred", "INTEGER NOT NULL DEFAULT 0"),
@@ -11585,8 +11628,12 @@ class Store:
         screener_preferred: bool = False,
         hold_code: str = "",
         screener_reason: str | None = None,
+        sender_kind: str = "",
     ) -> dict[str, Any]:
         """Write the decision row ONCE; a re-drive keeps the first (eligibility is fixed).
+
+        ``sender_kind`` is the envelope's hub-stated class (``human`` | ``agent``);
+        anything else is stored NULL. See the ``sender_kind`` column note.
 
         ``screener_reason`` is the model's private reason, stored capped at
         :data:`SCREENER_REASON_MAX` characters for the owner's audit only (see
@@ -11651,8 +11698,9 @@ class Store:
                 "envelope_digest, hold_code, screener_provider, screener_model, "
                 "template_sha256, prompt_version, categories, policy_epoch, "
                 "creator_generation, sender_digest, eligible, ineligible_reason, created_at, "
-                "screener_verdict, screener_hop, screener_preferred, screener_reason) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "screener_verdict, screener_hop, screener_preferred, screener_reason, "
+                "sender_kind) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     message_id,
@@ -11675,6 +11723,7 @@ class Store:
                     int(screener_hop),
                     1 if screener_preferred else 0,
                     capped_screener_reason(screener_reason),
+                    sender_kind if sender_kind in ("human", "agent") else None,
                 ),
             )
             row = conn.execute(
@@ -11785,19 +11834,99 @@ class Store:
         return int(rows[0]["n"]) if rows else 0
 
     def unnotified_work_scope_holds(self, owner: OwnerSnapshot) -> int:
-        from local_operator.team_bridge.hold_release import WORK_SCOPE_HOLD
+        from local_operator.team_bridge.hold_release import (
+            PERSON_NOTICE_HOLD_CODES,
+            WORK_SCOPE_HOLD,
+        )
 
+        # Only a work-scope hold or a PERSON-CLASS review hold can be waiting for
+        # a per-message notice. Any other review hold is badge-only and never
+        # notified (operator report 2026-11-10), so counting it would inflate
+        # the overflow's "N more" forever.
+        person_codes = sorted(PERSON_NOTICE_HOLD_CODES)
         rows = self._work_scope_rows(
             "SELECT COUNT(*) AS n FROM work_scope_decisions WHERE owner_key = ? "
             "AND eligible = 1 AND notified_at IS NULL AND cleared_at IS NULL "
-            # Only work-scope holds can be waiting for a per-message notice: a
-            # review hold is badge-only and never notified (operator report
-            # 2026-11-10), so counting it would inflate the overflow's "N more"
-            # forever.
-            "AND hold_code = ?",
-            (_owner_key(owner), WORK_SCOPE_HOLD),
+            "AND (hold_code = ? OR (sender_kind = 'human' AND hold_code IN ({})))".format(
+                ",".join("?" * len(person_codes))
+            ),
+            (_owner_key(owner), WORK_SCOPE_HOLD, *person_codes),
         )
+        if not rows:
+            # No ``sender_kind`` column yet (a store that has not written since
+            # the upgrade): the work-scope count alone, as before.
+            rows = self._work_scope_rows(
+                "SELECT COUNT(*) AS n FROM work_scope_decisions WHERE owner_key = ? "
+                "AND eligible = 1 AND notified_at IS NULL AND cleared_at IS NULL "
+                "AND hold_code = ?",
+                (_owner_key(owner), WORK_SCOPE_HOLD),
+            )
         return int(rows[0]["n"]) if rows else 0
+
+    def backfill_review_sender_kind(self, owner: OwnerSnapshot) -> int:
+        """Stamp ``sender_kind = 'human'`` on pre-upgrade review decisions with evidence.
+
+        A review decision written before the column existed reads NULL, so the
+        owner notice and the 60-minute alert would treat a person's existing
+        hold as an unknown sender for ever. The only persisted copy of the class
+        is the budget ledger's ``screening_attempts.sender_kind``, written when
+        the message was screened. For each never-notified, uncleared, NULL-kind
+        person-class candidate the NEWEST attempt row for its (bare) message id
+        decides: ``human`` stamps it, anything else (or no row) leaves NULL.
+
+        It touches ONLY ``notified_at IS NULL`` rows, which is what keeps
+        ``hold_release.retire_review_notices``' invariant true (a review row with
+        a recorded notice and ``human`` is always a new-class notice). The
+        backfill itself raises no per-message notice: backfilling notices for
+        old holds would recreate the 2026-11-10 burst, so these holds enter the
+        keyed 60-minute alert. A later retry/re-screen pass may still raise one
+        for a stamped hold, under the shared ``STANDING_NOTICE_CAP``. Best effort
+        and idempotent; returns the rows stamped.
+        """
+
+        from local_operator.team_bridge.hold_release import PERSON_NOTICE_HOLD_CODES
+
+        candidates = [
+            str(row["message_id"])
+            for row in self.work_scope_decisions(owner)
+            if row["hold_code"] in PERSON_NOTICE_HOLD_CODES
+            and not row.get("sender_kind")
+            and row.get("notified_at") is None
+            and row.get("cleared_at") is None
+        ]
+        if not candidates:
+            return 0
+        human: list[str] = []
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                for message_id in candidates:
+                    newest = conn.execute(
+                        "SELECT sender_kind FROM screening_attempts WHERE owner_key = ? "
+                        "AND message_id = ? ORDER BY at DESC LIMIT 1",
+                        (_owner_key(owner), message_id),
+                    ).fetchone()
+                    if newest is not None and newest["sender_kind"] == "human":
+                        human.append(message_id)
+            except sqlite3.OperationalError:
+                return 0  # an attempts ledger without the column: no evidence
+        if not human:
+            return 0
+        stamped = 0
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_work_scope_tables(conn)
+            for message_id in human:
+                stamped += conn.execute(
+                    "UPDATE work_scope_decisions SET sender_kind = 'human' "
+                    "WHERE owner_key = ? AND message_id = ? AND creator_generation = ? "
+                    "AND sender_kind IS NULL AND notified_at IS NULL AND cleared_at IS NULL",
+                    (_owner_key(owner), message_id, owner.enrollment_generation),
+                ).rowcount
+        return stamped
 
     def screening_hold_rows(self, owner: OwnerSnapshot) -> list[dict[str, Any]]:
         """Every hold row for the LIVE owner, read-only (the B4b holds list).
