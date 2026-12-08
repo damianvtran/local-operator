@@ -25,7 +25,7 @@ MAX_ROWS = 100_000
 # Capture the complete state, including read provenance. Dismiss does NOT imply
 # read, and Undo must not turn a previously read notification into an unread one.
 _STATE = ("read_rev", "read_at", "read_via", "read_surface", "dismissed_at", "dismissed_via")
-_COLUMNS = "id,seq,revision,session_id," + ",".join(_STATE)
+_COLUMNS = "id,seq,revision,session_id,priority," + ",".join(_STATE)
 
 
 def _aggregates(
@@ -59,7 +59,11 @@ def _exclude(where: str, params: list[Any], excluded: Sequence[str]) -> tuple[st
 
 
 def _badge(row: Mapping[str, Any]) -> int:
-    return int(row["dismissed_at"] is None and row["read_rev"] < row["revision"])
+    return int(
+        row["dismissed_at"] is None
+        and row["read_rev"] < row["revision"]
+        and row["priority"] != "low"
+    )
 
 
 def _delta(row: Mapping[str, Any], op: str) -> int:
@@ -122,7 +126,8 @@ def _session_badges(conn: sqlite3.Connection, answer: dict[str, Any]) -> None:
         marks = ",".join("?" for _ in scopes)
         for row in conn.execute(
             "SELECT session_id,count(*) FROM items WHERE dismissed_at IS NULL "
-            f"AND read_rev<revision AND session_id IN ({marks}) GROUP BY session_id",
+            f"AND read_rev<revision AND priority!='low' AND session_id IN ({marks}) "
+            "GROUP BY session_id",
             list(scopes),
         ):
             scopes[row[0]]["unread_count"] = row[1]
@@ -396,7 +401,8 @@ def undo(
         # One indexed join, not a scan for every selected id. Only state fields
         # are restored; content, delivery metadata and the global seq never roll back.
         rows = conn.execute(
-            "SELECT r.item_id,r.before_json,i.revision,i.read_rev,i.dismissed_at,i.session_id "
+            "SELECT r.item_id,r.before_json,i.revision,i.read_rev,i.dismissed_at,"
+            "i.session_id,i.priority "
             "FROM bulk_rows r JOIN items i ON i.id=r.item_id "
             "AND i.seq=r.post_seq AND i.revision=r.revision WHERE r.token=?",
             (token,),
@@ -408,7 +414,9 @@ def undo(
         unread_delta = 0
         for row in rows:
             before = json.loads(row["before_json"])
-            delta = _badge({**before, "revision": row["revision"]}) - _badge(row)
+            delta = _badge(
+                {**before, "revision": row["revision"], "priority": row["priority"]}
+            ) - _badge(row)
             unread_delta += delta
             if row["session_id"] in session_deltas:
                 session_deltas[row["session_id"]]["changed_count"] += 1

@@ -57,9 +57,31 @@ own), `meta`.
 | `key` exists and was dismissed | absorbed silently: content updated, stays dismissed, no banner | tells the model the operator dismissed it |
 | …and the new priority is ABOVE the stored one | un-dismissed (escalation) | `Raised n_… again at <priority> priority` |
 
-The dismissed row is what keeps a 5-minute wake from flooding the reel. At most
-30 NEW rows per session per rolling hour (keyed updates do not count); over the
-cap the write is refused and the refusal names the remedy (pass a `key`).
+The dismissed row is what keeps a 5-minute wake from flooding the reel.
+
+**Budgets (brand-new rows only; keyed in-place updates remain unlimited):**
+
+- **Agent `notify` tool calls (`agent_budget=True`):** bounded atomically inside
+  the `BEGIN IMMEDIATE` write transaction by two per-session caps: at most **5**
+  active unread rows (all priorities) and at most **5** new rows per rolling
+  hour. `priority="high"` receives **+3 emergency headroom** (up to **8** active
+  unread rows and **8** new rows/hr) so an urgent blocker can still break
+  through. On refusal, `NotifyRefused` lists up to 5 of that session's current
+  unread `(key, title)` pairs so the model can update an existing key in place
+  rather than minting another row. On success, when the session holds ≥2 unread
+  items, the tool result appends a 1-line key-reuse reminder.
+- **System writers (`agent_budget=False`)** — parked gates, credential repair,
+  VPN incidents, remote parks, Team Bridge holds — keep the broader safety net
+  of **30** new rows per session per rolling hour (`NEW_ITEMS_PER_HOUR`).
+
+**Badge-silent `priority="low"`:** `priority="low"` items remain stored and
+viewable when filtering to `any`/`low`, but are excluded from `unread_count`
+and per-session `unread` badge counts (`priority != 'low'`). Every count
+envelope (`GET /v1/desktop/notifications/count`, `GET /v1/desktop/notifications`,
+`PATCH`/`seen` responses, and the `notifications` SSE frame) carries an additive
+`low_unread_count` alongside `unread_count` so clients can show a non-badging
+indicator for silent items. The TUI `/notifications` page defaults to
+`priority="normal_up"` (hiding `low` by default; `p` cycles to `any`).
 
 ### 1.4 Retention and privacy
 
@@ -261,14 +283,26 @@ retain accidental wordless-stop recovery (`Session._silent_end_is_a_failure`)
 when the model stops empty without calling `no_reply`. A person waiting on
 words, or an active runtime goal, still refuses `no_reply`.
 
-## 4. The turn-end suggestion
+## 4. The actionable contract and runtime cues
 
 One `system.md` sentence gated on `has_notify` (tool membership), so sessions
-without the tool — children included — render nothing new: "Before ending a
-turn, `notify` anything the operator should see on return and might miss in
-chat — results, metrics, notable events; never routine progress." Rejected: an
-envelope clause on every wake delivery (paid per delivery and persisted in
-history), a yield-time injection (an extra model round trip per turn).
+without the tool — children included — render nothing new: `notify` is reserved
+for items requiring operator action or attention (failures, blockers, requested
+alerts), never routine updates, healthy checks, progress, or what `ask` already
+notifies; nothing actionable means `no_reply`. `_NOTIFY_DESCRIPTION` and
+`NotifyParams` reinforce the same contract and stable-key rule at zero net base
+token growth.
+
+Lightweight 1-line runtime posture cues ride wake deliveries
+(`harness/wake.py:format_wake_delivery_text`, stripped by
+`wake_receipt_headline` alongside `WAKE_SCRATCH_CLAUSE`) and monitor deliveries
+(`monitors/delivery.py:format_monitor_delivery_text`, stripped by
+`monitor_receipt_headline`), at zero base prompt token cost. Same-account
+`peer_message` deliveries (never external `team_bridge_message` deliveries)
+perform a best-effort off-loop lookup over `items_session` for recent
+undismissed notifications (30-minute window, limit 3) from the sending session
+and include a single provenance line inside `<peer-session-message>` so the
+receiver does not re-notify what the sender already notified.
 
 ## 5. APIs
 
@@ -298,7 +332,7 @@ that produced it.
 ### 5.3 Feed frame
 
 The `notifications` invalidation frame on `GET /v1/desktop/events`,
-`{revision, unread_count, waiting_count, waiting_unread_count}`, at most once per tick, when either
+`{revision, unread_count, low_unread_count, waiting_count, waiting_unread_count}`, at most once per tick, when either
 doorbell moved: the store's stat fingerprint (`notifications.db` and its two
 sidecars, on the 100 ms tick) or the asks index directory (the 1 s probe — the
 badge counts open asks and nothing else watches that directory). Invalidation

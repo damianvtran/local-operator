@@ -802,18 +802,24 @@ def counts(
     rows = list(asks) if asks is not None else open_asks(config_dir)
     refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
     if isinstance(store, NotificationStore):
-        unread, high_water, marks = store.counts_and_ref_states(refs)
+        unread, low_unread, high_water, marks = store.counts_with_low_and_ref_states(refs)
     else:
+        combined_with_low: Any = getattr(store, "counts_with_low_and_ref_states", None)
         combined: Any = getattr(store, "counts_and_ref_states", None)
-        if callable(combined):
+        if callable(combined_with_low):
+            unread, low_unread, high_water, marks = combined_with_low(refs)
+        elif callable(combined):
             unread, high_water, marks = combined(refs)
+            low_unread = 0
         else:
             unread, high_water = store.counts()
+            low_unread = 0
             marks = store.ref_states(refs)
     waiting = len(refs)
     waiting_unread = sum(1 for ref in refs if (marks.get(ref) or {}).get("read_at") is None)
     return {
         "unread_count": unread,
+        "low_unread_count": low_unread,
         "waiting_count": waiting,
         "waiting_unread_count": waiting_unread,
         "high_water": high_water,
@@ -870,7 +876,7 @@ def list_page(
     next_cursor = None
     # Capture BEFORE rows: concurrent changes must never enlarge what this
     # response authorizes. The explicit observed set also bounds filters/pages.
-    unread, high_water = store.counts()
+    unread, low_unread, high_water = store.counts_with_low()
     if through_seq is not None:
         high_water = min(high_water, through_seq)
     if source in (None, "", "notify"):
@@ -891,6 +897,7 @@ def list_page(
         "items": items,
         "next_cursor": next_cursor,
         "unread_count": unread,
+        "low_unread_count": low_unread,
         # Counted from the UNFILTERED open set, so a filter on this page never
         # shrinks the badge figure the same answer carries.
         "waiting_count": waiting_count,

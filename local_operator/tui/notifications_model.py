@@ -64,11 +64,11 @@ GROUPINGS = ("time", "conversation")
 
 @dataclass(frozen=True)
 class Filters:
-    """The page's view state. Defaults are the design's: Unread, all kinds, any."""
+    """The page's view state. Defaults are the design's: Unread, all kinds, normal+."""
 
     read: str = "unread"
     kind: str = "all"
-    priority: str = "any"
+    priority: str = "normal_up"
     grouping: str = "time"
     #: Narrows the reel to one conversation; empty means every conversation.
     #: Set by the page's own "dismiss all from this conversation" gesture (``E``)
@@ -95,6 +95,7 @@ class Snapshot:
     waiting: list[dict[str, Any]] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
     unread_count: int = 0
+    low_unread_count: int = 0
     waiting_count: int = 0
     waiting_unread_count: int = 0
     high_water: int = 0
@@ -175,6 +176,7 @@ def load(
         waiting=waiting if filters.kind != "updates" else [],
         items=items if filters.kind != "asks" else [],
         unread_count=int(page.get("unread_count") or 0),
+        low_unread_count=int(page.get("low_unread_count") or 0),
         waiting_count=int(page.get("waiting_count") or 0),
         waiting_unread_count=int(page.get("waiting_unread_count") or 0),
         high_water=int(page.get("high_water") or 0),

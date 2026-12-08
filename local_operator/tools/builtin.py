@@ -40543,13 +40543,14 @@ class NotifyParams(BaseModel):
         description="Markdown: what happened, numbers, what they may want to do.",
     )
     priority: Literal["normal", "high", "low"] = Field(
-        "normal", description="high also raises a banner; reserve for what needs them soon."
+        "normal",
+        description="normal: actionable; high: urgent (+OS banner); low: silent (no badge).",
     )
     key: str = Field(
         "",
         max_length=120,
         description=(
-            "Stable id for the thing; reuse it to update the same item instead of adding another."
+            "Stable topic id (never SHAs/timestamps/run counts); reuse to update one item."
         ),
     )
     links: list[NotifyLink] = Field(default_factory=list, max_length=5)
@@ -40589,12 +40590,10 @@ class NotifyParams(BaseModel):
 #: validator can only refuse a call already made, and the paragraph is what
 #: stops a call that had nothing to say from being made at all.
 _NOTIFY_DESCRIPTION = (
-    "Post an item to the operator's Notifications inbox; it stays until read or "
-    "dismissed, on every device. For FYI results, metrics (a markdown table in "
-    "`body`) or events to see on return; never routine progress or a question "
-    "(`ask` notifies). Pass a "
-    "stable `key` so a repeat (a wake tick, a new count) updates one item. "
-    "`title` must say what happened — a placeholder (`x`, `done`) is refused."
+    "Post an operator-actionable inbox item (failure, blocker, needed review/decision, "
+    "or requested alert). Never routine FYIs, healthy checks, progress, peer echoes, "
+    "or questions (`ask` notifies). Reuse one stable topic `key` (never SHAs, "
+    "timestamps, or run IDs). `title` must state what happened (placeholders refused)."
 )
 
 

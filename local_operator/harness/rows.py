@@ -1474,6 +1474,8 @@ def wake_receipt_headline(text: str) -> str:
     # the stripper and the formatter cannot drift apart.
     from local_operator.harness.wake import WAKE_SCRATCH_CLAUSE
 
+    # ``format_wake_delivery_text`` places any trailing runtime posture clause
+    # right after ``WAKE_SCRATCH_CLAUSE``, so this single split drops both.
     head = head.split(WAKE_SCRATCH_CLAUSE, 1)[0]
     # Strip EVERY leading marker, not one. A single strip leaves a doubled
     # prefix ("(alarm) (alarm) …") leaking model-facing markup onto a human
@@ -1661,11 +1663,12 @@ def monitor_receipt_headline(text: str) -> str:
             head = head[len(MONITOR_ENVELOPE_PREFIX) :]
         return head.strip()
 
+    from local_operator.monitors.delivery import MONITOR_POSTURE_LINE_PREFIXES
+
     head, _, _ = text.partition("\n\n")
+    dropped_prefixes = (_MONITOR_CANCEL_LINE_PREFIX, *MONITOR_POSTURE_LINE_PREFIXES)
     lines = [
-        line
-        for line in head.splitlines()
-        if not line.strip().lower().startswith(_MONITOR_CANCEL_LINE_PREFIX)
+        line for line in head.splitlines() if not line.strip().lower().startswith(dropped_prefixes)
     ]
     head = " ".join(" ".join(lines).split())  # collapse any envelope whitespace
     head = head.split(" — cancel with monitor(", 1)[0]
