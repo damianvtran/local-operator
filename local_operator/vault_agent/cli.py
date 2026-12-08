@@ -223,6 +223,13 @@ def _closed_reason(observation: Any) -> str:
         "not_team": lambda: _t(_v.not_team()),
         "no_endpoint": lambda: _t(_v.no_endpoint()),
         "not_eligible": lambda: _t(_v.not_eligible(org=org)),
+        "paused": lambda: (  # i18n: ignore paused Team trial explanation matching Console wording
+            f"Radient Vault is paused for {org} because its free Team trial ended. "
+            "Existing vault items are kept and will unlock when an owner subscribes."
+            if org
+            else "Radient Vault is paused because this organization's free Team trial ended. "
+            "Existing vault items are kept and will unlock when an owner subscribes."
+        ),
         "frozen": lambda: _t(_v.frozen(org=org)),
         "disabled": lambda: _t(_v.disabled(org=org)),
         "not_approved": lambda: _t(_v.not_approved(org=org)),

@@ -273,12 +273,13 @@ The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is
 share a value with a teammate; only a device the user pairs themselves can
 receive a copy (`guide://network`).
 
-Radient Vault shares a value with teammates, but only for a user whose
-organization is on a paid Team plan and whose Radient console shows **Vaults**
-in the sidebar. You cannot check the plan yourself, so recommend Vault only
-after the user confirms both. Otherwise, or when you do not know, do not pitch
-it: say plainly that this store cannot share with teammates, and ask how their
-team shares secrets. A user who has Vault manages it at
+Radient Vault shares a value with teammates. **Vaults** is visible in the Radient
+console sidebar for every signed-in user, and shared vaults are available on a
+Radient Team plan (including active 30-day free trials). You cannot check the
+plan yourself, so recommend Vault only after the user confirms their organization
+is on a Team plan (or active free trial). Otherwise, or when you do not know, do
+not pitch it: say plainly that this store cannot share with teammates, and ask
+how their team shares secrets. Manage Vault at
 `https://console.radienthq.com/dashboard/vaults`. Vault reads and blind shares
 of existing credentials are only possible when your tools offer them (with user
 approval — never via a raw value); never claim or attempt either otherwise.

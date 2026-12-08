@@ -210,6 +210,7 @@ def test_connect_times_out_with_a_next_step(config_dir, wired) -> None:
         ("no_endpoint", "lop team-bridge setup"),
         ("unavailable", "Agent access isn't available yet."),
         ("not_approved", "isn't approved yet"),
+        ("paused", "free Team trial ended"),
         ("frozen", "frozen"),
         ("error", "Try again"),
     ],
@@ -261,6 +262,11 @@ def test_status_shows_the_grid_and_the_grant(config_dir, wired, monkeypatch) -> 
     [
         ("unavailable", "Agent access isn't available yet."),
         ("signed_out", "Sign in to Radient first: run `lop login radient`."),
+        (
+            "paused",
+            "Radient Vault is paused for Acme because its free Team trial ended. "
+            "Existing vault items are kept and will unlock when an owner subscribes.",
+        ),
     ],
 )
 def test_status_with_a_closed_gate_never_says_connected_nor_advises_connect(
@@ -282,6 +288,7 @@ def test_status_with_a_closed_gate_never_says_connected_nor_advises_connect(
     assert "this machine still holds this key" in text and "Acme" in text
     _rc, payload, _err = _status(config_dir, as_json=True)
     assert '"connected": false' in payload and '"available": false' in payload
+    assert f'"state": "{state}"' in payload
 
 
 def test_status_json_reports_connected(config_dir, wired, monkeypatch) -> None:

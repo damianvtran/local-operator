@@ -247,6 +247,34 @@ def test_a_plan_refusal_closes_the_gate_record(config_dir, open_gate, code) -> N
     assert record is not None and record["eligible"] is False and record["closed_by"] == code
 
 
+def test_team_trial_ended_closes_gate_and_explains_items_are_kept(config_dir, open_gate) -> None:
+    transport = Transport(answers=[(403, {"code": "team_trial_ended"})])
+    with pytest.raises(VaultAgentRefusal) as info:
+        _resolve(config_dir, transport)
+    assert info.value.code == "team_trial_ended"
+    message = str(info.value)
+    assert "trial has ended" in message
+    assert "kept" in message
+    assert "subscribes" in message
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["closed_by"] == "team_trial_ended"
+    )
+    assert (
+        eligibility._record_open(
+            record,
+            tenant_id=TENANT,
+            endpoint_id=ENDPOINT,
+            base=str(record.get("base_url", "")),
+        )
+        is False
+    )
+
+
 def test_a_dark_mint_is_unavailable_not_an_error_loop(config_dir, open_gate) -> None:
     transport = Transport(answers=[(503, {"code": "vault_unavailable"})])
     with pytest.raises(VaultAgentRefusal) as info:

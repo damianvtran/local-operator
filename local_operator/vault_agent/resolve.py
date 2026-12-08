@@ -235,12 +235,23 @@ def refusal_for(
             "Bridge endpoint is paused). Ask the user to run `lop login radient` and "
             "check Team Bridge is on.",
         )
+    if code == "team_trial_ended":
+        # Close the cached gate immediately so subsequent turns stop minting
+        # doomed challenges, while telling the user their items are preserved
+        # until an organization owner subscribes (no purge countdown).
+        eligibility.close(config_dir, reason=code)
+        return VaultAgentRefusal(
+            code,
+            "This organization's free Radient Team trial has ended, so Radient Vault access "
+            "is paused. Existing vault items are kept and will unlock once an organization "
+            "owner subscribes to a Team plan in the console.",
+        )
     if code in ("vault_not_available", "plan_required"):
         eligibility.close(config_dir, reason=code)
         return VaultAgentRefusal(
             code,
             "Radient Vault isn't available for this account's organization (it needs a "
-            "Team plan). Use the local secret store instead.",
+            "Team plan or active free trial). Use the local secret store instead.",
         )
     if code == "conversation_vaults_disabled":
         return VaultAgentRefusal(code, "Conversation vaults aren't available yet.")

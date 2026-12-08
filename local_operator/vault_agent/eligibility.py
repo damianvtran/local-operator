@@ -18,8 +18,8 @@ THE GATE (zero network; every conjunct must hold; any failure reads CLOSED):
    :func:`refresh` from route 1: ``delegations_available`` (the deployment's dark
    gate, VAULT.md §6.12), ``eligible``, ``tenant_state == "enabled"`` and
    ``vault_principal.state == "approved"``. Route 1's ``eligible`` is the Vault
-   service's own paid-Team decision, the same field the console reads, so the
-   harness and the console cannot disagree about one organization.
+   service's own Team-entitlement decision, the same field the console reads, so
+   the harness and the console cannot disagree about one organization.
 
 While production's delegation port is unwired, route 1 answers
 ``delegations_available: false`` (or is not registered at all), so the gate stays
@@ -27,8 +27,8 @@ closed and nothing is advertised — the dark state, by construction.
 
 REFRESH only at boundaries (sign-in and daemon start through
 ``hub_org.enrol.run_boundary``, TUI start, a 6 h TTL, ``lop vault status|connect``
-forced, and a ``403 vault_not_available``/``plan_required`` that closes it at
-once). Fail-closed reads mirror the hub record: no record, a record for another
+forced, and a ``403 vault_not_available``/``plan_required``/``team_trial_ended``
+that closes it at once). Fail-closed reads mirror the hub record: no record, a record for another
 Radient base, another tenant/endpoint, older than :data:`MAX_AGE_SECONDS`, or
 corrupt.
 
@@ -462,7 +462,7 @@ class Observation:
     """What a refresh learned, for ``lop vault status``/``connect`` to explain."""
 
     #: open | cached | signed_out | not_team | no_endpoint | unavailable |
-    #: not_eligible | frozen | disabled | not_approved | error
+    #: not_eligible | paused | frozen | disabled | not_approved | error
     state: str
     tenant_id: str | None = None
     endpoint_id: str | None = None
@@ -483,7 +483,7 @@ def _write_closed(config_dir: Path, **fields: Any) -> None:
 
 
 def close(config_dir: Path, *, reason: str) -> None:
-    """Close the gate now (a server ``403 vault_not_available``/``plan_required``)."""
+    """Close the gate now after a plan or ended-trial 403 refusal."""
 
     with contextlib.suppress(Exception):
         _write_closed(Path(config_dir), closed_by=reason)
@@ -564,8 +564,18 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
             return Observation(state="unavailable", tenant_id=tenant)
         if status in (401, 403):
+            code = getattr(exc, "code", None)
             _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
-            return Observation(state="signed_out" if status == 401 else "not_eligible")
+            if status == 401:
+                return Observation(state="signed_out", tenant_id=tenant, endpoint_id=endpoint_id)
+            if code == "team_trial_ended":
+                return Observation(
+                    state="paused",
+                    tenant_id=tenant,
+                    endpoint_id=endpoint_id,
+                    tenant_name=orgs[tenant].tenant_name,
+                )
+            return Observation(state="not_eligible", tenant_id=tenant, endpoint_id=endpoint_id)
         data = _read_json(path) or {}
         data["last_error_at"] = time.time()
         _write_json(path, data)
@@ -597,9 +607,10 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     _write_json(path, record)
     name = orgs[tenant].tenant_name
     base_obs = {"tenant_id": tenant, "endpoint_id": endpoint_id, "tenant_name": name}
-    # Frozen and disabled first: route 1 answers a frozen tenant with
-    # ``eligible:false`` too (VAULT.md §14), and "frozen" is the true reason.
-    if record["tenant_state"] in ("frozen", "disabled"):
+    # Frozen, disabled, and trial-paused first: route 1 answers all three with
+    # ``eligible:false`` too (VAULT.md §14 / paused Team trial), and the tenant
+    # state carries the true reason rather than generic ``not_eligible``.
+    if record["tenant_state"] in ("frozen", "disabled", "paused"):
         return Observation(state=str(record["tenant_state"]), **base_obs)
     if not record["eligible"] or record["tenant_state"] == "not_available":
         return Observation(state="not_eligible", **base_obs)

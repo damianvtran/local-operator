@@ -66,6 +66,7 @@ def test_record_is_private(config_dir, world) -> None:
     [
         {"delegations_available": False},  # the dark gate: production today
         {"eligible": False},
+        {"tenant_state": "paused"},
         {"tenant_state": "frozen"},
         {"principal_state": "pending"},
         {"tenant_id": "tnt_other"},
@@ -151,13 +152,25 @@ def test_refresh_opens_on_an_approved_member_with_delegations(config_dir, refres
     [
         ({**_status_body(), "delegations_available": False}, "unavailable"),
         (_status_body(eligible=False, tenant_state="not_available"), "not_eligible"),
+        (_status_body(eligible=False, tenant_state="paused"), "paused"),
+        (_status_body(eligible=True, tenant_state="paused"), "paused"),
         (_status_body(eligible=False, tenant_state="frozen"), "frozen"),
+        (_status_body(eligible=False, tenant_state="disabled"), "disabled"),
         (_status_body(vault_principal={"state": "pending"}), "not_approved"),
     ],
 )
 def test_refresh_keeps_the_gate_closed_and_says_why(config_dir, refreshing, body, state) -> None:
     refreshing.answers.append((200, body))
     assert eligibility.refresh(config_dir, boundary="explicit", force=True).state == state
+    assert eligibility.gate(config_dir) is None
+
+
+def test_refresh_maps_403_team_trial_ended_to_paused(config_dir, refreshing) -> None:
+    refreshing.answers.append((403, {"code": "team_trial_ended"}))
+    observed = eligibility.refresh(config_dir, boundary="explicit", force=True)
+    assert observed.state == "paused"
+    assert observed.tenant_id == TENANT
+    assert observed.tenant_name == "Acme"
     assert eligibility.gate(config_dir) is None
 
 
