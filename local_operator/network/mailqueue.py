@@ -9,24 +9,41 @@ message to its inbox; the mesh had no equivalent. This module is that
 equivalent, sender-side.
 
 WHAT IT IS. One file per message under ``<config>/network/mailqueue/<device_id>/
-<message_id>.json`` (0600, written with the durable writer), and one flusher
-thread per relay that REPLAYS the very same view-free mailbox dial the CLI makes
-(``cli.deliver_queued`` → ``_pilot_mailbox_direct``) with the STORED message id
-and sender. The receiver already dedupes a known ``message_id``
-(``Session.receive_peer_message`` answers ``duplicate``), so a frame that landed
-while its ack was lost is delivered exactly once however often it is replayed.
+peer-<32 hex>.json`` (0600), and one flusher thread per relay that REPLAYS the
+very same view-free mailbox dial the CLI makes (``cli.deliver_queued`` →
+``_pilot_mailbox_direct``) with the STORED message id and sender. The receiver
+already dedupes a known ``message_id`` (``Session.receive_peer_message`` answers
+``duplicate``), so a frame that landed while its ack was lost is delivered
+exactly once however often it is replayed.
 
 WHAT IT IS NOT. No new wire op, no owner-side change and no capability table
 change: delivery is still ``net_stream`` (view) plus ``peer_message`` (prompt),
 checked by the owner's authoriser exactly as a live send is. The sender-side
 check here (:func:`send_authority`) is a stricter PRE-filter on top, run at
 enqueue AND before every flush attempt, so a member removed or narrowed while a
-message waits is sent nothing.
+message waits is sent nothing. The owner's own check stays authoritative: when
+it says no, the message is dropped and the sender told (:func:`classify_refusal`).
 
 WHEN IT QUEUES. Only on silence — a peer that did not answer, a dial that timed
 out, an ack that did not come back. A peer that ANSWERED with a refusal is never
-queued: retrying a "no" is not delivery, it is nagging (the CLI decides which is
-which; see ``cli._queue_worthy``).
+queued: retrying a "no" is not delivery, it is nagging. ONE function decides
+which is which for the CLI (``cli._queue_worthy``) and the flusher
+(:func:`_attempt`): :func:`classify_refusal`.
+
+FILE CONFINEMENT (PR #4956 review S2). Every read, write and unlink here goes
+through a directory fd opened ``O_NOFOLLOW`` from ``<config>/network``: the
+``mailqueue`` directory and each ``<device>`` directory must be real directories
+(a symlink is refused, never followed or chmod-ed through), and the only entries
+this module ever touches are regular files named ``peer-<32 hex>.json`` (plus the
+flusher marker). Anything else in those directories is skipped and never deleted,
+so no queue state — however it was edited — can reach ``sessions/`` or a file
+outside the queue.
+
+CHEAP ENUMERATION (review m3). A record is two lines: a small header
+(``queued_at`` and a dedupe key, read with a bounded read) and the full record.
+Counting, ordering, dedupe and the flusher's device scan read names and headers
+only; a record's body is read when THAT record is attempted, so the relay's
+working set does not grow with peers × queued records.
 
 BOUNDS, all reused rather than invented (each refusal names the one it hit):
 
@@ -49,6 +66,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
+import secrets
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -79,9 +100,39 @@ NEEDED_CAPABILITIES = frozenset(
     {str(OP_CAPABILITY["net_stream"]), str(INNER_OP_CAPABILITY["peer_message"])}
 )
 
-#: Refusal codes the flusher treats as "still not answering": keep and back off.
-#: Mirrors the CLI's enqueue rule (``cli._QUEUE_SILENT_CODES``).
-_SILENT_CODES = frozenset({"peer_unreachable", "session_unreachable", "session.relay_unavailable"})
+
+# ---------------------------------------------------------------------------
+# Silence or an answer: ONE classifier for the CLI and the flusher
+# ---------------------------------------------------------------------------
+
+#: The PEER did not answer: a link with no reply, a dial or wait that timed out,
+#: an ack that never came back. ``session.peer_unreachable`` is the projection's
+#: spelling of the relay hop's ``peer_unreachable`` (``projection`` engage).
+SILENT_CODES = frozenset({"peer_unreachable", "session_unreachable", "session.peer_unreachable"})
+
+#: THIS device's relay did not answer (or is not running). Never a reason to
+#: QUEUE (nothing would deliver it), but a queued message keeps waiting through
+#: it: the flusher lives in that relay, so a slow hop there is a retry, not an
+#: answer from the owner.
+LOCAL_CODES = frozenset({"relay_unavailable", "session.relay_unavailable"})
+
+
+def classify_refusal(code: str) -> str:
+    """``"silent"``, ``"local"`` or ``"answered"`` for one send refusal's code.
+
+    WHY ONE FUNCTION (PR #4956 review B1 + S1): the CLI and the flusher used to
+    decide separately, and both got it wrong in opposite directions — the
+    flusher dropped a message whose peer had merely not replied (the relay's
+    no-reply arrived as ``session.peer_refused``), and the CLI queued an owner's
+    ``not_authorised`` as "isn't answering". Every code that is not silence or
+    this device's own relay is the OWNER'S ANSWER: never queued, and a queued
+    copy that meets one is dropped with the sender told why.
+    """
+    if code in SILENT_CODES:
+        return "silent"
+    if code in LOCAL_CODES:
+        return "local"
+    return "answered"
 
 
 def _bounds() -> tuple[int, int, float]:
@@ -94,25 +145,230 @@ def _bounds() -> tuple[int, int, float]:
 
 
 # ---------------------------------------------------------------------------
-# Layout
+# Layout and confinement
 # ---------------------------------------------------------------------------
+
+#: The ONLY entries a device directory may hold that this module reads, rewrites
+#: or deletes: the message id's own shape (``peer_send.PEER_MESSAGE_ID_PATTERN``)
+#: plus ``.json``. Everything else is skipped and left alone.
+_RECORD_NAME = re.compile(r"^peer-[0-9a-f]{32}\.json$")
+
+#: The header line's read bound: it holds ``v``, ``queued_at`` and a 64-hex
+#: dedupe key (~130 bytes as written), so 512 bytes is ample and still constant.
+_HEADER_MAX_BYTES = 512
+
+#: A marker file is one small JSON object (an instance id and a time).
+_MARKER_MAX_BYTES = 4096
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)  # a FIFO named like a record must not block a read
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _record_max_bytes() -> int:
+    """The body read bound: the text cap at JSON's worst escaping, plus an envelope.
+
+    ``json.dumps`` writes a control character as ``\\u00XX`` (6 bytes), so a
+    text inside the receiver's cap serialises to at most 6× its size; the
+    envelope (ids, sender, digests) is a few hundred bytes, given 64 KiB.
+    """
+    return 6 * _bounds()[0] + 64 * 1024
 
 
 def queue_dir(root: Path | None = None) -> Path:
-    """``<config>/network/mailqueue`` — the path; a reader never creates it."""
+    """``<config>/network/mailqueue`` — the path only (no filesystem access)."""
     return network_root(root) / QUEUE_DIRNAME
 
 
+def _device_dirname(device_id: str) -> str:
+    """The device directory's name: one safe component, never a dot-file."""
+    name = store.safe_component(device_id)
+    if name.startswith("."):
+        raise MeshRefusal("unsafe_storage_id", "a device directory may not be a dot-file")
+    return name
+
+
 def peer_queue_dir(device_id: str, root: Path | None = None) -> Path:
-    return queue_dir(root) / store.safe_component(device_id)
+    """``<config>/network/mailqueue/<device>`` — the path only (no filesystem access)."""
+    return queue_dir(root) / _device_dirname(device_id)
 
 
-def _ensure_queue_dir(root: Path | None = None) -> Path:
-    ensure_network_root(root)
-    path = queue_dir(root)
-    path.mkdir(parents=True, exist_ok=True)
-    path.chmod(0o700)
-    return path
+def _open_subdir(parent_fd: int, name: str, *, create: bool) -> int:
+    """A REAL directory ``name`` under ``parent_fd``, opened without following a link.
+
+    ``O_NOFOLLOW`` refuses a symlink at the open itself (``ELOOP``/``ENOTDIR``),
+    and the mode is set on the fd (``fchmod``), so nothing here can chmod, list or
+    write through a link to another tree (review S2: C1, C2, C5).
+    """
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(name)
+        if create:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_queue(root: Path | None, *, create: bool) -> int | None:
+    """The ``mailqueue`` directory fd, or ``None`` when a reader finds none.
+
+    A writer (``create``) raises :class:`MeshRefusal` when the directory cannot
+    be made safely (a symlink in its place); a reader treats every failure as
+    "nothing queued" and logs the unsafe case.
+    """
+    if create:
+        ensure_network_root(root)
+    try:
+        parent = os.open(network_root(root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        return _open_subdir(parent, QUEUE_DIRNAME, create=create)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if create:
+            raise MeshRefusal(
+                "queue_unsafe",
+                f"the send queue directory {queue_dir(root)} is not a plain directory "
+                f"({exc.strerror or exc}), so nothing was written there",
+            ) from exc
+        logger.warning("mesh send queue: %s is not a plain directory; ignored", queue_dir(root))
+        return None
+    finally:
+        os.close(parent)
+
+
+def _open_device(qfd: int, device_id: str, *, create: bool) -> int | None:
+    """One device directory fd under the queue fd (``None``: absent or unsafe)."""
+    name = _device_dirname(device_id)
+    try:
+        return _open_subdir(qfd, name, create=create)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if create:
+            raise MeshRefusal(
+                "queue_unsafe",
+                f"the send queue directory for {device_id} is not a plain directory "
+                f"({exc.strerror or exc}), so nothing was written there",
+            ) from exc
+        logger.warning("mesh send queue: the directory for %s is not plain; ignored", device_id)
+        return None
+
+
+def _read_regular(dir_fd: int, name: str, limit: int) -> bytes | None:
+    """At most ``limit + 1`` bytes of a REGULAR file, or ``None`` (absent, link, not a file)."""
+    try:
+        fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while size <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_file(dir_fd: int, name: str, data: bytes) -> None:
+    """Stage ``data`` 0600 beside ``name`` and rename it into place, all via ``dir_fd``.
+
+    The stage is ``O_EXCL|O_NOFOLLOW`` under a random dot-name, so it can neither
+    follow a planted link nor collide with a concurrent writer; the rename
+    replaces a directory ENTRY (a link planted at ``name`` is replaced, never
+    followed). File and directory are fsynced: the receipt promises durability.
+    """
+    stage = f".{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(
+        stage,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(stage, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(stage, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.fsync(dir_fd)
+
+
+def _unlink_record(dir_fd: int, name: str) -> bool:
+    """Remove ONE regular ``peer-<32 hex>.json`` entry of ``dir_fd``; anything else stays.
+
+    The directory is the fd the record was READ through, so a directory swapped
+    at its path meanwhile cannot redirect this (review S2: C6). A link or a
+    directory with a record's name is skipped, never deleted (C3, C4); a regular
+    file swapped for either after the check fails the unlink or removes only the
+    link itself — never its target.
+    """
+    if not _RECORD_NAME.match(name):
+        return False
+    try:
+        if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            return False
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        return False
+    return True
+
+
+class _DeviceLock:
+    """An exclusive ``flock`` on one device directory's own fd, across processes.
+
+    WHY (review S5): the per-peer bound is a count-then-write, and the CLI (one
+    process per send) and the flusher (in the relay) both write here; without a
+    lock two concurrent sends could both pass the count. The DIRECTORY fd is the
+    lock object, so no lock file is created that a scan would have to skip.
+    """
+
+    def __init__(self, dir_fd: int) -> None:
+        self.dir_fd = dir_fd
+
+    def __enter__(self) -> _DeviceLock:
+        import fcntl
+
+        fcntl.flock(self.dir_fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        import fcntl
+
+        fcntl.flock(self.dir_fd, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +455,13 @@ def _text_digest(text: str) -> str:
 #: The fields a queued record's ``binding`` digest covers: everything that
 #: decides WHO it is from, WHERE it goes and WHAT it says. A record whose
 #: digest, path or shape disagrees is dropped unsent (:func:`verify_entry`).
+#:
+#: WHAT THE DIGEST IS AND IS NOT (review S5): it detects ACCIDENTAL corruption —
+#: a torn or hand-edited record, a record copied into another device's
+#: directory. It is NOT authentication: any process running as this user can
+#: rewrite a record and recompute it. The real attribution is the owner's: it
+#: stamps the sending device from the authenticated link, so a rewritten record
+#: can only ever speak as THIS device, which that same user already controls.
 _BOUND_FIELDS = (
     "message_id",
     "session_id",
@@ -223,15 +486,40 @@ def _binding(entry: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def verify_entry(path: Path, entry: dict[str, Any]) -> str:
+def _dedupe_key(session_id: str, text_sha256: str, sender_session: str) -> str:
+    """What makes two sends "the same message": target session, words, sender session."""
+    return hashlib.sha256(
+        json.dumps([session_id, text_sha256, sender_session]).encode("utf-8")
+    ).hexdigest()
+
+
+def _entry_dedupe_key(entry: dict[str, Any]) -> str:
+    return _dedupe_key(
+        str(entry.get("session_id") or ""),
+        str(entry.get("text_sha256") or ""),
+        str((entry.get("sender") or {}).get("session_id") or ""),
+    )
+
+
+@dataclass(frozen=True)
+class _Slot:
+    """One record as the cheap scan sees it: its name and its header line."""
+
+    name: str
+    queued_at: float
+    dedupe: str
+
+
+def verify_entry(path: Path, entry: dict[str, Any], header: _Slot | None = None) -> str:
     """``""`` when a stored record may be replayed as written, else why not.
 
     WHY: a replay must deliver exactly what was queued — the same words, from the
     same sender session, to the same session on the same device, as a mailbox
     row (never a steer: :func:`cli.deliver_queued` hard-codes ``now=False``). So
-    the record is checked against its own location (``<device_id>/<message_id>``)
-    and against the digest written with it; an edited, swapped or torn record is
-    dropped unsent rather than delivered under a name it was not queued with.
+    the record is checked against its own location (``<device_id>/<message_id>``),
+    against its header line (``header``) and against the digest written with it;
+    an edited, swapped or torn record is dropped unsent rather than delivered
+    under a name it was not queued with. ``path`` is only read for its NAMES.
     """
     from local_operator.mobile.peer_send import valid_peer_message_id
 
@@ -247,6 +535,10 @@ def verify_entry(path: Path, entry: dict[str, Any]) -> str:
         return "its sender carries fields a queued message may not"
     if entry.get("binding") != _binding(entry):
         return "its sender, target or words changed after it was queued"
+    if header is not None and (
+        header.queued_at != entry.get("queued_at") or header.dedupe != _entry_dedupe_key(entry)
+    ):
+        return "its header does not match its record"
     return ""
 
 
@@ -254,62 +546,206 @@ def expires_at(entry: dict[str, Any]) -> float:
     return float(entry.get("queued_at") or 0.0) + _bounds()[2]
 
 
-def pending(
-    root: Path | None = None, device_id: str | None = None
-) -> list[tuple[Path, dict[str, Any]]]:
-    """Queued records, oldest first; a torn file is deleted (it carries no decision).
+def _encode(entry: dict[str, Any]) -> bytes:
+    """Two lines: the bounded header the scan reads, then the record itself."""
+    head = {"v": 1, "queued_at": entry["queued_at"], "dedupe": _entry_dedupe_key(entry)}
+    return (
+        json.dumps(head).encode("utf-8")
+        + b"\n"
+        + json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        + b"\n"
+    )
 
-    Same rule as ``store.queued_frames``: a queue a torn file could block forever
-    is a queue that never drains.
+
+def _read_slot(dir_fd: int, name: str) -> _Slot | str:
+    """A record's header (``_Slot``), or ``"torn"`` (drop it) or ``"skip"`` (not ours)."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return "skip"
+    if not stat.S_ISREG(st.st_mode):
+        return "skip"  # a link, a directory, a FIFO wearing a record's name
+    raw = _read_regular(dir_fd, name, _HEADER_MAX_BYTES)
+    if raw is None:
+        return "skip"
+    line = raw.split(b"\n", 1)[0]
+    try:
+        head = json.loads(line.decode("utf-8"))
+        queued_at = float(head["queued_at"])
+        dedupe = str(head["dedupe"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return "torn"
+    if (
+        not isinstance(head, dict)
+        or head.get("v") != 1
+        or not re.fullmatch(r"[0-9a-f]{64}", dedupe)
+    ):
+        return "torn"
+    return _Slot(name, queued_at, dedupe)
+
+
+def _read_entry(dir_fd: int, name: str) -> dict[str, Any] | None:
+    """ONE record's body (bounded), or ``None`` when it is torn, oversized or not ours."""
+    limit = _record_max_bytes() + _HEADER_MAX_BYTES
+    raw = _read_regular(dir_fd, name, limit)
+    if raw is None or len(raw) > limit:
+        return None
+    parts = raw.split(b"\n", 2)
+    if len(parts) < 2:
+        return None
+    try:
+        entry = json.loads(parts[1].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _slots(dir_fd: int) -> list[_Slot]:
+    """The device directory's records, oldest first, from names and headers only.
+
+    A TORN record of ours (a regular ``peer-<hex>.json`` whose header does not
+    parse) is deleted — it carries no decision, and a queue a torn file could
+    block forever is a queue that never drains (``store.queued_frames``'s rule).
+    Nothing else is ever deleted (review S2).
     """
-    base = queue_dir(root)
-    if device_id is not None:
-        directories = [peer_queue_dir(device_id, root)]
-    else:
-        try:
-            directories = sorted(p for p in base.iterdir() if p.is_dir())
-        except OSError:
-            return []
-    found: list[tuple[Path, dict[str, Any]]] = []
-    for directory in directories:
-        try:
-            paths = sorted(directory.glob("*.json"))
-        except OSError:
+    found: list[_Slot] = []
+    try:
+        names = sorted(os.listdir(dir_fd))
+    except OSError:
+        return found
+    for name in names:
+        if not _RECORD_NAME.match(name):
             continue
-        for path in paths:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                path.unlink(missing_ok=True)
-                continue
-            if not isinstance(data, dict) or not data.get("message_id"):
-                path.unlink(missing_ok=True)
-                continue
-            found.append((path, data))
-    found.sort(key=lambda item: float(item[1].get("queued_at") or 0.0))
+        slot = _read_slot(dir_fd, name)
+        if slot == "torn":
+            _unlink_record(dir_fd, name)
+        elif isinstance(slot, _Slot):
+            found.append(slot)
+    found.sort(key=lambda item: (item.queued_at, item.name))
     return found
 
 
+def _device_names(qfd: int) -> list[str]:
+    """Device directories that hold at least one record: names and ``lstat`` only."""
+    devices: list[str] = []
+    try:
+        names = sorted(os.listdir(qfd))
+    except OSError:
+        return devices
+    for name in names:
+        try:
+            if _device_dirname(name) != name:
+                continue
+            if not stat.S_ISDIR(os.stat(name, dir_fd=qfd, follow_symlinks=False).st_mode):
+                continue  # a link is never followed into, a file is not a queue
+        except (MeshRefusal, OSError):
+            continue
+        dfd = _open_device(qfd, name, create=False)
+        if dfd is None:
+            continue
+        try:
+            if any(_RECORD_NAME.match(entry) for entry in os.listdir(dfd)):
+                devices.append(name)
+        except OSError:
+            continue
+        finally:
+            os.close(dfd)
+    return devices
+
+
+def pending(
+    root: Path | None = None, device_id: str | None = None
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Every queued record WITH its body, oldest first — diagnostics and tests only.
+
+    The flusher never calls this (it reads one body per attempt, review m3).
+    Torn records are dropped as :func:`_slots` drops them; a record whose body
+    cannot be read is left out, never deleted here.
+    """
+    qfd = _open_queue(root, create=False)
+    if qfd is None:
+        return []
+    found: list[tuple[Path, dict[str, Any]]] = []
+    try:
+        devices = [device_id] if device_id is not None else _device_names(qfd)
+        for device in devices:
+            try:
+                dfd = _open_device(qfd, device, create=False)
+            except MeshRefusal:
+                continue
+            if dfd is None:
+                continue
+            try:
+                for slot in _slots(dfd):
+                    entry = _read_entry(dfd, slot.name)
+                    if entry is not None:
+                        found.append((peer_queue_dir(device, root) / slot.name, entry))
+            finally:
+                os.close(dfd)
+    finally:
+        os.close(qfd)
+    return found
+
+
+def _find_identical_in(
+    dir_fd: int, *, session_id: str, text: str, sender: dict[str, Any], now: float
+) -> tuple[_Slot, dict[str, Any]] | None:
+    """The live (unexpired) record for the same send, reading at most ONE body."""
+    text_sha = _text_digest(text)
+    sender_sid = str((sender or {}).get("session_id") or "")
+    key = _dedupe_key(session_id, text_sha, sender_sid)
+    ttl = _bounds()[2]
+    for slot in _slots(dir_fd):
+        # N1: a record past its expiry is the flusher's to drop and report; a
+        # retry must not borrow its id (it would be told "already waiting").
+        if slot.dedupe != key or now >= slot.queued_at + ttl:
+            continue
+        entry = _read_entry(dir_fd, slot.name)
+        if (
+            entry is not None
+            and entry.get("session_id") == session_id
+            and entry.get("text_sha256") == text_sha
+            and str((entry.get("sender") or {}).get("session_id") or "") == sender_sid
+        ):
+            return slot, entry
+    return None
+
+
 def find_identical(
-    root: Path | None, *, device_id: str, session_id: str, text: str, sender: dict[str, Any]
+    root: Path | None,
+    *,
+    device_id: str,
+    session_id: str,
+    text: str,
+    sender: dict[str, Any],
+    now: float | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
-    """A pending record for the same sender, target and words, if one is waiting.
+    """A pending, unexpired record for the same sender, target and words, if one waits.
 
     WHY: an agent told "not delivered" retries. The CLI reuses this record's
     message id for the retry, so a retry that lands now makes the later flush a
     ``duplicate``, and a retry that is queued again returns this id instead of a
-    second message.
+    second message. Headers only, plus the one matching body (review m3).
     """
-    digest = _text_digest(text)
-    sender_sid = str((sender or {}).get("session_id") or "")
-    for path, entry in pending(root, device_id):
-        if (
-            entry.get("session_id") == session_id
-            and entry.get("text_sha256") == digest
-            and str((entry.get("sender") or {}).get("session_id") or "") == sender_sid
-        ):
-            return path, entry
-    return None
+    moment = time.time() if now is None else now
+    qfd = _open_queue(root, create=False)
+    if qfd is None:
+        return None
+    try:
+        dfd = _open_device(qfd, device_id, create=False)
+        if dfd is None:
+            return None
+        try:
+            found = _find_identical_in(
+                dfd, session_id=session_id, text=text, sender=sender, now=moment
+            )
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(qfd)
+    if found is None:
+        return None
+    return peer_queue_dir(device_id, root) / found[0].name, found[1]
 
 
 def enqueue(
@@ -326,8 +762,13 @@ def enqueue(
     """Write one queued message; ``(entry, already_queued)``.
 
     Raises :class:`MeshRefusal` naming the bound that refused it. Identical
-    pending sends return the existing record (``already_queued=True``).
+    pending sends return the existing record (``already_queued=True``). The
+    identical-check, the count and the write run under the device lock.
     """
+    from local_operator.mobile.peer_send import valid_peer_message_id
+
+    if not valid_peer_message_id(message_id):
+        raise MeshRefusal("queue_bad_id", "a queued message needs a peer-<32 hex> message id")
     max_bytes, max_rows, _ttl = _bounds()
     size = len(text.encode("utf-8"))
     if size > max_bytes:
@@ -336,17 +777,7 @@ def enqueue(
             f"the message is {size} bytes; the queue holds at most {max_bytes} bytes "
             "(PEER_MESSAGE_MAX_BYTES, the receiver's own cap)",
         )
-    existing = find_identical(
-        root, device_id=target.device_id, session_id=session_id, text=text, sender=sender
-    )
-    if existing is not None:
-        return existing[1], True
-    if len(pending(root, target.device_id)) >= max_rows:
-        raise MeshRefusal(
-            "queue_full",
-            f"{max_rows} messages are already waiting for {target.device_name} "
-            "(MAX_INBOX_ROWS, the receiver's own spool cap)",
-        )
+    moment = time.time() if now is None else float(now)
     entry: dict[str, Any] = {
         "message_id": message_id,
         "session_id": session_id,
@@ -356,43 +787,85 @@ def enqueue(
         "text": text,
         "text_sha256": _text_digest(text),
         "wake": bool(wake),
-        "sender": dict(sender or {}),
-        "queued_at": time.time() if now is None else float(now),
+        "sender": {k: v for k, v in dict(sender or {}).items() if k in _SENDER_FIELDS},
+        "queued_at": moment,
     }
-    entry["sender"] = {k: v for k, v in entry["sender"].items() if k in _SENDER_FIELDS}
     entry["binding"] = _binding(entry)
-    _ensure_queue_dir(root)
-    directory = peer_queue_dir(target.device_id, root)
-    store._write_private_json_durable(  # noqa: SLF001 — the package's durable writer
-        directory / f"{store.safe_component(message_id)}.json", entry
-    )
+    qfd = _open_queue(root, create=True)
+    if qfd is None:  # pragma: no cover — create=True either opens or raises
+        raise MeshRefusal("queue_unsafe", "the send queue directory could not be opened")
+    try:
+        dfd = _open_device(qfd, target.device_id, create=True)
+        if dfd is None:  # pragma: no cover — as above
+            raise MeshRefusal("queue_unsafe", "the device's queue directory could not be opened")
+        try:
+            with _DeviceLock(dfd):
+                existing = _find_identical_in(
+                    dfd, session_id=session_id, text=text, sender=sender, now=time.time()
+                )
+                if existing is not None:
+                    return existing[1], True
+                if len(_slots(dfd)) >= max_rows:
+                    raise MeshRefusal(
+                        "queue_full",
+                        f"{max_rows} messages are already waiting for {target.device_name} "
+                        "(MAX_INBOX_ROWS, the receiver's own spool cap)",
+                    )
+                _write_file(dfd, f"{message_id}.json", _encode(entry))
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(qfd)
     return entry, False
-
-
-def drop(path: Path) -> None:
-    path.unlink(missing_ok=True)
 
 
 def drop_message(root: Path | None, device_id: str, message_id: str) -> None:
     """Drop one queued id (a CLI retry that reused it was just delivered)."""
     try:
-        drop(peer_queue_dir(device_id, root) / f"{store.safe_component(message_id)}.json")
+        qfd = _open_queue(root, create=False)
     except MeshRefusal:
-        pass
+        return
+    if qfd is None:
+        return
+    try:
+        try:
+            dfd = _open_device(qfd, device_id, create=False)
+        except MeshRefusal:
+            return
+        if dfd is None:
+            return
+        try:
+            _unlink_record(dfd, f"{message_id}.json")
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(qfd)
 
 
 def write_flusher_marker(root: Path | None, instance_id: str) -> None:
-    _ensure_queue_dir(root)
-    store._write_private_json(  # noqa: SLF001 — one 0600 staged write
-        queue_dir(root) / FLUSHER_MARKER, {"instance_id": instance_id, "at": time.time()}
-    )
+    """Name the relay instance whose flusher reads this queue (via the queue fd)."""
+    qfd = _open_queue(root, create=True)
+    if qfd is None:  # pragma: no cover — create=True either opens or raises
+        raise MeshRefusal("queue_unsafe", "the send queue directory could not be opened")
+    try:
+        payload = {"instance_id": instance_id, "at": time.time()}
+        _write_file(qfd, FLUSHER_MARKER, json.dumps(payload).encode("utf-8"))
+    finally:
+        os.close(qfd)
 
 
 def flusher_live(root: Path | None) -> bool:
     """Whether THIS device's live relay runs a flusher (the version-skew guard)."""
+    qfd = _open_queue(root, create=False)
+    if qfd is None:
+        return False
     try:
-        marker = json.loads((queue_dir(root) / FLUSHER_MARKER).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = _read_regular(qfd, FLUSHER_MARKER, _MARKER_MAX_BYTES)
+    finally:
+        os.close(qfd)
+    try:
+        marker = json.loads((raw or b"").decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
         return False
     relay = store.find_own_relay(root)
     return (
@@ -421,6 +894,20 @@ def notice_text(entry: dict[str, Any], why: str) -> str:
         f"{entry.get('device_name') or entry.get('device_id')} (id {entry.get('message_id')}) "
         f"was NOT delivered and has been dropped: {why}. Send it again if it still matters."
     )
+
+
+#: How much of a PEER-WRITTEN refusal sentence a sender notice quotes (review S4):
+#: enough for the owner's reason, short enough that a peer cannot fill the
+#: sender's transcript, and quoted so it cannot pass for this device's words.
+PEER_REASON_MAX_CHARS = 200
+
+
+def peer_said(device: str, sentence: str) -> str:
+    """``<device> said: "…"`` — a peer's own words, sanitised, bounded and attributed."""
+    from local_operator.ansi import sanitize_prompt_line
+
+    quoted = sanitize_prompt_line(str(sentence or ""), limit=PEER_REASON_MAX_CHARS)
+    return f'{device} said: "{quoted}"'
 
 
 def notify_sender(entry: dict[str, Any], why: str) -> str:
@@ -472,13 +959,17 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
     """ONE replay of one queued message: ``(verdict, why)``.
 
     ``delivered`` (drop), ``silent`` (keep, back off) or ``refused`` (drop and
-    tell the sender why).
+    tell the sender why). Silence or an answer is :func:`classify_refusal`'s
+    call, the same one the CLI makes before queueing: a peer that did not reply
+    on a live link stays queued (review B1); an owner that said no is final
+    (review S1) and its words reach the sender quoted and bounded (S4).
     """
     import asyncio
 
     from local_operator.network import cli
 
     device_id = str(entry.get("device_id") or "")
+    device = str(entry.get("device_name") or device_id)
     try:
         result = asyncio.run(
             asyncio.wait_for(
@@ -489,80 +980,141 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
     except TimeoutError:
         return "silent", "the delivery attempt timed out"
     except MeshRefusal as refusal:
-        if refusal.code in _SILENT_CODES:
+        if classify_refusal(refusal.code) != "answered":
             return "silent", refusal.sentence
-        if (
-            refusal.code == "session.peer_refused" and server._link_for(device_id) is None
-        ):  # noqa: SLF001
-            # The local relay folds "no link, so it was not asked" into the same
-            # projection code as a real refusal; with no link up, it was not asked.
-            return "silent", refusal.sentence
-        return "refused", f"{entry.get('device_name') or device_id} refused it: {refusal.sentence}"
+        return (
+            "refused",
+            f"{device} refused it ({refusal.code}): {peer_said(device, refusal.sentence)}",
+        )
     except Exception as exc:  # noqa: BLE001 — an unexpected fault retries until expiry
         logger.warning("mesh send queue: attempt failed", exc_info=True)
         return "silent", f"{type(exc).__name__}: {exc}"
     if result is None:
         return "refused", (
-            f"{entry.get('device_name') or device_id}'s build has no mesh mailbox, so a queued "
-            "message cannot be delivered there"
+            f"{device}'s build has no mesh mailbox, so a queued message cannot be "
+            "delivered there"
         )
     payload, _lines = result
     if payload.get("outcome") in ("delivered", "duplicate"):
         return "delivered", str(payload.get("outcome"))
-    return "refused", json.dumps(payload, sort_keys=True)[:300]
+    return "refused", f"{device} did not take it: outcome {str(payload.get('outcome'))[:40]!r}"
+
+
+def _prepare(
+    root: Path, dir_fd: int, device_id: str, slot: _Slot, moment: float
+) -> tuple[dict[str, Any] | None, str]:
+    """Read and judge ONE record: ``(entry, "")`` to attempt, else ``(entry|None, why)``.
+
+    Everything that can be wrong with THIS record is decided here, so the caller
+    can drop exactly it and carry on (review S3). ``why`` starting ``"expired:"``
+    tells the sender; any other drop is unsent and untold (its sender field is one
+    of the things that cannot be trusted).
+    """
+    entry = _read_entry(dir_fd, slot.name)
+    if entry is None:
+        return None, "its body could not be read"
+    broken = verify_entry(peer_queue_dir(device_id, root) / slot.name, entry, header=slot)
+    if broken:
+        return None, broken
+    if moment >= expires_at(entry):
+        hours = _bounds()[2] / 3600.0
+        return entry, (
+            f"expired:{entry.get('device_name') or device_id} did not answer within "
+            f"{hours:.0f} h (ROW_TTL_S, the mesh's staleness fence), so it expired"
+        )
+    return entry, ""
 
 
 def flush_device(
-    server: RelayServer, device_id: str, *, now: float | None = None
+    server: RelayServer,
+    device_id: str,
+    *,
+    now: float | None = None,
+    stop: threading.Event | None = None,
 ) -> tuple[int, bool]:
     """Replay every pending message for one device, oldest first.
 
     Returns ``(dropped, still_silent)``. Stops at the FIRST silent attempt: a
     peer that did not answer one message will not answer the next one either, and
-    hammering an overloaded device is what made it overloaded.
+    hammering an overloaded device is what made it overloaded. Stops, too, when
+    ``stop`` is set between records (the relay is shutting down).
+
+    Every read and drop goes through the ONE device directory fd opened here, so
+    a directory swapped at the path mid-pass cannot redirect a drop (review S2).
     """
     root = Path(server.root)
     dropped = 0
-    for path, entry in pending(root, device_id):
-        moment = time.time() if now is None else now
-        broken = verify_entry(path, entry)
-        if broken:
-            # Not told to the "sender": the sender is one of the fields that
-            # cannot be trusted any more. Dropped unsent, and logged.
-            drop(path)
-            dropped += 1
-            logger.warning("mesh send queue: dropped %s unsent: %s", path.name, broken)
-            continue
-        if moment >= expires_at(entry):
-            drop(path)
-            dropped += 1
-            hours = _bounds()[2] / 3600.0
-            notify_sender(
-                entry,
-                f"{entry.get('device_name') or device_id} did not answer within {hours:.0f} h "
-                "(ROW_TTL_S, the mesh's staleness fence), so it expired",
-            )
-            continue
-        target, why = send_authority(root, device_id)
-        if target is None:
-            # SECURITY: re-checked before EVERY attempt, so a member removed or
-            # narrowed while the message waited is sent nothing.
-            drop(path)
-            dropped += 1
-            notify_sender(entry, f"it may no longer be sent there: {why}")
-            continue
-        verdict, why = _attempt(server, entry)
-        if verdict == "silent":
-            logger.info("mesh send queue: %s still silent (%s)", device_id, why)
-            return dropped, True
-        drop(path)
-        dropped += 1
-        logger.info(
-            "mesh send queue: %s for %s %s (%s)", entry.get("message_id"), device_id, verdict, why
-        )
-        if verdict == "refused":
-            notify_sender(entry, why)
+    qfd = _open_queue(root, create=False)
+    if qfd is None:
+        return 0, False
+    try:
+        try:
+            dfd = _open_device(qfd, device_id, create=False)
+        except MeshRefusal:
+            return 0, False
+        if dfd is None:
+            return 0, False
+        try:
+            for slot in _slots(dfd):
+                if stop is not None and stop.is_set():
+                    return dropped, False
+                moment = time.time() if now is None else now
+                try:
+                    entry, why = _prepare(root, dfd, device_id, slot, moment)
+                except Exception as exc:  # noqa: BLE001 — one bad record, not the queue
+                    entry, why = None, f"it could not be judged ({type(exc).__name__})"
+                if why:
+                    _unlink_record(dfd, slot.name)
+                    dropped += 1
+                    if entry is not None and why.startswith("expired:"):
+                        notify_sender(entry, why.removeprefix("expired:"))
+                    else:
+                        logger.warning("mesh send queue: dropped %s unsent: %s", slot.name, why)
+                    continue
+                assert entry is not None
+                try:
+                    target, why = send_authority(root, device_id)
+                except Exception:  # noqa: BLE001 — our records unreadable: retry, never drop
+                    logger.warning("mesh send queue: authority check failed", exc_info=True)
+                    return dropped, True
+                if target is None:
+                    # SECURITY: re-checked before EVERY attempt, so a member removed or
+                    # narrowed while the message waited is sent nothing.
+                    _unlink_record(dfd, slot.name)
+                    dropped += 1
+                    notify_sender(entry, f"it may no longer be sent there: {why}")
+                    continue
+                verdict, why = _attempt(server, entry)
+                if verdict == "silent":
+                    logger.info("mesh send queue: %s still silent (%s)", device_id, why)
+                    return dropped, True
+                _unlink_record(dfd, slot.name)
+                dropped += 1
+                logger.info(
+                    "mesh send queue: %s for %s %s (%s)",
+                    entry.get("message_id"),
+                    device_id,
+                    verdict,
+                    why,
+                )
+                if verdict == "refused":
+                    notify_sender(entry, why)
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(qfd)
     return dropped, False
+
+
+def queued_devices(root: Path | None) -> list[str]:
+    """Devices with at least one queued record — directory names only (review m3)."""
+    qfd = _open_queue(root, create=False)
+    if qfd is None:
+        return []
+    try:
+        return _device_names(qfd)
+    finally:
+        os.close(qfd)
 
 
 class _Flusher(threading.Thread):
@@ -592,7 +1144,7 @@ class _Flusher(threading.Thread):
 
         with self._lock:
             moment = time.time() if now is None else now
-            devices = sorted({str(e.get("device_id") or "") for _p, e in pending(self.server.root)})
+            devices = queued_devices(self.server.root)
             # A schedule for a device with nothing queued (a link-up for a peer we
             # owe nothing) would hold the sleep at zero: forget it.
             for stale in set(self._due) - set(devices):
@@ -601,8 +1153,6 @@ class _Flusher(threading.Thread):
             for device_id in devices:
                 if self._stop_event.is_set():
                     return
-                if not device_id:
-                    continue
                 due = self._due.get(device_id)
                 if due is None:
                     # First sight: the CLI's own attempt was the first failure.
@@ -611,7 +1161,13 @@ class _Flusher(threading.Thread):
                     self._due[device_id] = due
                 if not force and due > moment:
                     continue
-                _dropped, silent = flush_device(self.server, device_id, now=now)
+                try:
+                    _dropped, silent = flush_device(
+                        self.server, device_id, now=now, stop=self._stop_event
+                    )
+                except Exception:  # noqa: BLE001 — one device must not stop the others (S3)
+                    logger.warning("mesh send queue: flushing %s failed", device_id, exc_info=True)
+                    silent = True
                 if silent:
                     attempt = self._attempts.get(device_id, 0)
                     self._attempts[device_id] = attempt + 1
@@ -662,7 +1218,17 @@ def _start(server: RelayServer) -> _Flusher | None:
     # The marker AFTER the worker exists: a CLI that reads it may queue, and
     # the queue must have a reader by then.
     flusher.start()
-    write_flusher_marker(server.root, str(server.instance_id))
+    try:
+        write_flusher_marker(server.root, str(server.instance_id))
+    except (MeshRefusal, OSError):
+        # No marker, no queueing: the CLI reads the marker before it promises a
+        # delivery, so an unsafe queue directory (a planted symlink) disables
+        # the queue on this device instead of being written through.
+        logger.warning("mesh send queue: disabled; its directory is unsafe", exc_info=True)
+        with _FLUSHERS_LOCK:
+            _FLUSHERS.pop(id(server), None)
+        flusher.stop()
+        return None
     return flusher
 
 

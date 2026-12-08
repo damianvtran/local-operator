@@ -1272,10 +1272,17 @@ class RemoteOwner:
                 "relay: `/network doctor` diagnoses it.",
             )
         if not detail.get("engaged"):
-            raise ProjectionRefusal(
-                CODE_PEER_REFUSED,
-                str(detail.get("detail") or detail.get("message") or "the peer refused"),
-            )
+            sentence = str(detail.get("detail") or detail.get("message") or "the peer refused")
+            if detail.get("code") == "peer_unreachable":
+                # NO ANSWER IS NOT A REFUSAL. The relay's hop says ``peer_unreachable``
+                # both when it had no link ("so it was not asked") and when the
+                # request went out on a live link and nothing came back ("stopped
+                # answering before it replied"). Folding that into
+                # ``session.peer_refused`` made an overloaded peer read as one that
+                # said no, and the mesh send queue dropped a message it should have
+                # kept (PR #4956 review B1).
+                raise ProjectionRefusal(CODE_PEER_UNREACHABLE, sentence)
+            raise ProjectionRefusal(CODE_PEER_REFUSED, sentence)
 
     def make_client(self, on_projection: Any, on_disconnected: Any, **kwargs: Any) -> Any:
         return RemoteSessionClient(on_projection, on_disconnected, facts=self._facts, **kwargs)
@@ -1845,6 +1852,13 @@ def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | N
     if reply is None:
         return None
     if reply.get("op") == "error":
-        return {"refused": True, "detail": str(reply.get("message") or "the relay refused")}
+        # The CODE rides along (additive: readers that only branch on ``refused``
+        # are unchanged), so a caller can still tell the relay's "the peer did not
+        # answer" from the peer's own refusal — see ``engage``.
+        return {
+            "refused": True,
+            "detail": str(reply.get("message") or "the relay refused"),
+            "code": str(reply.get("code") or ""),
+        }
     detail = reply.get("detail")
     return detail if isinstance(detail, dict) else {"value": detail}

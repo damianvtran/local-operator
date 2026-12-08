@@ -18035,6 +18035,10 @@ async def _execute_send_peer(
     # held for later must not resolve to a different conversation once the peer
     # answers, and a steer is about the turn running now. ``target`` and
     # ``session`` are merged into ``address`` above, so the decision is made here.
+    # ``session`` must also BE an exact id (the 12-hex contract): a name passed
+    # there is sent live as before, just never held for later (review M1).
+    from local_operator.projects import is_session_id
+
     argv = _mesh_send_argv(
         peer,
         address,
@@ -18042,7 +18046,7 @@ async def _execute_send_peer(
         mailbox=True,
         wake=bool(params.wake),
         now=bool(params.now),
-        queue=bool(session) and not params.now,
+        queue=bool(session) and is_session_id(session) and not params.now,
     )
     try:
         code, payload, stderr = await _mesh_cli_json(argv, timeout, context)
