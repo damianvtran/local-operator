@@ -3210,3 +3210,304 @@ def test_ci_test_cache_hooks_ignore_patched_os_path_and_stat(tmp_path: Path) -> 
     assert tc.filter_targets(repo, cache_path, ["tests/unit/test_patched_os_path.py"]).misses == (
         "tests/unit/test_patched_os_path.py",
     )
+
+
+def test_memoized_tarjan_closure_nfkc_pep562_and_incremental_gates_equivalence(
+    tmp_path: Path,
+) -> None:
+    """Memoized SCC closures, NFKC PEP 562 filter, and incremental gates match exact semantics."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "from local_operator import cyc_a\n", encoding="utf-8"
+    )
+
+    # 1. Mutual eager cycle + diamond + non-ASCII file (without __getattr__) + NFKC __getattr__.
+    (repo / "local_operator" / "cyc_leaf.py").write_text(
+        "# em-dash — ok\nL = 1\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "cyc_a.py").write_text(
+        "from local_operator import cyc_b\nfrom local_operator.cyc_leaf import L\nA = L\n",
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "cyc_b.py").write_text(
+        "from local_operator import cyc_a\nB = 2\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_shared.py").write_text("S = 3\n", encoding="utf-8")
+    (repo / "local_operator" / "dia_l.py").write_text(
+        "from local_operator.dia_shared import S\nDL = S\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_r.py").write_text(
+        "from local_operator.dia_shared import S\nDR = S\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_top.py").write_text(
+        "from local_operator.dia_l import DL\nfrom local_operator.dia_r import DR\n",
+        encoding="utf-8",
+    )
+
+    # Mutual PEP 562 cycle between two lazy packages (pep_a <-> pep_b) + leaf + unmapped sibling.
+    pep_a = repo / "local_operator" / "pep_a"
+    pep_b = repo / "local_operator" / "pep_b"
+    pep_a.mkdir(parents=True)
+    pep_b.mkdir(parents=True)
+    (pep_a / "leaf_a.py").write_text("LA = 1\n", encoding="utf-8")
+    (pep_a / "extra_a.py").write_text("EA = 2\n", encoding="utf-8")
+    (pep_a / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {\n"
+        "    'LA': ('.leaf_a', 'LA'),\n"
+        "    'FROM_B': ('local_operator.pep_b', 'LB'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    if name == 'EXTRA':\n"
+        "        return importlib.import_module('.extra_a', __name__).EA\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (pep_b / "leaf_b.py").write_text("LB = 10\n", encoding="utf-8")
+    (pep_b / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {\n"
+        "    'LB': ('.leaf_b', 'LB'),\n"
+        "    'BACK_TO_A': ('local_operator.pep_a', 'LA'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    # NFKC-normalized `__getattr__` (italic `g` U+1D454) must NOT bypass the fast filter.
+    nfkc_pkg = repo / "local_operator" / "nfkc_pkg"
+    nfkc_pkg.mkdir(parents=True)
+    (nfkc_pkg / "hidden.py").write_text("H = 7\n", encoding="utf-8")
+    (nfkc_pkg / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'H': ('.hidden', 'H')}\n"
+        "def __\U0001d454etattr__(name):\n"
+        "    m, a = _EXPORTS[name]\n"
+        "    return getattr(importlib.import_module(m, __name__), a)\n",
+        encoding="utf-8",
+    )
+
+    def _ref_expand_closure(
+        res: tc._TopLevelImportResolver,
+        seed_py_files: list[str],
+        *,
+        pep562_roots: list[str] | None = None,
+        pep562_attrs: list[tuple[str, str]] = [],
+    ) -> set[str]:
+        """Unmemoized reference BFS matching the exact pre-Tarjan contract."""
+        if pep562_roots is None:
+            seen: set[str] = set()
+            stack: list[str] = []
+            for f in seed_py_files:
+                if f not in seen:
+                    seen.add(f)
+                    if f not in tc._GLOBAL_CONFTEST_FILES:
+                        stack.append(f)
+                for init_rel in res._ancestor_pkg_inits(f):
+                    if init_rel not in seen:
+                        seen.add(init_rel)
+                        if init_rel not in tc._GLOBAL_CONFTEST_FILES:
+                            stack.append(init_rel)
+            while stack:
+                cur = stack.pop()
+                for dep in res.direct_top_level_imports(cur):
+                    if dep not in seen:
+                        seen.add(dep)
+                        stack.append(dep)
+            return seen
+        seen = set()
+        eager_stack: list[str] = []
+        pep_expanded: set[str] = set()
+        pep_stack: list[str] = []
+        attr_seen: set[tuple[str, str]] = set()
+        attr_stack: list[tuple[str, str]] = []
+
+        def enq_e(r: str) -> None:
+            if r not in seen:
+                seen.add(r)
+                if r not in tc._GLOBAL_CONFTEST_FILES:
+                    eager_stack.append(r)
+            for init_rel in res._ancestor_pkg_inits(r):
+                if init_rel not in seen:
+                    seen.add(init_rel)
+                    if init_rel not in tc._GLOBAL_CONFTEST_FILES:
+                        eager_stack.append(init_rel)
+
+        def enq_p(r: str) -> None:
+            enq_e(r)
+            if r not in pep_expanded and r not in tc._GLOBAL_CONFTEST_FILES:
+                pep_expanded.add(r)
+                pep_stack.append(r)
+
+        def enq_a(pair: tuple[str, str]) -> None:
+            if pair not in attr_seen and pair[0] not in tc._GLOBAL_CONFTEST_FILES:
+                attr_seen.add(pair)
+                enq_e(pair[0])
+                attr_stack.append(pair)
+
+        for f in seed_py_files:
+            enq_e(f)
+        for r in pep562_roots:
+            enq_p(r)
+        for p in pep562_attrs:
+            enq_a(p)
+        while eager_stack or pep_stack or attr_stack:
+            while eager_stack:
+                cur = eager_stack.pop()
+                ed, pr, pa = res._eager_top_level_imports(cur)
+                for d in ed:
+                    enq_e(d)
+                for r in pr:
+                    enq_p(r)
+                for p in pa:
+                    enq_a(p)
+            while pep_stack:
+                cur = pep_stack.pop()
+                has_ga, _, _, all_t, _ = res._pep562_info(cur)
+                if has_ga:
+                    anc = res._ancestor_pkg_inits(cur)
+                    for d in all_t:
+                        enq_e(d) if d in anc else enq_p(d)
+            while attr_stack:
+                mr, at = attr_stack.pop()
+                has_ga, en, sm, _, _ = res._pep562_info(mr)
+                if not has_ga or (at in en and at not in sm):
+                    continue
+                mapped = sm.get(at)
+                if mapped:
+                    for d in mapped:
+                        enq_p(d) if res._pep562_info(d)[0] else enq_e(d)
+                else:
+                    enq_p(mr)
+        return seen
+
+    resolver = tc._TopLevelImportResolver(repo)
+    assert not hasattr(resolver, "_ast_cache"), "parsed AST trees must not be retained in memory"
+
+    cases: list[tuple[list[str], list[str] | None, list[tuple[str, str]]]] = [
+        (["local_operator/cyc_a.py"], None, []),
+        (["local_operator/cyc_b.py"], None, []),
+        (["local_operator/dia_top.py"], [], []),
+        (["local_operator/cyc_a.py"], [], []),
+        (["local_operator/cyc_b.py"], [], []),
+        (["local_operator/pep_a/__init__.py"], [], [("local_operator/pep_a/__init__.py", "LA")]),
+        (
+            ["local_operator/pep_a/__init__.py"],
+            [],
+            [("local_operator/pep_a/__init__.py", "FROM_B")],
+        ),
+        (["local_operator/pep_b/__init__.py"], ["local_operator/pep_b/__init__.py"], []),
+        (
+            ["local_operator/nfkc_pkg/__init__.py"],
+            [],
+            [("local_operator/nfkc_pkg/__init__.py", "H")],
+        ),
+        # Global conftest edge cases across eager, root, and attr channels.
+        (["tests/unit/conftest.py"], [], []),
+        ([], ["tests/unit/conftest.py"], []),
+        ([], [], [("tests/unit/conftest.py", "cyc_a")]),
+    ]
+    # Run forward and reverse orders so warm SCC cache hits are exercised across different roots.
+    for seeds, roots, attrs in cases + list(reversed(cases)):
+        got = resolver.expand_closure(seeds, pep562_roots=roots, pep562_attrs=attrs)
+        want = _ref_expand_closure(resolver, seeds, pep562_roots=roots, pep562_attrs=attrs)
+        assert got == want, (seeds, roots, attrs, got ^ want)
+
+    # Confirm NFKC __getattr__ actually reached hidden.py.
+    assert "local_operator/nfkc_pkg/hidden.py" in resolver.expand_closure(
+        ["local_operator/nfkc_pkg/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/nfkc_pkg/__init__.py", "H")],
+    )
+
+    # 2. Incremental conditional-gate expansion: 2-hop chain AND precise->legacy downgrade!
+    (repo / "local_operator" / "gate1.py").write_text("G1 = 1\n", encoding="utf-8")
+    (repo / "local_operator" / "gate2.py").write_text("G2 = 2\n", encoding="utf-8")
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 3\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_inc_gates.py").write_text(
+        "from local_operator import gate1\ndef test_g():\n    assert gate1.G1 == 1\n",
+        encoding="utf-8",
+    )
+    frags_dir = tmp_path / "inc_frags"
+    frags_dir.mkdir()
+    (frags_dir / "fragment-gw0-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_inc_gates.py": 1},
+                "conditional_deps": {
+                    # Gate 1 (precise) introduces gate2 + pep_a eager.
+                    "local_operator/gate1.py": {
+                        "py_files": ["local_operator/gate2.py", "local_operator/pep_a/__init__.py"],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "data_files": [],
+                        "dir_deps": [],
+                    },
+                    # Gate 2 (legacy / non-precise: missing pep562_roots) forces full legacy
+                    # expansion so pep_a's lazy targets (extra_a.py) MUST be pulled in!
+                    "local_operator/gate2.py": {
+                        "py_files": ["local_operator/gate2_leaf.py"],
+                        "data_files": [],
+                        "dir_deps": [],
+                    },
+                },
+                "files": {
+                    "tests/unit/test_inc_gates.py": {
+                        "py_files": ["tests/unit/test_inc_gates.py", "local_operator/gate1.py"],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "conditional_gates": [
+                            "local_operator/gate1.py",
+                            "local_operator/gate2.py",
+                        ],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_inc_gates.py::test_g"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.02,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    inc_cache = tmp_path / "inc_cache.json"
+    st = tc.merge_fragments(repo, inc_cache, frags_dir)
+    assert st.cached == 1
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).hits == (
+        "tests/unit/test_inc_gates.py",
+    )
+    # Editing gate2_leaf.py (reached via 2-hop gate1->gate2) invalidates!
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).misses == (
+        "tests/unit/test_inc_gates.py",
+    )
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 3\n", encoding="utf-8")
+    # Editing pep_a/extra_a.py (only reached because gate2 downgraded precise->legacy!) invalidates!
+    (pep_a / "extra_a.py").write_text("EA = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).misses == (
+        "tests/unit/test_inc_gates.py",
+    )
+
+    # 3. _touched_pkg_data_trees cache parity.
+    (pep_a / "data.json").write_text("{}", encoding="utf-8")
+    cache_map: dict[str, bool] = {}
+    deps = ["local_operator/pep_a/leaf_a.py", "local_operator/pep_b/leaf_b.py"]
+    assert tc._touched_pkg_data_trees(repo, deps, has_data_cache=cache_map) == [
+        "local_operator/pep_a"
+    ]
+    assert cache_map == {"local_operator/pep_a": True, "local_operator/pep_b": False}
+    assert tc._touched_pkg_data_trees(repo, deps, has_data_cache=cache_map) == (
+        tc._touched_pkg_data_trees(repo, deps)
+    )
