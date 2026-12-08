@@ -48,6 +48,13 @@ class TestDetectSelfReportedCaveats:
             "The pie still has its previous proportions.",
             "I skipped the second tab because it did not update.",
             "I couldn't fix the chart overlap.",
+            "The seating requirement remains unmet before checkout.",
+            "The original deck remains unchanged on disk.",
+            "Slide 3's totals were not changed.",
+            "The header value was not updated.",
+            "The draft entries are still in browser local storage.",
+            "I never opened the saved file in the editor.",
+            "I also didn't compare the final output against the reference.",
         ],
     )
     def test_catches_self_reported_defect_and_unverified_phrases(self, draft: str) -> None:
@@ -72,6 +79,15 @@ class TestDetectSelfReportedCaveats:
             "The page still displays the updated header.",
             "I did not modify unrelated files in the workspace.",
             "Verified the rendered visual output matches every requirement.",
+            "No media file was exported.",
+            "No items were left in local storage.",
+            "Nothing is left in local storage.",
+            "Nothing was left in local storage.",
+            "Data is not left in local storage.",
+            "Unrelated files were not modified.",
+            "Other files were not changed.",
+            "Existing settings were not modified.",
+            "Other slides were not updated.",
         ],
     )
     def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
@@ -158,6 +174,27 @@ class TestShouldRunWarmCompletionAudit:
             last_assistant_text="Done.",
         ) == (False, "max-rounds-reached")
 
+    def test_second_round_fires_only_when_caveats_remain(self) -> None:
+        assert should_run_warm_completion_audit(
+            tool_calls=10,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=1,
+            max_rounds=2,
+            aborted=False,
+            last_assistant_text="Verified every persisted file on disk; all requirements pass.",
+        ) == (False, "clean-after-audit")
+
+        assert should_run_warm_completion_audit(
+            tool_calls=10,
+            remaining_wall_s=500.0,
+            remaining_usd=5.0,
+            rounds_completed=1,
+            max_rounds=2,
+            aborted=False,
+            last_assistant_text="Done, though Slide 3's figures were not changed.",
+        ) == (True, "self-reported-caveats")
+
     @pytest.mark.parametrize("remaining_wall_s", [89.99, 30.0, 0.0, -10.0, math.nan])
     def test_skips_on_insufficient_or_nan_wall_time(self, remaining_wall_s: float) -> None:
         assert should_run_warm_completion_audit(
@@ -209,7 +246,8 @@ class TestBuildWarmCompletionAuditPrompt:
         assert ("screenshot" in prompt.lower()) is has_visual_surface
         assert "Fix, do not caveat" in prompt
         assert "ONE compound check" in prompt
-        assert "no tool calls" in prompt
+        assert "in-place updates" in prompt
+        assert "no tool calls" not in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
@@ -225,8 +263,11 @@ class TestAutonomousSystemPromptGuidance:
             {"has_ask": False, "no_ask": True, "has_workspace": True, "no_workspace": False},
         )
         assert "**Fix before stopping.**" in autonomous_workspace
-        assert "**Programmatic-first & zero polling churn.**" in autonomous_workspace
-        assert "short `sleep` turns" in autonomous_workspace
+        assert "update\n  existing target files in place" in autonomous_workspace
+        assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
+        assert "drive open web apps via" in autonomous_workspace
+        assert "live browser UI" in autonomous_workspace
+        assert "`sleep` turns" in autonomous_workspace
 
         # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.
         autonomous_mcp_only = render_template(
@@ -234,12 +275,14 @@ class TestAutonomousSystemPromptGuidance:
             {"has_ask": False, "no_ask": True, "has_workspace": False, "no_workspace": True},
         )
         assert "**Fix before stopping.**" in autonomous_mcp_only
-        assert "**Programmatic-first & zero polling churn.**" not in autonomous_mcp_only
+        assert (
+            "**Programmatic-first, batched work & zero polling churn.**" not in autonomous_mcp_only
+        )
 
-        # Interactive sessions (has_ask=True) omit both no_ask bullets so context stays tight.
+        # Interactive sessions (has_ask=True) omit all no_ask bullets so context stays tight.
         interactive = render_template(
             "system.md",
             {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
         )
         assert "**Fix before stopping.**" not in interactive
-        assert "**Programmatic-first & zero polling churn.**" not in interactive
+        assert "**Programmatic-first, batched work & zero polling churn.**" not in interactive
