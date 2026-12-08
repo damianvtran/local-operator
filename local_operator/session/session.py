@@ -19188,10 +19188,7 @@ class Session:
             return True
         stream_fn = getattr(self, "_stream_fn", None)
         stream_budgets = getattr(stream_fn, "_scoped_request_budgets", None)
-        return (
-            isinstance(stream_budgets, (list, tuple, set, frozenset))
-            and len(stream_budgets) > 0
-        )
+        return isinstance(stream_budgets, (list, tuple, set, frozenset)) and len(stream_budgets) > 0
 
     def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
         """Install an opt-in scoped request budget on this session's stream.
