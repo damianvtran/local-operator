@@ -369,19 +369,36 @@ def build_warm_completion_audit_prompt(
             "Your draft appears to leave unresolved defect(s)/unverified item(s) — "
             "resolve every fixable in-scope gap before concluding."
         )
-    lines.extend(
-        [
-            (
-                "1. Verify persisted deliverables first: run ONE compound check of actual saved "
-                "outputs (exact requested paths/in-place updates, formats/values/errors, live "
-                f"app/browser state{visual_clause}) against EVERY requirement."
-            ),
-            (
-                "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
-                "graphic/chart/formula/field, unpersisted state, visual artifact, or wrong "
-                "filename now and re-verify instead of caveating it."
-            ),
-            ("3. Conclude concisely once your check confirms every requirement passes."),
-        ]
-    )
+        lines.extend(
+            [
+                (
+                    "1. Verify persisted deliverables first: run ONE compound check of actual "
+                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
+                    f"live app/browser state{visual_clause}) against EVERY requirement."
+                ),
+                (
+                    "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
+                    "graphic/chart/formula/field, unpersisted state, visual artifact, or wrong "
+                    "filename now and re-verify instead of caveating it."
+                ),
+                ("3. Conclude concisely once your check confirms every requirement passes."),
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                (
+                    "1. Fast exit if already verified: if you ALREADY ran a direct check of the "
+                    "final saved deliverables after your last edit/action and every requirement "
+                    "passed, reply concisely now with no tool calls."
+                ),
+                (
+                    "2. Otherwise verify & fix now: run ONE compound check of actual saved "
+                    "outputs (exact requested paths/in-place updates, formats/values/errors, live "
+                    f"app/browser state{visual_clause}) against EVERY requirement; fix any unmet "
+                    "item, partial update, stale artifact, or wrong filename and re-verify "
+                    "instead of caveating it."
+                ),
+            ]
+        )
     return "\n".join(lines)

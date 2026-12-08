@@ -1366,3 +1366,137 @@ def normalize_tool_text(
         except UnicodeEncodeError:
             return text
     return current
+
+
+#: Minimum total lines required before repeated multi-line MCP snapshot text is
+#: eligible for line-diff elision against prior in-context snapshots.
+SNAPSHOT_DIFF_MIN_LINES = 20
+
+#: Minimum character length required before snapshot line-diff elision applies.
+SNAPSHOT_DIFF_MIN_CHARS = 1_500
+
+#: Minimum fraction of non-empty body lines that must match prior in-context
+#: snapshots before unchanged lines are collapsed.
+SNAPSHOT_DIFF_MIN_OVERLAP_RATIO = 0.50
+
+#: Minimum character savings required to emit a line-diffed snapshot instead of
+#: the full text, avoiding noisy markers for negligible savings.
+SNAPSHOT_DIFF_MIN_SAVED_CHARS = 800
+
+_SNAPSHOT_EXCLUDED_PREFIXES: tuple[str, ...] = (
+    "{",
+    "[",
+    "<?xml",
+    "<!doctype",
+    "<html",
+    "```",
+    "--- ",
+    "diff --git",
+)
+
+
+def is_eligible_snapshot_text(text: str) -> bool:
+    """Whether ``text`` is a large, non-JSON multi-line snapshot safe to line-diff.
+
+    Deliberately excludes JSON objects/arrays, XML/HTML documents, fenced code
+    blocks, and unified diffs so structural payloads are never corrupted.
+    """
+    if not text or len(text) < SNAPSHOT_DIFF_MIN_CHARS:
+        return False
+    stripped_head = text.lstrip()[:16].lower()
+    if any(stripped_head.startswith(prefix) for prefix in _SNAPSHOT_EXCLUDED_PREFIXES):
+        return False
+    lines = text.splitlines()
+    if len(lines) < SNAPSHOT_DIFF_MIN_LINES:
+        return False
+    non_empty_body = sum(1 for line in lines[1:] if line.strip())
+    return non_empty_body >= 10
+
+
+def snapshot_header_and_body_lines(text: str) -> tuple[str, tuple[str, ...]]:
+    """Return ``(first_line, non_empty_body_lines)`` for a multi-line snapshot."""
+    lines = text.splitlines()
+    if not lines:
+        return "", ()
+    return lines[0], tuple(line for line in lines[1:] if line.strip())
+
+
+def elide_unchanged_snapshot_lines(
+    text: str,
+    *,
+    previous_header: str | None,
+    previous_lines: frozenset[str],
+    last_snapshot_lines: frozenset[str] | None = None,
+    tool_name: str = "",
+) -> tuple[str, bool]:
+    """Collapse lines already shown in recent in-context snapshots of ``tool_name``.
+
+    Pure and deterministic given ``(text, previous_header, previous_lines)``.
+    Returns ``(output_text, changed)``:
+
+    * When ``previous_lines`` is empty or ``text`` is not an eligible multi-line
+      non-JSON snapshot, returns ``(text, False)``.
+    * When every non-empty body line already appeared in ``previous_lines`` and
+      the header matches ``previous_header``, emits a single compact receipt.
+    * When at least :data:`SNAPSHOT_DIFF_MIN_OVERLAP_RATIO` of non-empty body
+      lines match ``previous_lines`` and elision saves at least
+      :data:`SNAPSHOT_DIFF_MIN_SAVED_CHARS` characters, preserves the header line
+      and every new/changed line in order while collapsing runs of unchanged
+      lines into concise omission markers.
+    """
+    if not previous_lines or not is_eligible_snapshot_text(text):
+        return text, False
+    lines = text.splitlines()
+    header = lines[0]
+    body = lines[1:]
+    non_empty = [line for line in body if line.strip()]
+    if not non_empty:
+        return text, False
+    matched = sum(1 for line in non_empty if line in previous_lines)
+    if matched / len(non_empty) < SNAPSHOT_DIFF_MIN_OVERLAP_RATIO:
+        return text, False
+
+    label = f"{tool_name} " if tool_name else ""
+    exact_prev = last_snapshot_lines if last_snapshot_lines is not None else previous_lines
+    if (
+        previous_header is not None
+        and header == previous_header
+        and all(line in exact_prev for line in non_empty)
+    ):
+        receipt = (
+            f"[Unchanged snapshot: identical to previous {label}result in context "
+            f"({len(non_empty)} lines omitted)]"
+        )
+        if len(text) - len(receipt) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return receipt, True
+        return text, False
+
+    out_lines: list[str] = [header]
+    omitted_run = 0
+    for line in body:
+        if not line.strip():
+            if omitted_run == 0 and len(out_lines) > 1 and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if line in previous_lines:
+            omitted_run += 1
+            continue
+        if omitted_run > 0:
+            plural = "s" if omitted_run != 1 else ""
+            out_lines.append(
+                f"[... {omitted_run} unchanged line{plural} "
+                f"from previous {label}snapshot omitted ...]"
+            )
+            omitted_run = 0
+        out_lines.append(line)
+    if omitted_run > 0:
+        plural = "s" if omitted_run != 1 else ""
+        out_lines.append(
+            f"[... {omitted_run} unchanged line{plural} "
+            f"from previous {label}snapshot omitted ...]"
+        )
+
+    candidate = "\n".join(out_lines)
+    if len(text) - len(candidate) < SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+        return text, False
+    return candidate, True

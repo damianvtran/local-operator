@@ -1764,3 +1764,177 @@ class TestIncludeIntentToggle:
             deferred=False,
         )
         assert intent_is_injected(default_tool.parameters) is True
+
+
+class TestSnapshotDiffLedger:
+    """Line-diff deduplication for repeated multi-line MCP snapshot results."""
+
+    @staticmethod
+    def _make_snapshot(
+        header: str = "UI tree (active_window, nodes=60):",
+        *,
+        count: int = 45,
+        changed_rows: dict[int, str] | None = None,
+    ) -> str:
+        changed = changed_rows or {}
+        lines = [header]
+        for idx in range(count):
+            if idx in changed:
+                lines.append(changed[idx])
+            else:
+                lines.append(
+                    f'[push-button] "Control item {idx:02d} toolbar action" '
+                    f"@ ({100 + idx},60) [80x24]"
+                )
+        return "\n".join(lines)
+
+    def test_elides_identical_and_high_overlap_snapshots_and_resets_on_compaction(
+        self, tmp_path: Any
+    ) -> None:
+        from local_operator.mcp.manager import McpManager
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        snap1 = self._make_snapshot()
+        r1 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap1}], "is_error": False},
+            tool_call_id="c1",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r1.text == snap1
+
+        # Exact duplicate -> compact single-line receipt.
+        r2 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap1}], "is_error": False},
+            tool_call_id="c2",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r2.text.startswith("[Unchanged snapshot: identical to previous ui_tree result")
+        assert len(r2.text) < 120
+
+        # Small mutation (2 lines changed out of 45) -> header + 2 changed lines + omission markers.
+        snap3 = self._make_snapshot(
+            "UI tree (active_window, nodes=60, focused=1):",
+            changed_rows={
+                10: '[entry] "Email Address" value="alice@example.com" @ (300,200) [240x32]',
+                30: '[push-button] "Submit Order" enabled=true @ (400,500) [120x36]',
+            },
+        )
+        r3 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap3}], "is_error": False},
+            tool_call_id="c3",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r3.text.startswith("UI tree (active_window, nodes=60, focused=1):")
+        assert 'value="alice@example.com"' in r3.text
+        assert '"Submit Order"' in r3.text
+        assert "unchanged lines from previous ui_tree snapshot omitted" in r3.text
+        assert len(r3.text) < len(snap3) // 2
+
+        # McpManager.forget_seen_urls clears both seen_urls and snapshot_diffs on compaction.
+        manager = McpManager(str(tmp_path))
+        sess_ledger = manager._snapshot_diff_ledger("sess-1")
+        assert sess_ledger is not None
+        sess_ledger.record("mcp__ui_tree", "h", ["line-a"])
+        assert len(sess_ledger) == 1
+        manager.forget_seen_urls("sess-1")
+        fresh_ledger = manager._snapshot_diff_ledger("sess-1")
+        assert fresh_ledger is not None
+        assert len(fresh_ledger) == 0
+
+    def test_skips_json_xml_code_errors_search_and_normalization_off(self) -> None:
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        json_payload = (
+            "{\n" + ",\n".join(f'  "k{i}": "value-{i:04d}-padding"' for i in range(60)) + "\n}"
+        )
+        r_j1 = format_mcp_result(
+            {"content": [{"type": "text", "text": json_payload}], "is_error": False},
+            tool_name="mcp__svc_dump",
+            mcp_tool_name="dump",
+            snapshot_diffs=ledger,
+        )
+        r_j2 = format_mcp_result(
+            {"content": [{"type": "text", "text": json_payload}], "is_error": False},
+            tool_name="mcp__svc_dump",
+            mcp_tool_name="dump",
+            snapshot_diffs=ledger,
+        )
+        assert r_j2.text == r_j1.text
+        assert "Unchanged snapshot" not in r_j2.text
+
+        snap = self._make_snapshot()
+        # normalization="off" stays byte-identical.
+        r_off1 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            normalization="off",
+            snapshot_diffs=ledger,
+        )
+        r_off2 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            normalization="off",
+            snapshot_diffs=ledger,
+        )
+        assert r_off1.text == snap
+        assert r_off2.text == snap
+
+        # Errors are never recorded into the ledger.
+        format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": True},
+            tool_name="mcp__ui_err",
+            mcp_tool_name="ui_err",
+            snapshot_diffs=ledger,
+        )
+        r_after_err = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_err",
+            mcp_tool_name="ui_err",
+            snapshot_diffs=ledger,
+        )
+        assert r_after_err.text == snap
+
+    def test_alternating_two_views_never_falsely_claims_identical_to_previous(self) -> None:
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        view_a = self._make_snapshot("View A", count=40)
+        view_b = self._make_snapshot(
+            "View B",
+            count=40,
+            changed_rows={
+                i: f'[row] "View B unique line number {i:03d} content"' for i in range(40)
+            },
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__view",
+            mcp_tool_name="view",
+            snapshot_diffs=ledger,
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": view_b}], "is_error": False},
+            tool_name="mcp__view",
+            mcp_tool_name="view",
+            snapshot_diffs=ledger,
+        )
+        # Returning to View A after View B must NOT claim identical to previous (View B).
+        r_a2 = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__view",
+            mcp_tool_name="view",
+            snapshot_diffs=ledger,
+        )
+        assert not r_a2.text.startswith("[Unchanged snapshot: identical to previous")
+        assert r_a2.text.startswith("View A")
+        assert len(r_a2.text) < 200
