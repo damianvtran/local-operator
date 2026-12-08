@@ -50,7 +50,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 # THE CONTENTION SET IS SHARED, NOT RESTATED: ``session/attention.py`` records
 # the drift two hand-written lists produced (review round 1, MINOR-1 there).
@@ -1241,6 +1241,83 @@ class NotificationStore:
                 parts.append(f"(no key: {row_title!r})")
         return f" (existing keys: {', '.join(parts)})"
 
+    @staticmethod
+    def _once_receipt_key(key: str) -> str:
+        if not key or key != key.strip() or len(key) > KEY_MAX:
+            raise ValueError("notify_once requires a canonical item key")
+        return "notify_once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _has_once_receipt(conn: sqlite3.Connection, receipt: str) -> bool:
+        return conn.execute("SELECT 1 FROM meta WHERE k=?", (receipt,)).fetchone() is not None
+
+    def has_notify_once_receipt(self, key: str) -> bool:
+        """Whether this exact effect was recorded, independent of item retention."""
+        receipt = self._once_receipt_key(key)
+        return self._read(
+            lambda conn: self._has_once_receipt(conn, receipt), False, "notify_once_receipt"
+        )
+
+    def notify_once(
+        self,
+        session_id: str,
+        *,
+        key: str,
+        title: str,
+        body_md: str,
+        priority: Callable[[], str],
+        allow_create: bool,
+        ordinary_key: str | None = None,
+        is_current: Callable[[], bool] | None = None,
+    ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
+        """Publish a system notice once per inbox, even if its session moves.
+
+        A receipt outlives a pruned/deleted item. An extant pre-upgrade item
+        (even dismissed) can prove publication too. Report whether any such
+        item is standing, even when the caller is capped and cannot publish.
+
+        ``ordinary_key`` opts out of creating/adopting a receipt: fall back to
+        a normal session-keyed write ONLY when no receipt exists. Check and
+        write in one transaction so this cannot race a once-only publication.
+        ``is_current`` can reject a stale caller after this write lock is acquired.
+        """
+        receipt = self._once_receipt_key(key)
+
+        def body(
+            conn: sqlite3.Connection,
+        ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
+            if is_current is not None and not is_current():
+                return "stale"
+            recorded = self._has_once_receipt(conn, receipt)
+            if recorded or ordinary_key is None:
+                # Prefer a live item; inspect legacy proof before pruning could remove it.
+                item = conn.execute(
+                    "SELECT dismissed_at FROM items WHERE key<>'' AND key=? "
+                    "ORDER BY dismissed_at LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if recorded:
+                    return "standing" if item is not None and item[0] is None else "nonstanding"
+            else:
+                item = None
+            if item is None:
+                if not allow_create:
+                    return "skipped"
+                self._prepare_notify(
+                    session_id,
+                    title=title,
+                    body_md=body_md,
+                    priority=priority(),
+                    key=key if ordinary_key is None else ordinary_key,
+                )(conn)
+            if ordinary_key is None:
+                conn.execute("INSERT INTO meta(k, v) VALUES (?, '1')", (receipt,))
+            if item is None:
+                return "created"
+            return "standing" if item[0] is None else "nonstanding"
+
+        return self._write(body, "notify_once")
+
     def notify(
         self,
         session_id: str,
@@ -1292,6 +1369,42 @@ class NotificationStore:
         Raises :class:`NotifyRefused` over the unread or hourly new-item cap,
         and :class:`NotificationStoreBusy` when contention outlasts the budget.
         """
+        body = self._prepare_notify(
+            session_id,
+            title=title,
+            body_md=body_md,
+            priority=priority,
+            key=key,
+            links=links,
+            anchor_id=anchor_id,
+            session_title=session_title,
+            agent_id=agent_id,
+            team_id=team_id,
+            now=now,
+            episode=episode,
+            suppress_banner=suppress_banner,
+            agent_budget=agent_budget,
+        )
+        return self._write(body, "notify")
+
+    def _prepare_notify(
+        self,
+        session_id: str,
+        *,
+        title: str,
+        body_md: str = "",
+        priority: str = "normal",
+        key: str = "",
+        links: Iterable[Mapping[str, Any]] | None = None,
+        anchor_id: str = "",
+        session_title: str = "",
+        agent_id: str = "",
+        team_id: str = "",
+        now: int | None = None,
+        episode: str = "",
+        suppress_banner: bool = False,
+        agent_budget: bool = False,
+    ) -> Callable[[sqlite3.Connection], NotifyOutcome]:
         if priority not in _PRIORITY_RANK:
             raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
         title = " ".join(str(title or "").split())[:TITLE_MAX]
@@ -1475,7 +1588,7 @@ class NotificationStore:
                 action, item_id, revision, repeat, read, priority, seq, session_unread
             )
 
-        return self._write(body, "notify")
+        return body
 
     # -- reads --------------------------------------------------------------
 

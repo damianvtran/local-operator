@@ -220,14 +220,16 @@ def test_refused_person_notice_keeps_hold_in_60_min_count(
     config_dir, store, owner = rig
     _screen_review(config_dir, owner, "human")
 
-    def refuse(self, *a, **k):
-        raise nstore.NotifyRefused("rate_limited", "refused")
-
-    monkeypatch.setattr(nstore.NotificationStore, "notify", refuse)
+    # Exhaust the real new-item budget so this pins the refusal contract for
+    # both regular and once-only writers, without mocking either entry point.
+    monkeypatch.setattr(nstore, "NEW_ITEMS_PER_HOUR", 1)
+    notifications = nstore.NotificationStore(config_dir)
+    notifications.notify("s1", title="Existing fixture item")
     assert (
         hr.raise_notice(store, owner, config_dir=config_dir, session_id="s1", message_id=MESSAGE_ID)
         == "refused"
     )
+    assert notifications.find_by_key(hr.notice_key(owner.endpoint_id, MESSAGE_ID)) == []
     assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
     assert store.long_holds_readonly(owner, older_than_s=3600.0, now=time.time() + 7200.0) == {
         "count": 1
