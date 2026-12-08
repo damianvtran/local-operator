@@ -13,10 +13,9 @@ and wakes — or posts the reject. A second delivery path beside the connector's
 would have to rebuild claims, reservations and the at-least-once rules
 (DESIGN §3.1, option B, rejected).
 
-WHO CAN CALL THIS. The router is gated by the desktop bearer, which reaches the
-daemon through a descriptor, not the environment, so the chief of staff's
-``bash`` cannot present it (DESIGN §4). The bridge tool has no release op and
-there is no CLI write verb. On a ``file-only`` key host any process running as
+WHO CAN CALL THIS. The desktop bearer authenticates the transport; it is not
+a human gesture or a same-user security boundary. The bridge tool has no
+release op and there is no CLI write verb. On a ``file-only`` key host any process running as
 this user can read the key and sign; and on ANY host same-user code that writes
 the bridge store can forge an ordinary model allow without this path at all
 (security review S-9). The card discloses the first (D3).
@@ -227,6 +226,19 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
         held_at = float(decision["created_at"]) if decision is not None else row["created_at"]
         deliver_until = held_at + hr.DELIVER_WINDOW_S if eligible else None
         release = store.owner_release(owner, bare)
+        if (
+            release is not None
+            and hr.is_batch_release(release)
+            and not (
+                hr.verify_row(release, hr.anchor_spki(config_dir)[0])
+                and decision is not None
+                and hr.release_matches_decision(release, decision)
+            )
+        ):
+            # No verified authority to show; the stored claim can't be overwritten.
+            release = None
+            eligible = False
+            deliver_until = None
         # EVERY eligible hold can be discarded (operator report 2026-11-24):
         # a write-once conflict's Discard settles locally in ``decide``
         # (``hold_release.LOCAL_DISCARD_HOLD_CODES``) instead of being refused.
@@ -287,6 +299,12 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
                 # settled from the person's side and never counted again.
                 "actionable": bool(
                     release is None and decision_bound and (can_deliver or can_discard)
+                ),
+                # Additive read field, never an approval or a replacement for the body hash.
+                "decision_token": (
+                    hr.batch_decision_token(decision)
+                    if eligible and release is None and decision_bound and decision is not None
+                    else None
                 ),
                 # Present only where Discard is open and undecided: lets the
                 # renderer discard a hold whose body can no longer be loaded
@@ -454,6 +472,10 @@ def decide(
     now = time.time() if now is None else float(now)
     existing = store.owner_release(owner, message_id)
     if existing is not None:
+        if hr.is_batch_release(existing) and not hr.verify_row(
+            existing, hr.anchor_spki(config_dir)[0]
+        ):
+            raise HoldRefused(409, "state_unavailable")
         if existing["word"] != word:
             raise HoldRefused(409, "already_decided")
         return _receipt(existing)

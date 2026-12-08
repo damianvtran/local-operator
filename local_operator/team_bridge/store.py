@@ -3987,10 +3987,10 @@ class Store:
                 settled = {
                     str(r["message_id"])
                     for r in conn.execute(
-                        "SELECT message_id FROM owner_releases WHERE owner_key = ? "
-                        "AND outcome = ?",
+                        "SELECT * FROM owner_releases WHERE owner_key = ? " "AND outcome = ?",
                         (_owner_key(owner), OWNER_RELEASE_LOCAL_TERMINAL),
                     ).fetchall()
+                    if self._release_counts_as_settled(conn, dict(r), owner.enrollment_generation)
                 }
             except sqlite3.OperationalError:
                 settled = set()
@@ -11512,6 +11512,12 @@ class Store:
         "key_id TEXT NOT NULL, signature TEXT NOT NULL, surface TEXT NOT NULL, "
         "creator_generation INTEGER NOT NULL, outcome TEXT NOT NULL, outcome_at REAL, "
         "PRIMARY KEY (owner_key, message_id))",
+        # One proof for the entire frozen selection. Per-item rows contain only
+        # a tagged reference; a v1 verifier cannot mistake it for a signature.
+        "CREATE TABLE IF NOT EXISTS owner_release_batches ("
+        "owner_key TEXT NOT NULL, creator_generation INTEGER NOT NULL, batch_id TEXT NOT NULL, "
+        "batch_manifest TEXT NOT NULL, batch_signature TEXT NOT NULL, "
+        "PRIMARY KEY (owner_key, creator_generation, batch_id))",
         # The audit receipt of a LOCAL-ONLY terminal Discard
         # (:meth:`record_owner_release_local_terminal`), the ``credential_heals``
         # shape: one row per settled message saying which signed record was
@@ -11677,16 +11683,22 @@ class Store:
             ).fetchone()
             return dict(row)
 
-    def _work_scope_rows(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    def _work_scope_rows(
+        self, sql: str, params: tuple[Any, ...], *, release_proof: bool = False
+    ) -> list[dict[str, Any]]:
         """Read-only over an EXISTING store; an absent table reads empty."""
 
         with self._connect_readonly() as conn:
             if conn is None:
                 return []
             try:
-                return [dict(row) for row in conn.execute(sql, params).fetchall()]
+                rows = [dict(row) for row in conn.execute(sql, params).fetchall()]
             except sqlite3.OperationalError:
                 return []
+            if release_proof:
+                for row in rows:
+                    self._attach_release_proof(conn, row)
+            return rows
 
     def work_scope_decision(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
         rows = self._work_scope_rows(
@@ -11808,6 +11820,47 @@ class Store:
                 ).fetchall()
             ]
 
+    @staticmethod
+    def _read_release_batch(
+        conn: sqlite3.Connection, key: str, generation: int, batch_id: str
+    ) -> dict[str, Any] | None:
+        try:
+            proof = conn.execute(
+                "SELECT batch_manifest, batch_signature FROM owner_release_batches "
+                "WHERE owner_key = ? AND creator_generation = ? AND batch_id = ?",
+                (key, generation, batch_id),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None  # older stores have no table; marked rows still fail verification
+        return dict(proof) if proof is not None else None
+
+    @classmethod
+    def _attach_release_proof(cls, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+        from local_operator.team_bridge import hold_release as hr
+
+        if hr.is_batch_release(row):
+            row.update(
+                cls._read_release_batch(
+                    conn,
+                    row["owner_key"],
+                    row["creator_generation"],
+                    row["signature"][len(hr.BATCH_REF_PREFIX) :],
+                )
+                or {}
+            )
+
+    def _release_counts_as_settled(
+        self, conn: sqlite3.Connection, row: dict[str, Any], generation: int
+    ) -> bool:
+        from local_operator.team_bridge import hold_release as hr
+
+        if not hr.is_batch_release(row):
+            return True  # preserve v1 projection; batch claims must prove exact membership
+        self._attach_release_proof(conn, row)
+        return row["creator_generation"] == generation and hr.verify_row(
+            row, hr.anchor_spki(self.config_dir)[0]
+        )
+
     def _verified_release(
         self, conn: sqlite3.Connection, key: str, message_id: str
     ) -> dict[str, Any] | None:
@@ -11825,6 +11878,7 @@ class Store:
         if row is None:
             return None
         release = dict(row)
+        self._attach_release_proof(conn, release)
         spki, _key_id = hr.anchor_spki(self.config_dir)
         release["verified"] = hr.verify_row(release, spki)
         return release
@@ -11836,6 +11890,7 @@ class Store:
             "SELECT * FROM owner_releases WHERE owner_key = ? AND message_id = ? "
             "AND creator_generation = ?",
             (_owner_key(owner), message_id, owner.enrollment_generation),
+            release_proof=True,
         )
         if not rows:
             return None
@@ -11874,6 +11929,7 @@ class Store:
                 owner.endpoint_id,
                 limit,
             ),
+            release_proof=True,
         )
 
     def record_owner_release(self, owner: OwnerSnapshot, row: Mapping[str, Any]) -> dict[str, Any]:

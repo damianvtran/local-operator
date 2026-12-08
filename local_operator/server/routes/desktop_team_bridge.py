@@ -4707,12 +4707,10 @@ async def owner_audit_attachment(
 # writes sign a write-once local record and NEVER call the hub; the connector
 # consumes the record on its next pass (``server/utils/desktop_team_bridge_holds``).
 #
-# GATES. The router's desktop bearer (the chief of staff's ``bash`` has none);
-# the captured-owner receipt ``expected_account_id`` on every call, checked
-# against the SIGNED-IN account and the committed owner by the read slice's
-# resolver; the operator key's signature; and ``team_bridge.hold_release``
-# (off by default: the list answers ``enabled: false`` and writes refuse with
-# ``hold_release_off``). Every answer is ``private, no-store``.
+# GATES. The desktop bearer authenticates the transport, not human presence
+# or isolation from same-user code. The captured account must match the signed-in
+# account and committed owner; the operator key signs the decision. Hold release
+# and review default on. Every answer is private, no-store.
 
 #: Machine codes → status for the hold routes. A code not listed is a bug here.
 _HOLD_REFUSALS: dict[str, tuple[int, str]] = {

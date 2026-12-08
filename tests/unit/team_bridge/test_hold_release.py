@@ -2216,3 +2216,129 @@ def test_re_recording_a_local_terminal_is_a_typed_refusal_not_an_integrity_error
     # Atomic: no release row without its own receipt; the audit row survives.
     assert store.owner_release(owner, MESSAGE_ID) is None
     assert _local_terminals(config_dir) == [audit]
+
+
+def test_batch_reader_prerequisite_exposes_tokens_but_no_writer(api, monkeypatch) -> None:
+    from local_operator.server.features import feature_flags
+    from local_operator.team_bridge.connector import reap
+
+    root, store, owner, call = api
+    _screen(root, owner, Runner(NEW_WORK))
+    # A config left over from a development build cannot activate the writer.
+    config = root / "config.yml"
+    values = json.loads(config.read_text())
+    values["values"]["team_bridge"]["hold_release_batch"] = True
+    config.write_text(json.dumps(values))
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("held reader consulted process state")
+
+    monkeypatch.setattr(reap, "_read_process", unexpected_probe)
+    monkeypatch.setattr(reap, "_lock_holder_pids", unexpected_probe)
+    assert feature_flags()["team_bridge_hold_release"] == 1
+    assert call("POST", "/v1/desktop/team-bridge/holds/batch", json={}).status_code == 404
+
+    def read_token() -> str:
+        response = call(
+            "GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": owner.account_id}
+        )
+        assert response.status_code == 200, response.text
+        (item,) = response.json()["result"]["items"]
+        token = item["decision_token"]
+        assert isinstance(token, str) and token.startswith("decision-v1:")
+        return token
+
+    first = read_token()
+    with store._connect() as conn:
+        conn.execute("UPDATE work_scope_decisions SET notified_at = 1, cleared_at = 2")
+    assert read_token() == first
+    with store._connect() as conn:
+        conn.execute("UPDATE work_scope_decisions SET created_at = created_at + 1")
+    assert read_token() != first  # same displayed body, different decision
+
+
+def test_batch_reader_verifies_only_exact_members_and_leaves_v1_intact(api) -> None:
+    from local_operator.operator.verify import verify_signature
+
+    root, store, owner, call = api
+    other_id = "bcmsg_abcdef02"
+    for item in (_item(), _item(body=BODY + " second", message_id=other_id)):
+        assert _screen(root, owner, Runner(NEW_WORK), item=item).hold_code == hr.WORK_SCOPE_HOLD
+    _decide(root, owner, "deliver")
+    legacy = store.owner_release(owner, MESSAGE_ID)
+    assert legacy is not None
+    spki, _ = hr.anchor_spki(root)
+    assert spki is not None and hr.verify_row(legacy, spki)
+    decisions = [store.work_scope_decision(owner, member) for member in (MESSAGE_ID, other_id)]
+    rows = []
+    entries = []
+    for decision in decisions:
+        assert decision is not None
+        row = {
+            **legacy,
+            **{key: decision[key] for key in ("message_id", "body_sha256", "envelope_digest")},
+        }
+        rows.append(row)
+        entries.append(
+            [
+                row["message_id"],
+                row["conversation_id"],
+                "body_sha256",
+                row["body_sha256"],
+                hashlib.sha256(hr.payload_for_row(row)).hexdigest(),
+                hr.batch_decision_token(decision),
+            ]
+        )
+    manifest = json.dumps(entries, separators=(",", ":"))
+    selection = [(*entry[:4], entry[5]) for entry in entries]
+    batch_args = (legacy["owner_key"], owner.enrollment_generation)
+    batch_id = hr.batch_selection_id(*batch_args, "deliver", selection)
+    assert hr.batch_selection_id(*batch_args, "deliver", selection[::-1]) == batch_id
+    signature, key_id = hr.sign_release(
+        root, hr.batch_payload(*batch_args, owner.account_id, "deliver", manifest)
+    )
+    assert not verify_signature(
+        spki=spki, message=hr.payload_for_row(legacy), signature=bytes.fromhex(signature)
+    )
+    marker = hr.BATCH_REF_PREFIX + batch_id
+    with store._connect() as conn:
+        # The released product has no writer. Seed prior-format records only in this fixture.
+        conn.execute(
+            "INSERT INTO owner_release_batches VALUES (?,?,?,?,?)",
+            (*batch_args, batch_id, manifest, signature),
+        )
+        store._insert_owner_release(
+            conn,
+            owner,
+            {**rows[1], "signature": marker, "key_id": key_id},
+            outcome="pending",
+            outcome_at=None,
+        )
+    member = store.owner_release(owner, other_id)
+    assert member is not None and hr.verify_row(member, spki)
+    for change in (
+        {"message_id": "bcmsg_notinmanifest"},
+        {"body_sha256": "0" * 64},
+        {"creator_generation": 9},
+        {"account_id": "acc_other"},
+        {"word": "discard"},
+        {"batch_manifest": json.dumps(entries[::-1], separators=(",", ":"))},
+    ):
+        assert not hr.verify_row({**member, **change}, spki)
+    second = decisions[1]
+    assert second is not None
+    assert hr.release_matches_decision(member, {**second, "notified_at": 1, "cleared_at": 2})
+    assert not hr.release_matches_decision(
+        member, {**second, "created_at": second["created_at"] + 1}
+    )
+    consumed = _screen(root, owner, Runner(NEW_WORK), item=_item(BODY + " second", other_id))
+    assert consumed.receipt is not None
+    assert consumed.receipt.template_sha256 == hr.OWNER_RELEASE_SHA256
+    with store._connect() as conn:
+        conn.execute("DELETE FROM owner_release_batches WHERE batch_id = ?", (batch_id,))
+    assert not hr.verify_row(store.owner_release(owner, other_id), spki)
+    assert hr.verify_row(store.owner_release(owner, MESSAGE_ID), spki)
+    history = call(
+        "GET", "/v1/desktop/team-bridge/holds", params={"expected_account_id": owner.account_id}
+    ).json()["result"]["history"]
+    assert other_id not in {entry["message_id"] for entry in history}

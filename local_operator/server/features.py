@@ -582,8 +582,8 @@ def static_feature_flags() -> dict[str, Any]:
         # B4b held messages (operator decision a-3f46): `GET
         # /v1/desktop/team-bridge/holds` and `POST …/holds/{id}/deliver|discard`.
         # The key says the ROUTES exist, never that the feature is on: the list
-        # answers `enabled` from `team_bridge.hold_release` (default off), and a
-        # UI without this key shows nothing new. 1 is the route-contract version.
+        # answers `enabled` from the live hold-release and review settings. 1
+        # is the single-message route contract; no batch writer is available.
         "team_bridge_hold_release": 1,
         # The chief-of-staff read grant (agent-server §17): `PUT`/`DELETE
         # /v1/desktop/team-bridge/conversations/{id}/cos-read`, both guarded

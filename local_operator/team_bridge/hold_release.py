@@ -76,12 +76,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import struct
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from local_operator.team_bridge.model_boundary import SCREENING_EVALUATED_MODELS
+from local_operator.team_bridge.types import (
+    CONVERSATION_ID_PATTERN,
+    is_conversation_message_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -621,6 +626,15 @@ def sender_digest(sender_account_id: str) -> str:
     return hashlib.sha256(f"tb-sender|{sender_account_id}".encode("utf-8")).hexdigest()
 
 
+# An old connector cannot validate this domain as a v1 row. The manifest also
+# commits to the complete v1 payload of every member, not merely its identity.
+BATCH_RELEASE_DOMAIN = b"lop-bridge-release-batch-v1\x00"
+# Match the desktop's existing owner-audit page bound: one whole visible page
+# can be approved without splitting a click into several signatures.
+BATCH_MAX = 100
+BATCH_REF_PREFIX = "batch-v1:"
+
+
 def _lp(value: str) -> bytes:
     """``operator/verify._lp``'s framing: 4-byte big-endian length + UTF-8."""
 
@@ -739,6 +753,115 @@ def anchor_spki(config_dir: Path | str | None) -> tuple[bytes | None, str]:
     return anchor.spki, anchor.key_id
 
 
+def batch_selection_id(
+    owner_key: str,
+    generation: int,
+    word: str,
+    items: Sequence[Sequence[str]],
+) -> str:
+    """Stable identity of one exact, order-independent request, not its proof."""
+    return hashlib.sha256(
+        _lp(owner_key)
+        + _lp(str(generation))
+        + _lp(word)
+        + _lp(json.dumps(sorted(tuple(item) for item in items), separators=(",", ":")))
+    ).hexdigest()
+
+
+_DECISION_TOKEN_PREFIX = "decision-v1:"
+_DECISION_TOKEN_DOMAIN = b"lop-bridge-hold-decision-v1\x00"
+
+
+def batch_decision_token(decision: Mapping[str, Any]) -> str:
+    """Identify the exact displayed decision, independent of notice housekeeping.
+
+    This read token is not authority and does not replace the body hash or the
+    existing discard receipt. The manifest signs it alongside that evidence.
+    """
+    bound = [
+        str(decision["owner_key"]),
+        int(decision["creator_generation"]),
+        str(decision["message_id"]),
+        float(decision["created_at"]).hex(),
+        int(decision["policy_epoch"]),
+        bool(decision["eligible"]),
+        str(decision.get("prompt_version") or ""),
+        str(decision.get("sender_digest") or ""),
+        str(decision.get("ineligible_reason") or ""),
+        [decision.get(field) for field in _BOUND_FIELDS],
+        decoded_categories(decision),
+    ]
+    digest = hashlib.sha256(
+        _DECISION_TOKEN_DOMAIN + json.dumps(bound, separators=(",", ":")).encode()
+    )
+    return _DECISION_TOKEN_PREFIX + digest.hexdigest()
+
+
+def batch_payload(
+    owner_key: str, generation: int, account_id: str, word: str, manifest: str
+) -> bytes:
+    return (
+        BATCH_RELEASE_DOMAIN
+        + _lp(owner_key)
+        + _lp(str(generation))
+        + _lp(account_id)
+        + _lp(word)
+        + _lp(manifest)
+    )
+
+
+def is_batch_release(row: Mapping[str, Any]) -> bool:
+    return str(row.get("signature") or "").startswith(BATCH_REF_PREFIX)
+
+
+def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
+    """Fail closed for missing/corrupt proof, wrong selection or substituted member."""
+    manifest = row.get("batch_manifest")
+    if not isinstance(manifest, str) or len(manifest) > BATCH_MAX * 512:
+        return None
+    entries = json.loads(manifest)
+    if not isinstance(entries, list) or not 1 <= len(entries) <= BATCH_MAX:
+        return None
+    if json.dumps(entries, separators=(",", ":")) != manifest:
+        return None
+    owner_key, generation, word = row["owner_key"], row["creator_generation"], row["word"]
+    if word not in WORDS:
+        return None
+    previous = ""
+    match = False
+    for entry in entries:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 6
+            or not all(isinstance(field, str) for field in entry)
+        ):
+            return None
+        message_id, conversation_id, kind, binding, digest, decision_token = entry
+        if (
+            message_id <= previous
+            or not is_conversation_message_id(message_id)
+            or re.fullmatch(CONVERSATION_ID_PATTERN, conversation_id) is None
+            or kind not in ("body_sha256", "hold_receipt")
+            or (kind == "hold_receipt" and word != "discard")
+            or re.fullmatch(r"[0-9a-f]{64}", binding) is None
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or re.fullmatch(_DECISION_TOKEN_PREFIX + r"[0-9a-f]{64}", decision_token) is None
+        ):
+            return None
+        previous = message_id
+        if message_id == row["message_id"]:
+            match = (
+                conversation_id == row["conversation_id"]
+                and (kind != "body_sha256" or binding == row["body_sha256"])
+                and digest == hashlib.sha256(payload_for_row(row)).hexdigest()
+            )
+    selection = [(*entry[:4], entry[5]) for entry in entries]
+    batch_id = batch_selection_id(owner_key, generation, word, selection)
+    if not match or row["signature"] != BATCH_REF_PREFIX + batch_id:
+        return None
+    return batch_payload(owner_key, generation, row["account_id"], word, manifest)
+
+
 def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
     """Cryptographically re-verify a stored release (never a ``verified`` column)."""
 
@@ -749,10 +872,17 @@ def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
     if str(row.get("key_id") or "") != key_id_for(spki):
         return False
     try:
-        signature = bytes.fromhex(str(row.get("signature") or ""))
-    except ValueError:
+        if is_batch_release(row):
+            payload = _batch_member_payload(row)
+            if payload is None:
+                return False
+            signature = bytes.fromhex(str(row.get("batch_signature") or ""))
+        else:
+            payload = payload_for_row(row)
+            signature = bytes.fromhex(str(row.get("signature") or ""))
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return False
-    return verify_signature(spki=spki, message=payload_for_row(row), signature=signature)
+    return verify_signature(spki=spki, message=payload, signature=signature)
 
 
 def key_protection(config_dir: Path | str) -> str:
@@ -855,6 +985,18 @@ def release_matches_decision(release: Mapping[str, Any], decision: Mapping[str, 
         return False
     if not trusted_decision(decision):
         return False
+    if is_batch_release(release):
+        try:
+            if not decision.get("eligible") or _batch_member_payload(release) is None:
+                return False
+            snapshot = batch_decision_token(decision)
+            if not any(
+                entry[0] == release["message_id"] and entry[5] == snapshot
+                for entry in json.loads(release["batch_manifest"])
+            ):
+                return False
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            return False
     return str(decision.get("hold_code") or "") in RELEASABLE_HOLD_CODES
 
 
