@@ -31,8 +31,8 @@
 // sheet's panel at top=-263/bottom=53 before the fix and top=528/bottom=844 after
 // it, and the asks sheet's at 717px tall clipped in a 480px pinned column before
 // it and 408px after — the frames and the numbers are on the PR.
-import { cleanup, render, screen } from "@testing-library/react";
-import type { CSSProperties } from "react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useState, type CSSProperties } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { COLUMN_HEIGHT_VAR, COLUMN_TOP_VAR } from "../../lib/column";
 import { Sheet } from "./sheet";
@@ -178,6 +178,62 @@ describe("the sheet's pinned footer", () => {
 	it("keeps the title to two lines so large text cannot eat the header", () => {
 		mountWithFooter(568);
 		expect(screen.getByText("Questions").className).toContain("line-clamp-2");
+	});
+});
+
+describe("modal background inertness on commit", () => {
+	it("marks background siblings inert and aria-hidden before MutationObserver observes the dialog", async () => {
+		// Regression for the notifications.round1.test.tsx RW2 flake on main:
+		// when a sheet opens from an async handler (outside `act()`), React
+		// commits the dialog DOM before flushing passive `useEffect` hooks.
+		// Testing Library's `findBy*` wakes on the MutationObserver microtask
+		// right after commit; if `useModalLayer` ran in `useEffect`, `<main>`
+		// lacked `inert`/`aria-hidden="true"` on that tick and background
+		// controls (e.g. a second "Dismiss" button) collided with the dialog.
+		function Harness() {
+			const [open, setOpen] = useState(false);
+			return (
+				<div>
+					<main>
+						<button type="button" onClick={() => void Promise.resolve().then(() => setOpen(true))}>
+							Open sheet
+						</button>
+						<button type="button">Dismiss</button>
+					</main>
+					<Sheet open={open} onClose={() => setOpen(false)} title="Confirm dismiss">
+						<button type="button" onClick={() => setOpen(false)}>
+							Dismiss
+						</button>
+					</Sheet>
+				</div>
+			);
+		}
+		render(<Harness />);
+		const main = document.querySelector("main") as HTMLElement;
+		let observedInert: boolean | null = null;
+		let observedAriaHidden: string | null = null;
+		let dismissCountAtCommit = -1;
+		const observer = new MutationObserver(() => {
+			if (screen.queryByText("Confirm dismiss") && observedInert === null) {
+				observedInert = main.hasAttribute("inert");
+				observedAriaHidden = main.getAttribute("aria-hidden");
+				dismissCountAtCommit = screen.getAllByRole("button", { name: "Dismiss" }).length;
+			}
+		});
+		observer.observe(document.body, { childList: true, subtree: true });
+		fireEvent.click(screen.getByRole("button", { name: "Open sheet" }));
+		await screen.findByText("Confirm dismiss");
+		observer.disconnect();
+
+		expect(observedInert).toBe(true);
+		expect(observedAriaHidden).toBe("true");
+		expect(dismissCountAtCommit).toBe(1);
+		// Clicking the uniquely resolved dialog Dismiss closes the sheet and
+		// synchronously restores the background's inert/aria-hidden state.
+		fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+		expect(screen.queryByRole("dialog")).toBeNull();
+		expect(main.hasAttribute("inert")).toBe(false);
+		expect(main.getAttribute("aria-hidden")).toBeNull();
 	});
 });
 

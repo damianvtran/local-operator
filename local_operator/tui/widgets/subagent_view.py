@@ -2108,7 +2108,11 @@ class SubagentView(Vertical):
         #: be re-rated in place, so a focus change compares against this to
         #: decide whether the timer has to be replaced at all.
         self._spinner_rate: float = SPINNER_INTERVAL_S
-        self._running = False
+        # Named `_job_running` (not `_running`): Textual's `MessagePump` owns
+        # `self._running` to back `is_running` and `Signal.subscribe`, so
+        # writing job state to `_running` made completed views appear unmounted
+        # and crashed `_wake_landing_on_row_publication` with `SignalError`.
+        self._job_running = False
         # Title facts, defaulted so the page can paint before its first
         # `show()` — mount order is Textual's, not ours.
         self._label = ""
@@ -2377,7 +2381,7 @@ class SubagentView(Vertical):
         self._agent_role = strip_control_sequences(agent_role or "").strip()
         self._effort = strip_control_sequences(effort or "").strip()
         self._ancestors = [strip_control_sequences(item).strip() for item in ancestors if item]
-        self._running = status == "running" and not queued
+        self._job_running = status == "running" and not queued
         gone = status == "gone"
         # "" (owner: rows ride the snapshot), "loading" or "unavailable" on a
         # follower fetching them over the socket. See ``_tail_entry``.
@@ -2457,7 +2461,7 @@ class SubagentView(Vertical):
                     key=_PROMPT_KEY, kind="prompt", text=self._instruction
                 )
         head: SubagentEntry | None = None
-        for entry in fold_trajectory(events, settled=not self._running and not queued):
+        for entry in fold_trajectory(events, settled=not self._job_running and not queued):
             if entry.head:
                 head = entry
                 continue
@@ -2480,7 +2484,7 @@ class SubagentView(Vertical):
         self._reconsider_missing_history()
         self._paint_history_state()
         self._paint_chrome()
-        if self._running:
+        if self._job_running:
             self._start_spinner()
         else:
             self._stop_spinner()
@@ -3101,7 +3105,11 @@ class SubagentView(Vertical):
         generation = self._history_generation
 
         def settle() -> None:
-            if not self.is_attached or generation != self._history_generation:
+            if (
+                not self.is_attached
+                or not self.is_running
+                or generation != self._history_generation
+            ):
                 return
             # History has settled even if its automatic landing no longer owns
             # the viewport. Don't leave the page-back gate closed in that case.
@@ -3505,7 +3513,7 @@ class SubagentView(Vertical):
         # terminating row of an idle child would blink once per state change.
         if self._history_loading and self._initial_tail_pending and not activity:
             return None
-        if not self._running and not self._queued:
+        if not self._job_running and not self._queued:
             return None if activity else _notice("__empty__", self._empty_state(), "info")
         detail = " ".join(strip_control_sequences(progress).split())
         # The parent transcript's aggregate progress block owns animation,
@@ -3623,7 +3631,7 @@ class SubagentView(Vertical):
         # Finalizing earlier is what made a streaming message unupdatable and
         # therefore rebuilt; finalizing per PASS instead of per ROW is what
         # left finished messages folded as if they were still streaming.
-        settled = not self._running and not self._queued
+        settled = not self._job_running and not self._queued
         if head is not None and self._head_block is None:
             # Painted as page chrome (``_truncation``), not as a body
             # block: a body-mounted note is an ordinary row at index 0
@@ -3754,6 +3762,8 @@ class SubagentView(Vertical):
         return False
 
     def _wake_landing_on_row_publication(self) -> None:
+        if not self.is_attached or not self.is_running:
+            return
         generation = self._history_generation
         body = self._body
         anchor = body._tail_anchor
@@ -3779,7 +3789,11 @@ class SubagentView(Vertical):
             queued = False
             if self._cancel_landing_wake is not cancel:
                 return  # The callback was queued before cancellation or retarget.
-            if not self.is_attached or generation != self._history_generation:
+            if (
+                not self.is_attached
+                or not self.is_running
+                or generation != self._history_generation
+            ):
                 cancel()
                 return
             if (
@@ -3830,6 +3844,7 @@ class SubagentView(Vertical):
         """
         if (
             not self.is_attached
+            or not self.is_running
             or generation != self._history_generation
             or not self._landing_snap_pending
             or not self._landing_may_move()
@@ -3934,7 +3949,7 @@ class SubagentView(Vertical):
 
     def _empty_state(self) -> str:
         """What the page says with nothing to show, by WHY it has nothing."""
-        if self._running or self._queued:
+        if self._job_running or self._queued:
             return "waiting for the subagent's first step…"
         return "no activity was retained for this subagent"
 
@@ -3946,7 +3961,7 @@ class SubagentView(Vertical):
         # it, an arrow disarmed at mount (nothing to scroll yet) stayed dead
         # for the life of the page.
         self._arm_arrows()
-        spinner = SPINNER_FRAMES[self._spinner_index] if self._running else ""
+        spinner = SPINNER_FRAMES[self._spinner_index] if self._job_running else ""
         # Counts come from the FOLDED rows the body already trusts, rather than
         # re-interpreting raw events in the chrome. Attempts remain visible while
         # settled errors add the outcome signal; an in-flight row has no outcome
