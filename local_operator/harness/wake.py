@@ -868,8 +868,9 @@ def format_wake_delivery_text(due: DueWake) -> str:
         bits.append(f"{due.occurrence}/{due.planned_total}")
     else:
         bits.append(str(due.occurrence))
-    if schedule.every_ms is not None:
-        bits.append(f"every {format_duration(schedule.every_ms)}")
+    every_ms = getattr(schedule, "every_ms", None)
+    if every_ms is not None:
+        bits.append(f"every {format_duration(every_ms)}")
     meta = ", ".join(bits)
 
     if due.final:
@@ -882,16 +883,16 @@ def format_wake_delivery_text(due: DueWake) -> str:
     # Hidden internal wakes (e.g. ``aida-greeting``, ``patience``, ``ask_timeout``,
     # ``cache_keepalive``) are not user-facing alarm deliveries and should not
     # carry an inbox ``notify`` / ``no_reply`` posture clause.
-    if schedule.hidden:
+    if getattr(schedule, "hidden", False):
         return f"{envelope} {WAKE_SCRATCH_CLAUSE}\n\n{schedule.message}"
     # Runtime posture cue (0 base prompt token cost) placed AFTER
     # ``WAKE_SCRATCH_CLAUSE`` on the envelope line so ``wake_receipt_headline``'s
     # split on ``WAKE_SCRATCH_CLAUSE`` strips both model-facing clauses together,
     # leaving the user's message verbatim below the blank line.
     if (
-        schedule.every_ms is None
-        and schedule.notify
-        and not schedule.id.startswith(_CADENCE_WAKE_PREFIXES)
+        every_ms is None
+        and getattr(schedule, "notify", False)
+        and not str(schedule.id).startswith(_CADENCE_WAKE_PREFIXES)
     ):
         posture = (
             f'Requested alert/reminder: call notify(key="wake:{schedule.id}") '

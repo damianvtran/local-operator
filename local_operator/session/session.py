@@ -13703,7 +13703,7 @@ class Session:
             # (``server._stamp_peer_sender``) — never taken from the frame.
             device = str(sender.get("mesh_device_name") or sender.get("mesh_device_id"))
             from_session = str(sender.get("session_id") or "")
-            provenance = self._format_sender_notified_line(sender_notified_titles)
+            provenance = Session._format_sender_notified_line(sender_notified_titles)
             wrapped = (
                 f"<peer-session-message "
                 f"from_session={from_session!r} "
@@ -13722,7 +13722,7 @@ class Session:
                 )
             )
         else:
-            provenance = self._format_sender_notified_line(sender_notified_titles)
+            provenance = Session._format_sender_notified_line(sender_notified_titles)
             wrapped = (
                 f"<peer-session-message "
                 f"from_pid={pid!r} "

@@ -597,6 +597,19 @@ class TestDeliveryText:
         assert "notify(key=" not in hidden_greeting
         assert hidden_greeting.endswith("\n\nIntroduce yourself.")
 
+        # Duck-typed SimpleNamespace schedules omitting hidden/notify/every_ms still format.
+        from types import SimpleNamespace
+
+        duck = SimpleNamespace(
+            schedule=SimpleNamespace(id="w-duck", message="Check health"),
+            occurrence=1,
+            planned_total=None,
+            final=True,
+        )
+        duck_text = format_wake_delivery_text(duck)  # type: ignore[arg-type]
+        assert 'otherwise call notify(key="wake:w-duck").' in duck_text
+        assert duck_text.endswith("\n\nCheck health")
+
     def test_engine_armed_rows_read_as_hers_not_as_raw_ids(self):
         """D2: the greeting's first frame must not be a schedule id.
 
