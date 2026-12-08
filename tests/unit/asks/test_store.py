@@ -616,7 +616,7 @@ def test_read_events_of_a_missing_session_is_empty(tmp_path: Path):
 
 
 def test_concurrent_appenders_keep_every_row(tmp_path: Path):
-    """The O_APPEND + LOCK_NB contract: N processes, N*K rows, no torn line.
+    """The locked checked-append contract: N processes, N*K rows, no torn line.
 
     Run for real (the writers are separate processes, which is the whole point
     of the file), and kept tiny because a concurrency test that is flaky is
@@ -643,7 +643,12 @@ def _append_many(session_dir: str, ask_id: str, count: int) -> None:
     from local_operator.asks import store as _store
 
     for index in range(count):
-        _store.append_event(Path(session_dir), _queued(ask_id, at=BASE + index))
+        # A refused append (lock contended past the bounded retry) is the
+        # documented "try again" answer — there is no unlocked fallback — so a
+        # writer on a loaded machine retries rather than losing the row.
+        deadline = time.monotonic() + 30
+        while not _store.append_event(Path(session_dir), _queued(ask_id, at=BASE + index)):
+            assert time.monotonic() < deadline, "ask-log lock never became available"
 
 
 # ---------------------------------------------------------------------------
