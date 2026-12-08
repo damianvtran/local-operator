@@ -845,8 +845,11 @@ def definition_changes_since(root: Path, target_id: str, since: float) -> list[s
         journals = sorted(transactions.iterdir()) if transactions.is_dir() else []
     except OSError:
         return [*found, "profile-transactions (unreadable)"]
+    # A journal of a proposal already named adds nothing for the reader
+    # (review round 3, S3-3): cite the proposal id only.
+    named = set(found)
     for path in journals:
-        if path.suffix != ".json":
+        if path.suffix != ".json" or path.stem.rpartition("-")[0] in named:
             continue
         try:
             info = path.lstat()

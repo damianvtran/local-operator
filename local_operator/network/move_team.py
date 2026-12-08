@@ -1538,8 +1538,13 @@ def _rederivation_roster(
 #   the operator approved is the one on disk then: no proposal for the role
 #   took effect after the approving edge's ``decided_at``, no profile
 #   transaction naming it was written after it, and its ``agent.yml`` /
-#   ``system_prompt.md`` were last modified (mtime AND ctime -- a backup copy
+#   ``system_prompt.md`` -- and the ``agents/<id>`` directory itself, which a
+#   rename-in moves -- were last modified (mtime AND ctime -- a backup copy
 #   can restore an old mtime, not an old ctime) no later than it.
+# - LOADED FROM THAT DIRECTORY (:func:`_loaded_elsewhere`): the registry keys
+#   rows by the id inside each ``agent.yml``, so no other directory may claim
+#   the id and the loaded row must equal ``agents/<id>/agent.yml`` (round 3,
+#   S3-1: a shadow directory otherwise widened the role untimed).
 # - NO WIDER THAN THE RECORD (:func:`_added_role_beyond_record`): unrestricted
 #   tools or delegation only if some recorded role (manager included) had them,
 #   pins within the union of recorded pins, and no unconfined shell when every
@@ -1557,6 +1562,12 @@ def _rederivation_roster(
 # exactly as it can already rewrite ``local-team-binding.json`` directly, so
 # the chain adds no capability; it is consent evidence against AGENT actions,
 # not tamper-proofing against a local file writer.
+#
+# RESIDUAL, by design (round 3, S3-2): "unchanged since approval" adopts the
+# definition as it stood when the operator clicked accept, including edits an
+# agent landed before that click -- up to the record's union, which INCLUDES
+# the manager, so an added role may carry the manager's own pins and
+# delegation. That is the definition the operator approved.
 
 
 def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[dict[str, Any]] | None:
@@ -1687,14 +1698,71 @@ _CHECK_APPROVED = "roster changes approved by the operator (accepted team propos
 _CHECK_ADDED = "added roles unchanged since approval and no wider than the recorded roles"
 
 
+def _loaded_elsewhere(root: Path, agents: Any, role_id: str, agent: Path) -> str | None:
+    """Why the registry's row ``role_id`` may not be ``agent/agent.yml``, or None.
+
+    The registry keys rows by the ``id`` INSIDE each ``agents/*/agent.yml``
+    and the last one read wins (``AgentRegistry._scan_agents_metadata``), so
+    the file times of ``agents/<id>/`` say nothing about the row actually
+    loaded (review round 3, S3-1 (b2): a later shadow directory claiming the
+    id with wider tags passed the time check). Two fail-closed checks, both
+    through the registry's own manifest reader:
+
+    - no OTHER directory's ``agent.yml`` claims ``role_id``. One the reader
+      cannot parse is skipped: the registry cannot load it either (it lands
+      in ``incomplete``), and the comparison below backs this up;
+    - the row the registry LOADED equals ``agents/<id>/agent.yml`` field for
+      field. A conversation-scoped row reusing the id differs here too.
+
+    ``system_prompt.md`` needs neither: it is always read from
+    ``agents/<id>/`` (``get_agent_system_prompt``), whose times are checked.
+    """
+    import yaml
+
+    from local_operator.agent_avatar import _read_manifest_text
+    from local_operator.agents import AgentData
+
+    def manifest(path: Path) -> Any:
+        return yaml.safe_load(_read_manifest_text(path))
+
+    try:
+        entries = sorted((root / "agents").iterdir())
+    except OSError:
+        return "the agent definitions cannot be listed"
+    for entry in entries:
+        if entry.name.startswith(".") or entry.name == agent.name or not entry.is_dir():
+            continue
+        try:
+            claimed = manifest(entry / "agent.yml")
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        if isinstance(claimed, dict) and str(claimed.get("id")) == role_id:
+            return f"another definition claims its id (agents/{entry.name})"
+    get_agent = getattr(agents, "get_agent", None)
+    if get_agent is None:
+        return "its loaded definition cannot be read"
+    try:
+        own = AgentData.model_validate(manifest(agent / "agent.yml"))
+        loaded = get_agent(role_id)
+        same = loaded.model_dump(mode="json") == own.model_dump(mode="json")
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the caller refuses
+        return "its loaded definition cannot be read"
+    return None if same else f"the loaded definition is not agents/{agent.name}/agent.yml"
+
+
 def _added_role_unchanged(
-    root: Path | None, meta: dict[str, Any], approved: tuple[float, str] | None
+    root: Path | None,
+    meta: dict[str, Any],
+    approved: tuple[float, str] | None,
+    agents: Any = None,
 ) -> str | None:
     """Why an approved ADDED role may differ from what the operator approved, or None.
 
     See "Operator-approved roster changes". A seed (no account id) is the
     shipped definition, which no local edit reaches; a local role or specialist
-    must prove it is untouched since ``approved`` (decided_at, proposal id).
+    must prove it is untouched since ``approved`` (decided_at, proposal id),
+    and that the registry's row for it is that very ``agents/<id>/agent.yml``
+    (:func:`_loaded_elsewhere`).
     """
     import stat
 
@@ -1721,9 +1789,19 @@ def _added_role_unchanged(
         return changed
     if later:
         return f"{changed}: {', '.join(later[:3])}"
-    for filename, required in (("agent.yml", True), ("system_prompt.md", False)):
+    # The directory's OWN times too (review round 3, S3-1 (a2)): renaming a
+    # staged directory into ``agents/<id>`` keeps its files' times but moves
+    # the directory's ctime. Its mtime also moves when any entry inside is
+    # created or removed (a first ``learnings.jsonl``); that refuses, fail
+    # closed, and ``/team`` re-attaches. Measured on one Mac before relying on
+    # it: no approved added role's directory was newer than its files.
+    for path, required in (
+        (agent, True),
+        (agent / "agent.yml", True),
+        (agent / "system_prompt.md", False),
+    ):
         try:
-            info = (agent / filename).lstat()
+            info = path.lstat()
         except FileNotFoundError:
             if required:
                 return f"added role {name!r} has no readable definition"
@@ -1735,7 +1813,8 @@ def _added_role_unchanged(
             return f"added role {name!r} has no readable definition"
         if max(info.st_mtime, info.st_ctime) > since:
             return changed
-    return None
+    elsewhere = _loaded_elsewhere(root, agents, role_id, agent)
+    return f"{changed}: {elsewhere}" if elsewhere else None
 
 
 def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str | None:
@@ -1898,7 +1977,7 @@ def _rederivation_widening(
                     reasons.append(f"added role {meta['name']!r} has no readable definition")
                 continue
             reasons.append(
-                _added_role_unchanged(root, meta, (approved_at or {}).get(slot.casefold()))
+                _added_role_unchanged(root, meta, (approved_at or {}).get(slot.casefold()), agents)
             )
             reasons.append(_added_role_beyond_record(meta, recorded_ceilings))
         elif (

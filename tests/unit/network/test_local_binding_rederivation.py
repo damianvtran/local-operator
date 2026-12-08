@@ -899,6 +899,8 @@ def test_an_approved_added_role_widened_by_a_later_agent_proposal_refuses(
     text = str(refused.value)
     assert f"added role 'translator' changed after the operator approved it ({pid})" in text, text
     assert later in text, text
+    # S3-3: the proposal is cited once, never next to its own transaction stem.
+    assert f"{later}-" not in text, text
     assert f"run /team {TEAM} in this session" in text
     assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
     assert _journal(directory) == []
@@ -934,6 +936,108 @@ def test_an_untouched_pinned_added_role_restores(tmp_path: Path) -> None:
     assert authority.rederived is not None
     assert _binding(directory)["delegation"]["roles"]["translator"]["pins"] == ["read"]
     assert move_team._CHECK_ADDED in authority.rederived["verified"]
+
+
+def _read_only_translator(root: Path) -> tuple[Path, Path]:
+    """The S3-1 setup: a bound session and a READ-ONLY translator, not yet
+    approved. Returns (session dir, its ``agents/<id>``)."""
+    _, directory = _bound(root)
+    agents = AgentRegistry(root)
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", ["role", "tools:read"])
+    row = agents.get_agent_by_name("translator")
+    assert row is not None
+    return directory, root / "agents" / row.id
+
+
+def _widened_manifest(agent_dir: Path) -> str:
+    import yaml
+
+    data = yaml.safe_load((agent_dir / "agent.yml").read_text())
+    data["tags"] = ["role", "delegate:yes"]  # unrestricted + delegating
+    return yaml.safe_dump(data)
+
+
+@pytest.mark.parametrize("shadow", ["aaa-shadow", "m-shadow", "zzz-shadow"])
+def test_an_approved_added_role_shadowed_by_another_directory_refuses(
+    tmp_path: Path, shadow: str
+) -> None:
+    """S3-1 (b2): after the approval, a NEW directory whose ``agent.yml`` claims
+    the translator's id with wider tags. The original files keep their times;
+    the registry keys rows by the id inside each file (last read wins), so the
+    time check alone adopted the shadow whenever it iterated later. Several
+    names cover both iteration orders: the refusal must not depend on which
+    one the registry happens to load."""
+    import time
+
+    directory, agent_dir = _read_only_translator(tmp_path)
+    pid = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    time.sleep(0.05)
+    widened = _widened_manifest(agent_dir)
+    (tmp_path / "agents" / shadow).mkdir()
+    (tmp_path / "agents" / shadow / "agent.yml").write_text(widened)
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    text = str(refused.value)
+    assert f"added role 'translator' changed after the operator approved it ({pid})" in text, text
+    assert f"another definition claims its id (agents/{shadow})" in text, text
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_an_approved_added_role_swapped_in_by_rename_refuses(tmp_path: Path) -> None:
+    """S3-1 (a2): a widened copy staged BEFORE the approval, renamed into
+    ``agents/<id>`` after it. The inner files keep their pre-approval times; the
+    directory's own ctime moves with the rename."""
+    import time
+
+    directory, agent_dir = _read_only_translator(tmp_path)
+    staged = tmp_path / "staged" / agent_dir.name
+    staged.mkdir(parents=True)
+    (staged / "agent.yml").write_text(_widened_manifest(agent_dir))
+    (staged / "system_prompt.md").write_text("Translate.")
+    time.sleep(0.05)
+    pid = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    time.sleep(0.05)
+    files = {name: (staged / name).stat().st_ctime for name in ("agent.yml", "system_prompt.md")}
+    agent_dir.rename(tmp_path / "staged" / "original")
+    staged.rename(agent_dir)
+    # The premise of the bypass: the swapped-in files did NOT move.
+    assert {name: (agent_dir / name).stat().st_ctime for name in files} == files
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(
+        TeamIdentityRefused, match=rf"changed after the operator approved it \({pid}\)"
+    ):
+        _restore(tmp_path, directory)
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_an_added_role_loaded_from_another_row_than_its_directory_refuses(
+    tmp_path: Path,
+) -> None:
+    """S3-1, the comparison behind the directory scan: whatever row the registry
+    LOADED must equal ``agents/<id>/agent.yml`` field for field (here a stub
+    registry hands back a widened row with no shadow directory on disk), and an
+    unreadable loaded row refuses too."""
+    _, agent_dir = _read_only_translator(tmp_path)
+    real = AgentRegistry(tmp_path)
+    role_id = agent_dir.name
+    assert move_team._loaded_elsewhere(tmp_path, real, role_id, agent_dir) is None
+    widened = real.get_agent(role_id).model_copy(update={"tags": ["role", "delegate:yes"]})
+    stub = SimpleNamespace(get_agent=lambda _id: widened)
+    assert move_team._loaded_elsewhere(tmp_path, stub, role_id, agent_dir) == (
+        f"the loaded definition is not agents/{role_id}/agent.yml"
+    )
+
+    def missing(_id: str) -> Any:
+        raise KeyError(_id)
+
+    for registry in (None, SimpleNamespace(get_agent=missing)):
+        assert move_team._loaded_elsewhere(tmp_path, registry, role_id, agent_dir) == (
+            "its loaded definition cannot be read"
+        )
 
 
 @pytest.mark.parametrize(
