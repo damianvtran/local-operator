@@ -96,7 +96,11 @@ def _the_owner_confirms_the_grant(monkeypatch: pytest.MonkeyPatch) -> None:
 
     from local_operator.network import relay, store
 
-    monkeypatch.setattr(relay, "async_control_request", AsyncMock(return_value={"op": "ack"}))
+    monkeypatch.setattr(
+        relay,
+        "async_control_request",
+        AsyncMock(return_value={"op": "ack", "detail": {"view": True}}),
+    )
     monkeypatch.setattr(store, "find_own_relay", lambda _root: MagicMock())
 
 

@@ -1472,6 +1472,23 @@ best-effort by design (design D2.1): its TTL expires it and the next beat (15 s)
 states it again, and clamping it to whatever remains of one request's budget would
 make a lease renewal's patience depend on which request happened to arrive first.
 
+**The one exception: a session another device owns.** For a conversation whose
+owner is a PEER, the snapshot, `/history` and `/events` first ask that owner
+whether this device may still view it (`peer_session_view`: one boolean, no
+transcript), once per request and never remembered, because only the owner holds
+the current grant and a warm bridge or a matching replay cursor proves nothing
+about it. The bound is the history-read hop (8 s), measured from the request, not
+the 2 s attach budget. Two answers replace the read, and neither carries data:
+
+- `403` with `code: "remote_view_denied"` — the owner said this device may no
+  longer view the session. Terminal: stop retrying. The bridge has already dropped
+  its replay ring and rotated its epoch, so an old cursor cannot resume.
+- `503` with `code: "remote_view_unavailable"` — the owner could not confirm
+  (silent, timed out, an owner too old to know the op, or a refusal that does not say
+  why). Retryable with backoff; nothing retained is served in the meantime.
+
+Local sessions never ask and are unchanged.
+
 A read makes ONE bounded attempt to attach to an existing runtime and then
 serves the cold facade. It never answers `503` for a session that exists on
 disk, and it never starts a runtime: `POST .../{id}/warm` (fired on the first

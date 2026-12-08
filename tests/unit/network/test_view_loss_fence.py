@@ -261,27 +261,149 @@ class _Sock:
         self.sent.append(data)
 
 
-def test_a_fenced_streams_queued_push_is_not_written_but_its_closed_notice_is() -> None:
-    """The writer's last-moment admission: queued data for a fenced stream is dropped."""
+def _writer_link(*, admitted: bool) -> tuple[Any, list[tuple[Any, str]]]:
+    """A bare ``PeerLink`` whose writer is real and whose server is a recording stub."""
     from local_operator.network.relay import PeerLink
 
+    ended: list[tuple[Any, str]] = []
     link = object.__new__(PeerLink)
     link._closed = threading.Event()  # noqa: SLF001
     link._fenced_streams = {}  # noqa: SLF001
+    link._egress_cs = threading.Lock()  # noqa: SLF001
     link.codec = cast(Any, SimpleNamespace(seal=lambda frame: json.dumps(frame).encode()))
-    link.sock = _Sock()  # type: ignore[assignment]
+    link.sock = cast(Any, _Sock())
     link.bytes_out = 0
     link.frames_out = 0
+    link.server = cast(
+        Any,
+        SimpleNamespace(
+            _egress_admitted=lambda _link: admitted,
+            _schedule_stream_end=lambda lnk, sid: ended.append((lnk, sid)),
+        ),
+    )
+    return link, ended
 
-    push = {"op": "net_stream", "action": "push", "stream": "s1", "frame": {"x": 1}}
-    other = {"op": "net_stream", "action": "push", "stream": "s2", "frame": {"x": 2}}
-    closed = {"op": "net_stream", "action": "closed", "stream": "s1", "reason": "view-revoked"}
-    link.fence_stream("s1")
-    for frame in (push, other, closed):
-        link._write(frame)  # noqa: SLF001
 
-    written = [json.loads(chunk) for chunk in link.sock.sent]  # type: ignore[attr-defined]
-    assert written == [other, closed]
+def _written(link: Any) -> list[dict[str, Any]]:
+    return [json.loads(chunk) for chunk in link.sock.sent]
+
+
+PUSH = {"op": "net_stream", "action": "push", "stream": "s1", "frame": {"x": 1}}
+CLOSED = {"op": "net_stream", "action": "closed", "stream": "s1", "reason": "view-revoked"}
+
+
+def test_the_writer_drops_a_push_when_the_grant_lapsed_while_it_was_queued() -> None:
+    """Admission is decided at the socket, not when the frame was queued."""
+    link, ended = _writer_link(admitted=False)
+
+    link._write(PUSH)  # noqa: SLF001
+
+    assert _written(link) == []
+    assert [sid for _link, sid in ended] == ["s1"]
+    assert "s1" in link._fenced_streams  # noqa: SLF001
+
+
+def test_the_writer_sends_an_admitted_push_and_keeps_the_streams_close_notice() -> None:
+    link, ended = _writer_link(admitted=True)
+
+    link._write(PUSH)  # noqa: SLF001
+    link.fence_stream("s1", wait_s=0.5)
+    link._write(PUSH)  # noqa: SLF001 — fenced now: dropped
+    link._write(CLOSED)  # noqa: SLF001 — control frame: written, and retires the fence
+
+    assert _written(link) == [PUSH, CLOSED]
+    assert not ended
+    assert "s1" not in link._fenced_streams  # noqa: SLF001
+
+
+def test_a_fence_waits_out_a_handoff_already_in_progress() -> None:
+    link, _ended = _writer_link(admitted=True)
+    entered, release = threading.Event(), threading.Event()
+    done = threading.Event()
+
+    def slow_handoff() -> None:
+        with link._egress_cs:  # noqa: SLF001
+            entered.set()
+            release.wait(5)
+
+    threading.Thread(target=slow_handoff, daemon=True).start()
+    assert entered.wait(5)
+
+    def fence() -> None:
+        link.fence_stream("s1", wait_s=5.0)
+        done.set()
+
+    threading.Thread(target=fence, daemon=True).start()
+    assert not done.wait(0.3), "the fence returned while a handoff was still in progress"
+    release.set()
+    assert done.wait(5)
+
+
+def _record(**row: Any) -> Any:
+    member = SimpleNamespace(
+        device_id="d_peer", previous_ids=[], active=True, capabilities=["list", "view"]
+    )
+    for key, value in row.items():
+        setattr(member, key, value)
+    return SimpleNamespace(epoch=3, members=[member])
+
+
+def _link_double(**fields: Any) -> Any:
+    base: dict[str, Any] = {
+        "alive": True,
+        "phase": "member",
+        "network_id": "n1",
+        "device_id": "d_peer",
+        "epoch": 3,
+    }
+    base.update(fields)
+    return SimpleNamespace(**base)
+
+
+def _decide(record: Any, link: Any) -> bool:
+    from local_operator.network.relay import RelayServer
+
+    def load(_network_id: str) -> Any:
+        if isinstance(record, BaseException):
+            raise record
+        return record
+
+    stub = SimpleNamespace(store_view=SimpleNamespace(network=load))
+    return RelayServer._egress_admitted(stub, link)  # type: ignore[arg-type]
+
+
+def test_the_egress_decision_admits_only_a_well_formed_current_view_grant() -> None:
+    assert _decide(_record(), _link_double()) is True
+    # A rotated device: the link still carries the PREVIOUS id.
+    rotated = _record(device_id="d_new", previous_ids=["d_peer"])
+    assert _decide(rotated, _link_double()) is True
+
+    refused = {
+        "no view": _record(capabilities=["list"]),
+        "inactive": _record(active=False),
+        "caps not a list": _record(capabilities="view"),
+        "caps hold a non-string": _record(capabilities=["view", 7]),
+        "alias not iterable": _record(previous_ids=None),
+        "no such member": _record(device_id="d_other"),
+        "unreadable record": RuntimeError("torn"),
+        "no record": None,
+    }
+    for label, record in refused.items():
+        assert _decide(record, _link_double()) is False, label
+
+    ambiguous = _record()
+    ambiguous.members.append(SimpleNamespace(**vars(ambiguous.members[0])))
+    assert _decide(ambiguous, _link_double()) is False, "two rows answer to one id"
+
+    for label, link in {
+        "epoch behind": _link_double(epoch=2),
+        "bool epoch": _link_double(epoch=True),
+        "reconcile link": _link_double(phase="reconcile"),
+        "closed link": _link_double(alive=False),
+        "empty device id": _link_double(device_id=""),
+    }.items():
+        assert _decide(_record(), link) is False, label
+    assert _decide(SimpleNamespace(epoch=True, members=_record().members), _link_double()) is False
 
 
 def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
@@ -310,3 +432,33 @@ def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
     count = RelayServer._fence_view_streams(stub, "n1", "d_new")  # type: ignore[arg-type]
 
     assert sorted(ended) == ["a", "b"] and count == 2
+
+
+def test_the_owner_answers_the_view_probe_explicitly_before_and_after_the_revoke(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The data-free probe a viewer's desktop asks: a boolean, and an explicit ``false``.
+
+    The op is gated on ``list`` so a peer that lost ``view`` but kept ``list`` is TOLD,
+    not merely refused.
+    """
+    server_a, server_b, host_a, port_a = peer_pair
+    record, _host, _port = _pair(peer_pair, monkeypatch, role="read")
+    _seed(server_a.root, SESSION)
+    served = _serve(monkeypatch, server_a.root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
+    owner_id = server_a.identity.device_id
+    try:
+        _warm(server_a.root, SESSION)
+        _viewer(server_b)
+        _dial_to(server_b, record, host_a, port_a)
+
+        before = _call(server_b.root, "peer_session_view", peer=owner_id, session_id=SESSION)
+        assert before.get("op") == "ack" and before["detail"] == {"view": True}, before
+
+        _revoke(server_a, record, server_b.identity.device_id, "view")
+
+        after = _call(server_b.root, "peer_session_view", peer=owner_id, session_id=SESSION)
+        assert after.get("op") == "ack" and after["detail"] == {"view": False}, after
+    finally:
+        _stop_all(served)

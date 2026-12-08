@@ -66,7 +66,10 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import SecretStr
 
-from local_operator.artifacts.progress import ProgressFn, emit_progress
+from local_operator.artifacts.progress import (
+    ProgressFn,
+    emit_progress,
+)
 from local_operator.artifacts.progress import (
     progress_details as _generic_progress_details,
 )
@@ -88,7 +91,10 @@ from local_operator.audiogen.pricing import sound_effect_estimate, voiceover_est
 from local_operator.clients._http import APIError
 from local_operator.imagegen.media import download_asset
 from local_operator.stt.errors import api_error_from_httpx_response
-from local_operator.tts.output_format import PREFERRED_OUTPUT_FORMAT, bitrate_kbps_for
+from local_operator.tts.output_format import (
+    PREFERRED_OUTPUT_FORMAT,
+    bitrate_kbps_for,
+)
 from local_operator.tts.output_format import (
     post_with_format_fallback as _post_at_best_format,
 )

@@ -460,6 +460,8 @@ NET_OPS: tuple[str, ...] = (
     # ``session_id`` (so the session-scope chokepoint decides ownership),
     # capability ``view``, starts nothing.
     "net_session_peek",
+    # The data-free view probe (``relay._op_session_view``): one boolean, no transcript.
+    "net_session_view",
     # AGENT AND TEAM DEFINITIONS (definitions.py). A peer-scope op of its own
     # rather than part of a session op: a definition is install-wide
     # configuration with no owner device, and a create that named one had
@@ -576,6 +578,8 @@ LOCAL_OPS: tuple[str, ...] = (
     # The remote peek's local half (network/peek.py); ``net_session_peek`` is
     # the peer-scope half, so this name may never appear in ``OP_CAPABILITY``.
     "peer_session_peek",
+    # The local half of ``net_session_view`` (a local name: never in ``OP_CAPABILITY``).
+    "peer_session_view",
     # The readiness report (readiness.py): a VIEWER asks its own relay whether
     # one peer (or every peer) can complete work offloaded to it — the link's
     # own reachability, then the peer's install facts. A local op by the
@@ -844,6 +848,9 @@ OP_CAPABILITY: dict[str, str | None] = {
     # journal bytes ``net_session_history`` already serves, through bounded
     # readers, and writes nothing on either device.
     "net_session_peek": "view",
+    # ``list`` on purpose, see ``relay._op_session_view``: a peer that lost ``view`` and
+    # kept ``list`` must be able to hear ``view: false`` rather than a bare refusal.
+    "net_session_view": "list",
     # ``admin``, and the conservative choice is deliberate. Installing a
     # definition writes DURABLE, install-wide state on the receiving device and
     # changes what every FUTURE session there resolves by name — which is

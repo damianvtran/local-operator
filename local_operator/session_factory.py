@@ -77,7 +77,9 @@ from local_operator.resume import ResumeNotFound, resume_dir
 # docstring states why it must stay that way): read here so a resumed
 # conversation's gate starts in the mode its human left it in. Aliased so the
 # call site reads as a policy question rather than a bare ``read_override``.
-from local_operator.session.approval_policy import may_inherit_local_auto
+from local_operator.session.approval_policy import (
+    may_inherit_local_auto,
+)
 from local_operator.session.approval_policy import (
     read_override as read_approval_override,
 )

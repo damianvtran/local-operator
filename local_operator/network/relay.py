@@ -5197,13 +5197,14 @@ class _Stream:
     #: and two writers on one socket interleave into unparseable JSON.
     lock: threading.Lock = field(default_factory=threading.Lock)
     pump: "threading.Thread | None" = None
-    #: OWNER HALF ONLY. Serialises "is this peer still admitted?" with "hand the
-    #: frame to the link" (``RelayServer._stream_send``) and with the fence that ends
-    #: the stream, so a frame is either admitted before the grant change or never.
+    #: OWNER HALF ONLY. Guards the one-way ``ending`` transition below so exactly one
+    #: teardown runs per stream, however many threads notice the lapse at once.
     egress_lock: threading.Lock = field(default_factory=threading.Lock)
-    #: OWNER HALF ONLY. Set under ``egress_lock`` once the peer's grant was seen to
-    #: have lapsed: nothing is handed to the link for this stream after it.
+    #: OWNER HALF ONLY. True once the peer's grant was seen to have lapsed: no producer
+    #: queues more data for this stream, and the link writer drops what is queued.
     fenced: bool = False
+    #: OWNER HALF ONLY. True once a teardown owns this stream (see ``egress_lock``).
+    ending: bool = False
 
     def write_to_viewer(self, frame: dict[str, Any]) -> bool:
         """Write one session frame to the viewer socket, or buffer it."""
@@ -5432,10 +5433,15 @@ class PeerLink:
         self.late_stream_frames = 0
         #: Owner-half streams whose peer lost ``view``: a ``push`` for one of these that
         #: is still QUEUED when the writer reaches it is dropped instead of sealed
-        #: (:meth:`fence_stream`). Insertion-ordered and capped so a long-lived link
-        #: cannot grow it without bound; an evicted id belongs to a stream that was
-        #: closed long ago, and the owner no longer produces frames for it.
+        #: (:meth:`fence_stream`). An id leaves the set only when the writer writes that
+        #: stream's ``closed`` notice: the queue is FIFO and producers stop at the fence,
+        #: so every earlier push has been resolved by then. No eviction -- a bounded set
+        #: would forget a fence while data for it was still queued.
         self._fenced_streams: dict[str, None] = {}
+        #: Held by the writer across [admission check, seal, socket handoff] of ONE
+        #: stream push, and waited out (bounded) by :meth:`fence_stream`, so a fence
+        #: that returns has outlasted any handoff already in progress.
+        self._egress_cs = threading.Lock()
         #: When :meth:`RelayServer.note_link_activity` last PERSISTED this link's
         #: liveness onto the member row (throttled; zero = never).
         self.seen_persisted_at = 0.0
@@ -5836,31 +5842,56 @@ class PeerLink:
             wrote = True
         return wrote
 
-    def fence_stream(self, stream_id: str) -> None:
-        """Drop every not-yet-written ``push`` for ``stream_id``, now and from here on.
+    def fence_stream(self, stream_id: str, *, wait_s: float = 2.0) -> None:
+        """Stop ``stream_id``'s data at the writer, and wait out a handoff in progress.
 
-        The final write admission: the writer consults this at the last moment before
-        sealing, so data queued before a grant lapsed does not leave afterwards.
-        Bytes already handed to the socket are not recalled. Control frames for the
-        stream (its ``closed`` notice) are NOT dropped -- the peer must learn it ended.
+        The id is recorded FIRST, so the writer's next admission sees it; the wait on
+        the egress section then returns only after any handoff that began before the
+        fence has finished (bounded: a peer that is not draining its socket cannot hold
+        a revoke past ``wait_s``). Bytes already handed to the kernel are not recalled.
+        Must not be called from the writer thread.
         """
         self._fenced_streams[stream_id] = None
-        while len(self._fenced_streams) > 1024:
-            self._fenced_streams.pop(next(iter(self._fenced_streams)), None)
+        if self._egress_cs.acquire(timeout=wait_s):
+            self._egress_cs.release()
 
     def _write(self, frame: dict[str, Any]) -> None:
         if self._closed.is_set():
             return
-        if (
-            frame.get("op") == "net_stream"
-            and frame.get("action") == "push"
-            and frame.get("stream") in self._fenced_streams
-        ):
+        if frame.get("op") == "net_stream" and frame.get("action") == "push":
+            self._write_push(frame)
             return
         payload = self.codec.seal(frame)
         self.sock.sendall(payload)
         self.bytes_out += len(payload)
         self.frames_out += 1
+        if frame.get("op") == "net_stream" and frame.get("action") == "closed":
+            # Producers stopped at the fence and the queue is FIFO: every push for this
+            # stream is behind us, so its fence has done its job.
+            self._fenced_streams.pop(str(frame.get("stream") or ""), None)
+
+    def _write_push(self, frame: dict[str, Any]) -> None:
+        """THE FINAL OWNER-SIDE ADMISSION for session data: the moment before the socket.
+
+        Enqueueing is not admission -- a frame can wait here while a grant is
+        withdrawn by any writer, in or out of this process. So the peer's CURRENT grant
+        is read (one validated record read, :meth:`RelayServer._egress_admitted`) inside
+        the same section that seals and hands the bytes over, and a fence waits that
+        section out. A denial drops the frame, remembers the stream so nothing else for
+        it is written, and asks the server to end it (never from this thread).
+        """
+        stream_id = str(frame.get("stream") or "")
+        with self._egress_cs:
+            if stream_id in self._fenced_streams:
+                return
+            if not self.server._egress_admitted(self):  # noqa: SLF001 — the server's own predicate
+                self._fenced_streams[stream_id] = None
+                self.server._schedule_stream_end(self, stream_id)  # noqa: SLF001
+                return
+            payload = self.codec.seal(frame)
+            self.sock.sendall(payload)
+            self.bytes_out += len(payload)
+            self.frames_out += 1
 
     def request(
         self, frame: dict[str, Any], *, timeout: float | None = None
@@ -6593,6 +6624,9 @@ class RelayServer:
             # ownership rule, and the ONE op here that neither starts nor stops
             # anything on this device (see the handler).
             "net_session_history": self._op_session_history,
+            # The data-free authority probe a viewer's desktop asks before it serves
+            # anything it retained from this device (see ``_op_session_view``).
+            "net_session_view": self._op_session_view,
             "net_session_lifecycle": self._op_session_lifecycle,
             "net_pair_ready": self._op_pair_ready,
             "net_pair_abort": self._op_pair_abort,
@@ -12112,6 +12146,39 @@ class RelayServer:
             return {"engaged": False, "detail": error, "session_id": session_id}
         return {"engaged": True, "detail": "runtime joining", "session_id": session_id}
 
+    def _op_session_view(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
+        """Whether THIS link's peer may view one of this device's sessions right now.
+
+        DATA-FREE BY CONSTRUCTION: the reply is one boolean. It exists so a viewer's
+        desktop can ask the only party that holds the current grant -- this device --
+        before it serves anything it retained, without transferring a transcript row to
+        learn the answer. The op is gated on ``list``, not ``view``, on purpose: a peer
+        that just lost ``view`` but kept ``list`` reaches this handler and is told
+        ``view: false`` EXPLICITLY, instead of an indistinguishable refusal. The session
+        scope (the session must live on this device) is decided at the authoriser's
+        chokepoint, and the answer is the SAME predicate the link writer applies to every
+        pushed frame, so the probe and the stream cannot disagree.
+        """
+        if not str(frame.get("session_id") or ""):
+            raise MeshRefusal("protocol_error", "net_session_view must name a session_id")
+        return {"view": self._egress_admitted(link)}
+
+    def _ctl_peer_view(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Ask a peer whether this device may still view one of ITS sessions.
+
+        The local half of ``net_session_view``: a READ-SIZED hop (one boolean, no disk),
+        bounded by the same number the history reads use so the two cannot drift.
+        """
+        session_id = str(frame.get("session_id") or "")
+        if not session_id:
+            raise MeshRefusal("protocol_error", "peer_session_view must name a session_id")
+        return self._local_peer_call(
+            "net_session_view",
+            str(frame.get("peer") or ""),
+            timeout=session_history_hop_bound_s(),
+            session_id=session_id,
+        )
+
     def _op_session_history(self, link: PeerLink, frame: dict[str, Any]) -> dict[str, Any]:
         """One bounded page of THIS device's stored journal for one of its sessions.
 
@@ -13858,6 +13925,17 @@ class RelayServer:
             )
         except session_dial.OwnerUnreachable as exc:
             raise MeshRefusal("session_unreachable", str(exc)) from exc
+        # THE GRANT AT THE MOMENT THE STREAM WOULD START, from the same validated read the
+        # writer uses for every frame. The authoriser decided this open an instant ago;
+        # this closes the gap to the first byte, and a refusal here costs no stream entry
+        # and no audit row (nothing opened).
+        if not self._egress_admitted(link):
+            dial.close()
+            raise MeshRefusal(
+                "not_authorised",
+                f"{self._peer_label(link.device_id)} may not do that here (it does not hold "
+                "the 'view' capability)",
+            )
         stream = _Stream(
             stream_id=stream_id,
             session_id=session_id,
@@ -13872,17 +13950,7 @@ class RelayServer:
         # opening relay buffers every push until it has written its own ack to
         # its viewer (see _Stream.pending), so the viewer still reads the
         # response to stream_open first.
-        # THE WELCOME IS SESSION DATA TOO (transcript window, frontend state), so it
-        # crosses the same egress doorway as every later frame: a peer whose grant
-        # lapsed between the open's authorisation and this line gets a refusal, not
-        # a snapshot.
-        if self._stream_send(stream, welcome) != "sent":
-            self._close_stream(stream_id, notify_peer=False, cause="view-revoked")
-            raise MeshRefusal(
-                "not_authorised",
-                f"{self._peer_label(link.device_id)} may not do that here (it does not hold "
-                "the 'view' capability)",
-            )
+        link.send({"op": "net_stream", "action": "push", "stream": stream_id, "frame": welcome})
         stream.pump = threading.Thread(
             target=self._stream_pump,
             args=(stream,),
@@ -13961,78 +14029,115 @@ class RelayServer:
     def _egress_admitted(self, link: "PeerLink") -> bool:
         """Whether ``link``'s peer may RECEIVE session data from this device right now.
 
-        INVARIANT: no session byte is handed to the link for a peer whose current
-        member row lacks ``view``. Opening a stream cost ``view`` once; the row is
-        the live authority and a receiver-local ``member revoke`` edits it without
-        touching an open pipe (and a writer outside this process can too), so the
-        decision is re-made from ONE validated read of the record per outbound
-        frame -- never from a cached stat or a capability set bound at open. The
-        read, the epoch and the member are judged together so the answer cannot mix
-        two versions of the record.
+        INVARIANT: no session byte is handed to the socket for a peer whose current
+        member row lacks ``view``. Opening a stream cost ``view`` once; the row is the
+        live authority and a receiver-local ``member revoke`` edits it without touching
+        an open pipe (and a writer outside this process can too), so the decision is
+        re-made from ONE validated read of the record per outbound frame by the link
+        writer (:meth:`PeerLink._write_push`) -- never from a cached stat, or from a
+        capability set bound when the stream opened.
 
-        Terms: the record loads and validates; the link authenticated at the epoch
-        the record holds and is a full member link (a ``reconcile`` or ``pair`` link
-        carries no session data); the canonical member row (a rotated device's old
-        id resolves to its successor) is active and holds ``view``. A plain
-        ``untrusted`` transition stays admission-only, as ``set_trust`` documents;
-        the panic paths close links outright. ANY failure to decide -- a missing or
-        unreadable record -- is a refusal, so teardown runs normally.
+        Every field the decision reads is checked for SHAPE as well as value, so a
+        malformed record cannot read as "allowed": ids are non-empty strings; epochs are
+        real integers (a bool is not one) and equal; exactly one row answers to the
+        link's device id (its own id or a rotated predecessor); that row is active; its
+        capabilities are a list of strings containing ``view``. The link must be a full
+        member link (a ``reconcile`` or ``pair`` link carries no session data). A plain
+        ``untrusted`` transition stays admission-only, as ``set_trust`` documents; the
+        panic paths close links outright. ANY failure to decide -- a missing or unreadable
+        record, an unexpected shape -- is a refusal, so teardown runs normally.
         """
-        if not link.alive or link.phase != "member":
-            return False
         try:
-            record = self.store_view.network(link.network_id)
-            if record is None or record.epoch != link.epoch:
+            if not link.alive or link.phase != "member":
                 return False
-            member = record.member(link.device_id)
-            return bool(member is not None and member.active and "view" in member.capabilities)
+            network_id, device_id = link.network_id, link.device_id
+            if not (isinstance(network_id, str) and network_id):
+                return False
+            if not (isinstance(device_id, str) and device_id):
+                return False
+            record = self.store_view.network(network_id)
+            if record is None:
+                return False
+            if type(record.epoch) is not int or type(link.epoch) is not int:
+                return False
+            if record.epoch != link.epoch:
+                return False
+            for row in record.members:
+                aliases = row.previous_ids
+                if not isinstance(aliases, (list, tuple)) or not all(
+                    isinstance(alias, str) for alias in aliases
+                ):
+                    return False
+            rows = [
+                row
+                for row in record.members
+                if row.device_id == device_id or device_id in row.previous_ids
+            ]
+            if len(rows) != 1 or rows[0].active is not True:
+                return False
+            caps = rows[0].capabilities
+            if not isinstance(caps, (list, tuple)) or not all(type(c) is str for c in caps):
+                return False
+            return "view" in caps
         except Exception:  # noqa: BLE001 — undecidable is denied, never "still allowed"
             return False
 
     def _stream_send(self, stream: _Stream, frame: dict[str, Any]) -> str:
-        """The ONE owner-side doorway for session data to a peer: welcome AND pump.
+        """Queue one owner frame for the peer: ``"sent"``, ``"gone"`` or ``"denied"``.
 
-        Returns ``"sent"``, ``"gone"`` (no link, or the link would not take it) or
-        ``"denied"`` (the peer is no longer admitted; the stream is now fenced).
-        The check and the hand-off to the link run under the stream's egress lock,
-        and the fence that ends the stream takes the same lock, so a revoke is
-        ordered against every frame: a frame is either handed over before the fence
-        or refused after it. What is already on the wire (or in the kernel buffer)
-        is not recalled; what is merely QUEUED for the writer is dropped by
-        :meth:`PeerLink.fence_stream`.
+        THIS IS NOT ADMISSION. The decision is made by the link writer at the moment
+        before the socket (:meth:`PeerLink._write_push`); this only refuses to queue more
+        for a stream that is already fenced, so a fence is not followed by a queue of data
+        that will only be dropped. A frame that slips in around a fence is dropped by the
+        writer's own check.
         """
-        with stream.egress_lock:
-            if stream.closed or stream.fenced:
-                return "denied" if stream.fenced else "gone"
-            link = stream.link
-            if link is None:
-                return "gone"
-            if not self._egress_admitted(link):
-                stream.fenced = True
-                link.fence_stream(stream.stream_id)
-                return "denied"
-            ok = link.send(
-                {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
-            )
-            return "sent" if ok else "gone"
+        if stream.fenced:
+            return "denied"
+        link = stream.link
+        if stream.closed or link is None:
+            return "gone"
+        ok = link.send(
+            {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
+        )
+        return "sent" if ok else "gone"
+
+    def _schedule_stream_end(self, link: "PeerLink", stream_id: str) -> None:
+        """Ask for ``stream_id`` to be ended after the writer denied its data.
+
+        Called ON THE WRITER THREAD, which must never wait for the very queue it drains:
+        the teardown (a ``closed`` notice into that queue, a socket close) runs on its own
+        short-lived thread, once per stream (``ending`` is a one-way latch).
+        """
+        with self._streams_lock:
+            stream = self._streams.get(stream_id)
+        if stream is None or stream.dial is None or stream.link is not link:
+            return
+        threading.Thread(
+            target=self._end_fenced_stream,
+            args=(stream,),
+            name=f"mesh-stream-end-{stream_id[:8]}",
+            daemon=True,
+        ).start()
 
     def _end_fenced_stream(self, stream: _Stream) -> None:
         """End an owner-half stream whose peer lost ``view``, without a reciprocal grant.
 
-        Fence first (under the egress lock, so no later frame is admitted and the
-        writer drops what is queued), then tell the peer with the link-bound
-        ``closed`` notification -- the same frame an owner that went away sends, which
-        the opening relay accepts on the strength of the authenticated link and the
-        stream id alone. A ``close`` REQUEST would need ``view`` ON THE VIEWER and
-        grants are receiver-local, so a peer that did not grant us ``view`` would
-        refuse it and stay attached to a dead pipe.
+        Exactly one teardown per stream (``ending``). Fence first (producers stop; the
+        writer drops what is queued and a handoff in progress is waited out), then tell
+        the peer with the link-bound ``closed`` notification -- the same frame an owner
+        that went away sends, which the opening relay accepts on the strength of the
+        authenticated link and the stream id alone. A ``close`` REQUEST would need ``view``
+        ON THE VIEWER and grants are receiver-local, so a peer that did not grant us
+        ``view`` would refuse it and stay attached to a dead pipe.
         """
         with stream.egress_lock:
+            if stream.ending:
+                return
+            stream.ending = True
             stream.fenced = True
-            link = stream.link
-            if link is not None:
-                link.fence_stream(stream.stream_id)
+        link = stream.link
         if link is not None:
+            link.fence_stream(stream.stream_id)
             link.send(
                 {
                     "op": "net_stream",
@@ -16411,6 +16516,7 @@ class RelayServer:
             "peer_session_stop": self._ctl_peer_stop,
             "peer_session_stop_idle": self._ctl_peer_stop_idle,
             "peer_session_history": self._ctl_peer_history,
+            "peer_session_view": self._ctl_peer_view,
         }
 
     def _ctl_ls(self, frame: dict[str, Any]) -> list[dict[str, Any]]:

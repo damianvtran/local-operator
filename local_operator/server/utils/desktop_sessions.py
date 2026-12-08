@@ -1893,17 +1893,6 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     return MoveReceipt(cwd=resolved, label=label, outcome=outcome, will_wait=will_wait)
 
 
-#: How long one owner confirmation of a remote read stays good (seconds). One pane
-#: opens events, history and a snapshot within a few hundred milliseconds; this is
-#: the stated bound on how stale a RETAINED read's authorisation may be.
-REMOTE_VIEW_RECHECK_S = 2.0
-
-#: The owner's refusal codes that mean "this device may not read that": a denial,
-#: not a transport problem. Anything else that is not an ``ack`` is "could not
-#: confirm" and fails closed as unavailable.
-REMOTE_VIEW_DENIAL_CODES = frozenset({"not_authorised", "not_a_member", "epoch_stale"})
-
-
 class RemoteViewDenied(Exception):
     """The owning device refused this device's read of the conversation."""
 
@@ -2165,11 +2154,6 @@ class DesktopSessionBridge:
         self.sequence = 0
         self.replay: deque[tuple[dict[str, Any], int]] = deque()
         self.replay_bytes = 0
-        #: When the owner last confirmed this device may read this conversation
-        #: (monotonic; 0 = never / denied), and the lock that single-flights the probe.
-        #: See :meth:`authorize_remote_view`.
-        self._view_ok_at = 0.0
-        self._view_check_lock = asyncio.Lock()
         #: Recent one-shot announcements (see :meth:`publish_once`), oldest first.
         #: Cleared with the replay on every epoch change, because a new epoch is a
         #: connection whose cursor cannot reach the old frames anyway.
@@ -8779,65 +8763,55 @@ class DesktopSessionBridge:
         return sub
 
     async def authorize_remote_view(self) -> None:
-        """Ask the OWNER whether this device may read this conversation, right now.
+        """Ask the OWNER whether this device may read this conversation, for THIS read.
 
-        INVARIANT: a bridge for a conversation that lives on ANOTHER device serves
-        nothing it retained -- the replay ring, the hydrated window, a snapshot --
-        to a reader unless the owner has just answered a bounded read for this exact
-        session and this device. The owner's relay is the only party that holds the
-        current grant (``member revoke`` is receiver-local and does not rotate
-        anything), so a bridge that is still warm, or a cursor that still matches
-        this epoch, proves nothing about it.
+        INVARIANT: a bridge for a conversation that lives on ANOTHER device releases
+        nothing it retained -- the replay ring, the hydrated window, a snapshot -- unless
+        the owner answered, for this request, that this device may still view this
+        session. The owner's relay is the only party that holds the current grant
+        (``member revoke`` is receiver-local and rotates nothing), so a warm bridge, a
+        cursor that matches this epoch, or an earlier "yes" proves nothing about it:
+        there is NO remembered positive, and concurrent reads each ask for themselves.
 
-        The probe is the one-row transcript read the stored-history fallback already
-        uses, so it is exactly the question "would a fresh transcript read be
-        answered?". An answer is remembered for :data:`REMOTE_VIEW_RECHECK_S` so a
-        burst (events + history + snapshot of one pane) costs one round trip; that is
-        the stated bound on how long a lapse can go unnoticed by a RETAINED read
-        (live frames are fenced by the owner itself, immediately).
+        The probe is ``peer_session_view``: one boolean, no transcript row. ONE deadline
+        runs from the moment this read asks until the answer is in hand, sized to the
+        real hop (``session_history_client_bound_s``), so a silent owner costs each read
+        that bound once, never a multiple of it.
 
-        A refusal discards what was staged for this reader (ring, announcements, and
-        a new epoch so an old cursor cannot address them) and raises
-        :class:`RemoteViewDenied`. An owner that cannot be asked raises
-        :class:`RemoteViewUnavailable` instead: undecidable is not permitted, but it
-        is a different answer for the renderer (retry) than a denial (stop).
-        A local bridge is its own authority and returns at once.
+        ``view: false`` (the owner said so explicitly) discards what the bridge staged
+        and raises :class:`RemoteViewDenied`. Anything else that is not ``view: true`` --
+        silence, a timeout, a refusal that does not say why, an owner too old to know the
+        op -- raises :class:`RemoteViewUnavailable`: nothing retained is served, and the
+        renderer may retry. A local bridge is its own authority and returns at once.
         """
         row = self.remote_row
         if row is None:
             return
-        async with self._view_check_lock:
-            if time.monotonic() - self._view_ok_at < REMOTE_VIEW_RECHECK_S:
-                return
-            from local_operator.network import relay, store
+        from local_operator.network import relay, store
 
-            record = await asyncio.to_thread(store.find_own_relay, self.root)
-            if record is None:
-                raise RemoteViewUnavailable("this device's mesh relay is not running")
-            try:
+        bound = relay.session_history_client_bound_s()
+        try:
+            async with asyncio.timeout(bound):
+                record = await asyncio.to_thread(store.find_own_relay, self.root)
+                if record is None:
+                    raise RemoteViewUnavailable("this device's mesh relay is not running")
                 reply = await relay.async_control_request(
                     record,
-                    "peer_session_history",
-                    timeout=READ_ATTACH_BUDGET_S,
+                    "peer_session_view",
+                    timeout=bound,
                     peer=row.owner_device,
                     session_id=self.session_id,
-                    limit=1,
                 )
-            except (OSError, TimeoutError, ConnectionError) as error:
-                raise RemoteViewUnavailable(f"the owning device did not answer: {error}") from None
-            if isinstance(reply, dict) and reply.get("op") == "ack":
-                self._view_ok_at = time.monotonic()
-                return
-            self._view_ok_at = 0.0
-            code = str(reply.get("code") or "") if isinstance(reply, dict) else ""
-            if code in REMOTE_VIEW_DENIAL_CODES:
-                self._discard_retained_remote_state()
-                raise RemoteViewDenied(
-                    str(reply.get("message") or "the owning device does not allow this view")
-                    if isinstance(reply, dict)
-                    else "the owning device does not allow this view"
-                )
-            raise RemoteViewUnavailable("the owning device could not confirm this view")
+        except (OSError, TimeoutError, ConnectionError):
+            raise RemoteViewUnavailable("the owning device did not answer") from None
+        detail = reply.get("detail") if isinstance(reply, dict) else None
+        verdict = detail.get("view") if isinstance(detail, dict) else None
+        if isinstance(reply, dict) and reply.get("op") == "ack" and verdict is True:
+            return
+        if isinstance(reply, dict) and reply.get("op") == "ack" and verdict is False:
+            self._discard_retained_remote_state()
+            raise RemoteViewDenied("the owning device does not allow this view")
+        raise RemoteViewUnavailable("the owning device could not confirm this view")
 
     def _discard_retained_remote_state(self) -> None:
         """Forget what this bridge retained from a peer that no longer allows the view.
