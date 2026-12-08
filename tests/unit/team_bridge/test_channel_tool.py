@@ -1087,7 +1087,8 @@ async def test_channel_reads_model_copy_is_compact_and_drops_unused_row_fields()
         assert model.startswith(f"{BRIDGE_BODY_READ_HEAD}\n\n")
         body = model[len(BRIDGE_BODY_READ_HEAD) + 2 :]
         assert '": ' not in body and '", "' not in body
-        assert "body_hash" not in body and "sender_delivery_summary" not in body
+        assert "body_hash" not in body
+        assert "sender_delivery_summary" in body
         # The raw page the renderers parse is untouched, fields included.
         raw = _bridge_json_tail(outcome["content"])
         assert isinstance(raw, dict)
@@ -1095,6 +1096,7 @@ async def test_channel_reads_model_copy_is_compact_and_drops_unused_row_fields()
     page = json.loads(history[_INLINE_DATA_KEY][len(BRIDGE_BODY_READ_HEAD) + 2 :])
     assert [row["seq"] for row in page["messages"]] == list(range(1, 21))
     assert page["messages"][0]["body"] == rows[0]["body"]
+    assert page["messages"][0]["sender_delivery_summary"] == rows[0]["sender_delivery_summary"]
     assert page["has_more"] is True
     # The scripted rows themselves were not mutated by the projection.
     assert all("body_hash" in row for row in rows)

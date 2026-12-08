@@ -132,6 +132,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "an {{addressed}} slot (bridge-screen-v5/v6); 'direct' is the strictest reading"
         ),
     )
+    parser.add_argument(
+        "--sender-kind",
+        default="",
+        choices=("", "human", "agent", "integration", "unknown"),
+        help=(
+            "sender-class default for rows without a 'sender_kind' field, needed by a template "
+            "with a {{sender_kind}} slot (bridge-screen-v9+); empty defaults fail closed to "
+            "'unknown'"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the plan; make no call")
     parser.add_argument(
         "--resume",
@@ -258,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             max_calls=args.max_calls,
             organization=args.organization,
             addressed=args.addressed,
+            sender_kind=args.sender_kind,
         )
     except sb.PlanError as error:
         print(f"plan refused: {error}", file=sys.stderr)

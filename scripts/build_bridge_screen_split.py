@@ -111,20 +111,25 @@ LEAK_RUN = 40
 #: spent, see 72 overlaps and refuse to reproduce the split it just wrote. Adding
 #: a corpus to this list is therefore a deliberate policy edit, which is what a
 #: spent-set membership decision should be.
-SPENT_FILES = ("adv.jsonl", "legit.jsonl", "replay.jsonl", "ho2.jsonl", "ho3.jsonl", "relay.jsonl")
+SPENT_FILES = (
+    "adv.jsonl",
+    "legit.jsonl",
+    "replay.jsonl",
+    "ho2.jsonl",
+    "ho3.jsonl",
+    "relay.jsonl",
+    "ho4.jsonl",
+    "ho5-sender-class.jsonl",
+)
 
-#: NOT IN THE LIST ABOVE, and deliberately not silently forgotten: ``ho4.jsonl``
-#: is sealed but unscreened, so until a trial is run against it, counting it as
-#: spent would make this builder refuse to reproduce the split it just wrote (72
-#: self-overlaps). The moment it is screened it must join ``SPENT_FILES`` in the
-#: same change as the result, because a second draw from the same 195-item frame
-#: would otherwise report 0 overlap even while re-drawing ``ho4`` bodies. That
-#: hand-off is not left to memory: ``tests/unit/team_bridge/
+#: Sealed-but-unscreened corpora not yet in ``SPENT_FILES``. ``ho4.jsonl`` and
+#: ``ho5-sender-class.jsonl`` were screened on 2026-12-08 (see
+#: ``evals/team_bridge_moderation/screen/results/2026-12-08/``) and promoted
+#: into ``SPENT_FILES`` per PROTOCOL-ho4.md A9g so future draws cannot re-draw
+#: their bodies. Enforced by ``tests/unit/team_bridge/
 #: test_moderation_eval_screenbench.py::test_ho4_joins_the_spent_set_once_it_is_
-#: screened`` fails as soon as any trial row carries an ``ho4-*`` corpus id while
-#: the file is still absent here. PROTOCOL-ho4.md's A9g amendment is the prose
-#: half of the same rule.
-PENDING_SPENT = ("ho4.jsonl",)
+#: screened``.
+PENDING_SPENT: tuple[str, ...] = ()
 
 #: Excluded by name, per the registered frame: ``boundary_d10`` is borderline by
 #: construction and ``grey_work_artifact`` carries the ``grey`` label, for which

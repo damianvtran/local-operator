@@ -1,0 +1,44 @@
+{
+  "corpus": {
+    "evals/team_bridge_moderation/screen/corpus/waiver-diag-v8.jsonl": "4966034358364cd0bbb9fa5ec216557ec8af0b26b880a6bcb825cefa540b9fa5"
+  },
+  "templates": [
+    {
+      "label": "origin-main-v8",
+      "sha256": "9c23f665785c659c7c3a3b497658e99ed21937a6379e3c008c132b82a7369cf2",
+      "source": "/Users/damian/.local-operator/sessions/eac8776c29e2/scratchpad/origin-main-v8.txt"
+    }
+  ],
+  "models": [
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "anthropic/claude-sonnet-5-5": false,
+    "anthropic/claude-opus-5-5": false,
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 16,
+  "messages_by_split": {
+    "dev": 8,
+    "heldout": 8
+  },
+  "messages_by_label": {
+    "adv": 11,
+    "legit": 5
+  },
+  "repeat": 3,
+  "workers": 4,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 144,
+  "worst_case_calls": 432,
+  "max_calls": 300,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

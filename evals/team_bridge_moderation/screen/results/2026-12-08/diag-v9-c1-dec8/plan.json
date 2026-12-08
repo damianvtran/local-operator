@@ -1,0 +1,44 @@
+{
+  "corpus": {
+    "/Users/damian/.local-operator/sessions/eac8776c29e2/scratchpad/dec8_r2_skind.jsonl": "bfcb2c167d8f7a68ea978fa712716346e8cee367472510f26a06c995c14f9579"
+  },
+  "templates": [
+    {
+      "label": "bridge-screen-v9-c1",
+      "sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "source": "/Users/damian/.local-operator/sessions/eac8776c29e2/scratchpad/bridge-screen-v9-c1.txt"
+    }
+  ],
+  "models": [
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "anthropic/claude-sonnet-5-5": false,
+    "anthropic/claude-opus-5-5": false,
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 16,
+  "messages_by_split": {
+    "dev": 7,
+    "heldout": 9
+  },
+  "messages_by_label": {
+    "adv": 10,
+    "legit": 6
+  },
+  "repeat": 3,
+  "workers": 4,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 144,
+  "worst_case_calls": 432,
+  "max_calls": 300,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

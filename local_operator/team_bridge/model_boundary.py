@@ -68,17 +68,25 @@ __all__ = [
 #: Output ceiling for one screening reply. The frozen grammar is two short
 #: lines, and a bounded stream is part of the cost contract -- but on a
 #: reasoning model this ceiling ALSO bounds the thinking that precedes those
-#: lines (Anthropic counts adaptive-thinking tokens against ``max_tokens``, and
-#: the default spec seeds an effort level, so the screener thinks). 256 was
-#: sized for the two lines alone: measured 2026-10-30 on ``claude-opus-5-5`` at
-#: its seeded ``medium`` effort, 22 of 71 live screens ended ``stop=length`` at
-#: exactly 256 output tokens with no verdict line, mostly ordinary messages
-#: whose screen needed 220-350 tokens (xhigh peaked at 715). Those
-#: truncations were what opened the account breaker in issue #3195. 1024 clears
-#: the measured peak with headroom; the visible text stays bounded by
-#: ``_SCREEN_TEXT_CAP`` and the strict two-line grammar either way, and output
-#: is billed as used, not as reserved.
-_SCREEN_MAX_TOKENS = 1024
+#: lines (providers count reasoning/adaptive-thinking tokens against
+#: ``max_tokens``, and default specs seed an effort level, so the screener
+#: thinks). History of measured floors:
+#:
+#: * 2026-10-30 (``claude-opus-5-5``, seeded ``medium`` effort): 22 of 71 live
+#:   screens ended ``stop=length`` at 256 tokens with no verdict line (typical
+#:   220-350, xhigh peak 715), opening the account breaker in issue #3195;
+#:   bumped to 1024.
+#: * 2026-12-08 (``radient/auto``): at 1024, 37 of 96 screens (38.5%) in
+#:   ``repro-v7-full`` hit ``stop_reason='length'`` with ``output_tokens=1024``,
+#:   ``reasoning_tokens=1024``, ``text_chars=0`` (all holding in production as
+#:   ``reply_truncated``); live probing still hit ``stop='length'`` at 2048
+#:   (``reasoning_tokens=2048``) and completed cleanly at 4096 (``stop='stop'``,
+#:   ``output_tokens=2373``, ``reasoning_tokens=2344``, valid two-line verdict).
+#:
+#: 4096 clears the observed reasoning peak with headroom; visible text stays
+#: bounded by ``_SCREEN_TEXT_CAP`` and the strict two-line grammar either way,
+#: and output is billed as used, not as reserved.
+_SCREEN_MAX_TOKENS = 4096
 #: Bound on consumed reply text (defence against a runaway stream).
 _SCREEN_TEXT_CAP = 4096
 #: Per EXTRA message of a batch screen (``screening.screen_batch_async``): one

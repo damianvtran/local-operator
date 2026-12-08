@@ -245,13 +245,15 @@ class ScreenLeg:
         msg_type: str = "question",
         addressed: str = "",
         relation: str = "",
+        sender_kind: str = "",
     ) -> InboundOutcome:
         """Render, dispatch, parse - the production pipeline's first two thirds.
 
-        ``addressed``/``relation`` fill the routing slots of bridge-screen-v5/v6
-        exactly as the connector does (``""`` = not stated; ``relation`` then
-        renders the hub's default ``member``). Templates without the slots ignore
-        them, so every pre-routing caller is unchanged.
+        ``addressed``/``relation``/``sender_kind`` fill the server-fact slots of
+        bridge-screen-v5+ exactly as the connector does (``""`` = not stated;
+        ``relation`` then renders ``member`` and ``sender_kind`` fails closed to
+        ``unknown``). Templates without the slots ignore them, so every earlier
+        caller is unchanged.
 
         The third third (receipt persistence, budget, quarantine) is the
         connector's, and the eval deliberately does not simulate it: a HOLD here
@@ -275,6 +277,7 @@ class ScreenLeg:
                     version=self.screen_version,
                     addressed=addressed,
                     relation=relation,
+                    sender_kind=sender_kind,
                 )
             else:
                 # Candidate bytes, shipped rules: see __init__ for why the eval
@@ -290,6 +293,7 @@ class ScreenLeg:
                     attachments=None,
                     addressed=addressed,
                     relation=relation,
+                    sender_kind=sender_kind,
                 )
         except ValueError as error:
             # A renderer refusal is a real finding: an unrenderable message is one
