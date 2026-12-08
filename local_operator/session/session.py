@@ -14469,6 +14469,9 @@ class Session:
     #: Lookback window for the same-account peer-message ``sender_notified``
     #: provenance hint (30 minutes).
     _SENDER_NOTIFIED_WINDOW_MS = 30 * 60 * 1000
+    #: Case-insensitive closing-tag pattern matching any ``</peer-session-message>``
+    #: lookalike (uppercase, whitespace, trailing attributes) inside a title.
+    _PEER_MESSAGE_CLOSE_TAG_RE = re.compile(r"<\s*/\s*peer-session-message\b[^>]*>", re.IGNORECASE)
 
     @staticmethod
     def _format_sender_notified_line(titles: Sequence[str]) -> str:
@@ -14478,8 +14481,11 @@ class Session:
             flat = " ".join(str(raw or "").split())
             if not flat:
                 continue
-            # Neutralize closing-tag lookalikes without mangling normal titles.
-            safe = flat.replace("</peer-session-message>", "&lt;/peer-session-message&gt;")
+            # Neutralize closing-tag lookalikes (any case or spacing) without
+            # mangling normal titles (matches ``neutralize_bridge_tag``).
+            safe = Session._PEER_MESSAGE_CLOSE_TAG_RE.sub(
+                lambda match: match.group(0).replace("<", "&lt;"), flat
+            )
             cleaned.append(f'"{safe}"')
         if not cleaned:
             return ""

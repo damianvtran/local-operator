@@ -577,6 +577,26 @@ class TestDeliveryText:
             assert f'otherwise call notify(key="wake:{cadence_id}").' in cadence
             assert "no_reply" not in wake_receipt_headline(cadence)
 
+        # NIT-1: hidden internal wakes (e.g. aida-greeting) omit the posture clause.
+        hidden_greeting = format_wake_delivery_text(
+            DueWake(
+                schedule=WakeSchedule(
+                    id="aida-greeting",
+                    message="Introduce yourself.",
+                    next_due_at=NOW,
+                    notify=True,
+                    hidden=True,
+                ),
+                occurrence=1,
+                planned_total=1,
+                final=True,
+            )
+        )
+        assert WAKE_SCRATCH_CLAUSE in hidden_greeting
+        assert "no_reply()" not in hidden_greeting
+        assert "notify(key=" not in hidden_greeting
+        assert hidden_greeting.endswith("\n\nIntroduce yourself.")
+
     def test_engine_armed_rows_read_as_hers_not_as_raw_ids(self):
         """D2: the greeting's first frame must not be a schedule id.
 

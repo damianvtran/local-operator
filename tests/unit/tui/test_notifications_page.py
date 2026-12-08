@@ -1935,3 +1935,28 @@ def test_default_priority_filter_is_normal_up_and_hides_low_until_cycled(tmp_pat
     )
     empty_fresh = model.Snapshot(high_water=0)
     assert "No notifications yet" in render.empty_text(empty_fresh, model.Filters()).plain
+
+
+@pytest.mark.asyncio
+async def test_mark_all_hint_appears_in_any_priority_when_only_low_unread_exist(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """MINOR-2: with only badge-silent ``low`` unread items, ``A`` (mark all read)
+    must appear once the user cycles priority to ``any``."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    store = NotificationStore(tmp_path)
+    store.notify(S1, title="Silent FYI row", priority="low", key="low-only")
+    app = _app()
+    async with app.run_test(size=(140, 32)) as pilot:
+        await _settle(pilot)
+        app._open_notifications_view()
+        await _page_idle(app, pilot)
+        view = _page(app)
+        assert view.filters.priority == "normal_up"
+        assert "A" not in dict(view._hint_labels())
+
+        await pilot.press("p")  # normal_up -> any
+        await _page_idle(app, pilot)
+        assert view.filters.priority == "any"
+        assert len(view.rows) == 1
+        assert "A" in dict(view._hint_labels())

@@ -879,6 +879,11 @@ def format_wake_delivery_text(due: DueWake) -> str:
             f"(alarm) Scheduled wake {schedule.id} ({meta}) — "
             f'cancel with wake({{op:"cancel",id:"{schedule.id}"}}) once its goal is met.'
         )
+    # Hidden internal wakes (e.g. ``aida-greeting``, ``patience``, ``ask_timeout``,
+    # ``cache_keepalive``) are not user-facing alarm deliveries and should not
+    # carry an inbox ``notify`` / ``no_reply`` posture clause.
+    if schedule.hidden:
+        return f"{envelope} {WAKE_SCRATCH_CLAUSE}\n\n{schedule.message}"
     # Runtime posture cue (0 base prompt token cost) placed AFTER
     # ``WAKE_SCRATCH_CLAUSE`` on the envelope line so ``wake_receipt_headline``'s
     # split on ``WAKE_SCRATCH_CLAUSE`` strips both model-facing clauses together,

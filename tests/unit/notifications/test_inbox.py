@@ -1188,6 +1188,7 @@ def test_agent_budget_enforces_unread_and_hourly_caps_with_high_headroom_and_key
         assert "existing keys:" in msg
         assert "`topic-0`" in msg
         assert "do not embed SHAs/timestamps/run IDs" in msg
+        assert "wait for the operator to clear them" in msg
 
     # 3. Keyed in-place updates remain UNLIMITED even while at the unread cap!
     for rev in range(2, 8):
@@ -1263,6 +1264,8 @@ def test_agent_budget_enforces_unread_and_hourly_caps_with_high_headroom_and_key
         )
     assert hr_exc.value.reason == "rate_limited"
     assert "5 new inbox items in the last hour" in str(hr_exc.value)
+    assert "wait for the hourly window to roll over" in str(hr_exc.value)
+    assert "wait for the operator to clear them" not in str(hr_exc.value)
 
     # High still gets +3 hourly headroom (items 6, 7, 8) and fails on 9.
     for j in range(AGENT_HIGH_PRIORITY_HEADROOM):
@@ -1355,3 +1358,121 @@ async def test_execute_notify_appends_unread_hint_at_two_or_more_and_enforces_ag
         assert row is not None
     finally:
         await session.dispose()
+
+
+def test_system_rows_do_not_consume_agent_budget_or_leak_into_key_hints(tmp_path: Path) -> None:
+    """MAJOR-1: settled gates and unread system rows must never starve agent ``notify``
+    or appear in ``NotifyRefused`` key hints."""
+    from local_operator.notifications.store import AGENT_UNREAD_CAP, NotifyRefused
+
+    store = _store(tmp_path)
+    base = int(time.time() * 1000)
+
+    # (a) 8 settled gate:approval:* rows within the last hour must NOT consume
+    # either the normal (5/hr) or high (8/hr) agent notify budget.
+    for i in range(8):
+        gate = store.notify(
+            SID,
+            title=f"Approve command {i}",
+            key=f"gate:approval:w{i}",
+            priority="high",
+            now=base + i * 1000,
+            agent_budget=False,
+        )
+        store.apply("dismiss", ids=[(gate.item_id, 1)])
+
+    first_normal = store.notify(
+        SID,
+        title="Build failed on PR #42",
+        key="ci-pr-42",
+        priority="normal",
+        now=base + 10_000,
+        agent_budget=True,
+    )
+    assert first_normal.action == "created"
+    assert first_normal.session_unread_count == 1
+
+    first_high = store.notify(
+        SID,
+        title="Production rollback required",
+        key="prod-rollback",
+        priority="high",
+        now=base + 11_000,
+        agent_budget=True,
+    )
+    assert first_high.action == "created"
+    assert first_high.session_unread_count == 2
+
+    # (b) 5 unread team-bridge-hold:* rows on OTHER session must NOT block agent
+    # notify calls, must NOT inflate session_unread_count, and must NEVER appear
+    # in NotifyRefused's (existing keys: ...) hint when the agent hits its own cap.
+    for i in range(5):
+        store.notify(
+            OTHER,
+            title=f"Held message {i}",
+            key=f"team-bridge-hold:ep:{i}",
+            priority="normal",
+            now=base + i * 1000,
+            agent_budget=False,
+        )
+    store.notify(
+        OTHER,
+        title="Remote park",
+        key="remote-gate:dev:s:approval",
+        priority="high",
+        now=base + 6_000,
+        agent_budget=False,
+    )
+
+    for i in range(AGENT_UNREAD_CAP):
+        out = store.notify(
+            OTHER,
+            title=f"Agent alert {i}",
+            key=f"agent-topic-{i}",
+            priority="normal",
+            now=base + 20_000 + i * 1000,
+            agent_budget=True,
+        )
+        assert out.action == "created"
+        assert out.session_unread_count == i + 1
+
+    with pytest.raises(NotifyRefused) as exc_info:
+        store.notify(
+            OTHER,
+            title="Sixth agent alert",
+            key="agent-topic-overflow",
+            priority="normal",
+            now=base + 30_000,
+            agent_budget=True,
+        )
+    msg = str(exc_info.value)
+    assert "already has 5 unread inbox items" in msg
+    assert "`agent-topic-0`" in msg
+    assert "team-bridge-" not in msg
+    assert "remote-gate:" not in msg
+
+
+def test_execute_notify_refuses_all_system_key_prefixes() -> None:
+    """MAJOR-1: ``execute_notify`` reserves every prefix in ``SYSTEM_KEY_PREFIXES``
+    (including ``gate:`` and ``remote-gate:``) before the door is ever called."""
+    from local_operator.notifications.store import SYSTEM_KEY_PREFIXES
+
+    async def door(**kwargs: Any) -> str:
+        raise AssertionError(f"reserved key reached door: {kwargs}")
+
+    context = _context(door)
+    tool = create_tools(context, enabled=["notify"])[0]
+    for prefix in SYSTEM_KEY_PREFIXES:
+        result = _run_awaitable(
+            tool.execute(
+                "call_sys",
+                {"title": "Approve destructive action", "key": f"{prefix}synthetic-1"},
+                None,
+                None,
+                context,
+            )
+        )
+        assert result.is_error, f"{prefix} must be refused"
+        assert isinstance(result.content[0], TextContent)
+        assert f"`{prefix}`" in result.content[0].text
+        assert "reserved" in result.content[0].text

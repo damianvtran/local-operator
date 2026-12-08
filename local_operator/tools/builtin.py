@@ -40676,6 +40676,30 @@ async def execute_notify(
             f"refused: keys starting with `{NOTICE_PREFIX}:` are reserved for notices "
             "forwarded from other devices; nothing was posted. Use a different key.",
         )
+    from local_operator.notifications.delivery import PARK_ITEM_PREFIXES
+    from local_operator.notifications.store import SYSTEM_KEY_PREFIXES
+
+    stripped_key = params.key.strip()
+    for park_prefix in PARK_ITEM_PREFIXES:
+        if stripped_key.startswith(park_prefix):
+            # Agents must not forge parked approval/ask rows or bypass the agent
+            # unread/hourly budget (which excludes system-owned key prefixes).
+            return _error(
+                tool_call_id,
+                "notify",
+                f"refused: keys starting with `{park_prefix}` are reserved for parked gate "
+                "notices; nothing was posted. Use a different key.",
+            )
+    for sys_prefix in SYSTEM_KEY_PREFIXES:
+        if stripped_key.startswith(sys_prefix):
+            # Defense-in-depth parity with ``SYSTEM_KEY_PREFIXES``: every prefix
+            # excluded from the agent budget is also refused at the tool door.
+            return _error(
+                tool_call_id,
+                "notify",
+                f"refused: keys starting with `{sys_prefix}` are reserved for system "
+                "notices; nothing was posted. Use a different key.",
+            )
     door = getattr(context, "notify_inbox", None) if context is not None else None
     if door is None:
         return _error(

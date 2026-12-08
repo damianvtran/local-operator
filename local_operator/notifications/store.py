@@ -133,6 +133,22 @@ NEW_ITEMS_PER_HOUR = 30
 AGENT_UNREAD_CAP = 5
 AGENT_HIGH_PRIORITY_HEADROOM = 3
 AGENT_NEW_ITEMS_PER_HOUR = 5
+#: Key prefixes owned by system/internal writers on real sessions (parked
+#: gates, remote parks, Team Bridge holds/notices, forwarded remote rows).
+#: Excluded from agent ``notify`` tool budgets and refusal key hints so
+#: system rows never starve an agent's own ``notify`` quota or get suggested
+#: as updatable keys (and reserved in ``execute_notify`` so agents cannot
+#: forge them or bypass the budget). Mirrors ``remote_attention.NOT_FORWARDED_PREFIXES``
+#: while keeping this module stdlib-only.
+SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
+    "gate:",
+    "remote-gate:",
+    "team-bridge-",
+    "remote-ask:",
+    "remote-notice:",
+    "remote-done:",
+    "remote:",
+)
 _HOUR_MS = 3600 * 1000
 
 #: Earlier versions kept per item for the "Earlier updates" trail.
@@ -1175,23 +1191,43 @@ class NotificationStore:
     # -- the notify write -------------------------------------------------
 
     @staticmethod
-    def _session_unread_count(conn: sqlite3.Connection, session_id: str) -> int:
-        """All undismissed unread rows (including ``low``) open in ``session_id``."""
+    def _exclude_system_keys_sql() -> tuple[str, list[Any]]:
+        """SQL predicate and bind params excluding :data:`SYSTEM_KEY_PREFIXES`."""
+        sql = " AND ".join("substr(key, 1, ?) != ?" for _ in SYSTEM_KEY_PREFIXES)
+        params: list[Any] = []
+        for prefix in SYSTEM_KEY_PREFIXES:
+            params.extend((len(prefix), prefix))
+        return sql, params
+
+    @classmethod
+    def _session_unread_count(cls, conn: sqlite3.Connection, session_id: str) -> int:
+        """Undismissed unread agent-owned rows (all priorities) open in ``session_id``.
+
+        Excludes :data:`SYSTEM_KEY_PREFIXES` so system rows (parked gates,
+        Team Bridge holds, forwarded notices) never count toward the agent
+        unread cap or unread-count tool hint.
+        """
+        sys_sql, sys_params = cls._exclude_system_keys_sql()
         row = conn.execute(
             "SELECT COUNT(*) FROM items "
-            "WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision",
-            (session_id,),
+            f"WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision AND {sys_sql}",
+            [session_id, *sys_params],
         ).fetchone()
         return int(row[0]) if row is not None else 0
 
-    @staticmethod
-    def _format_session_unread_keys(conn: sqlite3.Connection, session_id: str) -> str:
-        """Up to 5 current unread ``(key, title)`` pairs for an actionable refusal hint."""
+    @classmethod
+    def _format_session_unread_keys(cls, conn: sqlite3.Connection, session_id: str) -> str:
+        """Up to 5 current unread agent-owned ``(key, title)`` pairs for refusal hints.
+
+        Excludes :data:`SYSTEM_KEY_PREFIXES` so a refusal never suggests a
+        reserved system key that ``execute_notify`` forbids the model from writing.
+        """
+        sys_sql, sys_params = cls._exclude_system_keys_sql()
         rows = conn.execute(
             "SELECT key, title FROM items "
-            "WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision "
+            f"WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision AND {sys_sql} "
             "ORDER BY updated_at DESC, id DESC LIMIT 5",
-            (session_id,),
+            [session_id, *sys_params],
         ).fetchall()
         if not rows:
             return ""
@@ -1292,10 +1328,12 @@ class NotificationStore:
                             "them, or keep routine updates in chat.",
                         )
                     hourly_cap = AGENT_NEW_ITEMS_PER_HOUR + headroom
+                    sys_sql, sys_params = self._exclude_system_keys_sql()
                     recent = int(
                         conn.execute(
-                            "SELECT COUNT(*) FROM items WHERE session_id=? AND created_at>?",
-                            (session_id, stamp - _HOUR_MS),
+                            "SELECT COUNT(*) FROM items "
+                            f"WHERE session_id=? AND created_at>? AND {sys_sql}",
+                            [session_id, stamp - _HOUR_MS, *sys_params],
                         ).fetchone()[0]
                     )
                     if recent >= hourly_cap:
@@ -1304,8 +1342,8 @@ class NotificationStore:
                             "rate_limited",
                             f"refused: this session already raised {recent} new inbox items "
                             f"in the last hour{existing_hint}. Update an existing key in place "
-                            "(do not embed SHAs/timestamps/run IDs), wait for the operator to "
-                            "clear them, or keep routine updates in chat.",
+                            "(do not embed SHAs/timestamps/run IDs), wait for the hourly window "
+                            "to roll over, or keep routine updates in chat.",
                         )
                 else:
                     recent = conn.execute(
