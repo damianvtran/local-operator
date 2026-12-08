@@ -3440,12 +3440,15 @@ def read_history_span(
         total_wire_bytes = 0
         prev_raw_id: str | None = after_id
         prev_raw_seq: int | None = start_seq if after_id is not None else None
+        last_raw_id: str | None = after_id
+        last_raw_seq: int | None = start_seq if after_id is not None else None
         reached_to_id = False
         has_more_in_span = False
         next_after_id: str | None = None
         last_emitted_seq: int | None = None
         buffered_remaining = 0
         pending_invocation_start = False
+        pending_start_idx: int | None = None
 
         while handle.tell() < read_limit_offset:
             raw_line = handle.readline()
@@ -3473,17 +3476,29 @@ def read_history_span(
                     if target is not None:
                         emitted_rows[target]["invocation_start"] = True
                         pending_invocation_start = False
+                        pending_start_idx = None
                     else:
                         pending_invocation_start = True
+                        pending_start_idx = len(emitted_rows)
                 else:
                     pending_invocation_start = True
-                prev_raw_id = entry.id
-                prev_raw_seq = this_seq
+                    pending_start_idx = len(emitted_rows)
+                last_raw_id = entry.id
+                last_raw_seq = this_seq
+                # Only advance ``prev_raw_id`` when this marker was already
+                # consumed on the current page (preceding ``job_result`` stamped).
+                # Keeping ``prev_raw_id`` before an unconsumed ``attention_started``
+                # ensures page 2 (``after_id = next_after_id``) re-reads the marker
+                # and preserves ``invocation_start: True`` on its opening row.
+                if not pending_invocation_start:
+                    prev_raw_id = entry.id
+                    prev_raw_seq = this_seq
                 if is_end_row:
                     reached_to_id = True
                     break
                 continue
             stripped: dict[str, Any] | None = None
+            consumes_pending = False
             if visible_transcript_rows([wire]):
                 s_row = strip_memo(wire)
                 if s_row is not None:
@@ -3506,9 +3521,9 @@ def read_history_span(
                         action = invocation_boundary_action(out_row)
                         if action == "stamp":
                             out_row["invocation_start"] = True
-                            pending_invocation_start = False
+                            consumes_pending = True
                         elif action == "clear":
-                            pending_invocation_start = False
+                            consumes_pending = True
                     if journal_order and this_seq is not None:
                         out_row["journal_seq"] = this_seq
                     stripped = out_row
@@ -3547,9 +3562,14 @@ def read_history_span(
                         ):
                             admit_paired_tool = True
                     if not admit_paired_tool:
+                        if pending_start_idx is not None and 0 < pending_start_idx < cut_idx:
+                            # Trailing ``"skip"`` row(s) emitted after an unconsumed
+                            # ``attention_started`` (e.g. an empty assistant shell):
+                            # roll back before the marker so page 2 re-reads it.
+                            cut_idx = pending_start_idx
                         if cut_idx < len(emitted_rows):
                             # Roll back to ``cut_idx - 1``; the raw id right before
-                            # the rolled-back assistant row becomes ``next_after_id``.
+                            # the rolled-back row becomes ``next_after_id``.
                             rolled_count = len(emitted_rows) - cut_idx
                             rolled_prev_raw = emitted_meta[cut_idx][2]
                             emitted_rows = emitted_rows[:cut_idx]
@@ -3569,9 +3589,18 @@ def read_history_span(
                 emitted_raw_entries.append(entry)
                 emitted_meta.append((entry.id, this_seq, prev_raw_id))
                 total_wire_bytes += row_size
+                if consumes_pending:
+                    pending_invocation_start = False
+                    pending_start_idx = None
 
-            prev_raw_id = entry.id
-            prev_raw_seq = this_seq
+            last_raw_id = entry.id
+            last_raw_seq = this_seq
+            # Hold ``prev_raw_id`` before an unconsumed ``attention_started`` across
+            # invisible/dropped rows (e.g. hidden ``wake_prompt``) so page 2 never
+            # resumes past the marker; emitted rows always advance ``prev_raw_id``.
+            if stripped is not None or not pending_invocation_start:
+                prev_raw_id = entry.id
+                prev_raw_seq = this_seq
             if is_end_row:
                 reached_to_id = True
                 break
@@ -3600,11 +3629,20 @@ def read_history_span(
                     remaining_rows = max(1, buffered_remaining + counted + 1)
         elif not reached_to_id and handle.tell() < end_byte_cap:
             # Hit ``_SPAN_MAX_RAW_READ_BYTES`` before reaching ``to_id``.
-            if prev_raw_id is not None:
+            # Prefer ``prev_raw_id`` when it made forward progress past ``after_id``
+            # (preserving any pending ``attention_started``), falling back to
+            # ``last_raw_id`` so pathological marker-only runs still advance.
+            if prev_raw_id is not None and prev_raw_id != after_id:
+                cursor_id: str | None = prev_raw_id
+                cursor_seq: int | None = prev_raw_seq
+            else:
+                cursor_id = last_raw_id
+                cursor_seq = last_raw_seq
+            if cursor_id is not None:
                 has_more_in_span = True
-                next_after_id = prev_raw_id
-                if end_seq is not None and prev_raw_seq is not None:
-                    remaining_rows = max(1, end_seq - prev_raw_seq)
+                next_after_id = cursor_id
+                if end_seq is not None and cursor_seq is not None:
+                    remaining_rows = max(1, end_seq - cursor_seq)
                 else:
                     pos_now = handle.tell()
                     span_left = max(0, end_byte_cap - pos_now)

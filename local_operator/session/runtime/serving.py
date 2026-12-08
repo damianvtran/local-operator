@@ -4688,7 +4688,12 @@ class ServingSessionHandle(SessionHandle):
             unsubscribe_events()
 
         try:
-            self._fold.fold_history(self._session.history())
+            from local_operator.mobile.durable import invocation_start_ids_for_session
+
+            self._fold.fold_history(
+                self._session.history(),
+                invocation_start_message_ids=invocation_start_ids_for_session(self._session),
+            )
         except Exception:  # noqa: BLE001 — history is a convenience, not a gate
             logger.debug("owned session history fold failed", exc_info=True)
         self._seed_supplements()

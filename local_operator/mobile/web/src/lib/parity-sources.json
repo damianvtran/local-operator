@@ -4,8 +4,8 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "587eb3466a2ee81984b45090e1ebac03ebb6fd6b",
-		"revisionNote": "Pinned to Desktop wake-invocation-intent-timing (587eb3466a2e) after separating wake/scheduled-task invocations in turn collapse timing and intents.",
+		"revision": "4e4037d7261631c721139d31ca77cc920a2bd73f",
+		"revisionNote": "Pinned to Desktop main (4e4037d72616, PR #2276) after separating wake/scheduled-task invocations in turn collapse timing and intents.",
 		"sha256": "e2b06b1892835346a3bc7bc2e3dc337b687b43d5cd20e3382b3a448e050d7ccd",
 		"sourceHash": "4c94df740fee5453749b9b91379f69caa40087c76594777db8090e292fabac43"
 	},

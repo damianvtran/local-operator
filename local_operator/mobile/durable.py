@@ -75,6 +75,7 @@ from local_operator.session.transcript import (
     _entry_to_message,
     _journal_injection_ids,
     _read_resolved_transcript_page,
+    custom_type_proven_absent,
     find_row_for_custom_type,
     read_indexed_raw_rows,
     read_latest_custom_entry,
@@ -1010,6 +1011,41 @@ def _scan_invocation_start_entry_ids(
                 pending = False
         seen_messages.append(entry)
     return start_ids, pending
+
+
+def invocation_start_ids_for_session(session: Any) -> frozenset[str]:
+    """Derive ``invocation_start_message_ids`` for a live session attach.
+
+    ``session.history()`` carries ``ENTRY_MESSAGE`` rows only (no ``ENTRY_CUSTOM``
+    ``attention_started`` markers). Reading the session's replay suffix (fast-pathed
+    via ``custom_type_proven_absent``) aligns live mobile attaches
+    (``serving.py``, ``tui_handle.py``) with cold durable opens (``daemon.py``) on
+    non-``no_reply`` wakes, hidden wakes, and ``job_result`` invocations.
+    """
+    transcript = getattr(session, "transcript", None)
+    if transcript is None:
+        return frozenset()
+    directory = getattr(transcript, "directory", None)
+    if isinstance(directory, Path):
+        if custom_type_proven_absent(directory, "attention_started"):
+            return frozenset()
+        try:
+            suffix = read_replay_suffix(directory)
+            if suffix.entries:
+                start_ids, _pending = _scan_invocation_start_entry_ids(suffix.entries)
+                return frozenset(start_ids)
+        except OSError:
+            pass
+    entries_fn = getattr(transcript, "entries", None)
+    if callable(entries_fn):
+        try:
+            raw_entries = entries_fn()
+            if isinstance(raw_entries, Sequence):
+                start_ids, _pending = _scan_invocation_start_entry_ids(raw_entries)
+                return frozenset(start_ids)
+        except Exception:  # noqa: BLE001 — best-effort attach parity
+            return frozenset()
+    return frozenset()
 
 
 def _fold(

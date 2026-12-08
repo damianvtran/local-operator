@@ -721,3 +721,34 @@ def test_invocation_start_stamping_handles_wakes_hidden_shells_job_results_and_b
     cut_frame = of.build_frame(kept, has_more=True)
     cut_by_id = {entry["id"]: entry for entry in cut_frame.entries}
     assert cut_by_id["w-cut"].get("invocation_start") is True
+
+    # MAJOR-3: align_page walks back across an empty tool-call-only assistant shell
+    # so a non-user head cut landing on a hidden wake's first tool keeps attention_started.
+    hidden_cut_rows = [
+        message("a0", "assistant", stop_reason="stop", ts=1.0),
+        custom("att-h", "attention_started", {"token": "t-h", "opener": "wake"}),
+        empty_assistant("ac-h", "c-h1", ts=50.0),
+        tool_row("tr-h1", "c-h1", ts=51.0),
+        tool_row("tr-h2", "c-h2", ts=52.0),
+    ]
+    kept_h, head_reached_h = of.align_page(hidden_cut_rows, 2, extra_rows=0)
+    assert head_reached_h is False
+    h_frame = of.build_frame(kept_h, has_more=True)
+    h_by_id = {entry["id"]: entry for entry in h_frame.entries}
+    assert [entry["id"] for entry in h_frame.entries] == ["ac-h", "tr-h1", "tr-h2"]
+    assert h_by_id["tr-h1"].get("invocation_start") is True
+    assert "invocation_start" not in h_by_id["ac-h"]
+
+    # Negative control: when no attention_started precedes the empty assistant shell,
+    # align_page adds zero extra rows.
+    plain_cut_rows = [
+        message("a0", "assistant", stop_reason="stop", ts=1.0),
+        empty_assistant("ac-1", "c-1", ts=10.0),
+        tool_row("tr-1", "c-1", ts=11.0),
+        empty_assistant("ac-2", "c-2", ts=20.0),
+        tool_row("tr-2", "c-2", ts=21.0),
+        tool_row("tr-3", "c-3", ts=22.0),
+    ]
+    kept_plain, head_reached_plain = of.align_page(plain_cut_rows, 2, extra_rows=0)
+    assert head_reached_plain is False
+    assert [entry["id"] for entry in kept_plain] == ["tr-2", "tr-3"]

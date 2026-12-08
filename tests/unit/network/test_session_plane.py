@@ -3636,6 +3636,46 @@ def test_the_owner_open_frame_strips_and_counts_paintable_rows(peer_pair: Device
     assert "session_spend.v1" in plain_types, plain["entries"]
 
 
+def test_the_owner_plain_peer_history_stamps_invocation_starts(peer_pair: Devices) -> None:
+    """MINOR-1: non-open-frame peer history stamps ``invocation_start`` like local ``/history``."""
+    from local_operator.session.transcript import TranscriptEntry
+
+    _server_a, server_b, _h, _p = peer_pair
+    entries = [
+        TranscriptEntry(
+            id="u-1",
+            ts=100.0,
+            type="message",
+            payload={"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        ),
+        TranscriptEntry(
+            id="att-wake",
+            ts=110.0,
+            type="custom",
+            payload={
+                "custom_type": "attention_started",
+                "details": {"token": "tok-1", "opener": "wake"},
+            },
+        ),
+        TranscriptEntry(
+            id="w-1",
+            ts=111.0,
+            type="message",
+            payload={
+                "kind": "custom",
+                "custom_type": "wake_prompt",
+                "details": {"text": "Scheduled check"},
+            },
+        ),
+    ]
+    _write_frame_journal(server_b.root, SESSION, entries)
+
+    plain = _owner_frame(server_b, limit=10, open_frame=False)
+    by_id = {entry["id"]: entry for entry in plain["entries"]}
+    assert "invocation_start" not in by_id["u-1"]
+    assert by_id["w-1"].get("invocation_start") is True
+
+
 def test_the_owner_open_frame_extends_to_a_runs_head_and_says_when_cut(
     peer_pair: Devices,
 ) -> None:

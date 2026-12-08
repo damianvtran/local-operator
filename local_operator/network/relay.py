@@ -12696,6 +12696,7 @@ class RelayServer:
             return reply
 
         from local_operator.harness.rows import visible_transcript_rows
+        from local_operator.session.open_frame import stamp_invocation_starts
 
         try:
             page = self._stored_page_read(directory, before_id=before_id, limit=limit)
@@ -12711,7 +12712,9 @@ class RelayServer:
                 **({"journal_order_state": "unsupported"} if journal_order else {}),
             }
         detail = {
-            "entries": visible_transcript_rows([json.loads(row.to_json()) for row in page.entries]),
+            "entries": stamp_invocation_starts(
+                visible_transcript_rows([json.loads(row.to_json()) for row in page.entries])
+            ),
             "has_more": page.has_more,
             "cursor_missing": page.reconciled,
             "has_newer": page.has_newer,

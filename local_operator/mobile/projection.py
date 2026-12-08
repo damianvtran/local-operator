@@ -2897,10 +2897,12 @@ class ProjectionFold:
         # entry would point at a row no longer in the transcript.
         self._pending_user_echoes: dict[str, TranscriptEntry] = {}
         # Live execution-invocation boundary tracking: armed on ``AgentStartEvent``
-        # unless an idle receipt already took the stamp immediately beforehand,
-        # and consumed by the first newly-appended paintable work/trigger row.
+        # unless an idle receipt or idle user prompt already opened the turn
+        # immediately beforehand, and consumed by the first newly-appended
+        # paintable work/trigger row.
         self._pending_invocation_start: bool = False
         self._idle_invocation_receipt_pending: bool = False
+        self._idle_user_opener_pending: bool = False
 
     # -- history -----------------------------------------------------------
 
@@ -2981,6 +2983,7 @@ class ProjectionFold:
         self._pending_user_echoes.clear()
         self._pending_invocation_start = False
         self._idle_invocation_receipt_pending = False
+        self._idle_user_opener_pending = False
         # The rebuilt transcript IS journal order; a delivery slot recorded
         # against the replaced rows has nothing left to describe.
         self.projection.steer_journal_order = {}
@@ -3194,11 +3197,13 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
-            if self._idle_invocation_receipt_pending:
-                # The idle wake/peer/monitor/job receipt delivered right before
-                # this start already claimed `invocation_start=True`, keeping
-                # `[receipt, tool...]` inside one invocation.
+            if self._idle_invocation_receipt_pending or self._idle_user_opener_pending:
+                # Either an idle wake/peer/monitor/job receipt already claimed
+                # ``invocation_start=True`` or an idle user prompt already opened
+                # a fresh user run immediately before this start; either way the
+                # first tool row does not need a duplicate stamp.
                 self._idle_invocation_receipt_pending = False
+                self._idle_user_opener_pending = False
                 self._pending_invocation_start = False
             else:
                 self._pending_invocation_start = True
@@ -3207,6 +3212,7 @@ class ProjectionFold:
             self._streaming_ended = True
             self._pending_invocation_start = False
             self._idle_invocation_receipt_pending = False
+            self._idle_user_opener_pending = False
             p.queued_count = 0
             # A CUT-OFF TURN IS AN ABORT, not a completion. The taxonomy flips an
             # involuntary end to `aborted=False, error=<notice>` so every
@@ -3814,6 +3820,8 @@ class ProjectionFold:
             final=True,
         )
         self._append(entry)
+        if not self.projection.streaming and not steer:
+            self._idle_user_opener_pending = True
         if message_id:
             self._pending_user_echoes[message_id] = entry
         self._bump()
@@ -3883,6 +3891,7 @@ class ProjectionFold:
         ):
             entry.invocation_start = True
             self._idle_invocation_receipt_pending = True
+            self._idle_user_opener_pending = False
         self._append(entry)
         self._bump()
 
@@ -3913,6 +3922,7 @@ class ProjectionFold:
         if not self.projection.streaming and not self._idle_invocation_receipt_pending:
             entry.invocation_start = True
             self._idle_invocation_receipt_pending = True
+            self._idle_user_opener_pending = False
         self._append(entry)
         self._bump()
 

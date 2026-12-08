@@ -664,3 +664,55 @@ def test_mobile_invocation_start_sparse_wire_durable_and_live_projection(tmp_pat
     assert live_by_id["m-w2"].invocation_start is True
     assert live_by_id["tc-lc2"].invocation_start is False
     assert live_by_id["tc-lc3"].invocation_start is True
+
+    # 5. Live attach parity (MAJOR-1): live attach reading session.history() +
+    #    invocation_start_ids_for_session(session) matches cold DurableFoldCache
+    #    on non-no_reply wakes, hidden wakes, and job_result invocations.
+    from types import SimpleNamespace
+
+    from local_operator.mobile.durable import invocation_start_ids_for_session
+
+    live_attach_session = SimpleNamespace(
+        transcript=transcript,
+        history=lambda: list(fresh_state.history),
+    )
+    attach_proj = SessionProjection(session_id="sess-durable-inv", pid=1)
+    attach_fold = ProjectionFold(attach_proj)
+    attach_fold.fold_history(
+        live_attach_session.history(),
+        invocation_start_message_ids=invocation_start_ids_for_session(live_attach_session),
+    )
+    assert stamped_keys(attach_proj.transcript) == expected_stamps
+
+    # In-memory double without on-disk directory falls back to transcript.entries().
+    mem_entries = list(transcript.entries())
+    mem_session = SimpleNamespace(
+        transcript=SimpleNamespace(directory=None, entries=lambda: mem_entries),
+        history=lambda: list(fresh_state.history),
+    )
+    assert invocation_start_ids_for_session(mem_session) == fresh_state.invocation_start_ids
+
+    # 6. User-turn sparsity (MINOR-3): note_user_message -> AgentStartEvent does NOT
+    #    stamp invocation_start on the user turn's first tool, while a subsequent
+    #    idle wake still stamps cleanly.
+    user_proj = SessionProjection(session_id="s-user-sparse", pid=1)
+    user_fold = ProjectionFold(user_proj)
+    user_fold.note_user_message("Check tests", message_id="u-prompt")
+    user_fold.fold_event(AgentStartEvent())
+    user_fold.fold_event(ToolExecutionStartEvent(tool_call_id="uc1", tool_name="bash", args={}))
+    user_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="uc1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="uc1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+            is_error=False,
+        )
+    )
+    user_fold.fold_event(AgentEndEvent())
+    user_fold.fold_event(AgentStartEvent())
+    user_fold.fold_event(ToolExecutionStartEvent(tool_call_id="uw2", tool_name="read", args={}))
+    user_by_id = {e.id: e for e in user_proj.transcript}
+    assert user_by_id["tc-uc1"].invocation_start is False
+    assert user_by_id["tc-uw2"].invocation_start is True

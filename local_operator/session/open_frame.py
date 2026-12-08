@@ -327,6 +327,38 @@ def _is_bookkeeping_custom_row(entry: Mapping[str, Any]) -> bool:
     return ctype not in (_KEPT_CUSTOM_TYPE, "supplement_v1", _DIFF_BINDING_TYPE)
 
 
+def find_preceding_job_result_match(
+    emitted: Sequence[Mapping[str, Any]],
+    *,
+    max_back: int = 1,
+) -> tuple[int | None, int, bool]:
+    """Match contiguous preceding ``job_result`` rows bounded by ``max_back``.
+
+    Returns ``(earliest_idx, matched_count, reached_start)`` where
+    ``reached_start`` is ``True`` iff the backward walk reached the beginning of
+    ``emitted`` without hitting any non-bookkeeping non-``job_result`` row —
+    allowing incremental splicers to detect when a batched ``job_result``
+    (``input_count > matched_count``) straddles into an earlier cached page.
+    """
+    limit = max(1, max_back)
+    idx = len(emitted) - 1
+    found: int | None = None
+    steps = 0
+    while idx >= 0 and steps < limit:
+        row = emitted[idx]
+        if _is_bookkeeping_custom_row(row):
+            idx -= 1
+            continue
+        if not is_job_result_wire_row(row) or row.get("invocation_start") is True:
+            return found, steps, False
+        found = idx
+        idx -= 1
+        steps += 1
+    while idx >= 0 and _is_bookkeeping_custom_row(emitted[idx]):
+        idx -= 1
+    return found, steps, idx < 0
+
+
 def find_preceding_job_result_index(
     emitted: Sequence[Mapping[str, Any]],
     *,
@@ -339,22 +371,7 @@ def find_preceding_job_result_index(
     ``job_result`` keeps it attached to its own invocation's tools instead of
     stranding it inside the prior invocation's collapsed bar.
     """
-    if not emitted:
-        return None
-    limit = max(1, max_back)
-    idx = len(emitted) - 1
-    found: int | None = None
-    steps = 0
-    while idx >= 0 and steps < limit:
-        row = emitted[idx]
-        if _is_bookkeeping_custom_row(row):
-            idx -= 1
-            continue
-        if not is_job_result_wire_row(row) or row.get("invocation_start") is True:
-            break
-        found = idx
-        idx -= 1
-        steps += 1
+    found, _matched, _reached_start = find_preceding_job_result_match(emitted, max_back=max_back)
     return found
 
 
@@ -985,16 +1002,25 @@ def align_page(
         if is_user_row(paintable[position][1]):
             return order[paintable[position][0] :], True
     # No user row in reach: exactly the rows asked for, and say the head is cut.
-    # If an ``attention_started`` sits immediately before this non-user cut (with
-    # no earlier paintable row between them), include that marker in the raw
-    # slice so ``build_frame`` preserves ``invocation_start: True`` on the
-    # page's opening row when older pages are later prepended above it.
+    # If an ``attention_started`` sits immediately before this non-user cut —
+    # possibly separated by contiguous ``"skip"`` rows such as an empty
+    # tool-call-only assistant shell on a hidden wake — walk back across those
+    # skip rows and include the marker (and paired shell) in the raw slice so
+    # ``build_frame`` preserves ``invocation_start: True`` on the opening tool
+    # result when older pages are later prepended above it.
     cut_raw = paintable[base][0]
-    prev_paint_raw = paintable[base - 1][0] if base > 0 else -1
-    for probe in range(cut_raw - 1, prev_paint_raw, -1):
-        if attention_started_info(order[probe]) is not None:
-            cut_raw = probe
-            break
+    probe_pos = base
+    while True:
+        prev_paint_raw = paintable[probe_pos - 1][0] if probe_pos > 0 else -1
+        for probe in range(paintable[probe_pos][0] - 1, prev_paint_raw, -1):
+            if attention_started_info(order[probe]) is not None:
+                cut_raw = probe
+                break
+        else:
+            if probe_pos > 0 and invocation_boundary_action(paintable[probe_pos - 1][1]) == "skip":
+                probe_pos -= 1
+                continue
+        break
     return order[cut_raw:], False
 
 

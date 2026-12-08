@@ -153,6 +153,7 @@ from local_operator.session.open_frame import (
     attention_started_info,
     build_frame,
     find_preceding_job_result_index,
+    find_preceding_job_result_match,
     invocation_boundary_action,
     late_index_stop,
     page_seq_bounds,
@@ -5422,17 +5423,24 @@ class DesktopSessionBridge:
             if att is not None:
                 opener, input_count = att
                 if opener == "job_result":
-                    target = find_preceding_job_result_index(fresh, max_back=input_count)
+                    target, matched, reached_start = find_preceding_job_result_match(
+                        fresh, max_back=input_count
+                    )
+                    remaining = max(1, input_count) - matched
+                    if (
+                        reached_start
+                        and remaining > 0
+                        and find_preceding_job_result_index(existing_entries, max_back=remaining)
+                        is not None
+                    ):
+                        # Preceding job_result (or earlier member of a batched
+                        # job_result) lives in the cached page; fail closed so a
+                        # fresh read stamps the earliest row cleanly without
+                        # mutating cached entries in place.
+                        return None
                     if target is not None:
                         fresh[target] = {**fresh[target], "invocation_start": True}
                         pending_invocation_start = False
-                    elif (
-                        find_preceding_job_result_index(existing_entries, max_back=input_count)
-                        is not None
-                    ):
-                        # Preceding job_result lives in the cached page; fail closed so a fresh
-                        # read stamps that row cleanly without mutating cached entries in place.
-                        return None
                     else:
                         pending_invocation_start = True
                 else:
@@ -5490,6 +5498,12 @@ class DesktopSessionBridge:
             if rid:
                 seen_ids.add(rid)
             fresh.append(clipped)
+        if pending_invocation_start:
+            # An unconsumed ``attention_started`` sits at end-of-append (e.g.
+            # solo ``[attention_started]`` or ``[attention_started, empty_assistant]``).
+            # Fail closed so ``_cold_snapshot_cut.offset`` never advances past the
+            # marker before its opening row lands.
+            return None
         if not fresh:
             return history
         combined = [*existing_entries, *fresh]
