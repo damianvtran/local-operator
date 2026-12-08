@@ -171,7 +171,7 @@ async def test_a_spinner_tick_repaints_only_the_row_carrying_the_spinner() -> No
     app = _running_app()
     async with app.run_test(size=(100, 30)) as pilot:
         view = await _open_running_child(pilot, app)
-        assert view._running, "fixture must be a RUNNING child or there is no spinner"
+        assert view._job_running, "fixture must be a RUNNING child or there is no spinner"
         spy = _UpdateSpy(view)
 
         # Count the ADVANCES, never compare two indices. `_spinner_index` is

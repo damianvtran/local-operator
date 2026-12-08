@@ -1797,7 +1797,9 @@ class SubagentRow(Static):
         #: inputs move — the spinner tick would otherwise redraw every row
         #: eight times a second.
         self._fingerprint: tuple[Any, ...] | None = None
-        self._running = False
+        # Named `_job_running` (not `_running`): `MessagePump` owns `_running`
+        # to back `is_running` and signal subscriptions.
+        self._job_running = False
         #: True while the full-page view is showing THIS job. The row is the
         #: only interactive thing left in the dock in that mode, and a column
         #: of identical bullets cannot answer "which one am I reading" — the
@@ -1815,7 +1817,7 @@ class SubagentRow(Static):
 
     @property
     def running(self) -> bool:
-        return self._running
+        return self._job_running
 
     @property
     def current(self) -> bool:
@@ -1857,7 +1859,7 @@ class SubagentRow(Static):
         eight times a second, and a model resolution per row per frame is work
         nobody can see.
         """
-        self._running = facts.running
+        self._job_running = facts.running
         fingerprint = (
             facts,
             stats,
