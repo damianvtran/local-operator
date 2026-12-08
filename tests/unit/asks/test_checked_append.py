@@ -19,7 +19,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -354,9 +354,16 @@ def _bridge_stub(tmp_path: Path) -> Any:
     from local_operator.session.session import Session
 
     stub = types.SimpleNamespace(_config_dir=tmp_path, session_id="s1")
+    # The stub is a deliberate duck-typed double: it carries only the three
+    # attributes the unbound bridge methods read, so building a real Session
+    # (runtime, store, model wiring) stays out of a log-recovery test. The
+    # cast is a type-level alias of the SAME object, narrowed to the two
+    # unbound calls below - never a blanket ignore that would hide real drift
+    # in those signatures.
+    as_session = cast("Session", stub)
     stub._scope_fingerprint = Session._scope_fingerprint
-    stub._bridge_ask_scan = lambda m, s, **kw: Session._bridge_ask_scan(stub, m, s, **kw)
-    stub.lookup = lambda m, s: Session._bridge_ask_lookup(stub, m, s)
+    stub._bridge_ask_scan = lambda m, s, **kw: Session._bridge_ask_scan(as_session, m, s, **kw)
+    stub.lookup = lambda m, s: Session._bridge_ask_lookup(as_session, m, s)
     return stub
 
 
