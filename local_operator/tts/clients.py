@@ -26,9 +26,7 @@ import httpx
 from local_operator.clients._http import APIError, scrub_secrets
 from local_operator.stt.errors import api_error_from_httpx_response
 from local_operator.tts.adapters import Params
-from local_operator.tts.output_format import (
-    PREFERRED_OUTPUT_FORMAT,
-)
+from local_operator.tts.output_format import PREFERRED_OUTPUT_FORMAT
 from local_operator.tts.output_format import (
     post_with_format_fallback as _post_at_best_format,
 )

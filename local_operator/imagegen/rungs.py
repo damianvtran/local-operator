@@ -48,10 +48,7 @@ import httpx
 from pydantic import SecretStr
 
 from local_operator.artifacts import BillingBasis, CostSource
-from local_operator.artifacts.progress import (
-    ProgressFn,
-    emit_progress,
-)
+from local_operator.artifacts.progress import ProgressFn, emit_progress
 from local_operator.artifacts.progress import (
     progress_details as _generic_progress_details,
 )
