@@ -28,8 +28,12 @@ import pytest
 from local_operator.harness.message_types import PROJECT_REMINDER_MESSAGE_TYPE
 from local_operator.harness.types import (
     AbortSignal,
+    AttachmentContent,
+    AudioContent,
     ChatRequest,
     CustomMessage,
+    DocumentContent,
+    ImageContent,
     Message,
     ModelSpec,
     StreamEndEvent,
@@ -37,6 +41,7 @@ from local_operator.harness.types import (
     StreamTextDelta,
     StreamToolCallDelta,
     TextContent,
+    ToolCall,
     ToolContext,
 )
 from local_operator.projects import (
@@ -832,3 +837,376 @@ async def test_empty_todo_done_does_not_clear_project_written_flag(tmp_path: Pat
     assert session._turn_todos_completed == []
     assert len(stream.sync_requests) == 0
     await session.dispose()
+
+
+# -- Pillar 1: Compact isolated project_sync on Gemini 4+ --------------------
+
+
+GEMINI_4_MODEL = ModelSpec(
+    provider="google-vertex",
+    model_id="gemini-4-neon",
+    context_window=1_000_000,
+    reasoning_efforts=("low", "medium", "high", "xhigh"),
+    reasoning_effort="xhigh",
+)
+
+
+def make_model_session(
+    tmp_path: Path,
+    stream: Any,
+    *,
+    store: ProjectRegistry,
+    model: ModelSpec,
+    tool_names: list[str] | None = None,
+) -> Session:
+    context = ToolContext(cwd=str(tmp_path), session_id=SESSION, project_registry=store)
+    tools = create_tools(context, tool_names or ["project", "todo", "write"])
+    return Session(
+        model=model,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable-system-block"],
+        project_registry=store,
+    )
+
+
+def test_build_compact_sync_prompt_scoping_media_truncation_and_sensitive_args() -> None:
+    """Compact digest scopes to the current turn, strips media/secrets, and keeps anchors."""
+    sync_prompt = "<project-sync-check>\nCheck alpha.\n</project-sync-check>"
+    assert project_sync.build_compact_sync_prompt([], sync_prompt) == sync_prompt
+
+    secret_b64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
+    history = [
+        Message.user("Earlier unrelated turn prompt"),
+        Message.assistant("Earlier turn conclusion: finished phase 1 and ran tests."),
+        Message.user("Current turn ask: finish milestone m2"),
+        Message(
+            role="user",
+            content=[
+                TextContent(text="Attached evidence"),
+                ImageContent(data=secret_b64, mime_type="image/png"),
+                AudioContent(data=secret_b64, mime_type="audio/wav"),
+                DocumentContent(data=secret_b64, mime_type="application/pdf", filename="spec.pdf"),
+                AttachmentContent(kind="image", content_type="image/png"),
+            ],
+        ),
+        Message(
+            role="assistant",
+            content=[TextContent(text="Updating milestone and writing artifact.")],
+            tool_calls=[
+                ToolCall(
+                    id="tc1",
+                    name="write",
+                    arguments={
+                        "path": "/tmp/chart.png",
+                        "content": "RAW_FILE_BODY_NEVER_INCLUDE",
+                        "api_key": "sk-secret-never-include",
+                        "token": "tok-never-include",
+                    },
+                ),
+                ToolCall(
+                    id="tc2",
+                    name="write",
+                    arguments={
+                        "path": "/tmp/.env",
+                        "content": "PASSWORD=123",
+                    },
+                ),
+                ToolCall(
+                    id="tc3",
+                    name="project",
+                    arguments={
+                        "op": "milestone",
+                        "name": "alpha",
+                        "milestone": "m2",
+                        "milestone_completed": True,
+                        "status": "active",
+                        "items": ["step 1", "step 2"],
+                        "i": 2,
+                    },
+                ),
+            ],
+        ),
+        Message(
+            role="tool",
+            tool_call_id="tc1",
+            tool_name="write",
+            content=[TextContent(text="wrote /tmp/chart.png " + ("X" * 3000))],
+        ),
+        Message.user("<system-reminder>\nHarness nudge not from user\n</system-reminder>"),
+        Message.assistant("Final conclusion: milestone m2 verified and all checks green."),
+    ]
+
+    # When last real user message is "Attached evidence", earlier turns stay out.
+    prompt = project_sync.build_compact_sync_prompt(history, sync_prompt)
+    assert prompt.startswith("<recent-turn-context>\n")
+    assert prompt.endswith(sync_prompt)
+    assert "Earlier unrelated turn prompt" not in prompt
+    assert "Earlier turn conclusion" not in prompt
+    assert "[image omitted]" in prompt
+    assert "[audio omitted]" in prompt
+    assert "[document omitted]" in prompt
+    assert "[attachment omitted]" in prompt
+    assert secret_b64 not in prompt
+    # Safe metadata preserved; raw bodies / secrets / sensitive paths stripped.
+    assert "write(path='/tmp/chart.png')" in prompt
+    assert (
+        "project(op='milestone', name='alpha', milestone='m2', "
+        "status='active', milestone_completed=true" in prompt
+    )
+    assert "RAW_FILE_BODY_NEVER_INCLUDE" not in prompt
+    assert "sk-secret-never-include" not in prompt
+    assert "tok-never-include" not in prompt
+    assert "/tmp/.env" not in prompt
+    assert "Harness nudge not from user" not in prompt
+    assert "Final conclusion: milestone m2 verified and all checks green." in prompt
+
+    # zero_tool_wrapup=True pulls in the immediately preceding assistant message.
+    wrapup_history = [
+        Message.user("Implement phase 1"),
+        Message.assistant("Phase 1 is complete with 12 passing tests and chart.png."),
+        Message.user("Looks good, we're done, skip phase 2."),
+        Message.assistant("Stopping here per your scope cut."),
+    ]
+    wrapup_off = project_sync.build_compact_sync_prompt(
+        wrapup_history, sync_prompt, zero_tool_wrapup=False
+    )
+    assert "Phase 1 is complete" not in wrapup_off
+    wrapup_on = project_sync.build_compact_sync_prompt(
+        wrapup_history, sync_prompt, zero_tool_wrapup=True
+    )
+    assert "Phase 1 is complete with 12 passing tests and chart.png." in wrapup_on
+    assert "Looks good, we're done, skip phase 2." in wrapup_on
+    assert "Stopping here per your scope cut." in wrapup_on
+
+    # Tight budget drops/truncates middle tool outputs first while keeping
+    # the initiating user ask and final assistant conclusion intact.
+    long_turn = [
+        Message.user("INITIATING_ASK: ship feature X"),
+        *[
+            msg
+            for idx in range(8)
+            for msg in (
+                Message(
+                    role="assistant",
+                    content=[TextContent(text=f"Middle step {idx} " + ("M" * 400))],
+                ),
+                Message(
+                    role="tool",
+                    tool_call_id=f"c{idx}",
+                    tool_name="bash",
+                    content=[TextContent(text=f"Middle tool output {idx} " + ("T" * 1000))],
+                ),
+            )
+        ],
+        Message.assistant("FINAL_CONCLUSION: feature X shipped and verified."),
+    ]
+    bounded = project_sync.build_compact_sync_prompt(long_turn, sync_prompt, max_context_chars=280)
+    digest = bounded.split("<recent-turn-context>\n", 1)[1].split("\n</recent-turn-context>", 1)[0]
+    assert len(digest) <= 280
+    assert "INITIATING_ASK: ship feature X" in digest
+    assert "FINAL_CONCLUSION: feature X shipped and verified." in digest
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_project_sync_uses_compact_isolated_low_effort_and_updates_project(
+    tmp_path: Path,
+) -> None:
+    """On Gemini 4+, Tier-2 project_sync runs compact+isolated at ``low`` effort."""
+    store, _ = fresh_store(tmp_path, milestones=[ProjectMilestone(name="m1")])
+    builtin.TODO_STORE[SESSION] = [{"text": "finish m1", "status": "pending"}]
+    stream = PurposeStream(
+        turns=[
+            tool_call("c1", "todo", {"op": "done", "items": ["finish m1"]}),
+            prose("All finished with m1!"),
+            tool_call(
+                "c2",
+                "project",
+                {
+                    "op": "milestone",
+                    "name": "alpha",
+                    "milestone": "m1",
+                    "milestone_completed": True,
+                    "progress": "2026-12-08: m1 verified",
+                },
+            ),
+            prose("Synced alpha."),
+        ],
+        sync_replies=[
+            prose("VERDICT: update\nACTIONS:\n- Mark milestone 'm1' complete on alpha"),
+        ],
+    )
+    session = make_model_session(tmp_path, stream, store=store, model=GEMINI_4_MODEL)
+    events: list[object] = []
+    session.subscribe(events.append)
+
+    await session.prompt("finish the task")
+
+    assert len(stream.sync_requests) == 1
+    sync_req = stream.sync_requests[0]
+    assert sync_req.purpose == "project_sync"
+    assert sync_req.isolated is True
+    assert sync_req.replayable is True
+    assert sync_req.tools == []
+    assert sync_req.tool_choice == "none"
+    assert sync_req.max_tokens == project_sync.COMPACT_SYNC_MAX_TOKENS
+    assert sync_req.model.reasoning_effort == "low"
+    assert sync_req.system_blocks == [project_sync.COMPACT_SYNC_SYSTEM_PROMPT]
+    assert len(sync_req.messages) == 1
+    assert "<recent-turn-context>" in sync_req.messages[0].text
+    assert "<project-sync-check>" in sync_req.messages[0].text
+    assert "finish the task" in sync_req.messages[0].text
+    assert "All finished with m1!" in sync_req.messages[0].text
+
+    # Turn prompt was untouched and project actually updated.
+    assert len(stream.turn_requests) == 4
+    assert stream.turn_requests[0].model.reasoning_effort == "xhigh"
+    assert "Mark milestone 'm1' complete on alpha" in stream.turn_reminders(2)[0]
+    reloaded = ProjectRegistry(tmp_path / "config").get_project_by_name("alpha")
+    assert reloaded is not None and reloaded.milestones[0].completed_at is not None
+
+    # Zero leakage to transcript or event stream.
+    raw = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert "<system-reminder>" not in raw
+    assert "<project-sync-check>" not in raw
+    assert "<recent-turn-context>" not in raw
+    assert PROJECT_REMINDER_MESSAGE_TYPE not in raw
+    assert not any("<project-sync-check>" in repr(ev) for ev in events)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_compact_sync_does_not_force_unsupported_effort(tmp_path: Path) -> None:
+    """When ``low`` is absent from ``reasoning_efforts``, model effort is left untouched."""
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+    no_low_model = ModelSpec(
+        provider="google-vertex",
+        model_id="gemini-4-neon",
+        context_window=1_000_000,
+        reasoning_efforts=("medium", "high"),
+        reasoning_effort="high",
+    )
+    stream = PurposeStream(
+        turns=[tool_call("c1", "todo", {"op": "done", "items": ["item"]}), prose("Done.")],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_model_session(tmp_path, stream, store=store, model=no_low_model)
+
+    await session.prompt("finish item")
+
+    assert len(stream.sync_requests) == 1
+    assert stream.sync_requests[0].model.reasoning_effort == "high"
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_zero_tool_wrapup_compact_sync_includes_prior_assistant_message(
+    tmp_path: Path,
+) -> None:
+    """0-tool operator wrap-up on Gemini 4+ includes the immediately preceding assistant turn."""
+    store, _ = fresh_store(tmp_path)
+    stream = PurposeStream(
+        turns=[
+            prose("Delivered phase 1 metrics and verified passing tests."),
+            prose("Stopping here per your scope cut."),
+        ],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_model_session(tmp_path, stream, store=store, model=GEMINI_4_MODEL)
+
+    await session.prompt("summarize phase 1")
+    assert len(stream.sync_requests) == 0
+
+    await session.prompt("looks good, we're done, skip phase 2")
+    assert len(stream.sync_requests) == 1
+    body = stream.sync_requests[0].messages[0].text
+    assert "Delivered phase 1 metrics and verified passing tests." in body
+    assert "looks good, we're done, skip phase 2" in body
+    assert "Stopping here per your scope cut." in body
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_compact_sync_fails_open_on_error_timeout_and_propagates_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compact Gemini 4+ sync preserves fail-open on error/timeout and propagates cancel."""
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+
+    stream_err = PurposeStream(
+        turns=[tool_call("c1", "todo", {"op": "done", "items": ["item"]}), prose("Done.")],
+        sync_replies=[RuntimeError("vertex hiccup")],
+    )
+    session_err = make_model_session(
+        tmp_path / "err", stream_err, store=store, model=GEMINI_4_MODEL
+    )
+    await session_err.prompt("work")
+    assert len(stream_err.sync_requests) == 1
+    assert len(stream_err.turn_requests) == 2
+    await session_err.dispose()
+
+    monkeypatch.setattr(project_sync, "PROJECT_SYNC_TIMEOUT_S", 0.02)
+    builtin.TODO_STORE[SESSION] = [{"text": "item2", "status": "pending"}]
+
+    class _SlowCompactStream(PurposeStream):
+        def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+            if request.purpose == "project_sync":
+                self.sync_requests.append(request)
+
+                async def slow():
+                    await asyncio.sleep(1.0)
+                    yield StreamEndEvent(stop_reason="stop")
+
+                return slow()
+            return super().__call__(request, signal)
+
+    stream_to = _SlowCompactStream(
+        turns=[tool_call("c2", "todo", {"op": "done", "items": ["item2"]}), prose("Done.")],
+    )
+    session_to = make_model_session(tmp_path / "to", stream_to, store=store, model=GEMINI_4_MODEL)
+    await session_to.prompt("work 2")
+    assert len(stream_to.sync_requests) == 1
+    assert len(stream_to.turn_requests) == 2
+    await session_to.dispose()
+
+    monkeypatch.setattr(project_sync, "PROJECT_SYNC_TIMEOUT_S", 20.0)
+    session_cancel = make_model_session(
+        tmp_path / "cancel", PurposeStream(turns=[]), store=store, model=GEMINI_4_MODEL
+    )
+    session_cancel._turn_work_signals = 1
+    session_cancel._turn_tool_calls = 1
+
+    async def _cancel_compact(*args: Any, **kwargs: Any) -> str:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(session_cancel, "_complete_project_sync_compact", _cancel_compact)
+    with pytest.raises(asyncio.CancelledError):
+        await session_cancel._project_continuation()
+    await session_cancel.dispose()
+
+
+@pytest.mark.asyncio
+async def test_non_gemini_4_models_keep_warm_fork_project_sync(tmp_path: Path) -> None:
+    """Gemini 2.5 and non-Gemini models keep the warm-fork path unchanged."""
+    for model in (
+        ModelSpec(provider="google", model_id="gemini-2.5-pro", context_window=1_000_000),
+        ModelSpec(provider="anthropic", model_id="claude-opus-4-6", context_window=200_000),
+    ):
+        sub = tmp_path / model.model_id
+        store, _ = fresh_store(sub)
+        builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+        stream = PurposeStream(
+            turns=[tool_call("c1", "todo", {"op": "done", "items": ["item"]}), prose("Done.")],
+            sync_replies=[prose("VERDICT: ok")],
+        )
+        session = make_model_session(sub, stream, store=store, model=model)
+        await session.prompt("work")
+        assert len(stream.sync_requests) == 1
+        assert stream.sync_requests[0].isolated is False
+        assert stream.sync_requests[0].tools == session._side_channel_tools()
+        await session.dispose()
