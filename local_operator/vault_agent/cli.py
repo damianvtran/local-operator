@@ -374,7 +374,7 @@ def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -
             print(_format_grant_line(item), file=out)  # i18n: ignore vault grant scope row
 
 
-def _terminal_poll_error(exc: Exception, gate: Any) -> str | None:
+def _terminal_poll_error(exc: Exception, gate: Any, *, root: Path | None = None) -> str | None:
     """Map non-retryable route-29 failures to their operator message, else ``None``."""
 
     status = getattr(exc, "status_code", None)
@@ -386,6 +386,18 @@ def _terminal_poll_error(exc: Exception, gate: Any) -> str | None:
         # A refused sign-in, not a membership problem: naming the
         # membership would send the person to an admin for nothing.
         return _t(_v.signed_out())
+    if code == "team_trial_ended":
+        from local_operator.vault_agent import eligibility
+
+        if root is not None:
+            eligibility.close(root, reason=code)
+        return _closed_reason(
+            eligibility.Observation(
+                state="paused",
+                tenant_id=getattr(gate, "tenant_id", None),
+                tenant_name=getattr(gate, "tenant_name", None),
+            )
+        )
     if code == "vault_no_access" or status == 403:
         org = gate.tenant_name or gate.tenant_id
         return _t(_v.no_access(org=org))
@@ -468,7 +480,7 @@ def connect(
                 min_generation=min_gen,
             )
         except Exception as exc:  # noqa: BLE001 - classified
-            terminal = _terminal_poll_error(exc, gate)
+            terminal = _terminal_poll_error(exc, gate, root=root)
             print(terminal or _t(_v.error()), file=err)
             return EXIT_NOT_CONNECTED
         if not grants:
@@ -517,7 +529,7 @@ def connect(
         )
         existing_ids = {g.delegation_id for g in existing_grants}
     except Exception as exc:  # noqa: BLE001 - terminal errors stop; transient falls back
-        terminal = _terminal_poll_error(exc, gate)
+        terminal = _terminal_poll_error(exc, gate, root=root)
         if terminal is not None:
             print(terminal, file=err)
             return EXIT_NOT_CONNECTED
@@ -573,7 +585,7 @@ def connect(
                 grant = new_grants[0] if new_grants else None
                 errors = 0
             except Exception as exc:  # noqa: BLE001 - classified
-                terminal = _terminal_poll_error(exc, gate)
+                terminal = _terminal_poll_error(exc, gate, root=root)
                 if terminal is not None:
                     print(terminal, file=err)
                     return EXIT_NOT_CONNECTED

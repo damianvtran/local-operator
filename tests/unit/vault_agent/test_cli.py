@@ -160,6 +160,25 @@ def test_connect_maps_401_to_sign_in_and_403_to_membership(config_dir, wired) ->
     assert "Ask an organization owner or admin" in text.splitlines()[-1]
 
 
+def test_connect_maps_403_team_trial_ended_to_paused_and_closes_gate(config_dir, wired) -> None:
+    rc, text, _o, _c = _connect(
+        config_dir, Transport(answers=[(403, {"code": "team_trial_ended"})])
+    )
+    assert rc == cli.EXIT_NOT_CONNECTED
+    assert text.splitlines()[-1] == (
+        "Radient Vault is paused for Acme because its free Team trial ended. "
+        "Existing vault items are kept and will unlock when an owner subscribes."
+    )
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["closed_by"] == "team_trial_ended"
+    )
+
+
 @pytest.mark.parametrize(
     ("timeout", "phrase"),
     [
@@ -227,6 +246,13 @@ def test_a_closed_gate_prints_one_reason_and_touches_nothing(
     assert rc == cli.EXIT_NOT_CONNECTED
     assert phrase in text and len(text.strip().splitlines()) == 1
     assert created == [] and opened == [] and transport.calls == []
+
+
+def test_closed_reason_paused_without_org_name_uses_generic_fallback() -> None:
+    assert cli._closed_reason(Observation(state="paused")) == (
+        "Radient Vault is paused because this organization's free Team trial ended. "
+        "Existing vault items are kept and will unlock when an owner subscribes."
+    )
 
 
 def _grant(config_dir) -> None:

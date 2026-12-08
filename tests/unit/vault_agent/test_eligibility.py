@@ -172,6 +172,181 @@ def test_refresh_maps_403_team_trial_ended_to_paused(config_dir, refreshing) -> 
     assert observed.tenant_id == TENANT
     assert observed.tenant_name == "Acme"
     assert eligibility.gate(config_dir) is None
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["closed_by"] == "team_trial_ended"
+    )
+
+
+@pytest.mark.parametrize("multi_org", [False, True])
+@pytest.mark.parametrize("use_gen2_enrollment", [True, False])
+def test_explicit_refresh_after_hub_refresh_reports_paused_on_canceled_trial(
+    config_dir, monkeypatch, multi_org: bool, use_gen2_enrollment: bool
+) -> None:
+    """End-to-end hub.refresh + eligibility.refresh on real ended-trial memberships.
+
+    When a free Team trial ends, ``/v1/me/memberships`` reports ``plan.status ==
+    "canceled"``, so ``hub.eligible_orgs()`` drops that org. Explicit
+    ``lop vault status`` / ``connect`` (``boundary="explicit"``) must still probe
+    ``/v1/vaults/status`` for an existing local active endpoint so it surfaces
+    ``paused`` rather than ``not_team`` (single-org) or ``no_endpoint``
+    (multi-org), while keeping ``eligibility.json`` and ``gate()`` closed.
+    """
+    from local_operator.vault_agent import cli
+
+    memberships = [
+        {
+            "tenant_id": TENANT,
+            "tenant_name": "Acme",
+            "role": "owner",
+            "status": "active",
+            "plan": {
+                "status": "canceled",
+                "trial_end": "2026-12-01T00:00:00Z",
+                "entitlement_source": "none",
+            },
+        }
+    ]
+    if multi_org:
+        memberships.append(
+            {
+                "tenant_id": "tnt_other",
+                "tenant_name": "Other Co",
+                "role": "member",
+                "status": "active",
+                "plan": {"status": "active", "entitlement_source": "stripe"},
+            }
+        )
+
+    class _FakePerson:
+        def list_memberships(self):
+            return list(memberships)
+
+    transport = Transport(
+        answers=[
+            (
+                200,
+                _status_body(
+                    name="Acme",
+                    eligible=False,
+                    tenant_state="paused",
+                    reason="team_trial_ended",
+                ),
+            )
+        ]
+    )
+    monkeypatch.setattr(hub, "_configured_base_url", lambda _root: BASE)
+    monkeypatch.setattr(eligibility, "_configured_base_url", lambda _root: BASE)
+    monkeypatch.setattr(hub, "person_client", lambda _root, _base=None: (_FakePerson(), "acct_1"))
+    monkeypatch.setattr(
+        "local_operator.vault_agent.client.VaultClient.for_person",
+        classmethod(lambda cls, _p: make_client(transport)),
+    )
+
+    if use_gen2_enrollment:
+        eid = "vep_" + "a" * 32
+        eligibility.write_enrollment(
+            config_dir,
+            eligibility.Enrollment(
+                eid=eid,
+                tenant_id=TENANT,
+                ae=1,
+                row_rev=1,
+                tm_inc=1,
+                generation=2,
+                key_fingerprint="b" * 64,
+                state="active",
+            ),
+        )
+        expected_ep = eid
+    else:
+        monkeypatch.setattr(eligibility, "_owner", lambda _root: OWNER)
+        expected_ep = ENDPOINT
+
+    observed = cli._refresh(config_dir)
+    assert observed.state == "paused"
+    assert observed.tenant_id == TENANT
+    assert observed.endpoint_id == expected_ep
+    assert observed.tenant_name == "Acme"
+    assert len(transport.calls) == 1
+    assert transport.calls[0]["params"] == {"tenant_id": TENANT}
+    assert eligibility.gate(config_dir) is None
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["delegations_available"] is False
+        and record["tenant_state"] == "paused"
+    )
+
+
+@pytest.mark.parametrize("multi_org", [False, True])
+def test_background_refresh_skips_status_probe_on_canceled_trial(
+    config_dir, monkeypatch, multi_org: bool
+) -> None:
+    """Non-explicit boundaries stay gated on hub.eligible_orgs with zero Vault calls."""
+    orgs = (
+        [hub.OrgRef(tenant_id="tnt_other", tenant_name="Other Co", role="member")]
+        if multi_org
+        else []
+    )
+    transport = Transport()
+    monkeypatch.setattr(hub, "eligible_orgs", lambda _root: list(orgs))
+    monkeypatch.setattr(hub, "person_client", lambda _root, _base=None: (SimpleNamespace(), "acct"))
+    monkeypatch.setattr(eligibility, "_configured_base_url", lambda _root: BASE)
+    monkeypatch.setattr(eligibility, "_owner", lambda _root: OWNER)
+    monkeypatch.setattr(
+        "local_operator.vault_agent.client.VaultClient.for_person",
+        classmethod(lambda cls, _p: make_client(transport)),
+    )
+
+    observed = eligibility.refresh(config_dir, boundary="sign-in", force=True)
+    assert observed.state == ("no_endpoint" if multi_org else "not_team")
+    assert transport.calls == []
+    assert eligibility.gate(config_dir) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "multi_org", "expected_state"),
+    [
+        ((403, {"code": "team_trial_ended"}), False, "paused"),
+        ((200, _status_body(eligible=False, tenant_state="not_available")), False, "not_team"),
+        ((200, _status_body(eligible=False, tenant_state="not_available")), True, "no_endpoint"),
+    ],
+)
+def test_explicit_refresh_unentitled_org_handles_403_and_non_paused_fallback(
+    config_dir, monkeypatch, answer, multi_org: bool, expected_state: str
+) -> None:
+    orgs = (
+        [hub.OrgRef(tenant_id="tnt_other", tenant_name="Other Co", role="member")]
+        if multi_org
+        else []
+    )
+    transport = Transport(answers=[answer])
+    monkeypatch.setattr(hub, "eligible_orgs", lambda _root: list(orgs))
+    monkeypatch.setattr(hub, "person_client", lambda _root, _base=None: (SimpleNamespace(), "acct"))
+    monkeypatch.setattr(eligibility, "_configured_base_url", lambda _root: BASE)
+    monkeypatch.setattr(eligibility, "_owner", lambda _root: OWNER)
+    monkeypatch.setattr(
+        "local_operator.vault_agent.client.VaultClient.for_person",
+        classmethod(lambda cls, _p: make_client(transport)),
+    )
+
+    observed = eligibility.refresh(config_dir, boundary="explicit", force=True)
+    assert observed.state == expected_state
+    assert eligibility.gate(config_dir) is None
+    if answer[0] == 403:
+        assert observed.tenant_name is None
+        record = eligibility._read_json(
+            eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+        )
+        assert record is not None and record["closed_by"] == "team_trial_ended"
 
 
 def test_refresh_reads_an_unregistered_route_as_the_dark_gate(config_dir, refreshing) -> None:
