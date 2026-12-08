@@ -242,30 +242,24 @@ session. It is not exposed as a self-granting agent tool, spawn flag, or profile
 field. Existing guard refusals still apply; a refused write is not retried through
 another route.
 
-### 3.3b Notify-requested delivery completion fallback
+### 3.3b No automatic `completion:<token>` inbox fallback
 
-A successful `notify:true` wake or monitor that produced assistant text, has the
-same deliberate-notify authority, and did not already call `notify` writes one
-normal-priority unread inbox item before turn persistence finishes. The final
-assistant text supplies its title/body and anchor, through the session's redactor
-and the store's existing title/body limits. Its key is `completion:<run token>`.
-This adds durable inbox visibility without requiring a second explicit model tool
-call. Quiet/empty turns, errors/interruption, ungranted workstreams, true children,
-and disabled notify capability do not fabricate a successful-completion item.
-An explicit item suppresses the fallback regardless of its priority.
-
-The automatic item is intentionally **normal**, not high: the existing completion
-channel owns this run's OS banner, including its settings, permissions, quieting,
-origin and delivery claims. It does not enter the high-item banner ladder, so it
-cannot produce a second OS notification. Explicit high `notify` retains the item
-ladder and existing completion-banner suppression. The fallback's durable write
-is not evidence that an OS permission or presence gate allowed a banner.
+The former `completion:<token>` auto-persistence fallback has been removed.
+Routine turn completions (including `notify:true` wakes and monitors that
+produce assistant text) belong in `attention.db` and the session unread badge,
+not in `notifications.db`. The Notifications inbox holds only deliberate
+`notify` items, live parked gates (auto-dismissed via `gate_settled` once
+settled), and explicit system alerts — never routine turn text.
 
 ### 3.4 Quiet ends
 
-A wake or monitor turn that called `notify` may end with `no_reply` — including
-a `notify:true` delivery: the operator asked to be told, and the item told them
-(`Session._run_notified`). A person waiting on words still gets words.
+A wake or monitor turn may always end quietly with deliberate `no_reply` —
+including a `notify:true` wake or monitor tick when nothing actionable changed.
+Ending quietly forces `notify=False` on the end event and writes nothing to
+`attention.db` or `notifications.db`. One-shot `notify:true` wakes still
+retain accidental wordless-stop recovery (`Session._silent_end_is_a_failure`)
+when the model stops empty without calling `no_reply`. A person waiting on
+words, or an active runtime goal, still refuses `no_reply`.
 
 ## 4. The turn-end suggestion
 

@@ -1042,7 +1042,7 @@ def test_a_standing_rollup_of_only_review_holds_is_cleared(
     )
     assert _tick_late(config_dir, owner) == "cleared"
     (item,) = NotificationStore(config_dir).find_by_key(key)
-    assert item["priority"] == "low"  # the existing zero-count "cleared" update
+    assert item["dismissed"] is True and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
 
 def test_the_overflow_waiting_count_ignores_review_holds(

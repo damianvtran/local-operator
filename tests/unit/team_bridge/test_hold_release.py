@@ -885,7 +885,13 @@ def test_spine_hold_then_deliver_admits_and_wakes_the_cos(rig, monkeypatch) -> N
     assert OWNER_RELEASED_CARD_LINE in wakes[0]
     assert "released by your owner" not in wakes[0]  # D6: provenance, not endorsement
     assert store.owner_release(owner, MESSAGE_ID)["outcome"] == "admitted"
-    assert _notices(config_dir)[0]["priority"] == "low"
+    [cleared] = _notices(config_dir)
+    assert cleared["dismissed"] is True
+    assert cleared["dismissed_via"] == hr.HOLD_RESOLVED_VIA
+    assert cleared["revision"] == 1
+    from local_operator.notifications.store import NotificationStore
+
+    assert NotificationStore(config_dir).list_items(state="unread")[0] == []
 
 
 def test_spine_discard_rejects_with_no_wake(rig, monkeypatch) -> None:
@@ -900,6 +906,28 @@ def test_spine_discard_rejects_with_no_wake(rig, monkeypatch) -> None:
     ]
     assert wakes == []
     assert store.owner_release(owner, MESSAGE_ID)["outcome"] == "rejected"
+    [cleared] = _notices(config_dir)
+    assert cleared["dismissed"] is True
+    assert cleared["dismissed_via"] == hr.HOLD_RESOLVED_VIA
+    assert cleared["revision"] == 1
+
+
+def test_clear_notice_leaves_operator_dismissal_untouched(rig, monkeypatch) -> None:
+    from local_operator.notifications.store import NotificationStore
+
+    config_dir, store, owner = rig
+    _server, _wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
+    assert run()["code"] == hr.WORK_SCOPE_HOLD
+    [raised] = _notices(config_dir)
+    NotificationStore(config_dir).apply(
+        "dismiss", ids=[(raised["id"], raised["revision"])], via="explicit"
+    )
+    _decide(config_dir, owner, "deliver")
+    assert run()["action"] == "delivered"
+    [kept] = _notices(config_dir)
+    assert kept["dismissed"] is True
+    assert kept["dismissed_via"] == "explicit"
+    assert kept["revision"] == 1
 
 
 def test_a_refused_notice_keeps_the_hold_in_the_long_hold_count(rig, monkeypatch) -> None:
