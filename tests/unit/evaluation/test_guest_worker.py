@@ -4641,6 +4641,74 @@ class TestMatchedEvaluationHooks:
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "drive interactive web apps already open in a browser" in kickoff
+        assert "state-changing actions" in kickoff
+        assert "live browser UI" in kickoff
+        assert "Batch predictable GUI" in kickoff
         assert "update it in place" in kickoff
         assert "best-effort preferences" in kickoff
+
+    @pytest.mark.asyncio
+    async def test_events_archive_strips_inline_base64_images_to_prevent_bloat(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression for long visual runs: ToolExecutionEndEvent screenshots
+        must strip raw base64 image payloads before storing in event_rows so
+        events.jsonl.gz stays tiny and fast to write instead of swelling to
+        ~80 MiB+ and stalling teardown."""
+        import base64
+        import gzip
+
+        big_b64 = base64.b64encode(b"\x89PNG" + (b"A" * 120_000)).decode("ascii")
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            for idx in range(5):
+                sess.emit_event(
+                    ToolExecutionEndEvent(
+                        tool_call_id=f"img-{idx}",
+                        tool_name="mcp__desktop_actions",
+                        result=ToolResult(
+                            tool_call_id=f"img-{idx}",
+                            tool_name="mcp__desktop_actions",
+                            content=[
+                                TextContent(text=f"step {idx}"),
+                                ImageContent(data=big_b64, mime_type="image/png"),
+                            ],
+                        ),
+                    )
+                )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "lean_events", verifier_rounds=0, warm_audit_rounds=0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert outcome["status"] == "completed"
+        ev_path = Path(cfg.output_dir) / "events.jsonl.gz"
+        assert ev_path.exists()
+        # Stripped archive must be a few KiB, nowhere near 5 * 160 KiB of base64.
+        assert ev_path.stat().st_size < 16_384
+        rows = [json.loads(line) for line in gzip.open(ev_path, "rt", encoding="utf-8")]
+        img_blocks = [
+            block
+            for row in rows
+            if row["event"].get("type") == "tool_execution_end"
+            for block in (row["event"].get("result") or {}).get("content") or []
+            if isinstance(block, dict) and block.get("type") == "image"
+        ]
+        assert len(img_blocks) == 5
+        for block in img_blocks:
+            assert "data" not in block
+            assert block["mime_type"] == "image/png"
+            assert block["omitted_bytes"] == len(big_b64)

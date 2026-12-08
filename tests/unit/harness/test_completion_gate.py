@@ -244,10 +244,14 @@ class TestBuildWarmCompletionAuditPrompt:
         )
         assert (caveat_line in prompt) is bool(caveat_signals)
         assert ("screenshot" in prompt.lower()) is has_visual_surface
-        assert "Fix, do not caveat" in prompt
         assert "ONE compound check" in prompt
         assert "in-place updates" in prompt
-        assert "no tool calls" not in prompt
+        if caveat_signals:
+            assert "Fix, do not caveat" in prompt
+            assert "no tool calls" not in prompt
+        else:
+            assert "Fast exit if already verified" in prompt
+            assert "after your last edit/action" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
@@ -265,7 +269,7 @@ class TestAutonomousSystemPromptGuidance:
         assert "**Fix before stopping.**" in autonomous_workspace
         assert "update\n  existing target files in place" in autonomous_workspace
         assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
-        assert "drive open web apps via" in autonomous_workspace
+        assert "state-changing actions on open web apps" in autonomous_workspace
         assert "live browser UI" in autonomous_workspace
         assert "`sleep` turns" in autonomous_workspace
 

@@ -823,14 +823,20 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
         [
             (
                 "Use direct native file/shell/Python tools for local files, code, documents, "
-                "spreadsheets, media, and deterministic checks; drive interactive web apps "
-                "already open in a browser through the desktop tools rather than calling "
-                "guessed backend APIs out-of-band. When updating an existing file without a "
-                "new output name, update it in place. When a requested UI or service only "
-                "supports best-effort preferences for a soft constraint rather than "
-                "guaranteeing it pre-confirmation, apply the closest supported setting and "
-                "complete the requested action instead of abandoning it. Verify every "
-                "requirement on the persisted deliverables before giving your final answer."
+                "spreadsheets, media, and read-only checks; for interactive web apps already "
+                "open in a browser, perform user-facing state-changing actions (forms, "
+                "checkouts, submissions) through the live browser UI via desktop tools rather "
+                "than calling guessed backend write APIs out-of-band. Batch predictable GUI "
+                "sequences (click+type+key) into one `"
+                f"{actions_tool}` call rather than one action per "
+                "turn, prefer targeted `edit` hunks or concise `eval`/`bash` snippets over "
+                "rewriting large scripts via `write`, and print compact verification digests. "
+                "When updating an existing file without a new output name, update it in place. "
+                "When a requested UI or service only supports best-effort preferences for a "
+                "soft constraint rather than guaranteeing it pre-confirmation, apply the "
+                "closest supported setting and complete the requested action instead of "
+                "abandoning it. Verify every requirement on the persisted deliverables before "
+                "giving your final answer."
             ),
         ]
     )
@@ -1712,6 +1718,30 @@ def _artifact_error_record(
     }
 
 
+def _strip_event_image_payloads(value: Any) -> Any:
+    """Replace raw inline base64 image blobs inside archived event rows.
+
+    Long visual sessions can emit 150-300+ tool-result screenshots; retaining raw
+    base64 payloads in ``event_rows`` inflates RAM to ~1 GiB and can stall
+    ``_write_events_gzip`` past host teardown limits. Keeping ``type``,
+    ``mime_type``, other metadata, and ``omitted_bytes`` preserves full trace
+    structure while shrinking ``events.jsonl.gz`` from ~80 MiB to ~150 KiB.
+    """
+    if isinstance(value, dict):
+        if value.get("type") == "image" and isinstance(value.get("data"), str) and value["data"]:
+            compact: dict[str, Any] = {
+                k: _strip_event_image_payloads(v) for k, v in value.items() if k != "data"
+            }
+            compact["omitted_bytes"] = len(value["data"])
+            return compact
+        return {k: _strip_event_image_payloads(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_event_image_payloads(item) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_event_image_payloads(item) for item in value]
+    return value
+
+
 def _write_events_gzip(
     output_dir: Path,
     events: Sequence[dict[str, Any]],
@@ -1741,7 +1771,7 @@ def _write_events_gzip(
             raise
         with (
             raw_file,
-            gzip.GzipFile(filename="", mode="wb", fileobj=raw_file) as gz_file,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_file, compresslevel=1) as gz_file,
             io.TextIOWrapper(gz_file, encoding="utf-8") as handle,
         ):
             for row in events:
@@ -1969,7 +1999,7 @@ async def run_guest_worker(
                     ):
                         compaction_after_error = True
                 try:
-                    projected = printable_event(event)
+                    projected = _strip_event_image_payloads(printable_event(event))
                 except Exception:  # noqa: BLE001 — never fail a run on event projection
                     projected = {"type": getattr(event, "type", type(event).__name__)}
                 event_rows.append({"ts": round(time.time(), 3), "event": projected})
