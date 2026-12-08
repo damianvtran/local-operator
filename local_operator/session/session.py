@@ -6467,6 +6467,17 @@ class Session:
         self._todo_accounted_pending: _TodoPending = ()
         self._todo_projections: dict[str, tuple[_TodoPending, dict[_TodoKey, _TodoBlock]]] = {}
         self._todo_offer_id = ""
+        # Wire-immutability map for Gemini 4+: once a continuation reminder
+        # (todo or project) has been dispatched on the wire, its exact
+        # ``(wire_id, wire_text)`` is pinned by live ``CustomMessage.id`` so
+        # subsequent calls never delete it from the middle of ``contents``
+        # (which collapses Vertex AI implicit prompt caches). Pruned on
+        # compaction commit or model switch.
+        self._dispatched_reminder_wire: dict[str, tuple[str, str]] = {}
+        # Maps a pre-dispatch trimmed todo reminder's synthetic id back to its
+        # source ``CustomMessage.id`` in ``_context.messages`` so
+        # ``mark_dispatch`` pins the exact trimmed payload that went on the wire.
+        self._todo_render_origins: dict[str, str] = {}
         self._todo_presented: dict[_TodoKey, _TodoBlock] = {}
         self._todo_accounted: dict[_TodoKey, _TodoBlock] = {}
         self._todo_continuation_discarded = False
@@ -7720,6 +7731,42 @@ class Session:
             self._emit(_notice(_nt.image_unsupported(model=label), kind="warning"))
         )
 
+    def _preserves_dispatched_reminders(self) -> bool:
+        """Whether already-dispatched continuation reminders stay wire-immutable.
+
+        On Vertex AI Gemini 4+ (``gemini-4-neon``), retroactively deleting even
+        a single tail reminder from ``contents`` collapses
+        ``cachedContentTokenCount`` back to ``tools + systemInstruction``
+        (~23k-30k tokens), losing 100k-185k cached tokens in <1 s and often
+        triggering a 2-touch cold-read cascade. Pinning already-dispatched
+        reminders until compaction preserves an append-only prefix while
+        leaving unsent reminders' pre-dispatch expiry unchanged. Reads
+        ``self.effective_model`` so active fallback routes follow the serving
+        model.
+        """
+        from local_operator.model.ids import is_gemini_4_or_later
+
+        return is_gemini_4_or_later(self.effective_model.model_id)
+
+    def _prune_dispatched_reminders(self) -> None:
+        """Drop pinned reminder wire records whose source row left ``_context.messages``."""
+        pinned = getattr(self, "_dispatched_reminder_wire", None)
+        if pinned:
+            live_ids = {
+                message.id
+                for message in self._context.messages
+                if _is_todo_reminder(message) or _is_project_reminder(message)
+            }
+            if live_ids:
+                for origin_id in list(pinned):
+                    if origin_id not in live_ids:
+                        del pinned[origin_id]
+            else:
+                pinned.clear()
+        origins = getattr(self, "_todo_render_origins", None)
+        if origins is not None:
+            origins.clear()
+
     def _live_todo_reminders(self, messages: list[AgentMessage]) -> list[AgentMessage]:
         """``messages`` without todo reminders the list has since outrun.
 
@@ -7734,6 +7781,12 @@ class Session:
         renderer's newest-only rule guards against for TWO reminders; this covers
         the one reminder that simply went out of date.
 
+        On Gemini 4+ (:meth:`_preserves_dispatched_reminders`), a reminder that
+        was ALREADY dispatched on the wire stays pinned as a shallow
+        ``wire_pinned`` copy with its exact sent ``(id, text)`` until compaction
+        so the provider prefix remains strictly append-only; unsent reminders
+        keep the exact pre-dispatch expiry/trimming semantics.
+
         It lives on the session rather than in :func:`_default_convert_to_llm`
         because staleness needs the session id, and that function must stay a
         pure function of its message list (``session_factory`` aliases it as the
@@ -7745,11 +7798,27 @@ class Session:
         """
         if not any(_is_todo_reminder(message) for message in messages):
             return messages
+        preserve_dispatched = self._preserves_dispatched_reminders()
         projection = self._todo_projections.get(self._todo_offer_id)
         rendered: list[AgentMessage] = []
         for message in messages:
             if not _is_todo_reminder(message):
                 rendered.append(message)
+                continue
+            if (
+                preserve_dispatched
+                and (pinned := self._dispatched_reminder_wire.get(message.id)) is not None
+            ):
+                wire_id, wire_text = pinned
+                base_details = message.details if isinstance(message.details, Mapping) else {}
+                rendered.append(
+                    CustomMessage(
+                        id=wire_id,
+                        custom_type=message.custom_type,
+                        attribution=message.attribution,
+                        details={**base_details, "text": wire_text, "wire_pinned": True},
+                    )
+                )
                 continue
             if "blocks" not in message.details:
                 # Historical/synthetic stamps predate per-item offers.
@@ -7778,6 +7847,7 @@ class Session:
             # the rows it carried, even if another render ran in between.
             trimmed = self._make_todo_reminder(kept_pending, kept_blocks)
             self._todo_projections[trimmed.id] = (kept_pending, kept_blocks)
+            self._todo_render_origins[trimmed.id] = message.id
             rendered.append(trimmed)
         return rendered
 
@@ -7791,6 +7861,11 @@ class Session:
         live list is never rewritten, so the guardrail's own latch still reads
         what it wrote.
 
+        On Gemini 4+ (:meth:`_preserves_dispatched_reminders`), already-dispatched
+        project reminders emit shallow ``wire_pinned`` copies with their exact
+        sent ``(id, text)`` until compaction while unsent reminders still expire
+        normally before dispatch.
+
         The current fingerprint comes through the same
         ``stale_projects_for_session``/``stale_projects_fingerprint`` pair the
         producer uses, so the nudge and the check that retires it cannot
@@ -7801,37 +7876,66 @@ class Session:
         """
         if not any(_is_project_reminder(message) for message in messages):
             return messages
-        registry = self.project_registry
-        current_stale = stale_projects_fingerprint(
-            stale_projects_for_session(registry, self._session_id) if registry is not None else []
-        )
-        has_sync = any(
+        preserve_dispatched = self._preserves_dispatched_reminders()
+        has_unpinned = any(
             _is_project_reminder(message)
-            and isinstance(message.details, Mapping)
-            and "sync_fingerprint" in message.details
+            and not (preserve_dispatched and message.id in self._dispatched_reminder_wire)
             for message in messages
         )
-        current_active = (
-            active_projects_fingerprint(
-                active_projects_for_session(registry, self._session_id)
+        current_stale: tuple[tuple[str, str, int, int], ...] = ()
+        current_active: tuple[tuple[str, str, int, int, int, int], ...] = ()
+        if has_unpinned:
+            registry = self.project_registry
+            current_stale = stale_projects_fingerprint(
+                stale_projects_for_session(registry, self._session_id)
                 if registry is not None
                 else []
             )
-            if has_sync
-            else ()
-        )
+            has_sync = any(
+                _is_project_reminder(message)
+                and not (preserve_dispatched and message.id in self._dispatched_reminder_wire)
+                and isinstance(message.details, Mapping)
+                and "sync_fingerprint" in message.details
+                for message in messages
+            )
+            if has_sync:
+                current_active = active_projects_fingerprint(
+                    active_projects_for_session(registry, self._session_id)
+                    if registry is not None
+                    else []
+                )
 
-        def expired(message: AgentMessage) -> bool:
+        rendered: list[AgentMessage] = []
+        for message in messages:
             if not _is_project_reminder(message):
-                return False
+                rendered.append(message)
+                continue
+            if (
+                preserve_dispatched
+                and (pinned := self._dispatched_reminder_wire.get(message.id)) is not None
+            ):
+                wire_id, wire_text = pinned
+                base_details = message.details if isinstance(message.details, Mapping) else {}
+                rendered.append(
+                    CustomMessage(
+                        id=wire_id,
+                        custom_type=message.custom_type,
+                        attribution=message.attribution,
+                        details={**base_details, "text": wire_text, "wire_pinned": True},
+                    )
+                )
+                continue
             details = message.details if isinstance(message.details, Mapping) else {}
             if "sync_fingerprint" in details:
-                if details.get("sync_turn_seq") != self._project_sync_turn_seq:
-                    return True
-                return _stamped_sync_fingerprint(details) != current_active
-            return _stamped_project_fingerprint(details) != current_stale
-
-        return [message for message in messages if not expired(message)]
+                if (
+                    details.get("sync_turn_seq") != self._project_sync_turn_seq
+                    or _stamped_sync_fingerprint(details) != current_active
+                ):
+                    continue
+            elif _stamped_project_fingerprint(details) != current_stale:
+                continue
+            rendered.append(message)
+        return rendered
 
     def _render_for_compaction(self, *, keep_images: bool = False) -> list[Message]:
         """The rendered history a compaction pass plans and commits against.
@@ -9667,6 +9771,12 @@ class Session:
             # keep-alive ping or wait immediately so a mid-tool switch never
             # dispatches a cold ping against the new route.
             self._cancel_in_turn_keepalive("model route changed")
+        if (previous.provider, previous.model_id) != (model.provider, model.model_id):
+            # Switching models starts a fresh provider cache namespace; drop
+            # pinned reminder wire bytes so a later switch back never
+            # resurrects reminders that expired while serving another model.
+            self._dispatched_reminder_wire.clear()
+            self._todo_render_origins.clear()
         if effort_choice is not EFFORT_CHOICE_UNSET:
             self._chosen_effort = _normalise_effort_choice(effort_choice)
         if previous.supports_images and not model.supports_images:
@@ -9937,6 +10047,10 @@ class Session:
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
+        # Releasing a fallback pin switches the serving route back to primary
+        # (a fresh provider cache namespace); clear pinned reminder wire state.
+        self._dispatched_reminder_wire.clear()
+        self._todo_render_origins.clear()
         self._spawn_background(self._persist_active_route(primary))
         self._spawn_model_change(primary, reason)
 
@@ -24498,10 +24612,14 @@ class Session:
         model display from.
         """
         if target is None:
+            had_fallback = self._active_fallback is not None
             self._invalidate_idle_cache_route(self._model)
             self._active_fallback = None
             self._active_route = None
             self._active_route_reason = None
+            if had_fallback:
+                self._dispatched_reminder_wire.clear()
+                self._todo_render_origins.clear()
             await self._persist_active_route(self._model)
             # The EFFECTIVE model is a canonical-state field, so publish the
             # edge here rather than leaving it to a host that happens to fold
@@ -24536,10 +24654,19 @@ class Session:
             # the fallback still serves, the display just cannot follow it.
             logger.warning("could not resolve fallback spec for %r", target.selector)
             return
+        previous_effective = self.effective_model
         self._invalidate_idle_cache_route(spec)
         self._active_fallback = spec
         self._active_route = (selector, target_effort)
         self._active_route_reason = reason
+        if (previous_effective.provider, previous_effective.model_id) != (
+            spec.provider,
+            spec.model_id,
+        ):
+            # Settling onto a different serving model starts a new provider
+            # cache namespace; drop pinned reminder wire state from the old one.
+            self._dispatched_reminder_wire.clear()
+            self._todo_render_origins.clear()
         await self._persist_active_route(self._model)
         # Same edge as the return branch: ``effective_model`` and the
         # displacement sentence it implies are canonical-state fields, so a
@@ -25278,6 +25405,7 @@ class Session:
         # new input re-arms pending, but doesn't re-open accounted blocked work.
         self._todo_pending_seen.clear()
         self._todo_projections.clear()
+        self._todo_render_origins.clear()
         self._todo_offer_id = ""
         self._todo_presented.clear()
         self._todo_continuation_discarded = False
@@ -26702,6 +26830,15 @@ class Session:
                         binding = request._evidence_binding = BedrockEvidenceBinding()
 
                 carried_job_ids: set[str] = set()
+                newly_pinned_reminders: list[str] = []
+                provider_responded = False
+
+                def _rollback_newly_pinned_reminders() -> None:
+                    if not newly_pinned_reminders:
+                        return
+                    for origin_id in newly_pinned_reminders:
+                        self._dispatched_reminder_wire.pop(origin_id, None)
+                    newly_pinned_reminders.clear()
 
                 def mark_dispatch() -> None:
                     self._attention_run_request_dispatched = True
@@ -26711,6 +26848,24 @@ class Session:
                             for message in request.messages
                             if message.id in self._tracked_held_job_results
                         )
+                    if self._preserves_dispatched_reminders():
+                        live_reminder_ids = {
+                            message.id
+                            for message in self._context.messages
+                            if _is_todo_reminder(message) or _is_project_reminder(message)
+                        }
+                        if live_reminder_ids:
+                            for message in request.messages:
+                                origin_id = self._todo_render_origins.get(message.id, message.id)
+                                if (
+                                    origin_id in live_reminder_ids
+                                    and origin_id not in self._dispatched_reminder_wire
+                                ):
+                                    self._dispatched_reminder_wire[origin_id] = (
+                                        message.id,
+                                        message.text,
+                                    )
+                                    newly_pinned_reminders.append(origin_id)
                     if self._todo_projections:
                         for message in reversed(request.messages):
                             if (offer := self._todo_projections.get(message.id)) is not None:
@@ -26719,6 +26874,7 @@ class Session:
                                     self._todo_pending_seen.add(pending)
                                 self._todo_presented.update(blocks)
                                 self._todo_projections.clear()
+                                self._todo_render_origins.clear()
                                 self._todo_offer_id = ""
                                 break
                     from local_operator.team_bridge.card_projection import (
@@ -26771,6 +26927,7 @@ class Session:
                 )
 
                 async def witness() -> AsyncGenerator[StreamEvent, None]:
+                    nonlocal provider_responded
                     # Lazy provider generators may start only after another
                     # await. Keep authority validation ahead of dispatch.
                     if frame is not None and not frame.binding_intact():
@@ -26781,6 +26938,26 @@ class Session:
                         mark_dispatch()
                     try:
                         async for event in inner:
+                            if not provider_responded:
+                                if isinstance(
+                                    event,
+                                    (
+                                        StreamStartEvent,
+                                        StreamTextDelta,
+                                        StreamReasoningDelta,
+                                        StreamToolCallDelta,
+                                    ),
+                                ) or (
+                                    isinstance(event, StreamEndEvent)
+                                    and event.stop_reason not in ("error", "aborted")
+                                ):
+                                    provider_responded = True
+                                    newly_pinned_reminders.clear()
+                                elif isinstance(event, StreamEndEvent) and event.stop_reason in (
+                                    "error",
+                                    "aborted",
+                                ):
+                                    _rollback_newly_pinned_reminders()
                             if carried_job_ids:
                                 if (
                                     isinstance(event, StreamEndEvent)
@@ -26820,11 +26997,16 @@ class Session:
                                     evidence.main = selected
                             yield event
                     except Exception:
+                        if not provider_responded:
+                            _rollback_newly_pinned_reminders()
                         if carried_job_ids and not (
                             stream_signal is not None and stream_signal.aborted
                         ):
                             await self._defer_failed_held_job_request(carried_job_ids)
                         raise
+                    finally:
+                        if not provider_responded:
+                            _rollback_newly_pinned_reminders()
 
                 stream = witness()
                 hint = self._sdk_warm_prefix
@@ -32877,6 +33059,7 @@ class Session:
         message = self._make_todo_reminder(pending, due)
         self._todo_offer_id = message.id
         self._todo_projections = {message.id: (pending, due)}
+        self._todo_render_origins.clear()
         return [message]
 
     def _record_turn_artifact_path(self, raw: Any, *, tool_name: str) -> None:
@@ -33068,10 +33251,17 @@ class Session:
         )
         try:
             async with asyncio.timeout(project_sync.PROJECT_SYNC_TIMEOUT_S):
-                raw = await self.complete_project_sync(
-                    [Message.user(prompt)],
-                    signal=self._signal,
-                )
+                if self._uses_compact_project_sync():
+                    raw = await self._complete_project_sync_compact(
+                        prompt,
+                        zero_tool_wrapup=zero_tool_wrapup,
+                        signal=self._signal,
+                    )
+                else:
+                    raw = await self.complete_project_sync(
+                        [Message.user(prompt)],
+                        signal=self._signal,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — fail open so a fork error never blocks a turn
@@ -38043,6 +38233,9 @@ class Session:
             dup_elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
             if dup_elisions is not None:
                 dup_elisions.clear()
+            # Compaction strips all unpersisted reminder CustomMessages from
+            # ``_context.messages``; prune their pinned wire records too.
+            self._prune_dispatched_reminders()
             # The advisory-guidance memo (``BridgeRuntime.advised_guidance``)
             # records "this session's context already shows that note". The
             # summary just replaced the tool results that carried it, so the
@@ -39609,6 +39802,79 @@ class Session:
             purpose="clearance",
             tool_call_refusal=clearance.CLEARANCE_TOOL_CALL_REFUSAL,
         )
+
+    def _uses_compact_project_sync(self) -> bool:
+        """Whether Tier-2 project sync uses a compact isolated request.
+
+        On Gemini 4+ (Vertex AI ``gemini-4-neon``), warm-forking 150k-350k
+        tokens triggers two measured regressions:
+        - 18.4% 20 s timeouts under ``xhigh`` thinking (aborting the HTTP/1.1
+          connection and dropping the next turn's cache hit to 19.6%);
+        - 69% implicit-cache collapse back to ``tools + systemInstruction``
+          whenever the next real turn is shorter than the warm fork.
+
+        Reads ``self.effective_model`` so active fallback routes follow the
+        model actually serving requests (e.g. Claude primary falling back to
+        Gemini 4+, or Gemini 4+ primary falling back to Claude).
+        """
+        from local_operator.model.ids import is_gemini_4_or_later
+
+        return is_gemini_4_or_later(self.effective_model.model_id)
+
+    def _compact_sync_model(self) -> ModelSpec:
+        """Effective model stepped down to ``low`` effort and ``fast_mode=False``.
+
+        ``gemini-4-neon`` supports ``low``/``medium``/``high``/``xhigh`` and
+        rejects ``minimal`` with HTTP 400, so step down only when ``"low"`` is
+        in ``reasoning_efforts``. Like :meth:`_errand_request`, an off-the-record
+        sync check never pays the ``fast_mode`` priority-lane premium.
+        """
+        model = self.effective_model
+        updates: dict[str, Any] = {}
+        if "low" in model.reasoning_efforts and model.reasoning_effort != "low":
+            updates["reasoning_effort"] = "low"
+        if model.fast_mode:
+            updates["fast_mode"] = False
+        if updates:
+            return model.model_copy(update=updates)
+        return model
+
+    async def _complete_project_sync_compact(
+        self,
+        sync_prompt: str,
+        *,
+        zero_tool_wrapup: bool = False,
+        signal: AbortSignal | None = None,
+    ) -> str:
+        """One compact isolated project-sync check for Gemini 4+ sessions.
+
+        Avoids warm-forking the full turn prefix on Vertex AI while preserving
+        the zero-side-effect contract (writes nothing to transcript,
+        ``_context.messages``, or event streams).
+        """
+        from local_operator.session import project_sync
+
+        compact_prompt = project_sync.build_compact_sync_prompt(
+            self._wire_legal_snapshot(),
+            sync_prompt,
+            zero_tool_wrapup=zero_tool_wrapup,
+        )
+        request = ChatRequest(
+            model=self._compact_sync_model(),
+            purpose="project_sync",
+            system_blocks=[project_sync.COMPACT_SYNC_SYSTEM_PROMPT],
+            messages=[Message.user(compact_prompt)],
+            tools=[],
+            tool_choice="none",
+            max_tokens=project_sync.COMPACT_SYNC_MAX_TOKENS,
+            isolated=True,
+            replayable=True,
+        )
+        parts: list[str] = []
+        async for event in self._stream_fn(request, signal):
+            if isinstance(event, StreamTextDelta):
+                parts.append(event.delta)
+        return "".join(parts)
 
     async def complete_project_sync(
         self,

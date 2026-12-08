@@ -11,11 +11,15 @@ and ends the turn with a warning notice instead of an answer.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from local_operator.compaction.api import CompactionSettings
 from local_operator.harness.message_types import TODO_REMINDER_MESSAGE_TYPE
 from local_operator.harness.types import (
     AbortSignal,
+    AgentEndEvent,
     ChatRequest,
     CustomMessage,
     Message,
@@ -23,6 +27,8 @@ from local_operator.harness.types import (
     StreamEndEvent,
     StreamEvent,
     StreamTextDelta,
+    StreamToolCallDelta,
+    ToolContext,
 )
 from local_operator.session.session import (
     Session,
@@ -31,6 +37,7 @@ from local_operator.session.session import (
 )
 from local_operator.session.transcript import Transcript
 from local_operator.tools import builtin
+from local_operator.tools.registry import create_tools
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
 
@@ -610,3 +617,501 @@ def test_stamped_fingerprint_round_trips_a_four_tuple() -> None:
     assert _stamped_todo_fingerprint(details) == (
         ("Foundation", "decide", "blocked", "needs the user"),
     )
+
+
+# --- Pillar 2: Gemini 4+ wire-immutable dispatched todo reminders -----------
+
+
+GEMINI_4_MODEL = ModelSpec(
+    provider="google-vertex",
+    model_id="gemini-4-neon",
+    context_window=1_000_000,
+    reasoning_efforts=("low", "medium", "high", "xhigh"),
+    reasoning_effort="xhigh",
+)
+
+
+def _tool_events(call_id: str, name: str, payload: dict[str, object]) -> list[StreamEvent]:
+    return [
+        StreamToolCallDelta(index=0, id=call_id, name=name),
+        StreamToolCallDelta(index=0, argument_delta=json.dumps(payload)),
+    ]
+
+
+def _prose_events(text: str) -> list[StreamEvent]:
+    return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
+
+
+def _reminder_pairs(messages: list[Message]) -> list[tuple[str, str]]:
+    return [
+        (msg.id, msg.text)
+        for msg in messages
+        if msg.role == "user" and "<system-reminder>" in msg.text
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_dispatched_todo_reminders_stay_wire_immutable_across_lifecycle(
+    tmp_path,
+) -> None:
+    """Dispatched todo reminders on Gemini 4+ remain byte-identical across
+    ``mark_dispatch`` clearing ``_todo_offer_id``, ``todo(op=done/block)``,
+    second nudges, ``no_reply``, and ``_wire_legal_snapshot``."""
+    builtin.TODO_STORE[SESSION_ID] = [
+        {"text": "step A", "status": "pending"},
+        {"text": "step B", "status": "pending"},
+    ]
+    stream = ScriptedStream(
+        [
+            # Turn 1, Call 0: prose -> triggers reminder R1 (step A, step B)
+            _prose_events("Working on it."),
+            # Turn 1, Call 1: sees R1; marks step A done
+            _tool_events("c1", "todo", {"op": "done", "items": ["step A"]}),
+            # Turn 1, Call 2: sees R1 still pinned; prose -> triggers reminder R2 (step B)
+            _prose_events("Finished step A."),
+            # Turn 1, Call 3: sees BOTH R1 and R2; blocks step B
+            _tool_events(
+                "c2",
+                "todo",
+                {"op": "block", "items": ["step B"], "reason": "waiting on operator"},
+            ),
+            # Turn 1, Call 4: sees BOTH R1 and R2 still pinned; yields prose -> R3
+            _prose_events("Step B is blocked."),
+            # Turn 1, Call 5: sees R1, R2, R3; accounts for blocked step B
+            _prose_events("Accounted for blocked step B; waiting on operator."),
+            # Turn 2 (peer wake), Call 6: calls no_reply cleanly
+            _tool_events("c3", "no_reply", {}),
+        ]
+    )
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo", "no_reply"])
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    session.set_tool_deferral(pins={"no_reply"})
+
+    await session.prompt("finish both steps")
+
+    assert len(stream.requests) == 6
+    # Call 1 receives R1.
+    r1_list = _reminder_pairs(stream.requests[1].messages)
+    assert len(r1_list) == 1
+    r1 = r1_list[0]
+    assert "step A" in r1[1] and "step B" in r1[1]
+
+    # Call 2 (after mark_dispatch cleared _todo_offer_id AND todo op=done) keeps R1 byte-identical!
+    assert _reminder_pairs(stream.requests[2].messages) == [r1]
+
+    # Call 3 (second reminder R2 added) keeps R1 AND adds R2 (no eviction).
+    r1_r2 = _reminder_pairs(stream.requests[3].messages)
+    assert len(r1_r2) == 2
+    assert r1_r2[0] == r1
+    r2 = r1_r2[1]
+    assert "step B" in r2[1] and "step A" not in r2[1]
+
+    # Call 4 (after todo op=block) keeps BOTH R1 and R2 byte-identical.
+    assert _reminder_pairs(stream.requests[4].messages) == [r1, r2]
+
+    # Call 5 (reconciliation reminder R3) keeps R1, R2, and R3.
+    r1_r2_r3 = _reminder_pairs(stream.requests[5].messages)
+    assert len(r1_r2_r3) == 3
+    assert r1_r2_r3[:2] == [r1, r2]
+    r3 = r1_r2_r3[2]
+
+    # Turn 2: real peer wake settled via no_reply -> all 3 dispatched reminders stay pinned!
+    ends: list[AgentEndEvent] = []
+    session.subscribe(lambda ev: ends.append(ev) if isinstance(ev, AgentEndEvent) else None)
+    await session.receive_peer_message(
+        "Synthetic peer check-in.",
+        wake=True,
+        sender={"pid": 700042, "conversation_name": "synthetic"},
+    )
+    import asyncio
+
+    async with asyncio.timeout(5):
+        while not ends or session._turn_lock.locked():
+            await asyncio.sleep(0.005)
+    assert ends[-1].quiet_accepted is True
+    assert len(stream.requests) == 7
+    assert _reminder_pairs(stream.requests[6].messages) == [r1, r2, r3]
+
+    # Even after no_reply settles the turn (and even when _todo_retry_forbidden()
+    # is True), read-only wire renders and _wire_legal_snapshot keep all three
+    # dispatched reminders byte-identical.
+    session._todo_terminal_parked = True
+    assert session._todo_retry_forbidden() is True
+    snapshot_rendered = session._render_history(session._wire_legal_snapshot(), read_only=True)
+    assert _reminder_pairs(snapshot_rendered) == [r1, r2, r3]
+    # Prefix through the last dispatched call matches byte-for-byte.
+    dispatched_len = len(stream.requests[6].messages)
+    assert [(m.id, m.role, m.text) for m in snapshot_rendered[:dispatched_len]] == [
+        (m.id, m.role, m.text) for m in stream.requests[6].messages
+    ]
+
+    # Transcript never leaks <system-reminder>.
+    raw_transcript = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert "<system-reminder>" not in raw_transcript
+    assert TODO_REMINDER_MESSAGE_TYPE not in raw_transcript
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_trimmed_todo_reminder_pins_exact_dispatched_wire_payload(
+    tmp_path,
+) -> None:
+    """When an offered todo reminder is trimmed BEFORE dispatch, pinning records
+    the exact trimmed ``(wire_id, wire_text)`` rather than the untrimmed original."""
+    builtin.TODO_STORE[SESSION_ID] = [
+        {"text": "item A", "status": "pending"},
+        {"text": "item B", "status": "pending"},
+    ]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+
+    stream = ScriptedStream(
+        [
+            _prose_events("First yield."),
+            _tool_events("c1", "todo", {"op": "done", "items": ["item A"]}),
+            _prose_events("All done."),
+        ]
+    )
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+
+    # Intercept _todo_continuation so item B settles BEFORE Call 1 renders,
+    # forcing _live_todo_reminders to emit a trimmed synthetic reminder.
+    orig_cont = session._todo_continuation
+
+    async def _offer_then_settle_b():
+        offered = await orig_cont()
+        if offered:
+            builtin.TODO_STORE[SESSION_ID][1]["status"] = "done"
+        return offered
+
+    session._todo_continuation = _offer_then_settle_b  # type: ignore[method-assign]
+
+    await session.prompt("work")
+
+    assert len(stream.requests) == 3
+    call1_reminders = _reminder_pairs(stream.requests[1].messages)
+    assert len(call1_reminders) == 1
+    trimmed_id, trimmed_text = call1_reminders[0]
+    assert "item A" in trimmed_text and "item B" not in trimmed_text
+    # The live CustomMessage in _context.messages kept its original id and was NOT mutated.
+    live_rem = reminders(session._context.messages)[0]
+    assert live_rem.id != trimmed_id
+    assert "item B" in live_rem.details["text"]
+    assert "wire_pinned" not in live_rem.details
+
+    # Call 2 (after item A was marked done) still sends the exact trimmed (wire_id, wire_text).
+    assert _reminder_pairs(stream.requests[2].messages) == [(trimmed_id, trimmed_text)]
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_unsent_todo_reminder_still_expires_before_dispatch(tmp_path) -> None:
+    """Unsent reminders on Gemini 4+ keep full pre-dispatch expiry semantics."""
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "item A", "status": "pending"}]
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=ScriptedStream([]),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        system_blocks_provider=lambda: ["stable"],
+    )
+    offered = await session._todo_continuation()
+    assert len(offered) == 1
+    session._context.messages.extend([Message.user("go"), Message.assistant("wait"), offered[0]])
+
+    # Before dispatch, resolve the todo -> unsent reminder expires cleanly.
+    builtin.TODO_STORE[SESSION_ID][0]["status"] = "done"
+    rendered = session._render_history(list(session._context.messages), read_only=True)
+    assert _reminder_pairs(rendered) == []
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_compaction_strips_dispatched_reminders_and_prunes_wire_map(
+    tmp_path,
+) -> None:
+    """``_render_for_compaction`` strips dispatched reminders and compaction commit
+    prunes ``_dispatched_reminder_wire`` so no reminder leaks into kept history
+    or ``transcript.jsonl``."""
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "open item", "status": "pending"}]
+
+    class _RepeatingStream:
+        def __init__(self) -> None:
+            self.requests: list[ChatRequest] = []
+
+        def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+            self.requests.append(request)
+
+            async def gen():
+                yield StreamTextDelta(delta="detailed reply " * 25)
+                yield StreamEndEvent(stop_reason="stop")
+
+            return gen()
+
+    stream = _RepeatingStream()
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(keep_recent_tokens=40),
+    )
+
+    await session.prompt("turn 1 " + "x " * 30)
+    await session.prompt("turn 2 " + "y " * 30)
+    assert session._dispatched_reminder_wire, "dispatched reminders should be pinned before compact"
+
+    # _render_for_compaction strips all unpersisted reminders even when pinned.
+    assert _reminder_pairs(session._render_for_compaction()) == []
+
+    outcome = await session.compact_now()
+    assert outcome.ran is True
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+    assert (
+        _reminder_pairs(session._render_history(list(session._context.messages), read_only=True))
+        == []
+    )
+    raw_transcript = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert "<system-reminder>" not in raw_transcript
+    assert TODO_REMINDER_MESSAGE_TYPE not in raw_transcript
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_non_gemini_todo_reminder_keeps_existing_expiry_behavior(tmp_path) -> None:
+    """Non-Gemini models still expire dispatched todo reminders after ``todo op='done'``."""
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "only step", "status": "pending"}]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+    claude = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=200_000)
+    stream = ScriptedStream(
+        [
+            _prose_events("Yield 1."),
+            _tool_events("c1", "todo", {"op": "done", "items": ["only step"]}),
+            _prose_events("Finished."),
+        ]
+    )
+    session = Session(
+        model=claude,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+
+    await session.prompt("finish")
+
+    assert len(stream.requests) == 3
+    assert len(_reminder_pairs(stream.requests[1].messages)) == 1
+    assert _reminder_pairs(stream.requests[2].messages) == []
+    assert session._dispatched_reminder_wire == {}
+
+    # Switching onto Gemini 4+ later must NOT resurrect reminders that already
+    # expired while serving Claude.
+    session.set_model(GEMINI_4_MODEL)
+    assert (
+        _reminder_pairs(session._render_history(list(session._context.messages), read_only=True))
+        == []
+    )
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_fallback_route_transitions_toggle_reminder_pinning_and_clear_stale_pins(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_preserves_dispatched_reminders`` follows ``effective_model`` across
+    fallback routes, and ``_on_route_settled`` / ``_drop_fallback_pin`` clear
+    stale pins whenever the serving model changes."""
+    from types import SimpleNamespace
+
+    claude = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=200_000)
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "step 1", "status": "pending"}]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+    stream = ScriptedStream(
+        [
+            _prose_events("Yield 1."),
+            _tool_events("c1", "todo", {"op": "done", "items": ["step 1"]}),
+            _prose_events("Finished."),
+        ]
+    )
+    session = Session(
+        model=claude,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    assert session._preserves_dispatched_reminders() is False
+
+    # Settle fallback onto Gemini 4+ -> pinning activates on Claude primary!
+    monkeypatch.setattr(session, "_spec_for_route", lambda selector, effort: GEMINI_4_MODEL)
+    await session._on_route_settled(
+        SimpleNamespace(selector="google-vertex/gemini-4-neon", effort=None),
+        "quota fallback",
+    )
+    assert session._preserves_dispatched_reminders() is True
+
+    await session.prompt("finish step 1")
+    assert len(stream.requests) == 3
+    r1 = _reminder_pairs(stream.requests[1].messages)
+    assert len(r1) == 1
+    assert _reminder_pairs(stream.requests[2].messages) == r1
+    assert session._dispatched_reminder_wire
+
+    # Returning to primary via _on_route_settled(None, ...) clears pins and disables pinning.
+    await session._on_route_settled(None, "primary recovered")
+    assert session._preserves_dispatched_reminders() is False
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+
+    # Re-pin via fallback and verify explicit same-model set_model clears pins.
+    await session._on_route_settled(
+        SimpleNamespace(selector="google-vertex/gemini-4-neon", effort=None),
+        "quota fallback 2",
+    )
+    session._dispatched_reminder_wire["fake-origin"] = ("fake-wire", "fake-text")
+    session._todo_render_origins["fake-trim"] = "fake-origin"
+    session.set_model(claude, explicit=True)
+    assert session._active_fallback is None
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+
+    # Gemini 4+ primary falling back to Claude clears pins and disables pinning.
+    session.set_model(GEMINI_4_MODEL, explicit=True)
+    session._dispatched_reminder_wire["neon-origin"] = ("neon-wire", "neon-text")
+    monkeypatch.setattr(session, "_spec_for_route", lambda selector, effort: claude)
+    await session._on_route_settled(
+        SimpleNamespace(selector="anthropic/claude-sonnet-4-6", effort=None),
+        "vertex 503 fallback",
+    )
+    assert session._preserves_dispatched_reminders() is False
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_pre_response_provider_error_rolls_back_newly_pinned_reminder(
+    tmp_path,
+) -> None:
+    """When a provider call fails before yielding any response event (HTTP 503 /
+    pre-response ``stop_reason="error"``), reminders newly pinned by that failed
+    call are rolled back while previously cached reminders remain pinned."""
+    builtin.TODO_STORE[SESSION_ID] = [
+        {"text": "step A", "status": "pending"},
+        {"text": "step B", "status": "pending"},
+    ]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+
+    # Case 1: Pre-response exception (e.g. HTTP 503) on Call 3 carrying R1 (cached) + R2 (new).
+    requests_exc: list[ChatRequest] = []
+    scripts_exc: list[list[StreamEvent] | Exception] = [
+        _prose_events("Yield 0."),
+        _tool_events("c1", "todo", {"op": "done", "items": ["step A"]}),
+        _prose_events("Yield 2."),
+        RuntimeError("HTTP 503 Service Unavailable"),
+    ]
+
+    def stream_exc(request: ChatRequest, signal: AbortSignal | None):
+        idx = len(requests_exc)
+        requests_exc.append(request)
+        outcome = scripts_exc[idx] if idx < len(scripts_exc) else []
+
+        async def gen():
+            if isinstance(outcome, BaseException):
+                raise outcome
+            for ev in outcome:
+                yield ev
+
+        return gen()
+
+    sess_exc = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream_exc,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess-exc"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    await sess_exc.prompt("work")
+
+    assert len(requests_exc) == 4
+    rem_rows = reminders(sess_exc._context.messages)
+    assert len(rem_rows) == 2
+    r1_row, r2_row = rem_rows
+    # R1 succeeded on Call 1 so it stays pinned; R2 failed pre-response on Call 3 so it rolled back!
+    assert r1_row.id in sess_exc._dispatched_reminder_wire
+    assert r2_row.id not in sess_exc._dispatched_reminder_wire
+    # Once step B resolves, R2 expires cleanly while cached R1 stays byte-identical.
+    builtin.TODO_STORE[SESSION_ID][1]["status"] = "done"
+    rendered = sess_exc._render_history(list(sess_exc._context.messages), read_only=True)
+    assert _reminder_pairs(rendered) == _reminder_pairs(requests_exc[1].messages)
+    await sess_exc.dispose()
+
+    # Case 2: Pre-response StreamEndEvent(stop_reason="error") also rolls back the new pin.
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "only step", "status": "pending"}]
+    requests_end: list[ChatRequest] = []
+    scripts_end: list[list[StreamEvent]] = [
+        _prose_events("Yield 0."),
+        [StreamEndEvent(stop_reason="error")],
+    ]
+
+    def stream_end(request: ChatRequest, signal: AbortSignal | None):
+        idx = len(requests_end)
+        requests_end.append(request)
+        outcome = scripts_end[idx] if idx < len(scripts_end) else []
+
+        async def gen():
+            for ev in outcome:
+                yield ev
+
+        return gen()
+
+    sess_end = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream_end,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess-end"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    await sess_end.prompt("work 2")
+
+    assert len(requests_end) == 2
+    assert sess_end._dispatched_reminder_wire == {}
+    builtin.TODO_STORE[SESSION_ID][0]["status"] = "done"
+    assert (
+        _reminder_pairs(sess_end._render_history(list(sess_end._context.messages), read_only=True))
+        == []
+    )
+    await sess_end.dispose()
