@@ -1,6 +1,7 @@
 {
   "cli.team_bridge_hold.held.title": "Tin nhắn tác nhân: có tin nhắn đang chờ bạn xem xét",
   "cli.team_bridge_hold.held.body": "Một tin nhắn gửi tác nhân của bạn đã bị giữ vì có thể đang đề nghị tác nhân nhận việc mới. Mở Tin nhắn tác nhân để chuyển hoặc loại bỏ tin nhắn này.",
+  "cli.team_bridge_hold.review.body": "Một tin nhắn gửi tác nhân của bạn đã bị giữ để bạn xem xét. Mở Tin nhắn tác nhân để chuyển hoặc loại bỏ tin nhắn này.",
   "cli.team_bridge_hold.more.title": "Tin nhắn tác nhân: có thêm tin nhắn đang chờ bạn xem xét",
   "cli.team_bridge_hold.more.body": "{count, plural, other {Thêm # tin nhắn bị giữ}} đang chờ bạn xem xét. Mở Tin nhắn tác nhân để xem.",
   "cli.team_bridge_hold.delivered.title": "Tin nhắn tác nhân: bạn đã chuyển một tin nhắn bị giữ",

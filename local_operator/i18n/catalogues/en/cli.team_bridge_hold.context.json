@@ -9,6 +9,11 @@
     "tone": "calm, factual",
     "note": "Says three facts: a message to the owner's agent was held; the reason is that it may be asking the agent to take on NEW work (not that it is harmful); the owner can open Agent messages to deliver or discard it. 'Deliver' and 'discard' are the two button names in the app. Must not name the sender or the place, and must not suggest urgency."
   },
+  "cli.team_bridge_hold.review.body": {
+    "role": "local owner notification (inbox item) body for one held message whose hold is a plain review, not a work-scope hold",
+    "tone": "calm, factual",
+    "note": "Raised for a held message from a person (not an agent). Says two facts: a message to the owner's agent was held for the owner's review; the owner can open Agent messages to deliver or discard it. It deliberately gives NO reason, sender, conversation, body or hold code: this text can reach a phone lock screen. Unlike cli.team_bridge_hold.held.body it must NOT say the message may ask the agent to take on new work. 'Deliver' and 'discard' are the two button names in the app. Must not suggest urgency."
+  },
   "cli.team_bridge_hold.more.title": {
     "role": "local owner notification title, the single overflow item once ten held-message notices are standing",
     "tone": "calm, factual",

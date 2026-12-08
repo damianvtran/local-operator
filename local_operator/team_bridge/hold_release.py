@@ -160,6 +160,32 @@ DISCARD_ONLY_HOLD_CODES = frozenset({SCREENING_FAILED_HOLD})
 #: conflict whose verified Discard exists before any re-screen could deliver
 #: it — an already-signed narrowing outlives the setting, as for every class.
 LOCAL_DISCARD_HOLD_CODES = frozenset({WRITE_ONCE_CONFLICT_HOLD})
+#: Review codes that may raise a per-message owner notice when the sender is a
+#: person (:func:`person_notice_class`). A write-once conflict is excluded: it
+#: is server state, not content, and its Discard settles locally, never through
+#: ``_settle_release`` -> :func:`clear_notice`, so its notice would never be
+#: taken down.
+PERSON_NOTICE_HOLD_CODES = REVIEW_HOLD_CODES - LOCAL_DISCARD_HOLD_CODES
+#: The ``sender_kind`` the hub states for a person's message.
+HUMAN_SENDER_KIND = "human"
+
+
+def person_notice_class(decision: Mapping[str, Any]) -> bool:
+    """Whether a decision is a review hold on a HUMAN sender's message.
+
+    The one class of review hold that raises a per-message notice; every other
+    review hold (agent or unknown sender, or a write-once conflict) stays
+    badge-only and in the daily rollup (operator report 2026-11-10: a
+    ``model_hold`` flood must not become an inbox flood). ``sender_kind`` is
+    NOT a bound release field: it never enters a signed payload or a batch token.
+    """
+
+    return (
+        decision.get("sender_kind") == HUMAN_SENDER_KIND
+        and str(decision.get("hold_code") or "") in PERSON_NOTICE_HOLD_CODES
+    )
+
+
 RELEASABLE_HOLD_CODES = frozenset({WORK_SCOPE_HOLD}) | REVIEW_HOLD_CODES
 
 #: The ONLY category tuple that may become a releasable hold (Amendment 1, D2).
@@ -1084,7 +1110,8 @@ def raise_notice(
     decision = store.work_scope_decision(owner, message_id)
     if decision is None or not decision.get("eligible"):
         return "ineligible"
-    if str(decision.get("hold_code") or "") in REVIEW_HOLD_CODES:
+    person = person_notice_class(decision)
+    if str(decision.get("hold_code") or "") in REVIEW_HOLD_CODES and not person:
         # A review hold raises NO inbox item — neither the per-message notice nor
         # the overflow (operator report 2026-11-10). #3714 (a79c82fb) routed every
         # review hold through this notice, and with ``model_hold`` & co. common
@@ -1095,12 +1122,25 @@ def raise_notice(
         # ``notified_at`` stays NULL on purpose: the hold remains visible to the
         # ONE keyed 60-minute long-hold alert, exactly as before #3714, so a
         # review hold is never invisible to every alert.
+        #
+        # EXCEPT a review hold on a HUMAN sender's message (``person``): that is
+        # a person waiting for a reply, which sat for hours behind the daily
+        # rollup (operator report 2026-12-08). It falls through to the ordinary
+        # path below: one keyed notice per message, the shared cap and overflow,
+        # the per-sender banner window. Agent and unknown senders keep this
+        # branch, so the flood stays quiet.
         logger.info("bridge: hold notice code=badge_only")
         return "badge_only"
     if decision.get("notified_at") is not None:
         return "unchanged"
     t = tr("cli.team_bridge_hold")
     notifications = NotificationStore(config_dir)
+    # The title is shared ("a message is waiting for your review" is true of both
+    # classes); the BODY is not: ``held.body`` says the message "may be asking
+    # your agent to take on new work", which is false for a review hold. Neither
+    # names the sender, the body or the hold code (CONTENT LAW).
+    title = t(_k.held_title())
+    body = t(_k.review_body()) if person else t(_k.held_body())
     try:
         if store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP:
             waiting = store.unnotified_work_scope_holds(owner)
@@ -1118,8 +1158,8 @@ def raise_notice(
         )
         notifications.notify(
             session_id,
-            title=t(_k.held_title()),
-            body_md=t(_k.held_body()),
+            title=title,
+            body_md=body,
             priority=priority,
             key=notice_key(owner.endpoint_id, message_id),
         )
@@ -1232,6 +1272,12 @@ def retire_review_notices(store: Any, owner: Any, *, config_dir: Path) -> dict[s
             continue
         if decision.get("notified_at") is None:
             continue
+        if person_notice_class(decision):
+            # A person-class notice is CURRENT, not legacy: ``sender_kind`` is set
+            # only at decision creation, or by the backfill, which touches only
+            # never-notified rows. A legacy 2026-11-09 notice predates the column,
+            # so its kind is NULL and it is still retired here.
+            continue
         message_id = str(decision["message_id"])
         out["dismissed"] += dismiss_live(notice_key(endpoint, message_id))
         if decision.get("cleared_at") is None:
@@ -1242,16 +1288,76 @@ def retire_review_notices(store: Any, owner: Any, *, config_dir: Path) -> dict[s
     return out
 
 
+def dismiss_stale_person_notices(store: Any, owner: Any, *, config_dir: Path) -> int:
+    """Dismiss a person-class notice whose hold no longer exists; return the count.
+
+    A notice can outlive its hold: ``drop_undecided_review_decision`` replaces a
+    decision row (taking its ``notified_at`` with it), and a re-screen after an
+    epoch bump can DELIVER instead. Deliver/Discard clear their own notice
+    through :func:`clear_notice`; this is the net under the rest. The decision
+    row is stamped cleared FIRST: ``mark_work_scope_cleared`` refuses a fenced
+    owner, and a fenced owner reads no holds, which must never be mistaken for
+    "every hold is gone". DISMISS, never delete (the inbox keeps the row).
+    """
+
+    from local_operator.notifications.store import NotificationStore
+
+    live = [
+        str(decision["message_id"])
+        for decision in store.work_scope_decisions(owner)
+        if person_notice_class(decision)
+        and decision.get("notified_at") is not None
+        and decision.get("cleared_at") is None
+    ]
+    if not live:
+        return 0
+    held = store.hold_states_readonly(owner, live)
+    notifications = NotificationStore(config_dir)
+    dismissed = 0
+    for message_id in live:
+        if message_id in held:
+            continue
+        store.mark_work_scope_cleared(owner, message_id, now=time.time())
+        items = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(notice_key(str(owner.endpoint_id), message_id))
+            if not item.get("dismissed")
+        ]
+        if items:
+            dismissed += len(
+                notifications.apply("dismiss", ids=items, via=HOLD_RESOLVED_VIA).changed
+            )
+    if store.standing_work_scope_notices(owner) < STANDING_NOTICE_CAP:
+        # The shared overflow row claims "N more"; it is stale once under the cap.
+        items = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(overflow_key(str(owner.endpoint_id)))
+            if not item.get("dismissed")
+        ]
+        if items:
+            notifications.apply("dismiss", ids=items, via=HOLD_RESOLVED_VIA)
+    return dismissed
+
+
 def retire_review_notices_once(owner: Any, config_dir: Path) -> str:
-    """Run :func:`retire_review_notices` once per endpoint per process; never raises."""
+    """Run :func:`retire_review_notices` once per endpoint per process; never raises.
+
+    After the retire loop, the same pass (a) backfills ``sender_kind`` on
+    pre-upgrade review decisions from the attempts ledger and (b) dismisses a
+    person-class notice whose hold vanished. The ORDER is load-bearing: retire
+    first, so the backfill (which only touches never-notified rows) can never
+    make a legacy notice look like a current person-class one. Each step is
+    best effort on its own: a failed backfill must not skip the dismissal.
+    """
 
     from local_operator.team_bridge.store import Store
 
     endpoint = str(getattr(owner, "endpoint_id", ""))
     if endpoint in _retired_endpoints:
         return "done"
+    store = Store(config_dir)
     try:
-        counts = retire_review_notices(Store(config_dir), owner, config_dir=config_dir)
+        counts = retire_review_notices(store, owner, config_dir=config_dir)
     except Exception:  # noqa: BLE001 — chrome; retried on the next process start
         logger.info("bridge: review notice retire code=failed")
         return "failed"
@@ -1262,6 +1368,16 @@ def retire_review_notices_once(owner: Any, config_dir: Path) -> str:
         counts["overflow"],
         counts["cleared"],
     )
+    try:
+        stamped = store.backfill_review_sender_kind(owner)
+        logger.info("bridge: review sender backfill code=ok stamped=%d", stamped)
+    except Exception:  # noqa: BLE001 — chrome; the hold stays on the daily rollup
+        logger.info("bridge: review sender backfill code=failed")
+    try:
+        stale = dismiss_stale_person_notices(store, owner, config_dir=config_dir)
+        logger.info("bridge: person notice stale code=ok dismissed=%d", stale)
+    except Exception:  # noqa: BLE001 — chrome; the notice stays until Deliver/Discard
+        logger.info("bridge: person notice stale code=failed")
     return "ok"
 
 

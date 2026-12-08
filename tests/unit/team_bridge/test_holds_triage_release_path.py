@@ -180,6 +180,116 @@ def test_a_noticed_work_scope_hold_still_leaves_the_rollup(
     assert store.long_holds_readonly(owner, older_than_s=3600.0, now=later) == {"count": 0}
 
 
+# --- (b2) a review hold on a PERSON's message is not left to the daily rollup ------
+#
+# Operator report 2026-12-08: a human's short reply sat in ``awaiting_review`` for
+# hours. Its notice is raised by ``raise_notice`` (``test_review_hold_person_notice``);
+# these pin the 60-minute alert's side: a RECORDED notice leaves the count, anything
+# short of that counts at the owner's NORMAL threshold, and an agent/unknown
+# sender's review hold still waits for the daily rollup.
+
+
+def _person_item(kind: str, message_id: str = MESSAGE_ID) -> dict[str, Any]:
+    item = _item(message_id=message_id)
+    item["message"]["sender"] = {"account_id": "acc_sender", "kind": kind}
+    return item
+
+
+def _screen_review(config_dir, owner, kind: str) -> None:
+    held = _screen(config_dir, owner, Runner(DOUBT), item=_person_item(kind))
+    assert held.hold_code == "model_hold"
+
+
+def test_unnoticed_human_review_hold_counts_at_normal_threshold(
+    rig,  # noqa: F811 — imported fixture
+) -> None:
+    config_dir, store, owner = rig
+    _screen_review(config_dir, owner, "human")
+    now = time.time()
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 1800.0) == {"count": 0}
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 2 * 3600.0) == {
+        "count": 1
+    }
+
+
+def test_refused_person_notice_keeps_hold_in_60_min_count(
+    rig, monkeypatch  # noqa: F811 — imported fixture
+) -> None:
+    from local_operator.notifications import store as nstore
+
+    config_dir, store, owner = rig
+    _screen_review(config_dir, owner, "human")
+
+    def refuse(self, *a, **k):
+        raise nstore.NotifyRefused("rate_limited", "refused")
+
+    monkeypatch.setattr(nstore.NotificationStore, "notify", refuse)
+    assert (
+        hr.raise_notice(store, owner, config_dir=config_dir, session_id="s1", message_id=MESSAGE_ID)
+        == "refused"
+    )
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=time.time() + 7200.0) == {
+        "count": 1
+    }
+
+
+def test_noticed_human_review_hold_leaves_the_rollup(
+    rig,  # noqa: F811 — imported fixture
+) -> None:
+    config_dir, store, owner = rig
+    _screen_review(config_dir, owner, "human")
+    assert (
+        hr.raise_notice(store, owner, config_dir=config_dir, session_id="s1", message_id=MESSAGE_ID)
+        == "raised"
+    )
+    now = time.time()
+    # Same §2.4 contract as a work-scope hold: its own notice replaces the count,
+    # at the normal threshold and past the daily rollup alike.
+    for later in (now + 2 * 3600.0, now + 49 * 3600.0):
+        assert store.long_holds_readonly(owner, older_than_s=3600.0, now=later) == {"count": 0}
+
+
+def test_agent_review_hold_still_waits_for_the_daily_rollup(
+    rig,  # noqa: F811 — imported fixture
+) -> None:
+    config_dir, store, owner = rig
+    _screen_review(config_dir, owner, "agent")
+    now = time.time()
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 2 * 3600.0) == {
+        "count": 0
+    }
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 49 * 3600.0) == {
+        "count": 1
+    }
+
+
+def test_store_without_sender_kind_column_keeps_daily_rollup(
+    rig,  # noqa: F811 — imported fixture
+) -> None:
+    """A store that has not written since the upgrade has no column (the ALTER runs
+    only on write paths): every review hold keeps its pre-upgrade behaviour, and the
+    new read must not empty the review set and drop them ALL to the normal threshold."""
+
+    config_dir, store, owner = rig
+    _screen_review(config_dir, owner, "human")
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        conn.execute("ALTER TABLE work_scope_decisions DROP COLUMN sender_kind")
+    now = time.time()
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 2 * 3600.0) == {
+        "count": 0
+    }
+    assert store.long_holds_readonly(owner, older_than_s=3600.0, now=now + 49 * 3600.0) == {
+        "count": 1
+    }
+    assert store.unnotified_work_scope_holds(owner) == 0
+    # The notice path reads no class either, so nothing is raised for it.
+    assert (
+        hr.raise_notice(store, owner, config_dir=config_dir, session_id="s1", message_id=MESSAGE_ID)
+        == "badge_only"
+    )
+
+
 # --- (c) write_once_conflict: honest class, resolved by the committed verdict -----
 
 
