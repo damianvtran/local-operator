@@ -1893,18 +1893,6 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     return MoveReceipt(cwd=resolved, label=label, outcome=outcome, will_wait=will_wait)
 
 
-class RemoteViewDenied(Exception):
-    """The owning device refused this device's read of the conversation."""
-
-    code = "remote_view_denied"
-
-
-class RemoteViewUnavailable(Exception):
-    """The owning device could not be asked, so a retained read is not served."""
-
-    code = "remote_view_unavailable"
-
-
 class LegacySubscriberDuringMove(Exception):
     """A legacy viewer tried to mount during a move; see ``subscribe``.
 
@@ -8762,70 +8750,6 @@ class DesktopSessionBridge:
         self.subscribers[sub.id] = sub
         return sub
 
-    async def authorize_remote_view(self) -> None:
-        """Ask the OWNER whether this device may read this conversation, for THIS read.
-
-        INVARIANT: a bridge for a conversation that lives on ANOTHER device releases
-        nothing it retained -- the replay ring, the hydrated window, a snapshot -- unless
-        the owner answered, for this request, that this device may still view this
-        session. The owner's relay is the only party that holds the current grant
-        (``member revoke`` is receiver-local and rotates nothing), so a warm bridge, a
-        cursor that matches this epoch, or an earlier "yes" proves nothing about it:
-        there is NO remembered positive, and concurrent reads each ask for themselves.
-
-        The probe is ``peer_session_view``: one boolean, no transcript row. ONE deadline
-        runs from the moment this read asks until the answer is in hand, sized to the
-        real hop (``session_history_client_bound_s``), so a silent owner costs each read
-        that bound once, never a multiple of it.
-
-        ``view: false`` (the owner said so explicitly) discards what the bridge staged
-        and raises :class:`RemoteViewDenied`. Anything else that is not ``view: true`` --
-        silence, a timeout, a refusal that does not say why, an owner too old to know the
-        op -- raises :class:`RemoteViewUnavailable`: nothing retained is served, and the
-        renderer may retry. A local bridge is its own authority and returns at once.
-        """
-        row = self.remote_row
-        if row is None:
-            return
-        from local_operator.network import relay, store
-
-        bound = relay.session_history_client_bound_s()
-        try:
-            async with asyncio.timeout(bound):
-                record = await asyncio.to_thread(store.find_own_relay, self.root)
-                if record is None:
-                    raise RemoteViewUnavailable("this device's mesh relay is not running")
-                reply = await relay.async_control_request(
-                    record,
-                    "peer_session_view",
-                    timeout=bound,
-                    peer=row.owner_device,
-                    session_id=self.session_id,
-                )
-        except (OSError, TimeoutError, ConnectionError):
-            raise RemoteViewUnavailable("the owning device did not answer") from None
-        detail = reply.get("detail") if isinstance(reply, dict) else None
-        verdict = detail.get("view") if isinstance(detail, dict) else None
-        if isinstance(reply, dict) and reply.get("op") == "ack" and verdict is True:
-            return
-        if isinstance(reply, dict) and reply.get("op") == "ack" and verdict is False:
-            self._discard_retained_remote_state()
-            raise RemoteViewDenied("the owning device does not allow this view")
-        raise RemoteViewUnavailable("the owning device could not confirm this view")
-
-    def _discard_retained_remote_state(self) -> None:
-        """Forget what this bridge retained from a peer that no longer allows the view.
-
-        A NEW epoch rather than an empty ring alone: a cursor minted against the old
-        epoch must not match, so the next authorised reader takes the in-band
-        snapshot path instead of resuming into frames it was never shown.
-        """
-        self.epoch = uuid.uuid4().hex
-        self.sequence = 0
-        self.replay.clear()
-        self.replay_bytes = 0
-        self.announced.clear()
-
     async def events(
         self,
         sub: DesktopSubscription,
@@ -13380,12 +13304,6 @@ class DesktopSessions:
                 with contextlib.suppress(ConnectionError, RuntimeError):
                     await evicted.close()
         try:
-            if read and bridge.remote_row is not None:
-                # EVERY retained read of a PEER's conversation (events, history,
-                # snapshot) passes the owner's current grant first: this is the one
-                # door they share. Inside the ``try`` so a refusal still releases the
-                # acquire taken above.
-                await bridge.authorize_remote_view()
             yield bridge
         finally:
             with CancelScope(shield=True):

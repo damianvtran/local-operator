@@ -172,9 +172,16 @@ SESSION_MOVE_ATTEMPT_V1 = "session-move-attempt-v1"
 #: it, so it is refused with nothing sent rather than handed a frame it cannot honour.
 #: Additive: no grant, role or op changes shape; the op reuses the ``stop`` capability.
 SESSION_STOP_IDLE_V1 = "session-stop-idle-v1"
+#: The data-free view probe (``relay._op_session_view``: one boolean from the owner's
+#: own current decision). ADVERTISEMENT ONLY in the build that introduces it: nothing
+#: asks yet, so no viewer behaviour depends on it; a later change that has a viewer ask
+#: must check this on the LINK first, so an owner that predates it is never sent a frame it
+#: cannot answer.
+SESSION_VIEW_V1 = "session-view-v1"
 LINK_CAPABILITIES: tuple[str, ...] = (
     "mesh-net-v1",
     "session-mobility-v1",
+    SESSION_VIEW_V1,
     SESSION_MOVE_ATTEMPT_V1,
     "credential-broker-v1",
     # The refresh delegation's advertisement (manager ruling on review R1-4: this
