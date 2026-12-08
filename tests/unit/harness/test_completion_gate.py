@@ -26,35 +26,51 @@ class TestDetectSelfReportedCaveats:
             "The layout still looks off after resizing.",
             "The chart bars still have their old series names.",
             "The summary cell still shows the previous quarter total.",
-            "I updated the header but didn't add the footer.",
-            "I did not add the extra column requested.",
-            "The new entry won't show up until the app restarts.",
-            "The secondary graphic was misaligned so I left it alone.",
+            "I couldn't add the footer due to a layout error.",
+            "I failed to write the updated table to disk.",
+            "The new entry won't persist across restarts.",
+            "The secondary graphic was misaligned so I left it unfixed.",
             "Settings were changed in memory but not persisted to disk.",
             "The clip was only partially trimmed at the end.",
             "Only their labels changed; the underlying series stayed stale.",
             "I didn't verify the exported file after writing it.",
-            "I did not scroll down to check the bottom section.",
+            "I did not complete the second section before stopping.",
             "I couldn't verify whether the service stayed running.",
             "I didn\u2019t\nverify the final table formatting.",
             "Changes remain unsaved in the open editor.",
-            "One caveat: the exported PDF was not checked.",
+            "The exported PDF was not verified.",
             "The cropped region looks unnatural around the edges.",
             "The title looks cut off at the right margin.",
             "The audio was partly trimmed at the end.",
-            "The background shows through around the edges.",
+            "The background still shows through around the edges.",
             "The table still has its outdated values.",
             "The bars still have their stale proportions.",
             "The pie still has its previous proportions.",
-            "I skipped the second tab because it did not update.",
+            "I skipped the second tab because I ran out of time.",
             "I couldn't fix the chart overlap.",
             "The seating requirement remains unmet before checkout.",
             "The original deck remains unchanged on disk.",
-            "Slide 3's totals were not changed.",
-            "The header value was not updated.",
+            "Slide 3's totals were not saved.",
+            "The header value was not completed.",
             "The draft entries are still in browser local storage.",
-            "I never opened the saved file in the editor.",
-            "I also didn't compare the final output against the reference.",
+            "I never verified the saved file in the output directory.",
+            "I also didn't finish the final export step.",
+            "**To finish:** book the second leg once the next batch opens.",
+            "**To finish**: book the second leg once the next batch opens.",
+            "I haven't finished updating the summary sheet.",
+            "I haven't verified the final PDF output.",
+            "I haven't saved the workbook yet.",
+            "I have not fixed the alignment error.",
+            "I have not yet saved the final edits.",
+            "The workbook hasn't been saved to disk.",
+            "The exported slides haven't been verified.",
+            "I skipped some steps in the formatting checklist.",
+            "I skipped the final checks after rebuilding.",
+            "I skipped some edits and some fixes in section 2.",
+            "I failed to update existing formulas in the summary tab.",
+            "I couldn't fix existing errors in the build script.",
+            "The workbook wasn't saved before closing.",
+            "The totals weren't verified after export.",
             "The arrow tail does not visibly pass through the ring.",
             "The arrow tail doesn't visibly pass through the ring.",
             "The header label is not visibly centered on the slide.",
@@ -93,6 +109,22 @@ class TestDetectSelfReportedCaveats:
             "The summary cell still shows the expected total.",
             "The page still displays the updated header.",
             "I did not modify unrelated files in the workspace.",
+            "I didn't save any unrelated drafts.",
+            "Nothing failed to save during export.",
+            "I completed the remaining work and verified all outputs.",
+            "All remaining work has been completed.",
+            "The remaining work is done and all files are saved.",
+            "Unrelated drafts haven't been saved.",
+            "I verified the workbook via Python; I didn't open it in the GUI editor.",
+            "I didn't change the existing header layout.",
+            "I didn't create a backup copy because the request asked for an in-place edit.",
+            "I didn't check the confirmation page for soft seat preferences.",
+            "I didn't re-check the preview after confirming identical XML output.",
+            "I left the preprinted text alone and filled every requested field.",
+            "I left it as is where no edits were requested.",
+            "Known issue: the booking portal only accepts best-effort seat preferences.",
+            "Caveat: the viewer doesn't update cached formula values until opened.",
+            "Slide 3's styling was not changed.",
             "Verified the rendered visual output matches every requirement.",
             "No media file was exported.",
             "No items were left in local storage.",
@@ -159,6 +191,28 @@ class TestShouldRunWarmCompletionAudit:
         )
         assert (run_caveat, reason_caveat) == (True, "self-reported-caveats")
 
+        # Caveat-only mode skips clean drafts on round 0 while firing on real caveats.
+        assert should_run_warm_completion_audit(
+            tool_calls=5,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="All files updated and verified.",
+            only_on_caveats=True,
+        ) == (False, "clean-no-caveats")
+        assert should_run_warm_completion_audit(
+            tool_calls=5,
+            remaining_wall_s=300.0,
+            remaining_usd=2.0,
+            rounds_completed=0,
+            max_rounds=1,
+            aborted=False,
+            last_assistant_text="Done, though I didn't verify the export.",
+            only_on_caveats=True,
+        ) == (True, "self-reported-caveats")
+
     @pytest.mark.parametrize("tool_calls", [0, 1, 2])
     def test_skips_trivial_zero_to_two_tool_call_answers(self, tool_calls: int) -> None:
         should_run, reason = should_run_warm_completion_audit(
@@ -221,7 +275,7 @@ class TestShouldRunWarmCompletionAudit:
             rounds_completed=1,
             max_rounds=2,
             aborted=False,
-            last_assistant_text="Done, though Slide 3's figures were not changed.",
+            last_assistant_text="Done, though Slide 3's figures were not saved.",
         ) == (True, "self-reported-caveats")
 
     @pytest.mark.parametrize("remaining_wall_s", [89.99, 30.0, 0.0, -10.0, math.nan])
@@ -302,9 +356,9 @@ class TestBuildWarmCompletionAuditPrompt:
             "I replaced the \u201cKnown issue\u201d notes and verified all formulas.",
             "All remaining issues were resolved and verified.",
             "All remaining issues have now been fixed.",
-            "Every known defect has already been addressed.",
+            "Every unresolved defect has already been addressed.",
             "I resolved all of the remaining issues.",
-            "The known defects have been fixed.",
+            "The remaining defects have been fixed.",
             "Every unresolved bug was addressed and closed.",
             "No errors remain. I fixed the remaining issues.",
         ],
@@ -316,34 +370,36 @@ class TestBuildWarmCompletionAuditPrompt:
         ("text", "expected"),
         [
             ("I couldn't change anything else due to a permission error.", "couldn't change"),
-            ("I didn't change anything.", "didn't change"),
-            ("I didn't change anything else yet.", "didn't change"),
-            ("I didn't update anything further due to a permission error.", "didn't update"),
-            ("I didn't modify anything else because the export failed.", "didn't modify"),
+            ("I couldn't update anything further due to a permission error.", "couldn't update"),
+            ("I failed to save the modified export.", "failed to save"),
             ("I didn't finish anything else.", "didn't finish"),
             ("I didn't fix the remaining issue in the export.", "didn't fix"),
             ("I have not yet fully fixed the remaining issues.", "remaining issues"),
-            ("I haven't yet completely resolved the known issue.", "known issue"),
-            ("I hadn't resolved the known issue.", "known issue"),
-            ("Nothing fixed the known issue.", "known issue"),
+            ("I haven't yet completely resolved the unresolved issue.", "unresolved issue"),
+            ("I hadn't resolved the remaining issue.", "remaining issue"),
+            ("Nothing fixed the remaining issue.", "remaining issue"),
             ("I haven't even addressed the remaining issues.", "remaining issues"),
-            ("I only fixed the known issue on page 1.", "known issue"),
-            ("I never resolved the known issue in the workbook.", "known issue"),
+            ("I only fixed the remaining issue on page 1.", "remaining issue"),
+            ("I never resolved the unresolved issue in the workbook.", "unresolved issue"),
             ("None of the remaining issues were fixed.", "remaining issues"),
-            ("Not all known defects were resolved.", "known defects"),
+            ("Not all remaining defects were resolved.", "remaining defects"),
             ("Not every remaining issue was fixed.", "remaining issue"),
             ("Not a single remaining issue was fixed.", "remaining issue"),
             ("Neither remaining issue was fixed.", "remaining issue"),
             ("Only one of the remaining issues was fixed.", "remaining issues"),
             ("Only some of the remaining issues were addressed.", "remaining issues"),
-            ("Only part of the known issue was fixed.", "known issue"),
+            ("Only part of the unresolved issue was fixed.", "unresolved issue"),
             ("Some of the remaining issues were resolved.", "remaining issues"),
             ("Most of the remaining issues were fixed.", "remaining issues"),
             ("If the remaining issues are fixed, the build will pass.", "remaining issues"),
-            ("Until the known issue is resolved, export stays broken.", "known issue"),
+            ("Until the unresolved issue is resolved, export stays broken.", "unresolved issue"),
             ("Unclear whether the remaining issues were resolved.", "remaining issues"),
-            ("There is still one known issue where totals fail to recalculate.", "known issue"),
-            ("Known issue: the PDF export cuts off the rightmost column.", "known issue"),
+            (
+                "There is still one remaining issue where totals fail to recalculate.",
+                "remaining issue",
+            ),
+            ("I have not completed the remaining work.", "remaining work"),
+            ("Only part of the remaining work is done.", "remaining work"),
             (
                 "The bubble move is probably unsaved; press Ctrl+S to persist it.",
                 "unsaved",
@@ -357,36 +413,32 @@ class TestBuildWarmCompletionAuditPrompt:
 
 
 class TestAutonomousSystemPromptGuidance:
-    def test_no_ask_system_prompt_carries_fix_before_stopping_and_programmatic_first(self) -> None:
+    def test_no_ask_system_prompt_carries_lean_autonomous_guidance(self) -> None:
         from local_operator.prompts_api import render_template
 
         autonomous_workspace = render_template(
             "system.md",
             {"has_ask": False, "no_ask": True, "has_workspace": True, "no_workspace": False},
         )
-        assert "**Fix before stopping.**" in autonomous_workspace
-        assert "update\n  existing target files in place" in autonomous_workspace
-        assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
-        assert "Playwright/CDP automation" in autonomous_workspace
-        assert "live browser UI" in autonomous_workspace
-        assert "Parallelize independent reads/checks" in autonomous_workspace
-        assert "never patch installed apps unless asked" in autonomous_workspace
-        assert "`sleep` turns" in autonomous_workspace
+        assert "**Finish autonomously and economically.**" in autonomous_workspace
+        assert "Update existing target files in place" in autonomous_workspace
+        assert "edit script files incrementally" in autonomous_workspace
+        assert "`sleep` loops" in autonomous_workspace
+        assert "Parallelize independent reads/checks" not in autonomous_workspace
 
-        # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.
+        # Non-workspace autonomous sessions keep in-place/verify guidance without
+        # shell-only guidance.
         autonomous_mcp_only = render_template(
             "system.md",
             {"has_ask": False, "no_ask": True, "has_workspace": False, "no_workspace": True},
         )
-        assert "**Fix before stopping.**" in autonomous_mcp_only
-        assert (
-            "**Programmatic-first, batched work & zero polling churn.**" not in autonomous_mcp_only
-        )
+        assert "**Finish autonomously and economically.**" in autonomous_mcp_only
+        assert "edit script files incrementally" not in autonomous_mcp_only
 
-        # Interactive sessions (has_ask=True) omit all no_ask bullets so context stays tight.
+        # Interactive sessions (has_ask=True) omit the no_ask bullet so context stays
+        # byte-identical.
         interactive = render_template(
             "system.md",
             {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
         )
-        assert "**Fix before stopping.**" not in interactive
-        assert "**Programmatic-first, batched work & zero polling churn.**" not in interactive
+        assert "**Finish autonomously and economically.**" not in interactive

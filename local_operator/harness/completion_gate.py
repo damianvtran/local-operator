@@ -64,36 +64,15 @@ _RESTRAINT_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Guard for volitional post-check closure statements ("I didn't change anything
-# further after that check", "I did not modify anything else") so confirming no
-# extra edits were made does not trigger a wasted follow-up audit round. Only
-# applies to base-form volitional edit verbs after didn't/did not — never to
-# inability ("couldn't", "unable to"), completion verbs ("didn't finish",
-# "didn't fix"), or trailing unfinished/blocked cues ("yet", "due to", "because").
-_VOLITIONAL_CLOSURE_MATCH_RE = re.compile(
-    r"^(?:didn't|did\s+not)\s+(?:change|modify|update|adjust)$",
-    re.IGNORECASE,
-)
-_VOLITIONAL_CLOSURE_SUFFIX_RE = re.compile(
-    r"^\s+(?:anything|nothing)\s+(?:else|further|more)\b",
-    re.IGNORECASE,
-)
-_VOLITIONAL_UNFINISHED_CUE_RE = re.compile(
-    r"^\s*(?:,\s*)?(?:yet\b|for\s+now\b|so\s+far\b|due\s+to\b|because\b|"
-    r"until\b|while\s+waiting\b|before\s+stopping\b|"
-    r"as\s+it\s+(?:failed|errored|timed\s+out|was\s+blocked)\b)",
-    re.IGNORECASE,
-)
-
-# Guards for resolved or removed mentions of "known/remaining/unresolved
-# issue/defect/..." (e.g. 'I replaced the "Known issue" notes', 'The "Known
-# issue" notes are also gone', 'All remaining issues have now been fixed').
+# Guards for resolved or removed mentions of "remaining/unresolved
+# issue/defect/..." (e.g. 'All remaining issues have now been fixed').
 # Clause-level disqualifiers ensure negated, partial, or conditional clauses
 # ("have not yet fully fixed", "only some of the remaining issues were fixed",
-# "until the known issue is resolved") always stay flagged.
+# "until the remaining issue is resolved") always stay flagged.
 _CLAUSE_BOUNDARY_RE = re.compile(r"[.!?;:\n]")
 _RESOLVED_ISSUE_PREFIX_RE = re.compile(
-    r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed)\s+"
+    r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
+    r"completed|finished)\s+"
     r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these)\s+){0,2}[\"'`]?$",
     re.IGNORECASE,
 )
@@ -111,7 +90,8 @@ _RESOLVED_ISSUE_SUFFIX_RE = re.compile(
     r"\s+(?:(?:is|are|was|were)\s+|"
     r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
     r"(?:(?:now|also|all|already|fully|completely)\s+)*"
-    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed)\b",
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
+    r"completed|finished|complete|done)\b",
     re.IGNORECASE,
 )
 _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
@@ -122,9 +102,12 @@ _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Broad, domain-agnostic patterns identifying places where an agent's draft
-# completion summary admits an unresolved fixable defect, unpersisted state,
-# partial edit, or skipped verification. Each entry is
+# High-precision, domain-agnostic patterns identifying places where an agent's
+# draft completion summary admits an unresolved fixable defect, unpersisted
+# state, partial completion, or failure to verify. Benign scope-restraint
+# statements ("didn't open the GUI", "didn't change the header", "left the
+# template alone", "known issue") are intentionally excluded so clean runs do
+# not trigger wasted post-completion follow-up turns. Each entry is
 # ``(pattern, guard_negated, guard_restraint)``: when ``guard_negated`` is
 # True, matches immediately preceded by ``_NEGATED_PREFIX_RE`` are ignored;
 # when ``guard_restraint`` is True, matches preceded by
@@ -151,11 +134,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
     ),
     # Visual requirement reported as not visibly satisfied. Uses an explicit
-    # positive visual-satisfaction allowlist (rather than an open-ended defect
-    # blocklist) so defect-absence confirmations ("does not visibly overlap",
-    # "is not visibly clipped/cropped/occluded/blurred/shifted/showing through")
-    # never false-positive, while catching contractions, plural/past tense, and
-    # "still not visibly", and guarding intentional restraint on unrelated items.
+    # positive visual-satisfaction allowlist so defect-absence confirmations
+    # ("does not visibly overlap", "is not visibly clipped") never false-positive.
     (
         re.compile(
             r"\b(?:(?:do|does|did|is|are|was|were)\s+(?:still\s+)?not|"
@@ -174,10 +154,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         True,
     ),
-    # Stale, outdated, unchanged, or erroneous retained state/values. Requires an
-    # explicit stale/negative indicator (or bleed-through "shows through") so
-    # benign preservation claims like "still has its original permissions" or
-    # "still shows the expected total" do not false-positive.
+    # Stale, outdated, unchanged, or erroneous retained state/values.
     (
         re.compile(
             r"\bstill\s+(?:shows?|displays?|has|have|contains?)\s+"
@@ -192,7 +169,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:still\s+)?shows?\s+through\b",
+            r"\bstill\s+shows?\s+through\b",
             re.IGNORECASE,
         ),
         True,
@@ -208,13 +185,12 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
-    # Passive admission that a target item was/were not updated or verified
+    # Passive admission that a deliverable was not saved, fixed, completed, or verified
     # (guarded against intentional restraint on unrelated/other/existing items).
     (
         re.compile(
-            r"\b(?:was|were)\s+not\s+"
-            r"(?:changed|updated|modified|saved|persisted|applied|fixed|completed|"
-            r"booked|submitted|rendered|verified|checked)\b",
+            r"\b(?:(?:was|were)\s+not|wasn't|weren't)\s+"
+            r"(?:saved|persisted|fixed|completed|finished|booked|submitted|verified)\b",
             re.IGNORECASE,
         ),
         False,
@@ -229,58 +205,90 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         True,
         False,
     ),
-    # Explicitly skipped or failed edits/actions (excluding intentional restraint
-    # on unrelated/other/existing artifacts).
+    # Explicit inability or failure to execute/save/fix/complete/verify an action.
+    # Excludes only unrelated/other targets (never "existing", so "failed to update
+    # existing formulas" stays caught) and honors negated subjects ("Nothing failed to save").
     (
         re.compile(
-            r"\b(?:didn't|did\s+not|haven't|have\s+not|couldn't|could\s+not|"
-            r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
+            r"\b(?:couldn't|could\s+not|wasn't\s+able\s+to|was\s+not\s+able\s+to|"
+            r"unable\s+to|failed\s+to)\s+"
             r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
             r"complete|remove|delete|rename|configure|set|enable|disable|install|"
-            r"create|format|adjust|align|render|refresh|reload|recalculate|recompute)\b"
+            r"create|format|adjust|align|render|export|write|submit|book|"
+            r"recalculate|recompute|verify|validate|confirm)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other)\b)",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+    ),
+    # Volitional omission of completion, fixing, saving, submission, or verification
+    # (past simple with base verbs; excludes benign scope-restraint verbs like
+    # "didn't open/change/create/check").
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not)\s+"
+            r"(?:finish|complete|fix|save|persist|submit|book|verify|validate)\b"
             r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
+    # Present-perfect omission (active or passive, with optional "yet") such as
+    # "haven't finished", "have not yet saved", or "hasn't been verified".
+    (
+        re.compile(
+            r"\b(?:haven't|have\s+not|hasn't|has\s+not)\s+"
+            r"(?:yet\s+)?(?:been\s+)?"
+            r"(?:finished|completed|fixed|saved|persisted|submitted|booked|verified|validated)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            re.IGNORECASE,
+        ),
+        False,
+        True,
+    ),
     (
         re.compile(
             r"\b(?:i\s+)?skipped\s+(?:the|that|this|some|one|a)\s+"
-            r"(?!unrelated\b|optional\b|already[- ]done\b)\w+\b",
+            r"(?!unrelated\b|optional\b|already[- ]done\b)"
+            r"(?:\w+\s+)?"
+            r"(?:steps?|requirements?|parts?|sections?|tabs?|slides?|items?|"
+            r"edits?|fix(?:es)?|checks?|verifications?)\b",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
-    # Changes that failed to propagate or appear.
+    # Changes that failed to persist or take effect (honors restraint on
+    # unrelated/other/existing artifacts).
     (
         re.compile(
             r"\b(?:won't|will\s+not|doesn't|does\s+not|didn't|did\s+not)\s+"
-            r"(?:show\s+up|appear|render|reflect|update|save|persist|take\s+effect|apply|reload)\b",
+            r"(?:save|persist|take\s+effect)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
-    # Deliberately abandoned defects ("left it alone", "left them unfixed").
+    # Deliberately abandoned broken/unfinished/unsaved items (excludes benign
+    # "left it alone" / "left it as is" restraint statements).
     (
         re.compile(
             r"\bleft\s+(?:it|them|that|this|the\s+\w+(?:\s+\w+)?)\s+"
-            r"(?:alone|unfixed|incomplete|unfinished|broken|unverified|unsaved|"
-            r"unpersisted|as[- ]is)\b",
+            r"(?:unfixed|incomplete|unfinished|broken|unverified|unsaved|unpersisted)\b",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
-    # Unpersisted / unsaved / unverified state (guarded against negated prefixes
-    # like "no remaining unsaved changes" or "without any unsaved edits", and
-    # against intentional restraint like "other slides were not updated").
+    # Unpersisted / unsaved / unverified / incomplete state (guarded against
+    # negated prefixes like "no remaining unsaved changes" and restraint subjects).
     (
         re.compile(
-            r"\b(?:not\s+(?:persisted|saved|committed|applied|written|synced|updated|"
-            r"verified|checked|reflected)|unpersisted|unsaved)\b",
+            r"\b(?:not\s+(?:persisted|saved|committed|verified|completed|finished)|"
+            r"unpersisted|unsaved)\b",
             re.IGNORECASE,
         ),
         True,
@@ -306,36 +314,21 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
-    # Skipped verification or inspection ("didn't verify", "did not scroll", "didn't compare").
-    (
-        re.compile(
-            r"\b(?:didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
-            r"wasn't\s+able\s+to|was\s+not\s+able\s+to|unable\s+to)\s+"
-            r"(?:verify|check|confirm|inspect|validate|compare|scroll|open|view|preview|"
-            r"test|re-?check)\b",
-            re.IGNORECASE,
-        ),
-        False,
-        False,
-    ),
-    # Explicit "I never <action>" omission ("I never opened", "I also never verified").
+    # Explicit "I never <action>" omission of completion/persistence/verification.
     (
         re.compile(
             r"\bi\s+(?:also\s+)?never\s+"
-            r"(?:opened|verified|checked|compared|tested|saved|updated|applied|"
-            r"rendered|ran|completed|finished|persisted|submitted|booked)\b",
+            r"(?:verified|saved|persisted|completed|finished|submitted|booked|applied|fixed)\b",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
-    # Explicit caveat or remaining defect callouts (also guarded in
-    # detect_self_reported_caveats against resolved/removed references and
-    # quoted literal label/note names such as '"Known issue" notes').
+    # Explicit remaining/unresolved defect callouts (guarded against resolved
+    # references in detect_self_reported_caveats) and handoff "To finish:" cues.
     (
         re.compile(
-            r"\b(?:remaining|unresolved|known)\s+"
-            r"(?:caveat|defect|bug|issue|gap|discrepancy|artifact)s?\b",
+            r"\b(?:remaining|unresolved)\s+" r"(?:defect|bug|issue|gap|discrepancy|work)s?\b",
             re.IGNORECASE,
         ),
         True,
@@ -343,7 +336,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:one\s+(?:minor\s+)?caveat|caveat\s*:)",
+            r"\bto\s+finish[\*_`\"']*\s*:",
             re.IGNORECASE,
         ),
         False,
@@ -383,19 +376,10 @@ def detect_self_reported_caveats(text: str) -> list[str]:
             phrase = match.group(0).strip().lower()
             if not phrase:
                 continue
-            # Ignore volitional post-check closure ("didn't change anything further")
-            # unless followed by an unfinished or blocked cue ("yet", "due to ...").
-            if _VOLITIONAL_CLOSURE_MATCH_RE.match(phrase) is not None:
-                closure_match = _VOLITIONAL_CLOSURE_SUFFIX_RE.match(suffix)
-                if (
-                    closure_match is not None
-                    and _VOLITIONAL_UNFINISHED_CUE_RE.match(suffix[closure_match.end() :]) is None
-                ):
-                    continue
-            # Ignore resolved/removed issue summaries ('replaced the "Known issue" notes',
-            # '"Known issue" notes are also gone') while preserving negated, partial,
-            # conditional, or live defects in the same clause.
-            if phrase.startswith(("remaining ", "unresolved ", "known ")):
+            # Ignore resolved/removed issue summaries ('All remaining issues were
+            # fixed') while preserving negated, partial, conditional, or live
+            # defects in the same clause.
+            if phrase.startswith(("remaining ", "unresolved ")):
                 clause_prefix = _CLAUSE_BOUNDARY_RE.split(prefix)[-1]
                 resolved_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
                 if (
@@ -437,6 +421,7 @@ def should_run_warm_completion_audit(
     max_rounds: int,
     aborted: bool,
     last_assistant_text: str,
+    only_on_caveats: bool = False,
 ) -> tuple[bool, str]:
     """Decide whether to issue a warm-cache in-session completion audit turn.
 
@@ -446,6 +431,8 @@ def should_run_warm_completion_audit(
     * ``tool_calls >= 3`` (skips trivial 0-2 tool-call answers)
     * ``remaining_wall_s >= 90.0``
     * ``remaining_usd is None or remaining_usd >= 0.35``
+    * When ``only_on_caveats=True``, requires ``detect_self_reported_caveats``
+      to flag a genuine unresolved defect/incompletion even on round 0.
 
     Returns ``(should_run, reason)``.
     """
@@ -470,6 +457,8 @@ def should_run_warm_completion_audit(
         # admits an unresolved caveat; clean post-audit runs exit with zero
         # extra cost.
         return False, "clean-after-audit"
+    if only_on_caveats:
+        return False, "clean-no-caveats"
     return True, "multi-step-audit"
 
 

@@ -382,7 +382,8 @@ class GuestWorkerConfig(BaseModel):
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
-    warm_audit_max_requests: int = Field(default=10, ge=1, le=24)
+    warm_audit_only_on_caveats: bool = True
+    warm_audit_max_requests: int = Field(default=8, ge=1, le=24)
     warm_audit_clean_max_requests: int = Field(default=5, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
@@ -493,6 +494,13 @@ class GuestWorkerConfig(BaseModel):
         if not stripped or stripped.lower() == "inherit":
             return None
         return stripped
+
+    @field_validator("warm_audit_only_on_caveats", mode="before")
+    @classmethod
+    def _require_strict_bool(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("warm_audit_only_on_caveats must be a bool")
+        return value
 
     @field_validator(
         "compaction_threshold_tokens",
@@ -824,21 +832,13 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines.extend(
         [
             (
-                "Use direct native file/shell/Python tools for local files, code, documents, "
-                "spreadsheets, media, and read-only checks; for interactive web apps already "
-                "open in a browser, drive the live browser UI — prefer programmatic browser "
-                "automation (e.g., Playwright/CDP) or batched `"
-                f"{actions_tool}` calls over repetitive single clicks, and avoid raw backend "
-                "or storage writes that bypass the app's client logic. Do not modify installed "
-                "application source code or restart system services unless asked. Prefer "
-                "targeted `edit` hunks or concise `eval`/`bash` snippets over rewriting large "
-                "scripts via `write`, and print compact verification digests. "
-                "When updating an existing file without a new output name, update it in place. "
-                "When a requested UI or service only supports best-effort preferences for a "
-                "soft constraint rather than guaranteeing it pre-confirmation, apply the "
-                "closest supported setting and complete the requested action instead of "
-                "abandoning it. Verify every requirement on the persisted deliverables before "
-                "giving your final answer."
+                "Prefer direct native file/shell/Python tools whenever they are faster and "
+                "more reliable than GUI driving, and use the desktop tools whenever GUI state "
+                "or visual interaction is needed. For multi-line code or iterative scripts, "
+                "save and update a script file via `write`/`edit` rather than re-emitting long "
+                "inline shell heredocs, and inspect only the specific files or views needed. "
+                "Verify every requirement on the final saved state before giving your final "
+                "answer."
             ),
         ]
     )
@@ -2307,6 +2307,7 @@ async def run_guest_worker(
                         max_rounds=config.warm_audit_rounds,
                         aborted=wall_fired,
                         last_assistant_text=final_text,
+                        only_on_caveats=config.warm_audit_only_on_caveats,
                     )
                     if not should_audit:
                         break
@@ -2724,6 +2725,16 @@ def build_parser() -> argparse.ArgumentParser:
             "config.warm_audit_max_requests."
         ),
     )
+    parser.add_argument(
+        "--warm-audit-only-on-caveats",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override config.warm_audit_only_on_caveats (default True): when enabled, "
+            "skip warm audits on clean drafts and trigger only when the draft admits "
+            "a genuine unresolved defect or unverified deliverable."
+        ),
+    )
     return parser
 
 
@@ -2854,6 +2865,8 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
     if args.warm_audit_clean_max_requests is not None:
         updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
+    if args.warm_audit_only_on_caveats is not None:
+        updates["warm_audit_only_on_caveats"] = bool(args.warm_audit_only_on_caveats)
     if updates:
         try:
             config = GuestWorkerConfig.model_validate({**config.model_dump(), **updates})

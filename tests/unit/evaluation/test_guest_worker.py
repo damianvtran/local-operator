@@ -3514,12 +3514,16 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_defaults.warm_audit_rounds == 1
-        assert cfg_defaults.warm_audit_max_requests == 10
+        assert cfg_defaults.warm_audit_only_on_caveats is True
+        assert cfg_defaults.warm_audit_max_requests == 8
         assert cfg_defaults.warm_audit_clean_max_requests == 5
 
         for bad_rounds in (-1, 3, True, False):
             with pytest.raises(ValidationError):
                 _base_config(tmp_path, warm_audit_rounds=bad_rounds)
+        for bad_only_caveats in (1, 0, "true", "false"):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, warm_audit_only_on_caveats=bad_only_caveats)
         for bad_max_req in (0, -1, 25, True, False):
             with pytest.raises(ValidationError):
                 _base_config(tmp_path, warm_audit_max_requests=bad_max_req)
@@ -3530,6 +3534,19 @@ class TestMatchedEvaluationHooks:
         parser = build_parser()
         assert parser.parse_args(["--config", "c.json"]).warm_audit_rounds is None
         assert parser.parse_args(["--config", "c.json"]).warm_audit_clean_max_requests is None
+        assert parser.parse_args(["--config", "c.json"]).warm_audit_only_on_caveats is None
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--no-warm-audit-only-on-caveats"]
+            ).warm_audit_only_on_caveats
+            is False
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--warm-audit-only-on-caveats"]
+            ).warm_audit_only_on_caveats
+            is True
+        )
         assert (
             parser.parse_args(["--config", "c.json", "--warm-audit-rounds", "0"]).warm_audit_rounds
             == 0
@@ -3593,6 +3610,7 @@ class TestMatchedEvaluationHooks:
                     "2",
                     "--warm-audit-clean-max-requests",
                     "3",
+                    "--no-warm-audit-only-on-caveats",
                 ]
             )
             == 0
@@ -3603,6 +3621,7 @@ class TestMatchedEvaluationHooks:
         )
         assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
         assert [c.warm_audit_clean_max_requests for c in seen_configs] == [5, 5, 5, 3]
+        assert [c.warm_audit_only_on_caveats for c in seen_configs] == [True, True, True, False]
 
     @pytest.mark.asyncio
     async def test_warm_completion_audit_runs_in_same_session_with_caveats(
@@ -3862,7 +3881,7 @@ class TestMatchedEvaluationHooks:
                 ] + [StreamEndEvent(stop_reason="toolUse")]
             if call_num["n"] == 2:
                 return [
-                    StreamTextDelta(delta="Draft done, though I left it alone."),
+                    StreamTextDelta(delta="Draft done, though I left it unfixed."),
                     StreamEndEvent(stop_reason="stop"),
                 ]
             # During warm audit: keep calling tools so warm_audit_max_requests=2 fires.
@@ -3920,7 +3939,7 @@ class TestMatchedEvaluationHooks:
         assert outcome["terminal_reason"] == "warm-audit-request-budget"
         assert outcome["warm_audit_triggered"] is True
         assert outcome["warm_audit_rounds_completed"] == 1
-        assert outcome["warm_audit_caveats_detected"] == ["left it alone"]
+        assert outcome["warm_audit_caveats_detected"] == ["left it unfixed"]
         assert stream._scoped_request_budgets == []
 
     @pytest.mark.asyncio
@@ -4351,7 +4370,32 @@ class TestMatchedEvaluationHooks:
 
             return _on_prompt
 
-        # Case A: Round 1 runs a verification tool call and confirms clean -> exits at 1 round.
+        # Case 0: Default caveat-only mode skips warm audit completely on a clean draft.
+        fake_skip = FakeSession(
+            on_prompt=_make_handler("Verified every persisted deliverable; all requirements pass.")
+        )
+
+        @asynccontextmanager
+        async def opener_skip(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_skip
+
+        out_skip = await run_guest_worker(
+            _base_config(
+                tmp_path / "warm_default_skip_clean",
+                verifier_rounds=0,
+                warm_audit_rounds=2,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_skip,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert out_skip["warm_audit_triggered"] is False
+        assert out_skip["warm_audit_rounds_completed"] == 0
+        assert len(fake_skip.prompts) == 1
+
+        # Case A: With warm_audit_only_on_caveats=False, a clean Round 1 exits at 1 round.
         fake_clean = FakeSession(
             on_prompt=_make_handler("Verified every persisted deliverable; all requirements pass.")
         )
@@ -4366,6 +4410,7 @@ class TestMatchedEvaluationHooks:
                 tmp_path / "warm2_clean",
                 verifier_rounds=0,
                 warm_audit_rounds=2,
+                warm_audit_only_on_caveats=False,
                 wall_s=600.0,
                 max_usd=2.0,
             ),
@@ -4378,7 +4423,7 @@ class TestMatchedEvaluationHooks:
 
         # Case B: Round 1 still admits an unresolved caveat -> triggers Round 2.
         fake_cav = FakeSession(
-            on_prompt=_make_handler("Checked outputs, though Slide 3's totals were not changed.")
+            on_prompt=_make_handler("Checked outputs, though Slide 3's totals were not saved.")
         )
 
         @asynccontextmanager
@@ -4391,6 +4436,7 @@ class TestMatchedEvaluationHooks:
                 tmp_path / "warm2_cav",
                 verifier_rounds=0,
                 warm_audit_rounds=2,
+                warm_audit_only_on_caveats=False,
                 wall_s=600.0,
                 max_usd=2.0,
             ),
@@ -4399,7 +4445,7 @@ class TestMatchedEvaluationHooks:
         )
         assert out_cav["warm_audit_triggered"] is True
         assert out_cav["warm_audit_rounds_completed"] == 2
-        assert "were not changed" in out_cav["warm_audit_caveats_detected"]
+        assert "were not saved" in out_cav["warm_audit_caveats_detected"]
         assert len(fake_cav.prompts) == 3
 
     @pytest.mark.asyncio
@@ -4457,7 +4503,7 @@ class TestMatchedEvaluationHooks:
                     role="assistant",
                     content=[
                         TextContent(
-                            text="Checked deliverables, though Slide 3's totals were not changed."
+                            text="Checked deliverables, though Slide 3's totals were not saved."
                         )
                     ],
                     stop_reason="stop",
@@ -4485,6 +4531,7 @@ class TestMatchedEvaluationHooks:
                 tmp_path / "warm_clean_vs_caveat",
                 verifier_rounds=0,
                 warm_audit_rounds=2,
+                warm_audit_only_on_caveats=False,
                 warm_audit_max_requests=10,
                 warm_audit_clean_max_requests=4,
                 wall_s=600.0,
@@ -4514,6 +4561,7 @@ class TestMatchedEvaluationHooks:
                 tmp_path / "warm_clean_min_cap",
                 verifier_rounds=0,
                 warm_audit_rounds=1,
+                warm_audit_only_on_caveats=False,
                 warm_audit_max_requests=3,
                 warm_audit_clean_max_requests=6,
                 wall_s=600.0,
@@ -4786,17 +4834,15 @@ class TestMatchedEvaluationHooks:
         assert persisted["events_file"] == "events.jsonl.gz"
         assert (out_dir / "events.jsonl.gz").exists()
 
-    def test_kickoff_prompt_distinguishes_local_cli_open_web_apps_inplace_and_preferences(
+    def test_kickoff_prompt_keeps_lean_native_desktop_and_incremental_script_guidance(
         self, tmp_path: Path
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "live browser UI" in kickoff
-        assert "Playwright/CDP" in kickoff
-        assert "batched `mcp__desktop_actions` calls" in kickoff
-        assert "Do not modify installed application source code" in kickoff
-        assert "update it in place" in kickoff
-        assert "best-effort preferences" in kickoff
+        assert "Prefer direct native file/shell/Python tools" in kickoff
+        assert "save and update a script file via `write`/`edit`" in kickoff
+        assert "Verify every requirement on the final saved state" in kickoff
+        assert "Playwright/CDP" not in kickoff
 
     @pytest.mark.asyncio
     async def test_events_archive_strips_inline_base64_images_to_prevent_bloat(
