@@ -46,6 +46,28 @@ class AttachmentUnavailable(ValueError):
 
 #: Cap on :attr:`AttachmentUnavailable.detail` on the wire (sender and decoder).
 ATTACHMENT_DETAIL_LIMIT = 600
+#: Where a widening reason's one-step repair starts (``move_team`` builds
+#: "<reasons>; run /team <name> in this session to accept ...").
+_DETAIL_REPAIR_MARKER = "; run /team "
+
+
+def cap_attachment_detail(text: str, limit: int = ATTACHMENT_DETAIL_LIMIT) -> str:
+    """``text`` within ``limit`` characters, keeping its trailing repair intact.
+
+    The repair (``/team <name>``) is the actionable part and sits at the END,
+    so a plain head cut dropped it for a team with many widened roles (review
+    round 2, R2-3 on #4983). Elide the MIDDLE of the reason list instead; a
+    text without the marker (or whose repair alone would not fit) keeps the
+    old head cut.
+    """
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(_DETAIL_REPAIR_MARKER)
+    repair = text[cut:] if cut > 0 else ""
+    room = limit - len(repair) - 1  # one character for the ellipsis
+    if not repair or room < 40:
+        return text[:limit]
+    return text[:room].rstrip() + "…" + repair
 
 
 class AttachmentMissing(ValueError):
@@ -1168,7 +1190,11 @@ def admission_error(
     if code == AttachmentUnavailable.code:
         # The widening reason rides ``error_detail`` like ``error_name``:
         # sanitised and capped here, and absent on an older owner's frame.
-        return AttachmentUnavailable(detail=_wire_text(detail, limit=ATTACHMENT_DETAIL_LIMIT))
+        # Sanitised at a looser bound first so the middle elision (not a tail
+        # cut) decides what is dropped: the repair at the end survives.
+        return AttachmentUnavailable(
+            detail=cap_attachment_detail(_wire_text(detail, limit=4 * ATTACHMENT_DETAIL_LIMIT))
+        )
     if code == DocumentCarriageUnsupported.code:
         return DocumentCarriageUnsupported()
     if code == AttachmentMissing.code:

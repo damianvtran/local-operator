@@ -494,6 +494,21 @@ def _with_team_remedy(refusal: BaseException) -> str:
     return f"{text}; {_TEAM_REMEDY}"
 
 
+def _team_rederivation_entry_id(record: dict[str, Any]) -> str:
+    """The transcript entry id of a re-derivation's one notice.
+
+    Derived from the record itself (its timestamp and digests), so the live
+    restore and a later recovery from ``team-rederivations.jsonl`` -- whose row
+    is the same record, round-tripped through JSON -- name the same row.
+    """
+    import hashlib
+
+    key = hashlib.sha256(
+        json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    return f"team-rederived-{key}"
+
+
 def _stamp_remote_prompt(message: Any) -> None:
     payload = dict(getattr(message, "provider_payload", None) or {})
     payload[REMOTE_PROMPT_KEY] = True
@@ -5420,9 +5435,14 @@ class Session:
         #: (:meth:`_journal_team_rederivation`). A transcript row rather than an
         #: owner attribute because every surface replays the transcript -- a
         #: TUI viewer, the desktop and the phone never see this object. Cleared
-        #: before the write; the binding was re-journaled, so the next open
-        #: matches and sets nothing.
+        #: only after the write lands (R2-4); a lost one is re-armed from the
+        #: re-derivation journal on the next open.
         self._pending_team_rederivation: dict[str, Any] | None = None
+        #: Whether this Session already looked in ``team-rederivations.jsonl``
+        #: for a re-derivation whose notice was never written (R2-4), and
+        #: whether a notice write has failed (to log that loudly once).
+        self._team_rederivation_recovered = False
+        self._team_rederivation_write_failed = False
         #: The widening a refused local re-derivation named ("role 'reviewer'
         #: gained tool pins: browser; run /team <name> ..."). Built from local
         #: definition names only, and exposed through
@@ -21873,20 +21893,29 @@ class Session:
         generic notice row). Not model-visible: the type is absent from
         ``harness/render.py``'s injection set.
 
-        ONCE: memoised by clearing before the await (the
-        ``_journal_restored_cut_off`` shape), and the entry id is derived from
-        the record's own timestamp and digests, so a racing second writer for
-        the same re-derivation finds the row and stops. The next open matches
-        the re-journaled binding and sets nothing. ``preserve_mtime``: opening a
-        session is not working in it (the type is bookkeeping in
-        ``transcript.BOOKKEEPING_CUSTOM_TYPES``).
+        ONCE, AND NEVER LOST (review round 2, R2-4 on #4983). The pending
+        record is cleared only AFTER the row is durably appended (or found
+        already there), under the journal lock, so a failed write keeps it armed
+        for the next caller (async_init, the attention tick, the next prompt)
+        and a racing second caller finds the row and stops. The binding was
+        already re-recorded at construction, so a process that exits before any
+        of those callers would otherwise never announce it: the first call on a
+        Session therefore also re-arms the notice from ``team-rederivations.jsonl``
+        when the newest row for the team produced the binding now in force and
+        its transcript row is missing (:meth:`_unannounced_team_rederivation`).
+        The entry id is derived from the record itself, so both routes name the
+        same row. ``preserve_mtime``: opening a session is not working in it
+        (the type is bookkeeping in ``transcript.BOOKKEEPING_CUSTOM_TYPES``).
         """
         record = self._pending_team_rederivation
+        if record is None and not self._team_rederivation_recovered:
+            # Once per Session: this runs at 1 Hz from the attention tick.
+            self._team_rederivation_recovered = True
+            record = self._unannounced_team_rederivation()
+            if record is not None:
+                self._pending_team_rederivation = record
         if record is None or self._disposed:
             return
-        self._pending_team_rederivation = None
-        import hashlib
-
         from local_operator.harness.message_types import (
             TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
         )
@@ -21895,12 +21924,7 @@ class Session:
             rederivation_notice,
         )
 
-        key = hashlib.sha256(
-            json.dumps(record, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()[:24]
-        entry_id = f"team-rederived-{key}"
-        if self._transcript.has_entry(entry_id):
-            return
+        entry_id = _team_rederivation_entry_id(record)
         message = CustomMessage(
             id=entry_id,
             custom_type=TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
@@ -21914,10 +21938,37 @@ class Session:
         )
         try:
             async with self._journal_lock:
-                await self._transcript.append_message(message, preserve_mtime=True)
-                self._append_or_park_journal(message)
+                if self._pending_team_rederivation is not record:
+                    return  # Another caller already journaled (and cleared) it.
+                if not self._transcript.has_entry(entry_id):
+                    await self._transcript.append_message(message, preserve_mtime=True)
+                    self._append_or_park_journal(message)
+                self._pending_team_rederivation = None
         except OSError:
-            logger.warning("could not journal the team re-derivation notice", exc_info=True)
+            # Still armed: the next caller retries. Logged loudly once only,
+            # since the attention tick would otherwise repeat it every second.
+            log = logger.debug if self._team_rederivation_write_failed else logger.warning
+            self._team_rederivation_write_failed = True
+            log("could not journal the team re-derivation notice", exc_info=True)
+
+    def _unannounced_team_rederivation(self) -> dict[str, Any] | None:
+        """The journaled re-derivation behind the binding in force, if never announced."""
+        from local_operator.network.move_team import latest_rederivation
+
+        authority = getattr(self, "_team_authority", None)
+        if authority is None or not authority.explicit_local:
+            return None
+        directory = self._session_dir()  # a str, or None for an agent directory
+        if directory is None:
+            return None
+        try:
+            record = authority.record()
+            row = latest_rederivation(Path(directory), record["id"], record["digest"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if row is None or self._transcript.has_entry(_team_rederivation_entry_id(row)):
+            return None
+        return row
 
     async def _journal_restored_cut_off(self) -> None:
         """Narrate the cut-off this boot repaired, ONCE, and stop asking.

@@ -1270,12 +1270,19 @@ def _compare_local_restore(
         # chain from the recorded structure to the live one) is adopted as the
         # live row, added slots and roles included. See "Operator-approved
         # roster changes".
-        snapshot, consented = _consented_rosters(
+        snapshot, consented, approved_at = _consented_rosters(
             root, expected, snapshot, live if live is not None else snapshot, contracted
         )
         actual = snapshot.record()
         widening, verified = _rederivation_widening(
-            expected, snapshot, actual, agents, contracted_root=contracted, consented=consented
+            expected,
+            snapshot,
+            actual,
+            agents,
+            contracted_root=contracted,
+            consented=consented,
+            approved_at=approved_at,
+            root=root,
         )
         if widening is not None:
             name = actual["name"]
@@ -1521,14 +1528,44 @@ def _rederivation_roster(
 # saw them in the ``after`` image).
 #
 # WHAT STILL HOLDS. Team/manager identity and every surviving role's ``_ceiling``
-# are checked as for any re-derivation; a role the approved change ADDED is
-# adopted at its current definition only at the unrecorded-field floors
-# (reactive, no model/hosting/saver pin, no effort tag) and never as an
-# undefined (plain, unrestricted) role. The journal row names the proposals.
+# are checked as for any re-derivation. A role the approved change ADDED has no
+# recorded ceiling (the proposal image names only its slot), so it is adopted
+# only when ALL of these hold (review round 2, S2-1 on #4983: without them an
+# agent's own later proposal widened an approved read-only role and the journal
+# credited the operator):
+#
+# - UNCHANGED SINCE APPROVAL (:func:`_added_role_unchanged`). The definition
+#   the operator approved is the one on disk then: no proposal for the role
+#   took effect after the approving edge's ``decided_at``, no profile
+#   transaction naming it was written after it, and its ``agent.yml`` /
+#   ``system_prompt.md`` were last modified (mtime AND ctime -- a backup copy
+#   can restore an old mtime, not an old ctime) no later than it.
+# - NO WIDER THAN THE RECORD (:func:`_added_role_beyond_record`): unrestricted
+#   tools or delegation only if some recorded role (manager included) had them,
+#   pins within the union of recorded pins, and no unconfined shell when every
+#   recorded role was confined.
+# - The unrecorded-field floors (reactive, no model/hosting/saver pin, no
+#   effort tag), and never an undefined (plain, unrestricted) role.
+#
+# An added NESTED team refuses outright: its own slot settings (tier, saver,
+# count) are not in the parent's proposal image, so the operator never saw
+# them (review round 2, R2-1). The journal row names the proposals.
+#
+# RESIDUAL, as for the binding itself: proposals, transaction journals and
+# file times are local, unsigned files. A local process that can rewrite them
+# (``decided_by``, a journal's ``actor``, ``os.utime``) can forge this chain --
+# exactly as it can already rewrite ``local-team-binding.json`` directly, so
+# the chain adds no capability; it is consent evidence against AGENT actions,
+# not tamper-proofing against a local file writer.
 
 
-def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[str] | None:
-    """Proposal ids taking ``recorded`` (a structure digest) to ``live``, or None."""
+def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[dict[str, Any]] | None:
+    """The accepted edges taking ``recorded`` (a structure digest) to ``live``, or None.
+
+    Each is a ``profile_proposals.applied_team_edges`` row (id, images,
+    ``decided_by``, ``decided_at``); the caller needs the images and times to
+    pin each ADDED role to the definition it had when the operator approved it.
+    """
     from pydantic import ValidationError
 
     from local_operator.profile_proposals import (
@@ -1566,9 +1603,29 @@ def _approved_roster_chain(root: Path, recorded: Any, live: Team) -> list[str] |
             continue  # Another branch of history, or a brief-only edit.
         if edge["decided_by"] not in OPERATOR_SURFACE_ACTORS:
             return None  # An unconsented link in the chain: nothing after it counts.
-        chain.append(edge["id"])
+        chain.append(edge)
         current = after
     return chain if chain and current == _digest(live, structure_only=True) else None
+
+
+def _image_roles(image: Any) -> set[str]:
+    """Casefolded role names a team proposal image launches (manager + agent slots)."""
+    if not isinstance(image, dict):
+        return set()
+    names = {image["manager"].casefold()} if isinstance(image.get("manager"), str) else set()
+    for member in image.get("members") or ():
+        if (
+            isinstance(member, dict)
+            and member.get("kind", "agent") != "team"
+            and isinstance(member.get("role"), str)
+        ):
+            names.add(member["role"].casefold())
+    return names
+
+
+#: When the operator approved an added role: ``(decided_at, proposal id)`` of
+#: the EARLIEST approved edge whose ``after`` image newly names it.
+ApprovedAt = dict[str, tuple[float, str]]
 
 
 def _consented_rosters(
@@ -1577,8 +1634,9 @@ def _consented_rosters(
     snapshot: TeamAuthority,
     live: TeamAuthority,
     contracted_root: bool,
-) -> tuple[TeamAuthority, dict[str, list[str]]]:
-    """``snapshot`` with each operator-approved team row adopted, and the chains.
+) -> tuple[TeamAuthority, dict[str, list[str]], ApprovedAt]:
+    """``snapshot`` with each operator-approved team row adopted, the chains, and
+    when each role the chains ADDED was approved.
 
     Only teams whose structure differs from the record (and is not the
     authenticated root contraction) are considered; each adopted row is the
@@ -1586,9 +1644,10 @@ def _consented_rosters(
     """
     recorded = expected.get("delegation", {}).get("teams")
     if not isinstance(recorded, dict):
-        return snapshot, {}
+        return snapshot, {}, {}
     root_key = snapshot.team.name.casefold()
     consented: dict[str, list[str]] = {}
+    approved_at: ApprovedAt = {}
     teams = dict(snapshot.teams)
     for key, team in snapshot.teams.items():
         prior = recorded.get(key)
@@ -1603,11 +1662,17 @@ def _consented_rosters(
             continue
         chain = _approved_roster_chain(root, prior.get("structure"), row)
         if chain:
-            consented[key] = chain
+            consented[key] = [edge["id"] for edge in chain]
             teams[key] = row
+            for edge in chain:
+                # The earliest approval wins: from then on the operator's
+                # consent covers the definition as it stood at that moment.
+                stamp = (float(edge["decided_at"]), str(edge["id"]))
+                for role in _image_roles(edge["after"]) - _image_roles(edge["before"]):
+                    approved_at[role] = min(approved_at.get(role, stamp), stamp)
     if not consented:
-        return snapshot, {}
-    return replace(snapshot, team=teams[root_key], teams=teams), consented
+        return snapshot, {}, {}
+    return replace(snapshot, team=teams[root_key], teams=teams), consented, approved_at
 
 
 #: What :func:`_rederivation_widening` verifies, in the words the journal and
@@ -1619,6 +1684,78 @@ _CHECK_CEILING = "tool pins, delegation and shell confinement"
 _CHECK_DEPTH = "delegation depth"
 _CHECK_FLOORS = "provider, saver, class and effort pins of changed or added roles"
 _CHECK_APPROVED = "roster changes approved by the operator (accepted team proposals)"
+_CHECK_ADDED = "added roles unchanged since approval and no wider than the recorded roles"
+
+
+def _added_role_unchanged(
+    root: Path | None, meta: dict[str, Any], approved: tuple[float, str] | None
+) -> str | None:
+    """Why an approved ADDED role may differ from what the operator approved, or None.
+
+    See "Operator-approved roster changes". A seed (no account id) is the
+    shipped definition, which no local edit reaches; a local role or specialist
+    must prove it is untouched since ``approved`` (decided_at, proposal id).
+    """
+    import stat
+
+    from local_operator.network import store
+    from local_operator.network.types import MeshRefusal
+    from local_operator.profile_proposals import definition_changes_since
+
+    name = meta["name"]
+    if approved is None or root is None:
+        return f"added role {name!r} is not named by the approved roster change"
+    since, proposal = approved
+    role_id = meta["id"]
+    if not role_id:
+        return None
+    try:
+        agent = root / "agents" / store.safe_component(role_id)
+    except (MeshRefusal, ValueError):
+        return f"added role {name!r} has no readable definition"
+    changed = f"added role {name!r} changed after the operator approved it ({proposal})"
+    # Recorded changes first, so the refusal can name them.
+    try:
+        later = definition_changes_since(root, role_id, since)
+    except (OSError, ValueError, TypeError):
+        return changed
+    if later:
+        return f"{changed}: {', '.join(later[:3])}"
+    for filename, required in (("agent.yml", True), ("system_prompt.md", False)):
+        try:
+            info = (agent / filename).lstat()
+        except FileNotFoundError:
+            if required:
+                return f"added role {name!r} has no readable definition"
+            continue
+        except OSError:
+            return f"added role {name!r} has no readable definition"
+        if stat.S_ISLNK(info.st_mode):
+            # A link's own times say nothing about its target's content.
+            return f"added role {name!r} has no readable definition"
+        if max(info.st_mtime, info.st_ctime) > since:
+            return changed
+    return None
+
+
+def _added_role_beyond_record(meta: dict[str, Any], recorded: list[Any]) -> str | None:
+    """What an ADDED role grants that no recorded role (manager included) had."""
+    rows = [row for row in recorded if isinstance(row, dict)]
+    name = meta["name"]
+    if not rows:
+        return f"added role {name!r} has no recorded ceiling to compare with"
+    unrestricted = any(row.get("unrestricted_tools") is True for row in rows)
+    if meta["unrestricted_tools"] and not unrestricted:
+        return f"added role {name!r} has unrestricted tools, wider than every recorded role"
+    pins = {pin for row in rows for pin in row.get("pins") or () if isinstance(pin, str)}
+    extra = sorted(set(meta["pins"]) - pins)
+    if extra and not unrestricted:
+        return f"added role {name!r} pins tools no recorded role has: {', '.join(extra)}"
+    if meta["may_delegate"] and not any(row.get("may_delegate") is True for row in rows):
+        return f"added role {name!r} may delegate, which no recorded role may"
+    if not meta["readonly_shell"] and all(row.get("readonly_shell") is True for row in rows):
+        return f"added role {name!r} has an unconfined shell, unlike every recorded role"
+    return None
 
 
 def _registry_profile(agents: Any, agent_id: str) -> AgentProfile | None:
@@ -1642,6 +1779,8 @@ def _rederivation_widening(
     *,
     contracted_root: bool = False,
     consented: dict[str, list[str]] | None = None,
+    approved_at: ApprovedAt | None = None,
+    root: Path | None = None,
 ) -> tuple[str | None, list[str]]:
     """Why adopting ``actual`` would widen the recorded ceiling, and what held.
 
@@ -1662,6 +1801,7 @@ def _rederivation_widening(
     from types import SimpleNamespace
 
     name = actual["name"]
+    added_teams: list[str] = []
     if not isinstance(expected, dict) or not isinstance(expected.get("delegation"), dict):
         return "the recorded authority is unreadable", []
     if expected.get("name") != name or expected.get("id") != actual["id"]:
@@ -1686,10 +1826,17 @@ def _rederivation_widening(
         added = sorted(set(new[key]) - set(allowed))
         if added and not consented:
             reasons.append(f"{noun}s added to the roster: {', '.join(added)}")
-        # With an operator-approved roster change, an added team or role is
-        # the approved change itself (a role or team key appears only through
-        # a team row, and every changed row is approved or refused here); an
-        # added role still meets the floors below.
+        elif added and key == "teams":
+            # An approved change may add ROLES (checked below), never a nested
+            # team: that team's own slot tier/saver/count are not in the
+            # parent's proposal image, so the operator never saw them (review
+            # round 2, R2-1). Its roles are moot until it is re-attached.
+            added_teams = added
+            reasons.extend(f"added nested team {team!r} needs /team re-attach" for team in added)
+        # With an operator-approved roster change, an added role is the
+        # approved change itself (a role key appears only through a team row,
+        # and every changed row is approved or refused here); it is still
+        # pinned to its approved definition and the record below.
         for slot in sorted(set(new[key]) & set(allowed)):
             entry, candidate = allowed[slot], new[key][slot]
             if key == "roles":
@@ -1729,17 +1876,31 @@ def _rederivation_widening(
     entries.extend(
         (slot, recorded_roles.get(slot), entry) for slot, entry in snapshot.roles.items()
     )
+    recorded_ceilings = [manager, *recorded_roles.values()]
     for slot, before, (meta, profile, _prompt) in entries:
         if before is None and consented:
-            # Added by the operator-approved change: no recorded ceiling, so the
-            # floors are the whole check, and an undefined role (a plain,
+            if added_teams:
+                continue  # Refused above: the roster is not adoptable as a whole.
+            # Added by the operator-approved change: no recorded ceiling, so it
+            # must be the definition the operator approved, no wider than the
+            # record, and at the floors; an undefined role (a plain,
             # unrestricted child) is never adopted this way. A specialist has
             # no profile object; its registry row carries the same fields.
             if profile is None and meta["kind"] == "specialist" and meta["id"]:
                 profile = _registry_profile(agents, meta["id"])
             if profile is None:
-                reasons.append(f"added role {meta['name']!r} has no readable definition")
+                if str(meta["name"]).casefold().startswith("team:"):
+                    # A slot spelled like the hub's ``team:<name>`` reference:
+                    # name what it is instead of "no readable definition".
+                    nested = str(meta["name"])[len("team:") :]
+                    reasons.append(f"added nested team {nested!r} needs /team re-attach")
+                else:
+                    reasons.append(f"added role {meta['name']!r} has no readable definition")
                 continue
+            reasons.append(
+                _added_role_unchanged(root, meta, (approved_at or {}).get(slot.casefold()))
+            )
+            reasons.append(_added_role_beyond_record(meta, recorded_ceilings))
         elif (
             profile is None
             or not isinstance(before, dict)
@@ -1778,6 +1939,7 @@ def _rederivation_widening(
         return None, [
             _CHECK_IDENTITY,
             _CHECK_APPROVED,
+            _CHECK_ADDED,
             _CHECK_CEILING,
             _CHECK_DEPTH,
             _CHECK_FLOORS,
@@ -1930,6 +2092,28 @@ def _append_rederivation_journal(directory: Path, record: dict[str, Any]) -> Non
     logger.info("team %r re-derived its local binding: %s", record.get("team"), record["reason"])
 
 
+def latest_rederivation(directory: Path, team_id: str, digest: str) -> dict[str, Any] | None:
+    """The newest journal row for ``team_id``, if it produced the binding in force.
+
+    ``digest`` is the team digest of the authority now attached; a newer
+    re-attach or re-derivation to another definition makes the row stale
+    (None). Lets a Session re-arm a notice whose transcript row was never
+    written (``Session._unannounced_team_rederivation``).
+    """
+    try:
+        lines = (directory / REDERIVATION_JOURNAL_NAME).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("team_id") == team_id:
+            return row if row.get("team_new_digest") == digest else None
+    return None
+
+
 def rederivation_notice(record: dict[str, Any]) -> str:
     """The one-time, informational line for a re-derived binding.
 
@@ -1952,8 +2136,6 @@ def rederivation_notice(record: dict[str, Any]) -> str:
         dict.fromkeys(pid for c in changes for pid in c.get("approved_by") or () if pid)
     )
     parts = []
-    if approved:
-        parts.append(f"roster change you approved ({', '.join(approved)})")
     if added:
         parts.append(f"added {', '.join(added)}")
     if same:
@@ -1963,12 +2145,15 @@ def rederivation_notice(record: dict[str, Any]) -> str:
     if removed:
         parts.append(f"removed {', '.join(removed)}")
     detail = "; ".join(parts) or "definition changed"
-    verified = list(record.get("verified") or ())
+    # An approved addition IS a widening -- one the operator consented to -- so
+    # it is named as such and never listed under "not widened" (R2-5).
+    widened = f" Roster widened with operator approval ({', '.join(approved)})." if approved else ""
+    verified = [check for check in record.get("verified") or () if check != _CHECK_APPROVED]
     checked = f" Checked and not widened: {'; '.join(verified)}." if verified else ""
     # i18n: ignore technical diagnostic recorded in the transcript and journal verbatim
     return (
         f"Team {record.get('team')!r} now uses its current local definition — {detail}."
-        f"{checked} Logged in {REDERIVATION_JOURNAL_NAME}."
+        f"{widened}{checked} Logged in {REDERIVATION_JOURNAL_NAME}."
     )
 
 

@@ -806,6 +806,71 @@ def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
     return edges
 
 
+def definition_changes_since(root: Path, target_id: str, since: float) -> list[str]:
+    """Recorded changes to definition ``target_id`` made AFTER ``since``.
+
+    Evidence that a role an operator-approved team change added
+    (``network/move_team.py``, "Operator-approved roster changes") is no longer
+    the definition the operator saw. Returns the ids of:
+
+    - every proposal for ``target_id`` (any kind) decided after ``since`` that
+      took effect (``accepted`` or carrying an ``applied`` block), whoever
+      decided it -- an agent's autonomous acceptance included;
+    - every ``profile-transactions`` journal written after ``since`` (mtime or
+      ctime) that names ``target_id`` -- directly (receipt/revert ``target_id``,
+      an edit's ``before_image``) or through the proposal it is bound to. A
+      newer journal that cannot be read is named too: unreadable is not proof
+      of "unrelated".
+
+    Fail-closed by construction: an over-match only refuses a re-derivation
+    (the operator re-attaches with ``/team``); it never grants anything.
+    """
+    found: list[str] = []
+    targets: dict[str, Any] = {}
+    for row in _iter_raw(root):
+        proposal_id = row.get("id")
+        if not isinstance(proposal_id, str):
+            continue
+        targets[proposal_id] = row.get("target_id")
+        decided_at = row.get("decided_at")
+        if (
+            row.get("target_id") == target_id
+            and isinstance(decided_at, (int, float))
+            and decided_at > since
+            and (row.get("state") == STATE_ACCEPTED or isinstance(row.get("applied"), dict))
+        ):
+            found.append(proposal_id)
+    transactions = root / "profile-transactions"
+    try:
+        journals = sorted(transactions.iterdir()) if transactions.is_dir() else []
+    except OSError:
+        return [*found, "profile-transactions (unreadable)"]
+    for path in journals:
+        if path.suffix != ".json":
+            continue
+        try:
+            info = path.lstat()
+            if max(info.st_mtime, info.st_ctime) <= since:
+                continue
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            found.append(path.stem)
+            continue
+        if target_id in text:
+            found.append(path.stem)
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            found.append(path.stem)
+            continue
+        binding = data.get("binding") if isinstance(data, dict) else None
+        bound = binding.get("proposal_id") if isinstance(binding, dict) else None
+        if isinstance(bound, str) and targets.get(bound) == target_id:
+            found.append(path.stem)
+    return list(dict.fromkeys(found))
+
+
 def _fold(root: Path, record: dict[str, Any], now: float) -> dict[str, Any]:
     """Presentation fold: expiry by clock, ``stale`` by the live image."""
     folded = dict(record)

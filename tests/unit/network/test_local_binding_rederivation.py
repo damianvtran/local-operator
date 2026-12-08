@@ -779,7 +779,10 @@ def test_an_operator_approved_roster_addition_restores(tmp_path: Path) -> None:
     assert "translator" in _binding(directory)["delegation"]["roles"]
     assert [m.role for m in authority.team.members][-1] == "translator"
     notice = move_team.rederivation_notice(authority.rederived)
-    assert f"roster change you approved ({pid})" in notice and "added translator" in notice
+    assert f"Roster widened with operator approval ({pid})." in notice
+    assert "added translator" in notice
+    checked = notice.split("Checked and not widened: ", 1)[1]
+    assert "approved by the operator" not in checked, notice
     # Re-journaled: the next open matches exactly.
     assert _restore(tmp_path, directory).rederived is None
 
@@ -848,3 +851,249 @@ def test_an_approved_added_role_with_a_hosting_pin_refuses(tmp_path: Path) -> No
     _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
     with pytest.raises(TeamIdentityRefused, match="'translator' changed and it pins hosting"):
         _restore(tmp_path, directory)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (#4983): an approved ADDED role is pinned to its approved definition
+# and to the recorded ceiling; an added nested team refuses.
+# ---------------------------------------------------------------------------
+
+
+def _agent_proposes_tags(root: Path, name: str, tags: list[str]) -> str:
+    """An AGENT's own autonomous agent-profile proposal, applied (S2-1's path)."""
+    from local_operator import profile_approval, profile_proposals
+
+    row = AgentRegistry(root).get_agent_by_name(name)
+    assert row is not None
+    before = profile_approval.snapshot(root, "agent", row.id)
+    assert before is not None
+    proposal = profile_proposals.file(
+        root,
+        profile_kind="agent",
+        operation="update",
+        target_id=row.id,
+        name=name,
+        before=before,
+        after={**before, "tags": tags},
+        session_id=SID,
+    )
+    profile_proposals.apply(root, proposal["id"], actor=f"agent:{SID}")
+    return str(proposal["id"])
+
+
+def test_an_approved_added_role_widened_by_a_later_agent_proposal_refuses(
+    tmp_path: Path,
+) -> None:
+    """S2-1 repro: the operator approved a READ-ONLY translator; an agent's own
+    proposal later flipped it to unrestricted + delegating. Without the pin the
+    widened role was adopted and journaled as operator-approved."""
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", ["role", "tools:read"])
+    pid = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    later = _agent_proposes_tags(tmp_path, "translator", ["role", "delegate:yes"])
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    text = str(refused.value)
+    assert f"added role 'translator' changed after the operator approved it ({pid})" in text, text
+    assert later in text, text
+    assert f"run /team {TEAM} in this session" in text
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_an_approved_added_role_edited_directly_afterwards_refuses(tmp_path: Path) -> None:
+    """No proposal at all: a direct registry write after the approval moves the
+    definition file's times past ``decided_at``."""
+    import time
+
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", ["role", "tools:read"])
+    pid = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    time.sleep(0.05)  # Past any coarse filesystem clock tick (Linux CI).
+    _tags(agents, "translator", ["role"])  # unrestricted now
+    with pytest.raises(
+        TeamIdentityRefused, match=rf"changed after the operator approved it \({pid}\)"
+    ):
+        _restore(tmp_path, directory)
+    assert _journal(directory) == []
+
+
+def test_an_untouched_pinned_added_role_restores(tmp_path: Path) -> None:
+    """Control for the two above: the same read-only translator, untouched."""
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", ["role", "tools:read"])
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    assert _binding(directory)["delegation"]["roles"]["translator"]["pins"] == ["read"]
+    assert move_team._CHECK_ADDED in authority.rederived["verified"]
+
+
+@pytest.mark.parametrize(
+    ("tags", "named"),
+    [
+        (
+            ["role"],
+            "added role 'translator' has unrestricted tools, wider than every recorded role",
+        ),
+        (
+            ["role", "tools:read,browser"],
+            "added role 'translator' pins tools no recorded role has: browser",
+        ),
+    ],
+)
+def test_an_approved_added_role_wider_than_every_recorded_role_refuses(
+    tmp_path: Path, tags: list[str], named: str
+) -> None:
+    """The added role's ceiling stays within the union of the recorded roles:
+    here every recorded role is pinned, so unrestricted tools or a new pin is
+    a widening even though the operator approved the slot."""
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    for member in ("designer", "qa-tester"):
+        _tags(agents, member, ["role", "tools:read"])
+    _restore(tmp_path, directory)  # narrowing re-derivation: now nothing is unrestricted
+    assert not any(
+        role["unrestricted_tools"] for role in _binding(directory)["delegation"]["roles"].values()
+    )
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", tags)
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    rows = len(_journal(directory))
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    assert named in str(refused.value), refused.value
+    assert len(_journal(directory)) == rows
+
+
+def test_an_approved_added_nested_team_refuses(tmp_path: Path) -> None:
+    """R2-1: a nested team's own slot settings are not in the parent's proposal
+    image, so an approved addition of one is never adopted (here its slot was
+    even edited after the approval); S2-2: the reason names it as a team."""
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    for name in ("sub-lead", "sub-worker"):
+        _role(agents, name, f"{name} brief.")
+    registry = TeamRegistry(tmp_path)
+    sub = registry.create_team(
+        TeamEditFields(name="sub", manager="sub-lead", members=[TeamMember(role="sub-worker")])
+    )
+    team = registry.get_team_by_name(TEAM)
+    assert team is not None
+    _propose_members(
+        tmp_path, [*team.members, TeamMember(role="sub", kind="team")], actor="desktop"
+    )
+    registry.update_team(
+        sub.id,
+        TeamEditFields(members=[TeamMember(role="sub-worker", tier="hi", saver=True)]),
+    )
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    text = str(refused.value)
+    assert "added nested team 'sub' needs /team re-attach" in text, text
+    assert "has no readable definition" not in text, text
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_a_long_widening_reason_keeps_its_repair_on_the_wire() -> None:
+    """R2-3: the cap elides the middle of the reason list, never the repair."""
+    from local_operator.session.errors import (
+        ATTACHMENT_DETAIL_LIMIT,
+        AttachmentUnavailable,
+        admission_error,
+        cap_attachment_detail,
+    )
+
+    repair = f"; run /team {TEAM} in this session to accept the current definition"
+    reasons = "; ".join(f"role 'role-{n:02d}' gained tool pins: browser" for n in range(30))
+    detail = f"{TEAM}: {reasons}{repair}"
+    assert len(detail) > ATTACHMENT_DETAIL_LIMIT
+    capped = cap_attachment_detail(detail)
+    assert len(capped) <= ATTACHMENT_DETAIL_LIMIT
+    assert capped.endswith(repair) and capped.startswith(f"{TEAM}: role 'role-00'")
+    assert "…" in capped
+    decoded = admission_error(AttachmentUnavailable.code, detail=detail)
+    assert isinstance(decoded, AttachmentUnavailable)
+    assert decoded.detail.endswith(repair) and len(decoded.detail) <= ATTACHMENT_DETAIL_LIMIT
+    assert cap_attachment_detail("short") == "short"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_notice_write_stays_armed_and_lands_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-4: the pending notice is cleared only after its row is written."""
+    _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    directory = tmp_path / "sessions" / SID
+    reopened = await _reopen(tmp_path)
+    try:
+        assert reopened._pending_team_rederivation is not None
+        real = reopened._transcript.append_message
+        calls = {"n": 0}
+
+        async def flaky(message: Any, **kwargs: Any) -> Any:
+            if getattr(message, "custom_type", None) == "team_rederivation_notice":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("disk full")
+            return await real(message, **kwargs)
+
+        monkeypatch.setattr(reopened._transcript, "append_message", flaky)
+        await reopened._journal_team_rederivation()
+        assert reopened._pending_team_rederivation is not None  # still armed
+        assert _notices(directory) == []
+        await reopened._journal_team_rederivation()
+        assert reopened._pending_team_rederivation is None
+        await reopened._journal_team_rederivation()  # no-op now
+    finally:
+        await reopened.dispose()
+    assert calls["n"] == 2
+    assert len(_notices(directory)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_notice_lost_before_any_write_is_recovered_from_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-4: the host exited after the binding was re-recorded but before any
+    caller wrote the notice. The next open matches exactly (nothing re-derives)
+    yet re-arms the notice from ``team-rederivations.jsonl``, once."""
+    from local_operator.session.session import Session
+
+    _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    directory = tmp_path / "sessions" / SID
+
+    async def lost(self: Any) -> None:
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "_journal_team_rederivation", lost)
+        first = await _reopen(tmp_path)
+        try:
+            await first.async_init()
+        finally:
+            await first.dispose()
+    assert len(_journal(directory)) == 1 and _notices(directory) == []
+
+    for _ in range(2):
+        again = await _reopen(tmp_path)
+        try:
+            assert again.active_team_name == TEAM
+            assert again._pending_team_rederivation is None  # exact match: nothing re-derived
+            await again.async_init()
+        finally:
+            await again.dispose()
+    assert len(_journal(directory)) == 1
+    (notice,) = _notices(directory)
+    assert notice.startswith(f"Team '{TEAM}' now uses its current local definition"), notice
