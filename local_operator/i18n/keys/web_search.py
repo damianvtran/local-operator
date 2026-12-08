@@ -9,12 +9,24 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def keenable_cancel_button() -> Msg:
+    return Msg("web_search.keenable.cancel_button", {})
+
+
+def keenable_change_cancelled() -> Msg:
+    return Msg("web_search.keenable.change_cancelled", {})
+
+
+def keenable_confirm_button() -> Msg:
+    return Msg("web_search.keenable.confirm_button", {})
+
+
+def keenable_confirm_title() -> Msg:
+    return Msg("web_search.keenable.confirm_title", {})
+
+
 def keenable_detail() -> Msg:
     return Msg("web_search.keenable.detail", {})
-
-
-def keenable_how_to() -> Msg:
-    return Msg("web_search.keenable.how_to", {})
 
 
 def keenable_meaning_opt_in() -> Msg:

@@ -2588,3 +2588,28 @@ def test_keenable_will_become_active_only_on_the_first_activation() -> None:
     assert not keenable_will_become_active(
         was_listed=True, was_excluded=False, listed=True, excluded=True
     )
+
+
+def test_keenable_unlisted_copy_is_whole_catalogue_sentences() -> None:
+    """Round 3, item 4: the catalogue owns the punctuation and word order, so no
+    caller joins `refusal_unlisted` to a how-to or appends `.` / `; applies now`."""
+    from local_operator.web_search.providers import (
+        KEENABLE_NOT_LISTED_LINE,
+        provider_landing_is_complete,
+        provider_landing_line,
+        provider_refusal,
+        provider_statuses,
+    )
+
+    settings = WebSearchSettings(providers=["duckduckgo"])
+    refusal = provider_refusal("keenable", settings, None, locale="en")
+    assert refusal == (
+        "'keenable' is opt-in only and is not in your search order. "
+        "To use it, name it in `search order <providers...> keenable`."
+    )
+    assert KEENABLE_NOT_LISTED_LINE.endswith("`search order <providers...> keenable`.")
+    statuses = {row.id: row for row in provider_statuses(settings, None)}
+    keenable = statuses["keenable"]
+    assert provider_landing_is_complete("keenable", keenable)
+    assert provider_landing_line("keenable", keenable) == KEENABLE_NOT_LISTED_LINE
+    assert not provider_landing_is_complete("duckduckgo", statuses["duckduckgo"])

@@ -329,7 +329,8 @@ def test_keenable_order_discloses_before_saving_and_activates(
     notice = KEENABLE_SELECTION_NOTICE
     assert "logs it and the returned results" in notice
     assert "https://docs.keenable.ai/data-privacy.md" in notice
-    assert "keyless leg is always on that policy" in notice
+    assert "Searches made without a key are always on that policy" in notice
+    assert "To turn Keenable off again, run `local-operator search disable keenable`" in notice
     assert "secrets or personal data" in notice
     assert "billed" in notice
 
