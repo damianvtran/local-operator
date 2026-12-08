@@ -5683,14 +5683,17 @@ async def _history_files(
         FILE_READ_MAX_BYTES_PER_FILE,
         FILE_READ_MAX_BYTES_TOTAL,
         FILE_READ_MAX_FILES,
+        FILES_MAX,
         FileRejected,
         context_caption,
         fetch_plan,
         files_admission_hash,
         model_file_text,
         parse_file_descriptors,
+        release_file_summary,
         withheld_marker,
     )
+    from .store import Store, StoreRefused
 
     if not isinstance(page, dict) or not isinstance(page.get("messages"), list):
         return []
@@ -5704,7 +5707,7 @@ async def _history_files(
             continue
         descriptors = parse_file_descriptors(message.get("files"))
         count = message.get("file_count")
-        count = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        count = count if type(count) is int and 0 < count <= FILES_MAX else 0
         if descriptors is None:
             # A malformed descriptor set (or an id the transport would refuse): the
             # message still reads, the files are stated as unreadable. Never a raise —
@@ -5724,30 +5727,50 @@ async def _history_files(
             continue
         if not descriptors:
             if count > 0:
-                # This history/thread projection supplies only a count, not the
-                # provenance of missing descriptors: capability off, a pending or
-                # refused screen, and a missing file-set grant look alike here.
-                # State availability, never invent a screening verdict or infer
-                # BODY admission (reported separately by body_state). A count
-                # grants no authority to fetch; keep this branch metadata-only.
+                # A count alone grants nothing. Only the same receiving
+                # endpoint's already readable row can show its local outcome.
                 body_state = message.get("body_state")
-                if isinstance(message.get("body"), str):
+                body = message.get("body")
+                reason = None
+                recorded = None
+                if isinstance(body, str):
                     state = "body_readable_files_unavailable"
+                    reason = "no_grant"
+                    owner = getattr(runtime, "owner", None)
+                    config_dir = getattr(runtime, "config_dir", None)
+                    if (
+                        owner is not None
+                        and getattr(owner, "endpoint_id", None) == endpoint_id
+                        and getattr(owner, "tenant_id", None) == runtime.tenant_id
+                        and config_dir is not None
+                        and _CONVERSATION_MESSAGE_ID.fullmatch(message["id"])
+                    ):
+                        try:
+                            recorded = Store(config_dir).file_withholding_readonly(
+                                owner,
+                                channel_id,
+                                message["id"],
+                                history_count=count,
+                                body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                            )
+                        except (StoreRefused, OSError, UnicodeEncodeError):
+                            recorded = None
+                        if recorded is not None and recorded[0] == count:
+                            reason = recorded[1]
                 elif isinstance(body_state, dict) and body_state.get("state") == "rejected":
                     state = "body_rejected"
                 elif isinstance(body_state, dict) and body_state.get("delay") == "transient":
                     state = "pending"
                 else:
                     state = "unknown"
-                states[id(message)] = {"state": state}
-                blocks.append(
-                    _file_provenance(
-                        channel_id,
-                        message,
-                        [f"[{count} file(s) withheld: unavailable for agent context]"],
-                        [],
-                    )
-                )
+                states[id(message)] = {"state": state, **({"reason": reason} if reason else {})}
+                if recorded is not None and reason is not None:
+                    caption = release_file_summary(count, reason)
+                elif isinstance(body, str):
+                    caption = f"[{count} file(s): no file grant is visible in this read]"
+                else:
+                    caption = f"[{count} file(s) withheld: unavailable for agent context]"
+                blocks.append(_file_provenance(channel_id, message, [caption], []))
             continue
         served = message.get("files_hash")
         if isinstance(served, str) and served:
@@ -5810,11 +5833,17 @@ async def _history_files(
                 if failure.code == FILE_PROJECTION_BLOCKED:
                     blocked = True
                     break
+                if failure.code == "file_projection_too_large":
+                    unread.append((descriptor, "budget_bytes"))
+                    continue
                 # Bytes that do not hash to the descriptor are a tamper signal, not a
                 # size limit; saying "over the budget" here would be a false cause.
                 unread.append((descriptor, "unverified"))
                 continue
-            budget -= item.shown_bytes
+            if item.budget_bytes > budget:
+                unread.append((descriptor, "budget_bytes"))
+                continue
+            budget -= item.budget_bytes
             remaining -= 1
             texts.append(item)
         if blocked:

@@ -34,6 +34,7 @@ import hashlib
 import inspect
 import json
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
@@ -950,6 +951,13 @@ def _running_loop() -> bool:
         return False
 
 
+# Host-only producer authority for the detached release-file dispatch. The
+# task context follows provider setup/retries; no callback rides the envelope.
+_file_producer_guard: ContextVar[Callable[[], None] | None] = ContextVar(
+    "bridge_file_producer_guard", default=None
+)
+
+
 class _ChargingAsyncTransport:
     """An httpx transport proxy that charges EVERY physical send.
 
@@ -973,6 +981,9 @@ class _ChargingAsyncTransport:
         self.owner_token = owner_token
 
     async def handle_async_request(self, request: Any) -> Any:
+        guard = _file_producer_guard.get()
+        if guard is not None:
+            guard()
         self._charge()
         return await self._inner.handle_async_request(request)
 

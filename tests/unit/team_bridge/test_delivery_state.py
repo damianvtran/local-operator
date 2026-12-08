@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -484,7 +485,10 @@ def _rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **wire: Any):
     published: list[dict[str, Any]] = []
     admit_kwargs: list[dict[str, Any]] = []
 
-    async def put_delivery_state(self: FakeWire, cid: str, mid: str, **kwargs: Any):
+    async def put_delivery_state(
+        self: FakeWire, cid: str, mid: str, *, pre_http_guard: Callable[[], None], **kwargs: Any
+    ):
+        pre_http_guard()  # host-only, exactly as the real client dispatches the PUT
         published.append({"conversation_id": cid, "message_id": mid, **kwargs})
         if wire.get("put_raises"):
             raise wire["put_raises"]

@@ -52,6 +52,7 @@ import re
 import secrets
 import unicodedata
 import weakref as _weakref
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,7 @@ from local_operator.team_bridge.client import (
     SCREENING_VERSION_V4,
     SCREENING_VERSION_V7,
     SCREENING_VERSION_V8,
+    screening_file_grant_template_hashes,
     screening_template_sha256,
 )
 from local_operator.team_bridge.privacy_pass import (
@@ -377,6 +379,9 @@ class ScreenResult:
     #: cache hit, which rendered nothing.
     rendered_version: str | None = None
     rendered_template_sha256: str | None = None
+    # Fresh signed release only. A consumed receipt never buys a re-draw.
+    release_file_screen: bool = False
+    file_screen_reason: str | None = None
 
     @property
     def screener_preferred(self) -> bool:
@@ -497,6 +502,14 @@ class ScreeningFiles:
         """The rendered ``{{files}}`` slot text, for the single dispatch."""
 
         return self._private_listing  # type: ignore[attr-defined]
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifiedReleaseFileSet:
+    """A connector-verified descriptor commitment, never accepted from wire JSON."""
+
+    files_hash: str
+    producer_guard: Callable[[], None] = field(repr=False, compare=False)
 
 
 def screening_files(files_hash: str, listing: str) -> ScreeningFiles:
@@ -2030,7 +2043,7 @@ class _Prepared:
     #: Round 2, S-8: the person pressed Deliver on an UNSCREENED review item and
     #: screening is reachable again, so this pass screens it once first; its
     #: outcome is settled by :func:`_settle_rescreen`, not by the review exit.
-    rescreen_release: bool = False
+    rescreen_release: Envelope | None = None
 
 
 #: Set (per synchronous prepare) by :func:`_consume_owner_release` when a Deliver
@@ -2069,9 +2082,9 @@ def _screen_prepare(
         _RESCREEN_PENDING.reset(token)
     if pending is None:
         return out
-    if isinstance(out, _Prepared):
-        return dataclasses.replace(out, rescreen_release=True)
     envelope, snapshot, epoch = pending
+    if isinstance(out, _Prepared):
+        return dataclasses.replace(out, rescreen_release=envelope)
     return _settle_rescreen(Store(config_dir), owner, envelope, snapshot, epoch, out)
 
 
@@ -2082,7 +2095,7 @@ def _finish_pass(
 
     if prepared.rescreen_release:
         return _settle_rescreen(
-            store, owner, prepared.envelope, prepared.snapshot, prepared.epoch, result
+            store, owner, prepared.rescreen_release, prepared.snapshot, prepared.epoch, result
         )
     return _aged_review_hold(store, owner, prepared, result)
 
@@ -2354,7 +2367,24 @@ def _screen_prepare_steps(
     #     in place for the next identical body (DESIGN §5), and the release's
     #     own receipt carries a template no cache lookup asks for. Inert unless
     #     a release row exists, so with the setting off nothing here runs.
-    released = _consume_owner_release(store, owner, envelope, snapshot, epoch)
+    alternate = None
+    binding = item.get("verified_release_file_set")
+    if (
+        not batch
+        and isinstance(binding, VerifiedReleaseFileSet)
+        and _SHA256_HEX.fullmatch(binding.files_hash)
+    ):
+        # Reconstruct only the other canonical spelling of THIS validated
+        # envelope. Verify it against the original signed tuple; this marker
+        # is never a file preview, screened input or basis for a file grant.
+        candidate = dict(item)
+        if envelope.files_hash == binding.files_hash:
+            candidate.pop("files", None)
+        elif envelope.files_hash is None:
+            candidate["files"] = screening_files(binding.files_hash, "commitment only")
+        if candidate.get("files") is not item.get("files"):
+            alternate, _ = validate_envelope(owner, candidate)
+    released = _consume_owner_release(store, owner, envelope, snapshot, epoch, alternate=alternate)
     if released is not None:
         return released
     # S-8: a Deliver on an unscreened item screens once first, so its review
@@ -2634,7 +2664,19 @@ def _screen_prepare_steps(
     # authority supplies one (the ONE-capture snapshot does). No
     # caller-supplied strings certify here. Derived BEFORE the reservation
     # so the registered input proof pins the same value the job will carry.
-    _canonical_provider = getattr(snapshot, "provider", None) or ""
+    return _prepared_for_spend(
+        owner,
+        envelope,
+        snapshot,
+        epoch,
+        fingerprint,
+        _screening_provider(config_dir, snapshot),
+        _conversation_of(item),
+    )
+
+
+def _screening_provider(config_dir: Path, snapshot: PolicySnapshot) -> str:
+    _canonical_provider = snapshot.provider or ""
     if not _canonical_provider:
         from local_operator.team_bridge.model_boundary import (
             resolve_screening_selection,
@@ -2645,6 +2687,19 @@ def _screen_prepare_steps(
         _resolved = resolve_screening_selection(config_dir)
         _canonical_provider = _resolved.provider if _resolved is not None else ""
 
+    return _canonical_provider
+
+
+def _prepared_for_spend(
+    owner: OwnerSnapshot,
+    envelope: Envelope,
+    snapshot: PolicySnapshot,
+    epoch: int,
+    fingerprint: str,
+    _canonical_provider: str,
+    conversation_id: str,
+) -> _Prepared:
+    message_id = envelope.message_id
     # 8b. IMMUTABLE INPUT PROOF (R8/Q3): every canonical field of this
     #     dispatch is registered at reservation — owner namespace/generation,
     #     body/template/version, provider/model/approved map, envelope,
@@ -2693,7 +2748,7 @@ def _screen_prepare_steps(
         # envelope identity the charge uses, so the two surfaces cannot disagree
         # (round 1 S-3/M2: they keyed on two different rules for one message).
         sender_account_id=envelope.sender_account,
-        conversation_id=_conversation_of(item),
+        conversation_id=conversation_id,
     )
 
 
@@ -2731,6 +2786,20 @@ async def _screen_core(
         return ScreenResult("hold", hold_code=authority)
     prepared = _screen_prepare(owner, item, config_dir=config_dir, policy=policy, runner=runner)
     if isinstance(prepared, ScreenResult):
+        if prepared.release_file_screen and isinstance(
+            item.get("verified_release_file_set"), VerifiedReleaseFileSet
+        ):
+            return await _screen_release_files(
+                owner,
+                item,
+                prepared,
+                store=store,
+                policy=policy,
+                runner=runner,
+                turn=turn,
+                config_dir=config_dir,
+                authority=authority,
+            )
         return prepared
     tier = screening_allocation(item)
     result = await _screen_spend(
@@ -2748,6 +2817,172 @@ async def _screen_core(
     )
     # The pass's FINAL hold: the chain has already walked every hop.
     return _finish_pass(store, owner, prepared, result)
+
+
+async def _screen_release_files(
+    owner: OwnerSnapshot,
+    item: Mapping[str, Any],
+    released: ScreenResult,
+    *,
+    store: Store,
+    policy: ScreeningPolicy,
+    runner: ScreenRunner | None,
+    turn: str,
+    config_dir: Path,
+    authority: Any,
+) -> ScreenResult:
+    """An independent file decision, not a second message admission/receipt."""
+    import time
+
+    from local_operator.team_bridge.model_boundary import (
+        _file_producer_guard,
+        screening_failure_class,
+    )
+
+    def withheld(reason: str) -> ScreenResult:
+        return dataclasses.replace(released, file_screen_reason=reason)
+
+    files = item.get("files")
+    if not isinstance(files, ScreeningFiles):
+        return released  # connector already has the preflight refusal
+    binding = item.get("verified_release_file_set")
+    if not isinstance(binding, VerifiedReleaseFileSet) or files.files_hash != binding.files_hash:
+        return withheld("unverified")
+    snapshot = PolicySnapshot.capture(policy)
+    current = store.current_screening_policy(owner)
+    if current is None or not _policy_row_matches(current, snapshot):
+        return withheld("screen_unavailable")
+    provider = _screening_provider(config_dir, snapshot)
+    if runner is None or not snapshot.default_model or not provider:
+        return withheld("screen_unavailable")
+    breaker = store.screening_breaker_state(owner)
+    if breaker is not None and float(breaker.get("open_until", 0) or 0) > time.time():
+        return withheld("screen_unavailable")
+    # The upstream floor checks the combined body and files. Apply it locally
+    # before removing the body from the detached model input, so a split opaque
+    # payload cannot gain file authority via the owner's body-only decision.
+    original, _ = validate_envelope(owner, item)
+    if original is None:
+        return withheld("unverified")
+    if _envelope_opaque_payload(original):
+        return withheld("screen_refused")
+    # Render only the separate envelope and its actual files commitment. The
+    # signed receipt stays bound to the original envelope, not this file screen.
+    files_only = dict(item)
+    files_only.pop("attachments", None)
+    message = dict(files_only["message"])
+    # Both eligible file prompts already tell the screener to review files as
+    # data. No imperative belongs in the untrusted body slot.
+    data = "Attachment-only submission; no message body."
+    message["body"] = {"text": data}
+    message["body_hash"] = _body_sha256_bytes(data.encode("utf-8"))
+    files_only["message"] = message
+    envelope, _ = validate_envelope(owner, files_only)
+    if envelope is None:
+        return withheld("unverified")
+    version, rendered = _render_single(envelope, snapshot, None)
+    if (
+        rendered is None
+        or version not in (SCREENING_VERSION_V4, SCREENING_VERSION_FILES_V8)
+        or rendered.template_sha256 not in screening_file_grant_template_hashes()
+    ):
+        return withheld("screen_unavailable")
+    prepared = _prepared_for_spend(
+        owner,
+        envelope,
+        snapshot,
+        int(current["epoch"]),
+        f"release-files|{snapshot.admission_revision}|{envelope.envelope_digest}",
+        provider,
+        _conversation_of(item),
+    )
+    lost = {"flag": False}
+    try:
+        attempt_id, _ = _bind_single_job(
+            store, owner, prepared, runner, turn, screening_allocation(item)
+        )
+        if not store.renew_screen_turn(owner, turn=turn, now=time.time(), ttl=120.0):
+            return withheld("screen_unavailable")
+        if _prewire_privacy_hold(config_dir, store, authority) is not None:
+            return withheld("screen_unavailable")
+        # The scheduler may have awaited policy/status since the connector
+        # built this carrier. Check the same live producer at model dispatch.
+        binding.producer_guard()
+        token = _file_producer_guard.set(binding.producer_guard)
+        try:
+            reply, actual_model = await _dispatch_single(
+                store,
+                owner,
+                runner,
+                rendered,
+                snapshot,
+                turn,
+                lost,
+            )
+        finally:
+            _file_producer_guard.reset(token)
+    except asyncio.CancelledError:
+        if lost["flag"]:
+            return withheld("screen_unavailable")
+        raise
+    except StoreRefused as failure:
+        binding.producer_guard()
+        reason = (
+            "screen_budget"
+            if _budget_hold_code(failure.code) == "budget_exhausted"
+            else "screen_unavailable"
+        )
+        return withheld(reason)
+    except Exception as failure:  # noqa: BLE001 — keep only closed outcomes, never provider prose
+        if _is_sender_budget_refusal(failure):
+            return withheld("screen_budget")
+        if getattr(failure, "answered_hold_code", None) in HOLD_CODES:
+            return withheld("screen_refused")
+        if isinstance(failure, TimeoutError) or screening_failure_class(failure) == "timeout":
+            return withheld("screen_timeout")
+        return withheld("screen_unavailable")
+    binding.producer_guard()
+    live = store.current_screening_policy(owner)
+    if (
+        not store.screen_turn_matches(owner, turn=turn, now=time.time())
+        or not snapshot.matches_live(policy)
+        or live is None
+        or not _policy_row_matches(live, snapshot)
+        or int(live["epoch"]) != prepared.epoch
+        or isinstance(_entry_authority(config_dir, store, policy), str)
+        or actual_model is None
+        or not snapshot.accepts_serving_identity(actual_model)
+    ):
+        return withheld("screen_unavailable")
+    parsed = parse_verdict(reply)
+    if parsed is None or parsed[0] != "deliver":
+        return withheld("screen_refused")
+    # Reuse the normal privacy conjunction for attachment input. When enabled,
+    # the secondary is text-only and does not get to bless unseen files: the
+    # normal decision rejects that route before any secondary dispatch.
+    decision = await _decide(
+        store,
+        owner,
+        prepared,
+        config_dir=config_dir,
+        authority=authority,
+        attempt_id=attempt_id,
+        parsed=parsed,
+        actual_model=actual_model,
+        runner=runner,
+        factory=None,
+        turn=turn,
+        channel="single",
+    )
+    binding.producer_guard()
+    if not decision.proceed or isinstance(_entry_authority(config_dir, store, policy), str):
+        return withheld("screen_unavailable")
+    return dataclasses.replace(
+        released,
+        files_hash=files.files_hash,
+        rendered_version=version,
+        rendered_template_sha256=rendered.template_sha256,
+    )
 
 
 def _item_message_id(item: Mapping[str, Any]) -> str:
@@ -2969,68 +3204,31 @@ def _budget_hold_code(code: str) -> str:
     return "budget_exhausted" if code.endswith("_exhausted") else code
 
 
-async def _screen_spend(
-    owner: OwnerSnapshot,
-    prepared: "_Prepared",
-    *,
+def _bind_single_job(
     store: Store,
-    policy: ScreeningPolicy,
+    owner: OwnerSnapshot,
+    prepared: _Prepared,
     runner: ScreenRunner | None,
-    nonce: str | None,
     turn: str,
     tier: int,
-    config_dir: Path | None = None,
-    authority: Any = None,
-    privacy_runner_factory: Any = None,
-) -> ScreenResult:
-    """Steps 9-14 for ONE message: reserve, mint, render, dispatch, commit."""
-
+) -> tuple[str, str]:
     envelope, snapshot, epoch = prepared.envelope, prepared.snapshot, prepared.epoch
     fingerprint, input_proof = prepared.fingerprint, prepared.input_proof
     _canonical_provider = prepared.provider
     message_id = envelope.message_id
-    import time as _time
-
-    # 8c. A8 ROOT REPLAY (memo §3): a message whose non-preferred privacy
-    #     decision already exists under this exact binding never buys another
-    #     model draw — neither stage. Its settled hold is re-served; an
-    #     unsettled or committed-but-unreceipted decision holds rather than
-    #     restarting the first screen (possible underdelivery is preferred to
-    #     duplicate spend or verdict shopping).
-    replay = _privacy_replay_hold(store, owner, prepared, authority)
-    if replay is not None:
-        _persist_hold(store, owner, message_id, replay)
-        return ScreenResult("hold", hold_code=replay)
-
-    # 9. Durable LOGICAL reservation BEFORE inference I/O. Exhaustion/busy/
-    #    schema failures are typed holds; never a reset.
-    try:
-        attempt_id = store.reserve_screening_attempt(
-            owner,
-            message_id=message_id,
-            fingerprint=fingerprint,
-            input_proof=input_proof,
-            tier=tier,
-            # The VERIFIED identity of the envelope this screen validated, never
-            # the item's allocation hint: that hint was a client-stamped claim
-            # nothing re-derived, so charging it let a caller spend against a
-            # sender that was never the dispatch.
-            sender_account_id=envelope.sender_account,
-            sender_kind=envelope.sender_kind,
-        )
-    except StoreRefused as failure:
-        code = _HOLD_FOR_SCHEMA.get(failure.code)
-        retry_at: float | None = None
-        if code is None:
-            code = _budget_hold_code(failure.code)
-            if code != "budget_exhausted":
-                code = "retry_later"
-            else:
-                # A DURABLE retry at the instant the pool refills, never a poll.
-                retry_at = store.screening_budget_refill_at(owner, tier=tier)
-        _persist_hold(store, owner, message_id, code, retry_at)
-        return ScreenResult("hold", hold_code=code, retry_at=retry_at)
-
+    attempt_id = store.reserve_screening_attempt(
+        owner,
+        message_id=message_id,
+        fingerprint=fingerprint,
+        input_proof=input_proof,
+        tier=tier,
+        # The VERIFIED identity of the envelope this screen validated, never
+        # the item's allocation hint: that hint was a client-stamped claim
+        # nothing re-derived, so charging it let a caller spend against a
+        # sender that was never the dispatch.
+        sender_account_id=envelope.sender_account,
+        sender_kind=envelope.sender_kind,
+    )
     # 9b. MINT the immutable AdmissionJob (R5): the logical row is bound to
     #     its canonical digest, the runner binds it, and the native dispatch
     #     reservation re-validates owner/policy/attempt/turn before EVERY
@@ -3065,13 +3263,7 @@ async def _screen_spend(
         sender_kind=envelope.sender_kind,
     )
     fingerprint = job.digest
-    try:
-        store.bind_attempt_fingerprint(
-            owner, attempt_id=attempt_id, fingerprint=fingerprint, job=job
-        )
-    except StoreRefused:
-        _persist_hold(store, owner, message_id, "retry_later")
-        return ScreenResult("hold", hold_code="retry_later")
+    store.bind_attempt_fingerprint(owner, attempt_id=attempt_id, fingerprint=fingerprint, job=job)
     bind = getattr(runner, "bind_job", None)
     if callable(bind):
         bind(job)
@@ -3080,6 +3272,12 @@ async def _screen_spend(
     if runner is not None and hasattr(runner, "reply_usable"):
         setattr(runner, "reply_usable", _reply_parses)
 
+    return attempt_id, fingerprint
+
+
+def _render_single(
+    envelope: Envelope, snapshot: PolicySnapshot, nonce: str | None
+) -> tuple[str, RenderedPrompt | None]:
     # 10. Fresh nonce render. A polluted token or a changed delimiter
     #     contract refuses; regeneration is bounded (H3 hostile-input control).
     images = envelope.private_images()
@@ -3117,6 +3315,94 @@ async def _screen_spend(
             if nonce is not None:
                 break
             continue
+    return text_version, rendered
+
+
+async def _dispatch_single(
+    store: Store,
+    owner: OwnerSnapshot,
+    runner: ScreenRunner | None,
+    rendered: RenderedPrompt,
+    snapshot: PolicySnapshot,
+    turn: str,
+    lost: dict[str, bool],
+    *,
+    images: ScreeningAttachments | None = None,
+) -> Any:
+    outcome = _invoke_runner(
+        runner,
+        rendered.private_text(),
+        snapshot.default_model or "",
+        images=(
+            [image.private_payload() for image in images.images] if images is not None else None
+        ),
+    )
+    if inspect.isawaitable(outcome):
+        dispatch = asyncio.ensure_future(_maybe_await(outcome))
+        keepalive = asyncio.ensure_future(_keep_turn_alive(store, owner, turn, dispatch, lost))
+        try:
+            reply, actual_model = await dispatch
+        finally:
+            keepalive.cancel()
+            try:
+                await keepalive
+            except BaseException:  # noqa: BLE001 — the keeper is already done
+                pass
+    else:
+        reply, actual_model = outcome
+    return reply, actual_model
+
+
+async def _screen_spend(
+    owner: OwnerSnapshot,
+    prepared: "_Prepared",
+    *,
+    store: Store,
+    policy: ScreeningPolicy,
+    runner: ScreenRunner | None,
+    nonce: str | None,
+    turn: str,
+    tier: int,
+    config_dir: Path | None = None,
+    authority: Any = None,
+    privacy_runner_factory: Any = None,
+) -> ScreenResult:
+    """Steps 9-14 for ONE message: reserve, mint, render, dispatch, commit."""
+
+    envelope, snapshot, epoch = prepared.envelope, prepared.snapshot, prepared.epoch
+    message_id = envelope.message_id
+    import time as _time
+
+    # 8c. A8 ROOT REPLAY (memo §3): a message whose non-preferred privacy
+    #     decision already exists under this exact binding never buys another
+    #     model draw — neither stage. Its settled hold is re-served; an
+    #     unsettled or committed-but-unreceipted decision holds rather than
+    #     restarting the first screen (possible underdelivery is preferred to
+    #     duplicate spend or verdict shopping).
+    replay = _privacy_replay_hold(store, owner, prepared, authority)
+    if replay is not None:
+        _persist_hold(store, owner, message_id, replay)
+        return ScreenResult("hold", hold_code=replay)
+
+    # 9. Durable LOGICAL reservation BEFORE inference I/O. Exhaustion/busy/
+    #    schema failures are typed holds; never a reset.
+    try:
+        attempt_id, fingerprint = _bind_single_job(store, owner, prepared, runner, turn, tier)
+    except StoreRefused as failure:
+        code = _HOLD_FOR_SCHEMA.get(failure.code)
+        retry_at: float | None = None
+        if code is None:
+            code = _budget_hold_code(failure.code)
+            if code != "budget_exhausted":
+                code = "retry_later"
+            else:
+                # A DURABLE retry at the instant the pool refills, never a poll.
+                retry_at = store.screening_budget_refill_at(owner, tier=tier)
+        _persist_hold(store, owner, message_id, code, retry_at)
+        return ScreenResult("hold", hold_code=code, retry_at=retry_at)
+
+    images = envelope.private_images()
+    text_version, rendered = _render_single(envelope, snapshot, nonce)
     if rendered is None:
         _commit_hold(store, owner, message_id, attempt_id, fingerprint, epoch, "template_mismatch")
         return ScreenResult("hold", hold_code="template_mismatch")
@@ -3144,27 +3430,16 @@ async def _screen_spend(
     #     running under a lease a successor now holds (fencing, not luck).
     lost = {"flag": False}
     try:
-        outcome = _invoke_runner(
+        reply, actual_model = await _dispatch_single(
+            store,
+            owner,
             runner,
-            rendered.private_text(),
-            snapshot.default_model or "",
-            images=(
-                [image.private_payload() for image in images.images] if images is not None else None
-            ),
+            rendered,
+            snapshot,
+            turn,
+            lost,
+            images=images,
         )
-        if inspect.isawaitable(outcome):
-            dispatch = asyncio.ensure_future(_maybe_await(outcome))
-            keepalive = asyncio.ensure_future(_keep_turn_alive(store, owner, turn, dispatch, lost))
-            try:
-                reply, actual_model = await dispatch
-            finally:
-                keepalive.cancel()
-                try:
-                    await keepalive
-                except BaseException:  # noqa: BLE001 — the keeper is already done
-                    pass
-        else:
-            reply, actual_model = outcome
     except asyncio.CancelledError:
         if lost["flag"]:
             # The lease moved mid-dispatch: typed hold, never a receipt, and
@@ -4330,6 +4605,7 @@ def _consume_owner_release(
     epoch: int,
     *,
     rescreened: bool = False,
+    alternate: Envelope | None = None,
 ) -> ScreenResult | None:
     """A signed owner release for this message as a :class:`ScreenResult`, or ``None``.
 
@@ -4372,6 +4648,13 @@ def _consume_owner_release(
             hr.log_release("unverified")
             outcome(owner, envelope.message_id, "refused:release_unverified", now=now)
         return None
+    if (
+        deliver
+        and alternate is not None
+        and release["body_sha256"] == envelope.body_sha256 == alternate.body_sha256
+        and release["envelope_digest"] == alternate.envelope_digest
+    ):
+        envelope = alternate
     replay = _replay_consumed_release(store, owner, envelope, release)
     if replay is not None:
         return replay
@@ -4610,6 +4893,7 @@ def _commit_release_receipt(
         # Text only (DESIGN §3.2 step 8): no screener saw the images under a
         # release, so none is ever admitted on one.
         attachments_hash=None,
+        release_file_screen=deliver,
     )
 
 

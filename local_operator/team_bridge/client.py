@@ -1163,6 +1163,20 @@ def screening_template_files_v8_usable() -> bool:
     return SCREENING_TEMPLATE_FILES_V8_SHA256 == SCREENING_TEMPLATE_FILES_V8_PIN
 
 
+def screening_file_grant_template_hashes() -> frozenset[str]:
+    """The usable file pins shared by the renderer's consumers and admit replay."""
+    return frozenset(
+        (
+            *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
+            *(
+                (SCREENING_TEMPLATE_FILES_V8_SHA256,)
+                if screening_template_files_v8_usable()
+                else ()
+            ),
+        )
+    )
+
+
 #: Upper bound on entries inspected in ``screening_*_versions`` offer lists.
 _MAX_ADDRESSED_OFFER_ENTRIES = 4
 
@@ -3116,6 +3130,7 @@ class TeamBridgeClient:
         expected_account_id: str | None = None,
         empty_result: bool = False,
         refresh_on_401: bool = True,
+        observe_first_attempt_only: bool = False,
         content: bytes | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         roster_binding: RosterReadBinding | None = None,
@@ -3141,6 +3156,7 @@ class TeamBridgeClient:
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
             refresh_on_401=refresh_on_401,
+            observe_first_attempt_only=observe_first_attempt_only,
             roster_binding=roster_binding,
         )
         if response.status_code >= 400:
@@ -3232,6 +3248,7 @@ class TeamBridgeClient:
         oversize_code: str = "attachment_too_large",
         oversize_sentence: str = _OVERSIZE_ATTACHMENT_SENTENCE,
         refresh_on_401: bool = True,
+        observe_first_attempt_only: bool = False,
         roster_binding: RosterReadBinding | None = None,
     ) -> httpx.Response:
         """Resolve, send, refresh-once-on-401: the response, refusals UNMAPPED.
@@ -3281,6 +3298,8 @@ class TeamBridgeClient:
         # An admission-bound display read must observe the first refusal;
         # refreshing would erase that authority signal and replay the GET.
         if response.status_code == 401 and refresh_on_401:
+            if pre_http_guard is not None:
+                pre_http_guard()
             # A 401 says nothing about local consent or the identity now on
             # disk. The strict path rechecks both *before* forced freshness.
             refreshed = (
@@ -3288,6 +3307,10 @@ class TeamBridgeClient:
                 if roster_binding is not None
                 else await self._refreshed_access(pinned)
             )
+            if observe_first_attempt_only and isinstance(body, dict):
+                # Signed admit owns this dict. The outer 400 handlers must see
+                # the key absent too: they must not retry or latch on a block-free 400.
+                body.pop(_observation.WIRE_KEY, None)
             try:
                 response = await self._dispatch(
                     method,
@@ -5128,6 +5151,7 @@ class TeamBridgeClient:
         after_seq: int | None = None,
         endpoint_id: str | None = None,
         access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """One history page. For an agent member, bodies appear only after admit."""
 
@@ -5147,6 +5171,7 @@ class TeamBridgeClient:
             f"/messaging/conversations/{conversation_id}/messages",
             params=params or None,
             access=access,
+            pre_http_guard=pre_http_guard,
         )
 
     async def conversation_send(
@@ -5258,6 +5283,7 @@ class TeamBridgeClient:
         endpoint_id: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """A bounded thread window; replies within each page stay chronological.
 
@@ -5293,6 +5319,7 @@ class TeamBridgeClient:
             params=params or None,
             access=access,
             expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
 
     # -- chief-of-staff read grant ---------------------------------------------
@@ -5649,7 +5676,9 @@ class TeamBridgeClient:
         refusal_class: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
         screening_observation: ScreeningObservation | None = None,
+        observe_first_attempt_only: bool = False,
     ) -> dict[str, Any]:
         """Record the screening verdict. ``reject`` is terminal.
 
@@ -5705,16 +5734,7 @@ class TeamBridgeClient:
         )
         # S-11: file grants bind under v4 or files-v8; image grants bind under
         # v3, v4, images-v8, or files-v8 (each gated by its pin usability check).
-        file_grant_hashes = frozenset(
-            (
-                *(
-                    (SCREENING_TEMPLATE_FILES_V8_SHA256,)
-                    if screening_template_files_v8_usable()
-                    else ()
-                ),
-                *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
-            )
-        )
+        file_grant_hashes = screening_file_grant_template_hashes()
         image_grant_hashes = frozenset(
             (
                 *file_grant_hashes,
@@ -5780,6 +5800,7 @@ class TeamBridgeClient:
                     body={**body, "refusal_class": refusal_class},
                     access=access,
                     expected_account_id=expected_account_id,
+                    pre_http_guard=pre_http_guard,
                 )
             except BridgeRefusal as refusal:
                 # Only a 400 can mean "this hub predates the field"; anything
@@ -5798,6 +5819,8 @@ class TeamBridgeClient:
             body=body,
             access=access,
             expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+            observe_first_attempt_only=observe_first_attempt_only,
         )
 
     async def put_delivery_state(
@@ -5810,6 +5833,7 @@ class TeamBridgeClient:
         hold_class: str,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
         """Publish "held" for this endpoint's copy of one message (contract v1).
 
@@ -5847,6 +5871,7 @@ class TeamBridgeClient:
                 },
                 access=access,
                 expected_account_id=expected_account_id,
+                pre_http_guard=pre_http_guard,
             )
         except BridgeRefusal as refusal:
             if refusal.http_status in (400, 404, 405):
@@ -6625,6 +6650,7 @@ class TeamBridgeClient:
         purpose: Literal["screen", "context"] | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
         served_types: tuple[str, ...] | None = None,
         mode: Literal["image", "file"] = "image",
     ) -> tuple[bytes, str]:
@@ -6689,6 +6715,7 @@ class TeamBridgeClient:
             max_response_bytes=limit,
             expected_account_id=expected_account_id,
             accept=accept,
+            pre_http_guard=pre_http_guard,
         )
         if response.status_code >= 400:
             raise _refusal(response)
