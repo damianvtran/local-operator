@@ -19183,8 +19183,15 @@ class Session:
 
     def _has_active_scoped_request_budget(self) -> bool:
         """Whether this session currently has any active bounded request budget."""
-        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
-        return bool(stream_budgets or self._scoped_request_budgets)
+        local_budgets = getattr(self, "_scoped_request_budgets", None)
+        if isinstance(local_budgets, (list, tuple, set, frozenset)) and len(local_budgets) > 0:
+            return True
+        stream_fn = getattr(self, "_stream_fn", None)
+        stream_budgets = getattr(stream_fn, "_scoped_request_budgets", None)
+        return (
+            isinstance(stream_budgets, (list, tuple, set, frozenset))
+            and len(stream_budgets) > 0
+        )
 
     def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
         """Install an opt-in scoped request budget on this session's stream.
@@ -34629,7 +34636,7 @@ class Session:
             settings = self._compaction_settings or compaction_api.CompactionSettings()
             if (
                 not settings.enabled
-                or not self._economic_compaction_enabled
+                or not getattr(self, "_economic_compaction_enabled", True)
                 or self._parent_session_id
                 or self._has_active_scoped_request_budget()
                 or self._transcript is None

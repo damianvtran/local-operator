@@ -67,43 +67,58 @@ _RESTRAINT_SUBJECT_RE = re.compile(
 # Guard for volitional post-check closure statements ("I didn't change anything
 # further after that check", "I did not modify anything else") so confirming no
 # extra edits were made does not trigger a wasted follow-up audit round. Only
-# applies to volitional edit verbs — never to inability ("couldn't", "unable to")
-# or completion verbs ("didn't finish", "didn't fix").
+# applies to base-form volitional edit verbs after didn't/did not — never to
+# inability ("couldn't", "unable to"), completion verbs ("didn't finish",
+# "didn't fix"), or trailing unfinished/blocked cues ("yet", "due to", "because").
 _VOLITIONAL_CLOSURE_MATCH_RE = re.compile(
-    r"^(?:didn't|did\s+not|haven't|have\s+not)\s+(?:change|modify|update|adjust)$",
+    r"^(?:didn't|did\s+not)\s+(?:change|modify|update|adjust)$",
     re.IGNORECASE,
 )
 _VOLITIONAL_CLOSURE_SUFFIX_RE = re.compile(
     r"^\s+(?:anything|nothing)\s+(?:else|further|more)\b",
     re.IGNORECASE,
 )
+_VOLITIONAL_UNFINISHED_CUE_RE = re.compile(
+    r"^\s*(?:,\s*)?(?:yet\b|for\s+now\b|so\s+far\b|due\s+to\b|because\b|"
+    r"until\b|while\s+waiting\b|before\s+stopping\b|"
+    r"as\s+it\s+(?:failed|errored|timed\s+out|was\s+blocked)\b)",
+    re.IGNORECASE,
+)
 
 # Guards for resolved or removed mentions of "known/remaining/unresolved
 # issue/defect/..." (e.g. 'I replaced the "Known issue" notes', 'The "Known
-# issue" notes are also gone', 'All remaining issues were fixed'). Unquoted or
-# negated admissions ("didn't fix the known issue", "none of the remaining
-# issues were resolved") remain flagged.
+# issue" notes are also gone', 'All remaining issues have now been fixed').
+# Clause-level disqualifiers ensure negated, partial, or conditional clauses
+# ("have not yet fully fixed", "only some of the remaining issues were fixed",
+# "until the known issue is resolved") always stay flagged.
+_CLAUSE_BOUNDARY_RE = re.compile(r"[.!?;:\n]")
 _RESOLVED_ISSUE_PREFIX_RE = re.compile(
     r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed)\s+"
-    r"(?:(?:all|every|any|the|those|these)\s+){0,2}[\"'`]?$",
+    r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these)\s+){0,2}[\"'`]?$",
     re.IGNORECASE,
 )
-_RESOLVED_NEGATION_BEFORE_VERB_RE = re.compile(
-    r"\b(?:not|never|didn't|haven't|hasn't|couldn't|can't|cannot|won't|"
-    r"unable\s+to|failed\s+to|still\s+to|yet\s+to|need(?:s|ed)?\s+to|must|should)\s+"
-    r"(?:(?:yet|still|fully|completely|also)\s+)?$",
+_RESOLVED_PREFIX_DISQUALIFIER_RE = re.compile(
+    r"\b(?:not|never|no|none|nothing|nobody|no\s+one|neither|nor|"
+    r"didn't|doesn't|don't|haven't|hasn't|hadn't|couldn't|can't|cannot|won't|"
+    r"wasn't|weren't|isn't|aren't|unable\s+to|failed\s+to|still\s+to|yet\s+to|"
+    r"need(?:s|ed)?\s+to|must|should|only|partially|partly|barely|hardly|merely|"
+    r"if|whether|until|unless)\b",
     re.IGNORECASE,
 )
 _RESOLVED_ISSUE_SUFFIX_RE = re.compile(
     r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
     r"warnings?|items?|headings?|columns?|cells?|banners?|text|strings?))?"
-    r"\s+(?:(?:is|are|was|were)\s+|(?:has|have)\s+been\s+)"
+    r"\s+(?:(?:is|are|was|were)\s+|"
+    r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
     r"(?:(?:now|also|all|already|fully|completely)\s+)*"
     r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed)\b",
     re.IGNORECASE,
 )
-_RESOLVED_SUFFIX_NEGATED_SUBJECT_RE = re.compile(
-    r"\b(?:none\s+of|neither\s+of|not\s+all(?:\s+of)?)\s+(?:the\s+|those\s+|these\s+)?[\"'`]?$",
+_RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
+    r"\b(?:not|never|no|none|nothing|nobody|no\s+one|neither|nor|"
+    r"only|some|most|few|several|half|part|parts|partial|partially|partly|"
+    r"one\s+of|two\s+of|if|whether|until|unless|unclear|unsure|uncertain|"
+    r"maybe|perhaps|might|may|could|should|would|hopefully|assuming|once|when)\b",
     re.IGNORECASE,
 )
 
@@ -359,8 +374,8 @@ def detect_self_reported_caveats(text: str) -> list[str]:
     matches: list[tuple[int, int, str]] = []
     for pattern, guard_negated, guard_restraint in _CAVEAT_PATTERNS:
         for match in pattern.finditer(normalized):
-            prefix = normalized[max(0, match.start() - 48) : match.start()]
-            suffix = normalized[match.end() : min(len(normalized), match.end() + 72)]
+            prefix = normalized[max(0, match.start() - 96) : match.start()]
+            suffix = normalized[match.end() : min(len(normalized), match.end() + 96)]
             if guard_negated and _NEGATED_PREFIX_RE.search(prefix) is not None:
                 continue
             if guard_restraint and _RESTRAINT_SUBJECT_RE.search(prefix) is not None:
@@ -368,25 +383,32 @@ def detect_self_reported_caveats(text: str) -> list[str]:
             phrase = match.group(0).strip().lower()
             if not phrase:
                 continue
-            # Ignore volitional post-check closure ("didn't change anything further").
-            if (
-                _VOLITIONAL_CLOSURE_MATCH_RE.match(phrase) is not None
-                and _VOLITIONAL_CLOSURE_SUFFIX_RE.match(suffix) is not None
-            ):
-                continue
+            # Ignore volitional post-check closure ("didn't change anything further")
+            # unless followed by an unfinished or blocked cue ("yet", "due to ...").
+            if _VOLITIONAL_CLOSURE_MATCH_RE.match(phrase) is not None:
+                closure_match = _VOLITIONAL_CLOSURE_SUFFIX_RE.match(suffix)
+                if (
+                    closure_match is not None
+                    and _VOLITIONAL_UNFINISHED_CUE_RE.match(suffix[closure_match.end() :]) is None
+                ):
+                    continue
             # Ignore resolved/removed issue summaries ('replaced the "Known issue" notes',
-            # '"Known issue" notes are also gone') while preserving negated/live defects.
+            # '"Known issue" notes are also gone') while preserving negated, partial,
+            # conditional, or live defects in the same clause.
             if phrase.startswith(("remaining ", "unresolved ", "known ")):
-                resolved_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(prefix)
+                clause_prefix = _CLAUSE_BOUNDARY_RE.split(prefix)[-1]
+                resolved_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
                 if (
                     resolved_prefix is not None
-                    and _RESOLVED_NEGATION_BEFORE_VERB_RE.search(prefix[: resolved_prefix.start()])
+                    and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
+                        clause_prefix[: resolved_prefix.start()]
+                    )
                     is None
                 ):
                     continue
                 if (
                     _RESOLVED_ISSUE_SUFFIX_RE.match(suffix) is not None
-                    and _RESOLVED_SUFFIX_NEGATED_SUBJECT_RE.search(prefix) is None
+                    and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
                 ):
                     continue
             matches.append((match.start(), match.end(), phrase))

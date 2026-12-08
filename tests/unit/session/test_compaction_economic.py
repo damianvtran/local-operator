@@ -679,3 +679,13 @@ async def test_economic_compaction_skipped_when_disabled_or_scoped_budget_active
     found = [m for m in markers(dir_scoped) if m.payload.get("trigger") == "economic"]
     assert found
     await session_scoped.dispose()
+
+    # 3. MagicMock stream_fn or bare Session.__new__ doubles must never falsely
+    # appear to carry an active scoped budget or raise AttributeError.
+    from unittest.mock import MagicMock
+
+    bare = Session.__new__(Session)
+    bare._stream_fn = MagicMock()
+    assert bare._has_active_scoped_request_budget() is False
+    bare._stream_fn._scoped_request_budgets = [ScopedRequestBudget(5, scope="verifier-repair")]
+    assert bare._has_active_scoped_request_budget() is True
