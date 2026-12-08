@@ -1368,6 +1368,47 @@ def normalize_tool_text(
     return current
 
 
+_SNAPSHOT_TOOL_POSITIVE_WORDS: Final = frozenset(
+    {"snapshot", "tree", "dom", "a11y", "accessibility", "hierarchy"}
+)
+
+_SNAPSHOT_TOOL_EXCLUDED_WORDS: Final = frozenset(
+    {
+        "file",
+        "files",
+        "search",
+        "fetch",
+        "read",
+        "write",
+        "edit",
+        "diff",
+        "git",
+        "repo",
+        "directory",
+        "dir",
+        "folder",
+        "fs",
+        "sql",
+        "query",
+    }
+)
+
+
+def is_snapshot_tool(tool_name: str) -> bool:
+    """Whether an MCP tool's BARE name marks a UI/DOM/accessibility snapshot.
+
+    Uses the same whole-word tokenization as :func:`is_search_tool` on the bare
+    server tool name (never the ``mcp__<server>_<tool>`` label) so snapshot
+    line-diff elision applies to UI/DOM/a11y tree and snapshot tools while
+    never touching file reads, directory/git trees, web fetches, searches, or
+    database queries.
+    """
+    words = {word.lower() for word in _NAME_WORD.findall(tool_name)}
+    if not words or (words & _SNAPSHOT_TOOL_EXCLUDED_WORDS):
+        return False
+    return bool(words & _SNAPSHOT_TOOL_POSITIVE_WORDS)
+
+
 #: Minimum total lines required before repeated multi-line MCP snapshot text is
 #: eligible for line-diff elision against prior in-context snapshots.
 SNAPSHOT_DIFF_MIN_LINES = 20
@@ -1383,6 +1424,10 @@ SNAPSHOT_DIFF_MIN_OVERLAP_RATIO = 0.50
 #: the full text, avoiding noisy markers for negligible savings.
 SNAPSHOT_DIFF_MIN_SAVED_CHARS = 800
 
+#: Maximum number of removed lines surfaced verbatim on a pure-deletion update;
+#: larger pure deletions emit the full snapshot so removals are never hidden.
+SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS = 10
+
 _SNAPSHOT_EXCLUDED_PREFIXES: tuple[str, ...] = (
     "{",
     "[",
@@ -1390,25 +1435,43 @@ _SNAPSHOT_EXCLUDED_PREFIXES: tuple[str, ...] = (
     "<!doctype",
     "<html",
     "```",
-    "--- ",
+    "~~~",
+    "---",
     "diff --git",
+    "@@ ",
+    "url:",
 )
 
 
 def is_eligible_snapshot_text(text: str) -> bool:
     """Whether ``text`` is a large, non-JSON multi-line snapshot safe to line-diff.
 
-    Deliberately excludes JSON objects/arrays, XML/HTML documents, fenced code
-    blocks, and unified diffs so structural payloads are never corrupted.
+    Deliberately excludes JSON objects/arrays, XML/HTML markup, YAML documents
+    (``---``), fenced code blocks (`` ``` `` or ``~~~``, even embedded below a
+    header), unified diffs, and URL-rendered web pages so structured payloads
+    or source files are never corrupted.
     """
     if not text or len(text) < SNAPSHOT_DIFF_MIN_CHARS:
         return False
-    stripped_head = text.lstrip()[:16].lower()
+    stripped = text.lstrip()
+    stripped_head = stripped[:16].lower()
     if any(stripped_head.startswith(prefix) for prefix in _SNAPSHOT_EXCLUDED_PREFIXES):
+        return False
+    # Exclude XML/HTML tags (e.g. "<div", "<svg", "<root").
+    if (
+        stripped.startswith("<")
+        and len(stripped) > 1
+        and (stripped[1].isalpha() or stripped[1] in "?!")
+    ):
         return False
     lines = text.splitlines()
     if len(lines) < SNAPSHOT_DIFF_MIN_LINES:
         return False
+    # Exclude texts containing fenced code blocks or YAML document markers.
+    for line in lines:
+        s = line.lstrip()
+        if s.startswith(("```", "~~~")) or s.rstrip() == "---":
+            return False
     non_empty_body = sum(1 for line in lines[1:] if line.strip())
     return non_empty_body >= 10
 
@@ -1421,28 +1484,39 @@ def snapshot_header_and_body_lines(text: str) -> tuple[str, tuple[str, ...]]:
     return lines[0], tuple(line for line in lines[1:] if line.strip())
 
 
+def snapshot_exact_hash(text: str) -> str:
+    """Exact SHA-256 hex digest of an untruncated normalized snapshot string."""
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def elide_unchanged_snapshot_lines(
     text: str,
     *,
     previous_header: str | None,
     previous_lines: frozenset[str],
     last_snapshot_lines: frozenset[str] | None = None,
+    last_exact_hash: str | None = None,
     tool_name: str = "",
 ) -> tuple[str, bool]:
     """Collapse lines already shown in recent in-context snapshots of ``tool_name``.
 
-    Pure and deterministic given ``(text, previous_header, previous_lines)``.
-    Returns ``(output_text, changed)``:
+    Pure and deterministic given its inputs. Returns ``(output_text, changed)``:
 
-    * When ``previous_lines`` is empty or ``text`` is not an eligible multi-line
-      non-JSON snapshot, returns ``(text, False)``.
-    * When every non-empty body line already appeared in ``previous_lines`` and
-      the header matches ``previous_header``, emits a single compact receipt.
-    * When at least :data:`SNAPSHOT_DIFF_MIN_OVERLAP_RATIO` of non-empty body
-      lines match ``previous_lines`` and elision saves at least
-      :data:`SNAPSHOT_DIFF_MIN_SAVED_CHARS` characters, preserves the header line
-      and every new/changed line in order while collapsing runs of unchanged
-      lines into concise omission markers.
+    * Emits the single-line identical-snapshot receipt ONLY when
+      ``last_exact_hash`` matches ``snapshot_exact_hash(text)`` (byte-for-byte
+      identical to the immediately preceding untruncated snapshot — never on
+      deletions, reorders, or duplicate-count shifts).
+    * Pure reorders (same line set in different order) return ``(text, False)``
+      so order changes are never hidden.
+    * Pure deletions (zero added lines, some lines removed from
+      ``last_snapshot_lines``) surface the exact removed lines when at most
+      :data:`SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS` disappeared and savings reach
+      :data:`SNAPSHOT_DIFF_MIN_SAVED_CHARS`; otherwise return ``(text, False)``.
+    * Mixed updates with ``>= 50%`` overlap and ``>= 800`` chars saved keep the
+      header and every new/changed line in order, collapse runs of unchanged
+      lines, and note any removed-line count when lines disappeared.
     """
     if not previous_lines or not is_eligible_snapshot_text(text):
         return text, False
@@ -1452,17 +1526,10 @@ def elide_unchanged_snapshot_lines(
     non_empty = [line for line in body if line.strip()]
     if not non_empty:
         return text, False
-    matched = sum(1 for line in non_empty if line in previous_lines)
-    if matched / len(non_empty) < SNAPSHOT_DIFF_MIN_OVERLAP_RATIO:
-        return text, False
 
     label = f"{tool_name} " if tool_name else ""
-    exact_prev = last_snapshot_lines if last_snapshot_lines is not None else previous_lines
-    if (
-        previous_header is not None
-        and header == previous_header
-        and all(line in exact_prev for line in non_empty)
-    ):
+    # 1. Exact byte-for-byte match against immediately previous untruncated snapshot.
+    if last_exact_hash is not None and snapshot_exact_hash(text) == last_exact_hash:
         receipt = (
             f"[Unchanged snapshot: identical to previous {label}result in context "
             f"({len(non_empty)} lines omitted)]"
@@ -1471,7 +1538,54 @@ def elide_unchanged_snapshot_lines(
             return receipt, True
         return text, False
 
-    out_lines: list[str] = [header]
+    matched = sum(1 for line in non_empty if line in previous_lines)
+    if matched / len(non_empty) < SNAPSHOT_DIFF_MIN_OVERLAP_RATIO:
+        return text, False
+
+    current_set = frozenset(non_empty)
+    added_count = sum(1 for line in non_empty if line not in previous_lines)
+    removed_lines: list[str] = (
+        sorted(last_snapshot_lines - current_set) if last_snapshot_lines is not None else []
+    )
+
+    # 2. Pure reorder or duplicate-count shift (no new lines, no removed lines):
+    # keep full snapshot so ordering/multiplicity changes are never hidden.
+    if added_count == 0 and not removed_lines:
+        if previous_header is not None and header == previous_header:
+            return text, False
+        # Header changed while body lines are all present in recent history
+        # (e.g. returning to View A after View B): keep header + concise note.
+        if last_snapshot_lines is not None and current_set.issubset(last_snapshot_lines):
+            return text, False
+        out_lines = [
+            header,
+            f"[... {len(non_empty)} unchanged lines from recent "
+            f"{label}snapshot in context omitted ...]",
+        ]
+        candidate = "\n".join(out_lines)
+        if len(text) - len(candidate) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return candidate, True
+        return text, False
+
+    # 3. Pure deletion (no new lines, lines disappeared since immediately previous snapshot):
+    # surface the removed lines explicitly when small; otherwise emit full snapshot.
+    if added_count == 0 and removed_lines:
+        if len(removed_lines) > SNAPSHOT_DIFF_MAX_SURFACED_REMOVALS:
+            return text, False
+        plural = "s" if len(removed_lines) != 1 else ""
+        out_lines = [
+            header,
+            f"[Snapshot updated: {len(removed_lines)} line{plural} removed since previous "
+            f"{label}snapshot; {len(non_empty)} remaining lines unchanged in context]",
+            *[f"- {removed}" for removed in removed_lines],
+        ]
+        candidate = "\n".join(out_lines)
+        if len(text) - len(candidate) >= SNAPSHOT_DIFF_MIN_SAVED_CHARS:
+            return candidate, True
+        return text, False
+
+    # 4. Mixed update (new/changed lines present alongside unchanged lines).
+    out_lines = [header]
     omitted_run = 0
     for line in body:
         if not line.strip():
@@ -1494,6 +1608,12 @@ def elide_unchanged_snapshot_lines(
         out_lines.append(
             f"[... {omitted_run} unchanged line{plural} "
             f"from previous {label}snapshot omitted ...]"
+        )
+    if removed_lines:
+        plural = "s" if len(removed_lines) != 1 else ""
+        out_lines.append(
+            f"[Note: {len(removed_lines)} line{plural} from previous "
+            f"{label}snapshot no longer present]"
         )
 
     candidate = "\n".join(out_lines)
