@@ -50,7 +50,9 @@ _NEGATED_PREFIX_RE = re.compile(
     r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
     r"|\b(?:no|zero)\s+(?:\w+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?"
     r"|\bnothing\s+(?:is|are|was|were)\s+(?:still\s+)?"
-    r"|\b(?:is|are|was|were)\s+not\s+(?:still\s+)?)$",
+    r"|\b(?:(?:do|does|did|is|are|was|were)\s+(?:still\s+)?not"
+    r"|(?:don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|will\s+not)(?:\s+still)?)"
+    r"\s+(?:still\s+)?(?:visibly\s+)?)$",
     re.IGNORECASE,
 )
 
@@ -89,6 +91,30 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         False,
+    ),
+    # Visual requirement reported as not visibly satisfied. Uses an explicit
+    # positive visual-satisfaction allowlist (rather than an open-ended defect
+    # blocklist) so defect-absence confirmations ("does not visibly overlap",
+    # "is not visibly clipped/cropped/occluded/blurred/shifted/showing through")
+    # never false-positive, while catching contractions, plural/past tense, and
+    # "still not visibly", and guarding intentional restraint on unrelated items.
+    (
+        re.compile(
+            r"\b(?:(?:do|does|did|is|are|was|were)\s+(?:still\s+)?not|"
+            r"(?:don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|will\s+not)"
+            r"(?:\s+still)?)\s+"
+            r"visibly\s+"
+            r"(?:pass(?:\s+through)?|align(?:ed)?|center(?:ed)?|centre(?:d)?|match(?:ing)?|"
+            r"fit(?:ting)?|appear(?:ing)?|show(?!\s+through\b)(?:\s+up)?|"
+            r"render(?:ed|ing)?|reflect(?:ed|ing)?|update(?:d|ing)?|apply|applied|"
+            r"connect(?:ed|ing)?|point(?:ing)?|reach(?:ing)?|touch(?:ing)?|"
+            r"display(?:ed|ing)?|present|readable|legible|clear|complete|intact|"
+            r"balanced|spaced|separated|grouped|contained|enclosed|seated|positioned)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            re.IGNORECASE,
+        ),
+        False,
+        True,
     ),
     # Stale, outdated, unchanged, or erroneous retained state/values. Requires an
     # explicit stale/negative indicator (or bleed-through "shows through") so
@@ -388,16 +414,16 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Fast exit if already verified: if you ALREADY ran a direct check of the "
-                    "final saved deliverables after your last edit/action and every requirement "
-                    "passed, reply concisely now with no tool calls."
+                    "1. Verify persisted deliverables directly: run ONE compound check of actual "
+                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
+                    f"live app/browser state{visual_clause}) against EVERY requirement — skip "
+                    "re-reading items already verified verbatim after your final edit."
                 ),
                 (
-                    "2. Otherwise verify & fix now: run ONE compound check of actual saved "
-                    "outputs (exact requested paths/in-place updates, formats/values/errors, live "
-                    f"app/browser state{visual_clause}) against EVERY requirement; fix any unmet "
-                    "item, partial update, stale artifact, or wrong filename and re-verify "
-                    "instead of caveating it."
+                    "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
+                    "graphic/chart/formula/field, visual defect/overlap, unpersisted state, or "
+                    "wrong filename now and re-verify instead of caveating it, then conclude "
+                    "concisely."
                 ),
             ]
         )

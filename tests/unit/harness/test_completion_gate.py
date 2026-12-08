@@ -55,6 +55,21 @@ class TestDetectSelfReportedCaveats:
             "The draft entries are still in browser local storage.",
             "I never opened the saved file in the editor.",
             "I also didn't compare the final output against the reference.",
+            "The arrow tail does not visibly pass through the ring.",
+            "The arrow tail doesn't visibly pass through the ring.",
+            "The header label is not visibly centered on the slide.",
+            "The updated chart did not visibly appear in the preview.",
+            "The updated label was not visibly reflected in the exported PNG.",
+            "The column headers were not visibly aligned.",
+            "The icon isn't visibly readable at normal zoom.",
+            "The cards aren't visibly separated.",
+            "The formatting wasn't visibly applied to the table.",
+            "The arrows weren't visibly connected to the nodes.",
+            "The totals didn't visibly update after recalculating.",
+            "The watermark won't visibly appear on page 2.",
+            "The caption is still not visibly complete.",
+            "The bars do not visibly match the legend.",
+            "The labels don't visibly fit inside the frame.",
         ],
     )
     def test_catches_self_reported_defect_and_unverified_phrases(self, draft: str) -> None:
@@ -88,6 +103,20 @@ class TestDetectSelfReportedCaveats:
             "Other files were not changed.",
             "Existing settings were not modified.",
             "Other slides were not updated.",
+            "The text does not visibly overlap any adjacent element.",
+            "The chart legend is not visibly clipped or cut off.",
+            "The title is not visibly cut-off or cropped.",
+            "The boxes are not visibly colliding or obscuring each other.",
+            "The text is not visibly overflowing, occluded, or covered.",
+            "The image is not visibly blurred, pixelated, stretched, skewed, or warped.",
+            "The layout is not visibly cramped, corrupted, degraded, or shifted.",
+            "The border is not visibly missing, blank, offset, off, or leaking.",
+            "The background does not visibly show through around the edges.",
+            "The rendered layout is not visibly broken or distorted.",
+            "The header does not visibly collide with the body text.",
+            "Other slides are not visibly updated.",
+            "Unrelated files are not visibly changed or affected.",
+            "The edit does not visibly affect unrelated layouts.",
         ],
     )
     def test_zero_false_positives_on_clean_summaries(self, clean_summary: str) -> None:
@@ -246,12 +275,14 @@ class TestBuildWarmCompletionAuditPrompt:
         assert ("screenshot" in prompt.lower()) is has_visual_surface
         assert "ONE compound check" in prompt
         assert "in-place updates" in prompt
+        assert "Fix, do not caveat" in prompt
+        assert "no tool calls" not in prompt
         if caveat_signals:
-            assert "Fix, do not caveat" in prompt
-            assert "no tool calls" not in prompt
+            assert "skip re-reading items already verified verbatim" not in prompt
         else:
-            assert "Fast exit if already verified" in prompt
-            assert "after your last edit/action" in prompt
+            assert "Verify persisted deliverables directly" in prompt
+            assert "skip re-reading items already verified verbatim after your final edit" in prompt
+            assert "visual defect/overlap" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
@@ -269,8 +300,9 @@ class TestAutonomousSystemPromptGuidance:
         assert "**Fix before stopping.**" in autonomous_workspace
         assert "update\n  existing target files in place" in autonomous_workspace
         assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
-        assert "state-changing actions on open web apps" in autonomous_workspace
+        assert "Playwright/CDP automation" in autonomous_workspace
         assert "live browser UI" in autonomous_workspace
+        assert "never\n  patch installed apps unless asked" in autonomous_workspace
         assert "`sleep` turns" in autonomous_workspace
 
         # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.

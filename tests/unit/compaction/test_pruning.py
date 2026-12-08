@@ -1827,11 +1827,11 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
     from local_operator.compaction import pruning as pruning_mod
 
     expected = {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
-        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 48,
+        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 55_000,
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
-        "STALE_TOOL_READ_IMAGES_KEEP": 8,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 16,
+        "STALE_TOOL_READ_IMAGES_KEEP": 6,
     }
     for name, value in expected.items():
         assert getattr(pruning_mod, name) == value
@@ -1941,6 +1941,27 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
     for survivor in (*reads_mixed[-STALE_TOOL_READ_IMAGES_KEEP:], *mixed_caps[-2:]):
         assert any(isinstance(b, ImageContent) for b in survivor.content)
 
+    # Regression for mixed desktop-capture + unstamped read-image loops: once
+    # unstamped reads cross STALE_TOOL_READ_IMAGES_TRIGGER (16, keeping 6),
+    # their excess images contribute to freed_image_tokens instead of inflating
+    # surviving_rewrite_tokens, allowing stale_frames_economic to fire cleanly.
+    from local_operator.compaction.pruning import stale_flush_reason
+
+    mixed_long_reads = [_frame(f"/docs/slide-{i}.png") for i in range(24)]
+    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(36)]
+    mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
+    # 18 excess reads (24 - 6) + 34 stale captures (36 - 2) = 52 >= 48 frames.
+    assert (
+        stale_flush_reason(
+            mixed_long,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+        )
+        == "stale_frames_economic"
+    )
+
 
 def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     """Economic breakeven flush triggers when freeing >=20 stale images (>=20k
@@ -2021,8 +2042,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # Hidden server-retained thinking tokens (captured via
     # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
     # expensive thinking-heavy history defers instead of triggering unprofitable
-    # cache rewrites (e.g. 64 stale frames = 76,800 freed vs 164,000 wire growth
-    # -> 87,200 surviving * 25 / 76,800 = 28.4 turns > 10.0).
+    # cache rewrites (e.g. 48 stale frames = 57,600 freed vs 120,000 wire growth
+    # -> 62,400 surviving * 25 / 57,600 = 27.1 turns > 10.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2030,12 +2051,12 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=164_000,
+            measured_conversation_tokens=120_000,
         )
         is None
     )
     # A thin pure-GUI history with matching low wire growth still flushes cleanly
-    # (100,000 wire - 76,800 freed = 23,200 surviving * 25 / 76,800 = 7.55 <= 10.0).
+    # (75,000 wire - 57,600 freed = 17,400 surviving * 25 / 57,600 = 7.55 <= 10.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2043,14 +2064,14 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=100_000,
+            measured_conversation_tokens=75_000,
         )
         == "stale_frames_economic"
     )
 
     # Heavy surviving text AFTER earliest_victim pushes breakeven > 10 turns -> defers!
-    # At 64 stale frames (freed=76,800) and ratio=0.05 (write_to_read=20):
-    # 50,000+ surviving tokens -> > 13.0 > 10.0.
+    # At 48 stale frames (freed=57,600) and ratio=0.05 (write_to_read=20):
+    # 50,000+ surviving tokens -> > 17.0 > 10.0.
     with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
     with_heavy_suffix.insert(1, Message.assistant("context " * 50_000))
     assert (
@@ -2092,7 +2113,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_request_images=200,
             max_text_bytes=1_000_000,
             cache_read_to_write_ratio=0.05,
-            measured_conversation_tokens=140_000,
+            measured_conversation_tokens=120_000,
         )
         == "stale_frames_economic"
     )
