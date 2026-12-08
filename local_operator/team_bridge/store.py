@@ -36,7 +36,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from local_operator.team_bridge.settings import (
     DEFAULT_TEAM_BRIDGE_SCREENING_AMBIENT_BUDGET_PER_HOUR,
@@ -1493,6 +1493,45 @@ def _owner_release_sha256() -> str:
     from local_operator.team_bridge.hold_release import OWNER_RELEASE_SHA256
 
     return OWNER_RELEASE_SHA256
+
+
+class SignedAdmissionIntent(NamedTuple):
+    phase: str
+    files_hash: str | None = None
+    template_sha256: str | None = None
+    file_count: int | None = None
+    file_reason: str | None = None
+
+
+def valid_signed_admission_intent(intent: SignedAdmissionIntent) -> bool:
+    """One closed phase/payload check for stored and dispatched signed intents."""
+    from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+    from .client import screening_file_grant_template_hashes
+
+    phase, files_hash, template, count, reason = intent
+    if phase == "new":
+        return intent == SignedAdmissionIntent("new")
+    if phase not in ("staged", "fallback", "accepted", "refused"):
+        return False
+    if files_hash is not None:
+        return (
+            phase != "fallback"
+            and isinstance(files_hash, str)
+            and re.fullmatch(r"[0-9a-f]{64}", files_hash) is not None
+            and template in screening_file_grant_template_hashes()
+            and count is None
+            and reason is None
+        )
+    return template is None and (
+        (count is None and reason is None)
+        or (
+            type(count) is int
+            and 0 < count <= FILES_MAX
+            and isinstance(reason, str)
+            and reason in FILE_WITHHELD_CODES
+            and (phase != "fallback" or reason == "grant_refused")
+        )
+    )
 
 
 #: OWNER-PRINCIPAL provenance (operator report 2026-11-09). The receiver's own
@@ -8080,6 +8119,120 @@ class Store:
         except (sqlite3.Error, json.JSONDecodeError):
             return None
 
+    def record_file_withholding(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        count: int,
+        reason: str,
+    ) -> None:
+        """A write-once local diagnostic, not a grant or part of any signed receipt."""
+        from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+
+        if not 0 < count <= FILES_MAX or reason not in FILE_WITHHELD_CODES:
+            raise ValueError("invalid file withholding outcome")
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_file_withholding ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                "file_count INTEGER NOT NULL, reason TEXT NOT NULL, "
+                "PRIMARY KEY (owner_key, generation, conversation_id, message_id))"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO conversation_file_withholding VALUES (?,?,?,?,?,?)",
+                (
+                    _owner_key(owner),
+                    owner.enrollment_generation,
+                    conversation_id,
+                    message_id,
+                    count,
+                    reason,
+                ),
+            )
+
+    def file_withholding_readonly(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        *,
+        history_count: int = 0,
+        body_sha256: str = "",
+    ) -> tuple[int, str] | None:
+        """Read only exact receiver-local metadata. Historical cause is never guessed."""
+        from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+
+        try:
+            with self._connect_readonly() as conn:
+                if conn is None:
+                    return None
+                self._require_live(conn, owner)
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='conversation_file_withholding'"
+                    ).fetchone()
+                    is not None
+                ):
+                    row = conn.execute(
+                        "SELECT file_count, reason FROM conversation_file_withholding "
+                        "WHERE owner_key=? AND generation=? AND conversation_id=? AND message_id=?",
+                        (
+                            _owner_key(owner),
+                            owner.enrollment_generation,
+                            conversation_id,
+                            message_id,
+                        ),
+                    ).fetchone()
+                    if (
+                        row is not None
+                        and type(row["file_count"]) is int
+                        and 0 < row["file_count"] <= FILES_MAX
+                        and (not history_count or history_count == row["file_count"])
+                        and row["reason"] in FILE_WITHHELD_CODES
+                    ):
+                        return row["file_count"], row["reason"]
+                if not 0 < history_count <= FILES_MAX or not body_sha256:
+                    return None
+                # The hub already returned the exact readable body and a count but
+                # not a grant. Only a trusted, matching owner-release receipt can
+                # distinguish an old body release from other missing grants.
+                row = conn.execute(
+                    "SELECT envelope_digest FROM screening_receipts WHERE owner_key=? "
+                    "AND message_id=? "
+                    "AND creator_generation=? AND body_sha256=? AND verdict='allow' "
+                    "AND template_sha256=? AND prompt_version='owner-release-v1' "
+                    "AND model='owner-release'",
+                    (
+                        _owner_key(owner),
+                        message_id,
+                        owner.enrollment_generation,
+                        body_sha256,
+                        _owner_release_sha256(),
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                release = self._verified_release(conn, _owner_key(owner), message_id)
+                if (
+                    release is not None
+                    and release.get("verified") is True
+                    and release.get("creator_generation") == owner.enrollment_generation
+                    and release.get("conversation_id") == conversation_id
+                    and release.get("word") == "deliver"
+                    and release.get("body_sha256") == body_sha256
+                    and release.get("envelope_digest") == row["envelope_digest"]
+                ):
+                    return history_count, "legacy_release"
+                return None
+        except sqlite3.Error as failure:
+            raise StoreRefused("file_diagnostic_unavailable", "read file withholding") from failure
+
     def reattest_receipt_epoch(self, owner: OwnerSnapshot, message_id: str) -> bool:
         """Carry a RECORDED allow forward to the live epoch of an IDENTICAL policy.
 
@@ -11659,6 +11812,18 @@ class Store:
     #
     # ``owner_releases``: the signed, write-once Deliver/Discard record.
 
+    # Only new signed conversation allows get a row. A missing row on a
+    # legacy receipt is UNKNOWN, not evidence that no POST was attempted.
+    _OWNER_RELEASE_ADMISSIONS_DDL = (
+        "CREATE TABLE IF NOT EXISTS owner_release_admissions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+        "credential_id INTEGER NOT NULL, conversation_id TEXT NOT NULL, "
+        "body_hash TEXT NOT NULL, envelope_digest TEXT NOT NULL, "
+        "phase TEXT NOT NULL DEFAULT 'new' CHECK (phase IN "
+        "('new','staged','fallback','accepted','refused')), files_hash TEXT, template_sha256 TEXT, "
+        "file_count INTEGER, file_reason TEXT, PRIMARY KEY (owner_key, message_id, generation))"
+    )
+
     _WORK_SCOPE_DDL = (
         "CREATE TABLE IF NOT EXISTS work_scope_decisions ("
         "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
@@ -12603,6 +12768,67 @@ class Store:
         except (sqlite3.Error, StoreRefused):
             return False
 
+    def owner_release_admission(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        body_hash: str,
+        *,
+        before: SignedAdmissionIntent | None = None,
+        after: SignedAdmissionIntent | None = None,
+    ) -> SignedAdmissionIntent | None:
+        """Read or compare-and-set the content-free signed-Deliver POST journal."""
+        with self._connect() as conn:
+            self._init(conn)
+            if after is not None:
+                self._begin_write(conn)
+            self._require_live(conn, owner)
+            key = (_owner_key(owner), message_id, owner.enrollment_generation)
+            # File authority comes from the detached screen under the same policy
+            # epoch as the body commit. Do not replay a positive file grant after
+            # that epoch moves; exact accepted bodies never need this journal.
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='owner_release_admissions' AND type='table'"
+            ).fetchone()
+            row = (
+                conn.execute(
+                    "SELECT a.phase, a.files_hash, a.template_sha256, a.file_count, a.file_reason "
+                    "FROM owner_release_admissions a "
+                    "JOIN screening_receipts r USING (owner_key, message_id) "
+                    "LEFT JOIN screening_policy p ON p.owner_key=a.owner_key "
+                    "WHERE a.owner_key=? AND a.message_id=? AND a.generation=? "
+                    "AND a.credential_id=? AND a.conversation_id=? AND a.body_hash=? "
+                    "AND a.envelope_digest=r.envelope_digest "
+                    "AND a.generation=r.creator_generation AND a.body_hash=r.body_sha256 "
+                    "AND r.verdict='allow' AND r.template_sha256=? "
+                    "AND (a.files_hash IS NULL OR r.policy_epoch=p.epoch)",
+                    (
+                        *key,
+                        owner.credential_id,
+                        conversation_id,
+                        body_hash,
+                        _owner_release_sha256(),
+                    ),
+                ).fetchone()
+                if exists is not None
+                else None
+            )
+            actual = SignedAdmissionIntent(*row) if row is not None else None
+            if actual is not None and not valid_signed_admission_intent(actual):
+                actual = None  # malformed is unknown, never a never-dispatched marker
+            if after is None:
+                return actual
+            if actual is None or actual != before or not valid_signed_admission_intent(after):
+                raise StoreRefused("admission_unverified", "signed admission intent changed")
+            conn.execute(
+                "UPDATE owner_release_admissions SET phase=?, files_hash=?, template_sha256=?, "
+                "file_count=?, file_reason=? "
+                "WHERE owner_key=? AND message_id=? AND generation=?",
+                (*after, *key),
+            )
+            return after
+
     def commit_owner_release(
         self,
         owner: OwnerSnapshot,
@@ -12704,6 +12930,32 @@ class Store:
                         int(expected_epoch),
                         owner.enrollment_generation,
                         time.time(),
+                    ),
+                )
+            if (
+                receipt.verdict == "allow"
+                and receipt.template_sha256 == _owner_release_sha256()
+                and (existing is None or existing["template_sha256"] != receipt.template_sha256)
+            ):
+                # Atomic with the receipt, including supersession: the connector
+                # can stop before there is any wire intent (e.g. during file screening).
+                conn.execute(self._OWNER_RELEASE_ADMISSIONS_DDL)
+                conn.execute(
+                    "INSERT INTO owner_release_admissions "
+                    "(owner_key, message_id, generation, credential_id, conversation_id, "
+                    "body_hash, envelope_digest) "
+                    "SELECT owner_key, message_id, creator_generation, ?, conversation_id, "
+                    "body_sha256, envelope_digest FROM owner_releases "
+                    "WHERE owner_key=? AND message_id=? AND creator_generation=? "
+                    "AND word='deliver' AND conversation_id<>'' "
+                    "AND body_sha256=? AND envelope_digest=?",
+                    (
+                        owner.credential_id,
+                        key,
+                        message_id,
+                        owner.enrollment_generation,
+                        receipt.body_sha256,
+                        envelope_digest,
                     ),
                 )
             conn.execute(

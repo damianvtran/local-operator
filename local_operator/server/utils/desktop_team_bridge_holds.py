@@ -394,6 +394,12 @@ def _hold_history(
         except (ValueError, TypeError, OverflowError, OSError):
             # Damaged rows have no projection, even when other history is valid.
             continue
+        file_outcome = None
+        if outcome == "admitted":
+            try:
+                file_outcome = store.file_withholding_readonly(owner, conversation_id, bare)
+            except (StoreRefused, OSError):
+                pass  # the settlement still reports admitted body
         items.append(
             {
                 "message_id": bare,
@@ -414,6 +420,17 @@ def _hold_history(
                     "word": word,
                     "decided_at": decided_at,
                     "outcome": outcome,
+                    # Structured owner-local chrome; not part of the signed row.
+                    **(
+                        {
+                            "files_not_included": {
+                                "count": file_outcome[0],
+                                "reason": file_outcome[1],
+                            }
+                        }
+                        if file_outcome
+                        else {}
+                    ),
                 },
             }
         )

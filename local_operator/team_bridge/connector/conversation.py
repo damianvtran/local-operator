@@ -38,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -62,6 +63,7 @@ from ..agent_file_reads import (
     files_admission_hash,
     model_file_text,
     parse_file_descriptors,
+    release_file_summary,
     screen_listing,
 )
 from ..agent_file_reads import withheld_marker as file_withheld_marker
@@ -74,7 +76,6 @@ from ..attachments import (
     withheld_marker,
 )
 from ..client import (
-    SCREENING_TEMPLATE_FILES_V8_SHA256,
     SCREENING_TEMPLATE_IMAGES_V8_SHA256,
     SCREENING_TEMPLATE_V3_SHA256,
     SCREENING_TEMPLATE_V4_SHA256,
@@ -88,9 +89,8 @@ from ..client import (
     SCREENING_VERSION_V8,
     BridgeRefusal,
     agent_file_reads_capability,
-    screening_template_files_v8_usable,
+    screening_file_grant_template_hashes,
     screening_template_images_v8_usable,
-    screening_template_v4_usable,
 )
 from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
@@ -835,30 +835,44 @@ async def _target_message(
     ref: ConversationFeedRef,
     owner: Any,
     access: Any,
+    *,
+    guard: Callable[[], None] | None = None,
 ) -> Mapping[str, Any] | None:
-    """The message at THIS endpoint's cursor, fetched newest-first and bounded.
+    """Read just the endpoint-visible cursor, from the timeline OR its thread."""
 
-    ``before_seq = seq + 1`` makes the target the FIRST row when it exists: the
-    server orders newest-first and returns ``limit`` rows, so the target cannot
-    be pushed out by newer messages (the old ``after_seq`` window could be).
-    The cursor is the feed's own ``conversation_seq`` for this endpoint, never
-    the person-gated human read row.
-    """
-
-    page = await client.conversation_messages(
-        ref.conversation_id,
-        tenant_id=owner.tenant_id,
-        limit=1,
-        before_seq=ref.conversation_seq + 1,
-        endpoint_id=owner.endpoint_id,
-        access=access,
-    )
-    if not isinstance(page, Mapping) or not isinstance(page.get("messages"), list):
+    kwargs = {"pre_http_guard": guard} if guard is not None else {}
+    if ref.thread_root_id is not None:
+        page = await client.conversation_replies(
+            ref.conversation_id,
+            ref.thread_root_id,
+            tenant_id=owner.tenant_id,
+            endpoint_id=owner.endpoint_id,
+            # Replies page oldest-first, with an inclusive after cursor.
+            after_seq=ref.conversation_seq,
+            limit=1,
+            access=access,
+            **kwargs,
+        )
+        page = {"messages": page.get("replies")} if isinstance(page, Mapping) else {}
+    else:
+        page = await client.conversation_messages(
+            ref.conversation_id,
+            tenant_id=owner.tenant_id,
+            limit=1,
+            # The timeline's exclusive before makes the target its first row.
+            before_seq=ref.conversation_seq + 1,
+            endpoint_id=owner.endpoint_id,
+            access=access,
+            **kwargs,
+        )
+    if not isinstance(page, Mapping):
         return None
     message = _find_message(page, ref)
-    if message is None:
+    if message is None or _int_field(message.get("seq")) != ref.conversation_seq:
         return None
-    if _int_field(message.get("seq")) != ref.conversation_seq:
+    if message.get("conversation_id", ref.conversation_id) != ref.conversation_id:
+        return None
+    if message.get("thread_root_id", ref.thread_root_id) != ref.thread_root_id:
         return None
     return message
 
@@ -939,6 +953,8 @@ async def _fetch_body(
     ref: ConversationFeedRef,
     owner: Any,
     access: Any,
+    *,
+    guard: Callable[[], None] | None = None,
 ) -> _Fetched | None:
     """The classification fetch, endpoint-addressed, with a legacy fallback.
     A missing route on an old server is a retryable hold, never permission to
@@ -953,6 +969,7 @@ async def _fetch_body(
             tenant_id=owner.tenant_id,
             endpoint_id=owner.endpoint_id,
             access=access,
+            **({"pre_http_guard": guard} if guard is not None else {}),
         )
     except BridgeRefusal as failure:
         if failure.http_status in (404, 405):
@@ -1422,6 +1439,7 @@ async def _agent_roster(
     *,
     now: float,
     refresh: bool = False,
+    guard: Callable[[], None] | None = None,
 ) -> tuple[_RosterMember, ...] | None:
     """Active AGENT members of a conversation (cached), or ``None`` if unreadable.
 
@@ -1440,7 +1458,14 @@ async def _agent_roster(
             return cached[1]
     roster: tuple[_RosterMember, ...] | None
     try:
-        view = await client.conversation(conversation_id, tenant_id=owner.tenant_id, access=access)
+        if guard is not None:
+            guard()
+        view = await client.conversation(
+            conversation_id,
+            tenant_id=owner.tenant_id,
+            access=access,
+            **({"pre_http_guard": guard} if guard is not None else {}),
+        )
     except Exception:  # noqa: BLE001 — unreadable roster = slot 0, never a lost wake
         view = None
     members = view.get("members") if isinstance(view, Mapping) else None
@@ -1550,6 +1575,7 @@ async def decide_wake(
     body_text: str | None,
     sender_account_id: str,
     now: float | None = None,
+    guard: Callable[[], None] | None = None,
 ) -> WakeDecision:
     """The ONE wake decision for an admitted message, made before its reservation.
 
@@ -1582,7 +1608,9 @@ async def decide_wake(
         logger.info("bridge: wake triage rule=%s", decision.rule)
         return decision
     own = str(getattr(owner, "endpoint_id", "") or "")
-    roster = await _agent_roster(client, owner, ref.conversation_id, access, now=moment)
+    roster = await _agent_roster(
+        client, owner, ref.conversation_id, access, now=moment, guard=guard
+    )
     if roster is not None and own not in {m.endpoint_id for m in roster}:
         # A cached roster that does not list this agent predates its joining:
         # read once more before falling back to slot 0. A re-read that STILL
@@ -1593,7 +1621,7 @@ async def decide_wake(
         missed_at = _ROSTER_SELF_MISS.get(miss_key)
         if missed_at is None or moment - missed_at >= ROSTER_FAILURE_TTL_S:
             roster = await _agent_roster(
-                client, owner, ref.conversation_id, access, now=moment, refresh=True
+                client, owner, ref.conversation_id, access, now=moment, refresh=True, guard=guard
             )
             if roster is not None and own not in {m.endpoint_id for m in roster}:
                 if len(_ROSTER_SELF_MISS) > _ROSTER_CAP:
@@ -2367,26 +2395,21 @@ def _withheld_note(count: int, reason: str) -> str:
     return _WITHHELD_REASONS[reason].format(n=count, noun=noun)
 
 
-async def _agent_file_reads_enabled(client: Any, owner: Any, access: Any) -> bool:
-    """Whether THIS hub advertises agent file reads (``files.agent_read``).
+async def _file_capability_refusal(
+    client: Any,
+    access: Any,
+    guard: Callable[[], None],
+) -> str | None:
+    """A missing capability and a missing answer are different closed outcomes."""
 
-    Asked of the live status rather than remembered: a rollout can turn the lane on or
-    off between messages, and a stale ``True`` would send a ``files_hash`` to a hub that
-    refuses it. A status failure reads as NO capability — the message text is still
-    delivered and only the files stay withheld, so an unreachable status degrades the
-    file lane and never the delivery.
-
-    ``agent_read`` is a separate field from ``agent_upload``: an endpoint allowed to
-    publish files is not thereby allowed to read them.
-    """
-
-    if not getattr(owner, "endpoint_id", None):
-        return False
+    guard()
     try:
-        payload = await client.status(access=access)
-    except Exception:
-        return False
-    return agent_file_reads_capability(payload) is not None
+        payload = await client.status(access=access, pre_http_guard=guard)
+    except (BridgeRefusal, OSError):
+        guard()
+        return "screen_unavailable"
+    guard()
+    return None if agent_file_reads_capability(payload) is not None else "unsupported"
 
 
 def _screener_sees_images(config_dir: Path) -> bool:
@@ -2477,6 +2500,7 @@ async def _fetch_file(
     *,
     purpose: str,
     access: Any,
+    guard: Callable[[], None],
 ) -> bytes:
     """One generic file's bytes, through the EXISTING message-scoped attachment route.
 
@@ -2487,6 +2511,7 @@ async def _fetch_file(
     because the class never becomes a response content type.
     """
 
+    guard()
     data, mime = await client.fetch_attachment(
         ref.conversation_id,
         ref.message_id,
@@ -2496,10 +2521,24 @@ async def _fetch_file(
         purpose=purpose,
         access=access,
         served_types=(FILE_SERVED_MIME,),
+        pre_http_guard=guard,
     )
     if mime != FILE_SERVED_MIME:
         raise FileRejected("file_mime_mismatch")
     return data
+
+
+def _verified_files_hash(
+    descriptors: tuple[FileDescriptor, ...],
+    served_hash: str | None,
+) -> str | None:
+    if served_hash is None:
+        return None
+    try:
+        expected = files_admission_hash(descriptors)
+    except FileRejected:
+        return None
+    return expected if expected == served_hash else None
 
 
 async def _screen_files(
@@ -2509,6 +2548,7 @@ async def _screen_files(
     access: Any,
     descriptors: tuple[FileDescriptor, ...],
     served_hash: str | None,
+    guard: Callable[[], None],
 ) -> tuple[Any, str | None]:
     """Fetch TEXT-class file bodies with ``purpose=screen`` and build the v4 carrier.
 
@@ -2540,14 +2580,8 @@ async def _screen_files(
 
     from ..screening import screening_files
 
-    if served_hash is None:
-        # Descriptors with no commitment are a set this runtime cannot prove.
-        return None, "unverified"
-    try:
-        expected = files_admission_hash(descriptors)
-    except FileRejected:
-        return None, "unverified"
-    if expected != served_hash:
+    expected = _verified_files_hash(descriptors, served_hash)
+    if expected is None:
         return None, "unverified"
 
     # Pure non-text attachments (containers, PDFs, binaries) are never readable
@@ -2557,10 +2591,14 @@ async def _screen_files(
     if not any(d.readable for d in descriptors):
         return None, "non_text"
 
-    wanted = tuple(d for d in descriptors if d.readable and d.fetchable)
-    if not wanted:
+    wanted = tuple(d for d in descriptors if d.readable)
+    if not all(d.fetchable for d in wanted):
         return None, "unavailable"
-    if sum(min(d.size, FILE_READ_MAX_BYTES_PER_FILE) for d in wanted) > FILE_READ_MAX_BYTES_TOTAL:
+    # Count served bytes, not the bounded preview; do not download a set
+    # that cannot be screened fully. One missing text row also defeats a set.
+    if any(d.size > FILE_READ_MAX_BYTES_PER_FILE for d in wanted) or (
+        sum(d.size for d in wanted) > FILE_READ_MAX_BYTES_TOTAL
+    ):
         return None, "too_large"
 
     # An id the transport refuses is refused HERE, before a fetch: a descriptor whose id
@@ -2572,13 +2610,21 @@ async def _screen_files(
         return None, "unverified"
 
     texts: dict[str, FileText] = {}
+    budget = FILE_READ_MAX_BYTES_TOTAL
     for descriptor in wanted:
         try:
             data = await _fetch_file(
-                client, ref, owner, descriptor, purpose="screen", access=access
+                client, ref, owner, descriptor, purpose="screen", access=access, guard=guard
             )
-            texts[descriptor.id] = model_file_text(descriptor, data)
+            guard()
+            item = model_file_text(descriptor, data)
+            budget -= item.budget_bytes
+            if budget < 0:
+                return None, "too_large"
+            texts[descriptor.id] = item
         except FileRejected as failure:
+            if failure.code == "file_projection_too_large":
+                return None, "too_large"
             return None, "file_policy" if failure.code == FILE_PROJECTION_BLOCKED else "unverified"
         except BridgeRefusal as failure:
             if not _is_not_found(failure):
@@ -2594,6 +2640,53 @@ async def _screen_files(
             # bounded hold, never be disguised as "this file was not read".
             return None, "unverified"
     return screening_files(expected, screen_listing(descriptors, texts)), None
+
+
+@dataclass(frozen=True)
+class _FileScreenPreparation:
+    count: int = 0
+    carrier: Any = None
+    reason: str | None = None
+    verified_hash: str | None = None
+
+
+async def _prepare_file_screen(
+    client: Any,
+    ref: ConversationFeedRef,
+    owner: Any,
+    access: Any,
+    store: Any,
+    fetched: _Fetched,
+    guard: Callable[[], None],
+) -> _FileScreenPreparation:
+    descriptors = fetched.files
+    count = len(descriptors) if descriptors else fetched.file_count
+    if not count:
+        return _FileScreenPreparation()
+    if not descriptors:
+        reason = "unverified" if descriptors is None else "no_grant"
+        return _FileScreenPreparation(count, reason=reason)
+    verified = _verified_files_hash(descriptors, fetched.files_hash)
+    if verified is None:
+        return _FileScreenPreparation(count, reason="unverified")
+    refusal = (
+        await _file_capability_refusal(client, access, guard)
+        if screening_file_grant_template_hashes()
+        else "unsupported"
+    )
+    if refusal is not None:
+        return _FileScreenPreparation(count, reason=refusal, verified_hash=verified)
+    try:
+        carrier, reason = await _screen_files(
+            client, ref, owner, access, descriptors, verified, guard
+        )
+    except BridgeRefusal:
+        # Preserve ordinary transport holds. A verified signed Deliver can
+        # still deliver its body when just the file route is unavailable.
+        if not _has_signed_deliver(store, owner, ref.message_id):
+            raise
+        carrier, reason = None, "screen_unavailable"
+    return _FileScreenPreparation(count, carrier, reason, verified)
 
 
 async def _images_admitted(
@@ -2664,7 +2757,13 @@ _DELIVERY_STATE_TIMEOUT_S = 3.0
 
 
 async def _publish_held(
-    client: Any, owner: Any, ref: ConversationFeedRef, code: Any, access: Any
+    client: Any,
+    owner: Any,
+    ref: ConversationFeedRef,
+    code: Any,
+    access: Any,
+    *,
+    guard: Callable[[], None],
 ) -> None:
     """Tell the hub this endpoint is HOLDING the message (delivery-state contract v1).
 
@@ -2686,6 +2785,7 @@ async def _publish_held(
     from ..store import delivery_hold_class
 
     try:
+        guard()
         await asyncio.wait_for(
             client.put_delivery_state(
                 ref.conversation_id,
@@ -2694,6 +2794,7 @@ async def _publish_held(
                 endpoint_id=owner.endpoint_id,
                 hold_class=delivery_hold_class(code),
                 access=access,
+                pre_http_guard=guard,
             ),
             timeout=_DELIVERY_STATE_TIMEOUT_S,
         )
@@ -2826,16 +2927,7 @@ def _owner_principal(receipt: Any) -> bool:
 def _file_grant_template(result: Any, receipt: Any) -> str | None:
     """Validated ``template_sha256`` for a file grant, or ``None`` if unbound (S-11)."""
 
-    valid = frozenset(
-        (
-            *(
-                (SCREENING_TEMPLATE_FILES_V8_SHA256,)
-                if screening_template_files_v8_usable()
-                else ()
-            ),
-            *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
-        )
-    )
+    valid = screening_file_grant_template_hashes()
     rendered = getattr(result, "rendered_template_sha256", None)
     if rendered in valid:
         return str(rendered)
@@ -2851,17 +2943,12 @@ def _image_grant_template(result: Any, receipt: Any) -> str | None:
 
     valid = frozenset(
         (
-            *(
-                (SCREENING_TEMPLATE_FILES_V8_SHA256,)
-                if screening_template_files_v8_usable()
-                else ()
-            ),
+            *screening_file_grant_template_hashes(),
             *(
                 (SCREENING_TEMPLATE_IMAGES_V8_SHA256,)
                 if screening_template_images_v8_usable()
                 else ()
             ),
-            *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
             SCREENING_TEMPLATE_V3_SHA256,
         )
     )
@@ -2873,6 +2960,161 @@ def _image_grant_template(result: Any, receipt: Any) -> str | None:
     if _owner_principal(receipt):
         return SCREENING_TEMPLATE_V3_SHA256
     return None
+
+
+def _has_signed_deliver(store: Any, owner: Any, message_id: str) -> bool:
+    from .. import hold_release
+    from ..store import StoreRefused
+
+    try:
+        row = store.owner_release(owner, message_id)
+        return bool(
+            row is not None
+            and row.get("word") == "deliver"
+            and hold_release.enabled_for(store.config_dir, str(row.get("hold_code") or ""))
+            and hold_release.verify_row(row, hold_release.anchor_spki(store.config_dir)[0])
+        )
+    except (StoreRefused, OSError):
+        return False
+
+
+def _check_consumed_deliver(
+    store: Any,
+    owner: Any,
+    ref: ConversationFeedRef,
+    fetched: _Fetched,
+    sender: Mapping[str, Any],
+) -> str | None:
+    """None for a fresh decision; otherwise validate the exact committed signed tuple."""
+    from .. import hold_release as hr
+    from ..screening import (
+        ScreeningAttachments,
+        ScreeningImage,
+        screening_files,
+        validate_envelope,
+    )
+
+    proof = store.receipt_for_message(owner, ref.message_id)
+    if (
+        proof is None
+        or proof.get("verdict") != "allow"
+        or proof.get("template_sha256") != hr.OWNER_RELEASE_SHA256
+    ):
+        return None
+    release = store.owner_release(owner, ref.message_id)
+    if (
+        release is None
+        or release.get("conversation_id") != ref.conversation_id
+        or release.get("word") != "deliver"
+        or release.get("outcome") not in ("pending", "admitted")
+        or not hr.verify_row(release, hr.anchor_spki(store.config_dir)[0])
+        or proof.get("creator_generation") != owner.enrollment_generation
+        or proof.get("model") != hr.OWNER_RELEASE_MODEL
+        or proof.get("prompt_version") != hr.OWNER_RELEASE_PROMPT_VERSION
+        or proof.get("envelope_digest") != release.get("envelope_digest")
+    ):
+        return "receipt_unavailable"
+    if (
+        proof.get("body_sha256") != fetched.body_hash
+        or release.get("body_sha256") != fetched.body_hash
+    ):
+        return "body_hash_mismatch"
+
+    item = _screening_item(
+        owner=owner,
+        conversation_id=ref.conversation_id,
+        message_id=ref.message_id,
+        body=fetched.body,
+        body_hash=fetched.body_hash,
+        sender=sender,
+        **screening_routing(ref, fetched.display),
+    )
+    # The signed decision may predate a change in which sets were screenable.
+    # Reconstruct only canonical spellings of THIS body and these exact bound
+    # descriptor sets. These metadata-only carriers can never reach a runner.
+    images = fetched.attachments
+    image_set = None
+    image_hash = fetched.attachments_hash
+    if images and image_hash is not None and image_hash == attachments_hash(images):
+        image_set = ScreeningAttachments(
+            image_hash,
+            tuple(ScreeningImage(d.mime, d.width, d.height) for d in images),
+        )
+    files_hash = _verified_files_hash(fetched.files, fetched.files_hash) if fetched.files else None
+    file_set = screening_files(files_hash, "commitment only") if files_hash is not None else None
+    for image in (None, image_set) if image_set is not None else (None,):
+        for files in (None, file_set) if file_set is not None else (None,):
+            candidate = dict(item)
+            if image is not None:
+                candidate["attachments"] = image
+            if files is not None:
+                candidate["files"] = files
+            envelope, _ = validate_envelope(owner, candidate)
+            if envelope is not None and envelope.envelope_digest == release["envelope_digest"]:
+                return "verified_pending" if release.get("outcome") == "pending" else "verified"
+    return "body_hash_mismatch"
+
+
+def _signed_replay_metadata(
+    owner: Any,
+    ref: ConversationFeedRef,
+    store: Any,
+    fetched: _Fetched,
+    metadata: ConversationCardMetadata,
+    row: Mapping[str, Any],
+) -> ConversationCardMetadata:
+    """Project a proven admission without inventing a grant or refusal."""
+    descriptors = fetched.attachments or ()
+    count = _int_field(row.get("file_count")) or len(fetched.files or ()) or fetched.file_count
+    files_note = ""
+    if count and not parse_file_descriptors(row.get("files")):
+        reason = _prior_file_withholding(store, owner, ref, count)
+        # No descriptor visibility is not proof that an earlier grant failed.
+        # This note belongs to this read only and must never be persisted.
+        files_note = release_file_summary(count, reason or "legacy_release")
+    return replace(
+        metadata,
+        owner_released=True,
+        attachments=len(descriptors),
+        attachments_note=_withheld_note(len(descriptors), "unverified") if descriptors else None,
+        files=count,
+        files_note=files_note,
+    )
+
+
+def _prior_file_withholding(
+    store: Any,
+    owner: Any,
+    ref: ConversationFeedRef,
+    count: int,
+) -> str | None:
+    from ..store import StoreRefused
+
+    try:
+        row = store.file_withholding_readonly(
+            owner,
+            ref.conversation_id,
+            ref.message_id,
+            history_count=count,
+        )
+    except (StoreRefused, sqlite3.Error, OSError):
+        return None
+    return row[1] if row is not None else None
+
+
+def _record_file_withholding(
+    store: Any,
+    owner: Any,
+    ref: ConversationFeedRef,
+    count: int,
+    reason: str,
+) -> None:
+    from ..store import StoreRefused
+
+    try:
+        store.record_file_withholding(owner, ref.conversation_id, ref.message_id, count, reason)
+    except (StoreRefused, sqlite3.Error, OSError, ValueError):
+        logger.info("bridge: file withholding unrecorded code=store_refused")
 
 
 async def _notify_work_scope_hold(
@@ -3245,10 +3487,13 @@ async def handle_conversation_available(
         CARD_POSTED,
         CARD_SETTLED,
         CONNECTOR_CLAIM_TOKEN_PREFIX,
+        SignedAdmissionIntent,
         Store,
         StoreRefused,
+        valid_signed_admission_intent,
     )
 
+    new_intent = SignedAdmissionIntent("new")
     message_id = ref.message_id
     store = Store(config_dir)
     fence_code = _producer_fence(store, owner, access, settings)
@@ -3299,8 +3544,356 @@ async def handle_conversation_available(
         """
 
         if client is not None:
-            await _publish_held(client, owner, ref, code, access)
+            await _publish_held(client, owner, ref, code, access, guard=guard)
         return {"action": "hold", "message_id": message_id, "code": code}
+
+    def guard() -> None:
+        code = _producer_fence(store, owner, access, settings)
+        if code:
+            raise StoreRefused(code, "conversation producer fence")
+        if store.designated_session_for(owner) != designation:
+            raise StoreRefused("owner_changed", "conversation designation changed")
+
+    async def signed_history(fetched: _Fetched) -> tuple[Mapping[str, Any] | None, bool]:
+        """An exact accepted row settles; an exact null permits only journaled POSTs."""
+        guard()
+        row = await _target_message(client, ref, owner, access, guard=guard)
+        guard()
+        if row is None or row.get("body_hash", fetched.body_hash) != fetched.body_hash:
+            return None, False
+        state = row.get("body_state")
+        if isinstance(state, Mapping):
+            state = state.get("state", "unknown")
+        if state == "rejected":
+            return None, False
+        if row.get("body") == fetched.body:
+            return row, False
+        # The raw hub's endpoint projection omits body_state, even for a reject.
+        # Null is NOT proof of no admission; only a write-once same-intent POST
+        # (or a proven first attempt) is safe, and the hub never replaces a reject.
+        return None, (
+            row.get("body_hash") == fetched.body_hash
+            and "body" in row
+            and row["body"] is None
+            and state in (None, "held", "not_admitted")
+            and not (row.get("attachments") or row.get("files"))
+        )
+
+    def journal(fetched: _Fetched, **transition: Any) -> SignedAdmissionIntent | None:
+        return store.owner_release_admission(
+            owner, ref.conversation_id, message_id, fetched.body_hash, **transition
+        )
+
+    def body_only_intent(phase: str, count: int, reason: str | None) -> SignedAdmissionIntent:
+        intent = SignedAdmissionIntent(phase, file_count=count, file_reason=reason)
+        # Diagnostics must never cost a valid body its admission.
+        return intent if valid_signed_admission_intent(intent) else SignedAdmissionIntent(phase)
+
+    def any_confirmed_withholding(
+        metadata: ConversationCardMetadata, intent: SignedAdmissionIntent | None
+    ) -> ConversationCardMetadata:
+        if (
+            intent is not None
+            and intent.phase in ("staged", "accepted")
+            and intent.file_count == metadata.files
+            and intent.file_reason is not None
+        ):
+            _record_file_withholding(store, owner, ref, metadata.files, intent.file_reason)
+            return replace(
+                metadata, files_note=release_file_summary(metadata.files, intent.file_reason)
+            )
+        return metadata
+
+    def accepted_signed_history(
+        fetched: _Fetched, metadata: ConversationCardMetadata, row: Mapping[str, Any]
+    ) -> ConversationCardMetadata:
+        metadata = _signed_replay_metadata(owner, ref, store, fetched, metadata, row)
+        if row.get("files") or (
+            "file_count" in row and _int_field(row["file_count"]) != metadata.files
+        ):
+            return metadata  # never override contrary or malformed endpoint evidence
+        try:
+            intent = journal(fetched)
+        except (StoreRefused, sqlite3.Error, OSError):
+            return metadata  # an exact readable body does not depend on optional diagnostics
+        return any_confirmed_withholding(metadata, intent)
+
+    def signed_post_guard(fetched: _Fetched) -> None:
+        from .. import hold_release as hr
+
+        guard()
+        release = store.owner_release(owner, message_id)
+        if (
+            release is None
+            or release.get("word") != "deliver"
+            or release.get("outcome") != "pending"
+            or release.get("conversation_id") != ref.conversation_id
+            or release.get("body_sha256") != fetched.body_hash
+            or not hr.enabled_for(config_dir, str(release.get("hold_code") or ""))
+        ):
+            raise StoreRefused("receipt_unavailable", "new signed admit not permitted")
+
+    async def send_signed(
+        fetched: _Fetched,
+        metadata: ConversationCardMetadata,
+        intent: SignedAdmissionIntent,
+        *,
+        first_observation: Mapping[str, Any] | None = None,
+    ) -> ConversationCardMetadata | None:
+        # This is observe-only first-send provenance, not part of the immutable
+        # grant tuple. A durable redrive never reconstructs or repeats it.
+        observed = first_observation or {}
+        while True:  # only a definitive file-grant refusal can remove that grant, once
+            if intent.phase not in ("staged", "fallback") or not valid_signed_admission_intent(
+                intent
+            ):
+                return None
+            if intent.phase == "fallback":
+                # Fallback is planned, not yet staged for dispatch. Its diagnostic
+                # cannot explain a body already visible before we reach this step.
+                signed_post_guard(fetched)
+                staged = intent._replace(phase="staged")
+                journal(fetched, before=intent, after=staged)
+                intent = staged
+            files_hash = intent.files_hash
+            if files_hash is not None and (
+                not fetched.files
+                or _verified_files_hash(fetched.files, fetched.files_hash) != files_hash
+            ):
+                return None  # never redraw or rebind a staged grant against changed descriptors
+
+            def dispatch_guard() -> None:
+                signed_post_guard(fetched)
+                if journal(fetched) != intent:
+                    raise StoreRefused("admission_unverified", "signed admit intent changed")
+
+            try:
+                await client.conversation_admit(
+                    ref.conversation_id,
+                    message_id,
+                    verdict="allow",
+                    body_hash=fetched.body_hash,
+                    tenant_id=owner.tenant_id,
+                    endpoint_id=owner.endpoint_id,
+                    attachments_hash=None,  # a signed body release never grants images
+                    files_hash=files_hash,
+                    template_sha256=intent.template_sha256,
+                    access=access,
+                    pre_http_guard=dispatch_guard,
+                    **observed,
+                )
+            except BridgeRefusal as refusal:
+                if files_hash is not None and (
+                    refusal.http_status == 400
+                    or (refusal.http_status == 409 and refusal.code == "attachments_hash_mismatch")
+                ):
+                    # Older strict decoders (400) or an explicit grant mismatch
+                    # refused this shape, not the immutable owner body decision.
+                    # Persist the only allowed downgrade before any follow-up GET.
+                    observed = {}  # no second observation on a fallback or redrive
+                    fallback = body_only_intent("fallback", metadata.files, "grant_refused")
+                    journal(fetched, before=intent, after=fallback)
+                    intent = fallback
+                    row, can_post = await signed_history(fetched)
+                    if row is not None:
+                        return accepted_signed_history(fetched, metadata, row)
+                    if not can_post:
+                        return None
+                    continue
+                status = refusal.http_status
+                # A 403 without a hub code (HTML or JSON) does not decide this tuple.
+                if (
+                    status is not None
+                    and 400 <= status < 500
+                    and status not in (408, 429)
+                    and (status != 403 or refusal.server_code_present is True)
+                ):
+                    journal(fetched, before=intent, after=intent._replace(phase="refused"))
+                raise
+            accepted = intent._replace(phase="accepted")
+            journal(fetched, before=intent, after=accepted)
+            guard()
+            if metadata.files and files_hash is None:
+                metadata = replace(
+                    metadata, files_note=release_file_summary(metadata.files, "legacy_release")
+                )
+            return any_confirmed_withholding(metadata, accepted)
+
+    async def finish_admitted(
+        metadata: ConversationCardMetadata,
+        body_text: str,
+        body_hash: str,
+        served_digest: str,
+        sender: Mapping[str, Any],
+        result: Any = None,
+    ) -> dict[str, Any]:
+        nonlocal terminal, failure_phase
+        guard()
+        # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
+        # this message for this endpoint/member/consent tuple, so one
+        # designated session now owes it a body. Recorded BEFORE the card —
+        # a card with no reservation wakes an agent for a body that will never
+        # arrive — and a failure here is a RETRYABLE hold, never a delivery.
+        # WHO READS IT. Decided once, here, before the reservation is written, and
+        # stored ON the reservation: a replay (a hub re-delivery, a re-driven
+        # hold) takes the target from the stored row and never recomputes it, so
+        # a message cannot be routed twice or to two sessions.
+        failure_phase = "routing"
+        plan = plan_route(
+            config_dir=config_dir,
+            endpoint_id=str(getattr(owner, "endpoint_id", "") or ""),
+            own_account_id=str(getattr(owner, "account_id", "") or ""),
+            designated_session=designation,
+            conversation_id=ref.conversation_id,
+            kind=metadata.conversation_kind,
+            sender_class=metadata.sender_kind,
+            sender_account_id=str(sender.get("account_id") or ""),
+            thread_root_id=ref.thread_root_id,
+        )
+        failure_phase = "wake_decision"
+        wake: WakeDecision | None = await decide_wake(
+            owner,
+            ref,
+            replace(metadata, routed=plan.target is not None),
+            config_dir=config_dir,
+            client=client,
+            access=access,
+            body_text=body_text,
+            sender_account_id=str(sender.get("account_id") or ""),
+            guard=guard if metadata.owner_released else None,
+        )
+        failure_phase = "reservation"
+        guard()
+        recorded = _record_body_reservation(
+            store,
+            owner,
+            ref,
+            body_hash=body_hash,
+            designation=designation,
+            routed_session=plan.target,
+            wake=wake,
+        )
+        if recorded == RESERVATION_ALREADY_RECORDED:
+            plan = _stored_route(store, owner, ref, config_dir)
+            # A replay never re-decides: the stored row's state stands (a
+            # deferred one reads settled below; an owed one is a plain wake).
+            wake = None
+        delivery_session = plan.target or designation
+        if plan.target or plan.candidates:
+            metadata = replace(
+                metadata,
+                routed=plan.target is not None,
+                routed_ask_ref=plan.ask_ref,
+                routed_via_thread=plan.via_thread,
+                route_candidates=plan.candidates,
+            )
+        card = (
+            store.body_card_status(owner, ref.conversation_id, message_id)
+            if recorded == RESERVATION_ALREADY_RECORDED
+            else None
+        )
+        if card in (CARD_POSTED, CARD_SETTLED):
+            # A replay (a hub re-delivery, a crash before the ref delete, a
+            # re-drive of any hold) must not post a SECOND card: a duplicate
+            # wake costs the agent a turn for a message it already answered.
+            # The reservation proves the admission; ``card_posted_at`` ON THAT
+            # ROW proves the card (PR #3063 reviews m6/M5). A reservation that
+            # is already completed or retired with no record (review m11) gets
+            # NO card either — its body was served, or never will be, so the
+            # card would wake the agent for nothing; record it and stop. Only
+            # a still-live reservation whose card was never handed off (a stop
+            # between the two) falls through and posts it.
+            if card == CARD_SETTLED:
+                try:
+                    store.mark_body_card_posted(
+                        owner, ref.conversation_id, message_id, now=time.time()
+                    )
+                except StoreRefused:
+                    pass  # still settled on the next replay: no card either way
+            terminal = True
+            return {
+                "action": "duplicate",
+                "message_id": message_id,
+                "conversation_id": ref.conversation_id,
+                "reservation": "already_recorded",
+            }
+        if card == CARD_OWED:
+            # Review m12: the ONE bounded extra card is visible. A reservation
+            # with no record is either a stop between the reservation and the
+            # card, or a row from before ``card_posted_at`` existed whose card
+            # may already be out. Closed structural line, no content.
+            logger.warning("bridge: card re-posted code=card_unrecorded")
+        if recorded not in (RESERVATION_RECORDED, RESERVATION_ALREADY_RECORDED):
+            return {"action": "hold", "message_id": message_id, "code": recorded}
+        failure_phase = "card_handoff"
+        metadata = replace(
+            metadata,
+            session_agent_display=(
+                await _post_allow_session_display(
+                    client, owner, access, ref, served_digest, store=store, settings=settings
+                )
+                if metadata.sender_kind == "agent"
+                else None
+            ),
+        )
+        if metadata.owner_released:
+            # The hub admitted it and the body is reserved: the release is
+            # ``admitted`` whatever the card hand-off does next.
+            await _settle_release(store, owner, config_dir, designation, message_id, "deliver")
+        guard()
+        detail = await _hand_off_card(
+            owner,
+            metadata,
+            ref,
+            session_id=delivery_session,
+            config_dir=config_dir,
+            wake=wake,
+        )
+        # A BUFFERED card is not a delivered one: the wake_coalescing hold
+        # written at enqueue is the only durable trace between this ref's delete
+        # and the flush, so the coalescer's ``_settle`` retires it once the card
+        # is actually posted. Clearing it here — the pre-remediation
+        # ``terminal = True`` — deleted that trace while the card was still in
+        # memory, which is exactly the lost wake of review round 1, M1.
+        terminal = not card_is_buffered(detail)
+        if card_is_buffered(detail):
+            # Buffered, not posted: the reservation stays CARD_OWED until the
+            # coalescer's flush marks it, so a crash in between replays into
+            # the existing "owed card" path instead of losing the wake.
+            return {
+                "action": "delivered",
+                "message_id": message_id,
+                "conversation_id": ref.conversation_id,
+                "conversation_seq": ref.conversation_seq,
+                "mention": ref.mention,
+                "session": delivery_session,
+                "detail": detail,
+                "screened_template": getattr(result, "rendered_version", None),
+                "screened_template_sha256": getattr(result, "rendered_template_sha256", None),
+            }
+        # Only after the hand-off returned. A failure to record it is not a
+        # failed delivery (the card IS out); it costs one re-posted card PER
+        # later replay while the mark keeps failing (review n6) — in
+        # production the outcome is terminal and the ref is deleted, so a
+        # replay needs a hub re-delivery — which beats reporting a held
+        # message.
+        try:
+            store.mark_body_card_posted(owner, ref.conversation_id, message_id, now=time.time())
+        except StoreRefused:
+            logger.warning("bridge: card posted, marker unrecorded code=store_refused")
+        return {
+            "action": "delivered",
+            "message_id": message_id,
+            "conversation_id": ref.conversation_id,
+            "conversation_seq": ref.conversation_seq,
+            "mention": ref.mention,
+            "session": delivery_session,
+            "detail": detail,
+            # Which template screened (R1-07): a version string and a public
+            # template hash — never content.
+            "screened_template": getattr(result, "rendered_version", None),
+            "screened_template_sha256": getattr(result, "rendered_template_sha256", None),
+        }
 
     try:
         fence_code = _producer_fence(store, owner, access, settings)
@@ -3322,7 +3915,8 @@ async def handle_conversation_available(
         # The iteration's batch pass may already hold this message's body
         # read (connector/batch_screen.py); reuse it rather than a second GET.
         failure_phase = "body_fetch"
-        fetched = take_fetched(ref) or await _fetch_body(client, ref, owner, access)
+        fetched = take_fetched(ref) or await _fetch_body(client, ref, owner, access, guard=guard)
+        guard()
         if fetched is None:
             # Missing/old classification route or an unbound response: keep
             # the hold rather than treating a weaker history read as authority.
@@ -3342,10 +3936,6 @@ async def handle_conversation_available(
             sender: Mapping[str, Any] = _allocation_sender(display)
         except ValueError:
             return await held("sender_malformed")
-        if fetched.attachments is None:
-            # Descriptors the hub sent but this build cannot validate: never
-            # screen a guessed subset of the images; keep it retryable.
-            return await held("attachments_malformed")
         # Display labels are EPHEMERAL: they come from this authorized read and
         # are dropped with it (#2856 keeps them out of the durable ref). Built
         # here, once, because the image block annotates the same object.
@@ -3365,6 +3955,48 @@ async def handle_conversation_available(
 
         if fetched.vault_items:
             metadata = replace(metadata, vault_items=fetched.vault_items)
+
+        # A consumed local release does not say whether a hub POST happened.
+        # Resolve it here, before any attachment GET or model dispatch.
+        replay = _check_consumed_deliver(store, owner, ref, fetched, sender)
+        if replay is not None:
+            failure_phase = "recovery"
+            if replay not in ("verified", "verified_pending"):
+                return await held(replay)
+            row, can_post = await signed_history(fetched)
+            if row is not None:
+                replay_metadata = accepted_signed_history(fetched, metadata, row)
+            else:
+                intent = journal(fetched) if can_post and replay == "verified_pending" else None
+                if intent is None or intent.phase not in ("new", "staged", "fallback"):
+                    return await held("admission_unverified")
+                signed_post_guard(fetched)
+                descriptors = fetched.attachments or ()
+                replay_metadata = replace(
+                    metadata,
+                    owner_released=True,
+                    attachments=len(descriptors),
+                    attachments_note=(
+                        _withheld_note(len(descriptors), "unverified") if descriptors else None
+                    ),
+                    files=len(fetched.files or ()) or fetched.file_count,
+                )
+                if intent == new_intent:
+                    # A stop before staging may have interrupted the optional file
+                    # draw. Resume the signed body, not a new attachment decision.
+                    intent = body_only_intent("staged", replay_metadata.files, "no_grant")
+                    journal(fetched, before=new_intent, after=intent)
+                replay_metadata = await send_signed(fetched, replay_metadata, intent)
+                if replay_metadata is None:
+                    return await held("admission_unverified")
+            return await finish_admitted(
+                replay_metadata, body_text, body_hash, served_digest, sender
+            )
+
+        if fetched.attachments is None:
+            # Descriptors the hub sent but this build cannot validate: never
+            # screen a guessed subset of the images; keep it retryable.
+            return await held("attachments_malformed")
 
         # IMAGES. Screened WITH the text only when every image is verified
         # and the screening model can see them; otherwise the text is
@@ -3465,39 +4097,23 @@ async def handle_conversation_available(
         # either class borrowing the other's verdict. Nothing is fetched or granted
         # unless the hub advertises the agent READ lane — an upload grant is not a read
         # grant, and an older hub would 404 the purpose=screen fetch itself.
-        screened_files: Any = None
-        files_withheld: str | None = None
         files_descriptors = fetched.files
-        if not files_descriptors and fetched.file_count:
-            # Count-only evidence cannot authorize a fetch. A malformed set
-            # failed verification; an absent one does not tell us why.
-            reason = "unverified" if files_descriptors is None else "unavailable"
+        file_preparation = await _prepare_file_screen(
+            client, ref, owner, access, store, fetched, guard
+        )
+        screened_files = file_preparation.carrier
+        files_withheld = file_preparation.reason
+        verified_files_hash = file_preparation.verified_hash
+        if file_preparation.count:
             metadata = replace(
                 metadata,
-                files=fetched.file_count,
-                files_note=file_withheld_marker(fetched.file_count, reason),
+                files=file_preparation.count,
+                files_note=(
+                    file_withheld_marker(file_preparation.count, files_withheld)
+                    if files_withheld
+                    else ""
+                ),
             )
-        elif files_descriptors:
-            files_capable = await _agent_file_reads_enabled(client, owner, access)
-            if not screening_template_v4_usable() or not files_capable:
-                # Either this client's v4 bytes are not the server's (a grant would be
-                # refused 409) or the hub serves no agent file reads at all. State the
-                # files, admit none: the message text still goes through.
-                metadata = replace(
-                    metadata,
-                    files=len(files_descriptors),
-                    files_note=file_withheld_marker(len(files_descriptors), "unavailable"),
-                )
-            else:
-                screened_files, files_withheld = await _screen_files(
-                    client, ref, owner, access, files_descriptors, fetched.files_hash
-                )
-                metadata = replace(metadata, files=len(files_descriptors))
-                if files_withheld is not None:
-                    metadata = replace(
-                        metadata,
-                        files_note=file_withheld_marker(len(files_descriptors), files_withheld),
-                    )
 
         if recovery is not None:
             failure_phase = "recovery"
@@ -3544,6 +4160,10 @@ async def handle_conversation_available(
             item["attachments"] = screened_images
         if screened_files is not None:
             item["files"] = screened_files
+        if verified_files_hash is not None:
+            from ..screening import VerifiedReleaseFileSet
+
+            item["verified_release_file_set"] = VerifiedReleaseFileSet(verified_files_hash, guard)
         # EVERY screen carries its budget tier (#3400 round 1, M1 = Q-1 = S-3):
         # the single path is most live traffic (a one-message wake, the 21st
         # of a split, an image, a retry), and an unstamped item defaults to
@@ -3560,9 +4180,13 @@ async def handle_conversation_available(
         prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
         result = take_result(ref, body_hash) if fetched.body_only else None
         if result is None:
+            if screened_files is not None:
+                guard()
             result = await screen_item(
                 owner, item, config_dir=config_dir, auth_store=auth_store, settings=settings
             )
+        if screened_files is not None:
+            guard()
         if result is None:
             return await held("screening_unavailable")
         disposition = getattr(result, "disposition", None)
@@ -3637,11 +4261,12 @@ async def handle_conversation_available(
             # S-20's rule, conversation half: never wake from bytes other than
             # the ones the screener saw.
             return await held("body_hash_mismatch")
+        released = _owner_released(receipt)
         admitted_hash: str | None = None
         if screened_images is not None:
             if getattr(result, "attachments_hash", None) == screened_images.attachments_hash:
                 admitted_hash = screened_images.attachments_hash
-        if screened_images is not None and admitted_hash is None:
+        if screened_images is not None and admitted_hash is None and not released:
             # The verdict does not carry the image set we sent: something
             # between dispatch and here lost the binding. Never admit pixels
             # on it — hold and re-screen.
@@ -3650,24 +4275,23 @@ async def handle_conversation_available(
         if screened_files is not None:
             if getattr(result, "files_hash", None) == screened_files.files_hash:
                 admitted_files_hash = screened_files.files_hash
-        released = _owner_released(receipt)
         if screened_files is not None and admitted_files_hash is None and not released:
-            # The file sibling of ``attachments_unbound``: a verdict that lost the set
-            # it screened can never grant bytes it did not judge.
+            # Only a verdict bound to the exact screened set may grant it.
             return await held("files_unbound")
         if released:
-            # B4b OWNER RELEASE IS EXEMPT, and must be: a person's signed decision is
-            # that message's answer, taken BEFORE any dispatch, so its verdict carries no
-            # set hash by construction (``_consume_owner_release`` returns a text-only
-            # result with ``attachments_hash=None`` for the same reason). Holding here
-            # would make every released message that carries files wait forever —
-            # including its text, which is exactly what the release exists to deliver.
-            # Nothing is granted: ``admitted_files_hash`` stays ``None``, so the hub
-            # keeps the files withheld from this endpoint.
+            # A signed body release is never an attachment verdict. The file
+            # hash above can come only from the separate, positive file screen.
             metadata = replace(metadata, owner_released=True)
-            if screened_files is not None:
+            if screened_images is not None and admitted_hash is None:
                 metadata = replace(
-                    metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
+                    metadata, attachments_note=_withheld_note(len(descriptors), "unverified")
+                )
+            if metadata.files and admitted_files_hash is None:
+                files_withheld = (
+                    getattr(result, "file_screen_reason", None) or files_withheld or "no_grant"
+                )
+                metadata = replace(
+                    metadata, files_note=release_file_summary(metadata.files, files_withheld)
                 )
         if prior_hold is not None and (released or prior_hold[1]):
             # Delayed delivery marker: only after an owner Deliver or a
@@ -3676,6 +4300,7 @@ async def handle_conversation_available(
             metadata = replace(metadata, held_for_s=max(0, int(time.time() - prior_hold[0])))
 
         async def _admit(*, files_hash: str | None, template: str | None) -> None:
+            guard()
             await client.conversation_admit(
                 ref.conversation_id,
                 message_id,
@@ -3693,6 +4318,7 @@ async def handle_conversation_available(
                 # descriptors the hub showed.
                 files_hash=files_hash,
                 access=access,
+                pre_http_guard=guard,
                 # Telemetry only, never deciding which attempt runs (agent-server
                 # §8.5); a 400 to a body carrying it clears the hub's gate, so the
                 # bounded files retry below then omits it.
@@ -3710,6 +4336,24 @@ async def handle_conversation_available(
         else:
             admit_template = _text_admit_template(result)
         failure_phase = "hub_admission"
+        if released:
+            # Stage the complete wire authority before the very first POST. A
+            # crash or ambiguous response can then only replay these exact fields.
+            signed_post_guard(fetched)
+            intent = (
+                SignedAdmissionIntent("staged", admitted_files_hash, admit_template)
+                if admitted_files_hash is not None
+                else body_only_intent("staged", metadata.files, files_withheld)
+            )
+            journal(fetched, before=new_intent, after=intent)
+            signed_metadata = await send_signed(
+                fetched, metadata, intent, first_observation=_observed(receipt)
+            )
+            if signed_metadata is None:
+                return await held("admission_unverified")
+            return await finish_admitted(
+                signed_metadata, body_text, body_hash, served_digest, sender, result
+            )
         try:
             await _admit(files_hash=admitted_files_hash, template=admit_template)
         except BridgeRefusal as refusal:
@@ -3736,170 +4380,16 @@ async def handle_conversation_available(
             )
             # This endpoint got the body without a file grant. Do not infer
             # that screening refused it or expose the hub error on the card.
+            admitted_files_hash = None
+            files_withheld = "grant_refused"
             metadata = replace(
-                metadata, files_note=file_withheld_marker(metadata.files, "unavailable")
+                metadata, files_note=file_withheld_marker(metadata.files, files_withheld)
             )
-        # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
-        # this message for this endpoint/member/consent tuple, so one
-        # designated session now owes it a body. Recorded BEFORE the card —
-        # a card with no reservation wakes an agent for a body that will never
-        # arrive — and a failure here is a RETRYABLE hold, never a delivery.
-        # WHO READS IT. Decided once, here, before the reservation is written, and
-        # stored ON the reservation: a replay (a hub re-delivery, a re-driven
-        # hold) takes the target from the stored row and never recomputes it, so
-        # a message cannot be routed twice or to two sessions.
-        failure_phase = "routing"
-        plan = plan_route(
-            config_dir=config_dir,
-            endpoint_id=str(getattr(owner, "endpoint_id", "") or ""),
-            own_account_id=str(getattr(owner, "account_id", "") or ""),
-            designated_session=designation,
-            conversation_id=ref.conversation_id,
-            kind=metadata.conversation_kind,
-            sender_class=metadata.sender_kind,
-            sender_account_id=str(sender.get("account_id") or ""),
-            thread_root_id=ref.thread_root_id,
-        )
-        failure_phase = "wake_decision"
-        wake: WakeDecision | None = await decide_wake(
-            owner,
-            ref,
-            replace(metadata, routed=plan.target is not None),
-            config_dir=config_dir,
-            client=client,
-            access=access,
-            body_text=body_text,
-            sender_account_id=str(sender.get("account_id") or ""),
-        )
-        failure_phase = "reservation"
-        recorded = _record_body_reservation(
-            store,
-            owner,
-            ref,
-            body_hash=body_hash,
-            designation=designation,
-            routed_session=plan.target,
-            wake=wake,
-        )
-        if recorded == RESERVATION_ALREADY_RECORDED:
-            plan = _stored_route(store, owner, ref, config_dir)
-            # A replay never re-decides: the stored row's state stands (a
-            # deferred one reads settled below; an owed one is a plain wake).
-            wake = None
-        delivery_session = plan.target or designation
-        if plan.target or plan.candidates:
-            metadata = replace(
-                metadata,
-                routed=plan.target is not None,
-                routed_ask_ref=plan.ask_ref,
-                routed_via_thread=plan.via_thread,
-                route_candidates=plan.candidates,
-            )
-        card = (
-            store.body_card_status(owner, ref.conversation_id, message_id)
-            if recorded == RESERVATION_ALREADY_RECORDED
-            else None
-        )
-        if card in (CARD_POSTED, CARD_SETTLED):
-            # A replay (a hub re-delivery, a crash before the ref delete, a
-            # re-drive of any hold) must not post a SECOND card: a duplicate
-            # wake costs the agent a turn for a message it already answered.
-            # The reservation proves the admission; ``card_posted_at`` ON THAT
-            # ROW proves the card (PR #3063 reviews m6/M5). A reservation that
-            # is already completed or retired with no record (review m11) gets
-            # NO card either — its body was served, or never will be, so the
-            # card would wake the agent for nothing; record it and stop. Only
-            # a still-live reservation whose card was never handed off (a stop
-            # between the two) falls through and posts it.
-            if card == CARD_SETTLED:
-                try:
-                    store.mark_body_card_posted(
-                        owner, ref.conversation_id, message_id, now=time.time()
-                    )
-                except StoreRefused:
-                    pass  # still settled on the next replay: no card either way
-            return {
-                "action": "duplicate",
-                "message_id": message_id,
-                "conversation_id": ref.conversation_id,
-                "reservation": "already_recorded",
-            }
-        if card == CARD_OWED:
-            # Review m12: the ONE bounded extra card is visible. A reservation
-            # with no record is either a stop between the reservation and the
-            # card, or a row from before ``card_posted_at`` existed whose card
-            # may already be out. Closed structural line, no content.
-            logger.warning("bridge: card re-posted code=card_unrecorded")
-        if recorded not in (RESERVATION_RECORDED, RESERVATION_ALREADY_RECORDED):
-            return {"action": "hold", "message_id": message_id, "code": recorded}
-        failure_phase = "card_handoff"
-        metadata = replace(
-            metadata,
-            session_agent_display=(
-                await _post_allow_session_display(
-                    client, owner, access, ref, served_digest, store=store, settings=settings
-                )
-                if metadata.sender_kind == "agent"
-                else None
-            ),
-        )
-        if metadata.owner_released:
-            # The hub admitted it and the body is reserved: the release is
-            # ``admitted`` whatever the card hand-off does next.
-            await _settle_release(store, owner, config_dir, designation, message_id, "deliver")
-        detail = await _hand_off_card(
-            owner,
-            metadata,
-            ref,
-            session_id=delivery_session,
-            config_dir=config_dir,
-            wake=wake,
-        )
-        # A BUFFERED card is not a delivered one: the wake_coalescing hold
-        # written at enqueue is the only durable trace between this ref's delete
-        # and the flush, so the coalescer's ``_settle`` retires it once the card
-        # is actually posted. Clearing it here — the pre-remediation
-        # ``terminal = True`` — deleted that trace while the card was still in
-        # memory, which is exactly the lost wake of review round 1, M1.
-        terminal = not card_is_buffered(detail)
-        if card_is_buffered(detail):
-            # Buffered, not posted: the reservation stays CARD_OWED until the
-            # coalescer's flush marks it, so a crash in between replays into
-            # the existing "owed card" path instead of losing the wake.
-            return {
-                "action": "delivered",
-                "message_id": message_id,
-                "conversation_id": ref.conversation_id,
-                "conversation_seq": ref.conversation_seq,
-                "mention": ref.mention,
-                "session": delivery_session,
-                "detail": detail,
-                "screened_template": getattr(result, "rendered_version", None),
-                "screened_template_sha256": getattr(result, "rendered_template_sha256", None),
-            }
-        # Only after the hand-off returned. A failure to record it is not a
-        # failed delivery (the card IS out); it costs one re-posted card PER
-        # later replay while the mark keeps failing (review n6) — in
-        # production the outcome is terminal and the ref is deleted, so a
-        # replay needs a hub re-delivery — which beats reporting a held
-        # message.
-        try:
-            store.mark_body_card_posted(owner, ref.conversation_id, message_id, now=time.time())
-        except StoreRefused:
-            logger.warning("bridge: card posted, marker unrecorded code=store_refused")
-        return {
-            "action": "delivered",
-            "message_id": message_id,
-            "conversation_id": ref.conversation_id,
-            "conversation_seq": ref.conversation_seq,
-            "mention": ref.mention,
-            "session": delivery_session,
-            "detail": detail,
-            # Which template screened (R1-07): a version string and a public
-            # template hash — never content.
-            "screened_template": getattr(result, "rendered_version", None),
-            "screened_template_sha256": getattr(result, "rendered_template_sha256", None),
-        }
+        # A diagnostic is evidence of this successful body-only admission,
+        # not preflight and not part of the authority to reserve the body.
+        if metadata.files and admitted_files_hash is None and files_withheld is not None:
+            _record_file_withholding(store, owner, ref, metadata.files, files_withheld)
+        return await finish_admitted(metadata, body_text, body_hash, served_digest, sender, result)
     except StoreRefused as failure:
         return {"action": "hold", "message_id": message_id, "code": failure.code}
     except Exception as failure:  # noqa: BLE001 — a connector turn must not die on one item

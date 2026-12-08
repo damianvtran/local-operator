@@ -795,7 +795,7 @@ def test_the_notify_tool_cannot_write_a_bridge_key() -> None:
 # receipt, the reservation and the card all run as they do in production.
 
 
-def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY, policy=None):
+def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY, policy=None, thread_root_id=None):
     from local_operator.team_bridge.connector import conversation as conv
 
     policy = policy or Policy()
@@ -833,7 +833,11 @@ def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY, policy=None):
 
     monkeypatch.setattr(coalesce, "CONNECTOR_COALESCER", coalesce.WakeCoalescer(window_s=0.0))
     ref = ConversationFeedRef(
-        conversation_id=CONVERSATION_ID, message_id=MESSAGE_ID, conversation_seq=1, mention=False
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        conversation_seq=1,
+        mention=False,
+        thread_root_id=thread_root_id,
     ).validated()
 
     def run() -> dict[str, Any]:
@@ -893,6 +897,704 @@ def test_spine_hold_then_deliver_admits_and_wakes_the_cos(rig, monkeypatch) -> N
     from local_operator.notifications.store import NotificationStore
 
     assert NotificationStore(config_dir).list_items(state="unread")[0] == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "file_reason"),
+    [
+        ("allow", None),
+        ("hold", "screen_refused"),
+        ("wrong_model", "screen_unavailable"),
+        ("bounce", "screen_refused"),
+        ("junk", "screen_refused"),
+        ("timeout", "screen_timeout"),
+        ("unsupported", "unsupported"),
+        ("budget", "screen_budget"),
+        ("moved_policy", "screen_unavailable"),
+        ("transport", "screen_unavailable"),
+        ("status_503", "screen_unavailable"),
+        ("diagnostic_schema", "screen_refused"),
+        ("grant_refusal", "grant_refused"),
+        ("unfetchable", "unavailable"),
+        ("disable_after_file", None),
+        ("disable_in_screen", None),
+        ("disable_before_provider_wire", None),
+        ("revoke_in_screen", None),
+        ("lost_root", None),
+        ("lost_thread", None),
+        ("lost_mixed", None),
+        ("lost_body_only", "screen_refused"),
+        ("precommit_503", None),
+        ("v8_replay", None),
+        ("unsupported_503", "unsupported"),
+        ("screen_refused_503", "screen_refused"),
+        ("edge_403", None),
+        ("uncoded_json_403", None),
+        ("hub_403", None),
+        ("corrupt_journal", None),
+        ("stale_policy", None),
+        ("fallback_503", None),
+        ("refused", None),
+        ("legacy_unknown", None),
+        ("disable_in_admit_http", None),
+        ("disable_in_replay_http", None),
+        ("disable_before_first_post", None),
+    ],
+)
+def test_signed_release_screens_files_independently_and_settles_body(
+    rig,
+    monkeypatch,
+    mode,
+    file_reason,
+) -> None:
+    import httpx
+
+    from local_operator.server.utils import desktop_team_bridge_holds as holds
+    from local_operator.team_bridge import client as tb_client
+    from local_operator.team_bridge import screening_observation as obs
+    from local_operator.team_bridge.agent_file_reads import (
+        FILE_SERVED_MIME,
+        files_admission_hash,
+    )
+    from local_operator.team_bridge.attachments import (
+        AttachmentDescriptor,
+        attachments_hash,
+    )
+    from local_operator.team_bridge.connector import conversation as conv
+    from local_operator.team_bridge.store import StoreRefused
+    from local_operator.team_bridge.tool import BridgeRuntime
+    from tests.unit.team_bridge import test_agent_file_reads as files
+    from tests.unit.team_bridge import test_conversation_delivery as tcd
+    from tests.unit.team_bridge.test_client import _err, _make_client, _ok
+
+    config_dir, store, owner = rig
+    payload = b"region,count\nemea,3\n"
+    descriptor = files._descriptor(data=payload)
+    if mode == "unfetchable":
+        from dataclasses import replace
+
+        descriptor = replace(descriptor, state="expired")
+    commitment = files_admission_hash((descriptor,))
+    from dataclasses import asdict
+
+    image = AttachmentDescriptor(descriptor.id, "image/png", 10, 1, 1, "a" * 64)
+    thread_root_id = "bcmsg_aabbccdd" if mode == "lost_thread" else None
+    lost = mode.startswith("lost_")
+    ambiguous_403 = ("edge_403", "uncoded_json_403")
+    history_body = None
+    changed_files = False
+    file_fetches = []
+    prompts = []
+    admissions = []
+    posts = []
+    puts = []
+    ready = False
+    v8_offer = {
+        "screening_files_versions": [
+            {
+                "version": tb_client.SCREENING_VERSION_FILES_V8,
+                "template": tb_client.SCREENING_TEMPLATE_FILES_V8,
+            }
+        ],
+        "features": {obs.OBSERVATION_FEATURE: 1},
+    }
+    original_body = tcd.FakeWire.conversation_body
+    original_admit = tcd.FakeWire.conversation_admit
+
+    async def body(wire, *args, **kwargs):
+        row = await original_body(wire, *args, **kwargs)
+        if mode in (*ambiguous_403, "hub_403"):
+            return row  # the 403 controls must not depend on file grants
+        row.update(
+            files=[files._row(descriptor)],
+            file_count=1,
+            files_hash="a" * 64 if changed_files else commitment,
+        )
+        if mode == "lost_mixed":
+            row.update(attachments=[asdict(image)], attachments_hash=attachments_hash((image,)))
+        return row
+
+    async def status(wire, **kwargs):
+        if mode == "v8_replay":
+            return await http.status()
+        if ready and mode == "status_503":
+            raise tb_client.BridgeRefusal("transport", "status unavailable", http_status=503)
+        return files._status_payload(
+            agent_read=ready and mode not in ("unsupported", "unsupported_503")
+        )
+
+    def set_bridge(*, enabled=True, hold_release=True):
+        (config_dir / "config.yml").write_text(
+            json.dumps(
+                {"values": {"team_bridge": {"enabled": enabled, "hold_release": hold_release}}}
+            ),
+            encoding="utf-8",
+        )
+
+    def disable_bridge():
+        set_bridge(enabled=False)
+
+    async def fetch(wire, *args, purpose, **kwargs):
+        assert purpose == "screen"
+        file_fetches.append(args[-1])
+        if mode == "disable_after_file":
+            disable_bridge()
+        if mode == "lost_mixed" and "served_types" not in kwargs:
+            pytest.fail("recovery reached the image route")
+        if mode == "transport":
+            raise tb_client.BridgeRefusal("transport", "transport unavailable", http_status=503)
+        return payload, FILE_SERVED_MIME
+
+    def handle_http(request):
+        if request.url.path.endswith("/messaging/status"):
+            return _ok({**v8_offer, **files._status_payload(agent_read=ready)})
+        if request.method == "PUT":
+            puts.append(json.loads(request.content))
+            return _ok({})
+        if request.method == "GET":
+            disable_bridge()
+            raise httpx.ReadTimeout("synthetic history timeout after disabling")
+        assert request.method == "POST" and request.url.path.endswith("/admit")
+        posts.append((request.url, json.loads(request.content), request.content))
+        if mode in ambiguous_403 and len(posts) == 1:
+            if mode == "uncoded_json_403":
+                return httpx.Response(403, json={"error": "Forbidden"})
+            return httpx.Response(403, html="<html>Edge denied this request</html>")
+        if mode == "hub_403":
+            return _err(403, "not_a_member")
+        if mode == "disable_in_admit_http" and len(posts) == 1:
+            disable_bridge()
+            raise httpx.ReadTimeout("synthetic admission timeout after disabling")
+        if mode == "refused":
+            return _err(409, "verdict_conflict")
+        if mode in ("grant_refusal", "fallback_503") and "files_hash" in posts[-1][1]:
+            return _err(409, "attachments_hash_mismatch")
+        initial_503 = (
+            "precommit_503",
+            "v8_replay",
+            "stale_policy",
+            "legacy_unknown",
+            "disable_in_replay_http",
+            "unsupported_503",
+            "screen_refused_503",
+            "corrupt_journal",
+        )
+        if (mode in initial_503 and len(posts) == 1) or (
+            mode == "fallback_503" and len(posts) == 2
+        ):
+            return _err(503, "unavailable")
+        return _ok({"ok": True})
+
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda _: True)
+    http = _make_client(handle_http, config_dir=config_dir)
+
+    async def put(wire, *args, access, **kwargs):
+        return await http.put_delivery_state(*args, **kwargs)
+
+    async def admit(wire, *args, **kwargs):
+        # Read at the wire boundary: optional state never precedes the hub allow.
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='conversation_file_withholding'"
+            ).fetchone()
+        assert bool(exists) == (mode == "diagnostic_schema")
+        admissions.append(kwargs)
+        if mode == "disable_before_first_post" and len(admissions) == 1:
+            disable_bridge()
+        await http.conversation_admit(*args, **{k: v for k, v in kwargs.items() if k != "access"})
+        answer = await original_admit(wire, *args, **kwargs)
+        if lost:
+            raise TimeoutError("synthetic lost admit response")
+        return answer
+
+    async def replies(wire, conversation, root, **kwargs):
+        assert (conversation, root) == (CONVERSATION_ID, thread_root_id)
+        assert kwargs["endpoint_id"] == owner.endpoint_id
+        assert kwargs["after_seq"] == 1 and kwargs["limit"] == 1
+        return {
+            "replies": [
+                {
+                    "id": MESSAGE_ID,
+                    "seq": 1,
+                    "body": history_body,
+                    "file_count": 1,
+                    "thread_root_id": thread_root_id,
+                }
+            ]
+        }
+
+    original_call = Runner.__call__
+
+    def call(runner, prompt, *, default_model):
+        prompts.append(prompt)
+        if ready and mode == "disable_in_screen":
+            disable_bridge()
+        if ready and mode == "revoke_in_screen":
+            with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+                conn.execute("UPDATE enrollments SET consent_ref='' WHERE credential_id=?", (7,))
+        if ready and mode == "timeout":
+            raise TimeoutError("synthetic timeout")
+        if ready and mode == "moved_policy":
+            store.publish_screening_policy(
+                owner,
+                version=SCREENING_VERSION_V2,
+                template_sha256=SCREENING_TEMPLATE_V2_SHA256,
+                default_model=SONNET[1],
+                revision="moved-during-file-screen",
+            )
+        reply, model = original_call(runner, prompt, default_model=default_model)
+        return reply, "not-allowlisted" if ready and mode == "wrong_model" else model
+
+    monkeypatch.setattr(tcd.FakeWire, "conversation_body", body)
+    monkeypatch.setattr(tcd.FakeWire, "conversation_admit", admit)
+    monkeypatch.setattr(tcd.FakeWire, "put_delivery_state", put, raising=False)
+    monkeypatch.setattr(tcd.FakeWire, "status", status, raising=False)
+    monkeypatch.setattr(tcd.FakeWire, "fetch_attachment", fetch, raising=False)
+    monkeypatch.setattr(Runner, "__call__", call)
+    provider_sends = []
+    if mode == "disable_before_provider_wire":
+        from local_operator.team_bridge.model_boundary import _ChargingAsyncTransport
+
+        original_dispatch = screening._dispatch_single
+        proxy = _ChargingAsyncTransport(
+            httpx.MockTransport(
+                lambda request: provider_sends.append(request) or httpx.Response(200)
+            ),
+            lambda: None,
+        )
+
+        async def dispatch(*args, **kwargs):
+            if not ready:
+                return await original_dispatch(*args, **kwargs)
+            await asyncio.sleep(0)
+            disable_bridge()
+            await proxy.handle_async_request(httpx.Request("POST", "https://provider.invalid"))
+            pytest.fail("detached file provider request must be fenced")
+
+        monkeypatch.setattr(screening, "_dispatch_single", dispatch)
+    runner = Runner(NEW_WORK)
+    policy = Policy()
+    if mode == "v8_replay":
+        monkeypatch.setattr(obs, "_HUB_SUPPORT", {})
+        monkeypatch.setattr(obs, "_REFUSED_UNTIL", {})
+        policy.files_version = tb_client.screening_files_version(v8_offer)
+        assert policy.files_version == tb_client.SCREENING_VERSION_FILES_V8
+    server, wakes, run = _spine(
+        monkeypatch, config_dir, owner, runner, thread_root_id=thread_root_id, policy=policy
+    )
+    monkeypatch.setattr(tcd.FakeWire, "conversation_replies", replies, raising=False)
+    monkeypatch.setattr(conv, "_screener_sees_images", lambda _: False)
+    server.include_history_body = False
+    assert run()["code"] == hr.WORK_SCOPE_HOLD
+    _decide(config_dir, owner, "deliver")
+    release = store.owner_release(owner, MESSAGE_ID)
+    assert release is not None
+    ready = True  # file permission/preview changes; the signed body tuple must not.
+    if mode in ("hold", "diagnostic_schema", "screen_refused_503", "lost_body_only"):
+        runner.reply = "VERDICT: hold\nREASON: I cannot judge these attachments."
+    else:
+        runner.reply = {
+            "bounce": "VERDICT: bounce\nREASON: spam.",
+            "junk": "VERDICT: deliver\nREASON: ",
+        }.get(mode, DELIVER)
+    if mode == "budget":
+
+        def exhausted(*args, **kwargs):
+            raise StoreRefused("logical_budget_exhausted", "fixture")
+
+        monkeypatch.setattr(type(store), "reserve_screening_attempt", exhausted)
+    if mode == "diagnostic_schema":
+        with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+            conn.execute("CREATE TABLE conversation_file_withholding (wrong TEXT)")
+    before_puts = len(puts)
+    result = run()
+    if mode in ("disable_in_admit_http", "disable_in_replay_http"):
+        assert result["action"] == "hold" and not wakes
+        assert len(posts) == 1
+        if mode == "disable_in_replay_http":
+            assert len(puts) == before_puts + 1  # first 503 publishes while live
+
+            async def history_http(wire, *args, access, **kwargs):
+                return await http.conversation_messages(*args, **kwargs)
+
+            monkeypatch.setattr(tcd.FakeWire, "conversation_messages", history_http)
+            before_puts = len(puts)
+            assert run()["action"] == "hold"
+        assert len(puts) == before_puts and len(posts) == 1 and not wakes
+        return
+    if mode.startswith(("disable_", "revoke_")):
+        expected = "bridge_off" if mode.startswith("disable_") else "consent_revoked"
+        assert result["code"] == expected, result
+        assert posts == wakes == provider_sends == [] and len(puts) == before_puts
+        before_draw = ("disable_after_file", "disable_before_provider_wire")
+        assert len(prompts) == (1 if mode in before_draw else 2)
+        if mode in ("disable_in_screen", "disable_before_first_post"):
+            snapshot = (len(prompts), len(file_fetches))
+            set_bridge()
+            assert run()["action"] == "delivered"
+            assert snapshot == (len(prompts), len(file_fetches))
+            assert len(posts) == len(wakes) == 1
+            if mode == "disable_in_screen":
+                assert "files_hash" not in posts[0][1]  # no completed file decision to replay
+            else:
+                assert posts[0][1]["files_hash"] == commitment
+        return
+    if mode == "corrupt_journal":
+        assert result["action"] == "hold" and not server.admits and not wakes
+        snapshot = (len(prompts), len(file_fetches))
+        for phase, template, count, reason in (
+            ("new", tb_client.SCREENING_TEMPLATE_V4_SHA256, None, None),
+            ("fallback", tb_client.SCREENING_TEMPLATE_V4_SHA256, None, None),
+            ("unknown", tb_client.SCREENING_TEMPLATE_V4_SHA256, None, None),
+            ("staged", "b" * 64, None, None),
+            ("staged", tb_client.SCREENING_TEMPLATE_V4_SHA256, 1, "screen_refused"),
+        ):
+            with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+                conn.execute("PRAGMA ignore_check_constraints=ON")  # simulate damaged storage
+                conn.execute(
+                    "UPDATE owner_release_admissions SET phase=?, template_sha256=?, "
+                    "file_count=?, file_reason=?",
+                    (phase, template, count, reason),
+                )
+            assert run()["code"] == "admission_unverified"
+            assert len(posts) == 1 and not server.admits and not wakes
+        assert (len(prompts), len(file_fetches)) == snapshot
+        return
+    terminal = ("refused", "hub_403", "legacy_unknown", "stale_policy")
+    if mode in (
+        *terminal,
+        "precommit_503",
+        "v8_replay",
+        "fallback_503",
+        "unsupported_503",
+        "screen_refused_503",
+        *ambiguous_403,
+    ):
+        assert result["action"] == "hold" and not server.admits and not wakes
+        assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) is None
+        snapshot = (len(prompts), len(file_fetches))
+        if mode == "legacy_unknown":
+            with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+                conn.execute("DROP TABLE owner_release_admissions")
+        if mode == "stale_policy":
+            store.publish_screening_policy(
+                owner,
+                version=SCREENING_VERSION_V2,
+                template_sha256=SCREENING_TEMPLATE_V2_SHA256,
+                default_model=SONNET[1],
+                revision="moved-after-staging",
+            )
+        if mode == "precommit_503":
+            set_bridge(hold_release=False)
+            assert run()["code"] == "receipt_unavailable"
+            assert len(posts) == 1
+            set_bridge()
+            changed_files = True
+            assert run()["code"] == "admission_unverified"
+            assert len(posts) == 1
+            changed_files = False
+        if mode in ambiguous_403:
+            original_history = tcd.FakeWire.conversation_messages
+
+            async def rejected_history(wire, *args, **kwargs):
+                page = await original_history(wire, *args, **kwargs)
+                page["messages"][0]["body_state"] = {"state": "rejected"}
+                return page
+
+            with monkeypatch.context() as patch:
+                patch.setattr(tcd.FakeWire, "conversation_messages", rejected_history)
+                assert run()["code"] == "admission_unverified"
+                assert len(posts) == 1 and not server.admits and not wakes
+        if mode in terminal:
+            for _ in range(2):
+                assert run()["code"] == "admission_unverified"
+            assert len(posts) == 1 and not server.admits and not wakes
+        else:
+            exact = posts[-1]
+            assert run()["action"] == "delivered"
+            server.include_history_body = True
+            assert run()["action"] == "duplicate"
+            if mode == "v8_replay":
+                assert len(prompts) == 2 and prompts[-1].startswith(
+                    tb_client.SCREENING_TEMPLATE_FILES_V8.split("{{", 1)[0]
+                )
+                assert payload.decode() in prompts[-1] and BODY not in prompts[-1]
+                path, first_body, first_bytes = exact
+                first_body = dict(first_body)
+                assert first_body.pop(obs.WIRE_KEY)["selection_stage"] == "preferred"
+                assert first_body["files_hash"] == commitment
+                assert first_body["template_sha256"] == tb_client.SCREENING_TEMPLATE_FILES_V8_PIN
+                assert posts[-1][:2] == (path, first_body)
+                assert first_bytes.startswith(posts[-1][2][:-1])  # only telemetry was removed
+            else:
+                assert posts[-1] == exact
+            assert len(posts) == (3 if mode == "fallback_503" else 2)
+            assert len(server.admits) == len(wakes) == 1
+            assert store.owner_release(owner, MESSAGE_ID)["outcome"] == "admitted"
+            reason = file_reason or ("grant_refused" if mode == "fallback_503" else None)
+            if reason:
+                assert "1 file not included:" in wakes[0]
+                assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) == (
+                    1,
+                    reason,
+                )
+                [item] = holds.list_holds(config_dir, owner)["history"]
+                assert item["decision"]["files_not_included"] == {"count": 1, "reason": reason}
+            if mode in ambiguous_403:
+                assert "files_hash" not in posts[0][1] and not file_fetches
+        assert snapshot == (len(prompts), len(file_fetches))
+        return
+    if lost:
+        assert result["action"] == "hold" and not wakes
+        assert len(admissions) == 1 and admissions[0]["files_hash"] == (
+            None if file_reason else commitment
+        )
+        assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) is None
+        snapshot = (len(prompts), len(file_fetches))
+        # After the failed reply, the actual history endpoint must show the
+        # exact body. Its file projection is count-only in every replay case.
+        original_history = tcd.FakeWire.conversation_messages
+
+        async def history(wire, *args, **kwargs):
+            assert thread_root_id is None, "replies are not on the timeline"
+            page = await original_history(wire, *args, **kwargs)
+            for row in page["messages"]:
+                if row["id"] == MESSAGE_ID:
+                    row.update(body=history_body, file_count=1)
+            return page
+
+        monkeypatch.setattr(tcd.FakeWire, "conversation_messages", history)
+        if mode == "lost_mixed":
+            monkeypatch.setattr(conv, "_screener_sees_images", lambda _: True)
+        history_body = "wrong body"
+        assert run()["code"] == "admission_unverified"
+        assert not wakes and len(admissions) == 1
+        history_body = BODY
+        set_bridge(hold_release=False)
+        assert run()["action"] == "delivered"
+        assert run()["action"] == "duplicate"
+        assert snapshot == (len(prompts), len(file_fetches))
+        assert len(admissions) == len(wakes) == 1
+        if file_reason is None:
+            assert "not visible in this read" in wakes[0]
+            assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) is None
+        else:
+            assert "1 file not included:" in wakes[0]
+            assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) == (
+                1,
+                file_reason,
+            )
+            [item] = holds.list_holds(config_dir, owner)["history"]
+            assert item["decision"]["files_not_included"] == {"count": 1, "reason": file_reason}
+        assert store.owner_release(owner, MESSAGE_ID)["outcome"] == "admitted"
+        return
+    assert result["action"] == "delivered", result
+    if mode == "grant_refusal":
+        assert len(admissions) == 2 and admissions[0]["files_hash"] == commitment
+    else:
+        assert len(admissions) == 1
+    admission = admissions[-1]
+    assert admission["verdict"] == "allow"
+    assert admission.get("attachments_hash") is None
+    receipt = store.receipt_for_message(owner, MESSAGE_ID)
+    assert receipt is not None and receipt["template_sha256"] == hr.OWNER_RELEASE_SHA256
+    assert receipt["envelope_digest"] == release["envelope_digest"]
+    if mode not in ("junk", "timeout"):
+        no_draw = ("unsupported", "budget", "transport", "status_503", "unfetchable")
+        assert len(prompts) == (1 if mode in no_draw else 2)
+    if len(prompts) == 2:
+        assert prompts[-1].startswith(tb_client.SCREENING_TEMPLATE_V4.split("{{", 1)[0])
+        assert "<submission-" in prompts[-1] and payload.decode() in prompts[-1]
+        assert BODY not in prompts[-1]
+    if file_reason is None:
+        assert admission["files_hash"] == commitment
+        assert admission["template_sha256"] == tb_client.SCREENING_TEMPLATE_V4_SHA256
+        assert "not included" not in wakes[0]
+    else:
+        assert admission["files_hash"] is None
+        assert "1 file not included:" in wakes[0]
+        settled = holds.list_holds(config_dir, owner)["history"]
+        [item] = [item for item in settled if item["message_id"] == MESSAGE_ID]
+        if mode == "diagnostic_schema":
+            assert "files_not_included" not in item["decision"]
+            assert item["decision"]["outcome"] == "admitted" and len(wakes) == 1
+            return
+        assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) == (
+            1,
+            file_reason,
+        )
+        assert item["decision"]["files_not_included"] == {"count": 1, "reason": file_reason}
+        from local_operator.team_bridge import holds_cli
+
+        report = holds_cli.collect(config_dir)
+        assert report["history"][0]["decision"] == item["decision"]
+        assert f"files_not_included.reason={file_reason}" in holds_cli.render(report)
+        client = files._HistoryClient({})
+        runtime = BridgeRuntime(
+            owner=owner,
+            tenant_id=owner.tenant_id,
+            config_dir=config_dir,
+            client=cast(TeamBridgeClient, client),
+            session_id="s1",
+        )
+        row = {"id": MESSAGE_ID, "seq": 1, "body": BODY, "file_count": 1}
+        states = {}
+        blocks = asyncio.run(
+            files._history_files(
+                runtime,
+                CONVERSATION_ID,
+                {"messages": [row]},
+                owner.endpoint_id,
+                states,
+            )
+        )
+        assert states[id(row)]["reason"] == file_reason
+        assert "1 file not included:" in blocks[0]
+        assert client.calls == []
+        foreign = {}
+        asyncio.run(
+            files._history_files(
+                runtime,
+                CONVERSATION_ID,
+                {"messages": [row]},
+                "bep_other",
+                foreign,
+            )
+        )
+        assert foreign[id(row)]["reason"] == "no_grant"
+
+    if mode == "allow":
+        # Old hub history can lack descriptors and old rows lack diagnostics;
+        # the signed body receipt proves its scope, not a safety category.
+        digest = hashlib.sha256(BODY.encode()).hexdigest()
+        assert store.file_withholding_readonly(
+            owner,
+            CONVERSATION_ID,
+            MESSAGE_ID,
+            history_count=1,
+            body_sha256=digest,
+        ) == (1, "legacy_release")
+        assert (
+            store.file_withholding_readonly(
+                owner,
+                CONVERSATION_ID,
+                MESSAGE_ID,
+                history_count=1,
+                body_sha256="0" * 64,
+            )
+            is None
+        )
+
+    if mode in ("allow", "hold"):
+        # The hub has a write-once body admission. A replay neither fetches
+        # for screening nor posts a replacement allow or cards.
+        original_history = tcd.FakeWire.conversation_messages
+
+        async def history(wire, *args, **kwargs):
+            assert kwargs["endpoint_id"] == owner.endpoint_id
+            page = await original_history(wire, *args, **kwargs)
+            for row in page["messages"]:
+                if row["id"] == MESSAGE_ID:
+                    row["body"] = BODY
+                    row["file_count"] = 1
+            return page
+
+        monkeypatch.setattr(tcd.FakeWire, "conversation_messages", history)
+        prompt_count = len(prompts)
+        assert run()["action"] == "duplicate"
+        assert len(prompts) == prompt_count and len(admissions) == 1
+        assert store.file_withholding_readonly(owner, CONVERSATION_ID, MESSAGE_ID) == (
+            None if mode == "allow" else (1, file_reason)
+        )
+
+    stored = store.owner_release(owner, MESSAGE_ID)
+    assert stored is not None and stored["outcome"] == "admitted"
+    assert stored["signature"] == release["signature"]
+    assert len(wakes) == 1
+    [notice] = _notices(config_dir)
+    assert notice["dismissed"] is True
+    assert notice["revision"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["screen_get", "admit", "held_put"])
+async def test_bridge_disable_during_oauth_refresh_fences_file_http_retry(
+    rig, monkeypatch, operation
+) -> None:
+    import httpx
+
+    from local_operator.team_bridge import client as tb_client
+    from local_operator.team_bridge.connector.wake import _producer_fence
+    from local_operator.team_bridge.store import StoreRefused
+    from tests.unit.team_bridge.test_client import FILE_AID, FakeStore, _make_client
+
+    config_dir, store, owner = rig
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(401, json={"code": "unauthorized"})
+
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda _: True)
+    client = _make_client(handler, store=FakeStore(refresh={"access": "refreshed"}))
+    access = await client.current_access()
+    refresh = client._refreshed_access
+    refreshes = []
+
+    async def refresh_then_disable(pinned):
+        refreshed = await refresh(pinned)
+        refreshes.append(refreshed)
+        (config_dir / "config.yml").write_text(
+            json.dumps({"values": {"team_bridge": {"enabled": False}}}), encoding="utf-8"
+        )
+        return refreshed
+
+    monkeypatch.setattr(client, "_refreshed_access", refresh_then_disable)
+    captured = SimpleNamespace(credential_id=owner.credential_id)
+
+    def guard():
+        code = _producer_fence(store, owner, captured, None)
+        if code:
+            raise StoreRefused(code, "fixture fence")
+
+    with pytest.raises(StoreRefused) as refusal:
+        if operation == "admit":
+            await client.conversation_admit(
+                CONVERSATION_ID,
+                MESSAGE_ID,
+                verdict="allow",
+                body_hash="1" * 64,
+                files_hash="2" * 64,
+                template_sha256=tb_client.SCREENING_TEMPLATE_V4_SHA256,
+                tenant_id=owner.tenant_id,
+                endpoint_id=owner.endpoint_id,
+                access=access,
+                pre_http_guard=guard,
+            )
+        elif operation == "held_put":
+            await client.put_delivery_state(
+                CONVERSATION_ID,
+                MESSAGE_ID,
+                tenant_id=owner.tenant_id,
+                endpoint_id=owner.endpoint_id,
+                hold_class="awaiting_review",
+                access=access,
+                pre_http_guard=guard,
+            )
+        else:
+            await client.fetch_attachment(
+                CONVERSATION_ID,
+                MESSAGE_ID,
+                FILE_AID,
+                purpose="screen",
+                tenant_id=owner.tenant_id,
+                endpoint_id=owner.endpoint_id,
+                served_types=(tb_client.FILE_SERVED_MIME,),
+                access=access,
+                pre_http_guard=guard,
+            )
+    assert refusal.value.code == "bridge_off"
+    assert len(refreshes) == len(requests) == 1
 
 
 def test_spine_discard_rejects_with_no_wake(rig, monkeypatch) -> None:
