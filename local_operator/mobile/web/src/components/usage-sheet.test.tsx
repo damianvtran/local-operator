@@ -84,6 +84,46 @@ it("shows the daemon's passive allowance note instead of a stale balance warning
 	expect(screen.queryByText(/0 credits/)).toBeNull();
 });
 
+it("drops only the timed Ultra verdict at its reset while the sheet stays open", async () => {
+	vi.useFakeTimers();
+	const start = Date.now();
+	// Between minute ticks, so the old countdown timer cannot accidentally pass this.
+	const reset = start + 60_250;
+	const spent = limit({
+		window: "1mo", exhausted: true, tone: "exhausted", remaining_fraction: 0, resets_at_ms: reset,
+		amount: { used: null, limit: null, remaining: null, used_fraction: 1, unit: "percent" },
+	});
+	const ultra = report({ provider: "google-ai-ultra", provider_name: "Google AI Ultra", account_count: 2,
+		account_index: 0, state: "available", fetched_at: start, limits: [spent] });
+	const notes = "Historical observation without reset timing.";
+	vi.mocked(getUsage).mockResolvedValue(envelope([
+		ultra,
+		{ ...ultra, account_index: 1, state: "unavailable", limits: [], notes },
+		report({ provider_name: "OpenAI", state: "available", limits: [spent] }),
+	]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+	const ultraCards = within(screen.getByRole("heading", { name: "Google AI Ultra" }).parentElement!);
+	const openai = within(screen.getByRole("heading", { name: "OpenAI" }).parentElement!);
+	await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+	await act(async () => { await vi.advanceTimersByTimeAsync(249); });
+	expect(ultraCards.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
+	expect(ultraCards.queryByText("Amount not reported")).toBeNull();
+
+	await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+	expect(ultraCards.queryByRole("progressbar")).toBeNull();
+	expect(ultraCards.getByText("Amount not reported")).toBeTruthy();
+	expect(ultraCards.getByText(notes)).toBeTruthy();
+	expect(openai.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
+
+	await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+	expect(ultraCards.getByText("Amount not reported")).toBeTruthy();
+	expect(ultraCards.queryByText("Exhausted")).toBeNull();
+	expect(getUsage).toHaveBeenCalledTimes(1);
+	expect(refreshUsage).toHaveBeenCalledTimes(1);
+	expect(ultra.limits).toEqual([spent]);
+});
+
 it("labels accounts only when a provider has several, in login order", async () => {
 	vi.mocked(getUsage).mockResolvedValue(envelope([
 		report({ provider: "anthropic", account_index: 1, account_count: 2, limits: [limit({ amount: { used: null, limit: null, remaining: null, used_fraction: 1, unit: "percent" }, exhausted: true })] }),

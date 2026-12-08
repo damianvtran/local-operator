@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.providers.usage import (
+    PASSIVE_USAGE_PROVIDERS,
     RESET_CONSUME_OUTCOMES,
     passive_usage_note,
     usage_report_state,
@@ -530,6 +531,9 @@ class UsageReports(BaseModel):
     reports: list[dict[str, Any]]
     source: Literal["cached", "live"]
     fetched_at: int
+    # For an unscoped census that includes Ultra, whether any other login can
+    # query a quota API. A cache miss for that login does not mean it is absent.
+    probe_available: bool | None = None
 
 
 class Report(BaseModel):
@@ -766,7 +770,13 @@ async def usage(
             if live
             else controller.cached_usage_reports(provider)
         )
-        return reply(_usage_result(reports, live=live))
+        result = _usage_result(reports, live=live)
+        if provider is None and any(row.provider == "google-ai-ultra" for row in reports):
+            result["probe_available"] = any(
+                target not in PASSIVE_USAGE_PROVIDERS
+                for target in controller.usage_reportable_providers()
+            )
+        return reply(result)
     finally:
         controller.close()
 

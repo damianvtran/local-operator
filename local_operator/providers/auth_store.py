@@ -2737,6 +2737,8 @@ class AuthStore:
                         # The allowance belongs to the Google subject, not its
                         # expiring consent grant or locally rotated proof key.
                         sealed["allowance_observation"] = prior.data["allowance_observation"]
+                    # The send watermark, unlike the display, belongs to the
+                    # replaced grant. In-flight writes still check its key ref.
                 row = self._upsert_credential_metadata("google-ai-ultra", sealed, _notify=False)
         except BaseException:
             if not any(
@@ -3327,16 +3329,27 @@ class AuthStore:
                 # Delay renewal until the next actual request, on this same row.
                 data["expires"] = min(data.get("expires") or observed_at, observed_at)
                 return True
-            last = data.get("allowance_observation")
-            if isinstance(last, dict) and sent_at_ms < last.get("sent_at", 0):
-                return False
+            # Keep ordering even when success leaves no usage to display. At
+            # the same millisecond, a serving turn wins over exhaustion: the
+            # timestamps cannot prove that the 429 was from a later send.
+            last = data.get("allowance_outcome")
+            if isinstance(last, dict):
+                last_sent = last.get("sent_at")
+                if type(last_sent) is int and (
+                    sent_at_ms < last_sent
+                    or (sent_at_ms == last_sent and (outcome == "exhausted" or last.get("served")))
+                ):
+                    return False
+            data["allowance_outcome"] = {"sent_at": sent_at_ms, "served": outcome == "served"}
             if outcome == "served":
-                return data.pop("allowance_observation", None) is not None
-            data["allowance_observation"] = {
-                "sent_at": sent_at_ms,
-                "observed_at": observed_at,
-                "resets_at": (observed_at + retry_after_ms) if retry_after_ms is not None else None,
-            }
+                data.pop("allowance_observation", None)
+            else:
+                data["allowance_observation"] = {
+                    "observed_at": observed_at,
+                    "resets_at": (
+                        (observed_at + retry_after_ms) if retry_after_ms is not None else None
+                    ),
+                }
             return True
 
         return self._update_payload(access.credential_id, update)

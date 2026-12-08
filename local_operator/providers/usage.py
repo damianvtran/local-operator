@@ -2971,6 +2971,10 @@ def google_ai_ultra_usage_report(credential: Mapping[str, Any]) -> UsageReport:
 
 def passive_usage_note(report: UsageReport) -> str | None:
     """Allowlist only local explanatory copy, no provider prose or identity."""
+    # Cached provider data is not necessarily the annotated string. Keep the
+    # pre-Ultra guard so malformed values never reach the hash-based allowlist.
+    if not isinstance(report.notes, str):
+        return None
     if report.provider == "meta-muse" and report.notes in META_MUSE_USAGE_NOTES:
         return report.notes
     if report.provider == "google-ai-ultra":

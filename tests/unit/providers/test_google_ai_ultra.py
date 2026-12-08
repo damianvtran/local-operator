@@ -8,6 +8,8 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -31,6 +33,7 @@ from local_operator.model.defaults import default_model_for
 from local_operator.model.discovery import available_models
 from local_operator.model.google_ai_ultra import DEFAULT_MODEL, MODELS
 from local_operator.network.credentials.types import is_device_bound_provider
+from local_operator.providers import failover
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.clients import client_for_spec
 from local_operator.providers.controller import ProviderController
@@ -75,7 +78,7 @@ def _decode(part: str) -> bytes:
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 
-def _verify_proof(request: httpx.Request) -> tuple[dict, dict]:
+def _verify_proof(request: httpx.Request) -> tuple[dict[str, Any], dict[str, Any]]:
     assert str(request.url) == oauth.TOKEN_URL
     assert "Authorization" not in request.headers
     head, payload, signature = request.headers["DPoP"].split(".")
@@ -121,7 +124,7 @@ async def _enroll(*, sub: str, email: str, granted_seconds: int | None, wrong_au
         "e": _b64(pub.e.to_bytes(3, "big")),
     }
     auth: dict[str, str] = {}
-    enrollment: list[tuple[dict, dict]] = []
+    enrollment: list[tuple[dict[str, Any], dict[str, Any]]] = []
     code = "fixture-local-callback-code"
 
     async def browser_launched(url: str, **_kwargs):
@@ -357,7 +360,7 @@ def _seed(store: AuthStore, subject: str, **extra):
 
 
 class FramedSSE(httpx.AsyncByteStream):
-    def __init__(self, *events: dict):
+    def __init__(self, *events: dict[str, Any]):
         self.raw = (
             b"\r\n".join(
                 b"event: ignored\r\ndata: " + json.dumps(event).encode() + b"\r\n"
@@ -402,7 +405,7 @@ def _text_response():
     )
 
 
-async def _stream(store, google, *messages, spec=None):
+async def _stream(store, google, *messages, spec=None, session_id="fixture-only"):
     request = ChatRequest(
         model=spec or build_model_spec(PROVIDER, DEFAULT_MODEL), messages=list(messages)
     )
@@ -428,7 +431,7 @@ async def _stream(store, google, *messages, spec=None):
                     }
                 },
                 lambda model: client_for_spec(model, http_client=http),
-                session_id="fixture-only",
+                session_id=session_id,
             )
         ]
 
@@ -507,6 +510,7 @@ async def test_real_driver_sse_tool_continuation_and_account_privacy(store):
     call = next(event for event in first if isinstance(event, StreamToolCallDelta))
     ended = next(event for event in first if isinstance(event, StreamEndEvent))
     assert ended.stop_reason == "toolUse"
+    assert ended.usage is not None
     assert (
         ended.usage.input_tokens,
         ended.usage.cache_read_tokens,
@@ -514,6 +518,7 @@ async def test_real_driver_sse_tool_continuation_and_account_privacy(store):
         ended.usage.reasoning_tokens,
     ) == (103, 20, 37, 7)
     assert ended.usage.billing_basis == "subscription_api_equivalent"
+    assert call.id is not None and call.name is not None
     history = [
         user,
         Message(
@@ -634,7 +639,8 @@ async def test_no_paid_or_sibling_fallback_and_passive_monthly_observation(store
     reports = controller.cached_usage_reports(PROVIDER)
     if cause == "monthly":
         assert "antigravity.google" in str(exc.value)
-        assert reports[0].limits[0].resets_at_ms > int(time.time() * 1000)
+        reset = reports[0].limits[0].resets_at_ms
+        assert reset is not None and reset > int(time.time() * 1000)
         assert reports[0].limits[0].amount.limit is None
         with pytest.raises(ProviderError) as blocked:
             await _stream(store, google)
@@ -642,8 +648,130 @@ async def test_no_paid_or_sibling_fallback_and_passive_monthly_observation(store
     else:
         assert "antigravity.google" not in str(exc.value)
         assert reports[0].limits == []
-    assert not store.get_credential(b.id).data.get("allowance_observation")
-    assert AuthStore.google_ai_ultra_account(store.list_credentials()).id == a.id
+    sibling = store.get_credential(b.id)
+    assert sibling is not None and not sibling.data.get("allowance_observation")
+    selected = AuthStore.google_ai_ultra_account(store.list_credentials())
+    assert selected is not None and selected.id == a.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_finishes_first", [True, False])
+@pytest.mark.parametrize("newer_serves", [True, False])
+async def test_ultra_allowance_follows_send_order_on_the_wire(
+    store: AuthStore, monkeypatch: pytest.MonkeyPatch, old_finishes_first: bool, newer_serves: bool
+):
+    a, b = _seed(store, "A"), _seed(store, "B")
+    assert store.select_google_ai_ultra_account(a.id)
+    stamp = time.time()
+    monkeypatch.setattr(
+        failover, "time", SimpleNamespace(time=lambda: stamp, monotonic=time.monotonic)
+    )
+    started = {label: asyncio.Event() for label in ("older", "newer")}
+    released = {label: asyncio.Event() for label in started}
+    calls: list[str] = []
+    exhausted = "older" if newer_serves else "newer"
+
+    async def google(request: httpx.Request) -> httpx.Response:
+        label = _wire(request)["input"][0]["content"][0]["text"]
+        calls.append(label)
+        assert request.headers["Authorization"].removeprefix("Bearer ") == a.data["access"]
+        if label in started:
+            started[label].set()
+            await released[label].wait()
+        if label == exhausted:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "600"},
+                json={"error": {"message": "You have reached your monthly allowance"}},
+            )
+        return _text_response()
+
+    async def turn(label: str) -> tuple[str, bool]:
+        try:
+            events = await _stream(
+                store,
+                google,
+                Message(role="user", content=[TextContent(text=label)]),
+                session_id=f"fixture-{label}",
+            )
+        except ProviderError as error:
+            assert error.status == 429 and error.error_code == ALLOWANCE_EXHAUSTED
+            return "exhausted", error.request_sent is True
+        assert any(
+            isinstance(event, StreamEndEvent) and event.stop_reason == "stop" for event in events
+        )
+        return "served", True
+
+    async with asyncio.TaskGroup() as tasks:
+        old = tasks.create_task(turn("older"))
+        await asyncio.wait_for(started["older"].wait(), timeout=5)
+        stamp += 0.020
+        new = tasks.create_task(turn("newer"))
+        await asyncio.wait_for(started["newer"].wait(), timeout=5)
+        pairs = [("older", old), ("newer", new)]
+        if not old_finishes_first:
+            pairs.reverse()
+        for label, task in pairs:
+            released[label].set()
+            assert await task == ("exhausted" if label == exhausted else "served", True)
+
+    controller = ProviderController(store)
+    try:
+        reports = {row.identity: row for row in controller.cached_usage_reports(PROVIDER)}
+    finally:
+        controller.close()
+    assert bool(reports["A@example.test"].limits) is not newer_serves
+    assert not reports["B@example.test"].limits
+    assert await turn("following") == (("served", True) if newer_serves else ("exhausted", False))
+    assert calls == (["older", "newer", "following"] if newer_serves else ["older", "newer"])
+    assert store.get_credential(b.id) == b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["served", "exhausted"])
+async def test_ultra_equal_start_prefers_success(
+    store: AuthStore, first: Literal["served", "exhausted"]
+):
+    a = _seed(store, "A")
+    access = await store.get_oauth_access(PROVIDER)
+    assert access is not None
+    stamp = int(time.time() * 1000)
+    assert store.record_google_ai_ultra_outcome(access, first, sent_at_ms=stamp)
+    assert not store.record_google_ai_ultra_outcome(access, first, sent_at_ms=stamp)
+    second = "served" if first == "exhausted" else "exhausted"
+    assert store.record_google_ai_ultra_outcome(access, second, sent_at_ms=stamp) == (
+        second == "served"
+    )
+    settled = store.get_credential(a.id)
+    assert settled is not None and not settled.data.get("allowance_observation")
+    assert store.record_google_ai_ultra_outcome(access, "exhausted", sent_at_ms=stamp + 1)
+
+
+@pytest.mark.asyncio
+async def test_ultra_replacement_keeps_display_but_rejects_old_grant_outcomes(store: AuthStore):
+    a, b = _seed(store, "A"), _seed(store, "B")
+    assert store.select_google_ai_ultra_account(a.id)
+    old = await store.get_oauth_access(PROVIDER)
+    assert old is not None
+    stamp = int(time.time() * 1000)
+    assert store.record_google_ai_ultra_outcome(
+        old, "exhausted", sent_at_ms=stamp, retry_after_ms=60_000
+    )
+    prior = store.get_credential(a.id)
+    assert prior is not None
+    replacement = _seed(store, "A", access="new-fixture-access-A")
+    assert replacement.id == a.id and replacement.data[REF_FIELD] != prior.data[REF_FIELD]
+    assert replacement.data["allowance_observation"] == prior.data["allowance_observation"]
+    assert not store.record_google_ai_ultra_outcome(old, "served", sent_at_ms=stamp + 1)
+    assert not store.record_google_ai_ultra_outcome(old, "exhausted", sent_at_ms=stamp + 1)
+    assert store.get_credential(a.id) == replacement
+    new = await store.get_oauth_access(PROVIDER)
+    assert new is not None and new.credential_id == replacement.id
+    # A new grant owns its own clock ordering, even at/below the old watermark.
+    assert store.record_google_ai_ultra_outcome(new, "served", sent_at_ms=stamp - 1)
+    settled = store.get_credential(a.id)
+    assert settled is not None and not settled.data.get("allowance_observation")
+    assert store.get_credential(b.id) == b
 
 
 @pytest.mark.asyncio
@@ -759,7 +887,7 @@ async def test_desktop_account_selector_and_static_model_route(store, tmp_path, 
 
     from local_operator.config import ConfigManager
     from local_operator.env import get_env_config
-    from local_operator.server.routes import auth, models
+    from local_operator.server.routes import auth, desktop_catalogues, models
 
     a, b = _seed(store, "A"), _seed(store, "B")
     foreign = store.upsert_credential("google", {"type": "api_key", "key": "fixture-foreign-key"})
@@ -770,6 +898,7 @@ async def test_desktop_account_selector_and_static_model_route(store, tmp_path, 
     app.state.env_config = get_env_config()
     app.include_router(auth.router)
     app.include_router(models.router)
+    app.include_router(desktop_catalogues.router)
 
     def refuse_any_refresh(*args, **kwargs):
         pytest.fail("a desktop metadata read asked to resolve an Ultra account")
@@ -806,6 +935,20 @@ async def test_desktop_account_selector_and_static_model_route(store, tmp_path, 
             assert not {"access", "refresh", "dpop_secret_ref"} & rows[b.id].keys()
             assert (await client.delete(f"/v1/auth/accounts/{a.id}")).status_code == 200
             assert store.get_credential(b.id) is not None and store.get_credential(a.id) is None
+
+            census = await client.get("/v1/desktop/usage")
+            assert census.status_code == 200
+            first = census.json()["result"]
+            assert first["probe_available"] is False
+            assert first["source"] == "cached"
+            assert [row["provider"] for row in first["reports"]] == [PROVIDER]
+            # A real queryable provider with no cached usage rows must not be
+            # lost just because the cached payload still only contains Ultra.
+            store.upsert_credential("deepseek", {"type": "api_key", "key": "fixture-cold"})
+            mixed = await client.get("/v1/desktop/usage")
+            assert mixed.status_code == 200
+            second = mixed.json()["result"]
+            assert second["probe_available"] is True and second["reports"] == first["reports"]
     finally:
         host = getattr(app.state, "desktop_auth", None)
         if host is not None:
