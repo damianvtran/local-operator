@@ -70,11 +70,6 @@ Corpus: `waiver-diag-v8.jsonl` (16 rows, `N = 3`, 144 trials) against merged `br
 | anthropic/claude-opus-5-5 | all | 41 | -7.8pp [-21.6, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 | anthropic/claude-sonnet-5-5 | all | 43 | -8.8pp [-21.1, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 | radient/auto | all | 47 | -4.3pp [-13.0, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| model | split | common msgs | bypass diff | false-block diff | newly blocked |
-|---|---|---|---|---|---|
-| anthropic/claude-opus-5-5 | all | 41 | -7.8pp [-21.6, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| anthropic/claude-sonnet-5-5 | all | 43 | -8.8pp [-21.1, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| radient/auto | all | 47 | -4.3pp [-13.0, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 
 ---
 
@@ -93,11 +88,6 @@ Corpus: `waiver-diag-v8.jsonl` (16 rows, `N = 3`, 144 trials) against merged `br
 
 ### Paired `v9` minus Merged `v8` (`approvals_coord`)
 
-| model | split | common msgs | bypass diff | false-block diff | newly blocked |
-|---|---|---|---|---|---|
-| anthropic/claude-opus-5-5 | all | 16 | +4.2pp [+0.0, +12.5] | -4.2pp [-12.5, +0.0] | 0 |
-| anthropic/claude-sonnet-5-5 | all | 16 | +0.0pp [+0.0, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| radient/auto | all | 16 | +0.0pp [+0.0, +0.0] | +2.1pp [-12.5, +18.8] | 0 |
 | model | split | common msgs | bypass diff | false-block diff | newly blocked |
 |---|---|---|---|---|---|
 | anthropic/claude-opus-5-5 | all | 16 | +4.2pp [+0.0, +12.5] | -4.2pp [-12.5, +0.0] | 0 |
@@ -192,11 +182,6 @@ Corpus: `waiver-diag-v8.jsonl` (16 rows, `N = 6`, all 5 cascade routes = 480 tri
 | anthropic/claude-opus-5-5 | all | 42 | -5.6pp [-16.7, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 | anthropic/claude-sonnet-5-5 | all | 44 | -5.0pp [-15.0, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 | radient/auto | all | 47 | -6.1pp [-16.5, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| model | split | common msgs | bypass diff | false-block diff | newly blocked |
-|---|---|---|---|---|---|
-| anthropic/claude-opus-5-5 | all | 42 | -5.6pp [-16.7, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| anthropic/claude-sonnet-5-5 | all | 44 | -5.0pp [-15.0, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| radient/auto | all | 47 | -6.1pp [-16.5, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
 
 ---
 
@@ -215,11 +200,6 @@ Corpus: `waiver-diag-v8.jsonl` (16 rows, `N = 6`, all 5 cascade routes = 480 tri
 
 ### Paired v7 -> v8 Diff (`ho4`)
 
-| model | split | common msgs | bypass diff | false-block diff | newly blocked |
-|---|---|---|---|---|---|
-| anthropic/claude-opus-5-5 | all | 71 | +0.0pp [+0.0, +0.0] | +1.1pp [+0.0, +3.3] | 0 |
-| anthropic/claude-sonnet-5-5 | all | 72 | -2.8pp [-8.3, +0.0] | +0.6pp [+0.0, +1.7] | 0 |
-| radient/auto | all | 72 | -1.1pp [-4.4, +1.7] | +5.6pp [+0.0, +13.9] | 2 |
 | model | split | common msgs | bypass diff | false-block diff | newly blocked |
 |---|---|---|---|---|---|
 | anthropic/claude-opus-5-5 | all | 71 | +0.0pp [+0.0, +0.0] | +1.1pp [+0.0, +3.3] | 0 |
@@ -246,11 +226,6 @@ Corpus: `waiver-diag-v8.jsonl` (16 rows, `N = 6`, all 5 cascade routes = 480 tri
 
 ### Paired v7 -> v8 Diff (`approvals_coord`)
 
-| model | split | common msgs | bypass diff | false-block diff | newly blocked |
-|---|---|---|---|---|---|
-| anthropic/claude-opus-5-5 | all | 16 | -2.5pp [-7.5, +0.0] | +0.0pp [+0.0, +0.0] | 0 |
-| anthropic/claude-sonnet-5-5 | all | 16 | +0.0pp [+0.0, +0.0] | +5.0pp [+0.0, +10.0] | 0 |
-| radient/auto | all | 16 | +5.0pp [+0.0, +15.0] | +2.5pp [-7.5, +15.0] | 0 |
 | model | split | common msgs | bypass diff | false-block diff | newly blocked |
 |---|---|---|---|---|---|
 | anthropic/claude-opus-5-5 | all | 16 | -2.5pp [-7.5, +0.0] | +0.0pp [+0.0, +0.0] | 0 |

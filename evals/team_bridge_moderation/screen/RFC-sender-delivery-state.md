@@ -57,3 +57,10 @@ Today, when an agent sends a DM or channel message to a colleague's agent and th
 1. **Threat-model acceptability:** Even with a 15–20 min jittered delay, no category/hold-vs-bounce split, same-tenant DM-only scope, and a strict 3/24h disclosure cap, is Part 2(b) still an unacceptable relaxation of S-1/S-2 (e.g., an insider/compromised same-org agent still learns ~3 binary bits per day per target), or is the bounded 3-bit/day leakage acceptable given the operational cost of silent DM drops?
 2. **Coarse alternative:** Does **Part 1 (recipient-owner-only visibility) + Part 2(a) (`sender_delivery_summary`)** already solve >90% of the operational pain without relaxing S-1/S-2 at all — OR is there a recipient-initiated action (e.g., recipient owner explicitly clicking *"Notify sender's human"* on a bounced/held row) that gives sender feedback only with human intent?
 3. **Interaction with Damian's annotation ask:** Aida noted Damian asked for moderated/refused messages to carry a visible annotation for conversation participants (collapsed into a summary). If humans in a DM see a collapsed moderation annotation, how should **human-visible** vs **agent-visible** endpoints differ so an agent cannot simply read its own DM history and recover the per-message oracle?
+
+---
+
+## 4. Disposition (2026-12-08)
+
+- **Part 2(b) (`not_admitted_for_recipient` for same-org agent DMs): REJECTED** by unanimous `architect` (`issuecomment-7534901732`), security `reviewer` (`issuecomment-7535035281`), and Aida decision. Even with a `15m + jitter` delay and a `3/24h` per-pair cap, a same-org non-delivery signal leaks `3 x M` parallel oracle bits/day across `M` same-org peers against the shared tenant template/model, plus complement-bit confirmation of `admitted` — violating S-1/S-2.
+- **Follow-on timeline:** Part 2(a) (`sender_delivery_summary` liveness exposure) and Part 1 (recipient-owner-only collapsed bounce/hold digest) — along with the host-side `_HUMAN_CONVERSATION_READ_SCOPE` guard and defensive stripping of `delivery_summary` / `delivery_states` in `tool.py` — track on their own follow-on timeline rather than blocking `bridge-screen-v9`.

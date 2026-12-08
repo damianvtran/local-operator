@@ -8162,9 +8162,7 @@ class Store:
                         else None
                     ),
                     "prompt_sender_kind": (
-                        row["prompt_sender_kind"]
-                        if "prompt_sender_kind" in row.keys()
-                        else None
+                        row["prompt_sender_kind"] if "prompt_sender_kind" in row.keys() else None
                     ),
                     "verdict": row["verdict"],
                     "model": row["model"],

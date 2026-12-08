@@ -868,9 +868,9 @@ def test_ho4_joins_the_spent_set_once_it_is_screened() -> None:
             "refuse to reproduce the split it wrote"
         )
     if scanned("ho5-"):
-        assert "ho5-sender-class.jsonl" in builder.SPENT_FILES, (
-            "ho5-sender-class has been screened but the builder still does not count it as spent"
-        )
+        assert (
+            "ho5-sender-class.jsonl" in builder.SPENT_FILES
+        ), "ho5-sender-class has been screened but the builder still does not count it as spent"
         assert "ho5-sender-class.jsonl" not in builder.PENDING_SPENT
 
 

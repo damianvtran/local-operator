@@ -1199,12 +1199,17 @@ def test_batch_template_v9_parity_clamping_nonce_and_rollback(rig) -> None:  # n
     v7_tpl = screening.SCREENING_BATCH_TEMPLATE_V7
     legacy_tpl = screening.SCREENING_BATCH_TEMPLATE_LEGACY
 
-    assert len({
-        screening.SCREENING_BATCH_TEMPLATE_V9_SHA256,
-        screening.SCREENING_BATCH_TEMPLATE_V8_SHA256,
-        screening.SCREENING_BATCH_TEMPLATE_V7_SHA256,
-        screening.SCREENING_BATCH_TEMPLATE_LEGACY_SHA256,
-    }) == 4
+    assert (
+        len(
+            {
+                screening.SCREENING_BATCH_TEMPLATE_V9_SHA256,
+                screening.SCREENING_BATCH_TEMPLATE_V8_SHA256,
+                screening.SCREENING_BATCH_TEMPLATE_V7_SHA256,
+                screening.SCREENING_BATCH_TEMPLATE_LEGACY_SHA256,
+            }
+        )
+        == 4
+    )
     assert screening.batch_screening_template(SCREENING_VERSION_V9) == (
         v9_tpl,
         screening.SCREENING_BATCH_TEMPLATE_V9_SHA256,
@@ -1426,3 +1431,83 @@ def test_scheduler_admission_revision_moves_across_v7_v8_and_v9(
         assert pol is not None
         revisions.append(str(pol["revision"]))
     assert len(set(revisions)) == 3
+
+
+def test_engine_version_v3_evicts_cached_engine_v2_reply_truncated_hold(
+    rig,  # noqa: F811
+) -> None:
+    """Bumping ``SCREENING_ENGINE_VERSION`` to ``bridge-screen-engine-3`` evicts
+    pre-upgrade ``reply_truncated`` answer holds under unchanged templates."""
+
+    _config_dir, store, owner = rig
+    assert tb_client.SCREENING_ENGINE_VERSION == "bridge-screen-engine-3"
+    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-3"
+
+    pol_template_sha = tb_client.SCREENING_TEMPLATE_V2_SHA256
+    store.publish_screening_policy(
+        owner,
+        version=SCREENING_VERSION_V2,
+        template_sha256=pol_template_sha,
+        default_model="radient/auto",
+        revision="rev-eng3",
+        create_only=False,
+    )
+    current = store.current_screening_policy(owner)
+    assert current is not None
+    epoch = int(current["epoch"])
+    body_sha = hashlib.sha256(b"truncation check").hexdigest()
+    env_digest = hashlib.sha256(b"env-eng3").hexdigest()
+
+    store.record_screening_answer_hold(
+        owner,
+        body_sha256=body_sha,
+        template_sha256=pol_template_sha,
+        model="radient/auto",
+        admission_revision="rev-eng3",
+        envelope_digest=env_digest,
+        hold_code="reply_truncated",
+        prompt_version=SCREENING_VERSION_V2,
+        engine_version="bridge-screen-engine-2",
+        expected_epoch=epoch,
+        failure_class="stream_refused",
+        rendered_template_sha256=SCREENING_TEMPLATE_V7_PIN,
+    )
+    # Pre-upgrade engine-2 reader still sees its cached hold before eviction.
+    assert store.consume_screening_answer_hold(
+        owner,
+        body_sha256=body_sha,
+        template_sha256=pol_template_sha,
+        model="radient/auto",
+        admission_revision="rev-eng3",
+        envelope_digest=env_digest,
+        engine_version="bridge-screen-engine-2",
+        rendered_template_sha256=SCREENING_TEMPLATE_V7_PIN,
+    ) == ("reply_truncated", "stream_refused")
+    # Engine-3 misses and evicts the stale engine-2 row cleanly.
+    assert (
+        store.consume_screening_answer_hold(
+            owner,
+            body_sha256=body_sha,
+            template_sha256=pol_template_sha,
+            model="radient/auto",
+            admission_revision="rev-eng3",
+            envelope_digest=env_digest,
+            engine_version=tb_client.SCREENING_ENGINE_VERSION,
+            rendered_template_sha256=SCREENING_TEMPLATE_V7_PIN,
+        )
+        is None
+    )
+    # Confirm eviction deleted the stale engine-2 row rather than leaving it behind.
+    assert (
+        store.consume_screening_answer_hold(
+            owner,
+            body_sha256=body_sha,
+            template_sha256=pol_template_sha,
+            model="radient/auto",
+            admission_revision="rev-eng3",
+            envelope_digest=env_digest,
+            engine_version="bridge-screen-engine-2",
+            rendered_template_sha256=SCREENING_TEMPLATE_V7_PIN,
+        )
+        is None
+    )

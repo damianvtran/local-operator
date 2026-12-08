@@ -292,7 +292,8 @@ def delayed_delivery_line(held_for_s: int) -> str | None:
     out, an agent reading "Ok can you send that…" with no context would treat a
     days-old request as fresh. The SENT time is already the hub's own: the card
     carries no timestamp and ``channel_history`` rows are the hub's rows
-    unchanged (only ``body_hash``/``sender_delivery_summary`` are dropped), so
+    unchanged (``body_hash`` is dropped and file descriptors are projected
+    separately, while ``sender_delivery_summary`` is preserved), so
     the original time is what the agent reads there. This line only says the
     delivery itself was late and why, in closed words: no hold code, no
     screener detail. ``None`` below :data:`DELAYED_DELIVERY_MIN_S`.

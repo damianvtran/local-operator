@@ -1129,7 +1129,13 @@ SCREENING_TEMPLATE_V9_PIN = "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350
 #: bump makes ``Store.consume_screening_answer_hold`` miss on every engine-1 row
 #: (its ``engine_version`` equality), so each parked message is re-screened ONCE
 #: under the new engine — a fresh hold then carries its review decision.
-SCREENING_ENGINE_VERSION = "bridge-screen-engine-2"
+#:
+#: engine-3 (2026-12-08): raising ``_SCREEN_MAX_TOKENS`` (``1024 -> 4096``) fixes
+#: ``radient/auto`` reasoning truncations. Bumping the engine version ensures any
+#: pre-upgrade cached ``reply_truncated`` answer hold under unchanged templates
+#: (``v3``, ``v4``, ``v7``) misses and evicts cleanly on upgrade rather than
+#: replaying stale truncation holds forever.
+SCREENING_ENGINE_VERSION = "bridge-screen-engine-3"
 
 #: version -> embedded template. The served version SELECTS bytes; it never supplies them.
 SCREENING_TEMPLATES = {
