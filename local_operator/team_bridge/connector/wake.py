@@ -247,14 +247,25 @@ def parse_event_ref(ref: str) -> tuple[str, str, str] | None:
 
     The projection in ``pull.project_events_batch`` is the only writer of
     these strings; this parser stays as strict as that writing (exactly one
-    ``:`` and one ``=``, non-empty parts) so a future/malformed ref is
-    skipped rather than guessed at.
+    ``:`` and one ``=`` before the value, non-empty parts) so a future/malformed
+    ref is skipped rather than guessed at. ONE exception, as narrow as its
+    writer: a human edit's conversation ref ends in the tag
+    ``/edit_of=<bcmsg_X>:<N>`` (``ConversationFeedRef.encode``), whose single
+    ``:`` sits inside that tag. Counting it dropped every edit ref from the feed
+    plan and sent its retry row down the PAIR lane; the tag's own grammar is
+    then checked by ``parse_conversation_ref_value``.
     """
 
-    if not isinstance(ref, str) or ref.count(":") != 1 or "=" not in ref:
+    if not isinstance(ref, str) or "=" not in ref:
         return None
-    event_type, rest = ref.split(":", 1)
-    kind, value = rest.split("=", 1)
+    head, value = ref.split("=", 1)
+    if head.count(":") != 1:
+        return None
+    if ":" in value:
+        tag = value.find("/edit_of=")
+        if tag < 0 or value.count(":") != 1 or value.find(":") < tag:
+            return None
+    event_type, kind = head.split(":", 1)
     if not event_type or not kind or not value:
         return None
     return event_type, kind, value

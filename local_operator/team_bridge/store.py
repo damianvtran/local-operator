@@ -1923,6 +1923,9 @@ _DELIVERY_HOLD_CODES = frozenset(
         "files_unbound",
         "body_invalid",
         "body_unavailable",
+        # a revision's body read did not name the original/revision its feed
+        # ref named (human message edit, client design §5.1)
+        "edit_binding_mismatch",
         "bounce_receipt_missing",
         "bridge_meta_invalid",
         "conversation_failed",
@@ -2104,6 +2107,9 @@ _HOLD_CLASS_SCREENING_UNAVAILABLE = frozenset(
         "body_unavailable",
         "body_hash_mismatch",
         "mismatched_id",
+        # a revision's body read named another original/revision than its ref
+        # (human message edit): the same retryable read failure as above
+        "edit_binding_mismatch",
         "sender_malformed",
         "attachments_malformed",
         "envelope_missing",
@@ -4501,14 +4507,34 @@ class Store:
                 if self._has_routed_session_column(conn)
                 else "NULL AS routed_session"
             )
-            rows = conn.execute(
+            select = (
                 "SELECT conversation_id, message_id, account_id, tenant_id, endpoint_id, "
                 "credential_id, canonical_base_url, enrollment_generation, "
                 f"designated_session, consent_version, state, {routed_column} "
                 "FROM body_reservations "
-                "WHERE owner_key = ? AND message_id = ? LIMIT 2",
-                (_owner_key(owner), in_reply_to_message_id),
-            ).fetchall()
+                "WHERE owner_key = ? AND message_id = ? LIMIT 2"
+            )
+            rows = conn.execute(select, (_owner_key(owner), in_reply_to_message_id)).fetchall()
+            if not rows:
+                # HUMAN MESSAGE EDIT (client design §5.6): a revision id is never a
+                # hub reply target, so the card tells the agent to answer the
+                # ORIGINAL. That original may never have been admitted here (it was
+                # held, then edited), so its NEWEST admitted revision's reservation
+                # is the proof instead — under exactly the same bindings below.
+                try:
+                    revisions = conn.execute(
+                        "SELECT message_id FROM edit_revisions WHERE owner_key = ? "
+                        "AND edit_of = ? AND creator_generation = ? ORDER BY revision DESC",
+                        (_owner_key(owner), in_reply_to_message_id, owner.enrollment_generation),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    revisions = []  # the additive table was never created: no edits
+                for revision_row in revisions:
+                    rows = conn.execute(
+                        select, (_owner_key(owner), str(revision_row["message_id"]))
+                    ).fetchall()
+                    if rows:
+                        break
             if len(rows) != 1:
                 return None
             row = rows[0]
@@ -4546,7 +4572,9 @@ class Store:
             # a passive reply before deferral existed.
             if row["state"] not in ("pending", "claimed", "completed", "deferred"):
                 return None
-            return {"conversation_id": row["conversation_id"], "message_id": row["message_id"]}
+            # The id ANSWERED is the one asked about: a revision's reservation
+            # proves the original, and the reply must stay bound to the original.
+            return {"conversation_id": row["conversation_id"], "message_id": in_reply_to_message_id}
 
     def previous_delivery_seq(
         self,
@@ -11961,6 +11989,31 @@ class Store:
         # made it eligible, and when. Ids, closed words and times only. Kept
         # beside ``owner_releases`` rather than as columns on it so the signed
         # row, its payload and ``release_matches_decision`` stay byte-identical.
+        # HUMAN MESSAGE EDIT (client design §5.2). Each revision is its own
+        # subject (the hub mints a ``bcmsg_`` revision id), so every receipt,
+        # hold and release table above works per revision unchanged. These two
+        # rows are the only edit-specific state, additive like the rest:
+        #
+        # ``edit_revisions``: which original a revision subject edits, written
+        # when the connector first handles that revision. It is the ONLY way to
+        # find an earlier revision of a message later (a rejected revision
+        # leaves no hold row naming its original), so rev 3 can see that rev 2
+        # was refused and keep the review the probe loop needs.
+        #
+        # ``edit_supersessions``: write-once — this subject's pending review (or
+        # its local reject) was replaced by revision ``superseded_by``. The
+        # subject's receipt, decision and release rows are NEVER modified; they
+        # stay valid evidence for their own ``body_sha256``.
+        "CREATE TABLE IF NOT EXISTS edit_revisions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, edit_of TEXT NOT NULL, "
+        "revision INTEGER NOT NULL, conversation_id TEXT NOT NULL, "
+        "creator_generation INTEGER NOT NULL, at REAL NOT NULL, "
+        "PRIMARY KEY (owner_key, message_id))",
+        "CREATE TABLE IF NOT EXISTS edit_supersessions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, superseded_by TEXT NOT NULL, "
+        "revision INTEGER NOT NULL, prior_hold_code TEXT NOT NULL, "
+        "creator_generation INTEGER NOT NULL, at REAL NOT NULL, "
+        "PRIMARY KEY (owner_key, message_id))",
         "CREATE TABLE IF NOT EXISTS owner_release_local_terminals ("
         "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
         "conversation_id TEXT NOT NULL, creator_generation INTEGER NOT NULL, "
@@ -12441,6 +12494,179 @@ class Store:
         row = rows[0]
         row["owner_key"] = _owner_key(owner)
         return row
+
+    # -- human message edit (client design §5.2; tables in ``_WORK_SCOPE_DDL``) --
+
+    def supersede_for_edit(
+        self,
+        owner: OwnerSnapshot,
+        original_id: str,
+        revision_id: str,
+        revision: int,
+        *,
+        conversation_id: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Bind revision ``revision_id`` to ``original_id`` and supersede pending reviews.
+
+        ONE write transaction. Starting from the original and every EARLIER
+        revision this owner knows, a subject that sits in a review-class hold
+        (``work_scope_hold`` or ``hold_release.REVIEW_HOLD_CODES``) or carries a
+        local ``reject`` receipt gets a write-once ``edit_supersessions`` row; its
+        hold rows (bare and composite) go, and any signed release still unconsumed
+        for it reads ``refused:hold_superseded``. Its receipt, decision and
+        release rows are never modified. A transient hold (screening could not
+        run, delivery pending) is left alone: no person was deciding, and the
+        original still screens on its own bytes.
+
+        Returns ``{"stale", "force_review", "superseded"}``. ``force_review`` is
+        True when any subject in the chain is (or already was) superseded, so a
+        re-drive of the revision keeps its forced review. ``stale`` is True for a
+        revision a NEWER revision (or a supersession) already replaced: it must
+        never be screened or delivered. The caller clears each superseded
+        subject's owner notice after this commits (a different store).
+        """
+
+        from local_operator.team_bridge import hold_release as hr
+
+        stamp = time.time() if now is None else float(now)
+        key = _owner_key(owner)
+        generation = int(owner.enrollment_generation)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_work_scope_tables(conn)
+            bound = conn.execute(
+                "SELECT edit_of, revision FROM edit_revisions WHERE owner_key = ? "
+                "AND message_id = ?",
+                (key, revision_id),
+            ).fetchone()
+            if bound is None:
+                conn.execute(
+                    "INSERT INTO edit_revisions (owner_key, message_id, edit_of, revision, "
+                    "conversation_id, creator_generation, at) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        key,
+                        revision_id,
+                        original_id,
+                        int(revision),
+                        conversation_id,
+                        generation,
+                        stamp,
+                    ),
+                )
+            elif str(bound["edit_of"]) != original_id or int(bound["revision"]) != int(revision):
+                # A revision id is never reused (hub §5): one naming another
+                # original or number is damage, never a rebinding.
+                raise StoreRefused("edit_binding_mismatch", "revision bound to another original")
+            replaced = (
+                conn.execute(
+                    "SELECT 1 FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                    "AND revision > ? AND creator_generation = ? LIMIT 1",
+                    (key, original_id, int(revision), generation),
+                ).fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+                    "AND creator_generation = ?",
+                    (key, revision_id, generation),
+                ).fetchone()
+            )
+            if replaced is not None:
+                return {"stale": True, "force_review": False, "superseded": ()}
+            subjects = [original_id] + [
+                str(row["message_id"])
+                for row in conn.execute(
+                    "SELECT message_id FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                    "AND revision < ? AND creator_generation = ? ORDER BY revision",
+                    (key, original_id, int(revision), generation),
+                ).fetchall()
+            ]
+            force_review = False
+            superseded: list[str] = []
+            for subject in subjects:
+                if conn.execute(
+                    "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+                    "AND creator_generation = ?",
+                    (key, subject, generation),
+                ).fetchone():
+                    force_review = True
+                    continue
+                hold_keys = self._matching_hold_keys(conn, key, subject)
+                prior_code: str | None = None
+                for stored in hold_keys:
+                    held = conn.execute(
+                        "SELECT hold_code FROM screening_holds WHERE owner_key = ? "
+                        "AND message_id = ?",
+                        (key, stored),
+                    ).fetchone()
+                    code = str(held["hold_code"]) if held is not None else ""
+                    if code == hr.WORK_SCOPE_HOLD or code in hr.REVIEW_HOLD_CODES:
+                        prior_code = code
+                        break
+                if prior_code is None:
+                    receipt = conn.execute(
+                        "SELECT verdict FROM screening_receipts WHERE owner_key = ? "
+                        "AND message_id = ? AND creator_generation = ?",
+                        (key, subject, generation),
+                    ).fetchone()
+                    if receipt is not None and receipt["verdict"] == "reject":
+                        prior_code = "rejected"
+                if prior_code is None:
+                    continue
+                conn.execute(
+                    "INSERT INTO edit_supersessions (owner_key, message_id, superseded_by, "
+                    "revision, prior_hold_code, creator_generation, at) VALUES (?,?,?,?,?,?,?)",
+                    (key, subject, revision_id, int(revision), prior_code, generation, stamp),
+                )
+                for stored in hold_keys:
+                    conn.execute(
+                        "DELETE FROM screening_holds WHERE owner_key = ? AND message_id = ?",
+                        (key, stored),
+                    )
+                for counted in {subject, *hold_keys}:
+                    self._clear_unusable_passes(conn, key, counted)
+                # The same "unconsumed" rule as ``set_owner_release_outcome``: a
+                # terminal outcome (and the local terminal Discard) stands.
+                conn.execute(
+                    "UPDATE owner_releases SET outcome = ?, outcome_at = ? WHERE owner_key = ? "
+                    "AND message_id = ? AND (outcome = 'pending' OR outcome LIKE 'refused:%')",
+                    (f"refused:{hr.HOLD_SUPERSEDED}", stamp, key, subject),
+                )
+                superseded.append(subject)
+                force_review = True
+            return {"stale": False, "force_review": force_review, "superseded": tuple(superseded)}
+
+    def edit_supersession(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
+        """The write-once supersession of ``message_id`` under the live generation."""
+
+        rows = self._work_scope_rows(
+            "SELECT * FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+            "AND creator_generation = ?",
+            (_owner_key(owner), message_id, owner.enrollment_generation),
+        )
+        return rows[0] if rows else None
+
+    def edit_supersessions(self, owner: OwnerSnapshot) -> dict[str, dict[str, Any]]:
+        """Every superseded subject under the live generation, by message id."""
+
+        return {
+            str(row["message_id"]): row
+            for row in self._work_scope_rows(
+                "SELECT * FROM edit_supersessions WHERE owner_key = ? AND creator_generation = ?",
+                (_owner_key(owner), owner.enrollment_generation),
+            )
+        }
+
+    def edit_revision(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
+        """``{edit_of, revision, …}`` when ``message_id`` is a known revision subject."""
+
+        rows = self._work_scope_rows(
+            "SELECT * FROM edit_revisions WHERE owner_key = ? AND message_id = ? "
+            "AND creator_generation = ?",
+            (_owner_key(owner), message_id, owner.enrollment_generation),
+        )
+        return rows[0] if rows else None
 
     def owner_release_history(
         self, owner: OwnerSnapshot, *, limit: int, live_decision_ids: tuple[str, ...]

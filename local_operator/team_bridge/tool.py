@@ -2975,7 +2975,17 @@ def _validate_reply_destination(
     if _CONVERSATION_MESSAGE_ID.fullmatch(message_id) is None:
         return _error("in_reply_to_message_id must be an admitted message id (bcmsg_…)")
     try:
-        row = Store(Path(runtime.config_dir)).admitted_inbound_reservation_readonly(
+        store = Store(Path(runtime.config_dir))
+        edited = store.edit_revision(runtime.owner, message_id)
+        if edited is not None:
+            # A human EDIT's revision id is never a hub reply target (hub §11.2):
+            # posting under it would be refused there, after the binding passed.
+            return _error(
+                f"{message_id} is an edited version of {edited['edit_of']}: reply with "
+                f"in_reply_to_message_id = {edited['edit_of']}; nothing was sent",
+                code="reply_binding_revision",
+            )
+        row = store.admitted_inbound_reservation_readonly(
             runtime.owner,
             in_reply_to_message_id=message_id,
             designated_session=runtime.session_id,
@@ -5010,6 +5020,7 @@ async def execute_bridge(
             )
             await _settle_read_bodies(runtime, channel_id, result["messages"], restored)
             await _annotate_body_state(runtime, result["messages"])
+            await _annotate_edit_state(runtime, result["messages"])
             _mark_non_member_senders(result["messages"])
             _label_own_session_posts(runtime, endpoint_id, channel_id, result["messages"])
         else:
@@ -5089,6 +5100,7 @@ async def execute_bridge(
         restored = await _restore_own_bodies(runtime, channel_id, thread_rows, endpoint_id)
         await _settle_read_bodies(runtime, channel_id, thread_rows, restored)
         await _annotate_body_state(runtime, thread_rows)
+        await _annotate_edit_state(runtime, thread_rows)
         _mark_non_member_senders(thread_rows)
         _label_own_session_posts(runtime, endpoint_id, channel_id, thread_rows)
         images = await _history_images(
@@ -5388,6 +5400,100 @@ async def _settle_read_bodies(
     if settled:
         # Closed structural line: a count, never a message id or any text.
         logger.info("bridge: body reservation settled code=read_in_session n=%d", len(settled))
+
+
+#: The closed ``edit_state`` vocabulary an agent may be shown on an edited row.
+#: ``held`` is local only (a hold on the newest revision HERE); the hub may say
+#: the other three. ``rejected`` is never derived on this machine.
+_EDIT_STATES = frozenset({"current", "pending", "held", "rejected"})
+_HUB_EDIT_STATES = frozenset({"current", "pending", "rejected"})
+#: Hub keys that belong to the edit block. Every one of them is removed from a
+#: row and only the reduced, closed shape is put back, so a hub that grows an
+#: edit field (a reason, a prior body, a revision's text) never reaches a model.
+_EDIT_KEY_PREFIXES = ("edit", "revision", "latest_revision", "prior_body")
+
+
+def _revision_number(value: Any) -> int | None:
+    return value if type(value) is int and 1 <= value <= 1_000_000 else None
+
+
+async def _annotate_edit_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
+    """Reduce the hub's edit marker on history/thread rows to a closed shape, in place.
+
+    WHY. A person may edit a message an agent already read. The agent is never
+    silently given different text: the hub serves the newest revision THIS
+    endpoint admitted (hub §7), so ``body`` is what the agent was allowed to
+    read, and the marker only says that a newer version exists and its coarse
+    state. The agent must learn that, and nothing more (the
+    :func:`_annotate_body_state` rule).
+
+    KEPT: ``edited`` (``True`` only), ``edited_at`` (ISO-8601 shape only, as
+    ``body_state.since``), ``revision`` (the body's revision, or ``None``),
+    ``latest_revision`` and ``edit_state`` in :data:`_EDIT_STATES`. ``held`` is
+    a local hold on ``latest_revision_id`` (which is then dropped: a revision id
+    is not a reply target); ``rejected`` only ever comes from the hub. Every
+    other edit-family key is dropped, and a row that is not edited carries none.
+    It never fetches a body.
+    """
+
+    import asyncio
+
+    from .store import Store, StoreRefused
+
+    pending: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw = {key: row.pop(key) for key in list(row) if key.startswith(_EDIT_KEY_PREFIXES)}
+        if raw.get("edited") is not True:
+            continue
+        kept: dict[str, Any] = {"edited": True}
+        edited_at = raw.get("edited_at")
+        if (
+            isinstance(edited_at, str)
+            and len(edited_at) <= _BODY_STATE_SINCE_MAX
+            and _BODY_STATE_SINCE.fullmatch(edited_at) is not None
+        ):
+            kept["edited_at"] = edited_at
+        revision = _revision_number(raw.get("revision"))
+        latest = _revision_number(raw.get("latest_revision"))
+        kept["revision"] = revision
+        if latest is not None:
+            kept["latest_revision"] = latest
+        state = raw.get("edit_state")
+        if state not in _HUB_EDIT_STATES:
+            # No usable hub word: derive only what the numbers prove.
+            state = (
+                "current"
+                if latest is not None and revision is not None and revision >= latest
+                else "pending"
+            )
+        if state == "current" and latest is not None and (revision is None or revision < latest):
+            # "current" with an older body would claim the agent has the newest
+            # text when the numbers say it does not.
+            state = "pending"
+        kept["edit_state"] = state
+        row.update(kept)
+        latest_id = raw.get("latest_revision_id")
+        if (
+            state == "pending"
+            and isinstance(latest_id, str)
+            and _CONVERSATION_MESSAGE_ID.fullmatch(latest_id) is not None
+        ):
+            pending.append((row, latest_id))
+    if not pending:
+        return
+    try:
+        holds = await asyncio.to_thread(
+            Store(Path(runtime.config_dir)).hold_states_readonly,
+            runtime.owner,
+            [latest_id for _row, latest_id in pending],
+        )
+    except (StoreRefused, OSError):
+        return  # no local evidence: the hub's word stands
+    for row, latest_id in pending:
+        if latest_id in holds:
+            row["edit_state"] = "held"
 
 
 async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:

@@ -7,5 +7,6 @@
   "cli.team_bridge_hold.delivered.title": "एजेंट संदेश: आपने रोका गया एक संदेश पहुँचाया",
   "cli.team_bridge_hold.delivered.body": "आपने अपने एजेंट को रोका गया संदेश पढ़ने दिया।",
   "cli.team_bridge_hold.discarded.title": "एजेंट संदेश: आपने रोका गया एक संदेश खारिज किया",
-  "cli.team_bridge_hold.discarded.body": "आपने रोका गया संदेश खारिज कर दिया। भेजने वाले को बताया गया कि वह नहीं पहुँचाया गया।"
+  "cli.team_bridge_hold.discarded.body": "आपने रोका गया संदेश खारिज कर दिया। भेजने वाले को बताया गया कि वह नहीं पहुँचाया गया।",
+  "cli.team_bridge_hold.superseded.body": "इस संदेश में बदलाव किया जा चुका है। इसके बजाय नए संस्करण की समीक्षा करें।"
 }

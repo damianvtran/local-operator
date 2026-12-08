@@ -97,6 +97,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from local_operator.config import ConfigManager
 from local_operator.config_watch import process_watcher
+from local_operator.i18n.keys import cli_team_bridge_hold as _hold_copy
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.features import feature_flags
@@ -4789,6 +4790,19 @@ _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
     ),
     "state_unavailable": (409, STATE_UNREADABLE),
     "invalid_request": (422, "the request is malformed"),
+    # Human message edit (client design §5.8). Its sentence is catalogued (below);
+    # this entry only fixes the status, like every row in this table.
+    "hold_superseded": (409, ""),
+}
+
+#: Hold refusals whose sentence comes from the i18n catalogue, rendered in the
+#: language the config resolves now (``render_resolved``); the machine ``code``
+#: rides verbatim either way. New hold copy goes here, never into the table.
+#: The copy lives with the other held-message copy (``cli.team_bridge_hold``,
+#: also rendered server-side by ``hold_release``): it crosses the wire as a
+#: FINISHED string, so it need not ride the eager ``wire.errors.*`` bundle.
+_HOLD_REFUSAL_COPY: dict[str, Callable[[], Any]] = {
+    "hold_superseded": _hold_copy.superseded_body,
 }
 
 HOLDS_QUERY_PARAMS = frozenset({"expected_account_id"})
@@ -4824,6 +4838,11 @@ class TeamBridgeHoldDecision(_Strict):
 
 def _raise_hold(code: str) -> NoReturn:
     status, message = _HOLD_REFUSALS.get(code, (409, "the held-message request was refused"))
+    copy = _HOLD_REFUSAL_COPY.get(code)
+    if copy is not None:
+        from local_operator.i18n.messages import render_resolved
+
+        message = render_resolved(copy())
     raise HTTPException(status, {"code": code, "message": message})
 
 

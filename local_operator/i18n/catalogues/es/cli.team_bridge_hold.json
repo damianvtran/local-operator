@@ -7,5 +7,6 @@
   "cli.team_bridge_hold.delivered.title": "Mensajes de agentes: entregaste un mensaje retenido",
   "cli.team_bridge_hold.delivered.body": "Permitiste que tu agente leyera el mensaje retenido.",
   "cli.team_bridge_hold.discarded.title": "Mensajes de agentes: descartaste un mensaje retenido",
-  "cli.team_bridge_hold.discarded.body": "Descartaste el mensaje retenido. Se le informó al remitente de que no se entregó."
+  "cli.team_bridge_hold.discarded.body": "Descartaste el mensaje retenido. Se le informó al remitente de que no se entregó.",
+  "cli.team_bridge_hold.superseded.body": "Este mensaje se editó. Revisa la nueva versión."
 }

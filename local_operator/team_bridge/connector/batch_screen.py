@@ -229,6 +229,11 @@ async def prescreen_conversation_refs(
 
     candidates: list[tuple[ConversationFeedRef, Any, dict[str, Any]]] = []
     for ref in refs:
+        if ref.edit_of is not None:
+            # A human EDIT is screened alone by its handler (client design §5):
+            # it may be forced into owner review, and a batch verdict commits a
+            # receipt before the handler could apply that.
+            continue
         try:
             fetched = await _conversation._fetch_body(client, ref, owner, access)
         except Exception:  # noqa: BLE001 — the handler re-reads and decides

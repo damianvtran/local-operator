@@ -94,7 +94,7 @@ from ..client import (
     screening_file_grant_template_hashes,
     screening_template_images_v8_usable,
 )
-from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
+from ..hold_release import HOLD_SUPERSEDED, REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
     ConversationFeedRef,
     VaultItemPill,
@@ -268,6 +268,13 @@ class ConversationCardMetadata:
     # Appended for positional compatibility. Ephemeral post-allow display only,
     # never a routing/allocation identity or a durable card-record field.
     session_agent_display: str | None = None
+    #: HUMAN MESSAGE EDIT (client design §5.6): this card's ``message_id`` is a
+    #: REVISION of ``edit_of`` (revision number ``revision``, >= 2). Drives the
+    #: one "edit_of" line and points the reply route at the original (a revision
+    #: id is never a hub reply target). Recorded only when set, so every ordinary
+    #: card's record stays byte-identical to an older build's.
+    edit_of: str | None = None
+    revision: int | None = None
 
 
 #: Below this a hold is ordinary screening latency, not a delay worth a billed line.
@@ -464,6 +471,16 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
         f"message_id: {metadata.message_id}",
         f"conversation_seq: {metadata.conversation_seq}",
     ]
+    if metadata.edit_of:
+        # A NEW event, never a rewrite: what the agent already read of the
+        # original stays exactly as it was given (operator rule for edits).
+        lines.append(
+            f"edit_of: {metadata.edit_of} (revision {metadata.revision}): the sender changed "
+            "an earlier message; the earlier text is unchanged where you saw it"
+        )
+    # The hub refuses a revision id as a reply/reaction target (hub §11.2), so an
+    # edit card routes the answer to the original it revises.
+    reply_target = "edit_of" if metadata.edit_of else "this message_id"
     if metadata.routed:
         # This session is not the designated one; it is reading because it POSTED
         # in this DM. Said first so the reader knows why it, and not the chief of
@@ -598,7 +615,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # (``reply_to_message_id``) without a second line saying it twice.
             f"thread_root_id: {metadata.thread_root_id} (reply to)",
             "reply in thread: bridge channel_post with this thread_root_id"
-            + (" and in_reply_to_message_id = this message_id" if metadata.routed else "")
+            + (f" and in_reply_to_message_id = {reply_target}" if metadata.routed else "")
             + "; read the thread with channel_thread",
         ]
     else:
@@ -627,7 +644,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # kind but ``dm``), so the route is the same for every reader there.
             lines.append(
                 "if you reply: bridge channel_post with channel_id = this conversation_id "
-                "and in_reply_to_message_id = this message_id (threads it; new_post for "
+                f"and in_reply_to_message_id = {reply_target} (threads it; new_post for "
                 "a new topic); legacy send/reply never appears in a conversation"
             )
         else:
@@ -636,7 +653,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # message it answers: the router decides the next hop from it.
             lines.append(
                 "if you reply: bridge channel_post with channel_id = this conversation_id"
-                + (" and in_reply_to_message_id = this message_id" if metadata.routed else "")
+                + (f" and in_reply_to_message_id = {reply_target}" if metadata.routed else "")
                 + "; legacy send/reply never appears in a conversation"
             )
     lines.append(f"guidance: {GUIDANCE_VERSION}")
@@ -1176,6 +1193,8 @@ def _card_metadata(
         thread_root_id=ref.thread_root_id,
         thread_follower=follower,
         conversation_kind=conversation_kind,
+        edit_of=ref.edit_of,
+        revision=ref.revision,
     )
 
 
@@ -2099,6 +2118,10 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # Absent unless Vault item pills ride this card (rollback safety: an
         # older build refuses unknown keys in handoff records).
         raw.pop("vault_items", None)
+    if metadata.edit_of is None:
+        # Same rollback rule: only an edit card's record names its original.
+        raw.pop("edit_of", None)
+        raw.pop("revision", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2378,6 +2401,14 @@ async def _deliver_card_to(
                 "conversation_id": metadata.conversation_id,
                 "message_ids": list(metadata.coalesced_message_ids or (metadata.message_id,)),
                 "conversation_seq": metadata.conversation_seq,
+                # A revision card's display resolver reads the ORIGINAL's history
+                # row and accepts it only at this revision (client design §6), so
+                # the locator names both. Absent on every other card.
+                **(
+                    {"edit_of": metadata.edit_of, "revision": metadata.revision}
+                    if metadata.edit_of and len(metadata.coalesced_message_ids) <= 1
+                    else {}
+                ),
             },
         },
     )
@@ -3917,6 +3948,13 @@ async def handle_conversation_available(
         fence_code = _producer_fence(store, owner, access, settings)
         if fence_code:
             return {"action": "hold", "message_id": message_id, "code": fence_code}
+        if store.edit_supersession(owner, message_id) is not None:
+            # HUMAN MESSAGE EDIT (client design §5.2): a person edited this
+            # message while it waited for review (or after a refusal), and the
+            # owner now reviews the NEW version. The old bytes are never screened
+            # or delivered again, so a replayed ref (or a stale re-drive) retires.
+            terminal = True
+            return {"action": "superseded", "message_id": message_id}
         # F8: a never-used designated chief of staff whose ACCEPTED consent does
         # not disclose engagement holds visibly before any body fetch, screen or
         # admit; the loop re-drives it on the bounded backoff until the owner
@@ -3970,6 +4008,52 @@ async def handle_conversation_available(
             # spend a recipient turn. Keep the exact locator pending so a later
             # authorized fetch can recover; this is not terminal consumption.
             return await held("body_hash_mismatch")
+        edit_review = False
+        if ref.edit_of is not None:
+            # HUMAN MESSAGE EDIT (client design §5.1-5.2). The revision is its own
+            # subject (``message_id`` is the hub's revision id), so fetch, screen,
+            # admit and reserve below run per revision with the original's rows
+            # untouched. The served body must name the SAME original and revision
+            # as the ref, and a revision is text-only (hub §7): anything else is a
+            # body this ref cannot vouch for.
+            served_revision = display.get("revision")
+            if (
+                display.get("edit_of") != ref.edit_of
+                or type(served_revision) is not int
+                or served_revision != ref.revision
+                or not fetched.body_only
+            ):
+                return await held("edit_binding_mismatch")
+            failure_phase = "edit_supersede"
+            edit = store.supersede_for_edit(
+                owner,
+                ref.edit_of,
+                message_id,
+                int(served_revision),
+                conversation_id=ref.conversation_id,
+            )
+            if edit["stale"]:
+                # A newer revision already replaced this one: screening it now
+                # would deliver text the sender has since changed.
+                terminal = True
+                return {"action": "superseded", "message_id": message_id}
+            for subject in edit["superseded"]:
+                # The original's standing review notice goes with its hold; the
+                # revision raises its own if it is held for review in turn.
+                import asyncio
+
+                from .. import hold_release
+
+                await asyncio.to_thread(
+                    hold_release.clear_notice,
+                    store,
+                    owner,
+                    config_dir=config_dir,
+                    session_id=designation,
+                    message_id=subject,
+                    word=hold_release.HOLD_SUPERSEDED,
+                )
+            edit_review = bool(edit["force_review"])
 
         if fetched.vault_items:
             metadata = replace(metadata, vault_items=fetched.vault_items)
@@ -4182,6 +4266,11 @@ async def handle_conversation_available(
             from ..screening import VerifiedReleaseFileSet
 
             item["verified_release_file_set"] = VerifiedReleaseFileSet(verified_files_hash, guard)
+        if edit_review:
+            # Forced review (client design §5.4): screening converts a ``deliver``
+            # into the ``edit_review`` hold; a bounce and a screener hold keep
+            # their own outcomes.
+            item["edit_review"] = True
         # EVERY screen carries its budget tier (#3400 round 1, M1 = Q-1 = S-3):
         # the single path is most live traffic (a one-message wake, the 21st
         # of a split, an image, a retry), and an unstamped item defaults to
@@ -4196,7 +4285,9 @@ async def handle_conversation_available(
         # deleted its hold (M1), so its pre-batch capture wins; otherwise the
         # hold rows are still here to read.
         prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
-        result = take_result(ref, body_hash) if fetched.body_only else None
+        # An edit is never batch-screened (``batch_screen`` skips it), so a batch
+        # verdict can never stand in for its forced review.
+        result = take_result(ref, body_hash) if fetched.body_only and ref.edit_of is None else None
         if result is None:
             if screened_files is not None:
                 guard()
@@ -4208,6 +4299,11 @@ async def handle_conversation_available(
         if result is None:
             return await held("screening_unavailable")
         disposition = getattr(result, "disposition", None)
+        if disposition == "hold" and getattr(result, "hold_code", None) == HOLD_SUPERSEDED:
+            # Screening found an edit supersession for this subject (a signed
+            # word on the old bytes is refused there): terminal, never a retry.
+            terminal = True
+            return {"action": "superseded", "message_id": message_id}
         if disposition == "hold":
             code = getattr(result, "hold_code", None) or "screening_hold"
             outcome = await held(code)

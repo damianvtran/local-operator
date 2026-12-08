@@ -258,7 +258,7 @@ class DisplayBodyStore:
         try:
             with self._connect(create=True) as conn:
                 assert conn is not None
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO display_bodies (owner_key, message_id, conversation_id, "
                     "body, body_sha256, sender_kind, admitted_at, source) "
                     "VALUES (?,?,?,?,?,?,?,?) "
@@ -280,7 +280,18 @@ class DisplayBodyStore:
                     "AND display_bodies.admitted_at >= ? THEN display_bodies.admitted_at "
                     "ELSE excluded.admitted_at END, "
                     "conversation_id = excluded.conversation_id, body = excluded.body, "
-                    "body_sha256 = excluded.body_sha256, sender_kind = excluded.sender_kind",
+                    "body_sha256 = excluded.body_sha256, sender_kind = excluded.sender_kind "
+                    # DEFENCE IN DEPTH for human message edits (client design §6):
+                    # the bytes an agent was GIVEN are never replaced by bytes it
+                    # was not given. A non-turn writer (the hub backfill) meeting a
+                    # live turn row with a different digest is refused outright;
+                    # the same digest still refreshes as before. A TURN writer is
+                    # itself a record of what the agent was given, so its in-place
+                    # refill stands (and retires the old excerpt, as before).
+                    "WHERE NOT (display_bodies.source = 'turn' "
+                    "AND display_bodies.admitted_at >= ? "
+                    "AND excluded.source != 'turn' "
+                    "AND display_bodies.body_sha256 != excluded.body_sha256)",
                     (
                         owner_key,
                         message_id,
@@ -292,8 +303,12 @@ class DisplayBodyStore:
                         source,
                         stamp - TTL_SECONDS,
                         stamp - TTL_SECONDS,
+                        stamp - TTL_SECONDS,
                     ),
                 )
+                if cursor.rowcount == 0:
+                    logger.debug("bridge display: record refused code=turn_row_differs")
+                    return False
                 self._prune(conn, stamp)
         except (sqlite3.Error, OSError) as failure:
             # Display retention is best effort: a turn's settlement never

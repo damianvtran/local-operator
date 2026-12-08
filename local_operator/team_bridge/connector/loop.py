@@ -172,6 +172,7 @@ _RETRY_ALONE_HOLD_CODES = frozenset(
 #: retires it on a terminal outcome by this code. In ``screening.HOLD_CODES``.
 STALE_CLAIM_REDRIVE_CODE = "stale_claim_retry"
 
+
 #: Re-drive outcomes after which nothing is owed for the row — the actions the
 #: spines actually return (review n3): handed off (``delivered``, and the
 #: conversation recovery card's ``delivered_unadmitted``), refused for good
@@ -180,8 +181,38 @@ STALE_CLAIM_REDRIVE_CODE = "stale_claim_retry"
 #: went out (``duplicate``: a reservation exists and the card-owed marker was
 #: cleared, review m6). ``retry_due_holds`` deletes the row on each of these
 #: (PR #3063 review B1/M2).
+def _newest_revisions_only(
+    refs: tuple[ConversationFeedRef, ...],
+) -> tuple[list[ConversationFeedRef], list[ConversationFeedRef]]:
+    """Split one drained batch into (refs to handle, older revisions to retire).
+
+    Order is preserved. Only edit refs are compared, per (conversation, original):
+    every revision below the newest one in THIS batch is retired unscreened.
+    """
+
+    newest: dict[tuple[str, str], int] = {}
+    for ref in refs:
+        if ref.edit_of is not None and ref.revision is not None:
+            key = (ref.conversation_id, ref.edit_of)
+            newest[key] = max(newest.get(key, 0), int(ref.revision))
+    kept: list[ConversationFeedRef] = []
+    stale: list[ConversationFeedRef] = []
+    for ref in refs:
+        if (
+            ref.edit_of is not None
+            and ref.revision is not None
+            and int(ref.revision) < newest[(ref.conversation_id, ref.edit_of)]
+        ):
+            stale.append(ref)
+        else:
+            kept.append(ref)
+    return kept, stale
+
+
 _TERMINAL_REDRIVE_ACTIONS = frozenset(
-    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate"}
+    # ``superseded``: a human edit replaced this subject (or a newer revision
+    # replaced this one); it is never screened or delivered again.
+    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate", "superseded"}
 )
 
 #: Slack past the lease expiry before the parked message comes due, so the
@@ -1602,6 +1633,19 @@ async def _run_iteration_inner(
             # R2-3: the ref is consumed below, so a claim left by a connector
             # that died mid-spine must leave a durable retry behind.
             _park_stale_claim(store, owner, message_id, message_id, outcome)
+    # NEWEST REVISION ONLY (client design §5.7): N rapid edits of one message
+    # drained together cost one screening per agent, not N. The older revisions
+    # were never screened here, so nothing of theirs needs superseding; their
+    # refs are consumed with the batch below like any handled ref.
+    conversation_deliveries, stale_revisions = _newest_revisions_only(plan.conversation_deliveries)
+    handled.extend(
+        {
+            "action": "superseded",
+            "message_id": stale.message_id,
+            "conversation_id": stale.conversation_id,
+        }
+        for stale in stale_revisions
+    )
     # BATCH SCREENING (connector/batch_screen.py): one model call per wake
     # batch, one verdict per message, before the per-message handlers below
     # consume those verdicts. Best effort: anything it cannot cover is
@@ -1609,7 +1653,7 @@ async def _run_iteration_inner(
     try:
         await prescreen_conversation_refs(
             owner,
-            list(plan.conversation_deliveries),
+            list(conversation_deliveries),
             config_dir=config_dir,
             access=access,
             auth_store=auth_store,
@@ -1617,7 +1661,7 @@ async def _run_iteration_inner(
         )
     except Exception as failure:  # noqa: BLE001 — never starves the handlers
         _log_delivery_failure("batch_screen", failure)
-    for conversation_ref in plan.conversation_deliveries:
+    for conversation_ref in conversation_deliveries:
         # Conversation deliveries have their OWN card path; the pair inbox
         # reader above must never see one.
         try:

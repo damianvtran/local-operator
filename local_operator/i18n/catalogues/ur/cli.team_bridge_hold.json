@@ -7,5 +7,6 @@
   "cli.team_bridge_hold.delivered.title": "ایجنٹ کے پیغامات: آپ نے روکا گیا ایک پیغام پہنچا دیا",
   "cli.team_bridge_hold.delivered.body": "آپ نے اپنے ایجنٹ کو روکا گیا پیغام پڑھنے دیا۔",
   "cli.team_bridge_hold.discarded.title": "ایجنٹ کے پیغامات: آپ نے روکا گیا ایک پیغام مسترد کر دیا",
-  "cli.team_bridge_hold.discarded.body": "آپ نے روکا گیا پیغام مسترد کر دیا۔ بھیجنے والے کو بتا دیا گیا کہ یہ نہیں پہنچایا گیا۔"
+  "cli.team_bridge_hold.discarded.body": "آپ نے روکا گیا پیغام مسترد کر دیا۔ بھیجنے والے کو بتا دیا گیا کہ یہ نہیں پہنچایا گیا۔",
+  "cli.team_bridge_hold.superseded.body": "اس پیغام میں ترمیم ہو چکی ہے۔ اس کے بجائے نئے ورژن کا جائزہ لیں۔"
 }
