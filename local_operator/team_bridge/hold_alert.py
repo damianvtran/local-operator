@@ -134,19 +134,39 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
         Looked up across ALL sessions, not guessed from this process's memory or
         the current designation: either can be wrong after a restart that follows
         a designation change. Token-bound ``dismiss`` retires live rows without
-        bumping ``revision`` into an unread self-receipt, leaves rows the operator
-        already dismissed untouched, and never re-creates a pruned row.
+        bumping ``revision`` into an unread self-receipt and never re-creates a
+        pruned row.
+
+        On a full drain / disable (``keep is None``), any already-dismissed row
+        whose ``dismissed_via`` is not :data:`HOLD_CLEARED_VIA` (e.g. an operator
+        manual dismissal of the previous incident) is atomically refiled to
+        :data:`HOLD_CLEARED_VIA` via ``refile_dismissal`` — staying dismissed and
+        unread-free now, while allowing a genuinely new future outage to reopen
+        cleanly instead of staying muted forever (mirroring ``repair_inbox``).
+        While holds remain active (``keep is not None``), manual dismissals are
+        never refiled.
         """
 
+        rows = notifications.find_by_key(_key(endpoint_id))
         live = [
             (str(item["id"]), int(item["revision"]))
-            for item in notifications.find_by_key(_key(endpoint_id))
+            for item in rows
             if item["session_id"] != keep and not item.get("dismissed")
         ]
-        if not live:
-            return False
-        applied = notifications.apply("dismiss", ids=live, via=HOLD_CLEARED_VIA)
-        return bool(applied.changed)
+        cleared_live = False
+        if live:
+            applied = notifications.apply("dismiss", ids=live, via=HOLD_CLEARED_VIA)
+            cleared_live = bool(applied.changed)
+        if keep is None:
+            for item in rows:
+                if (
+                    item.get("dismissed")
+                    and str(item.get("dismissed_via") or "") != HOLD_CLEARED_VIA
+                ):
+                    notifications.refile_dismissal(
+                        str(item["id"]), int(item["revision"]), HOLD_CLEARED_VIA
+                    )
+        return cleared_live
 
     if minutes == 0:
         # Disabled: a standing alert would otherwise outlive the setting.
@@ -196,7 +216,7 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
         _raised[endpoint_id] = session_id
         if reopened:
             return "raised"
-        if outcome.action == "unchanged":
+        if outcome.action in ("unchanged", "absorbed"):
             return "unchanged"
         if outcome.action in ("created", "revived") or newly:
             return "raised"

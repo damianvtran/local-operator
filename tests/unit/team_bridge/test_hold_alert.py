@@ -410,7 +410,7 @@ def test_a_restart_after_a_move_leaves_a_dismissed_old_alert_dismissed(tmp_path:
     asyncio.run(_tick(tmp_path, clock, now))
 
     [item] = _dismissed(tmp_path)
-    assert item["session_id"] == "sess_old" and item["dismissed_via"] == "explicit"
+    assert item["session_id"] == "sess_old" and item["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
     assert NotificationStore(tmp_path).list_items(state="unread")[0] == []
 
 
@@ -449,7 +449,11 @@ def test_a_pruned_alert_is_not_recreated_as_a_stray_cleared_item(tmp_path: Path)
     assert hold_alert._raised == {}
 
 
-def test_a_dismissed_alert_is_left_untouched_when_holds_drain(tmp_path: Path) -> None:
+def test_manual_dismissal_stays_muted_while_active_and_reopens_after_full_drain(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-2 + MINOR-2: manual dismissal holds during the active outage, then
+    full drain atomically refiles it so a brand-new future outage surfaces."""
     store = _enrolled(tmp_path)
     now = 10 * HOUR
     clock = Clock()
@@ -457,13 +461,33 @@ def test_a_dismissed_alert_is_left_untouched_when_holds_drain(tmp_path: Path) ->
     notifications = NotificationStore(tmp_path)
     [item] = _items(tmp_path)
     notifications.apply("dismiss", ids=[(item["id"], item["revision"])], via="explicit")
+
+    # While holds remain active (even after restart and with a new held message),
+    # the operator's manual dismissal stays intact and tick reports "unchanged".
+    _raw_hold(tmp_path, _composite("bcmsg_b"), "provider_error", created_at=now - 3 * HOUR)
+    assert asyncio.run(_tick(tmp_path, clock, now)) == "unchanged"
+    assert notifications.list_items(state="unread")[0] == []
+    [still_explicit] = _dismissed(tmp_path)
+    assert still_explicit["dismissed_via"] == "explicit"
+
+    # Full drain (count == 0): stays dismissed and unread-free, atomically
+    # refiled to HOLD_CLEARED_VIA so the next incident is not muted forever.
     store.delete_hold(_owner(), stored)
-
+    store.delete_hold(_owner(), _composite("bcmsg_b"))
+    clock.value += hold_alert.THROTTLE_S
     assert asyncio.run(_tick(tmp_path, clock, now)) == "none_held"
+    assert notifications.list_items(state="unread")[0] == []
+    [refiled] = _dismissed(tmp_path)
+    assert refiled["dismissed_via"] == hold_alert.HOLD_CLEARED_VIA
 
-    assert notifications.list_items(state="unread")[0] == []  # still dismissed
-    [kept] = _dismissed(tmp_path)
-    assert kept["dismissed_via"] == "explicit" and kept["revision"] == 1
+    # Brand-new outage 24h later reopens the row and surfaces unread.
+    later = now + 24 * HOUR
+    _raw_hold(tmp_path, _composite("bcmsg_new"), "provider_error", created_at=later - 3 * HOUR)
+    clock.value += hold_alert.THROTTLE_S
+    assert asyncio.run(_tick(tmp_path, clock, later)) == "raised"
+    [resurfaced] = notifications.list_items(state="unread")[0]
+    assert resurfaced["id"] == item["id"]
+    assert resurfaced["dismissed"] is False and resurfaced["read"] is False
 
 
 def test_a_later_incident_reopens_a_cleared_alert_but_respects_manual_dismissal(
@@ -495,11 +519,11 @@ def test_a_later_incident_reopens_a_cleared_alert_but_respects_manual_dismissal(
     assert reopened["priority"] == "normal" and reopened["key"] == KEY
     assert reopened["dismissed"] is False
 
-    # Operator manual dismissal is NOT overridden by subsequent ticks.
+    # Operator manual dismissal is NOT overridden while holds remain active.
     notifications.apply("dismiss", ids=[(reopened["id"], reopened["revision"])], via="explicit")
     _raw_hold(tmp_path, _composite("bcmsg_d"), "provider_error", created_at=now - 3 * HOUR)
     clock.value += hold_alert.THROTTLE_S
-    asyncio.run(_tick(tmp_path, clock, now))
+    assert asyncio.run(_tick(tmp_path, clock, now)) == "unchanged"
     assert notifications.list_items(state="unread")[0] == []
     [kept] = _dismissed(tmp_path)
     assert kept["dismissed_via"] == "explicit"

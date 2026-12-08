@@ -449,6 +449,91 @@ async def test_one_shot_vs_recurring_notify_wake_wordless_stop_recovery(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_resume_catchup_stamps_one_shot_notify_for_wordless_stop_recovery(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-3 regression: overdue one-shot ``notify=True`` wake catch-up preserves
+    ``one_shot=True`` and wordless-stop recovery; recurring catch-up stamps ``False``."""
+    import time
+
+    past_ms = int(time.time() * 1000) - 60_000
+    session = make_session(tmp_path, ScriptedStream([]))
+    try:
+        # 1. Overdue one-shot notify=True wake -> details["one_shot"] is True.
+        one_shot = WakeSchedule(
+            id="w-once",
+            message="remind me about deploy",
+            next_due_at=past_ms,
+            every_ms=None,
+            created_at=past_ms - 60_000,
+            notify=True,
+        )
+        session._wake.load([one_shot])
+        session._prepare_missed_wake_catchup()
+        session._resume_grace_ends_ms = 0
+        msg = session._take_resume_catchup()
+        assert msg is not None
+        assert msg.details["notify"] is True
+        assert msg.details["one_shot"] is True
+        assert session._resume_catchup_notify is False
+        assert session._resume_catchup_one_shot_notify is False
+
+        session._run_triggers = set()
+        session._run_notify_requested = False
+        session._run_one_shot_notify_requested = False
+        session._note_run_input(msg)
+        assert await session._quiet_end_refusal() is None
+        assert await session._silent_end_is_a_failure() is True
+
+        # 2. Overdue recurring notify=True wake -> details["one_shot"] is False.
+        recurring = WakeSchedule(
+            id="w-poll",
+            message="poll status",
+            next_due_at=past_ms - 600_000,
+            every_ms=300_000,
+            created_at=past_ms - 900_000,
+            notify=True,
+        )
+        session._resume_catchup_sent = False
+        session._wake.load([recurring])
+        session._prepare_missed_wake_catchup()
+        session._resume_grace_ends_ms = 0
+        rec_msg = session._take_resume_catchup()
+        assert rec_msg is not None
+        assert rec_msg.details["notify"] is True
+        assert rec_msg.details["one_shot"] is False
+
+        session._run_triggers = set()
+        session._run_notify_requested = False
+        session._run_one_shot_notify_requested = False
+        session._note_run_input(rec_msg)
+        assert await session._quiet_end_refusal() is None
+        assert await session._silent_end_is_a_failure() is False
+
+        # 3. Live-row upgrade before take (prepare saw notify=False, live row
+        # upgraded to notify=True one-shot before take) still stamps one_shot=True.
+        legacy = WakeSchedule(
+            id="w-upgrade",
+            message="legacy one-shot",
+            next_due_at=past_ms,
+            every_ms=None,
+            created_at=past_ms - 60_000,
+            notify=False,
+        )
+        session._resume_catchup_sent = False
+        session._wake.load([legacy])
+        session._prepare_missed_wake_catchup()
+        session._wake._schedules = [legacy.model_copy(update={"notify": True})]
+        session._resume_grace_ends_ms = 0
+        up_msg = session._take_resume_catchup()
+        assert up_msg is not None
+        assert up_msg.details["notify"] is True
+        assert up_msg.details["one_shot"] is True
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_explicit_notify_then_no_reply_has_no_completion_fallback(tmp_path: Path) -> None:
     from local_operator.notifications.store import NotificationStore
 

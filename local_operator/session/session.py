@@ -4891,9 +4891,7 @@ class Session:
         #: ``_run_notify_requested``.
         self._run_one_shot_notify_requested: bool = False
         #: Set when THIS run posted an inbox item through ``notify`` (any
-        #: priority; ``docs/design/notifications-inbox.md`` §3.4). Reset with
-        #: ``_run_notify_requested``. It is what lets a ``notify:true`` wake turn
-        #: end quietly: the operator asked to be told, and the item told them.
+        #: priority). Reset beside ``_run_notify_requested``.
         self._run_notified: bool = False
         #: Whether THIS run raised (or handed off) a `high` item banner. Read by
         #: exactly one consumer, ``_finalize_attention_notify``: a run that
@@ -6900,6 +6898,11 @@ class Session:
         #: legacy-row upgrade landing between load and take is not missed by
         #: the install's first catch-up.
         self._resume_catchup_notify = False
+        #: Whether any overdue schedule folded into the resume catch-up is a
+        #: one-shot ``notify=True`` wake (``every_ms is None``). Stamped as
+        #: ``details["one_shot"]`` at take time so :meth:`_silent_end_is_a_failure`
+        #: keeps accidental wordless-stop recovery for overdue one-shot reminders.
+        self._resume_catchup_one_shot_notify = False
         #: Ids of the overdue schedules the catch-up text folds. The take
         #: stamps them into the message and then CLEARS this set (review
         #: round 2, R7): nothing else may keep swallowing fires for them, or
@@ -41567,6 +41570,9 @@ class Session:
         # schedules' notify bits, so a catch-up of reminders the user asked to
         # be told about keeps notifying while an all-quiet set stays quiet.
         self._resume_catchup_notify = any(bool(m["schedule"].notify) for m in missed)
+        self._resume_catchup_one_shot_notify = any(
+            bool(m["schedule"].notify) and m["schedule"].every_ms is None for m in missed
+        )
         self._resume_catchup_text = self._format_missed_wake_catchup(missed, now)
         # Install the suppression shim NOW, not at first trigger: installing it
         # late is what let the scheduler's own tick swallow a per-schedule
@@ -41608,6 +41614,18 @@ class Session:
             return False
         return any(bool(live[i].notify) for i in self._resume_catchup_ids if i in live)
 
+    def _catchup_one_shot_notify_from_live_rows(self) -> bool:
+        """Whether any folded live row is an overdue one-shot ``notify=True`` wake."""
+        try:
+            live = {row.id: row for row in self._wake.schedules}
+        except Exception:  # noqa: BLE001 — see _catchup_notify_from_live_rows
+            return False
+        return any(
+            bool(live[i].notify) and live[i].every_ms is None
+            for i in self._resume_catchup_ids
+            if i in live
+        )
+
     def _take_resume_catchup(self) -> CustomMessage | None:
         """Build the catch-up message once grace has passed, else None.
 
@@ -41633,6 +41651,9 @@ class Session:
         self._resume_catchup_notify = (
             self._resume_catchup_notify or self._catchup_notify_from_live_rows()
         )
+        self._resume_catchup_one_shot_notify = (
+            self._resume_catchup_one_shot_notify or self._catchup_one_shot_notify_from_live_rows()
+        )
         # The receipt event fires HERE, at take time, so both delivery modes
         # (own turn via ``_deliver_resume_catchup``, or inlined ahead of a user
         # turn in ``prompt``) paint the expandable catch-up line. It is a
@@ -41648,6 +41669,7 @@ class Session:
                 "wake_catchup": True,
                 "text": text,
                 "notify": self._resume_catchup_notify,
+                "one_shot": self._resume_catchup_one_shot_notify,
                 # §14.3: WHICH schedules this fold stands for. ``_deliver_wake``
                 # stamps one ``wake_id`` per live delivery, but the catch-up
                 # aggregates several rows into one message, and the Aida banner
@@ -41685,6 +41707,8 @@ class Session:
             self._aida_cadence_catchup = None
         self._resume_catchup_ids = set()
         self._resume_catchup_author = ""
+        self._resume_catchup_notify = False
+        self._resume_catchup_one_shot_notify = False
         return message
 
     def _deliver_resume_catchup(self, catchup: CustomMessage) -> None:

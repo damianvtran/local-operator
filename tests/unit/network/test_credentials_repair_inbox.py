@@ -1520,7 +1520,13 @@ def test_review_m1_a_re_break_after_second_asker_honors_cooldown_and_rearms_afte
     row = _row(store)
     assert flap.reopened == 1, flap
     assert row["priority"] == "high" and not row["dismissed"] and not row["read"]
+    assert store.undelivered(priority="high") == []
     assert store.claim_delivery(item["id"], "feed", now=t_flap) is False
+    # Still no delayed banner 30+ minutes later without a fresh post-cooldown break.
+    assert store.undelivered(priority="high") == []
+    assert (
+        store.claim_delivery(item["id"], "feed", now=t_flap + BANNER_COOLDOWN_MS + 60_000) is False
+    )
 
     # Close again and wait out BANNER_COOLDOWN_MS -> re-arms and banners once.
     t_close2 = t_flap + 60_000
@@ -1530,10 +1536,88 @@ def test_review_m1_a_re_break_after_second_asker_honors_cooldown_and_rearms_afte
         tmp_path, _planned("g2", "laptop, desk"), [], episodes=episodes, now=t_later
     )
     assert again.reopened == 1, again
+    assert [r["id"] for r in store.undelivered(priority="high")] == [item["id"]]
     assert [store.claim_delivery(item["id"], "feed", now=t_later) for _ in range(2)] == [
         True,
         False,
     ]
+
+
+def test_major1_cooled_down_flaps_never_leak_undelivered_or_starve_real_alerts(
+    tmp_path: Any,
+) -> None:
+    """MAJOR-1 regression: cooled-down flaps must stay out of ``undelivered(priority='high')``.
+
+    Covers: (a) changed-asker/changed-text flap within 30m, (b) unclaimed Episode 1
+    repaired then flapped within 30m, and (c) 4 flapping credentials not hiding an
+    unrelated brand-new ``high`` alert under ``undelivered(priority='high', limit=4)``.
+    """
+    from local_operator.notifications.store import BANNER_COOLDOWN_MS
+
+    t0 = 1_700_000_000_000
+    store = NotificationStore(tmp_path)
+
+    def _plan(cred: str, body: str, gen: str = "g0") -> dict[Any, Any]:
+        return {
+            ("n_x", cred): repair_inbox.PlannedItem(
+                network_id="n_x",
+                key=cred,
+                generation=gen,
+                title=f"Run '/login {cred}' on this device",
+                body=body,
+            )
+        }
+
+    # (a) Changed-text flap within 30m (Episode 1 claimed, then repaired, then
+    # re-broken with a different asker/body inside cooldown).
+    ep_a: dict[Any, Any] = {}
+    repair_inbox.publish_notices(tmp_path, _plan("cred-a", "- box1"), [], episodes=ep_a, now=t0)
+    row_a = store.get_by_key(repair_inbox.SESSION_ID, "mesh-repair:n_x:cred-a")
+    assert row_a is not None and store.claim_delivery(row_a["id"], "feed", now=t0)
+    repair_inbox.publish_notices(tmp_path, {}, ["cred-a"], episodes=ep_a, now=t0 + 10_000)
+    flap_a = repair_inbox.publish_notices(
+        tmp_path, _plan("cred-a", "- box2", "g1"), [], episodes=ep_a, now=t0 + 20_000
+    )
+    assert flap_a.reopened == 1
+    assert store.undelivered(priority="high") == []
+    assert (
+        store.claim_delivery(row_a["id"], "feed", now=t0 + 20_000 + BANNER_COOLDOWN_MS + 60_000)
+        is False
+    )
+
+    # (b) Unclaimed Episode 1 repaired before any banner leg claimed it, then
+    # flapped within 30m.
+    ep_b: dict[Any, Any] = {}
+    repair_inbox.publish_notices(tmp_path, _plan("cred-b", "- box1"), [], episodes=ep_b, now=t0)
+    repair_inbox.publish_notices(tmp_path, {}, ["cred-b"], episodes=ep_b, now=t0 + 10_000)
+    flap_b = repair_inbox.publish_notices(
+        tmp_path, _plan("cred-b", "- box1", "g1"), [], episodes=ep_b, now=t0 + 20_000
+    )
+    assert flap_b.reopened == 1
+    assert store.undelivered(priority="high") == []
+
+    # (c) 4 flapping credentials inside cooldown do NOT starve an unrelated
+    # brand-new high alert under ``undelivered(priority="high", limit=4)``.
+    for idx in (1, 2):
+        cred = f"cred-{idx}"
+        ep: dict[Any, Any] = {}
+        repair_inbox.publish_notices(tmp_path, _plan(cred, "- box1"), [], episodes=ep, now=t0)
+        repair_inbox.publish_notices(tmp_path, {}, [cred], episodes=ep, now=t0 + 10_000)
+        flap = repair_inbox.publish_notices(
+            tmp_path, _plan(cred, "- box2", "g1"), [], episodes=ep, now=t0 + 20_000
+        )
+        assert flap.reopened == 1
+
+    real_alert = store.notify(
+        "abcdef012345",
+        title="Production deploy failed",
+        body_md="Exit code 1",
+        priority="high",
+        key="deploy-alert",
+        now=t0 + 30_000,
+    )
+    pending = store.undelivered(priority="high", limit=4)
+    assert [r["id"] for r in pending] == [real_alert.item_id]
 
 
 def test_review_n1_reopen_refuses_a_row_it_did_not_close(tmp_path: Any) -> None:

@@ -512,6 +512,7 @@ def _raise(notifications: Any, item: PlannedItem, *, now: int) -> str:
         priority = str(existing.get("priority") or "normal")
     else:
         priority = "normal"
+    rearm_banner = True
     if repaired_before and existing is not None:
         dismissed_at = existing.get("dismissed_at")
         rearm_banner = dismissed_at is None or now - int(dismissed_at) >= BANNER_COOLDOWN_MS
@@ -531,6 +532,7 @@ def _raise(notifications: Any, item: PlannedItem, *, now: int) -> str:
         key=key,
         session_title=SESSION_TITLE,
         now=now,
+        suppress_banner=reopened and not rearm_banner,
     )
     if reopened:
         return "reopened"
