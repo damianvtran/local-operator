@@ -368,6 +368,11 @@ def _fit_window(
     if not isinstance(steps, list) or len(steps) < 2:
         return None
     budget = SESSION_PEEK_REPLY_BUDGET_BYTES
+    # "K of N requested" counts rows that EXIST to be shown (review round 1,
+    # I2): ``steps=50`` of a 12-step session that had to trim cut at most 12
+    # rows, and saying 50 would overstate what the budget withheld. The first
+    # read returned every row the request could reach, so it is the ceiling.
+    requested = min(requested, len(steps))
     # +1 per step for the separating comma in the encoded list.
     sizes = [len(wire.encode_peer_payload(step)) + 1 for step in steps]
     limit = f"{budget:,}"
@@ -391,7 +396,10 @@ def _fit_window(
             break
         spent += size
         fit += 1
-    fit = min(fit, len(steps) - 1)
+    # The estimate charges whole encoded steps against a conservative
+    # envelope, so it can say 0 when one step would still fit (review round 1,
+    # F4): always measure at least one real re-read before refusing.
+    fit = max(1, min(fit, len(steps) - 1))
     while fit >= 1:
         again = reread(fit)
         shrunk = again.get("window")

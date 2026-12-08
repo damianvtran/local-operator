@@ -528,6 +528,11 @@ async def test_a_peek_reads_a_live_tail_over_a_real_pair(
         assert payload["rows"], "the owner served no rows for a conversation with a turn"
         said = "\n".join(row["text"] for row in payload["rows"])
         assert "first turn" in said, payload
+        # A GENUINELY SHORT SESSION (review round 1, F1's negative control):
+        # fewer rows exist than the 5 asked for and the owner names nothing
+        # older, so the display rows are the answer — no journal fallback.
+        assert payload["steps"] < 5 and payload["has_older"] is False, payload
+        assert "display_fallback" not in payload and "source" not in payload, payload
     finally:
         await asyncio.to_thread(created.stop)
 
@@ -587,6 +592,59 @@ async def test_a_live_tail_too_large_for_one_display_page_reads_over_a_real_pair
         payload = json.loads(out)
         assert payload["source"] == "journal" and payload["mode"] == "tail", payload
         assert payload["display_fallback"] == "display_too_large", payload
+        steps = payload["window"]["steps"]
+        assert [step["kind"] for step in steps] == ["user", "assistant"], steps
+        assert steps[0]["body"].startswith("BIG-HEAD") and steps[0]["body"].endswith("BIG-TAIL")
+        assert "chars elided" in steps[0]["body"] and len(steps[0]["body"]) < 700
+        assert payload["note"].startswith("The live display page was too large"), payload
+        assert len(out) < 20_000, len(out)
+        print(json.dumps(payload)[:1500])
+    finally:
+        await asyncio.to_thread(created.stop)
+
+
+@pytest.mark.asyncio
+async def test_a_display_page_short_of_the_requested_steps_reads_the_journal_over_a_real_pair(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review round 1, F1, at the SHIPPED page budget (nothing patched): a 700 KB
+    user turn and its reply. The display page takes the reply, then stops at the
+    user group that does not fit — so ``--peek --steps 2`` answered ONE row with
+    ``has_older: false`` and no word of the other. Now the short window, with
+    older history named by the owner's cursor, is served from the owner's
+    journal: both rows, the large one clipped with its marker, and a reason a
+    script can tell apart from the size verdict's."""
+    big = "BIG-HEAD " + "p" * 700_000 + " BIG-TAIL"
+    created = await asyncio.to_thread(
+        _create_named_session_on_a_real_peer,
+        peer_pair,
+        monkeypatch,
+        name="short-peek",
+        prompt=big,
+    )
+    try:
+        root_a = created.server_a.root
+        (root_a / "config.yml").write_text(
+            "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n", encoding="utf-8"
+        )
+        assert await _journals(created, "BIG-TAIL"), "the owner never journalled the turn"
+        code, out, err = await asyncio.to_thread(
+            _run_cli,
+            root_a,
+            _home(tmp_path),
+            "sessions",
+            "--json",
+            "--peer",
+            "device-b",
+            "--peek",
+            "short-peek",
+            "--steps",
+            "2",
+        )
+        assert code == 0, (code, out[:2000], err[-2000:])
+        payload = json.loads(out)
+        assert payload["source"] == "journal" and payload["mode"] == "tail", payload
+        assert payload["display_fallback"] == "display_window_short", payload
         steps = payload["window"]["steps"]
         assert [step["kind"] for step in steps] == ["user", "assistant"], steps
         assert steps[0]["body"].startswith("BIG-HEAD") and steps[0]["body"].endswith("BIG-TAIL")

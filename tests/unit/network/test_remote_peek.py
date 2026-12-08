@@ -1208,12 +1208,14 @@ def test_the_peer_digest_carries_each_turns_closing_text_and_last_result(
         tool_calls=[{"name": "bash", "arguments": {"command": "SECRET-ARG pytest"}}],
     )
     _set_text(path, 3, "\n  3 passed in 0.4s\nmore output", role="tool", tool_name="bash")
-    _set_text(path, 4, "All green; PR ready.\nDetails follow " + "z" * 400, role="assistant")
+    # The CLOSING line, not the opening heading (review round 1, F3).
+    _set_text(path, 4, "## Summary\n- changed a.py\nVerdict: shipped\n\n", role="assistant")
     _set_text(path, 6, "r" * 400 + "\nsecond", role="tool", tool_name="read")
     answer = net_peek.serve(tmp_path, {"session_id": SESSION, "digest": True}, own_label="b")
     lines = answer["digest"]["text"].splitlines()
     turn1 = next(line for line in lines if line.startswith("turn 1:"))
-    assert "assistant: All green; PR ready." in turn1, turn1
+    assert "assistant: Verdict: shipped;" in turn1, turn1
+    assert "Summary" not in turn1 and "changed a.py" not in turn1
     assert "last result: bash · 3 passed in 0.4s" in turn1, turn1
     assert "tools: bash, bash" not in turn1 and "tools: bash" in turn1
     assert "SECRET-ARG" not in answer["digest"]["text"]
@@ -1223,3 +1225,70 @@ def test_the_peer_digest_carries_each_turns_closing_text_and_last_result(
     assert "second" not in turn2
     assert all(len(line) <= 900 for line in lines) and len(lines) <= 10
     print("\n".join(lines))
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("## Summary\n- changed a.py\nVerdict: shipped", "Verdict: shipped"),
+        ("Verdict: shipped\n\n### Next steps\n", "Verdict: shipped"),
+        ("# Only a heading\n\n", "# Only a heading"),
+        ("#hashtag is prose, not a heading", "#hashtag is prose, not a heading"),
+    ],
+)
+def test_the_digest_assistant_gist_is_the_messages_last_prose_line(
+    tmp_path: Path, text: str, said: str
+) -> None:
+    """Review round 1, F3: a report opens with a heading and closes with its
+    verdict, so the gist is the last non-empty line that is not a markdown
+    heading — and a message of headings only still says something."""
+    path = _journal(tmp_path, rows=2) / "transcript.jsonl"
+    _set_text(path, 2, text, role="assistant")
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "digest": True}, own_label="b")
+    turn = next(
+        line for line in answer["digest"]["text"].splitlines() if line.startswith("turn 1:")
+    )
+    assert f"assistant: {said}" in turn, turn
+
+
+def test_a_window_the_estimate_says_cannot_fit_still_measures_one_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review round 1, F4: the estimate charges whole steps against a
+    conservative envelope and can say 0 while one real step still fits. One
+    re-read is measured before refusing."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    frame = {"op": "net_session_peek", "req": 3, "session_id": SESSION}
+    step = {"index": 1, "kind": "user", "heading": "user", "body": "small"}
+    first = {"mode": "tail", "window": {"steps": [step, dict(step, index=2)], "note": ""}}
+    asked: list[int] = []
+
+    def reread(cap: int) -> dict[str, Any]:
+        asked.append(cap)
+        return {"mode": "tail", "window": {"steps": [step][:cap], "note": ""}}
+
+    # An envelope the estimate believes is over budget on its own.
+    inflated = net_peek.SESSION_PEEK_REPLY_BUDGET_BYTES * 2
+    fitted = net_peek._fit_window(  # noqa: SLF001
+        frame, first, inflated, requested=2, reread=reread
+    )
+    assert asked == [1], asked
+    assert fitted is not None and len(fitted["window"]["steps"]) == 1, fitted
+    assert "Steps shown: 1 of 2 requested." in fitted["window"]["note"]
+
+
+def test_a_trimmed_window_counts_only_rows_that_exist_as_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, I2: ``steps=50`` of a 12-row session that had to trim
+    withheld at most 12 rows, so the line says "of 12", not "of 50"."""
+    monkeypatch.setenv("LOP_LANG", "en")
+    path = _journal(tmp_path, rows=12) / "transcript.jsonl"
+    for i in range(1, 13):
+        _set_text(path, i, f"row {i} " + "y" * 500)
+    monkeypatch.setattr(net_peek, "SESSION_PEEK_REPLY_BUDGET_BYTES", 4_000)
+    frame = {"op": "net_session_peek", "req": 4, "session_id": SESSION, "steps": 50}
+    window = net_peek.serve(tmp_path, frame, own_label="b")["window"]
+    shown = len(window["steps"])
+    assert 1 <= shown < 12, shown
+    assert window["note"].startswith(f"Steps shown: {shown} of 12 requested."), window["note"]

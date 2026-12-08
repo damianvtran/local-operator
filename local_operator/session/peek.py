@@ -966,6 +966,24 @@ def _field_chars(label: str) -> int:
     )
 
 
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+
+
+def _last_prose_line(text: str) -> str:
+    """A message's closing line: its last non-empty line that is not a heading.
+
+    WHY THE LAST (review round 1, F3): a report opens with a heading or
+    narration ("## Summary") and closes with its verdict ("Verdict: shipped");
+    the first line told a coordinator nothing. A heading is skipped because it
+    labels what follows rather than concluding it; a message made only of
+    headings falls back to its last non-empty line, so a non-empty message
+    never folds to nothing.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    prose = [line for line in lines if not _MARKDOWN_HEADING.match(line)]
+    return (prose or lines or [""])[-1]
+
+
 def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
     """Fold eligible tail entries into recent turns: gist lines plus references.
 
@@ -1014,9 +1032,12 @@ def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
             )
         turn = turns[-1]
         if step.kind == "assistant":
-            said = _fold_line(_blocks_text(payload.get("content")), _DIGEST_GIST_CHARS)
+            said = _fold_line(
+                _last_prose_line(_blocks_text(payload.get("content"))), _DIGEST_GIST_CHARS
+            )
             if said:
-                # The LAST text line of the turn wins: a turn's closing words
+                # The LAST text line of the turn wins — of its last message,
+                # and within it (``_last_prose_line``): a turn's closing words
                 # are its conclusion; earlier ones were narration.
                 turn["assistant"] = [said]
             for call in payload.get("tool_calls") or []:
