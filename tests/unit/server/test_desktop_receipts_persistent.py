@@ -15,9 +15,11 @@ Pins structural invariants:
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import sqlite3
 import threading
+import warnings
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from local_operator.server.utils.desktop_receipts import (
     ReceiptConflict,
 )
 from local_operator.server.utils.executors import ServerExecutors
+from tests.fd_probe import open_fds_on
 from tests.unit.server.app_state import restored_app_state
 
 
@@ -300,3 +303,41 @@ async def test_desktop_receipts_uses_interactive_executor_when_provided(tmp_path
             fut.result(timeout=5.0)
         receipts.close()
         executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_dropped_desktop_receipts_releases_wal_fds_without_gc(tmp_path: Path) -> None:
+    """Dropping an unclosed DesktopReceipts releases its WAL descriptors by refcount."""
+    root = tmp_path / "drop-refcount"
+    receipts: DesktopReceipts | None = DesktopReceipts(root)
+    db_paths = [
+        receipts.path,
+        Path(f"{receipts.path}-wal"),
+        Path(f"{receipts.path}-shm"),
+    ]
+
+    async def op() -> dict[str, Any]:
+        return {"ok": True}
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        assert await receipts.run("drop:1", {"n": 1}, op) == {"ok": True}
+        assert receipts._conn is not None
+        assert receipts._conn_finalizer is not None
+        assert receipts._conn_finalizer.atexit is False
+        assert open_fds_on(db_paths) >= 1
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            receipts = None
+            # No gc.collect(): the weakref.finalize callback must close the
+            # underlying sqlite3.Connection on refcount drop alone.
+            assert open_fds_on(db_paths) == 0
+            assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    finally:
+        if receipts is not None:
+            receipts.close()
+        if was_enabled:
+            gc.enable()
