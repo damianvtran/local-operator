@@ -40,7 +40,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from local_operator import settings_io
-from local_operator.settings_io import ConfigUnreadableError
+from local_operator.settings_io import ConfigUnreadableError, KeenableActivationUnconfirmed
 
 if TYPE_CHECKING:
     from local_operator.config import ConfigManager
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 __all__ = [
     "OPERATOR_ONLY",
     "ConfigUnreadableError",
+    "KeenableActivationUnconfirmed",
     "apply",
     "is_default",
     "read",
@@ -104,7 +105,7 @@ _OPERATOR_ONLY_REASONS = {
 }
 
 
-def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> str | None:
+def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
     """Perform one agent-origin settings write, UNATTRIBUTED (see module doc).
 
     The route's semantics, mirrored in one place: cascade keys are refused (the
@@ -112,8 +113,13 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> str | Non
     ``empty_unsets`` row is the clear-to-unset gesture, everything else is
     ``write_setting``. Raises ``ConfigUnreadableError`` (file unreadable) and
     ``ValueError`` (the registry's own refusal), so callers catch one surface.
-    Returns the Keenable selection notice when this write or clear first
-    activates that provider; otherwise ``None``.
+
+    A write or clear that would FIRST turn Keenable on is refused with
+    :class:`KeenableActivationUnconfirmed`, decided under the config lock against
+    freshly reloaded state (``settings_io`` owns the check). This seam never
+    passes ``confirm_keenable``: sending searches to a third party is the
+    operator's decision, and a standing tool approval is not that decision.
+    Edits that do not activate it keep working.
     """
     if setting.key in OPERATOR_ONLY:
         raise ValueError(
@@ -143,17 +149,11 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> str | Non
             "/v1/settings with `base` — the agent write path does not carry the snapshot."
         )
     settings_io._require_readable_config(manager)
-    current = manager.get_config().values
     if setting.empty_unsets and value == "":
         # The clear-to-unset gesture, mirrored from the route and the CLI
         # (their arm is exactly this one: ``empty_unsets`` + the empty string):
         # deleting the key is what makes it read as its default again — storing
         # a literal "" would report a deliberate choice the user never made.
-        notice = settings_io.keenable_activation_notice(
-            current, setting, resetting=True
-        )
         settings_io.reset_setting(manager, setting, notify=False)
-        return notice or None
-    notice = settings_io.keenable_activation_notice(current, setting, value=value)
+        return
     settings_io.write_setting(manager, setting, value, notify=False)
-    return notice or None

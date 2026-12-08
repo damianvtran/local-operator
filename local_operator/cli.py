@@ -3296,7 +3296,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             )
             if notice:
                 print(notice)
-            settings_io.reset_setting(config_manager, setting)
+            # The operator typed this command and has just been shown the notice;
+            # the library still rechecks the transition under the config lock and
+            # refuses (nothing saved) if a sibling change made it a new activation.
+            settings_io.reset_setting(config_manager, setting, confirm_keenable=bool(notice))
             if setting.key.startswith("vpn."):
                 from local_operator.vpn.install import sync_vpn_service
 
@@ -3383,7 +3386,7 @@ def config_edit_command(args: argparse.Namespace) -> int:
         )
         if notice:
             print(notice)
-        settings_io.write_setting(config_manager, setting, value)
+        settings_io.write_setting(config_manager, setting, value, confirm_keenable=bool(notice))
         if setting.key == "team_bridge.enabled":
             # CLI edits do not visit the desktop settings route. Reconcile at
             # this same explicit event, not on a poll or only at next startup.

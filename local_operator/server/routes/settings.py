@@ -95,6 +95,20 @@ class SettingEdit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     value: Any
     base: dict[str, list[str]] | None = None
+    #: The operator's explicit yes to FIRST turning Keenable on. Absent or false
+    #: means a change that would activate it is refused with a 409 carrying the
+    #: full disclosure (`keenable_confirmation_required`) and nothing is saved;
+    #: the client shows that text and retries with `true` only after a yes.
+    #: Additive and optional: an older client never sends it and is simply
+    #: asked to confirm, and an older server ignores nothing it relied on.
+    confirm_keenable: bool = False
+
+
+class SettingReset(BaseModel):
+    """Optional body of ``POST /v1/settings/{key}/reset`` (see ``SettingEdit``)."""
+
+    model_config = ConfigDict(extra="forbid")
+    confirm_keenable: bool = False
 
 
 class SettingView(BaseModel):
@@ -174,10 +188,6 @@ class SettingView(BaseModel):
     #: Additive on the same terms as the fields above - an older app ignores
     #: it, an older server omits it, and the default is empty.
     synonyms: list[str] = []
-    #: Selection notice when this PATCH or reset first activates Keenable.
-    #: Additive and optional, like the fields above: an older app ignores it,
-    #: an older server omits it, and the default is empty.
-    notice: str = ""
 
 
 class SettingsView(BaseModel):
@@ -373,6 +383,24 @@ def _write_cascade(manager: ConfigManager, edit: SettingEdit) -> None:
     settings_io.write_chains(manager, edit.value, base=edit.base)
 
 
+def _keenable_confirmation_required(
+    manager: ConfigManager, error: settings_io.KeenableActivationUnconfirmed
+) -> HTTPException:
+    """The 409 that carries the FULL disclosure before anything is saved.
+
+    ``text`` is the whole localized notice; ``code`` is the stable token a client
+    switches on (never the prose). The client shows the text, and only an
+    explicit yes retries with ``confirm_keenable: true``.
+    """
+    from local_operator.web_search.providers import keenable_selection_message
+
+    body = keenable_selection_message().envelope(
+        code=error.code,
+        locale=resolve_language(manager.get_config().values.get("language", "auto")),
+    )
+    return HTTPException(409, body)
+
+
 @router.patch("/v1/settings/{key}", response_model=CRUDResponse[SettingView])
 async def edit_setting(
     key: str,
@@ -386,23 +414,21 @@ async def edit_setting(
 
     def _apply_edit() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
-        notice = ""
         try:
-            current = manager.get_config().values
             if setting.kind is settings_io.Kind.CASCADE:
                 _write_cascade(manager, edit)
             elif setting.empty_unsets and edit.value == "":
-                notice = settings_io.keenable_activation_notice(
-                    current, setting, resetting=True
-                )
-                settings_io.reset_setting(manager, setting)
+                settings_io.reset_setting(manager, setting, confirm_keenable=edit.confirm_keenable)
             else:
-                notice = settings_io.keenable_activation_notice(
-                    current, setting, value=edit.value
+                settings_io.write_setting(
+                    manager, setting, edit.value, confirm_keenable=edit.confirm_keenable
                 )
-                settings_io.write_setting(manager, setting, edit.value)
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
+        except settings_io.KeenableActivationUnconfirmed as error:
+            # Decided inside the config lock against the state being committed,
+            # before any write: nothing was saved. The client shows the text.
+            raise _keenable_confirmation_required(manager, error) from None
         except ValueError as error:
             # The ValueError prose is the settings_io layer's own sentence
             # (translated at its source in a later slice); `text` carries it
@@ -421,8 +447,6 @@ async def edit_setting(
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
         result = _view(manager, setting, _live_keymap(manager))
-        if notice:
-            result.notice = notice
         return result, changed_identity
 
     async with _write_lock:
@@ -452,19 +476,20 @@ async def edit_setting(
 async def reset_setting(
     key: str,
     request: Request,
+    body: SettingReset | None = None,
     manager: ConfigManager = Depends(get_config_manager),
 ):
     setting = _setting(key)
+    confirm_keenable = bool(body and body.confirm_keenable)
 
     def _apply_reset() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
-        notice = settings_io.keenable_activation_notice(
-            manager.get_config().values, setting, resetting=True
-        )
         try:
-            settings_io.reset_setting(manager, setting)
+            settings_io.reset_setting(manager, setting, confirm_keenable=confirm_keenable)
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
+        except settings_io.KeenableActivationUnconfirmed as error:
+            raise _keenable_confirmation_required(manager, error) from None
         except ValueError as error:
             # The ValueError prose is the settings_io layer's own sentence
             # (translated at its source in a later slice); `text` carries it
@@ -483,8 +508,6 @@ async def reset_setting(
         changed_identity = before != _bridge_identity(manager, key)
         _follow_language_write(manager, key)
         result = _view(manager, setting, _live_keymap(manager))
-        if notice:
-            result.notice = notice
         return result, changed_identity
 
     async with _write_lock:

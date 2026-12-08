@@ -37,7 +37,10 @@
   "web_search.keenable.setup": "keenable là opt-in và hoạt động không cần khóa (bậc MCP miễn phí). Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
   "web_search.keenable.state_opt_in": "opt-in",
   "web_search.keenable.meaning_opt_in": "không dùng cho đến khi bạn nêu tên nó trong `search order` (web_search.providers)",
-  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
   "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
-  "web_search.keenable.stored_api_key": "Đã lưu KEENABLE_API_KEY."
+  "web_search.keenable.stored_api_key": "Đã lưu KEENABLE_API_KEY.",
+  "web_search.keenable.confirm_title": "Turn on Keenable web search?",
+  "web_search.keenable.confirm_button": "Turn on Keenable",
+  "web_search.keenable.cancel_button": "Cancel",
+  "web_search.keenable.change_cancelled": "Cancelled. No settings were changed."
 }

@@ -37,7 +37,10 @@
   "web_search.keenable.setup": "keenable opt-in है और बिना कुंजी काम करता है (मुफ़्त MCP स्तर)। Name it with /search order … keenable to add it to the chain; run in a shell: local-operator search setup keenable --api-key to store a key",
   "web_search.keenable.state_opt_in": "opt-in",
   "web_search.keenable.meaning_opt_in": "`search order` (web_search.providers) में नाम देने तक उपयोग नहीं होता",
-  "web_search.keenable.how_to": "To use it, name it in `search order <providers...> keenable`",
   "web_search.keenable.refusal_unlisted": "'keenable' is opt-in only and is not in your search order.",
-  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY संग्रहीत की गई।"
+  "web_search.keenable.stored_api_key": "KEENABLE_API_KEY संग्रहीत की गई।",
+  "web_search.keenable.confirm_title": "Turn on Keenable web search?",
+  "web_search.keenable.confirm_button": "Turn on Keenable",
+  "web_search.keenable.cancel_button": "Cancel",
+  "web_search.keenable.change_cancelled": "Cancelled. No settings were changed."
 }

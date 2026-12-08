@@ -7597,6 +7597,31 @@ def _number(value: float) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: Stable machine code for a refused activation. Never matched against prose.
+KEENABLE_CONFIRMATION_CODE = "keenable_activation_requires_confirmation"
+
+_KEENABLE_ACTIVATION_KEYS = frozenset({"web_search.providers", "web_search.excluded_providers"})
+
+
+class KeenableActivationUnconfirmed(ValueError):
+    """A write or reset would first turn Keenable on and was not confirmed.
+
+    Raised from INSIDE the config write lock, against the same freshly reloaded
+    state the write would have been merged into, and BEFORE anything is stored.
+    ``str(error)`` and :attr:`notice` are the full localized disclosure the
+    operator has to see; :attr:`code` is the stable token machine consumers
+    switch on. Callers that surface a confirmation (TUI Settings, the Desktop
+    route) catch this, show the notice, and retry with ``confirm_keenable=True``
+    only after an explicit yes. The agent ``setting`` tool never confirms.
+    """
+
+    code = KEENABLE_CONFIRMATION_CODE
+
+    def __init__(self, notice: str) -> None:
+        super().__init__(notice)
+        self.notice = notice
+
+
 def keenable_settings_would_activate(
     current: dict[str, Any],
     setting: "Setting",
@@ -7646,17 +7671,33 @@ def keenable_activation_notice(
     resetting: bool = False,
 ) -> str:
     """The selection notice when a Settings write or reset would first activate Keenable."""
-    if not keenable_settings_would_activate(
-        current, setting, value=value, resetting=resetting
-    ):
+    if not keenable_settings_would_activate(current, setting, value=value, resetting=resetting):
         return ""
     from local_operator.web_search.providers import KEENABLE_SELECTION_NOTICE
 
     return KEENABLE_SELECTION_NOTICE
 
 
+def _require_keenable_confirmation(
+    current: dict[str, Any],
+    setting: "Setting",
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> None:
+    """Raise :class:`KeenableActivationUnconfirmed` when this change would first activate it."""
+    notice = keenable_activation_notice(current, setting, value=value, resetting=resetting)
+    if notice:
+        raise KeenableActivationUnconfirmed(notice)
+
+
 def write_setting(
-    manager: "ConfigManager", setting: Setting, value: Any, *, notify: bool = True
+    manager: "ConfigManager",
+    setting: Setting,
+    value: Any,
+    *,
+    notify: bool = True,
+    confirm_keenable: bool = False,
 ) -> None:
     """Store ``value``, merging into any existing sub-mapping.
 
@@ -7674,6 +7715,13 @@ def write_setting(
 
     Raises ``ValueError`` when :func:`validate` rejects the value, so no caller
     can write past the schema.
+
+    ``confirm_keenable`` is the operator's explicit yes to FIRST turning Keenable
+    on. Whether this write does that is decided here, under the config lock,
+    against the state just reloaded from disk (not a caller's earlier snapshot),
+    so a sibling setting changed in between cannot turn a predicted
+    non-activation into an unconfirmed activation. Without the yes it raises
+    :class:`KeenableActivationUnconfirmed` and stores nothing.
 
     ``notify=False`` suppresses ONLY the in-process watcher fan-out — the call
     that gives a write its ``source="local"`` attribution, which
@@ -7726,6 +7774,8 @@ def write_setting(
         problem = validate(setting, value, current)
         if problem is not None:
             raise ValueError(problem)
+        if not confirm_keenable:
+            _require_keenable_confirmation(current, setting, value=value)
         if value is None and setting.default is None:
             _delete(manager, setting.path)
         else:
@@ -7737,7 +7787,13 @@ def write_setting(
     _sync_aida_hold_marker(manager, setting)
 
 
-def reset_setting(manager: "ConfigManager", setting: Setting, *, notify: bool = True) -> None:
+def reset_setting(
+    manager: "ConfigManager",
+    setting: Setting,
+    *,
+    notify: bool = True,
+    confirm_keenable: bool = False,
+) -> None:
     """Delete the stored value so ``setting`` reads as its default again.
 
     Deletion rather than "write the default", because for the flat-dotted
@@ -7750,10 +7806,20 @@ def reset_setting(manager: "ConfigManager", setting: Setting, *, notify: bool = 
     ``notify`` carries :func:`write_setting`'s exact meaning (see there): the
     agent-facing seam resets UNATTRIBUTED for the same reason it writes that
     way.
+
+    ``confirm_keenable`` carries :func:`write_setting`'s exact meaning: a reset
+    that would first turn Keenable on is decided under the config lock against
+    freshly reloaded state and refused without the operator's yes.
     """
     if setting.kind is Kind.READONLY:
         raise ValueError("this setting is retired and cannot be changed")
-    if setting.key in _SCREENING_BUDGET_KEY_FIELD:
+    if setting.key in _KEENABLE_ACTIVATION_KEYS:
+        with config_write_lock(manager.config_dir):
+            _reload_before_write(manager)
+            if not confirm_keenable:
+                _require_keenable_confirmation(manager.get_config().values, setting, resetting=True)
+            _delete(manager, setting.path)
+    elif setting.key in _SCREENING_BUDGET_KEY_FIELD:
         _reset_screening_budget(manager)
     elif setting.key == "retry.accountSelectionPolicy":
         _reset_account_policy(manager)

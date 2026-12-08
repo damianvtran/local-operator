@@ -27,7 +27,9 @@ from local_operator.web_search.providers import (
     LEG_MODE,
     PROVIDERS,
     ChainLeg,
+    ProviderRefusedError,
     provider_refusal,
+    provider_refusal_code,
     resolve_provider_bands,
     resolve_providers,
 )
@@ -253,9 +255,15 @@ class WebSearchService:
             # still tries its free tier before the key.
             forced = [leg for leg in bands.legs() if leg.provider == forced_provider]
             if not forced:
-                raise RuntimeError(
-                    f"Search provider "
-                    f"{provider_refusal(forced_provider, self.settings, self.config_dir)}"
+                # MODEL-FACING: English at this boundary, with a stable code for
+                # machine consumers (tests match `.code`, never the prose).
+                raise ProviderRefusedError(
+                    forced_provider,
+                    provider_refusal_code(forced_provider, self.settings),
+                    "Search provider "
+                    + provider_refusal(
+                        forced_provider, self.settings, self.config_dir, locale="en"
+                    ),
                 )
             if self.restrict_to is not None and forced_provider not in self.restrict_to:
                 raise RuntimeError(_tainted_refusal())

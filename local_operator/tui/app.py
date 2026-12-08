@@ -53236,6 +53236,7 @@ class OperatorApp(App[None]):
             SearchStrategy,
         )
         from local_operator.web_search.providers import (
+            provider_landing_is_complete,
             provider_landing_line,
             provider_order_note,
             provider_statuses,
@@ -53378,8 +53379,10 @@ class OperatorApp(App[None]):
                     # become usable, so the tail was reading as "your search is
                     # about to use this" (round-2 D2-5).
                     tail = "" if row is not None and not row.available else "; applies now"
-                    if provider == "keenable" and row is not None and not row.listed:
-                        # Explicit-only: enable did not add it to the chain.
+                    if row is not None and provider_landing_is_complete(provider, row):
+                        # Explicit-only Keenable: enable did not add it to the chain,
+                        # and its line is a whole catalogue sentence that owns its
+                        # own punctuation, so nothing is appended to it.
                         tail = ""
                     notice(f"{landing}{tail}")
                 return

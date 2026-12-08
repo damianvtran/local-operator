@@ -331,6 +331,7 @@ def _print_landing(
     when it cannot serve yet, the command that fixes that (round-1 U4).
     """
     from local_operator.web_search.providers import (
+        provider_landing_is_complete,
         provider_landing_line,
         provider_statuses,
     )
@@ -342,7 +343,9 @@ def _print_landing(
     if status is None:
         print(f"{provider_id} enabled.")
         return
-    print(f"{provider_landing_line(provider_id, status)}.")
+    line = provider_landing_line(provider_id, status)
+    # A catalogue sentence owns its own punctuation; the rest get the CLI's stop.
+    print(line if provider_landing_is_complete(provider_id, status) else f"{line}.")
 
 
 async def _test_search(args: argparse.Namespace) -> int:

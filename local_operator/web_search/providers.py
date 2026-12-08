@@ -1587,21 +1587,22 @@ KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
 
 KEENABLE_SELECTION_NOTICE = ""
 KEENABLE_NOT_LISTED_LINE = ""
-_KEENABLE_HOW_TO = ""
+
+
+def keenable_selection_message() -> Msg:
+    """The full pre-activation disclosure as a catalogue message (one source for every surface)."""
+    return web_search_copy.keenable_selection_notice(
+        privacy_url=KEENABLE_DATA_POLICY_URL,
+        pricing_url=KEENABLE_PRICING_URL,
+    )
 
 
 def _refresh_keenable_copy() -> None:
     """Re-materialize Keenable user copy when the active locale changes."""
-    global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE, _KEENABLE_HOW_TO
+    global KEENABLE_SELECTION_NOTICE, KEENABLE_NOT_LISTED_LINE
     _t = tr("web_search")
-    KEENABLE_SELECTION_NOTICE = _t(
-        web_search_copy.keenable_selection_notice(
-            privacy_url=KEENABLE_DATA_POLICY_URL,
-            pricing_url=KEENABLE_PRICING_URL,
-        )
-    )
+    KEENABLE_SELECTION_NOTICE = _t(keenable_selection_message())
     KEENABLE_NOT_LISTED_LINE = _t(web_search_copy.keenable_not_listed())
-    _KEENABLE_HOW_TO = _t(web_search_copy.keenable_how_to())
 
 
 _refresh_keenable_copy()
@@ -2535,10 +2536,35 @@ def provider_setup_hint(provider_id: SearchProviderId) -> str:
     return f"`local-operator search setup {provider_id}`{suffix}"
 
 
+class ProviderRefusedError(RuntimeError):
+    """A forced provider is not in this session's chain.
+
+    The text is MODEL-FACING (the web_search tool hands it to the model), so it
+    is English at the call site; ``code`` is the stable token machine consumers
+    and tests switch on instead of matching prose, which is translated for users.
+    """
+
+    def __init__(self, provider_id: SearchProviderId, code: str, message: str) -> None:
+        super().__init__(message)
+        self.provider_id = provider_id
+        self.code = code
+
+
+def provider_refusal_code(provider_id: SearchProviderId, settings: WebSearchSettings) -> str:
+    """The stable code for why ``provider_id`` is refused (see :func:`provider_refusal`)."""
+    if provider_id in settings.excluded_providers:
+        return "provider_excluded"
+    if provider_id == "keenable" and provider_id not in settings.providers:
+        return "provider_opt_in_required"
+    return "provider_not_servable"
+
+
 def provider_refusal(
     provider_id: SearchProviderId,
     settings: WebSearchSettings,
     config_dir: Path | None,
+    *,
+    locale: str | None = None,
 ) -> str:
     """Why this session will not use ``provider_id``, and the command that fixes it.
 
@@ -2547,6 +2573,10 @@ def provider_refusal(
     the chain": a provider with no credential was answered with a command that
     could not help, twice (round-1 U3). The reason is already known here, so the
     copy branches on it instead of naming the wrong verb.
+
+    ``locale=None`` renders the catalogue sentence for the active user locale;
+    model-facing callers pass ``"en"``. The Keenable sentence is ONE catalogue
+    entry, complete with its own punctuation, so no caller joins fragments.
     """
     if provider_id in settings.excluded_providers:
         return (
@@ -2554,12 +2584,24 @@ def provider_refusal(
             f"Run `local-operator search enable {provider_id}` to allow it again."
         )
     if provider_id == "keenable" and provider_id not in settings.providers:
-        refused = _render_web_search_msg(web_search_copy.keenable_refusal_unlisted())
-        return f"{refused} {_KEENABLE_HOW_TO}."
+        message = web_search_copy.keenable_refusal_unlisted()
+        if locale is not None:
+            return message.envelope(locale=locale)["text"]
+        return _render_web_search_msg(message)
     return (
         f"{provider_id!r} cannot serve yet on this install, so it is not in the "
         f"chain. Run {provider_setup_hint(provider_id)}."
     )
+
+
+def provider_landing_is_complete(provider_id: SearchProviderId, status: ProviderStatus) -> bool:
+    """True when :func:`provider_landing_line` already carries its own final punctuation.
+
+    Keenable's not-listed line is a whole catalogue sentence (its locale decides
+    the punctuation), so a surface must print it as-is rather than appending
+    ``.`` or ``; applies now``.
+    """
+    return provider_id == "keenable" and not status.listed
 
 
 def provider_landing_line(provider_id: SearchProviderId, status: ProviderStatus) -> str:
