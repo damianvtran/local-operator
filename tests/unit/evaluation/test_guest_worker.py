@@ -3515,6 +3515,7 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg_defaults.warm_audit_rounds == 1
         assert cfg_defaults.warm_audit_max_requests == 10
+        assert cfg_defaults.warm_audit_clean_max_requests == 5
 
         for bad_rounds in (-1, 3, True, False):
             with pytest.raises(ValidationError):
@@ -3522,9 +3523,13 @@ class TestMatchedEvaluationHooks:
         for bad_max_req in (0, -1, 25, True, False):
             with pytest.raises(ValidationError):
                 _base_config(tmp_path, warm_audit_max_requests=bad_max_req)
+        for bad_clean_req in (0, -1, 25, True, False):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, warm_audit_clean_max_requests=bad_clean_req)
 
         parser = build_parser()
         assert parser.parse_args(["--config", "c.json"]).warm_audit_rounds is None
+        assert parser.parse_args(["--config", "c.json"]).warm_audit_clean_max_requests is None
         assert (
             parser.parse_args(["--config", "c.json", "--warm-audit-rounds", "0"]).warm_audit_rounds
             == 0
@@ -3532,6 +3537,12 @@ class TestMatchedEvaluationHooks:
         assert (
             parser.parse_args(["--config", "c.json", "--warm-audit-rounds", "2"]).warm_audit_rounds
             == 2
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--warm-audit-clean-max-requests", "4"]
+            ).warm_audit_clean_max_requests
+            == 4
         )
 
         seen_configs: list[GuestWorkerConfig] = []
@@ -3573,8 +3584,25 @@ class TestMatchedEvaluationHooks:
         assert main(["--config", str(cfg_default_path)]) == 0
         assert main(["--config", str(cfg_default_path), "--warm-audit-rounds", "0"]) == 0
         assert main(["--config", str(cfg_zero_path)]) == 0
-        assert main(["--config", str(cfg_zero_path), "--warm-audit-rounds", "2"]) == 0
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_zero_path),
+                    "--warm-audit-rounds",
+                    "2",
+                    "--warm-audit-clean-max-requests",
+                    "3",
+                ]
+            )
+            == 0
+        )
+        # Invalid CLI override fails cleanly with exit code 2 via Pydantic validation.
+        assert (
+            main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
+        )
         assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
+        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [5, 5, 5, 3]
 
     @pytest.mark.asyncio
     async def test_warm_completion_audit_runs_in_same_session_with_caveats(
@@ -4373,6 +4401,128 @@ class TestMatchedEvaluationHooks:
         assert out_cav["warm_audit_rounds_completed"] == 2
         assert "were not changed" in out_cav["warm_audit_caveats_detected"]
         assert len(fake_cav.prompts) == 3
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_uses_clean_request_cap_and_disables_economic_compaction(
+        self, tmp_path: Path
+    ) -> None:
+        """Clean-draft warm audit uses min(warm_audit_max_requests, warm_audit_clean_max_requests),
+        caveat-driven rounds keep full warm_audit_max_requests, and guest_worker disables
+        discretionary turn-end economic compaction on the opened session."""
+        observed_caps: list[int] = []
+        economic_toggles: list[bool] = []
+
+        class _TrackingSession(FakeSession):
+            def set_economic_compaction_enabled(self, enabled: bool) -> None:
+                economic_toggles.append(enabled)
+
+            def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+                observed_caps.append(int(budget.max_requests))
+                return super().install_scoped_request_budget(budget)
+
+        call_idx = 0
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            nonlocal call_idx
+            del text, images
+            call_idx += 1
+            if call_idx == 1:
+                for step in range(4):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"tc-{step}",
+                            tool_name="bash",
+                            result=ToolResult(
+                                tool_call_id=f"tc-{step}",
+                                tool_name="bash",
+                                content=[TextContent(text="ok")],
+                            ),
+                            is_error=False,
+                        )
+                    )
+                msg = Message(
+                    role="assistant",
+                    content=[
+                        TextContent(
+                            text="Completed and saved cleanly with all requirements verified."
+                        )
+                    ],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+            elif call_idx == 2:
+                # Round 1 emits a caveat so Round 2 runs with the caveat cap.
+                msg = Message(
+                    role="assistant",
+                    content=[
+                        TextContent(
+                            text="Checked deliverables, though Slide 3's totals were not changed."
+                        )
+                    ],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+            else:
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text="Fixed Slide 3 and re-verified everything.")],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = _TrackingSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        outcome = await run_guest_worker(
+            _base_config(
+                tmp_path / "warm_clean_vs_caveat",
+                verifier_rounds=0,
+                warm_audit_rounds=2,
+                warm_audit_max_requests=10,
+                warm_audit_clean_max_requests=4,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert outcome["warm_audit_triggered"] is True
+        assert outcome["warm_audit_rounds_completed"] == 2
+        assert economic_toggles == [False]
+        # Round 1 had a clean draft -> cap=4; Round 2 had caveats -> full cap=10.
+        assert observed_caps == [4, 10]
+
+        # When warm_audit_max_requests < warm_audit_clean_max_requests, min() wins.
+        observed_caps.clear()
+        call_idx = 0
+        fake_small = _TrackingSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_small(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_small
+
+        await run_guest_worker(
+            _base_config(
+                tmp_path / "warm_clean_min_cap",
+                verifier_rounds=0,
+                warm_audit_rounds=1,
+                warm_audit_max_requests=3,
+                warm_audit_clean_max_requests=6,
+                wall_s=600.0,
+                max_usd=2.0,
+            ),
+            session_opener=opener_small,
+            capture_screen_fn=lambda: _png_bytes(64, 64),
+        )
+        assert observed_caps == [3]
 
     def test_uninterruptible_prompt_shutdown_and_aexit_write_outcome_and_exit_fast(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

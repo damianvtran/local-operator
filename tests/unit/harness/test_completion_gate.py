@@ -273,20 +273,87 @@ class TestBuildWarmCompletionAuditPrompt:
         )
         assert (caveat_line in prompt) is bool(caveat_signals)
         assert ("screenshot" in prompt.lower()) is has_visual_surface
-        assert "ONE compound check" in prompt
         assert "in-place updates" in prompt
-        assert "Fix, do not caveat" in prompt
         assert "no tool calls" not in prompt
         if caveat_signals:
+            assert "ONE compound check" in prompt
+            assert "Fix, do not caveat" in prompt
             assert "skip re-reading items already verified verbatim" not in prompt
         else:
+            assert "ONE compact read-only compound check" in prompt
             assert "Verify persisted deliverables directly" in prompt
             assert "skip re-reading items already verified verbatim after your final edit" in prompt
+            assert "stop immediately and reply concisely" in prompt
+            assert "no extra GUI tours or re-reads" in prompt
             assert "visual defect/overlap" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
         for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
             assert forbidden not in lowered
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "I didn't change anything further after that check.",
+            "I did not modify anything else once saved.",
+            "I didn't update anything more since the final export.",
+            'I replaced the "Known issue" notes with short notes explaining the new logic.',
+            'The _old named ranges and the "Known issue" notes are also gone.',
+            "I replaced the \u201cKnown issue\u201d notes and verified all formulas.",
+            "All remaining issues were resolved and verified.",
+            "All remaining issues have now been fixed.",
+            "Every known defect has already been addressed.",
+            "I resolved all of the remaining issues.",
+            "The known defects have been fixed.",
+            "Every unresolved bug was addressed and closed.",
+            "No errors remain. I fixed the remaining issues.",
+        ],
+    )
+    def test_ignores_volitional_closure_and_resolved_issue_mentions(self, text: str) -> None:
+        assert detect_self_reported_caveats(text) == []
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("I couldn't change anything else due to a permission error.", "couldn't change"),
+            ("I didn't change anything.", "didn't change"),
+            ("I didn't change anything else yet.", "didn't change"),
+            ("I didn't update anything further due to a permission error.", "didn't update"),
+            ("I didn't modify anything else because the export failed.", "didn't modify"),
+            ("I didn't finish anything else.", "didn't finish"),
+            ("I didn't fix the remaining issue in the export.", "didn't fix"),
+            ("I have not yet fully fixed the remaining issues.", "remaining issues"),
+            ("I haven't yet completely resolved the known issue.", "known issue"),
+            ("I hadn't resolved the known issue.", "known issue"),
+            ("Nothing fixed the known issue.", "known issue"),
+            ("I haven't even addressed the remaining issues.", "remaining issues"),
+            ("I only fixed the known issue on page 1.", "known issue"),
+            ("I never resolved the known issue in the workbook.", "known issue"),
+            ("None of the remaining issues were fixed.", "remaining issues"),
+            ("Not all known defects were resolved.", "known defects"),
+            ("Not every remaining issue was fixed.", "remaining issue"),
+            ("Not a single remaining issue was fixed.", "remaining issue"),
+            ("Neither remaining issue was fixed.", "remaining issue"),
+            ("Only one of the remaining issues was fixed.", "remaining issues"),
+            ("Only some of the remaining issues were addressed.", "remaining issues"),
+            ("Only part of the known issue was fixed.", "known issue"),
+            ("Some of the remaining issues were resolved.", "remaining issues"),
+            ("Most of the remaining issues were fixed.", "remaining issues"),
+            ("If the remaining issues are fixed, the build will pass.", "remaining issues"),
+            ("Until the known issue is resolved, export stays broken.", "known issue"),
+            ("Unclear whether the remaining issues were resolved.", "remaining issues"),
+            ("There is still one known issue where totals fail to recalculate.", "known issue"),
+            ("Known issue: the PDF export cuts off the rightmost column.", "known issue"),
+            (
+                "The bubble move is probably unsaved; press Ctrl+S to persist it.",
+                "unsaved",
+            ),
+        ],
+    )
+    def test_still_catches_live_or_negated_defects_and_inability(
+        self, text: str, expected: str
+    ) -> None:
+        assert expected in detect_self_reported_caveats(text)
 
 
 class TestAutonomousSystemPromptGuidance:
@@ -302,7 +369,8 @@ class TestAutonomousSystemPromptGuidance:
         assert "**Programmatic-first, batched work & zero polling churn.**" in autonomous_workspace
         assert "Playwright/CDP automation" in autonomous_workspace
         assert "live browser UI" in autonomous_workspace
-        assert "never\n  patch installed apps unless asked" in autonomous_workspace
+        assert "Parallelize independent reads/checks" in autonomous_workspace
+        assert "never patch installed apps unless asked" in autonomous_workspace
         assert "`sleep` turns" in autonomous_workspace
 
         # Non-workspace autonomous sessions keep fix-before-stopping without shell-only guidance.
