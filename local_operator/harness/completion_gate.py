@@ -71,7 +71,8 @@ _RESTRAINT_SUBJECT_RE = re.compile(
 # "until the remaining issue is resolved") always stay flagged.
 _CLAUSE_BOUNDARY_RE = re.compile(r"[.!?;:\n]")
 _RESOLVED_ISSUE_PREFIX_RE = re.compile(
-    r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed)\s+"
+    r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
+    r"completed|finished)\s+"
     r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these)\s+){0,2}[\"'`]?$",
     re.IGNORECASE,
 )
@@ -89,7 +90,8 @@ _RESOLVED_ISSUE_SUFFIX_RE = re.compile(
     r"\s+(?:(?:is|are|was|were)\s+|"
     r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
     r"(?:(?:now|also|all|already|fully|completely)\s+)*"
-    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed)\b",
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
+    r"completed|finished|complete|done)\b",
     re.IGNORECASE,
 )
 _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
@@ -187,7 +189,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     # (guarded against intentional restraint on unrelated/other/existing items).
     (
         re.compile(
-            r"\b(?:was|were)\s+not\s+"
+            r"\b(?:(?:was|were)\s+not|wasn't|weren't)\s+"
             r"(?:saved|persisted|fixed|completed|finished|booked|submitted|verified)\b",
             re.IGNORECASE,
         ),
@@ -204,6 +206,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
     ),
     # Explicit inability or failure to execute/save/fix/complete/verify an action.
+    # Excludes only unrelated/other targets (never "existing", so "failed to update
+    # existing formulas" stays caught) and honors negated subjects ("Nothing failed to save").
     (
         re.compile(
             r"\b(?:couldn't|could\s+not|wasn't\s+able\s+to|was\s+not\s+able\s+to|"
@@ -212,17 +216,18 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"complete|remove|delete|rename|configure|set|enable|disable|install|"
             r"create|format|adjust|align|render|export|write|submit|book|"
             r"recalculate|recompute|verify|validate|confirm)\b"
-            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            r"(?!\s+(?:any\s+)?(?:unrelated|other)\b)",
             re.IGNORECASE,
         ),
-        False,
+        True,
         False,
     ),
     # Volitional omission of completion, fixing, saving, submission, or verification
-    # (excludes benign scope-restraint verbs like "didn't open/change/create/check").
+    # (past simple with base verbs; excludes benign scope-restraint verbs like
+    # "didn't open/change/create/check").
     (
         re.compile(
-            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+"
+            r"\b(?:didn't|did\s+not)\s+"
             r"(?:finish|complete|fix|save|persist|submit|book|verify|validate)\b"
             r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
             re.IGNORECASE,
@@ -230,22 +235,38 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
+    # Present-perfect omission (active or passive, with optional "yet") such as
+    # "haven't finished", "have not yet saved", or "hasn't been verified".
+    (
+        re.compile(
+            r"\b(?:haven't|have\s+not|hasn't|has\s+not)\s+"
+            r"(?:yet\s+)?(?:been\s+)?"
+            r"(?:finished|completed|fixed|saved|persisted|submitted|booked|verified|validated)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
+            re.IGNORECASE,
+        ),
+        False,
+        True,
+    ),
     (
         re.compile(
             r"\b(?:i\s+)?skipped\s+(?:the|that|this|some|one|a)\s+"
             r"(?!unrelated\b|optional\b|already[- ]done\b)"
             r"(?:\w+\s+)?"
-            r"(?:step|requirement|part|section|tab|slide|item|edit|fix|check|verification)\b",
+            r"(?:steps?|requirements?|parts?|sections?|tabs?|slides?|items?|"
+            r"edits?|fix(?:es)?|checks?|verifications?)\b",
             re.IGNORECASE,
         ),
         False,
         False,
     ),
-    # Changes that failed to persist or take effect.
+    # Changes that failed to persist or take effect (honors restraint on
+    # unrelated/other/existing artifacts).
     (
         re.compile(
             r"\b(?:won't|will\s+not|doesn't|does\s+not|didn't|did\s+not)\s+"
-            r"(?:save|persist|take\s+effect)\b",
+            r"(?:save|persist|take\s+effect)\b"
+            r"(?!\s+(?:any\s+)?(?:unrelated|other|existing)\b)",
             re.IGNORECASE,
         ),
         False,
@@ -315,7 +336,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
     ),
     (
         re.compile(
-            r"\bto\s+finish\s*:",
+            r"\bto\s+finish[\*_`\"']*\s*:",
             re.IGNORECASE,
         ),
         False,
