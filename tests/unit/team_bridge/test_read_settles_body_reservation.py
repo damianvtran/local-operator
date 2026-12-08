@@ -17,7 +17,11 @@ Pinned here:
 * T4  the exact (owner, conversation, message, session, generation) only, and
       only after the card was posted, and only for the screened text;
 * T5  both race orders: a live claim wins (no-op), a settle wins (nothing to claim);
-* T6  negative control: without the settle call T1's row stays pending.
+* T6  negative control: without the settle call T1's row stays pending;
+* T7  only what the model saw IN FULL settles: a body the model copy truncates
+      (``;base64,``) stays pending and its body turn still serves the whole text;
+* T8  a ``channel_post`` reply is not a settle: the READ retires the row, the
+      reply changes nothing, and a reply with no read leaves the row pending.
 """
 
 from __future__ import annotations
@@ -33,25 +37,27 @@ import pytest
 from local_operator.team_bridge import host as host_mod
 from local_operator.team_bridge import tool as tool_mod
 from local_operator.team_bridge.client import TeamBridgeClient
-from local_operator.team_bridge.pending_turn import PendingTurn
+from local_operator.team_bridge.pending_turn import FetchedBody, PendingTurn
+from local_operator.team_bridge.request_body import BodyBudget
 from local_operator.team_bridge.store import (
     BODY_TERMINAL_CODES,
     OwnerReceipt,
+    OwnerSnapshot,
     Store,
     state_db_path,
 )
 from local_operator.team_bridge.tool import BridgeRuntime, body_digest, execute_bridge
-from tests.unit.team_bridge.test_channel_own_body_readback import (
-    CONV,
-    TENANT,
-    THEM,
-    FakeHub,
-)
-from tests.unit.team_bridge.test_channel_tool import _owner
+from tests.unit.team_bridge.test_channel_own_body_readback import CONV, THEM, FakeHub
 
 SESSION = "sess_1"
+# A UUID tenant: ``PendingTurn.render`` refuses a frame whose source tenant is not
+# one (``source_tenant_id_invalid``), so with the shared fixtures' "ten_1" the body
+# turn's ``open()`` is False even for an UNREAD row and cannot tell "settled" from
+# "never owed".
+TENANT = "3f2a1111-2222-4333-8444-555566667777"
 OTHER_CONV = "bcv_other999"
 FINGERPRINT = "aa11" * 16
+_EPOCHS: dict[str, int] = {}
 CLAIM = "-".join(("turn", "claim", "a"))
 
 
@@ -62,10 +68,31 @@ def _gates_open(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
 
 
+def _owner() -> OwnerSnapshot:
+    return OwnerSnapshot(
+        credential_id=1,
+        account_id="acc_1",
+        tenant_id=TENANT,
+        endpoint_id="bep_1",
+        canonical_base_url="https://hub.example",
+        enrollment_generation=1,
+    )
+
+
 def _store(root: Path) -> Store:
     store = Store(root)
     store.commit_enrollment(
         _owner(), OwnerReceipt("bridge_consent_v1", "ref-1"), cos_session_id=SESSION
+    )
+    # The body turn re-checks the live policy epoch on every provider call
+    # (``per_call_admission_state``), so a reservation needs the epoch the store
+    # really published, not a made-up number.
+    _EPOCHS[str(root)] = store.publish_screening_policy(
+        _owner(),
+        version="v1",
+        template_sha256="ab" * 32,
+        default_model="qa-default",
+        revision="rev-1",
     )
     return store
 
@@ -106,7 +133,7 @@ def _admit(
         mention=True,
         body_sha256=digest or body_digest(text),
         screening_fingerprint=FINGERPRINT,
-        policy_epoch=3,
+        policy_epoch=_EPOCHS[str(store.config_dir)],
         consent_version="bridge_consent_v1",
         designated_session=designated,
         now=time.time(),
@@ -133,6 +160,29 @@ async def _read(runtime: BridgeRuntime, op: str, message_id: str) -> dict[str, A
     outcome = await execute_bridge(runtime, args)
     assert outcome["ok"] is True, outcome
     return cast(dict[str, Any], json.loads(outcome["content"].split("\n\n", 1)[1]))
+
+
+async def _open_body_turn(root: Path, texts: dict[str, str]) -> tuple[bool, str | None]:
+    """Run the REAL body-turn open path; return (opened, the frame it would send).
+
+    ``texts`` maps message id -> the bytes the hub serves for that body. A row the
+    session already read must never reach ``fetch``; an unread one is served whole
+    (``request_body``/``pending_turn`` apply no inline-data bound).
+    """
+
+    async def fetch(_conversation: str, message_id: str) -> FetchedBody | None:
+        text = texts.get(message_id)
+        if text is None:
+            raise AssertionError("no body may be fetched for a settled row")
+        return FetchedBody(
+            body=text, body_sha256=body_digest(text), conversation_label="#qa", sender_label="Ada"
+        )
+
+    turn = PendingTurn(_owner(), SESSION, config_dir=root)
+    opened = await turn.open(
+        budget=BodyBudget(available_bytes=1_000_000, measured_from="test budget"), fetch=fetch
+    )
+    return opened, turn.for_call() if opened else None
 
 
 def _claim(store: Store, message_id: str, *, ttl: float = 300, now: float | None = None) -> bool:
@@ -300,19 +350,16 @@ async def test_t5_a_settle_that_wins_leaves_the_body_turn_nothing_to_claim(tmp_p
     # Its claim CAS now fails cleanly (no error, no double serve) ...
     assert _claim(store, message) is False
     assert _row(store, message)["terminal_code"] == "read_in_session"
-    # ... and the real turn-opening path opens nothing.
-    from local_operator.team_bridge.request_body import BodyBudget
-
-    async def fetch(_conversation: str, _message: str) -> None:
-        raise AssertionError("no body may be fetched for a settled row")
-
-    turn = PendingTurn(_owner(), SESSION, config_dir=tmp_path)
-    assert (
-        await turn.open(
-            budget=BodyBudget(available_bytes=100_000, measured_from="test budget"), fetch=fetch
-        )
-        is False
-    )
+    # ... and the real turn-opening path opens nothing. The control is the SAME
+    # call on a twin store whose row was never read: it DOES open (the fixture
+    # tenant is a UUID, so a refusal to render cannot pass for "settled").
+    control_root = tmp_path / "control"
+    control_root.mkdir()
+    control_hub, control_store = FakeHub(), _store(control_root)
+    unread = _admit(control_hub, control_store, "settled before the body turn", seq=1)
+    opened, frame = await _open_body_turn(control_root, {unread: "settled before the body turn"})
+    assert opened is True and frame is not None and "settled before the body turn" in frame
+    assert await _open_body_turn(tmp_path, {}) == (False, None)
     # A second read is idempotent.
     await _read(_runtime(hub, tmp_path), "channel_history", message)
     assert _row(store, message)["terminal_code"] == "read_in_session"
@@ -335,6 +382,71 @@ async def test_t6_negative_control_without_the_settle_call_the_row_stays_pending
     # still owed a body turn.
     assert _row(store, message)["state"] == "pending"
     assert _pending(store) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["channel_thread", "channel_history"])
+async def test_t7_a_body_the_model_copy_truncates_is_not_settled(tmp_path: Path, op: str) -> None:
+    """The model sees a ``;base64,`` body as a <=512-char prefix + a marker.
+
+    Retiring the row on that read would lose the tail for good (no tool recovers
+    it), whereas the pending body turn serves the whole text.
+    """
+
+    final_ask = "FINAL-ASK: please approve invoice 42"
+    text = f"see data:image/png;base64,AAAA {'x' * 700} {final_ask}"
+    hub, store = FakeHub(), _store(tmp_path)
+    message = _admit(hub, store, text, seq=1)
+    ordinary = _admit(hub, store, "an ordinary, untruncated body", seq=2)
+
+    args: dict[str, Any] = {"op": op, "channel_id": CONV}
+    args.update({"limit": 20} if op == "channel_history" else {"thread_root_id": message})
+    outcome = await execute_bridge(_runtime(hub, tmp_path), args)
+    assert outcome["ok"] is True, outcome
+    # Precondition: the MODEL copy really lacks the tail (the raw page keeps it).
+    assert final_ask not in outcome[tool_mod._INLINE_DATA_KEY]
+    assert final_ask in outcome["content"]
+
+    row = _row(store, message)
+    assert (row["state"], row["terminal_code"]) == ("pending", None)
+    if op == "channel_history":  # the page also carried a whole, untruncated body
+        assert _row(store, ordinary)["terminal_code"] == "read_in_session"
+
+    # The body turn still opens exactly once and serves the WHOLE text.
+    texts = {message: text}
+    opened, frame = await _open_body_turn(tmp_path, texts)
+    assert opened is True and frame is not None and final_ask in frame
+    assert _row(store, message)["state"] == "claimed"
+    if op == "channel_thread":  # not on this page, so still owed its own turn
+        assert _row(store, ordinary)["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_t8_a_reply_is_not_a_settle_the_read_is(tmp_path: Path) -> None:
+    hub, store = FakeHub(), _store(tmp_path)
+    runtime = _runtime(hub, tmp_path)
+    replied_only = _admit(hub, store, "answered without reading", seq=1, admitted=False)
+    read_then_replied = _admit(hub, store, "read and then answered", seq=2)
+
+    def reply(root: str) -> dict[str, Any]:
+        return {"op": "channel_post", "channel_id": CONV, "thread_root_id": root, "body": "on it"}
+
+    # A reply with no prior read leaves the row pending (still owed its body turn).
+    posted = await execute_bridge(runtime, reply(replied_only))
+    assert posted["ok"] is True, posted
+    assert (_row(store, replied_only)["state"], _row(store, replied_only)["terminal_code"]) == (
+        "pending",
+        None,
+    )
+
+    # The READ retires the row; the reply that follows changes nothing about it.
+    await _read(runtime, "channel_thread", read_then_replied)
+    retired = _row(store, read_then_replied)
+    assert (retired["state"], retired["terminal_code"]) == ("retired", "read_in_session")
+    posted = await execute_bridge(runtime, reply(read_then_replied))
+    assert posted["ok"] is True, posted
+    assert _row(store, read_then_replied) == retired
+    assert _row(store, replied_only)["state"] == "pending"
 
 
 @pytest.mark.asyncio

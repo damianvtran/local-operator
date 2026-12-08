@@ -5354,6 +5354,17 @@ async def _settle_read_bodies(
             or row.get("conversation_id", channel_id) != channel_id
         ):
             continue
+        # ONLY WHAT THE MODEL SAW, IN FULL. The model-facing page is built with
+        # ``bound_inline_data_payload`` (see ``_model_page_json``), so a body that
+        # carries ``;base64,`` reaches the model as a <=512-char prefix plus a
+        # "body truncated" marker, while the pending body turn would have served
+        # the WHOLE text (request_body/pending_turn never bound it). Retiring such
+        # a row would silently lose its tail, so it stays pending and the body turn
+        # delivers it. The check calls the SAME function the model copy goes
+        # through (it returns its argument by identity when it changes nothing),
+        # so any later change to that bound is followed rather than re-implemented.
+        if bound_inline_data_uris(body) is not body:
+            continue
         try:
             read[message_id] = body_digest(body)
         except UnicodeError:  # a lone surrogate cannot be hashed: not the screened text
