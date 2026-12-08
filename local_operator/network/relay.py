@@ -892,6 +892,8 @@ SLICE_MODULES: tuple[str, ...] = (
     "local_operator.network.peek",
     # The operator binding: one inline peer op plus a link-up presenter.
     "local_operator.network.operator_binding",
+    # The durable mesh send queue: no ops; one flusher thread plus a link-up signal.
+    "local_operator.network.mailqueue",
 )
 
 #: Which link, if any, THIS thread is currently serving a request for.
@@ -18708,6 +18710,8 @@ class RelayServer:
                     # reporting "it did not answer" while holding a reason is how a
                     # listing withholds the one fact the operator needs (QA round 1).
                     block["reachable"] = False
+                    # It ANSWERED: the send queue must not call it silent.
+                    block["answered"] = True
                     block["reason"] = str(reply.get("message") or "the peer refused the listing")[
                         :200
                     ]

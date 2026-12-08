@@ -1435,7 +1435,8 @@ async def test_peer_send_addresses_by_exact_session_id_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`session` (an exact id there) is the same address `target` is, and reaches
-    the CLI in the same slot."""
+    the CLI in the same slot — plus ``--queue``: only an exact id may be held for
+    a peer that is not answering (``network/mailqueue.py``)."""
     calls: list[tuple[list[str], float]] = []
     _fake_mesh(
         monkeypatch,
@@ -1462,6 +1463,7 @@ async def test_peer_send_addresses_by_exact_session_id_too(
         "--send",
         "s9",
         "--mailbox",
+        "--queue",
         "--",
         "hello",
     ]

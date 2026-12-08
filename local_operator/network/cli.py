@@ -61,6 +61,7 @@ from local_operator.i18n.text import tr as _github_tr
 
 # Stdlib-only by contract (its docstring), so the CLI's import cost is unchanged.
 from local_operator.network.types import REMOTE_COLD_BOOT_BUDGET_S
+from local_operator.network.types import MeshRefusal as _MeshRefusal
 
 if TYPE_CHECKING:
     from local_operator.mobile.types import SessionRecord
@@ -694,6 +695,19 @@ def add_parser(
         "--now",
         action="store_true",
         help="with --send --mailbox: steer it into the running turn at the next tool call",
+    )
+    # THE DURABLE SEND QUEUE (``network/mailqueue.py``): with ``--send --mailbox``,
+    # a peer that does not ANSWER gets the message queued on this device and
+    # delivered by the relay when it does, instead of the message being lost. The
+    # agent ``send peer=`` tool passes it only for an exact ``session=`` id and
+    # never with ``now`` (a steer into a turn that may be long over by then).
+    net_sessions.add_argument(
+        "--queue",
+        action="store_true",
+        help=(
+            "with --send SESSION-ID --mailbox: if the peer is not answering, queue the "
+            "message here and deliver it when the peer answers (expires after 24 h)"
+        ),
     )
     net_sessions.add_argument(
         "--steer",
@@ -8202,15 +8216,34 @@ def _pilot_unresolved(session_id: str, peer: str) -> tuple[str, str]:
     claim this side cannot support), or the device answered and holds no such id (a
     real "no", and a different next step).
     """
+    code, sentence, _silent, _device = _pilot_unresolved_detail(session_id, peer)
+    return code, sentence
+
+
+def _pilot_unresolved_detail(session_id: str, peer: str) -> tuple[str, str, bool, str]:
+    """:func:`_pilot_unresolved` plus whether the peer was SILENT, and its device id.
+
+    Silent means a member this device knows whose catalogue read got no answer
+    (not one that answered with a refusal, ``block["answered"]``): the one state
+    of the three in which the send queue may hold the message for it.
+    """
     block, refusal = _pilot_peer_block(peer)
     if refusal is not None:
-        return refusal
+        return refusal[0], refusal[1], False, ""
+    device_id = str((block or {}).get("device_id") or "")
     if block is None or not block.get("reachable"):
-        return "peer_unreachable", _pilot_unreachable_sentence(session_id, peer, block)
+        return (
+            "peer_unreachable",
+            _pilot_unreachable_sentence(session_id, peer, block),
+            _block_silent(block, None),
+            device_id,
+        )
     return (
         "session_unknown",
         f"{peer} does not hold {session_id}: `lop network sessions --peer {peer}` lists "
         "what it does hold",
+        False,
+        device_id,
     )
 
 
@@ -8630,14 +8663,23 @@ def _cmd_pilot(
         )
         return 2
     mailbox: _MailboxMode | None = None
+    queue = bool(getattr(args, "queue", False))
     if verb == "send" and bool(getattr(args, "mailbox", False)):
         mailbox = _MailboxMode(
             wake=not bool(getattr(args, "no_wake", False)),
             now=bool(getattr(args, "now", False)),
         )
-    elif getattr(args, "no_wake", False) or getattr(args, "now", False):
-        print("--no-wake and --now go with --send --mailbox", file=sys.stderr)
+    elif getattr(args, "no_wake", False) or getattr(args, "now", False) or queue:
+        print("--no-wake, --now and --queue go with --send --mailbox", file=sys.stderr)
         return 2
+    if queue and mailbox is not None:
+        if mailbox.now:
+            # A steer is read at the next tool call of the turn running NOW; by
+            # the time a queued copy lands that turn is over, so it would arrive
+            # as something other than what was asked for.
+            print("--queue does not go with --now: a steer cannot wait", file=sys.stderr)
+            return 2
+        _arm_queue(mailbox, peer=peer, session_id=session_id, text=text)
     steps = getattr(args, "steps", None)
     # The RANGE was validated where the flag was read (``_cmd_sessions``); this
     # is only the default, for every verb — the driving acts merely ignore it.
@@ -8675,12 +8717,32 @@ def _cmd_pilot(
             )
         )
     except TimeoutError as exc:
-        raise MeshRefusal(
+        refusal = MeshRefusal(
             "session_unreachable",
             f"{peer} did not finish this act on {session_id} within "
             f"{bound:.0f}s — the worst case this verb budgets for; "
             f"`lop network doctor --peer {peer}` diagnoses the link",
-        ) from exc
+        )
+        if mailbox is not None and mailbox.queue:
+            payload, lines = _queue_unanswered(
+                _PeerSilent(refusal.code, refusal.sentence, session_id=session_id),
+                mailbox,
+                peer=peer,
+                text=text,
+            )
+            return _emit(args, payload, lines)
+        raise refusal from exc
+    except _PeerSilent as silent:
+        if mailbox is None or not mailbox.queue:
+            raise
+        payload, lines = _queue_unanswered(silent, mailbox, peer=peer, text=text)
+        return _emit(args, payload, lines)
+    if mailbox is not None and mailbox.queued_device and payload.get("ok"):
+        # This retry reused a still-queued message's id and landed now: the queued
+        # copy is spent (the flusher would only be told "duplicate").
+        from local_operator.network import mailqueue
+
+        mailqueue.drop_message(None, mailbox.queued_device, str(mailbox.message_id))
     return _emit(args, payload, lines)
 
 
@@ -8724,7 +8786,13 @@ async def _pilot_act(
         # WHICH refusal this is depends on facts this side has not read yet, and
         # the three of them need three different next steps — see
         # ``_pilot_unresolved``. Read on the failure path only.
-        code, sentence = await asyncio.to_thread(_pilot_unresolved, session_id, peer)
+        code, sentence, silent, silent_device = await asyncio.to_thread(
+            _pilot_unresolved_detail, session_id, peer
+        )
+        if silent and mailbox is not None and mailbox.queue:
+            # THE INCIDENT'S PATH: the peer did not answer the catalogue read, so
+            # the id could not even be resolved. Queueable (``_cmd_pilot``).
+            raise _PeerSilent(code, sentence, session_id=session_id, device_id=silent_device)
         raise MeshRefusal(code, sentence)
     # FROM HERE THE RESOLVED ID IS THE ADDRESS: a name was one spelling of it,
     # and every sentence and receipt below names the session's own id, so two
@@ -8733,7 +8801,21 @@ async def _pilot_act(
     if not row.reachable:
         # The peer's name, the reason in words and the diagnosing command, all
         # composed in the one place that owns "a peer row becomes a viewer".
-        raise MeshRefusal("peer_unreachable", unreachable_peer_sentence(session_id, row))
+        sentence = unreachable_peer_sentence(session_id, row)
+        row_device = str(getattr(row, "owner_device", "") or "")
+        if (
+            mailbox is not None
+            and mailbox.queue
+            and await asyncio.to_thread(
+                lambda: _block_silent(*_pilot_peer_block(row_device or peer))
+            )
+        ):
+            # A CACHED row says unreachable; the fresh catalogue read is what
+            # tells silence from a refusal, and only silence is queued.
+            raise _PeerSilent(
+                "peer_unreachable", sentence, session_id=session_id, device_id=row_device
+            )
+        raise MeshRefusal("peer_unreachable", sentence)
     live = bool(str(getattr(row, "live_state", "") or ""))
 
     # THE DEVICE THE WORK HAPPENS ON, from the row and never from the string typed.
@@ -8792,9 +8874,23 @@ async def _pilot_act(
         # transcript refuses that (``bind_failed``) before the message is ever
         # written. ``None`` means only "this owner predates the mesh mailbox":
         # the viewer path below then runs today's turn fallback unchanged.
-        direct = await _pilot_mailbox_direct(
-            row, session_id, device, text, mailbox, config_dir, peer=peer
-        )
+        try:
+            direct = await _pilot_mailbox_direct(
+                row, session_id, device, text, mailbox, config_dir, peer=peer
+            )
+        except MeshRefusal as refusal:
+            # Silence (a timeout, a dial with no answer, an ack that never came
+            # back) is queueable; an ANSWER never is. The id is the one fixed in
+            # ``_arm_queue``, so a frame that did land dedupes on replay.
+            if (
+                mailbox.queue
+                and not isinstance(refusal, _PeerSilent)
+                and await asyncio.to_thread(_queue_worthy, refusal, device_id or peer)
+            ):
+                raise _PeerSilent(
+                    refusal.code, refusal.sentence, session_id=session_id, device_id=device_id
+                ) from refusal
+            raise
         if direct is not None:
             return _pilot_named_receipt(*direct, named=named, session_id=session_id, device=device)
 
@@ -9202,13 +9298,220 @@ class _MailboxMode:
     ``now`` is the ``steer`` mode (read at the next tool-call boundary of the
     running turn); otherwise ``mailbox``, where ``wake`` decides whether an idle
     session starts a turn for it or simply finds it next time.
+
+    ``queue`` (``--queue``) arms the durable send queue; ``message_id`` and
+    ``sender`` are then fixed ONCE, before any attempt, so every attempt and the
+    queued copy are one message to the receiver's duplicate gate (minting per
+    attempt would make a lost ack plus a replay two rows). ``queued_device`` is
+    set when this call reuses the id of an identical message already queued.
     """
 
-    __slots__ = ("wake", "now")
+    __slots__ = ("wake", "now", "queue", "message_id", "sender", "queued_device")
 
-    def __init__(self, *, wake: bool, now: bool) -> None:
+    def __init__(
+        self,
+        *,
+        wake: bool,
+        now: bool,
+        queue: bool = False,
+        message_id: str | None = None,
+        sender: dict[str, Any] | None = None,
+    ) -> None:
         self.wake = wake
         self.now = now
+        self.queue = queue
+        self.message_id = message_id
+        self.sender = sender
+        self.queued_device = ""
+
+
+class _PeerSilent(_MeshRefusal):
+    """A send refusal that means "the peer did not ANSWER" — the queueable kind.
+
+    Raised only when ``--queue`` is armed; its code and sentence are the ones
+    the act raised before, so without a queue (or when queueing is refused) the
+    caller reads exactly today's refusal. ``device_id`` is the member it is for
+    when the act had learned it, ``session_id`` the resolved id.
+    """
+
+    def __init__(self, code: str, sentence: str, *, session_id: str, device_id: str = "") -> None:
+        super().__init__(code, sentence)
+        self.session_id = session_id
+        self.device_id = device_id
+
+
+#: Refusal codes that mean silence (a dial or wait that got no answer). Anything
+#: else the act raises is an ANSWER — unknown session, refused message, not
+#: authorised, ambiguous, sealed, this device's relay down — and is never queued.
+_QUEUE_SILENT_CODES = frozenset({"peer_unreachable", "session_unreachable"})
+
+
+def _queue_worthy(refusal: _MeshRefusal, device: str) -> bool:
+    """Whether a refusal from the mailbox dial is silence rather than an answer.
+
+    ``session.peer_refused`` is ambiguous: the local relay folds "no link, so it
+    was NOT asked" into the same projection code as a peer's real refusal
+    (``projection._relay_call`` keeps the sentence, not the code). The peer's
+    own catalogue block settles it, read on this failure path only: an
+    unreachable block the peer did not answer (``answered`` unset) is silence.
+    """
+    if refusal.code in _QUEUE_SILENT_CODES:
+        return True
+    if refusal.code != "session.peer_refused":
+        return False
+    block, failed = _pilot_peer_block(device)
+    return _block_silent(block, failed)
+
+
+def _block_silent(block: dict[str, Any] | None, failed: tuple[str, str] | None) -> bool:
+    """A catalogue block for a KNOWN member that did not answer (not a refusal)."""
+    return (
+        failed is None
+        and block is not None
+        and not block.get("reachable")
+        and not block.get("answered")
+    )
+
+
+def _arm_queue(mailbox: _MailboxMode, *, peer: str, session_id: str, text: str) -> None:
+    """Fix the message id and sender before the first attempt (see ``_MailboxMode``).
+
+    An IDENTICAL message (same sender session, target and words) already waiting
+    lends its id: if this retry lands now, the queued copy becomes a duplicate
+    there and is dropped here; if it is silent again, no second copy is queued.
+    """
+    from local_operator.mobile.peer_send import (
+        mint_peer_message_id,
+        peer_sender_identity,
+    )
+    from local_operator.network import mailqueue
+    from local_operator.paths import config_dir
+
+    identity = peer_sender_identity(os.getpid())
+    mailbox.sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
+    mailbox.queue = True
+    mailbox.message_id = mint_peer_message_id()
+    root = Path(config_dir())
+    target, _why = mailqueue.send_authority(root, peer)
+    if target is None:
+        return
+    found = mailqueue.find_identical(
+        root, device_id=target.device_id, session_id=session_id, text=text, sender=mailbox.sender
+    )
+    if found is not None:
+        mailbox.message_id = str(found[1]["message_id"])
+        mailbox.queued_device = target.device_id
+
+
+def _queue_unanswered(
+    silent: _PeerSilent, mailbox: _MailboxMode, *, peer: str, text: str
+) -> tuple[dict[str, Any], list[str]]:
+    """Queue a send the peer did not answer, or re-raise its refusal saying why not.
+
+    Every gate is a LOCAL read (the peer is the thing not answering): the member
+    and this device's authority (``mailqueue.send_authority``), a live flusher on
+    this device's relay (an older relay would strand the message), and the
+    queue's bounds. A refused queue keeps the act's own code and sentence and
+    appends the reason, so the caller still learns what happened to the send.
+    """
+    from local_operator.network import mailqueue
+    from local_operator.paths import config_dir
+
+    def refuse(why: str) -> _MeshRefusal:
+        return _MeshRefusal(silent.code, f"{silent.sentence}; it was NOT queued: {why}")
+
+    root = Path(config_dir())
+    target, why = mailqueue.send_authority(root, silent.device_id or peer)
+    if target is None:
+        raise refuse(why)
+    if not mailqueue.flusher_live(root):
+        raise refuse(
+            "this device's relay is not running a send-queue flusher (it is older than the "
+            "queue, or not running), so nothing would deliver it later"
+        )
+    try:
+        entry, already = mailqueue.enqueue(
+            root,
+            target=target,
+            session_id=silent.session_id,
+            text=text,
+            wake=mailbox.wake,
+            sender=dict(mailbox.sender or {}),
+            message_id=str(mailbox.message_id or ""),
+        )
+    except _MeshRefusal as bound:
+        raise refuse(bound.sentence) from bound
+    payload: dict[str, Any] = {
+        "session_id": str(entry["session_id"]),
+        "peer": target.device_name,
+        "verb": "send",
+        "delivery_path": "mailbox",
+        "mode": "mailbox",
+        "wake": bool(entry.get("wake")),
+        "message_id": str(entry["message_id"]),
+        "ok": False,
+        "outcome": "queued_for_peer",
+        "code": "queued_for_peer",
+        "expires_at": mailqueue.expires_at(entry),
+        "already_queued": already,
+        "error": silent.sentence,
+    }
+    return payload, queued_receipt_lines(payload)
+
+
+def queued_receipt_lines(payload: dict[str, Any]) -> list[str]:
+    """The sentences for a send QUEUED for a peer that is not answering.
+
+    One builder for the CLI and the agent tool (``tool._pilot_receipt_lines``).
+    It says plainly that nothing was delivered yet, when it will be, and when
+    it stops trying — so the sender has no reason to retry (a retry is what
+    would otherwise make a second message).
+    """
+    peer = str(payload.get("peer") or "")
+    message_id = str(payload.get("message_id") or "")
+    expires = time.strftime(
+        "%Y-%m-%d %H:%M UTC", time.gmtime(float(payload.get("expires_at") or 0.0))
+    )
+    head = f"queued — {peer} isn't answering; it will be delivered when it does (id {message_id})."
+    if payload.get("already_queued"):
+        head += " This exact message was already waiting, so it was not queued twice."
+    return [
+        head,
+        f"If {peer} hasn't answered by {expires}, it expires and you'll be told.",
+    ]
+
+
+async def deliver_queued(
+    entry: dict[str, Any], config_dir: Path
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Replay ONE queued message through the view-free mailbox dial.
+
+    The flusher's attempt (``mailqueue._attempt``): the same
+    ``_pilot_mailbox_direct`` a live send makes, with the STORED id and sender,
+    so the receiver's duplicate gate makes any number of replays one row.
+    ``None`` is that function's "owner has no mesh mailbox".
+    """
+    from types import SimpleNamespace
+
+    session_id = str(entry.get("session_id") or "")
+    device_id = str(entry.get("device_id") or "")
+    device = str(entry.get("device_name") or device_id)
+    row = SimpleNamespace(
+        id=session_id,
+        owner_device=device_id,
+        owner_device_name=device,
+        name="",
+        reachable=True,
+    )
+    mode = _MailboxMode(
+        wake=bool(entry.get("wake", True)),
+        now=False,
+        message_id=str(entry.get("message_id") or "") or None,
+        sender=dict(entry.get("sender") or {}),
+    )
+    return await _pilot_mailbox_direct(
+        row, session_id, device, str(entry.get("text") or ""), mode, config_dir, peer=device_id
+    )
 
 
 #: The advisory sender fields that mean something on ANOTHER device. ``pid`` and
@@ -9275,9 +9578,14 @@ async def _deliver_mailbox(
     )
     from local_operator.network.types import MeshRefusal
 
-    identity = await peer_sender_identity_async(os.getpid())
-    sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
-    message_id = mint_peer_message_id()
+    if mode.sender is not None:
+        # Fixed before the first attempt (``--queue``) or stored with a queued
+        # copy: a replay from the relay has no ancestry to read a sender from.
+        sender = dict(mode.sender)
+    else:
+        identity = await peer_sender_identity_async(os.getpid())
+        sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
+    message_id = mode.message_id or mint_peer_message_id()
     wire_mode = "steer" if mode.now else "mailbox"
     payload: dict[str, Any] = {
         "session_id": session_id,
