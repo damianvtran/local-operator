@@ -8,5 +8,5 @@
   "cli.team_bridge_hold.delivered.body": "你已允许智能体阅读这条暂扣消息。",
   "cli.team_bridge_hold.discarded.title": "智能体消息：你已丢弃一条暂扣消息",
   "cli.team_bridge_hold.discarded.body": "你已丢弃这条暂扣消息，并已告知发送者该消息未送达。",
-  "cli.team_bridge_hold.superseded.body": "此消息已被编辑，请改为审核新版本。"
+  "cli.team_bridge_hold.superseded.body": "这条消息已被编辑，请改为审阅新版本。"
 }
