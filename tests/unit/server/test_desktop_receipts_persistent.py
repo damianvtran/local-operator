@@ -19,7 +19,9 @@ import gc
 import os
 import sqlite3
 import threading
+import time
 import warnings
+import weakref
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -325,16 +327,32 @@ async def test_dropped_desktop_receipts_releases_wal_fds_without_gc(tmp_path: Pa
     try:
         assert await receipts.run("drop:1", {"n": 1}, op) == {"ok": True}
         assert receipts._conn is not None
-        assert receipts._conn_finalizer is not None
-        assert receipts._conn_finalizer.atexit is False
+        finalizer = receipts._conn_finalizer
+        assert finalizer is not None
+        assert finalizer.atexit is False
         assert open_fds_on(db_paths) >= 1
+        receipts_ref = weakref.ref(receipts)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             receipts = None
-            # No gc.collect(): the weakref.finalize callback must close the
-            # underlying sqlite3.Connection on refcount drop alone.
+            # ``receipts.run`` dispatches ``self._finish`` on the default
+            # ThreadPoolExecutor; CPython's ``_worker`` wakes the event loop
+            # via ``future.set_result`` BEFORE executing ``del work_item``.
+            # Wait briefly (with cyclic GC still disabled) for the worker
+            # thread to drop ``work_item`` so pure refcounting frees the instance.
+            deadline = time.monotonic() + 2.0
+            while receipts_ref() is not None and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert not gc.isenabled()
+            assert receipts_ref() is None, "DesktopReceipts still referenced after worker settled"
+            assert not finalizer.alive
+            # No gc.collect() before this check: weakref.finalize must close
+            # the underlying sqlite3.Connection on refcount drop alone.
             assert open_fds_on(db_paths) == 0
+            # Collect the now-closed sqlite3.Connection inside the warning trap
+            # to verify it emits no unclosed-connection ResourceWarning.
+            gc.collect()
             assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
     finally:
         if receipts is not None:
