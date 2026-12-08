@@ -484,7 +484,11 @@ def _with_team_remedy(refusal: BaseException) -> str:
     evidence -- so the remedy is added only when the refusal does not end with it.
     """
     text = str(refusal)
-    return text if text.endswith(_TEAM_REMEDY) else f"{text}; {_TEAM_REMEDY}"
+    # A widened-definition refusal already names its one-step repair
+    # ("run /team <name> in this session ..."); a second remedy would be noise.
+    if text.endswith(_TEAM_REMEDY) or " run /team " in text:
+        return text
+    return f"{text}; {_TEAM_REMEDY}"
 
 
 def _stamp_remote_prompt(message: Any) -> None:
@@ -5407,6 +5411,13 @@ class Session:
         #: reader who needs it is the user staring at a band segment that
         #: stayed blank.
         self.attachment_restore_notice: str = ""
+        #: The INFORMATIONAL sibling of :attr:`attachment_restore_notice`: set
+        #: when a restore re-derived this session's local team binding from a
+        #: prose-only or narrowed definition edit (move_team "Local
+        #: re-derivation"). Read once on adopt by the same TUI path, at "info"
+        #: level; it blocks nothing. It cannot repeat on the next open, because
+        #: the re-derivation re-journaled the binding, so that open matches.
+        self.attachment_restore_info: str = ""
         #: True only while :meth:`_restore_attachment` is re-applying the stored
         #: attachment, which suppresses the journal write in
         #: :meth:`_persist_attachment`. Without it the restore would write back
@@ -10505,6 +10516,10 @@ class Session:
             kind, profile, specialist_prompt, _ = self._resolve_profile_or_specialist(manager_name)
         manager_pins = tuple(profile.tools or ()) if profile is not None else ()
         self._team_authority = authority
+        if authority is not None and authority.rederived is not None:
+            from local_operator.network.move_team import rederivation_notice
+
+            self.attachment_restore_info = rederivation_notice(authority.rederived)
         # Read BEFORE the assignment below: the detach branch needs to know
         # whether a team was in force, and this is the only place that is still
         # true. Review round 1 caught a bare ``/team clear`` (no team attached)

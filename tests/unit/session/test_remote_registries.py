@@ -197,6 +197,9 @@ async def test_every_session_attribute_the_tui_reads_exists_on_the_viewer(
         # could not be re-resolved on resume. A viewer performs no restore, so
         # it has nothing to report; `app.py` reads it with a "" default.
         "attachment_restore_notice",
+        # Its informational sibling (a re-derived team binding), set by the
+        # same owner-side restore; ``app.py`` reads it with a "" default too.
+        "attachment_restore_info",
         # The conversation's HELD reasoning level: an OWNER-side fact the
         # facade cannot serve. ``Session.chosen_effort`` is the level the
         # operator chose for THIS conversation, held BESIDE the serving spec

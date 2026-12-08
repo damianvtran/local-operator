@@ -763,6 +763,12 @@ class TeamAuthority:
     #: The provider/model defaults armed by a local attach. This never appears
     #: in ``record()`` (the record used to authorize moves).
     role_suggestions: dict[str, tuple[str, str | None]] = dataclass_field(default_factory=dict)
+    #: Set only by a restore that RE-DERIVED a drifted local binding from the
+    #: current definition (see "Local re-derivation" in this module): what
+    #: changed, for the session-local journal and the one-time notice. Not
+    #: authority and not compared: two snapshots of the same objects are equal
+    #: whether or not one of them was announced.
+    rederived: dict[str, Any] | None = dataclass_field(default=None, compare=False)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -1240,6 +1246,39 @@ def _compare_local_restore(
             raise TeamIdentityRefused(pending.team)
         return snapshot, False
 
+    try:
+        return _compare_local_restore_exact(root, directory, expected, snapshot, actual, eligible)
+    except _DefinitionNotLoaded:
+        raise  # Preserve the existing move/definition wait semantics.
+    except TeamIdentityRefused as refusal:
+        # Last resort for a locally chosen binding only: re-derive it from the
+        # current definition when nothing widened. See "Local re-derivation".
+        if root is None or not eligible():
+            raise
+        widening = _rederivation_widening(expected, snapshot, actual, agents)
+        if widening is not None:
+            name = actual["name"]
+            actionable = TeamIdentityRefused(
+                name,
+                # i18n: ignore technical diagnostic carried verbatim by the relay protocol
+                f"{widening}; run /team {name} in this session to accept the current definition",
+            )
+            # Keep any receipt wait the exact path armed: an approval landing
+            # later must still re-try this restore on the same owner.
+            actionable.pending_local_instructions = refusal.pending_local_instructions
+            raise actionable from refusal
+        return replace(snapshot, rederived=_rederivation_record(expected, snapshot, actual)), False
+
+
+def _compare_local_restore_exact(
+    root: Path | None,
+    directory: Path,
+    expected: Any,
+    snapshot: TeamAuthority,
+    actual: dict[str, Any],
+    eligible: Any,
+) -> tuple[TeamAuthority, bool]:
+    """The exact comparison plus its receipted (approved-edit/roster) exceptions."""
     continued = isinstance(expected, dict) and expected.get(_LOCAL_ROSTER_CONTINUED) is True
     try:
         _compare(expected, actual, local=True)
@@ -1280,6 +1319,279 @@ def _compare_local_restore(
             )
             raise
         return snapshot, continued
+
+
+# ---------------------------------------------------------------------------
+# Local re-derivation: a locally chosen binding follows prose-only or narrowing
+# definition edits instead of bricking the session
+# ---------------------------------------------------------------------------
+#
+# THE THREAT the binding check exists for. A resumed session must never adopt
+# authority it was never granted: a moved or replicated session binding a
+# same-name team on its new device (GHSA-wmg2-rrrj-p599), or a local process
+# widening a role's tools/permissions underneath an existing session. So a
+# restore compares the live definition against the recorded one and refuses a
+# mismatch.
+#
+# WHY THAT REFUSED TOO MUCH. The role ``digest`` hashes the whole profile
+# (prose included), so rewriting a role's system prompt -- with tools, pins and
+# flags untouched -- refused every session bound before the edit ("role
+# definition 'manager' differs from the recorded one"), and so did removing a
+# roster slot. Only receipted edits were exempt. A census of one Mac found 46 of
+# 938 team sessions unopenable this way. Refusing them protected nothing: the
+# prose on this device is what every NEW session on this device already gets.
+#
+# WHAT THIS ALLOWS, AND ONLY FOR A LOCAL CHOICE. When the exact comparison (and
+# its receipted exceptions) refuse, a binding that this device's operator chose
+# (``_local_instruction_continuation``: explicit_local, a real regular binding
+# file, no mesh.json, no fork boundary, the right owner, no arrival lineage),
+# read through the root agents registry, adopts the CURRENT definition if
+# :func:`_rederivation_widening` finds nothing widened:
+#
+# * same team id/name and the same manager role id/name;
+# * live role and team key sets are subsets of the recorded ones (a removed
+#   slot is fine, an added one refuses), each surviving entry keeps its id and
+#   kind, and every ``_ceiling`` permission rule holds (no new pins unless the
+#   recorded role was unrestricted, no unrestricted_tools / may_delegate gain,
+#   no lost read-only shell); ``max_depth`` no higher;
+# * the role digest also covers profile fields the record does not carry
+#   separately: ``action_class`` (proactive mechanisms), ``model``/``hosting``
+#   (provider authority; see ROLE_EFFORTS_KEY) and ``saver``. A changed digest
+#   cannot say whether one of those moved, so a re-derived role must hold each
+#   at its floor (reactive, no model, no hosting, no saver pin): from the floor
+#   nothing can have widened.
+#
+# Only the role digests and team digest/structure equality are skipped. A
+# missing definition (``_DefinitionNotLoaded``) keeps its pending wait. The
+# re-derived binding is re-journaled from the new record by the ordinary path
+# (explicit_local stays True); if that write fails nothing is authorised.
+#
+# WHY THIS DOES NOT REOPEN THE THREAT. Permissions cannot widen through this
+# path, arrivals/replicas/forks/reauthorize bindings never reach it, and every
+# re-derivation is journaled (``team-rederivations.jsonl``) and announced once.
+#
+# RESIDUAL, stated honestly: a local process that rewrites role PROSE (not
+# tools) changes what a resumed session does -- exactly as it already changes
+# every new session. Protection against that belongs at the definition write
+# path, not at resume. A widening still refuses, now naming what widened and
+# the one-step repair (``/team <name>``, a fresh explicit attach).
+
+#: Session-local journal of re-derived bindings (one JSON object per line).
+REDERIVATION_JOURNAL_NAME = "team-rederivations.jsonl"
+#: Profile fields the role digest covers but the record does not carry, with
+#: the floor value from which nothing can have widened.
+_UNRECORDED_ROLE_FLOORS: tuple[tuple[str, Any, str], ...] = (
+    ("action_class", "reactive", "its class is {value}"),
+    ("model", "", "it pins model {value}"),
+    ("hosting", "", "it pins hosting {value}"),
+    ("saver", None, "it pins saver {value}"),
+)
+
+
+def _role_widening(team: str, role: str, allowed: Any, actual: dict[str, Any]) -> str | None:
+    """What ``actual`` grants beyond the recorded ``allowed`` role, or None.
+
+    The same rules as :func:`_ceiling` minus the digest equality, phrased per
+    role for the user. A missing local definition raises the pending wait.
+    """
+    if (
+        not isinstance(allowed, dict)
+        or not isinstance(allowed.get("name"), str)
+        or not isinstance(allowed.get("pins"), list)
+        or not all(isinstance(pin, str) for pin in allowed["pins"])
+        or type(allowed.get("readonly_shell")) is not bool
+        or type(allowed.get("unrestricted_tools")) is not bool
+        or type(allowed.get("may_delegate")) is not bool
+    ):
+        return f"role {role!r} has no readable recorded ceiling"
+    if actual["kind"] == PLAIN_ROLE and allowed.get("kind") != PLAIN_ROLE:
+        raise _DefinitionNotLoaded(team, f"delegated role definition {actual['name']!r}")
+    if allowed["name"] != actual["name"] or allowed.get("id") != actual["id"]:
+        return f"role {role!r} is now a different definition"
+    if allowed.get("kind") != actual["kind"]:
+        return f"role {role!r} changed kind from {allowed.get('kind')} to {actual['kind']}"
+    if allowed["readonly_shell"] and not actual["readonly_shell"]:
+        return f"role {role!r} gained an unrestricted shell"
+    if actual["unrestricted_tools"] and not allowed["unrestricted_tools"]:
+        return f"role {role!r} gained unrestricted tools"
+    added = sorted(set(actual["pins"]) - set(allowed["pins"]))
+    if added and not allowed["unrestricted_tools"]:
+        return f"role {role!r} gained tool pins: {', '.join(added)}"
+    if actual["may_delegate"] and not allowed["may_delegate"]:
+        return f"role {role!r} gained delegation"
+    return None
+
+
+def _rederivation_widening(
+    expected: Any, snapshot: TeamAuthority, actual: dict[str, Any], agents: Any = None
+) -> str | None:
+    """Why adopting ``actual`` would widen the recorded ceiling, or None.
+
+    ``expected`` is the recorded binding, ``actual`` the live record built from
+    ``snapshot`` (recorded tiers/efforts already substituted). Every check of
+    :func:`_compare`/:func:`_ceiling` runs EXCEPT role digest and team
+    digest/structure equality; key sets may contract but never grow; changed
+    role digests must hold the unrecorded authority fields at their floor (see
+    the section comment). Raises :class:`_DefinitionNotLoaded` where the
+    comparison would wait for a definition instead of refusing. A changed role
+    must also come from the operator's account, never from a conversation-
+    scoped shadow (which may reuse the account row's id) -- the same line the
+    approved-instructions proof draws.
+    """
+    from types import SimpleNamespace
+
+    name = actual["name"]
+    if not isinstance(expected, dict) or not isinstance(expected.get("delegation"), dict):
+        return "the recorded authority is unreadable"
+    if expected.get("name") != name or expected.get("id") != actual["id"]:
+        return f"team {name!r} is now a different definition"
+    manager = expected.get("manager")
+    live_manager = actual["manager"]
+    if not isinstance(manager, dict) or (manager.get("id"), manager.get("name")) != (
+        live_manager["id"],
+        live_manager["name"],
+    ):
+        return f"team {name!r} has a different manager role"
+    reasons = [_role_widening(name, live_manager["name"], manager, live_manager)]
+    old, new = expected["delegation"], actual["delegation"]
+    depth = old.get("max_depth")
+    if type(depth) is not int or new["max_depth"] > depth:
+        reasons.append(f"delegation depth rose to {new['max_depth']}")
+    for key, noun in (("teams", "team"), ("roles", "role")):
+        allowed = old.get(key)
+        if not isinstance(allowed, dict):
+            return "the recorded delegation is unreadable"
+        added = sorted(set(new[key]) - set(allowed))
+        if added:
+            reasons.append(f"{noun}s added to the roster: {', '.join(added)}")
+        for slot in sorted(set(new[key]) & set(allowed)):
+            entry, candidate = allowed[slot], new[key][slot]
+            if key == "roles":
+                reasons.append(_role_widening(name, slot, entry, candidate))
+                continue
+            if candidate == _ABSENT_TEAM and isinstance(entry, dict) and entry != _ABSENT_TEAM:
+                raise _DefinitionNotLoaded(name, f"delegated team {slot!r}")
+            if not isinstance(entry, dict) or entry.get("id") != candidate["id"]:
+                reasons.append(f"team {slot!r} is now a different definition")
+    # A duplicated slot keeps the role key set but still ADDS a roster slot.
+    # The record carries no slot count; the local tier journal (one pair per
+    # slot when bound) does, so use it where present.
+    journal = expected.get(MEMBER_TIERS_KEY)
+    for key, team in snapshot.teams.items():
+        pairs = journal.get(key) if isinstance(journal, dict) else None
+        if isinstance(pairs, list) and len(team.members) > len(pairs):
+            reasons.append(f"team {team.name!r} gained roster slots")
+    recorded_roles = old["roles"]
+    entries = [(manager, snapshot.manager)]
+    entries.extend((recorded_roles.get(slot), entry) for slot, entry in snapshot.roles.items())
+    for before, (meta, profile, _prompt) in entries:
+        if (
+            profile is None
+            or not isinstance(before, dict)
+            or before.get("digest") == meta["digest"]
+        ):
+            continue
+        scope_of = getattr(agents, "scope_of", None)
+        if meta["id"] and scope_of is not None:
+            try:
+                scope = scope_of(SimpleNamespace(id=meta["id"]))
+            except (OSError, ValueError, KeyError, AttributeError):
+                scope = "unknown"
+            if scope != "global":
+                reasons.append(f"role {meta['name']!r} changed in this conversation's own roles")
+        for field, floor, phrase in _UNRECORDED_ROLE_FLOORS:
+            value = getattr(profile, field, None)
+            if isinstance(value, str):
+                value = value.strip().lower() if field == "action_class" else value.strip()
+            # ``None`` and an empty string both mean "inherit": the floor.
+            if (floor if value in (None, "") else value) != floor:
+                reasons.append(
+                    f"role {meta['name']!r} changed and "
+                    + phrase.format(value=value)
+                    + " (not provable from the record)"
+                )
+    found = [reason for reason in reasons if reason]
+    return "; ".join(dict.fromkeys(found)) if found else None
+
+
+def _rederivation_record(
+    expected: dict[str, Any], snapshot: TeamAuthority, actual: dict[str, Any]
+) -> dict[str, Any]:
+    """The journal row (and notice source) for one accepted re-derivation."""
+    from datetime import datetime, timezone
+
+    old_roles = expected["delegation"]["roles"]
+    changed = []
+    pairs = [(expected["manager"], actual["manager"])]
+    pairs.extend((old_roles[slot], entry) for slot, entry in actual["delegation"]["roles"].items())
+    for before, after in pairs:
+        if before.get("digest") != after["digest"] and after["name"] not in {
+            row["role"] for row in changed
+        }:
+            changed.append(
+                {
+                    "role": after["name"],
+                    "id": after["id"],
+                    "old_digest": before.get("digest"),
+                    "new_digest": after["digest"],
+                }
+            )
+    removed_roles = sorted(set(old_roles) - set(actual["delegation"]["roles"]))
+    removed_teams = sorted(
+        set(expected["delegation"]["teams"]) - set(actual["delegation"]["teams"])
+    )
+    narrowed = bool(removed_roles or removed_teams) or any(
+        isinstance(old_roles.get(slot), dict)
+        and (
+            set(entry["pins"]) != set(old_roles[slot].get("pins") or ())
+            or entry["unrestricted_tools"] != old_roles[slot].get("unrestricted_tools")
+            or entry["may_delegate"] != old_roles[slot].get("may_delegate")
+            or entry["readonly_shell"] != old_roles[slot].get("readonly_shell")
+        )
+        for slot, entry in actual["delegation"]["roles"].items()
+    )
+    kinds = [word for word, hit in (("prose-only", bool(changed)), ("narrowed", narrowed)) if hit]
+    return {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "team": actual["name"],
+        "team_id": actual["id"],
+        "old_digest": expected.get("digest"),
+        "new_digest": actual["digest"],
+        "changed_roles": changed,
+        "removed_roles": removed_roles,
+        "removed_teams": removed_teams,
+        "reason": f"local definition changed ({'/'.join(kinds) or 'structure'})",
+    }
+
+
+def _append_rederivation_journal(directory: Path, record: dict[str, Any]) -> None:
+    """Append one row to the session-local re-derivation journal.
+
+    Called only AFTER the new binding is written, so a row always describes a
+    re-derivation that took effect. A failed append is logged, not raised: the
+    authority is already recorded and the one-time notice still names it.
+    """
+    try:
+        with open(directory / REDERIVATION_JOURNAL_NAME, "a", encoding="utf-8") as journal:
+            journal.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError as error:
+        logger.warning("could not journal team re-derivation in %s: %s", directory, error)
+
+
+def rederivation_notice(record: dict[str, Any]) -> str:
+    """The one-time, informational line for a re-derived binding."""
+    roles = [row["role"] for row in record.get("changed_roles") or ()]
+    removed = list(record.get("removed_roles") or ()) + list(record.get("removed_teams") or ())
+    parts = []
+    if roles:
+        parts.append(f"instructions changed for {', '.join(roles)}")
+    if removed:
+        parts.append(f"removed {', '.join(removed)}")
+    detail = "; ".join(parts) or "definition changed"
+    return (
+        f"team {record.get('team')!r} now uses its current local definition — {detail}. "
+        f"No permissions widened (logged in {REDERIVATION_JOURNAL_NAME})."
+    )
 
 
 def _same_instruction_ceiling(expected: Any, actual: dict[str, Any]) -> bool:
@@ -1833,7 +2145,7 @@ def bind_runtime_authority(
         # An empty ceiling survives the next restore/fork until local reattach.
         suggestions = _attached_role_suggestions(snapshot, agents)
     snapshot = replace(snapshot, explicit_local=explicit_local, role_suggestions=suggestions)
-    if continued:
+    if continued or snapshot.rederived is not None:
         # Recheck the exact binding and attachment after validating canonical rows
         # and before publishing their effective (not live) ceiling.
         assert root is not None and directory is not None
@@ -1881,6 +2193,11 @@ def bind_runtime_authority(
                 **({ROLE_SUGGESTIONS_KEY: suggestions} if suggestions else {}),
             },
         )
+        if snapshot.rederived is not None:
+            # Only after the new binding is durable: the row (and the notice
+            # the session raises from ``snapshot.rederived``) describes a
+            # re-derivation that took effect. A failed write raised above.
+            _append_rederivation_journal(directory, snapshot.rederived)
     return snapshot
 
 

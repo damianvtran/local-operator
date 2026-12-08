@@ -287,6 +287,8 @@ _OWNER_ONLY_CAPABILITY_PROBES = frozenset(
         "attach_agent_profile",
         "attach_team",
         "attachment_restore_notice",
+        # Its informational sibling (a re-derived team binding), same probe.
+        "attachment_restore_info",
         # The conversation's HELD reasoning level — an owner-side fact, not a
         # viewer one. ``Session.chosen_effort`` is the level the operator chose
         # for THIS conversation, held BESIDE the serving spec precisely so a

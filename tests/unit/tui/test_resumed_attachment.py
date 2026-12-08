@@ -678,3 +678,57 @@ async def test_the_team_listing_footer_advertises_the_detach_verb(tmp_path) -> N
             await pilot.pause()
 
         assert app._team_listing_footer() == "Send: /team <name> <message>" + authoring
+
+
+@pytest.mark.asyncio
+async def test_a_rederived_team_binding_is_announced_once_as_info(tmp_path, monkeypatch) -> None:
+    """A team whose manager prose was rewritten after binding restores by
+    re-deriving its local binding (move_team "Local re-derivation"). The user
+    hears about it ONCE, through the same restore line at "info" level -- it is
+    news, not a fault -- and a re-adopt of the same session does not repeat it."""
+    agents = AgentRegistry(tmp_path)
+    lead = agents.create_agent(_role_fields(name="lead", description="Leads", tags=["role"]))
+    agents.set_agent_system_prompt(lead.id, "Original lead brief.")
+    teams = TeamRegistry(tmp_path)
+    teams.save_team(
+        Team(id="t-drift", name="drift", created_date=datetime.now(timezone.utc), manager="lead")
+    )
+
+    def stored() -> Session:
+        # Only a session stored under ``<config>/sessions/<id>`` is a local
+        # continuation candidate; ``_session``'s ``sess`` dir is not.
+        return Session(
+            model=MODEL,
+            stream_fn=ScriptedStream([[]]),
+            tools=[],
+            transcript=Transcript(tmp_path / "sessions" / "00000000d71f"),
+            system_blocks_provider=lambda: [],
+            agent_registry=agents,
+            team_registry=teams,
+        )
+
+    first = stored()
+    first.attach_team(teams.get_team_by_name("drift"))
+    agents.set_agent_system_prompt(lead.id, "Rewritten lead brief.")
+
+    resumed = stored()
+    assert resumed.active_team_name == "drift" and not resumed.attachment_restore_notice
+    assert resumed.attachment_restore_info
+
+    async def factory() -> Session:
+        return resumed
+
+    app = OperatorApp(factory)
+    seen: list[tuple[str, str]] = []
+    original = OperatorApp._system_notice
+
+    def spy(self: OperatorApp, text: str, kind: Any = "info", *args: Any, **kwargs: Any) -> Any:
+        seen.append((text, kind))
+        return original(self, text, kind, *args, **kwargs)
+
+    monkeypatch.setattr(OperatorApp, "_system_notice", spy)
+    async with app.run_test(size=(120, 24)) as pilot:
+        await _adopted(app, pilot, resumed)
+        app._report_attachment_restore(resumed)  # a re-adopt of the same session
+    lines = [(text, kind) for text, kind in seen if "current local definition" in text]
+    assert lines == [(resumed.attachment_restore_info, "info")], seen
