@@ -49,6 +49,7 @@ from local_operator.session.placement import (
     read_stamp,
     write_handoff_entry,
 )
+from tests.unit.network.conftest import wait_for
 from tests.unit.network.mobility_failure_observer import (
     TARGET,
     MobilityFailureObserver,
@@ -701,6 +702,28 @@ def test_replica_refresh_returns_before_pending_audit_fsync(
 ) -> None:
     owner, holder, _host, _port = pair
     _pair_settled(pair, monkeypatch, role="read")
+    # Warm the member link and let the listener's initial member pull
+    # (``_pull_members`` -> durable ``membership_learned``) finish before
+    # holding ``os.fsync``. Otherwise ``mesh-handshake`` can enter
+    # ``owner.audit.record("membership_learned")`` while the replica fsync
+    # holds ``audit.jsonl.lock``, parking ``owner.audit._write_lock`` for up
+    # to ``AUDIT_LOCK_WAIT_S`` and racing the RLock assertion below.
+    assert holder._ensure_link(owner.identity.device_id) is not None  # noqa: SLF001
+
+    def _owner_member_pull_settled() -> bool:
+        owner_link = owner._link_for(holder.identity.device_id)  # noqa: SLF001
+        if owner_link is None or owner_link.member_pulled_at <= 0:
+            return False
+        # ``member_pulled_at`` is stamped inside ``member_table_lock`` BEFORE
+        # ``_adopt_member_rows`` writes the durable ``membership_learned`` row,
+        # so acquiring the lock confirms that audit write has exited.
+        with owner_link.member_table_lock:
+            return owner_link.member_pulled_at > 0
+
+    assert wait_for(_owner_member_pull_settled), "owner initial member pull did not settle"
+    # Drain any buffered telemetry before arming ``hold_fsync`` so a heartbeat
+    # tick during the test sees an empty buffer and skips ``audit.jsonl.lock``.
+    owner.audit.flush()
     source = _owned_session(owner, rows=20) / sync.TRANSCRIPT_NAME
     monkeypatch.setattr(sync, "SYNC_CHUNK_BYTES", 64)
     entered, release, completed = threading.Event(), threading.Event(), threading.Event()
@@ -741,7 +764,10 @@ def test_replica_refresh_returns_before_pending_audit_fsync(
         assert writes[0].daemon
         # In-process log access still works: the pending replica fsync owns its
         # own RLock, not the lock that status/teardown/peer-file policy rely on.
-        assert owner.audit._write_lock.acquire(blocking=False)  # noqa: SLF001
+        # A short bounded timeout avoids flaking on microsecond background
+        # bookkeeping while still failing deterministically if the held fsync
+        # owns ``owner.audit._write_lock`` (``release`` is not set until finally).
+        assert owner.audit._write_lock.acquire(timeout=0.5)  # noqa: SLF001
         owner.audit._write_lock.release()  # noqa: SLF001
         print(f"pending_fsync=True writes={len(writes)} bytes={result['bytes']} result=degraded")
     finally:
