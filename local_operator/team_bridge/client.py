@@ -3130,6 +3130,7 @@ class TeamBridgeClient:
         expected_account_id: str | None = None,
         empty_result: bool = False,
         refresh_on_401: bool = True,
+        observe_first_attempt_only: bool = False,
         content: bytes | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         roster_binding: RosterReadBinding | None = None,
@@ -3155,6 +3156,7 @@ class TeamBridgeClient:
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
             refresh_on_401=refresh_on_401,
+            observe_first_attempt_only=observe_first_attempt_only,
             roster_binding=roster_binding,
         )
         if response.status_code >= 400:
@@ -3246,6 +3248,7 @@ class TeamBridgeClient:
         oversize_code: str = "attachment_too_large",
         oversize_sentence: str = _OVERSIZE_ATTACHMENT_SENTENCE,
         refresh_on_401: bool = True,
+        observe_first_attempt_only: bool = False,
         roster_binding: RosterReadBinding | None = None,
     ) -> httpx.Response:
         """Resolve, send, refresh-once-on-401: the response, refusals UNMAPPED.
@@ -3304,6 +3307,10 @@ class TeamBridgeClient:
                 if roster_binding is not None
                 else await self._refreshed_access(pinned)
             )
+            if observe_first_attempt_only and isinstance(body, dict):
+                # Signed admit owns this dict. The outer 400 handlers must see
+                # the key absent too: they must not retry or latch on a block-free 400.
+                body.pop(_observation.WIRE_KEY, None)
             try:
                 response = await self._dispatch(
                     method,
@@ -5671,6 +5678,7 @@ class TeamBridgeClient:
         expected_account_id: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         screening_observation: ScreeningObservation | None = None,
+        observe_first_attempt_only: bool = False,
     ) -> dict[str, Any]:
         """Record the screening verdict. ``reject`` is terminal.
 
@@ -5812,6 +5820,7 @@ class TeamBridgeClient:
             access=access,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
+            observe_first_attempt_only=observe_first_attempt_only,
         )
 
     async def put_delivery_state(

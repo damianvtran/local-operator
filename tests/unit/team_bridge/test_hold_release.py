@@ -70,6 +70,7 @@ class Policy:
         self.default_model: str | None = screener[1]
         self.admission_revision = "rev-1"
         self.approved_serving_identities = (screener[1],)
+        self.files_version = ""
 
 
 class Runner:
@@ -926,6 +927,8 @@ def test_spine_hold_then_deliver_admits_and_wakes_the_cos(rig, monkeypatch) -> N
         ("lost_body_only", "screen_refused"),
         ("precommit_503", None),
         ("v8_replay", None),
+        ("v8_401", None),
+        ("v8_400", None),
         ("unsupported_503", "unsupported"),
         ("screen_refused_503", "screen_refused"),
         ("edge_403", None),
@@ -965,7 +968,7 @@ def test_signed_release_screens_files_independently_and_settles_body(
     from local_operator.team_bridge.tool import BridgeRuntime
     from tests.unit.team_bridge import test_agent_file_reads as files
     from tests.unit.team_bridge import test_conversation_delivery as tcd
-    from tests.unit.team_bridge.test_client import _err, _make_client, _ok
+    from tests.unit.team_bridge.test_client import FakeStore, _err, _make_client, _ok
 
     config_dir, store, owner = rig
     payload = b"region,count\nemea,3\n"
@@ -981,12 +984,14 @@ def test_signed_release_screens_files_independently_and_settles_body(
     thread_root_id = "bcmsg_aabbccdd" if mode == "lost_thread" else None
     lost = mode.startswith("lost_")
     ambiguous_403 = ("edge_403", "uncoded_json_403")
+    v8_wire_modes = ("v8_replay", "v8_401", "v8_400")
     history_body = None
     changed_files = False
     file_fetches = []
     prompts = []
     admissions = []
     posts = []
+    admit_tokens = []
     puts = []
     ready = False
     v8_offer = {
@@ -1015,7 +1020,7 @@ def test_signed_release_screens_files_independently_and_settles_body(
         return row
 
     async def status(wire, **kwargs):
-        if mode == "v8_replay":
+        if mode in v8_wire_modes:
             return await http.status()
         if ready and mode == "status_503":
             raise tb_client.BridgeRefusal("transport", "status unavailable", http_status=503)
@@ -1056,6 +1061,11 @@ def test_signed_release_screens_files_independently_and_settles_body(
             raise httpx.ReadTimeout("synthetic history timeout after disabling")
         assert request.method == "POST" and request.url.path.endswith("/admit")
         posts.append((request.url, json.loads(request.content), request.content))
+        admit_tokens.append(request.headers["Authorization"])
+        if len(posts) == 1 and mode == "v8_401":
+            return _err(401, "unauthorized")
+        if len(posts) == 1 and mode == "v8_400":
+            return _err(400, "invalid_request")
         if mode in ambiguous_403 and len(posts) == 1:
             if mode == "uncoded_json_403":
                 return httpx.Response(403, json={"error": "Forbidden"})
@@ -1086,7 +1096,22 @@ def test_signed_release_screens_files_independently_and_settles_body(
         return _ok({"ok": True})
 
     monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda _: True)
-    http = _make_client(handle_http, config_dir=config_dir)
+    oauth = FakeStore(refresh={"access": "token-refreshed"})
+    http = _make_client(handle_http, config_dir=config_dir, store=oauth, credential_id=1)
+
+    def assert_v8_observation_once():
+        assert len(prompts) == 2 and prompts[-1].startswith(
+            tb_client.SCREENING_TEMPLATE_FILES_V8.split("{{", 1)[0]
+        )
+        assert payload.decode() in prompts[-1] and BODY not in prompts[-1]
+        assert len(posts) == 2
+        path, first_body, first_bytes = posts[0]
+        first_body = dict(first_body)
+        assert first_body.pop(obs.WIRE_KEY)["selection_stage"] == "preferred"
+        assert first_body["files_hash"] == commitment
+        assert first_body["template_sha256"] == tb_client.SCREENING_TEMPLATE_FILES_V8_PIN
+        assert posts[-1][:2] == (path, first_body)
+        assert first_bytes.startswith(posts[-1][2][:-1])  # only telemetry was removed
 
     async def put(wire, *args, access, **kwargs):
         return await http.put_delivery_state(*args, **kwargs)
@@ -1174,7 +1199,7 @@ def test_signed_release_screens_files_independently_and_settles_body(
         monkeypatch.setattr(screening, "_dispatch_single", dispatch)
     runner = Runner(NEW_WORK)
     policy = Policy()
-    if mode == "v8_replay":
+    if mode in v8_wire_modes:
         monkeypatch.setattr(obs, "_HUB_SUPPORT", {})
         monkeypatch.setattr(obs, "_REFUSED_UNTIL", {})
         policy.files_version = tb_client.screening_files_version(v8_offer)
@@ -1260,6 +1285,17 @@ def test_signed_release_screens_files_independently_and_settles_body(
             assert len(posts) == 1 and not server.admits and not wakes
         assert (len(prompts), len(file_fetches)) == snapshot
         return
+    if mode in ("v8_401", "v8_400"):
+        assert result["action"] == "delivered", result
+        assert_v8_observation_once()
+        assert len(admissions) == len(server.admits) == len(wakes) == len(file_fetches) == 1
+        forced = [call for call in oauth.refresh_calls if call[1]]
+        if mode == "v8_401":
+            assert forced == [(1, True)]
+            assert admit_tokens == ["Bearer token-1", "Bearer token-refreshed"]
+        else:
+            assert not forced and admit_tokens == ["Bearer token-1"] * 2
+        return
     terminal = ("refused", "hub_403", "legacy_unknown", "stale_policy")
     if mode in (
         *terminal,
@@ -1315,17 +1351,7 @@ def test_signed_release_screens_files_independently_and_settles_body(
             server.include_history_body = True
             assert run()["action"] == "duplicate"
             if mode == "v8_replay":
-                assert len(prompts) == 2 and prompts[-1].startswith(
-                    tb_client.SCREENING_TEMPLATE_FILES_V8.split("{{", 1)[0]
-                )
-                assert payload.decode() in prompts[-1] and BODY not in prompts[-1]
-                path, first_body, first_bytes = exact
-                first_body = dict(first_body)
-                assert first_body.pop(obs.WIRE_KEY)["selection_stage"] == "preferred"
-                assert first_body["files_hash"] == commitment
-                assert first_body["template_sha256"] == tb_client.SCREENING_TEMPLATE_FILES_V8_PIN
-                assert posts[-1][:2] == (path, first_body)
-                assert first_bytes.startswith(posts[-1][2][:-1])  # only telemetry was removed
+                assert_v8_observation_once()
             else:
                 assert posts[-1] == exact
             assert len(posts) == (3 if mode == "fallback_503" else 2)

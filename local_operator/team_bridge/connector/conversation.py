@@ -3642,7 +3642,9 @@ async def handle_conversation_available(
     ) -> ConversationCardMetadata | None:
         # This is observe-only first-send provenance, not part of the immutable
         # grant tuple. A durable redrive never reconstructs or repeats it.
-        observed = first_observation or {}
+        observed = (
+            {**first_observation, "observe_first_attempt_only": True} if first_observation else {}
+        )
         while True:  # only a definitive file-grant refusal can remove that grant, once
             if intent.phase not in ("staged", "fallback") or not valid_signed_admission_intent(
                 intent
