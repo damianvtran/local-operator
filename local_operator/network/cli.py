@@ -9450,6 +9450,13 @@ def _queue_unanswered(
         )
     except _MeshRefusal as bound:
         raise refuse(bound.sentence) from bound
+    except OSError as fault:
+        # A full disk or a queue directory removed mid-write (security review
+        # m-a): the send still failed and the caller must learn that it was not
+        # queued either, as a sentence, never a raw traceback.
+        raise refuse(
+            f"the send queue could not be written ({fault.strerror or type(fault).__name__})"
+        ) from fault
     payload: dict[str, Any] = {
         "session_id": str(entry["session_id"]),
         "peer": target.device_name,
@@ -9588,7 +9595,8 @@ async def _deliver_mailbox(
         mint_peer_message_id,
         peer_sender_identity_async,
     )
-    from local_operator.network.projection import RemoteStreamRefusal
+    from local_operator.network.mailqueue import CODE_PEER_NO_REPLY
+    from local_operator.network.projection import RemoteNoReply, RemoteStreamRefusal
     from local_operator.network.types import MeshRefusal
 
     if mode.sender is not None:
@@ -9638,6 +9646,22 @@ async def _deliver_mailbox(
         ) from exc
     except ConnectionError as exc:
         raise MeshRefusal("session_unreachable", str(exc)) from exc
+    except RemoteNoReply as exc:
+        # NEITHER DELIVERED NOR REFUSED (PR #4956 review W2-M1): THIS device's
+        # relay handed the frame on and the owner relay never answered, so the
+        # owner may already hold it. Its own code (``CODE_PEER_NO_REPLY``) keeps
+        # it apart from an owner's ``message_refused``: a live send is still not
+        # queued (``_queue_worthy``), while a queued copy is kept and replayed
+        # under its stored id (``mailqueue.classify_refusal`` -> ambiguous). The
+        # sentence is this device's own, never the relay's prose quoted as the
+        # peer's (review S4).
+        raise MeshRefusal(
+            CODE_PEER_NO_REPLY,
+            f"{session_id} on {peer} did not confirm the message (id {message_id}): "
+            "this device's relay handed it on and got no reply, so it may or may not "
+            f"have arrived — check `lop network sessions --peer {peer} --peek {session_id}` "
+            "before you retry",
+        ) from exc
     except RuntimeError as exc:
         # The owner's own refusal (unengaged window, retiring runtime, …).
         raise MeshRefusal("message_refused", f"{peer} refused the message: {exc}") from exc

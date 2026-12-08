@@ -1787,6 +1787,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "the no-follow directory fd under `<config>/network/mailqueue/`, on the failure "
         "path; cannot reach `sessions/`",
     ),
+    (
+        "local_operator/network/mailqueue.py::_sweep_stages",
+        "os.unlink",
+        "removes a crashed write's `.peer-<32 hex>.json.<16 hex>.tmp` stage (exact name "
+        "match, lstat-checked regular file; a link or directory is skipped) relative to "
+        "the no-follow device directory fd under `<config>/network/mailqueue/`, while "
+        "holding that directory's flock; cannot reach `sessions/` (PR #4956 W2-n1)",
+    ),
     # -- the onboarding runner's OWN temp dirs -------------------------------
     # Every target below is a `tempfile.mkdtemp` directory this code created
     # moments earlier — a random name under the system temp, held only as long as

@@ -1273,14 +1273,15 @@ class RemoteOwner:
             )
         if not detail.get("engaged"):
             sentence = str(detail.get("detail") or detail.get("message") or "the peer refused")
-            if detail.get("code") == "peer_unreachable":
-                # NO ANSWER IS NOT A REFUSAL. The relay's hop says ``peer_unreachable``
-                # both when it had no link ("so it was not asked") and when the
-                # request went out on a live link and nothing came back ("stopped
+            if isinstance(detail, _RelayRefusal) and detail.no_reply:
+                # NO ANSWER IS NOT A REFUSAL. THIS device's relay had no link ("so
+                # it was not asked") or sent and heard nothing back ("stopped
                 # answering before it replied"). Folding that into
                 # ``session.peer_refused`` made an overloaded peer read as one that
                 # said no, and the mesh send queue dropped a message it should have
-                # kept (PR #4956 review B1).
+                # kept (PR #4956 review B1). ONLY the relay's own typed marker counts:
+                # a PEER that returns ``peer_unreachable`` itself has answered, and
+                # stays ``session.peer_refused`` (review W2-m2).
                 raise ProjectionRefusal(CODE_PEER_UNREACHABLE, sentence)
             raise ProjectionRefusal(CODE_PEER_REFUSED, sentence)
 
@@ -1373,6 +1374,18 @@ class RemoteStreamRefusal(ConnectionError):
         self.code = code
 
 
+class RemoteNoReply(RuntimeError):
+    """THIS device's relay handed a frame on and the owner relay never answered.
+
+    Neither a refusal nor "never sent": the owner may already have acted on it
+    (PR #4956 review W2-M1). Raised ONLY for the local relay's positive
+    ``mesh_no_reply`` marker (``relay._forward_stream_frame``), which the relay
+    strips from every peer push, so an owner cannot claim it. A ``RuntimeError``
+    subclass so every existing reader keeps today's behaviour; the mailbox send
+    reads it as its own, ambiguous outcome (``cli._deliver_mailbox``).
+    """
+
+
 # #4057 mobile readers and #4060 pilot reporting must recognize ONE refusal:
 # retaining the reviewed pilot spelling as an alias preserves both callers'
 # isinstance checks, including errors raised by mobile's reply-error hook.
@@ -1423,6 +1436,8 @@ class RemoteSessionClient(AttachClient):
         code = reply.get("mesh_refusal_code")
         if reply.get("op") == "error" and isinstance(code, str) and code:
             raise RemoteStreamRefusal(code, str(reply.get("message") or "mesh refusal"))
+        if reply.get("op") == "error" and reply.get("mesh_no_reply") is True:
+            raise RemoteNoReply(str(reply.get("message") or "no reply"))
         super()._raise_for_reply_error(reply)
 
     async def connect(self, record: SessionRecord, session_id: str) -> None:
@@ -1836,6 +1851,18 @@ def peer_source_availability(root: Path | None, *, device_id: str, session_id: s
     return "ready" if reply.get("source_available") is True else "unavailable"
 
 
+class _RelayRefusal(dict):  # type: ignore[type-arg]
+    """``_relay_call``'s shape for this device's relay answering ``error``.
+
+    A plain dict to every existing reader. ``no_reply`` is the relay's own
+    ``mesh_no_reply`` marker (set only for its ``_PeerNoReply``/``_PeerNotAsked``:
+    no authoritative peer reply), kept OFF the dict so nothing a peer writes into
+    an ack's detail can claim it (PR #4956 review W2-m2).
+    """
+
+    no_reply: bool = False
+
+
 def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | None:
     """Run one local op on this device's relay, or ``None`` when there is none.
 
@@ -1853,12 +1880,15 @@ def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | N
         return None
     if reply.get("op") == "error":
         # The CODE rides along (additive: readers that only branch on ``refused``
-        # are unchanged), so a caller can still tell the relay's "the peer did not
-        # answer" from the peer's own refusal — see ``engage``.
-        return {
-            "refused": True,
-            "detail": str(reply.get("message") or "the relay refused"),
-            "code": str(reply.get("code") or ""),
-        }
+        # are unchanged). Whether THIS device's relay heard no authoritative peer
+        # answer rides on the TYPE (``_RelayRefusal.no_reply``), never on a key: an
+        # ack's ``detail`` below is the peer's own dict and could carry any key.
+        refusal = _RelayRefusal(
+            refused=True,
+            detail=str(reply.get("message") or "the relay refused"),
+            code=str(reply.get("code") or ""),
+        )
+        refusal.no_reply = reply.get("mesh_no_reply") is True
+        return refusal
     detail = reply.get("detail")
     return detail if isinstance(detail, dict) else {"value": detail}

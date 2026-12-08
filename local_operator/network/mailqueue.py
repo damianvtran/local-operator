@@ -116,9 +116,20 @@ SILENT_CODES = frozenset({"peer_unreachable", "session_unreachable", "session.pe
 #: answer from the owner.
 LOCAL_CODES = frozenset({"relay_unavailable", "session.relay_unavailable"})
 
+#: THIS device's relay handed the message on and the owner relay never answered
+#: (``cli._deliver_mailbox`` from the relay's own ``mesh_no_reply`` marker, which
+#: it strips from every peer push). The owner MAY already hold it (review W2-M1).
+CODE_PEER_NO_REPLY = "peer_no_reply"
+
+#: Neither silence nor an answer: the message may have landed. Never queued by
+#: the CLI (a live send is told "not confirmed", as before), but a QUEUED copy is
+#: kept and replayed under its stored id, which the owner's duplicate gate makes
+#: one row however often it lands.
+AMBIGUOUS_CODES = frozenset({CODE_PEER_NO_REPLY})
+
 
 def classify_refusal(code: str) -> str:
-    """``"silent"``, ``"local"`` or ``"answered"`` for one send refusal's code.
+    """``"silent"``, ``"local"``, ``"ambiguous"`` or ``"answered"`` for one code.
 
     WHY ONE FUNCTION (PR #4956 review B1 + S1): the CLI and the flusher used to
     decide separately, and both got it wrong in opposite directions — the
@@ -127,11 +138,18 @@ def classify_refusal(code: str) -> str:
     ``not_authorised`` as "isn't answering". Every code that is not silence or
     this device's own relay is the OWNER'S ANSWER: never queued, and a queued
     copy that meets one is dropped with the sender told why.
+
+    ``"ambiguous"`` comes ONLY from a positive marker this device's relay sets
+    (:data:`AMBIGUOUS_CODES`), never from prose or an exception type: an owner
+    runtime's own uncoded error push arrives in the same shape and must stay an
+    answer. An unknown code is an answer too — failing safe means not retrying.
     """
     if code in SILENT_CODES:
         return "silent"
     if code in LOCAL_CODES:
         return "local"
+    if code in AMBIGUOUS_CODES:
+        return "ambiguous"
     return "answered"
 
 
@@ -152,6 +170,11 @@ def _bounds() -> tuple[int, int, float]:
 #: or deletes: the message id's own shape (``peer_send.PEER_MESSAGE_ID_PATTERN``)
 #: plus ``.json``. Everything else is skipped and left alone.
 _RECORD_NAME = re.compile(r"^peer-[0-9a-f]{32}\.json$")
+
+#: ``_write_file``'s stage for a record. Every record write in a device directory
+#: runs under its :class:`_DeviceLock`, so a stage seen while HOLDING the lock is
+#: a crash's leftover, never a live write (review W2-n1).
+_STAGE_NAME = re.compile(r"^\.peer-[0-9a-f]{32}\.json\.[0-9a-f]{16}\.tmp$")
 
 #: The header line's read bound: it holds ``v``, ``queued_at`` and a 64-hex
 #: dedupe key (~130 bytes as written), so 512 bytes is ample and still constant.
@@ -344,6 +367,75 @@ def _unlink_record(dir_fd: int, name: str) -> bool:
         os.unlink(name, dir_fd=dir_fd)
     except OSError:
         return False
+    return True
+
+
+def _sweep_stages(dir_fd: int) -> int:
+    """Remove stale record stages from ``dir_fd``; CALLER HOLDS its :class:`_DeviceLock`.
+
+    WHY (review W2-n1): a crash between ``_write_file``'s stage and its rename
+    left a ``.peer-<hex>.json.<hex>.tmp`` nothing ever swept. Every record write
+    here runs under the device lock, so with the lock held a stage is a leftover,
+    not a write in flight. Confined like :func:`_unlink_record`: only regular
+    files with exactly the stage's name, through the directory fd.
+    """
+    swept = 0
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return 0
+    for name in names:
+        if not _STAGE_NAME.match(name):
+            continue
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                continue
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        swept += 1
+    return swept
+
+
+#: How much of a cause an UNCONFIRMED record keeps for its expiry notice.
+_CAUSE_MAX_CHARS = 200
+
+
+def _mark_unconfirmed(dir_fd: int, name: str, entry: dict[str, Any], cause: str) -> bool:
+    """Record on the stored copy that an attempt may have delivered it.
+
+    WHY (review W2-M1): after an ambiguous attempt the owner may hold the
+    message, so an expiry must not say "NOT delivered". The fact has to survive a
+    relay restart, so it is written into the record itself — OUTSIDE
+    ``_BOUND_FIELDS``, because it changes nothing about who sent what where (a
+    hand-edit could only change the notice's wording). Under the device lock, and
+    only while the record is still there: a record the CLI or the flusher dropped
+    meanwhile is not brought back.
+    """
+    with _DeviceLock(dir_fd):
+        _sweep_stages(dir_fd)
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                return False
+        except OSError:
+            return False
+        marked = dict(entry)
+        stored = entry.get("unconfirmed")
+        previous: dict[str, Any] = stored if isinstance(stored, dict) else {}
+        try:
+            attempts = max(0, int(previous.get("attempts") or 0))
+        except (TypeError, ValueError):
+            attempts = 0
+        marked["unconfirmed"] = {
+            "attempts": attempts + 1,
+            "last_cause": str(cause)[:_CAUSE_MAX_CHARS],
+            "at": time.time(),
+        }
+        try:
+            _write_file(dir_fd, name, _encode(marked))
+        except OSError:
+            logger.warning("mesh send queue: could not mark %s unconfirmed", name, exc_info=True)
+            return False
     return True
 
 
@@ -800,6 +892,7 @@ def enqueue(
             raise MeshRefusal("queue_unsafe", "the device's queue directory could not be opened")
         try:
             with _DeviceLock(dfd):
+                _sweep_stages(dfd)
                 existing = _find_identical_in(
                     dfd, session_id=session_id, text=text, sender=sender, now=time.time()
                 )
@@ -835,7 +928,10 @@ def drop_message(root: Path | None, device_id: str, message_id: str) -> None:
         if dfd is None:
             return
         try:
-            _unlink_record(dfd, f"{message_id}.json")
+            # Under the lock, so it cannot interleave with ``_mark_unconfirmed``'s
+            # check-then-rewrite and leave the dropped record resurrected.
+            with _DeviceLock(dfd):
+                _unlink_record(dfd, f"{message_id}.json")
         finally:
             os.close(dfd)
     finally:
@@ -886,9 +982,38 @@ def notice_message_id(message_id: str) -> str:
     return "peer-" + hashlib.sha256(f"mesh-queue:{message_id}".encode()).hexdigest()[:32]
 
 
+def _unconfirmed(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """The stored "an attempt may have delivered it" fact, if any (``_mark_unconfirmed``)."""
+    mark = entry.get("unconfirmed")
+    if not isinstance(mark, dict):
+        return None
+    try:
+        attempts = int(mark.get("attempts") or 0)
+    except (TypeError, ValueError):
+        return None
+    return mark if attempts >= 1 else None
+
+
 def notice_text(entry: dict[str, Any], why: str) -> str:
     # Model-facing English, like the mobility arrival note: it is read by the
     # sending AGENT on its next turn, and names the id it was given.
+    mark = _unconfirmed(entry)
+    if mark is not None:
+        # UNCONFIRMED IS NOT "NOT DELIVERED" (review W2-M1): at least one attempt
+        # was handed over and never answered, so the owner may hold it. Telling
+        # the agent to send it again is how one message becomes two; it is told
+        # to look first. ``last_cause`` is this device's own sentence (S4).
+        from local_operator.ansi import sanitize_prompt_line
+
+        device = entry.get("device_name") or entry.get("device_id")
+        cause = sanitize_prompt_line(str(mark.get("last_cause") or ""), limit=_CAUSE_MAX_CHARS)
+        return (
+            f"[mesh send queue] your message to {entry.get('session_id')} on {device} "
+            f"(id {entry.get('message_id')}) is UNCONFIRMED and the queue has stopped "
+            f"trying: {why}. {device} may already have it (last cause: {cause}). Check "
+            f"`lop network sessions --peer {device} --peek {entry.get('session_id')}` "
+            "before sending it again."
+        )
     return (
         f"[mesh send queue] your message to {entry.get('session_id')} on "
         f"{entry.get('device_name') or entry.get('device_id')} (id {entry.get('message_id')}) "
@@ -910,6 +1035,14 @@ def peer_said(device: str, sentence: str) -> str:
     return f'{device} said: "{quoted}"'
 
 
+def _role_words() -> dict[str, tuple[str, ...]]:
+    """The installed-team role vocabulary (``local_operator.cli._role_words``'s read)."""
+    from local_operator.paths import config_dir
+    from local_operator.teams import TeamRegistry, role_word_set
+
+    return role_word_set(TeamRegistry(config_dir()))
+
+
 def notify_sender(entry: dict[str, Any], why: str) -> str:
     """Tell the sending session, quietly; returns the outcome word (never raises).
 
@@ -929,7 +1062,12 @@ def notify_sender(entry: dict[str, Any], why: str) -> str:
             resolve_peer_target,
         )
 
-        record, _candidates, _error = resolve_peer_target(session=sender_sid, include_wedged=True)
+        # The live role vocabulary, like every other resolver caller (``cli._role_words``):
+        # an exact id cannot hit a role word, but the guard is pinned at every call
+        # site so a later edit cannot quietly open the wrong-recipient path (W2-M2).
+        record, _candidates, _error = resolve_peer_target(
+            session=sender_sid, include_wedged=True, role_words=_role_words()
+        )
         if record is None and resolve_cold_session(sender_sid) is None:
             logger.warning("mesh send queue: sender %s is gone; %s", sender_sid, why)
             return "no_sender"
@@ -958,7 +1096,8 @@ def notify_sender(entry: dict[str, Any], why: str) -> str:
 def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
     """ONE replay of one queued message: ``(verdict, why)``.
 
-    ``delivered`` (drop), ``silent`` (keep, back off) or ``refused`` (drop and
+    ``delivered`` (drop), ``silent`` (keep, back off), ``ambiguous`` (keep, mark
+    it unconfirmed, back off: the owner may hold it) or ``refused`` (drop and
     tell the sender why). Silence or an answer is :func:`classify_refusal`'s
     call, the same one the CLI makes before queueing: a peer that did not reply
     on a live link stays queued (review B1); an owner that said no is final
@@ -980,7 +1119,13 @@ def _attempt(server: RelayServer, entry: dict[str, Any]) -> tuple[str, str]:
     except TimeoutError:
         return "silent", "the delivery attempt timed out"
     except MeshRefusal as refusal:
-        if classify_refusal(refusal.code) != "answered":
+        kind = classify_refusal(refusal.code)
+        if kind == "ambiguous":
+            # Replayed later under the SAME stored id (``deliver_queued``): the
+            # owner's duplicate gate makes a landed copy one row. The cause is
+            # this device's own words, not the relay's prose as the peer's (S4).
+            return "ambiguous", (f"this device's relay handed it to {device} and got no reply")
+        if kind != "answered":
             return "silent", refusal.sentence
         return (
             "refused",
@@ -1055,6 +1200,8 @@ def flush_device(
         if dfd is None:
             return 0, False
         try:
+            with _DeviceLock(dfd):
+                _sweep_stages(dfd)
             for slot in _slots(dfd):
                 if stop is not None and stop.is_set():
                     return dropped, False
@@ -1087,6 +1234,12 @@ def flush_device(
                 verdict, why = _attempt(server, entry)
                 if verdict == "silent":
                     logger.info("mesh send queue: %s still silent (%s)", device_id, why)
+                    return dropped, True
+                if verdict == "ambiguous":
+                    # KEPT, under its stored id, and backed off like silence; the
+                    # same authority re-check and expiry apply before the next try.
+                    _mark_unconfirmed(dfd, slot.name, entry, why)
+                    logger.info("mesh send queue: %s unconfirmed (%s)", device_id, why)
                     return dropped, True
                 _unlink_record(dfd, slot.name)
                 dropped += 1
