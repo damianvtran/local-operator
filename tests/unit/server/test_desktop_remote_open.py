@@ -82,6 +82,24 @@ NET_ONE = "n_" + "3" * 24
 DESKTOP_TOKEN = "synthetic-desktop-token"
 
 
+@pytest.fixture(autouse=True)
+def _the_owner_confirms_the_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cells are the AUTHORIZED desktop read of a peer's conversation.
+
+    Every ``read`` open of a remote bridge now asks the owner for its current grant
+    (``DesktopSessionBridge.authorize_remote_view``); there is no relay in this rig,
+    so the owner's ``ack`` is stood in for here and the cells keep testing what they
+    were written to test. The refusal and unreachable answers are pinned in
+    ``test_desktop_replay_reauth.py``.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from local_operator.network import relay, store
+
+    monkeypatch.setattr(relay, "async_control_request", AsyncMock(return_value={"op": "ack"}))
+    monkeypatch.setattr(store, "find_own_relay", lambda _root: MagicMock())
+
+
 class StubRemoteOwner:
     """The owner seam, answered without a peer.
 

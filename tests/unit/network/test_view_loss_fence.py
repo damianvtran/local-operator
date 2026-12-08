@@ -17,8 +17,10 @@ live runtime socket on the owner, the viewer's own relay in front of its client)
 from __future__ import annotations
 
 import json
+import threading
 import time
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -145,9 +147,12 @@ def test_a_grant_change_that_keeps_view_leaves_the_stream_delivering(
         _dial_to(server_b, record, host_a, port_a)
         client = _StreamClient(server_b.root)
         try:
-            assert client.open_stream(
-                server_a.identity.device_id, SESSION, frontend_state=True, events=True
-            )["op"] == "ack"
+            assert (
+                client.open_stream(
+                    server_a.identity.device_id, SESSION, frontend_state=True, events=True
+                )["op"]
+                == "ack"
+            )
             _drain(client)
             _revoke(server_a, record, server_b.identity.device_id, "list")
             served[SESSION].handle.emit_event(NoticeEvent(text=AFTER, kind="info"))
@@ -177,9 +182,12 @@ def test_a_row_edited_behind_the_relays_back_still_stops_the_pump(
         _dial_to(server_b, record, host_a, port_a)
         client = _StreamClient(server_b.root)
         try:
-            assert client.open_stream(
-                server_a.identity.device_id, SESSION, frontend_state=True, events=True
-            )["op"] == "ack"
+            assert (
+                client.open_stream(
+                    server_a.identity.device_id, SESSION, frontend_state=True, events=True
+                )["op"]
+                == "ack"
+            )
             _drain(client)
             served[SESSION].handle.emit_event(NoticeEvent(text=BEFORE, kind="info"))
             assert _saw(_drain(client), BEFORE)
@@ -195,3 +203,110 @@ def test_a_row_edited_behind_the_relays_back_still_stops_the_pump(
             client.close()
     finally:
         _stop_all(served)
+
+
+def test_a_peer_that_never_granted_us_view_still_learns_the_stream_ended(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's teardown notice does not depend on a reciprocal grant.
+
+    Grants are receiver-local: the viewer's own record of the OWNER may hold no
+    ``view`` at all. A ``close`` request would then be refused on the viewer and it
+    would stay attached to a dead pipe; the link-bound ``closed`` notification is not.
+    """
+    from local_operator.network import store
+
+    server_a, server_b, host_a, port_a = peer_pair
+    record, _host, _port = _pair(peer_pair, monkeypatch, role="read")
+    _seed(server_a.root, SESSION)
+    served = _serve(monkeypatch, server_a.root)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(server_b.root))
+    try:
+        _warm(server_a.root, SESSION)
+        _viewer(server_b)
+        _dial_to(server_b, record, host_a, port_a)
+        client = _StreamClient(server_b.root)
+        try:
+            assert (
+                client.open_stream(
+                    server_a.identity.device_id, SESSION, frontend_state=True, events=True
+                )["op"]
+                == "ack"
+            )
+            _drain(client)
+            with store.mutate(record.network_id, server_b.root) as theirs:
+                row = theirs.member(server_a.identity.device_id)
+                assert row is not None
+                row.capabilities = []
+                store.save(theirs, server_b.root)
+
+            _revoke(server_a, record, server_b.identity.device_id, "view")
+
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and server_b._streams:  # noqa: SLF001
+                time.sleep(0.1)
+            leftover = dict(server_b._streams)  # noqa: SLF001
+            assert not leftover, "the viewer relay kept a stream the owner ended"
+        finally:
+            client.close()
+    finally:
+        _stop_all(served)
+
+
+class _Sock:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+
+
+def test_a_fenced_streams_queued_push_is_not_written_but_its_closed_notice_is() -> None:
+    """The writer's last-moment admission: queued data for a fenced stream is dropped."""
+    from local_operator.network.relay import PeerLink
+
+    link = object.__new__(PeerLink)
+    link._closed = threading.Event()  # noqa: SLF001
+    link._fenced_streams = {}  # noqa: SLF001
+    link.codec = cast(Any, SimpleNamespace(seal=lambda frame: json.dumps(frame).encode()))
+    link.sock = _Sock()  # type: ignore[assignment]
+    link.bytes_out = 0
+    link.frames_out = 0
+
+    push = {"op": "net_stream", "action": "push", "stream": "s1", "frame": {"x": 1}}
+    other = {"op": "net_stream", "action": "push", "stream": "s2", "frame": {"x": 2}}
+    closed = {"op": "net_stream", "action": "closed", "stream": "s1", "reason": "view-revoked"}
+    link.fence_stream("s1")
+    for frame in (push, other, closed):
+        link._write(frame)  # noqa: SLF001
+
+    written = [json.loads(chunk) for chunk in link.sock.sent]  # type: ignore[attr-defined]
+    assert written == [other, closed]
+
+
+def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
+    """A link that still carries a rotated device's PREVIOUS id is the same member."""
+    from local_operator.network.relay import RelayServer
+
+    ended: list[str] = []
+    successor = SimpleNamespace(device_id="d_new", previous_ids=["d_old"])
+    record = SimpleNamespace(member=lambda did: successor if did in ("d_new", "d_old") else None)
+    old_link = SimpleNamespace(network_id="n1", device_id="d_old")
+    new_link = SimpleNamespace(network_id="n1", device_id="d_new")
+    other_link = SimpleNamespace(network_id="n1", device_id="d_other")
+    streams = {
+        "a": SimpleNamespace(stream_id="a", dial=object(), link=old_link),
+        "b": SimpleNamespace(stream_id="b", dial=object(), link=new_link),
+        "c": SimpleNamespace(stream_id="c", dial=object(), link=other_link),
+        "v": SimpleNamespace(stream_id="v", dial=None, link=new_link),
+    }
+    stub = SimpleNamespace(
+        store_view=SimpleNamespace(network=lambda _nid: record),
+        _streams=streams,
+        _streams_lock=threading.Lock(),
+        _end_fenced_stream=lambda stream: ended.append(stream.stream_id),
+    )
+
+    count = RelayServer._fence_view_streams(stub, "n1", "d_new")  # type: ignore[arg-type]
+
+    assert sorted(ended) == ["a", "b"] and count == 2

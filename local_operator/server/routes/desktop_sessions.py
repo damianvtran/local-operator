@@ -116,6 +116,8 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     DraftAlreadyMaterialised,
     LegacySubscriberDuringMove,
+    RemoteViewDenied,
+    RemoteViewUnavailable,
     PeerAttachmentFile,
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
@@ -2440,6 +2442,20 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # client that cannot see WHY would have to guess whether to re-probe.
         raise HTTPException(
             404, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        ) from None
+    except RemoteViewDenied as error:
+        # THE OWNING DEVICE REFUSED THIS DEVICE'S READ (a ``member revoke`` of
+        # ``view`` on that device). Data-free by construction -- the bridge has
+        # already discarded what it staged -- and 403 so a client stops instead of
+        # retrying a refusal.
+        raise HTTPException(
+            403, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        ) from None
+    except RemoteViewUnavailable as error:
+        # The owner could not be asked, and a retained read is never served on
+        # "unknown". 503 is the retryable answer: the same grant may well hold.
+        raise HTTPException(
+            503, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
         ) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
