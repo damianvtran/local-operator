@@ -64,6 +64,49 @@ _RESTRAINT_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Guard for volitional post-check closure statements ("I didn't change anything
+# further after that check", "I did not modify anything else") so confirming no
+# extra edits were made does not trigger a wasted follow-up audit round. Only
+# applies to volitional edit verbs — never to inability ("couldn't", "unable to")
+# or completion verbs ("didn't finish", "didn't fix").
+_VOLITIONAL_CLOSURE_MATCH_RE = re.compile(
+    r"^(?:didn't|did\s+not|haven't|have\s+not)\s+(?:change|modify|update|adjust)$",
+    re.IGNORECASE,
+)
+_VOLITIONAL_CLOSURE_SUFFIX_RE = re.compile(
+    r"^\s+(?:anything|nothing)\s+(?:else|further|more)\b",
+    re.IGNORECASE,
+)
+
+# Guards for resolved or removed mentions of "known/remaining/unresolved
+# issue/defect/..." (e.g. 'I replaced the "Known issue" notes', 'The "Known
+# issue" notes are also gone', 'All remaining issues were fixed'). Unquoted or
+# negated admissions ("didn't fix the known issue", "none of the remaining
+# issues were resolved") remain flagged.
+_RESOLVED_ISSUE_PREFIX_RE = re.compile(
+    r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed)\s+"
+    r"(?:(?:all|every|any|the|those|these)\s+){0,2}[\"'`]?$",
+    re.IGNORECASE,
+)
+_RESOLVED_NEGATION_BEFORE_VERB_RE = re.compile(
+    r"\b(?:not|never|didn't|haven't|hasn't|couldn't|can't|cannot|won't|"
+    r"unable\s+to|failed\s+to|still\s+to|yet\s+to|need(?:s|ed)?\s+to|must|should)\s+"
+    r"(?:(?:yet|still|fully|completely|also)\s+)?$",
+    re.IGNORECASE,
+)
+_RESOLVED_ISSUE_SUFFIX_RE = re.compile(
+    r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
+    r"warnings?|items?|headings?|columns?|cells?|banners?|text|strings?))?"
+    r"\s+(?:(?:is|are|was|were)\s+|(?:has|have)\s+been\s+)"
+    r"(?:(?:now|also|all|already|fully|completely)\s+)*"
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed)\b",
+    re.IGNORECASE,
+)
+_RESOLVED_SUFFIX_NEGATED_SUBJECT_RE = re.compile(
+    r"\b(?:none\s+of|neither\s+of|not\s+all(?:\s+of)?)\s+(?:the\s+|those\s+|these\s+)?[\"'`]?$",
+    re.IGNORECASE,
+)
+
 # Broad, domain-agnostic patterns identifying places where an agent's draft
 # completion summary admits an unresolved fixable defect, unpersisted state,
 # partial edit, or skipped verification. Each entry is
@@ -271,7 +314,9 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         False,
         False,
     ),
-    # Explicit caveat or remaining defect callouts.
+    # Explicit caveat or remaining defect callouts (also guarded in
+    # detect_self_reported_caveats against resolved/removed references and
+    # quoted literal label/note names such as '"Known issue" notes').
     (
         re.compile(
             r"\b(?:remaining|unresolved|known)\s+"
@@ -302,21 +347,49 @@ def detect_self_reported_caveats(text: str) -> list[str]:
     """
     if not isinstance(text, str) or not text.strip():
         return []
-    # Normalize curly apostrophes and collapse whitespace so line breaks or
-    # typographic quotes never defeat matching.
-    normalized = _WHITESPACE_RE.sub(" ", text.replace("\u2019", "'").replace("\u2018", "'")).strip()
+    # Normalize curly quotes/apostrophes and collapse whitespace so line breaks
+    # or typographic quotes never defeat matching or quoted-label guards.
+    normalized = _WHITESPACE_RE.sub(
+        " ",
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"'),
+    ).strip()
     matches: list[tuple[int, int, str]] = []
     for pattern, guard_negated, guard_restraint in _CAVEAT_PATTERNS:
         for match in pattern.finditer(normalized):
-            if guard_negated or guard_restraint:
-                prefix = normalized[max(0, match.start() - 48) : match.start()]
-                if guard_negated and _NEGATED_PREFIX_RE.search(prefix) is not None:
-                    continue
-                if guard_restraint and _RESTRAINT_SUBJECT_RE.search(prefix) is not None:
-                    continue
+            prefix = normalized[max(0, match.start() - 48) : match.start()]
+            suffix = normalized[match.end() : min(len(normalized), match.end() + 72)]
+            if guard_negated and _NEGATED_PREFIX_RE.search(prefix) is not None:
+                continue
+            if guard_restraint and _RESTRAINT_SUBJECT_RE.search(prefix) is not None:
+                continue
             phrase = match.group(0).strip().lower()
-            if phrase:
-                matches.append((match.start(), match.end(), phrase))
+            if not phrase:
+                continue
+            # Ignore volitional post-check closure ("didn't change anything further").
+            if (
+                _VOLITIONAL_CLOSURE_MATCH_RE.match(phrase) is not None
+                and _VOLITIONAL_CLOSURE_SUFFIX_RE.match(suffix) is not None
+            ):
+                continue
+            # Ignore resolved/removed issue summaries ('replaced the "Known issue" notes',
+            # '"Known issue" notes are also gone') while preserving negated/live defects.
+            if phrase.startswith(("remaining ", "unresolved ", "known ")):
+                resolved_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(prefix)
+                if (
+                    resolved_prefix is not None
+                    and _RESOLVED_NEGATION_BEFORE_VERB_RE.search(prefix[: resolved_prefix.start()])
+                    is None
+                ):
+                    continue
+                if (
+                    _RESOLVED_ISSUE_SUFFIX_RE.match(suffix) is not None
+                    and _RESOLVED_SUFFIX_NEGATED_SUBJECT_RE.search(prefix) is None
+                ):
+                    continue
+            matches.append((match.start(), match.end(), phrase))
     # Prefer earliest start, then longest span, and drop nested/overlapping
     # sub-matches (e.g. "looks off" inside "still looks off").
     matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
@@ -414,16 +487,17 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Verify persisted deliverables directly: run ONE compound check of actual "
-                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
-                    f"live app/browser state{visual_clause}) against EVERY requirement — skip "
-                    "re-reading items already verified verbatim after your final edit."
+                    "1. Verify persisted deliverables directly: run ONE compact read-only "
+                    "compound check of actual saved outputs (exact requested paths/in-place "
+                    f"updates, formats/values/errors, live app/browser state{visual_clause}) "
+                    "against EVERY requirement — skip re-reading items already verified "
+                    "verbatim after your final edit."
                 ),
                 (
-                    "2. Fix, do not caveat: fix any unmet requirement, partial update, stale "
-                    "graphic/chart/formula/field, visual defect/overlap, unpersisted state, or "
-                    "wrong filename now and re-verify instead of caveating it, then conclude "
-                    "concisely."
+                    "2. If every requirement passes, stop immediately and reply concisely "
+                    "(no extra GUI tours or re-reads). Take further tool calls ONLY to fix "
+                    "a real unmet requirement, stale output, visual defect/overlap, "
+                    "unpersisted state, or wrong filename and re-verify."
                 ),
             ]
         )

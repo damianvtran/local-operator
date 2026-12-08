@@ -383,6 +383,7 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_max_requests: int = Field(default=10, ge=1, le=24)
+    warm_audit_clean_max_requests: int = Field(default=5, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
@@ -499,6 +500,7 @@ class GuestWorkerConfig(BaseModel):
         "subagent_max_requests",
         "warm_audit_rounds",
         "warm_audit_max_requests",
+        "warm_audit_clean_max_requests",
         mode="before",
     )
     @classmethod
@@ -1962,6 +1964,12 @@ async def run_guest_worker(
                 session, "set_subagent_max_requests"
             ):
                 session.set_subagent_max_requests(config.subagent_max_requests)
+            # Single-run autonomous episodes exit after completing the task (and
+            # any short warm-cache completion audit); turn-end EOQ economic
+            # compaction assumes an unbounded multi-turn chat horizon and would
+            # rewrite the warm prefix right before verification.
+            if hasattr(session, "set_economic_compaction_enabled"):
+                session.set_economic_compaction_enabled(False)
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
@@ -2314,9 +2322,19 @@ async def run_guest_worker(
                     tool_calls_before_audit = executed_tool_calls
                     # Reuse parent-turn "verifier-repair" scope so the reserve-handoff
                     # cue directs the parent session to report fixes/verification
-                    # rather than printing a subagent handoff cue.
+                    # rather than printing a subagent handoff cue. Clean-draft audits
+                    # use a tighter request cap so verified tasks cannot wander into
+                    # multi-turn GUI tours while caveat-driven repairs keep full cap.
+                    round_request_cap = (
+                        config.warm_audit_max_requests
+                        if caveat_signals
+                        else min(
+                            config.warm_audit_max_requests,
+                            config.warm_audit_clean_max_requests,
+                        )
+                    )
                     audit_budget = ScopedRequestBudget(
-                        config.warm_audit_max_requests,
+                        round_request_cap,
                         scope="verifier-repair",
                     )
                     audit_uninstall: Callable[[], None] | None = None
@@ -2696,6 +2714,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Runs an in-session warm-cache completion audit when verifier_rounds == 0."
         ),
     )
+    parser.add_argument(
+        "--warm-audit-clean-max-requests",
+        type=int,
+        default=None,
+        help=(
+            "Override config.warm_audit_clean_max_requests (1..24; default 5). "
+            "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
+            "config.warm_audit_max_requests."
+        ),
+    )
     return parser
 
 
@@ -2824,8 +2852,17 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         )
     if args.warm_audit_rounds is not None:
         updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
+    if args.warm_audit_clean_max_requests is not None:
+        updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
     if updates:
-        config = config.model_copy(update=updates)
+        try:
+            config = GuestWorkerConfig.model_validate({**config.model_dump(), **updates})
+        except Exception as error:  # noqa: BLE001 — clean CLI error exit
+            print(
+                f"guest_worker: invalid config: {type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
+            return 2, False
     outcome, signal_exit_code, had_wedged_tasks = _run_cli_with_bounded_loop_shutdown(config)
     if signal_exit_code is not None:
         return signal_exit_code, had_wedged_tasks

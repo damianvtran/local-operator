@@ -639,3 +639,43 @@ async def test_tariff_crossing_declines_before_paying_for_summary(tmp_path, monk
     declines = custom_rows(tmp_path / "crossing", COMPACTION_ECONOMIC_DECLINED_TYPE)
     assert declines[-1]["why"] == "recheck:tariff_change"
     await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_economic_compaction_skipped_when_disabled_or_scoped_budget_active(
+    tmp_path, monkeypatch
+):
+    from local_operator.harness.request_admission import ScopedRequestBudget
+
+    # 1. Explicit opt-out via set_economic_compaction_enabled(False) suppresses
+    # turn-end EOQ compaction for single-run autonomous sessions.
+    dir_disabled = tmp_path / "disabled"
+    provider_disabled = Provider()
+    session_disabled = make(dir_disabled, provider_disabled, monkeypatch)
+    with pytest.raises(ValueError, match="must be a bool"):
+        session_disabled.set_economic_compaction_enabled(1)  # type: ignore[arg-type]
+    session_disabled.set_economic_compaction_enabled(False)
+    await grow(session_disabled, 5 * GROWTH)
+    assert not markers(dir_disabled)
+    assert provider_disabled.summaries == 0
+    await session_disabled.dispose()
+
+    # 2. Any active ScopedRequestBudget (e.g. bounded repair/audit turn) also
+    # suppresses turn-end EOQ compaction while installed, and restoring it
+    # re-enables economic compaction for subsequent unbounded turns.
+    dir_scoped = tmp_path / "scoped"
+    provider_scoped = Provider()
+    session_scoped = make(dir_scoped, provider_scoped, monkeypatch)
+    budget = ScopedRequestBudget(100, scope="verifier-repair")
+    uninstall = session_scoped.install_scoped_request_budget(budget)
+    try:
+        await grow(session_scoped, 5 * GROWTH)
+        assert not markers(dir_scoped)
+        assert provider_scoped.summaries == 0
+    finally:
+        uninstall()
+    # Once the scoped budget is removed, normal economic compaction resumes.
+    await session_scoped._prompt_messages([wake("unbounded turn after scoped budget")])
+    found = [m for m in markers(dir_scoped) if m.payload.get("trigger") == "economic"]
+    assert found
+    await session_scoped.dispose()

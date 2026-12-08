@@ -5062,6 +5062,11 @@ class Session:
         # Local mirror of active scoped budgets for reduced test doubles whose
         # stream_fn does not expose ``_scoped_request_budgets``.
         self._scoped_request_budgets: list[Any] = []
+        # Discretionary turn-end EOQ economic compaction assumes an unbounded
+        # multi-turn chat horizon; single-run autonomous sessions opt out via
+        # ``set_economic_compaction_enabled(False)`` while keeping hard safety
+        # compaction (threshold_tokens, wire_bytes, stale frames) active.
+        self._economic_compaction_enabled: bool = True
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -19162,6 +19167,24 @@ class Session:
         if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
             raise ValueError("subagent_max_requests must be a positive integer or None")
         self._subagent_max_requests = max_requests
+
+    def set_economic_compaction_enabled(self, enabled: bool) -> None:
+        """Enable or disable discretionary turn-end EOQ economic compaction.
+
+        Interactive multi-turn sessions default to ``True``. Ephemeral
+        single-run autonomous workers disable it so turn-end speculative EOQ
+        rewrites never invalidate a warm prompt cache right before exit or a
+        short warm-cache verification pass; hard size/wire/frame safety
+        compaction stays untouched.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("economic_compaction_enabled must be a bool")
+        self._economic_compaction_enabled = enabled
+
+    def _has_active_scoped_request_budget(self) -> bool:
+        """Whether this session currently has any active bounded request budget."""
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        return bool(stream_budgets or self._scoped_request_budgets)
 
     def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
         """Install an opt-in scoped request budget on this session's stream.
@@ -34606,7 +34629,9 @@ class Session:
             settings = self._compaction_settings or compaction_api.CompactionSettings()
             if (
                 not settings.enabled
+                or not self._economic_compaction_enabled
                 or self._parent_session_id
+                or self._has_active_scoped_request_budget()
                 or self._transcript is None
                 or self._compaction_pass_in_flight
                 or self._pending_compaction is not None
