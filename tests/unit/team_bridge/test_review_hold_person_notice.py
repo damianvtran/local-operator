@@ -246,6 +246,7 @@ def test_person_notice_survives_work_scope_rescreen_and_settles_only_canonical(
     [first] = notifications.find_by_key(canonical)
     notifications.apply("read", ids=[(first["id"], first["revision"])])
     original = notifications.get(first["id"])
+    assert original is not None
     assert original["read"] and notifications.undelivered() == []
 
     _publish_revision(store, owner, policy)
@@ -270,11 +271,16 @@ def test_person_notice_survives_work_scope_rescreen_and_settles_only_canonical(
     assert store.owner_release(owner, message_id)["word"] == "discard"
     assert run()["action"] == "rejected" and wakes == []
     settled = notifications.get(first["id"])
+    assert settled is not None
     assert (len(redriven), settled["dismissed_via"]) == (1, hr.HOLD_RESOLVED_VIA)
     assert redriven == [original] and pending == []
     assert settled["revision"] == first["revision"]
-    assert not notifications.get(legacy.item_id)["dismissed"]
-    assert not notifications.get(other.item_id)["dismissed"]
+    legacy_item = notifications.get(legacy.item_id)
+    assert legacy_item is not None
+    assert not legacy_item["dismissed"]
+    other_item = notifications.get(other.item_id)
+    assert other_item is not None
+    assert not other_item["dismissed"]
     assert store.standing_work_scope_notices(owner) == 0
 
 
