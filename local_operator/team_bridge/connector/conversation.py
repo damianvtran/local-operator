@@ -74,16 +74,22 @@ from ..attachments import (
     withheld_marker,
 )
 from ..client import (
+    SCREENING_TEMPLATE_FILES_V8_SHA256,
+    SCREENING_TEMPLATE_IMAGES_V8_SHA256,
     SCREENING_TEMPLATE_V3_SHA256,
     SCREENING_TEMPLATE_V4_SHA256,
     SCREENING_TEMPLATE_V5_PIN,
     SCREENING_TEMPLATE_V6_PIN,
     SCREENING_TEMPLATE_V7_PIN,
+    SCREENING_TEMPLATE_V8_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
+    SCREENING_VERSION_V8,
     BridgeRefusal,
     agent_file_reads_capability,
+    screening_template_files_v8_usable,
+    screening_template_images_v8_usable,
     screening_template_v4_usable,
 )
 from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
@@ -2783,16 +2789,17 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5 must say so,
-    because the hub validates a named template's vocabulary on a text-only admit
-    and accepts the v5 hash beside the older text templates (agent-server
-    ``admitAttachmentGrant``; it does not record it, code review round 2, N1).
-    Only the pinned v5 hash qualifies; any other rendered value (a cache hit
-    renders nothing) keeps the omitted shape.
+    slot's template. A screen that actually rendered bridge-screen-v5/v6/v7/v8
+    must say so, because the hub validates a named template's vocabulary on a
+    text-only admit and accepts its pinned hash beside the older text templates
+    (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
+    any other rendered value keeps the omitted shape.
     """
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V8 and rendered == SCREENING_TEMPLATE_V8_PIN:
+        return SCREENING_TEMPLATE_V8_PIN
     if rendered_version == SCREENING_VERSION_V7 and rendered == SCREENING_TEMPLATE_V7_PIN:
         return SCREENING_TEMPLATE_V7_PIN
     # v6 is v5's successor in the hub's ``screening_addressed`` slot (holds triage
@@ -2808,6 +2815,64 @@ def _owner_released(receipt: Any) -> bool:
     from ..hold_release import OWNER_RELEASE_SHA256
 
     return getattr(receipt, "template_sha256", None) == OWNER_RELEASE_SHA256
+
+
+def _owner_principal(receipt: Any) -> bool:
+    from ..store import OWNER_PRINCIPAL_SHA256
+
+    return getattr(receipt, "template_sha256", None) == OWNER_PRINCIPAL_SHA256
+
+
+def _file_grant_template(result: Any, receipt: Any) -> str | None:
+    """Validated ``template_sha256`` for a file grant, or ``None`` if unbound (S-11)."""
+
+    valid = frozenset(
+        (
+            *(
+                (SCREENING_TEMPLATE_FILES_V8_SHA256,)
+                if screening_template_files_v8_usable()
+                else ()
+            ),
+            *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
+        )
+    )
+    rendered = getattr(result, "rendered_template_sha256", None)
+    if rendered in valid:
+        return str(rendered)
+    # Only the owner-principal fast-path (``_admit_owner_principal``) renders no
+    # model prompt; keep the legacy v4 fallback strictly on that path.
+    if _owner_principal(receipt) and SCREENING_TEMPLATE_V4_SHA256 in valid:
+        return SCREENING_TEMPLATE_V4_SHA256
+    return None
+
+
+def _image_grant_template(result: Any, receipt: Any) -> str | None:
+    """Validated ``template_sha256`` for an image grant, or ``None`` if unbound (S-11)."""
+
+    valid = frozenset(
+        (
+            *(
+                (SCREENING_TEMPLATE_FILES_V8_SHA256,)
+                if screening_template_files_v8_usable()
+                else ()
+            ),
+            *(
+                (SCREENING_TEMPLATE_IMAGES_V8_SHA256,)
+                if screening_template_images_v8_usable()
+                else ()
+            ),
+            *((SCREENING_TEMPLATE_V4_SHA256,) if screening_template_v4_usable() else ()),
+            SCREENING_TEMPLATE_V3_SHA256,
+        )
+    )
+    rendered = getattr(result, "rendered_template_sha256", None)
+    if rendered in valid:
+        return str(rendered)
+    # Only the owner-principal fast-path (``_admit_owner_principal``) renders no
+    # model prompt; keep the legacy v3 fallback strictly on that path.
+    if _owner_principal(receipt):
+        return SCREENING_TEMPLATE_V3_SHA256
+    return None
 
 
 async def _notify_work_scope_hold(
@@ -3634,11 +3699,16 @@ async def handle_conversation_available(
                 **_observed(receipt),
             )
 
-        admit_template = (
-            SCREENING_TEMPLATE_V4_SHA256
-            if admitted_files_hash is not None
-            else SCREENING_TEMPLATE_V3_SHA256 if admitted_hash else _text_admit_template(result)
-        )
+        if admitted_files_hash is not None:
+            admit_template = _file_grant_template(result, receipt)
+            if admit_template is None:
+                return await held("files_unbound")
+        elif admitted_hash is not None:
+            admit_template = _image_grant_template(result, receipt)
+            if admit_template is None:
+                return await held("attachments_unbound")
+        else:
+            admit_template = _text_admit_template(result)
         failure_phase = "hub_admission"
         try:
             await _admit(files_hash=admitted_files_hash, template=admit_template)
@@ -3650,12 +3720,19 @@ async def handle_conversation_available(
             # endpoint screened — must not cost the member the MESSAGE. The text was
             # screened and allowed on its own evidence, so admit ONCE more carrying only
             # what that hub already understands: the image grant if this screen produced
-            # one, nothing otherwise. Bounded on purpose (one retry, a closed status set)
-            # and never a loop: a 409 also means a verdict may already exist, so a second
-            # refusal is the hub's real answer and the caller's hold stands.
+            # one (under a validated image-grant hash), nothing otherwise. Bounded on
+            # purpose (one retry, a closed status set) and never a loop: a 409 also means
+            # a verdict may already exist, so a second refusal is the hub's real answer
+            # and the caller's hold stands.
+            if admitted_hash:
+                retry_template = _image_grant_template(result, receipt)
+                if retry_template is None:
+                    return await held("attachments_unbound")
+            else:
+                retry_template = None
             await _admit(
                 files_hash=None,
-                template=SCREENING_TEMPLATE_V4_SHA256 if admitted_hash else None,
+                template=retry_template,
             )
             # This endpoint got the body without a file grant. Do not infer
             # that screening refused it or expose the hub error on the card.
