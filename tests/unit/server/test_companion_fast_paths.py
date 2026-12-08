@@ -391,6 +391,7 @@ async def test_notifications_count_opens_sqlite_once_and_creates_nothing_when_ab
     assert empty.status_code == 200
     assert empty.json()["result"] == {
         "unread_count": 0,
+        "low_unread_count": 0,
         "waiting_count": 0,
         "waiting_unread_count": 0,
         "high_water": 0,

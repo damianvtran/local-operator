@@ -392,7 +392,14 @@ def empty_text(snapshot: model.Snapshot, filters: model.Filters) -> Text:
     if snapshot.error:
         text.append(" " + _t(_k.error_load(error=snapshot.error)), style=ink("warning"))
         return text
-    filtered = filters.kind != "all" or filters.priority != "any" or bool(filters.session_id)
+    # ``normal_up`` is the default priority view (hiding badge-silent ``low``),
+    # and ``any`` widens beyond it; only narrowing further (``high``, kind, or
+    # session) counts as an active filter for the empty state.
+    filtered = (
+        filters.kind != "all"
+        or filters.priority not in ("normal_up", "any")
+        or bool(filters.session_id)
+    )
     if filtered:
         text.append(" " + _t(_k.empty_filtered_title()), style=ink("fg", bold=True))
         return text

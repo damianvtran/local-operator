@@ -13656,6 +13656,7 @@ class Session:
         entry_id: str = "",
         custom_type: str | None = None,
         bridge_meta: dict[str, Any] | None = None,
+        sender_notified_titles: Sequence[str] = (),
     ) -> CustomMessage:
         """Build the transcript entry for one inbound cross-session message.
 
@@ -13816,6 +13817,7 @@ class Session:
             # (``server._stamp_peer_sender``) — never taken from the frame.
             device = str(sender.get("mesh_device_name") or sender.get("mesh_device_id"))
             from_session = str(sender.get("session_id") or "")
+            provenance = Session._format_sender_notified_line(sender_notified_titles)
             wrapped = (
                 f"<peer-session-message "
                 f"from_session={from_session!r} "
@@ -13823,6 +13825,7 @@ class Session:
                 f"conversation={conversation!r} "
                 f"model={model_label!r}>\n"
                 f"{text}\n"
+                f"{provenance}"
                 "</peer-session-message>\n"
                 # The exact reply call, because the local reply habit (target= /
                 # pid=) cannot reach another device.
@@ -13833,12 +13836,14 @@ class Session:
                 )
             )
         else:
+            provenance = Session._format_sender_notified_line(sender_notified_titles)
             wrapped = (
                 f"<peer-session-message "
                 f"from_pid={pid!r} "
                 f"conversation={conversation!r} "
                 f"model={model_label!r}>\n"
                 f"{text}\n"
+                f"{provenance}"
                 "</peer-session-message>"
             )
         peer_fields: dict[str, Any] = {}
@@ -14575,6 +14580,74 @@ class Session:
             if incoming is not None:
                 self._peer_inflight_ids.discard(incoming)
 
+    #: Lookback window for the same-account peer-message ``sender_notified``
+    #: provenance hint (30 minutes).
+    _SENDER_NOTIFIED_WINDOW_MS = 30 * 60 * 1000
+    #: Case-insensitive closing-tag pattern matching any ``</peer-session-message>``
+    #: lookalike (uppercase, whitespace, trailing attributes) inside a title.
+    _PEER_MESSAGE_CLOSE_TAG_RE = re.compile(r"<\s*/\s*peer-session-message\b[^>]*>", re.IGNORECASE)
+
+    @staticmethod
+    def _format_sender_notified_line(titles: Sequence[str]) -> str:
+        """One provenance line inside ``<peer-session-message>``, or ``""``."""
+        cleaned: list[str] = []
+        for raw in titles:
+            flat = " ".join(str(raw or "").split())
+            if not flat:
+                continue
+            # Neutralize closing-tag lookalikes (any case or spacing) without
+            # mangling normal titles (matches ``neutralize_bridge_tag``).
+            safe = Session._PEER_MESSAGE_CLOSE_TAG_RE.sub(
+                lambda match: match.group(0).replace("<", "&lt;"), flat
+            )
+            cleaned.append(f'"{safe}"')
+        if not cleaned:
+            return ""
+        return (
+            f"(Sender session already notified the operator recently: {', '.join(cleaned)}. "
+            "Do not re-notify the same update.)\n"
+        )
+
+    async def _recent_sender_notifications(self, sender_session_id: str) -> list[str]:
+        """Best-effort off-loop read of recent undismissed items from ``sender_session_id``.
+
+        Strictly called for same-account ``PEER_MESSAGE_MESSAGE_TYPE`` (never
+        external ``TEAM_BRIDGE_MESSAGE_TYPE``). Skips cleanly when
+        ``notifications.db`` does not exist and swallows contention/SQLite/OS
+        errors so peer message delivery never stalls or fails.
+        """
+        config_dir = getattr(self, "_config_dir", None)
+        if not config_dir or not sender_session_id:
+            return []
+
+        def _query() -> list[str]:
+            import sqlite3
+
+            from local_operator.notifications.store import (
+                NotificationStore,
+                NotificationStoreBusy,
+                now_ms,
+                store_path,
+            )
+
+            if not store_path(config_dir).is_file():
+                return []
+            try:
+                return NotificationStore(config_dir).recent_session_titles(
+                    sender_session_id,
+                    since_ms=now_ms() - self._SENDER_NOTIFIED_WINDOW_MS,
+                    limit=3,
+                )
+            except (NotificationStoreBusy, sqlite3.Error, OSError):
+                logger.debug(
+                    "peer_message: skipping sender_notified provenance lookup for %s",
+                    sender_session_id,
+                    exc_info=True,
+                )
+                return []
+
+        return await asyncio.to_thread(_query)
+
     async def _deliver_peer_message(
         self,
         text: str,
@@ -14610,8 +14683,21 @@ class Session:
         from local_operator.mobile.peer_send import resolve_sender_identity
 
         sender = resolve_sender_identity(sender)
+        chosen = custom_type or PEER_MESSAGE_MESSAGE_TYPE
+        sender_notified_titles: list[str] = []
+        if chosen == PEER_MESSAGE_MESSAGE_TYPE:
+            # Strictly same-account peer messages — NEVER external Team Bridge
+            # messages (which have no local sender session in our inbox store).
+            sender_session_id = str(sender.get("session_id") or "").strip()
+            if sender_session_id:
+                sender_notified_titles = await self._recent_sender_notifications(sender_session_id)
         message = self._peer_custom_message(
-            text, sender, entry_id=incoming or "", custom_type=custom_type, bridge_meta=bridge_meta
+            text,
+            sender,
+            entry_id=incoming or "",
+            custom_type=custom_type,
+            bridge_meta=bridge_meta,
+            sender_notified_titles=sender_notified_titles,
         )
 
         def receipt(detail: str, *, queued: bool = False) -> PeerReceiveDetail:
@@ -23139,9 +23225,13 @@ class Session:
     async def _notify_authorized_item(self, **kwargs: Any) -> str:
         # Tool contexts can outlive an operator revocation. Recheck the same
         # authority at invocation, not just when constructing the inventory.
+        # Agent tool calls always enforce the tighter per-session unread/hourly
+        # budget; system writers (gates, repair, VPN, parks, holds) bypass this
+        # wrapper and keep ``agent_budget=False``.
         door = self._notify_inbox_callable()
         if door is None or self._session_was_agent_spawned():
             return "Notification authority is unavailable; report to your delegating agent."
+        kwargs.setdefault("agent_budget", True)
         return await door(**kwargs)
 
     def _session_was_agent_spawned(self) -> bool:
@@ -23240,6 +23330,7 @@ class Session:
         links: list[dict[str, str]],
         anchor_id: str,
         raise_banner: bool = True,
+        agent_budget: bool = False,
     ) -> str:
         """Persist unread; presence never proves a newly written callout was seen.
 
@@ -23281,6 +23372,7 @@ class Session:
             anchor_id=anchor_id,
             session_title=self.conversation_name,
             agent_id=self._agent_id or "",
+            agent_budget=agent_budget,
         )
         self._run_notified = True
         forwarded = ""
@@ -23312,7 +23404,13 @@ class Session:
         # Nothing may await after this call before the return (see above).
         if raise_banner and outcome.priority == "high":
             await self._route_item_banner(root, store, outcome, title=title, body=body)
-        return _notify_sentence(outcome) + forwarded
+        unread_hint = (
+            f" ({outcome.session_unread_count} unread items open in this session; "
+            "reuse an existing key for updates on the same topic.)"
+            if agent_budget and outcome.session_unread_count >= 2
+            else ""
+        )
+        return _notify_sentence(outcome) + forwarded + unread_hint
 
     def _notification_owner(self) -> "Session | None":
         """The session whose inbox an item raised for THIS one belongs in.

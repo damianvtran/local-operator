@@ -176,6 +176,11 @@ WAKE_TIME_FORMS = (
 #: silently stop agreeing and model-facing markup reaches a person.
 WAKE_SCRATCH_CLAUSE = "Your own files (logs, snapshots) belong in scratchpad://."
 
+#: Engine-armed cadence wake id prefixes. Even when a one-shot cadence wake
+#: carries ``notify=True`` (e.g. an extra proactive check-in), it is NOT a
+#: user-requested reminder and stays on the actionable-only posture cue.
+_CADENCE_WAKE_PREFIXES: tuple[str, ...] = ("aida-", "librarian-")
+
 _DURATION_UNITS_MS = {
     "s": 1_000,
     "m": 60_000,
@@ -863,8 +868,9 @@ def format_wake_delivery_text(due: DueWake) -> str:
         bits.append(f"{due.occurrence}/{due.planned_total}")
     else:
         bits.append(str(due.occurrence))
-    if schedule.every_ms is not None:
-        bits.append(f"every {format_duration(schedule.every_ms)}")
+    every_ms = getattr(schedule, "every_ms", None)
+    if every_ms is not None:
+        bits.append(f"every {format_duration(every_ms)}")
     meta = ", ".join(bits)
 
     if due.final:
@@ -874,10 +880,33 @@ def format_wake_delivery_text(due: DueWake) -> str:
             f"(alarm) Scheduled wake {schedule.id} ({meta}) — "
             f'cancel with wake({{op:"cancel",id:"{schedule.id}"}}) once its goal is met.'
         )
+    # Hidden internal wakes (e.g. ``aida-greeting``, ``patience``, ``ask_timeout``,
+    # ``cache_keepalive``) are not user-facing alarm deliveries and should not
+    # carry an inbox ``notify`` / ``no_reply`` posture clause.
+    if getattr(schedule, "hidden", False):
+        return f"{envelope} {WAKE_SCRATCH_CLAUSE}\n\n{schedule.message}"
+    # Runtime posture cue (0 base prompt token cost) placed AFTER
+    # ``WAKE_SCRATCH_CLAUSE`` on the envelope line so ``wake_receipt_headline``'s
+    # split on ``WAKE_SCRATCH_CLAUSE`` strips both model-facing clauses together,
+    # leaving the user's message verbatim below the blank line.
+    if (
+        every_ms is None
+        and getattr(schedule, "notify", False)
+        and not str(schedule.id).startswith(_CADENCE_WAKE_PREFIXES)
+    ):
+        posture = (
+            f'Requested alert/reminder: call notify(key="wake:{schedule.id}") '
+            "if the operator should see this on return, or no_reply() if nothing needs attention."
+        )
+    else:
+        posture = (
+            "If nothing requires operator action, call no_reply() and do not notify; "
+            f'otherwise call notify(key="wake:{schedule.id}").'
+        )
     # Inside the ENVELOPE rather than the message: the message is the user's own
     # words and is rendered verbatim, while the envelope is the model-facing part
     # the human surfaces already strip.
-    return f"{envelope} {WAKE_SCRATCH_CLAUSE}\n\n{schedule.message}"
+    return f"{envelope} {WAKE_SCRATCH_CLAUSE} {posture}\n\n{schedule.message}"
 
 
 # ---------------------------------------------------------------------------

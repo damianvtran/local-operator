@@ -102,11 +102,28 @@ def test_whole_filtered_result_exclusions_and_undo_beyond_pages(client, tmp_path
         (item_row := store.get(item)) is not None and not item_row["dismissed"]
         for item in unrelated
     )
-    assert store.counts()[0] == 4
+    # ``unrelated`` rows are ``priority="low"`` (badge-silent): they stay
+    # counted in ``low_unread_count`` while ``unread_count`` counts only the 1
+    # excluded ``normal`` row (and 625 after undo).
+    assert store.counts()[0] == 1
+    assert store.counts_with_low()[:2] == (1, 3)
     undo = patch(client, op="undo", operation_token=result["operation_token"])
     assert undo["changed_count"] == 624
     assert undo["unread_delta"] == 624
-    assert store.counts()[0] == 628
+    assert store.counts()[0] == 625
+    assert store.counts_with_low()[:2] == (625, 3)
+
+    # Dismissing/undoing low-priority rows changes them with 0 badge unread_delta.
+    low_sel = preview(client, kind="updates", state="all", session_id=OTHER)
+    low_res = patch(client, op="dismiss", selection_token=low_sel["token"])
+    assert low_res["changed_count"] == 3
+    assert low_res["unread_delta"] == 0
+    assert low_res["unread_count"] == 625
+    assert low_res["low_unread_count"] == 0
+    low_undo = patch(client, op="undo", operation_token=low_res["operation_token"])
+    assert low_undo["changed_count"] == 3
+    assert low_undo["unread_delta"] == 0
+    assert low_undo["low_unread_count"] == 3
 
 
 @pytest.mark.parametrize(

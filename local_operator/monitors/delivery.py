@@ -25,6 +25,14 @@ from datetime import datetime
 #: the tool's name (case-insensitive) or it does not.
 SOURCE_NOTE_TEMPLATE = " (via {tool})"
 
+#: Model-facing posture-cue prefixes emitted by :func:`format_monitor_delivery_text`
+#: so the human-surface headline stripper (``harness.rows.monitor_receipt_headline``)
+#: drops the same lines this formatter writes instead of maintaining a second copy.
+MONITOR_POSTURE_LINE_PREFIXES: tuple[str, ...] = (
+    "quiet monitor (notify: false):",
+    "notifying monitor:",
+)
+
 CLOCK_FORMAT = "%H:%M"
 
 #: The lifecycle notice's whole-text budget. A notice is a PUSH into the
@@ -83,6 +91,21 @@ def format_monitor_delivery_text(delivery: MonitorDelivery) -> str:
     if not delivery.final:
         lines.append(
             f'Cancel with monitor({{op:"cancel",id:"{delivery.monitor_id}"}}) once its goal is met.'
+        )
+    # Runtime posture cue (0 base prompt token cost): tell the turn explicitly
+    # whether this monitor was armed quiet or notifying so routine deltas stay
+    # out of the Notifications inbox and actionable ones reuse one stable key.
+    if delivery.notify:
+        lines.append(
+            "Notifying monitor: call no_reply() if no action is needed; "
+            f'call notify(key="monitor:{delivery.monitor_id}") only if the operator '
+            "must act or see this delta."
+        )
+    else:
+        lines.append(
+            "Quiet monitor (notify: false): handle in chat or call no_reply(); "
+            f'call notify(key="monitor:{delivery.monitor_id}") only on failures or '
+            "operator-actionable issues."
         )
     lines.append("")
     lines.append("Diff vs the previous check:")

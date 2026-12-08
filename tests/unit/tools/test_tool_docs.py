@@ -821,7 +821,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # this surface on every request. Measured by this test's print, never pasted.
     # RE-MEASURED (wave 2): 260 -> 268. "metrics as a markdown table in body"
     # moved from the stripped params docstring into the description.
-    "notify": 268,
+    # RE-MEASURED (PR #4967 actionable policy): 268 -> 251 (-17 tokens). Tightened
+    # ``_NOTIFY_DESCRIPTION`` and ``NotifyParams.{key,priority}`` to the actionable
+    # inbox contract and badge-silent ``low`` semantics.
+    "notify": 251,
     "patience": 330,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
