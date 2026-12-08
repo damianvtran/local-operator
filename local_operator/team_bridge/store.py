@@ -3941,7 +3941,9 @@ class Store:
             # already visible as a Deliver/Discard item in a desktop holds list,
             # but no such list ships (the owner-audit view has no holds tab), and
             # a review hold gets no per-message notice either
-            # (``hold_release`` notices only the work-scope class). Excluded
+            # (``hold_release`` then noticed only the work-scope class; a
+            # person's review hold now gets one, an agent's stays badge-only,
+            # and the count here is the net under both). Excluded
             # here, nine review holds sat for up to 18 days invisible to every
             # alert. The re-banner concern that drove the exclusion is bounded by
             # this rollup's own contract: it moves only when the COUNT of holds
@@ -11874,10 +11876,12 @@ class Store:
 
         It touches ONLY ``notified_at IS NULL`` rows, which is what keeps
         ``hold_release.retire_review_notices``' invariant true (a review row with
-        a recorded notice and ``human`` is always a new-class notice). It raises
-        no per-message notice: backfilling notices for old holds would recreate
-        the 2026-11-10 burst, so these holds enter the keyed 60-minute alert
-        instead. Best effort and idempotent; returns the rows stamped.
+        a recorded notice and ``human`` is always a new-class notice). The
+        backfill itself raises no per-message notice: backfilling notices for
+        old holds would recreate the 2026-11-10 burst, so these holds enter the
+        keyed 60-minute alert. A later retry/re-screen pass may still raise one
+        for a stamped hold, under the shared ``STANDING_NOTICE_CAP``. Best effort
+        and idempotent; returns the rows stamped.
         """
 
         from local_operator.team_bridge.hold_release import PERSON_NOTICE_HOLD_CODES

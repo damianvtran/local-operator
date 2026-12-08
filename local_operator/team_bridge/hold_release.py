@@ -1291,10 +1291,9 @@ def retire_review_notices(store: Any, owner: Any, *, config_dir: Path) -> dict[s
 def dismiss_stale_person_notices(store: Any, owner: Any, *, config_dir: Path) -> int:
     """Dismiss a person-class notice whose hold no longer exists; return the count.
 
-    A notice can outlive its hold: ``drop_undecided_review_decision`` replaces a
-    decision row (taking its ``notified_at`` with it), and a re-screen after an
-    epoch bump can DELIVER instead. Deliver/Discard clear their own notice
-    through :func:`clear_notice`; this is the net under the rest. The decision
+    A notice can outlive its hold: a re-screen after an epoch bump can DELIVER
+    instead. Deliver/Discard clear their own notice through :func:`clear_notice`;
+    this is the net under the rest. The decision
     row is stamped cleared FIRST: ``mark_work_scope_cleared`` refuses a fenced
     owner, and a fenced owner reads no holds, which must never be mistaken for
     "every hold is gone". DISMISS, never delete (the inbox keeps the row).
