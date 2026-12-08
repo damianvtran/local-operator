@@ -450,6 +450,7 @@ async def run_case(case, tmp_path, monkeypatch):
     expected_quiet = case in {
         "direct",
         "wrapped",
+        "wake-required",
         "wake-quiet",
         "batch-quiet-final",
         "parallel-two-effects",
@@ -761,7 +762,15 @@ async def run_case(case, tmp_path, monkeypatch):
             assert (
                 reopened_attention.get("unseen") is False
             ), "quiet restart created an unseen notification"
-        if case.startswith("user-") or case == "wake-required":
+        if case == "wake-required":
+            # Deliberate no_reply() succeeds silently on notify=True wakes:
+            # notify=False on the end event, 0 attention.db rows, 0 inbox rows.
+            from local_operator.notifications.store import NotificationStore
+
+            assert ends[0].notify is False
+            assert snapshot.get("completion_token") is None
+            assert NotificationStore(session._config_dir).list_items()[0] == []
+        if case.startswith("user-"):
             results = [e for e in events if isinstance(e, ToolExecutionEndEvent)]
             assert any(e.is_error for e in results), "real Session door did not refuse"
     finally:
