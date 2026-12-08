@@ -26,16 +26,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE
+from local_operator.harness.message_types import (
+    ASK_RELAY_MESSAGE_TYPE,
+    ASK_RESPONSE_MESSAGE_TYPE,
+    ASK_TIMEOUT_MESSAGE_TYPE,
+    HUB_MESSAGE_TYPE,
+    PEER_FAMILY_INPUT_TYPES,
+    PEER_MESSAGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_MESSAGE_TYPE,
+)
 from local_operator.harness.types import (
     AgentMessage,
     AttachmentContent,
     AudioContent,
+    CustomMessage,
     DocumentContent,
     ImageContent,
     Message,
     TextContent,
     ToolCall,
 )
+from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
 from local_operator.projects import Project, reported_age
 
 #: Kill switch read at import time (and live-checked by :func:`sync_check_enabled`).
@@ -80,6 +93,47 @@ _COMPACT_TOOL_ARG_ALLOWLIST = (
     "path",
     "items",
     "i",
+)
+
+#: Path-like tool argument keys inspected to redact sensitive-file tool results
+#: from ``<recent-turn-context>`` (e.g. ``read(path=".env")``).
+_PATH_LIKE_TOOL_ARG_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file_path",
+        "filepath",
+        "file",
+        "filename",
+        "source",
+        "src",
+        "destination",
+        "dst",
+        "target",
+        "deliver",
+    }
+)
+
+#: Turn-initiating ``CustomMessage`` types rendered as ``[user]`` boundaries in
+#: ``<recent-turn-context>``. Deliberately excludes continuation reminders
+#: (``todo_reminder`` / ``project_reminder``), ``session_state`` deltas, and
+#: bookkeeping/incident notices so trailing harness rows never cut off the
+#: real operator/peer/wake ask.
+_COMPACT_TURN_CUSTOM_TYPES: frozenset[str] = (
+    frozenset(
+        {
+            PEER_MESSAGE_MESSAGE_TYPE,
+            HUB_MESSAGE_TYPE,
+            TEAM_BRIDGE_MESSAGE_TYPE,
+            WAKE_PROMPT_MESSAGE_TYPE,
+            MONITOR_PROMPT_MESSAGE_TYPE,
+            JOB_RESULT_MESSAGE_TYPE,
+            ASK_RESPONSE_MESSAGE_TYPE,
+            ASK_TIMEOUT_MESSAGE_TYPE,
+            ASK_RELAY_MESSAGE_TYPE,
+        }
+    )
+    | PEER_FAMILY_INPUT_TYPES
 )
 
 #: Prompt and verdict bounds so the fork stays compact and bounded.
@@ -241,7 +295,10 @@ def is_work_signal_tool(tool_name: str, args: Mapping[str, Any]) -> bool:
 
 def is_sensitive_artifact_path(path: str | Path) -> bool:
     """Return True when ``path`` looks like a secret/credential file."""
-    candidate = Path(path)
+    raw = str(path).strip()
+    if not raw:
+        return True
+    candidate = Path(raw)
     name = candidate.name.lower()
     suffix = candidate.suffix.lower()
     if not name:
@@ -332,9 +389,74 @@ def _clip(text: str, limit: int) -> str:
     return collapsed[: limit - 1].rstrip() + "…"
 
 
-def _is_harness_reminder_message(message: Message) -> bool:
-    """Return True when ``message`` is a rendered continuation ``<system-reminder>``."""
-    return message.role == "user" and message.text.lstrip().startswith("<system-reminder>")
+def _is_non_turn_user_message(message: Message) -> bool:
+    """Return True when a user-role message is a harness reminder or state delta."""
+    if message.role != "user":
+        return False
+    stripped = message.text.lstrip()
+    return stripped.startswith("<system-reminder>") or stripped.startswith("[session-state]")
+
+
+def _tool_call_targets_sensitive_path(call: ToolCall) -> bool:
+    """Return True when any path-like argument on ``call`` names a sensitive file."""
+    args = call.arguments if isinstance(call.arguments, Mapping) else {}
+    for key, val in args.items():
+        if str(key).strip().lower() not in _PATH_LIKE_TOOL_ARG_KEYS:
+            continue
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and is_sensitive_artifact_path(cleaned):
+                return True
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and is_sensitive_artifact_path(cleaned):
+                        return True
+    return False
+
+
+def _materialize_compact_messages(messages: Sequence[AgentMessage]) -> list[Message]:
+    """Convert live ``AgentMessage``s into digestable ``Message``s.
+
+    Preserves turn-initiating ``CustomMessage`` inputs (peer/hub/bridge/wake/
+    monitor/job/ask) as user-role turn boundaries while routing Team Bridge
+    cards through ``model_card_text`` (fail-closed) and dropping non-turn
+    bookkeeping, ``session_state`` deltas, and continuation reminders.
+    """
+    all_messages = list(messages)
+    out: list[Message] = []
+    for item in all_messages:
+        if isinstance(item, Message):
+            out.append(item)
+            continue
+        if not isinstance(item, CustomMessage):
+            continue
+        if item.custom_type not in _COMPACT_TURN_CUSTOM_TYPES:
+            continue
+        if item.custom_type == TEAM_BRIDGE_MESSAGE_TYPE:
+            from local_operator.team_bridge.card_projection import model_card_text
+
+            text = model_card_text(item, all_messages)
+        else:
+            details = item.details if isinstance(item.details, Mapping) else {}
+            text = str(details.get("text") or "")
+        chunks: list[str] = []
+        cleaned_text = " ".join(text.split())
+        if cleaned_text:
+            chunks.append(cleaned_text)
+        if item.custom_type == ASK_RESPONSE_MESSAGE_TYPE:
+            raw_extra = (item.model_extra or {}).get("content")
+            if isinstance(raw_extra, list):
+                for block in raw_extra:
+                    if isinstance(block, ImageContent) or (
+                        isinstance(block, Mapping) and block.get("data")
+                    ):
+                        chunks.append("[image omitted]")
+        combined = " ".join(chunks)
+        if combined:
+            out.append(Message(role="user", content=[TextContent(text=combined)], id=item.id))
+    return out
 
 
 def _format_compact_tool_arg_value(value: Any, limit: int = 80) -> str | None:
@@ -377,8 +499,11 @@ def _summarize_tool_calls(tool_calls: Sequence[ToolCall]) -> str:
             if key not in args:
                 continue
             val = args[key]
-            if key == "path" and isinstance(val, str) and is_sensitive_artifact_path(val):
-                continue
+            if key == "path" and isinstance(val, str):
+                stripped = val.strip()
+                if not stripped or is_sensitive_artifact_path(stripped):
+                    continue
+                val = stripped
             formatted = _format_compact_tool_arg_value(val, limit=120 if key == "items" else 80)
             if formatted is not None:
                 parts.append(f"{key}={formatted}")
@@ -405,10 +530,14 @@ def _extract_compact_message_text(message: Message) -> str:
     return " ".join(chunks)
 
 
-def _format_compact_entry(message: Message) -> tuple[str, str, str] | None:
+def _format_compact_entry(
+    message: Message,
+    *,
+    sensitive_call_ids: frozenset[str] | set[str] = frozenset(),
+) -> tuple[str, str, str] | None:
     """Return ``(role, prefix, body)`` for one message in the turn digest, or None."""
     if message.role == "user":
-        if _is_harness_reminder_message(message):
+        if _is_non_turn_user_message(message):
             return None
         body = _extract_compact_message_text(message)
         return ("user", "[user] ", body) if body else None
@@ -425,12 +554,14 @@ def _format_compact_entry(message: Message) -> tuple[str, str, str] | None:
             return None
         return ("assistant", "[assistant] ", body)
     if message.role == "tool":
+        tool_name = (message.tool_name or "tool").strip() or "tool"
+        if message.tool_call_id and message.tool_call_id in sensitive_call_ids:
+            return ("tool", f"[tool:{tool_name}] ", "[sensitive path output omitted]")
         body = _extract_compact_message_text(message)
         if not body:
             return None
         if message.is_error:
             body = f"[error] {body}"
-        tool_name = (message.tool_name or "tool").strip() or "tool"
         return ("tool", f"[tool:{tool_name}] ", body)
     return None
 
@@ -583,14 +714,14 @@ def build_compact_sync_prompt(
     if max_context_chars <= 0:
         return sync_prompt
 
-    plain_messages = [msg for msg in messages if isinstance(msg, Message)]
+    plain_messages = _materialize_compact_messages(messages)
     if not plain_messages:
         return sync_prompt
 
     start_idx: int | None = None
     for idx in range(len(plain_messages) - 1, -1, -1):
         msg = plain_messages[idx]
-        if msg.role == "user" and not _is_harness_reminder_message(msg):
+        if msg.role == "user" and not _is_non_turn_user_message(msg):
             start_idx = idx
             break
 
@@ -601,9 +732,17 @@ def build_compact_sync_prompt(
             start_idx -= 1
         turn_slice = plain_messages[start_idx:]
 
+    sensitive_call_ids: set[str] = {
+        call.id
+        for msg in plain_messages
+        if msg.role == "assistant"
+        for call in msg.tool_calls
+        if call.id and _tool_call_targets_sensitive_path(call)
+    }
+
     entries: list[tuple[str, str, str]] = []
     for msg in turn_slice:
-        formatted = _format_compact_entry(msg)
+        formatted = _format_compact_entry(msg, sensitive_call_ids=sensitive_call_ids)
         if formatted is not None:
             entries.append(formatted)
 

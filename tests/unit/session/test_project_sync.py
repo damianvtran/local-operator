@@ -1039,7 +1039,12 @@ async def test_gemini_4_project_sync_uses_compact_isolated_low_effort_and_update
             prose("VERDICT: update\nACTIONS:\n- Mark milestone 'm1' complete on alpha"),
         ],
     )
-    session = make_model_session(tmp_path, stream, store=store, model=GEMINI_4_MODEL)
+    session = make_model_session(
+        tmp_path,
+        stream,
+        store=store,
+        model=GEMINI_4_MODEL.model_copy(update={"supports_fast_mode": True, "fast_mode": True}),
+    )
     events: list[object] = []
     session.subscribe(events.append)
 
@@ -1054,6 +1059,7 @@ async def test_gemini_4_project_sync_uses_compact_isolated_low_effort_and_update
     assert sync_req.tool_choice == "none"
     assert sync_req.max_tokens == project_sync.COMPACT_SYNC_MAX_TOKENS
     assert sync_req.model.reasoning_effort == "low"
+    assert sync_req.model.fast_mode is False
     assert sync_req.system_blocks == [project_sync.COMPACT_SYNC_SYSTEM_PROMPT]
     assert len(sync_req.messages) == 1
     assert "<recent-turn-context>" in sync_req.messages[0].text
@@ -1210,3 +1216,277 @@ async def test_non_gemini_4_models_keep_warm_fork_project_sync(tmp_path: Path) -
         assert stream.sync_requests[0].isolated is False
         assert stream.sync_requests[0].tools == session._side_channel_tools()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_compact_sync_follows_effective_model_on_fallback_routes_and_clears_fast_mode(
+    tmp_path: Path,
+) -> None:
+    """Both pillars consult ``effective_model`` so active fallback routes govern
+    compact-vs-warm sync selection, target the serving model, and clear ``fast_mode``."""
+    claude = ModelSpec(provider="anthropic", model_id="claude-opus-4-6", context_window=200_000)
+    neon_fast = GEMINI_4_MODEL.model_copy(update={"supports_fast_mode": True, "fast_mode": True})
+
+    # Case 1: Claude primary falling back to Gemini 4+ -> compact isolated on Gemini 4+.
+    sub_a = tmp_path / "claude_to_neon"
+    store_a, _ = fresh_store(sub_a)
+    builtin.TODO_STORE[SESSION] = [{"text": "item a", "status": "pending"}]
+    stream_a = PurposeStream(
+        turns=[tool_call("c1", "todo", {"op": "done", "items": ["item a"]}), prose("Done A.")],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    sess_a = make_model_session(sub_a, stream_a, store=store_a, model=claude)
+    sess_a._active_fallback = neon_fast
+    await sess_a.prompt("finish a")
+    assert len(stream_a.sync_requests) == 1
+    req_a = stream_a.sync_requests[0]
+    assert req_a.isolated is True
+    assert req_a.tools == []
+    assert req_a.model.model_id == "gemini-4-neon"
+    assert req_a.model.reasoning_effort == "low"
+    assert req_a.model.fast_mode is False
+    await sess_a.dispose()
+
+    # Case 2: Gemini 4+ primary falling back to Claude -> warm fork (not dead Gemini 4+).
+    sub_b = tmp_path / "neon_to_claude"
+    store_b, _ = fresh_store(sub_b)
+    builtin.TODO_STORE[SESSION] = [{"text": "item b", "status": "pending"}]
+    stream_b = PurposeStream(
+        turns=[tool_call("c2", "todo", {"op": "done", "items": ["item b"]}), prose("Done B.")],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    sess_b = make_model_session(sub_b, stream_b, store=store_b, model=neon_fast)
+    sess_b._active_fallback = claude
+    await sess_b.prompt("finish b")
+    assert len(stream_b.sync_requests) == 1
+    req_b = stream_b.sync_requests[0]
+    assert req_b.isolated is False
+    assert req_b.tools == sess_b._side_channel_tools()
+    await sess_b.dispose()
+
+
+def test_build_compact_sync_prompt_preserves_custom_turn_inputs_and_gates_team_bridge() -> None:
+    """Turn-initiating CustomMessages (peer/wake/monitor/hub/job/ask/team_bridge)
+    become ``[user]`` turn boundaries; Team Bridge routes fail-closed through
+    ``model_card_text``; non-turn bookkeeping/reminders never cut off the ask."""
+    from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE
+    from local_operator.harness.message_types import (
+        ASK_RESPONSE_MESSAGE_TYPE,
+        HUB_MESSAGE_TYPE,
+        PEER_MESSAGE_MESSAGE_TYPE,
+        SESSION_INCIDENT_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        TEAM_BRIDGE_MESSAGE_TYPE,
+        TODO_REMINDER_MESSAGE_TYPE,
+    )
+    from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
+    from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
+    from local_operator.team_bridge.card_projection import (
+        PENDING_CARD,
+        mark_admitted_frame,
+    )
+    from local_operator.team_bridge.types import ConversationFeedRef
+
+    sync_prompt = "<project-sync-check>\nCheck alpha.\n</project-sync-check>"
+
+    # 1. Wake prompt starts a fresh turn; trailing session_state/reminders never cut it off.
+    wake_history = [
+        Message.user("OLD_TURN_USER_ASK"),
+        Message.assistant("Old turn reply."),
+        CustomMessage(
+            custom_type=WAKE_PROMPT_MESSAGE_TYPE,
+            details={"text": "WAKE_TURN_ASK: verify nightly metrics"},
+        ),
+        CustomMessage(
+            custom_type="session_state",
+            details={"text": "[session-state] tools changed"},
+        ),
+        CustomMessage(
+            custom_type=SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+            details={"text": "Switched model to gemini-4-neon"},
+        ),
+        CustomMessage(
+            custom_type=SESSION_INCIDENT_MESSAGE_TYPE,
+            details={"text": "Transient warning"},
+        ),
+        CustomMessage(
+            custom_type=TODO_REMINDER_MESSAGE_TYPE,
+            details={"text": "<system-reminder>\nKeep going\n</system-reminder>"},
+        ),
+        Message.assistant("Nightly metrics verified green."),
+    ]
+    wake_digest = project_sync.build_compact_sync_prompt(wake_history, sync_prompt)
+    assert "WAKE_TURN_ASK: verify nightly metrics" in wake_digest
+    assert "Nightly metrics verified green." in wake_digest
+    assert "OLD_TURN_USER_ASK" not in wake_digest
+    assert "[session-state]" not in wake_digest
+    assert "Switched model" not in wake_digest
+    assert "Keep going" not in wake_digest
+
+    # 2. Peer, monitor, hub, job_result, and ask_response all work as turn boundaries.
+    for custom_type, label in (
+        (PEER_MESSAGE_MESSAGE_TYPE, "PEER_ASK_BODY"),
+        (MONITOR_PROMPT_MESSAGE_TYPE, "MONITOR_DELTA_BODY"),
+        (HUB_MESSAGE_TYPE, "HUB_STEER_BODY"),
+        (JOB_RESULT_MESSAGE_TYPE, "JOB_DONE_BODY"),
+    ):
+        prompt = project_sync.build_compact_sync_prompt(
+            [
+                Message.user("STALE_PRIOR_USER"),
+                Message.assistant("Prior reply."),
+                CustomMessage(custom_type=custom_type, details={"text": label}),
+                Message.assistant("Handled it."),
+            ],
+            sync_prompt,
+        )
+        assert label in prompt
+        assert "STALE_PRIOR_USER" not in prompt
+
+    ask_msg = CustomMessage.model_validate(
+        {
+            "custom_type": ASK_RESPONSE_MESSAGE_TYPE,
+            "details": {"text": "OPERATOR_ASK_ANSWER: ship v1"},
+            "content": [
+                {"type": "image", "data": "QkFTRTY0X1NFQ1JFVA==", "mime_type": "image/png"}
+            ],
+        }
+    )
+    ask_prompt = project_sync.build_compact_sync_prompt(
+        [Message.user("OLD_TURN"), ask_msg, Message.assistant("Shipped v1.")],
+        sync_prompt,
+    )
+    assert "OPERATOR_ASK_ANSWER: ship v1" in ask_prompt
+    assert "[image omitted]" in ask_prompt
+    assert "QkFTRTY0X1NFQ1JFVA==" not in ask_prompt
+    assert "OLD_TURN" not in ask_prompt
+
+    # 3. TEAM_BRIDGE_MESSAGE_TYPE routes through model_card_text (fail-closed):
+    # (a) conversation card never leaks raw body text;
+    conv_card = CustomMessage(
+        custom_type=TEAM_BRIDGE_MESSAGE_TYPE,
+        details={
+            "body": "Direct message · Alice\n\nUNADMITTED_BRIDGE_SECRET_BODY",
+            "text": "Direct message · Alice\n\nUNADMITTED_BRIDGE_SECRET_BODY",
+            "bridge_meta": {
+                "v": "1",
+                "delivery_ref": "conv:1/msg:9",
+                "message_id": "msg-9",
+                "thread_id": "thr-1",
+            },
+        },
+    )
+    conv_prompt = project_sync.build_compact_sync_prompt(
+        [Message.user("OLD_USER"), conv_card, Message.assistant("Processed bridge card.")],
+        sync_prompt,
+    )
+    assert "UNADMITTED_BRIDGE_SECRET_BODY" not in conv_prompt
+    assert "OLD_USER" not in conv_prompt
+    assert "Processed bridge card." in conv_prompt
+
+    # (b) revoked/invalid _bridge_frame_admission fails closed to PENDING_CARD.
+    revoked_frame = CustomMessage(
+        custom_type=TEAM_BRIDGE_MESSAGE_TYPE,
+        details={"text": "REVOKED_FRAME_SECRET_TEXT"},
+    )
+    mark_admitted_frame(
+        revoked_frame,
+        ConversationFeedRef(
+            conversation_id="conv-1",
+            message_id="msg-1",
+            conversation_seq=1,
+            mention=False,
+        ),
+        valid=lambda: False,
+    )
+    revoked_prompt = project_sync.build_compact_sync_prompt(
+        [Message.user("OLD_USER"), revoked_frame, Message.assistant("Done.")],
+        sync_prompt,
+    )
+    assert "REVOKED_FRAME_SECRET_TEXT" not in revoked_prompt
+    assert PENDING_CARD in revoked_prompt
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_peer_wake_turn_compact_sync_scopes_to_peer_ask_not_prior_turn(
+    tmp_path: Path,
+) -> None:
+    """QA-3 regression: Turn 1 user prompt followed by Turn 2 peer wake completing a todo
+    must scope ``<recent-turn-context>`` to Turn 2's peer ask, never Turn 1's prompt."""
+    store, _ = fresh_store(tmp_path, milestones=[ProjectMilestone(name="m1")])
+    stream = PurposeStream(
+        turns=[
+            prose("Turn 1 complete."),
+            tool_call("c1", "todo", {"op": "done", "items": ["finish m1"]}),
+            prose("Completed m1 per peer wake."),
+        ],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_model_session(tmp_path, stream, store=store, model=GEMINI_4_MODEL)
+
+    await session.prompt("UNRELATED_TURN_1_PROMPT: review readme")
+    assert len(stream.sync_requests) == 0
+
+    builtin.TODO_STORE[SESSION] = [{"text": "finish m1", "status": "pending"}]
+    await session.receive_peer_message(
+        "PEER_TURN_2_ASK: finish milestone m1 now",
+        wake=True,
+        sender={"pid": 9001, "conversation_name": "coordinator"},
+    )
+    async with asyncio.timeout(5.0):
+        while len(stream.sync_requests) < 1 or session._turn_lock.locked():
+            await asyncio.sleep(0.01)
+
+    assert len(stream.sync_requests) == 1
+    sync_text = stream.sync_requests[0].messages[0].text
+    assert "PEER_TURN_2_ASK: finish milestone m1 now" in sync_text
+    assert "Completed m1 per peer wake." in sync_text
+    assert "UNRELATED_TURN_1_PROMPT" not in sync_text
+    await session.dispose()
+
+
+def test_build_compact_sync_prompt_strips_sensitive_paths_and_suppresses_output() -> None:
+    """Whitespace-padded sensitive paths cannot bypass ``is_sensitive_artifact_path``,
+    and paired tool results targeting sensitive paths omit raw bodies."""
+    for raw in ("/tmp/.env ", " /tmp/.env\n", " ~/.ssh/id_rsa\t", "/tmp/server.key "):
+        assert project_sync.is_sensitive_artifact_path(raw) is True, raw
+
+    sync_prompt = "<project-sync-check>\nCheck alpha.\n</project-sync-check>"
+    history = [
+        Message.user("Check config and report"),
+        Message(
+            role="assistant",
+            content=[TextContent(text="Reading files.")],
+            tool_calls=[
+                ToolCall(id="tc-env", name="read", arguments={"path": "/tmp/.env "}),
+                ToolCall(id="tc-ssh", name="read", arguments={"path": " ~/.ssh/id_rsa\n"}),
+                ToolCall(id="tc-safe", name="read", arguments={"path": "/tmp/report.txt"}),
+            ],
+        ),
+        Message(
+            role="tool",
+            tool_call_id="tc-env",
+            tool_name="read",
+            content=[TextContent(text="DB_PASSWORD=SUPER_SECRET_NEVER_LEAK")],
+        ),
+        Message(
+            role="tool",
+            tool_call_id="tc-ssh",
+            tool_name="read",
+            content=[TextContent(text="-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY")],
+        ),
+        Message(
+            role="tool",
+            tool_call_id="tc-safe",
+            tool_name="read",
+            content=[TextContent(text="Report metric: cache_hit=96.2%")],
+        ),
+        Message.assistant("Reviewed report and confirmed metrics."),
+    ]
+    prompt = project_sync.build_compact_sync_prompt(history, sync_prompt)
+    assert "/tmp/.env" not in prompt
+    assert "id_rsa" not in prompt
+    assert "SUPER_SECRET_NEVER_LEAK" not in prompt
+    assert "SECRET_KEY_BODY" not in prompt
+    assert "[tool:read] [sensitive path output omitted]" in prompt
+    assert "read(path='/tmp/report.txt')" in prompt
+    assert "Report metric: cache_hit=96.2%" in prompt

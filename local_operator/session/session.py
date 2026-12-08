@@ -7740,11 +7740,13 @@ class Session:
         (~23k-30k tokens), losing 100k-185k cached tokens in <1 s and often
         triggering a 2-touch cold-read cascade. Pinning already-dispatched
         reminders until compaction preserves an append-only prefix while
-        leaving unsent reminders' pre-dispatch expiry unchanged.
+        leaving unsent reminders' pre-dispatch expiry unchanged. Reads
+        ``self.effective_model`` so active fallback routes follow the serving
+        model.
         """
         from local_operator.model.ids import is_gemini_4_or_later
 
-        return is_gemini_4_or_later(self._model.model_id)
+        return is_gemini_4_or_later(self.effective_model.model_id)
 
     def _prune_dispatched_reminders(self) -> None:
         """Drop pinned reminder wire records whose source row left ``_context.messages``."""
@@ -10045,6 +10047,10 @@ class Session:
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
+        # Releasing a fallback pin switches the serving route back to primary
+        # (a fresh provider cache namespace); clear pinned reminder wire state.
+        self._dispatched_reminder_wire.clear()
+        self._todo_render_origins.clear()
         self._spawn_background(self._persist_active_route(primary))
         self._spawn_model_change(primary, reason)
 
@@ -24606,10 +24612,14 @@ class Session:
         model display from.
         """
         if target is None:
+            had_fallback = self._active_fallback is not None
             self._invalidate_idle_cache_route(self._model)
             self._active_fallback = None
             self._active_route = None
             self._active_route_reason = None
+            if had_fallback:
+                self._dispatched_reminder_wire.clear()
+                self._todo_render_origins.clear()
             await self._persist_active_route(self._model)
             # The EFFECTIVE model is a canonical-state field, so publish the
             # edge here rather than leaving it to a host that happens to fold
@@ -24644,10 +24654,19 @@ class Session:
             # the fallback still serves, the display just cannot follow it.
             logger.warning("could not resolve fallback spec for %r", target.selector)
             return
+        previous_effective = self.effective_model
         self._invalidate_idle_cache_route(spec)
         self._active_fallback = spec
         self._active_route = (selector, target_effort)
         self._active_route_reason = reason
+        if (previous_effective.provider, previous_effective.model_id) != (
+            spec.provider,
+            spec.model_id,
+        ):
+            # Settling onto a different serving model starts a new provider
+            # cache namespace; drop pinned reminder wire state from the old one.
+            self._dispatched_reminder_wire.clear()
+            self._todo_render_origins.clear()
         await self._persist_active_route(self._model)
         # Same edge as the return branch: ``effective_model`` and the
         # displacement sentence it implies are canonical-state fields, so a
@@ -26811,6 +26830,15 @@ class Session:
                         binding = request._evidence_binding = BedrockEvidenceBinding()
 
                 carried_job_ids: set[str] = set()
+                newly_pinned_reminders: list[str] = []
+                provider_responded = False
+
+                def _rollback_newly_pinned_reminders() -> None:
+                    if not newly_pinned_reminders:
+                        return
+                    for origin_id in newly_pinned_reminders:
+                        self._dispatched_reminder_wire.pop(origin_id, None)
+                    newly_pinned_reminders.clear()
 
                 def mark_dispatch() -> None:
                     self._attention_run_request_dispatched = True
@@ -26829,10 +26857,15 @@ class Session:
                         if live_reminder_ids:
                             for message in request.messages:
                                 origin_id = self._todo_render_origins.get(message.id, message.id)
-                                if origin_id in live_reminder_ids:
-                                    self._dispatched_reminder_wire.setdefault(
-                                        origin_id, (message.id, message.text)
+                                if (
+                                    origin_id in live_reminder_ids
+                                    and origin_id not in self._dispatched_reminder_wire
+                                ):
+                                    self._dispatched_reminder_wire[origin_id] = (
+                                        message.id,
+                                        message.text,
                                     )
+                                    newly_pinned_reminders.append(origin_id)
                     if self._todo_projections:
                         for message in reversed(request.messages):
                             if (offer := self._todo_projections.get(message.id)) is not None:
@@ -26894,6 +26927,7 @@ class Session:
                 )
 
                 async def witness() -> AsyncGenerator[StreamEvent, None]:
+                    nonlocal provider_responded
                     # Lazy provider generators may start only after another
                     # await. Keep authority validation ahead of dispatch.
                     if frame is not None and not frame.binding_intact():
@@ -26904,6 +26938,26 @@ class Session:
                         mark_dispatch()
                     try:
                         async for event in inner:
+                            if not provider_responded:
+                                if isinstance(
+                                    event,
+                                    (
+                                        StreamStartEvent,
+                                        StreamTextDelta,
+                                        StreamReasoningDelta,
+                                        StreamToolCallDelta,
+                                    ),
+                                ) or (
+                                    isinstance(event, StreamEndEvent)
+                                    and event.stop_reason not in ("error", "aborted")
+                                ):
+                                    provider_responded = True
+                                    newly_pinned_reminders.clear()
+                                elif isinstance(event, StreamEndEvent) and event.stop_reason in (
+                                    "error",
+                                    "aborted",
+                                ):
+                                    _rollback_newly_pinned_reminders()
                             if carried_job_ids:
                                 if (
                                     isinstance(event, StreamEndEvent)
@@ -26943,11 +26997,16 @@ class Session:
                                     evidence.main = selected
                             yield event
                     except Exception:
+                        if not provider_responded:
+                            _rollback_newly_pinned_reminders()
                         if carried_job_ids and not (
                             stream_signal is not None and stream_signal.aborted
                         ):
                             await self._defer_failed_held_job_request(carried_job_ids)
                         raise
+                    finally:
+                        if not provider_responded:
+                            _rollback_newly_pinned_reminders()
 
                 stream = witness()
                 hint = self._sdk_warm_prefix
@@ -39753,21 +39812,32 @@ class Session:
           connection and dropping the next turn's cache hit to 19.6%);
         - 69% implicit-cache collapse back to ``tools + systemInstruction``
           whenever the next real turn is shorter than the warm fork.
+
+        Reads ``self.effective_model`` so active fallback routes follow the
+        model actually serving requests (e.g. Claude primary falling back to
+        Gemini 4+, or Gemini 4+ primary falling back to Claude).
         """
         from local_operator.model.ids import is_gemini_4_or_later
 
-        return is_gemini_4_or_later(self._model.model_id)
+        return is_gemini_4_or_later(self.effective_model.model_id)
 
     def _compact_sync_model(self) -> ModelSpec:
-        """Session model stepped down to ``low`` effort for compact sync checks.
+        """Effective model stepped down to ``low`` effort and ``fast_mode=False``.
 
         ``gemini-4-neon`` supports ``low``/``medium``/``high``/``xhigh`` and
         rejects ``minimal`` with HTTP 400, so step down only when ``"low"`` is
-        in ``reasoning_efforts``.
+        in ``reasoning_efforts``. Like :meth:`_errand_request`, an off-the-record
+        sync check never pays the ``fast_mode`` priority-lane premium.
         """
-        if "low" in self._model.reasoning_efforts:
-            return self._model.model_copy(update={"reasoning_effort": "low"})
-        return self._model
+        model = self.effective_model
+        updates: dict[str, Any] = {}
+        if "low" in model.reasoning_efforts and model.reasoning_effort != "low":
+            updates["reasoning_effort"] = "low"
+        if model.fast_mode:
+            updates["fast_mode"] = False
+        if updates:
+            return model.model_copy(update=updates)
+        return model
 
     async def _complete_project_sync_compact(
         self,

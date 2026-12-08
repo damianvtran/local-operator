@@ -937,3 +937,181 @@ async def test_non_gemini_todo_reminder_keeps_existing_expiry_behavior(tmp_path)
         == []
     )
     await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_fallback_route_transitions_toggle_reminder_pinning_and_clear_stale_pins(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_preserves_dispatched_reminders`` follows ``effective_model`` across
+    fallback routes, and ``_on_route_settled`` / ``_drop_fallback_pin`` clear
+    stale pins whenever the serving model changes."""
+    from types import SimpleNamespace
+
+    claude = ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=200_000)
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "step 1", "status": "pending"}]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+    stream = ScriptedStream(
+        [
+            _prose_events("Yield 1."),
+            _tool_events("c1", "todo", {"op": "done", "items": ["step 1"]}),
+            _prose_events("Finished."),
+        ]
+    )
+    session = Session(
+        model=claude,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    assert session._preserves_dispatched_reminders() is False
+
+    # Settle fallback onto Gemini 4+ -> pinning activates on Claude primary!
+    monkeypatch.setattr(session, "_spec_for_route", lambda selector, effort: GEMINI_4_MODEL)
+    await session._on_route_settled(
+        SimpleNamespace(selector="google-vertex/gemini-4-neon", effort=None),
+        "quota fallback",
+    )
+    assert session._preserves_dispatched_reminders() is True
+
+    await session.prompt("finish step 1")
+    assert len(stream.requests) == 3
+    r1 = _reminder_pairs(stream.requests[1].messages)
+    assert len(r1) == 1
+    assert _reminder_pairs(stream.requests[2].messages) == r1
+    assert session._dispatched_reminder_wire
+
+    # Returning to primary via _on_route_settled(None, ...) clears pins and disables pinning.
+    await session._on_route_settled(None, "primary recovered")
+    assert session._preserves_dispatched_reminders() is False
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+
+    # Re-pin via fallback and verify explicit same-model set_model clears pins.
+    await session._on_route_settled(
+        SimpleNamespace(selector="google-vertex/gemini-4-neon", effort=None),
+        "quota fallback 2",
+    )
+    session._dispatched_reminder_wire["fake-origin"] = ("fake-wire", "fake-text")
+    session._todo_render_origins["fake-trim"] = "fake-origin"
+    session.set_model(claude, explicit=True)
+    assert session._active_fallback is None
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+
+    # Gemini 4+ primary falling back to Claude clears pins and disables pinning.
+    session.set_model(GEMINI_4_MODEL, explicit=True)
+    session._dispatched_reminder_wire["neon-origin"] = ("neon-wire", "neon-text")
+    monkeypatch.setattr(session, "_spec_for_route", lambda selector, effort: claude)
+    await session._on_route_settled(
+        SimpleNamespace(selector="anthropic/claude-sonnet-4-6", effort=None),
+        "vertex 503 fallback",
+    )
+    assert session._preserves_dispatched_reminders() is False
+    assert session._dispatched_reminder_wire == {}
+    assert session._todo_render_origins == {}
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_pre_response_provider_error_rolls_back_newly_pinned_reminder(
+    tmp_path,
+) -> None:
+    """When a provider call fails before yielding any response event (HTTP 503 /
+    pre-response ``stop_reason="error"``), reminders newly pinned by that failed
+    call are rolled back while previously cached reminders remain pinned."""
+    builtin.TODO_STORE[SESSION_ID] = [
+        {"text": "step A", "status": "pending"},
+        {"text": "step B", "status": "pending"},
+    ]
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    tools = create_tools(ctx, ["todo"])
+
+    # Case 1: Pre-response exception (e.g. HTTP 503) on Call 3 carrying R1 (cached) + R2 (new).
+    requests_exc: list[ChatRequest] = []
+    scripts_exc: list[list[StreamEvent] | Exception] = [
+        _prose_events("Yield 0."),
+        _tool_events("c1", "todo", {"op": "done", "items": ["step A"]}),
+        _prose_events("Yield 2."),
+        RuntimeError("HTTP 503 Service Unavailable"),
+    ]
+
+    def stream_exc(request: ChatRequest, signal: AbortSignal | None):
+        idx = len(requests_exc)
+        requests_exc.append(request)
+        outcome = scripts_exc[idx] if idx < len(scripts_exc) else []
+
+        async def gen():
+            if isinstance(outcome, BaseException):
+                raise outcome
+            for ev in outcome:
+                yield ev
+
+        return gen()
+
+    sess_exc = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream_exc,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess-exc"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    await sess_exc.prompt("work")
+
+    assert len(requests_exc) == 4
+    rem_rows = reminders(sess_exc._context.messages)
+    assert len(rem_rows) == 2
+    r1_row, r2_row = rem_rows
+    # R1 succeeded on Call 1 so it stays pinned; R2 failed pre-response on Call 3 so it rolled back!
+    assert r1_row.id in sess_exc._dispatched_reminder_wire
+    assert r2_row.id not in sess_exc._dispatched_reminder_wire
+    # Once step B resolves, R2 expires cleanly while cached R1 stays byte-identical.
+    builtin.TODO_STORE[SESSION_ID][1]["status"] = "done"
+    rendered = sess_exc._render_history(list(sess_exc._context.messages), read_only=True)
+    assert _reminder_pairs(rendered) == _reminder_pairs(requests_exc[1].messages)
+    await sess_exc.dispose()
+
+    # Case 2: Pre-response StreamEndEvent(stop_reason="error") also rolls back the new pin.
+    builtin.TODO_STORE[SESSION_ID] = [{"text": "only step", "status": "pending"}]
+    requests_end: list[ChatRequest] = []
+    scripts_end: list[list[StreamEvent]] = [
+        _prose_events("Yield 0."),
+        [StreamEndEvent(stop_reason="error")],
+    ]
+
+    def stream_end(request: ChatRequest, signal: AbortSignal | None):
+        idx = len(requests_end)
+        requests_end.append(request)
+        outcome = scripts_end[idx] if idx < len(scripts_end) else []
+
+        async def gen():
+            for ev in outcome:
+                yield ev
+
+        return gen()
+
+    sess_end = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream_end,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess-end"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    await sess_end.prompt("work 2")
+
+    assert len(requests_end) == 2
+    assert sess_end._dispatched_reminder_wire == {}
+    builtin.TODO_STORE[SESSION_ID][0]["status"] = "done"
+    assert (
+        _reminder_pairs(sess_end._render_history(list(sess_end._context.messages), read_only=True))
+        == []
+    )
+    await sess_end.dispose()
