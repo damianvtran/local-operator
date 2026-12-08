@@ -402,7 +402,10 @@ class AskLogWriter:
 
     Callers that must DECIDE under the lock (``AskQueue.enqueue_idempotent``,
     ``add_context``) hold one writer across the read and the append; ``append``
-    never re-acquires, so they cannot deadlock on themselves.
+    never re-acquires, so they cannot deadlock on themselves. A decision that
+    ACKNOWLEDGES a row (the keyed replay, the bridge's ``found``) is taken on
+    :meth:`read_events` — the held descriptor's own framed rows — and proven
+    with :meth:`confirm_current`, never on a pathname read.
 
     ROLLOUT LIMIT: the lock is advisory. A process still running the previous
     build appends unlocked, so mixed-version writers stay unsolved until every
@@ -414,6 +417,10 @@ class AskLogWriter:
         self._path = asks_log_path(self._directory)
         self._fd: int | None = None
         self._lock_fd: int | None = None
+        #: ``(st_dev, st_ino, st_size)`` of the bytes :meth:`read_events` last
+        #: returned, or ``None`` when no whole, framed read of the held
+        #: descriptor stands. :meth:`confirm_current` vouches only for this.
+        self._snapshot: tuple[int, int, int] | None = None
         self.acquired = False
 
     def __enter__(self) -> "AskLogWriter":
@@ -468,6 +475,7 @@ class AskLogWriter:
                 _unlock(self._lock_target())
         finally:
             self.acquired = False
+            self._snapshot = None
             self._close()
 
     def _lock_target(self) -> int:
@@ -496,27 +504,97 @@ class AskLogWriter:
         except OSError:
             return False
 
+    def read_events(self) -> list[dict[str, Any]] | None:
+        """The LOCKED log's rows, read from the held descriptor — or ``None``.
+
+        R2-1/R2-2 (#4858): a decision taken under this lock must be about the
+        inode the lock is on, and only about rows that are whole. A pathname
+        read (``read_events(session_dir)``, the queue's stat cache) can name a
+        different file for the length of the read and be back before the sync,
+        and the tolerant reader happily parses a row that is missing only its
+        ``\n`` — the very row :meth:`append_outcome` reported as unconfirmed.
+        So this reads the descriptor itself and answers ``None`` (INDETERMINATE:
+        the caller must neither acknowledge nor append) when the lock is not
+        held, the path no longer names this inode, the read fails or the file
+        changes size under it, or the bytes do not end in ``\n``. It never
+        writes: an unframed tail is left exactly as found.
+
+        Rows are parsed like :func:`read_events` (same stamp handling; a damaged
+        line that IS newline-terminated is still skipped, as everywhere else) —
+        what differs is which bytes are read and that the final row is framed.
+        A non-``None`` answer is remembered so :meth:`confirm_current` can prove
+        those same bytes current and synced.
+        """
+        self._snapshot = None
+        fd = self._fd
+        if fd is None or not self.acquired:
+            return None
+        try:
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced under the lock; not reading", self._path)
+                return None
+            before = os.fstat(fd)
+            # ``O_APPEND`` keeps every write at the end whatever this offset is.
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = before.st_size
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            after = os.fstat(fd)
+        except OSError:
+            logger.warning("ask-log locked read failed in %s", self._path, exc_info=True)
+            return None
+        if len(raw) != before.st_size or after.st_size != before.st_size:
+            # Only an unlocked (previous-build) writer can move the size while
+            # this lock is held; whatever it is doing, this is not a snapshot.
+            logger.warning("ask log %s changed while it was read under the lock", self._path)
+            return None
+        if raw and not raw.endswith(b"\n"):
+            logger.warning(
+                "ask log %s ends in an unterminated row; its state is indeterminate", self._path
+            )
+            return None
+        self._snapshot = (before.st_dev, before.st_ino, before.st_size)
+        return _events_from_bytes(raw)
+
+    def _snapshot_holds(self) -> bool:
+        """Whether the held descriptor is still exactly what :meth:`read_events` returned."""
+        fd, snapshot = self._fd, self._snapshot
+        if fd is None or snapshot is None:
+            return False
+        now = os.fstat(fd)
+        return (now.st_dev, now.st_ino, now.st_size) == snapshot
+
     def confirm_current(self) -> bool:
-        """``True`` only when the log THIS lock is held on is current and fsynced.
+        """``True`` only when the rows :meth:`read_events` returned are current and fsynced.
 
         R1-1: a keyed retry that finds its row already in the log must not
         acknowledge it ("existing" / "found") on visibility alone — a row can be
         readable yet never have reached disk (the first writer's ``fsync``
-        failed), and a path swapped to a new inode would let us read one file
-        while holding the lock on another. So the decision is tied to the one
-        locked inode: it must still be what the path names, the SAME descriptor
-        must sync cleanly, and it must still be what the path names afterwards.
-        Call it AFTER the read it vouches for. It never writes.
+        failed). R2-1: nor may it sync one inode while the row came from
+        another, so this vouches ONLY for a snapshot taken from the held
+        descriptor: without one (no :meth:`read_events`, or an indeterminate
+        one) the answer is ``False``. The snapshot's inode must be what the path
+        names and unchanged in size before the sync, the SAME descriptor must
+        sync cleanly, and both must still hold afterwards. It never writes.
         """
         fd = self._fd
-        if fd is None or not self.acquired:
+        if fd is None or not self.acquired or self._snapshot is None:
             return False
         try:
             if not self._on_current_inode():
                 logger.warning("ask log %s was replaced under the lock; not confirming", self._path)
                 return False
+            if not self._snapshot_holds():
+                logger.warning("ask log %s changed since it was read; not confirming", self._path)
+                return False
             os.fsync(fd)
-            return self._on_current_inode()
+            return self._on_current_inode() and self._snapshot_holds()
         except OSError:
             logger.warning("ask-log sync check failed in %s", self._path, exc_info=True)
             return False
@@ -545,6 +623,15 @@ class AskLogWriter:
                 logger.warning("ask log %s was replaced under the lock; not appending", self._path)
                 return APPEND_REFUSED
             size = os.fstat(fd).st_size
+            if self._snapshot is not None and size != self._snapshot[2]:
+                # A caller that DECIDED on ``read_events`` must not append on a
+                # log that has moved since (only an unlocked previous-build
+                # writer can do that): a verified zero-write, retryable.
+                logger.warning(
+                    "ask log %s changed since it was read under the lock; not appending",
+                    self._path,
+                )
+                return APPEND_REFUSED
             if size:
                 os.lseek(fd, size - 1, os.SEEK_SET)
                 if os.read(fd, 1) != b"\n":
@@ -556,6 +643,9 @@ class AskLogWriter:
         except OSError:
             logger.warning("ask-log pre-append check failed in %s", self._path, exc_info=True)
             return APPEND_REFUSED
+        # From here the log is about to differ from any earlier ``read_events``:
+        # that snapshot must not be confirmed (or decided on) again.
+        self._snapshot = None
         try:
             written = os.write(fd, payload)
         except OSError:
@@ -581,7 +671,7 @@ class AskLogWriter:
 
 
 def append_event_outcome(session_directory: Path | str, event: Mapping[str, Any]) -> str:
-    """One checked append, reported as ``APPEND_OK`` / ``APPEND_REFUSED`` / ``APPEND_UNCONFIRMED``."""
+    """One checked append: ``APPEND_OK`` / ``APPEND_REFUSED`` / ``APPEND_UNCONFIRMED``."""
     try:
         with AskLogWriter(session_directory) as log:
             return log.append_outcome(event)
@@ -613,6 +703,11 @@ def read_events(session_directory: Path | str, *, strict: bool = False) -> list[
             raise
         logger.warning("ask log unreadable at %s", path, exc_info=True)
         return []
+    return _events_from_bytes(raw)
+
+
+def _events_from_bytes(raw: bytes) -> list[dict[str, Any]]:
+    """The ask rows in ``raw`` — the ONE parser for the path read and the locked read."""
     # ONE STRICT STAMP PARSER (mesh-origin-stamp review R3-1): this log carries
     # ``by.mesh_origin`` stamps the fold publishes, so its rows go through the
     # same parser the import downgrade uses; a stamp on a line that parser

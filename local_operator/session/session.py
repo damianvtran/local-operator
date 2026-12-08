@@ -15505,6 +15505,8 @@ class Session:
         log's lock and acknowledged only once that same locked inode is proven
         current and synced; otherwise it is ``unavailable`` (held, retried at the
         trusted boundary), never ``found`` and never a reason to enqueue again.
+        R2-1/R2-2: "re-read" means the locked DESCRIPTOR's rows, all of them
+        newline-terminated — the same bytes ``confirm_current`` then syncs.
         """
 
         verdict = self._bridge_ask_scan(message_id, scope)
@@ -15517,21 +15519,38 @@ class Session:
             with asks_store.AskLogWriter(directory) as log:
                 if not log.acquired:
                     return ("unavailable", "", "ask_log_unconfirmed")
-                again = self._bridge_ask_scan(message_id, scope)
-                if again == verdict and log.confirm_current():
-                    return again
+                # R2-1/R2-2: the confirming scan reads the LOCKED descriptor's
+                # framed rows — a second pathname read could describe another
+                # file, or a row whose newline never landed. ``None`` (replaced,
+                # unreadable, unterminated tail) confirms nothing.
+                events = log.read_events()
+                if events is not None:
+                    again = self._bridge_ask_scan(message_id, scope, events=events)
+                    if again == verdict and log.confirm_current():
+                        return again
         except Exception:  # noqa: BLE001 — unavailable is its own answer
             logger.warning("bridge ask: could not confirm the ask log", exc_info=True)
         return ("unavailable", "", "ask_log_unconfirmed")
 
-    def _bridge_ask_scan(self, message_id: str, scope: Mapping[str, Any]) -> tuple[str, str, str]:
-        """One unlocked read-and-match of the ask log (see ``_bridge_ask_lookup``)."""
+    def _bridge_ask_scan(
+        self,
+        message_id: str,
+        scope: Mapping[str, Any],
+        *,
+        events: Sequence[Mapping[str, Any]] | None = None,
+    ) -> tuple[str, str, str]:
+        """One read-and-match of the ask log (see ``_bridge_ask_lookup``).
+
+        Without ``events`` this is the unlocked pathname read, good only as a
+        first look; the confirming pass hands in the locked descriptor's rows.
+        """
 
         try:
             from local_operator.asks import store as asks_store
 
-            directory = asks_store.session_dir(self._config_dir, self.session_id)
-            events = asks_store.read_events(directory)
+            if events is None:
+                directory = asks_store.session_dir(self._config_dir, self.session_id)
+                events = asks_store.read_events(directory)
             records = asks_store.fold(events, asks_store.now_ms(), session_id=self.session_id)
         except Exception:  # noqa: BLE001 — unavailable is its own answer
             return ("unavailable", "", "ask_log_unreadable")

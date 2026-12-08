@@ -417,6 +417,20 @@ class AskQueue:
         self._apply_relay_derivation(records, now_ms, present)
         return records, present
 
+    def _fold_events(
+        self, events: Sequence[Mapping[str, Any]], now_ms: int
+    ) -> list[dict[str, Any]]:
+        """Fold rows the CALLER read (``AskLogWriter.read_events``), bypassing both caches.
+
+        The same three steps as :meth:`_fold_state`, minus the pathname read and
+        the stat-keyed caches: those are keyed on what the PATH names, which is
+        exactly what a decision under the log's lock must not depend on (R2-1).
+        """
+        present = self._present_row_ids(events)
+        records = store.fold(events, now_ms, present_ids=present)
+        self._apply_relay_derivation(records, now_ms, present)
+        return records
+
     def _apply_relay_derivation(
         self,
         records: list[dict[str, Any]],
@@ -714,8 +728,26 @@ class AskQueue:
                     # contention this door fails closed (retryable) instead of
                     # deciding on a read it cannot prove exclusive.
                     return {"ok": False, "error": "the ask log is contended; retry shortly."}
+                # R2-1/R2-2: decide on the LOCKED descriptor's own framed rows,
+                # never on ``self.records()`` — that goes through the pathname
+                # and the stat cache, so it can describe a file this lock is
+                # not on, and it parses a row whose newline never landed.
+                # ``None`` is indeterminate (replaced, unreadable, or ending in
+                # an unterminated row that may be this very ask): neither
+                # "existing" nor "absent", so nothing is acknowledged, nothing
+                # is appended, and the bytes are left as found.
+                events = lock.read_events()
+                if events is None:
+                    return {
+                        "ok": False,
+                        "unconfirmed": True,
+                        "error": (
+                            "the ask log could not be confirmed on disk; "
+                            "not enqueuing, retry shortly."
+                        ),
+                    }
                 try:
-                    rows = self.records()
+                    rows = self._fold_events(events, now)
                 except Exception:  # noqa: BLE001 — unreadable is its own answer
                     return {
                         "ok": False,
@@ -738,11 +770,11 @@ class AskQueue:
                         }
                     row = exact[0]
                     # R1-1: visible is not durable. The row may be readable only
-                    # because an earlier writer's fsync failed (or because the
-                    # path now names a different file than the one this lock is
-                    # held on). Acknowledge "existing" only after the SAME
-                    # locked inode is proven current and synced; otherwise stay
-                    # retryable — and never append a duplicate behind it.
+                    # because an earlier writer's fsync failed. Acknowledge
+                    # "existing" only after the SAME locked inode that supplied
+                    # ``events`` is proven current, unchanged and synced;
+                    # otherwise stay retryable — and never append a duplicate
+                    # behind it.
                     if not lock.confirm_current():
                         return {
                             "ok": False,

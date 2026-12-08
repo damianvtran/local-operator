@@ -194,8 +194,33 @@ def _queue(tmp_path: Path) -> AskQueue:
 
 
 def test_keyed_enqueue_refuses_on_a_failed_append_and_not_as_a_semantic_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    log = store.asks_log_path(queue.session_dir)
+    queue.session_dir.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(json.dumps(_queued("a-old")).encode() + b"\n")
+    before = log.read_bytes()
+    real_write = os.write
+
+    def refusing(fd: int, data: bytes) -> int:
+        if os.path.samestat(os.fstat(fd), os.stat(log)):
+            raise OSError(28, "ENOSPC")  # write(2) raising stores nothing
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", refusing)
+    outcome = queue.enqueue_idempotent(
+        issuance_key="iss-1", fingerprint=FP, questions=[_question()]
+    )
+    assert outcome["ok"] is False and "unconfirmed" not in outcome
+    assert "could not be written" in outcome["error"]
+    assert log.read_bytes() == before
+
+
+def test_keyed_enqueue_on_a_dead_writers_torn_tail_is_indeterminate_and_changes_nothing(
     tmp_path: Path,
 ) -> None:
+    """R2-2 supersedes "could not be written" here: the fragment may BE this ask."""
     queue = _queue(tmp_path)
     log = store.asks_log_path(queue.session_dir)
     queue.session_dir.mkdir(parents=True, exist_ok=True)
@@ -204,8 +229,8 @@ def test_keyed_enqueue_refuses_on_a_failed_append_and_not_as_a_semantic_outcome(
     outcome = queue.enqueue_idempotent(
         issuance_key="iss-1", fingerprint=FP, questions=[_question()]
     )
-    assert outcome["ok"] is False
-    assert "could not be written" in outcome["error"]
+    assert outcome["ok"] is False and outcome["unconfirmed"] is True
+    assert "details" not in outcome
     assert log.read_bytes() == before
 
 
@@ -330,7 +355,7 @@ def _bridge_stub(tmp_path: Path) -> Any:
 
     stub = types.SimpleNamespace(_config_dir=tmp_path, session_id="s1")
     stub._scope_fingerprint = Session._scope_fingerprint
-    stub._bridge_ask_scan = lambda m, s: Session._bridge_ask_scan(stub, m, s)
+    stub._bridge_ask_scan = lambda m, s, **kw: Session._bridge_ask_scan(stub, m, s, **kw)
     stub.lookup = lambda m, s: Session._bridge_ask_lookup(stub, m, s)
     return stub
 
@@ -545,3 +570,199 @@ def test_r1_5_descriptor_zero_is_a_valid_log_descriptor(session: Path) -> None:
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "APPENDED"
     assert [e["ask_id"] for e in store.read_events(session)] == ["a-fd0"]
+
+
+# -- review round 2 on #4858 --------------------------------------------------
+#
+# R2-1 / R2-2: a clean ``fsync`` of the locked descriptor used to acknowledge a
+# row that descriptor never supplied (the read went through the PATHNAME and the
+# queue's stat cache) or a row the writer itself had rejected as unframed (the
+# tolerant reader still parses a row missing only its LF). The confirmation is
+# now one object: the rows are read from the held descriptor, must all be
+# LF-framed, and that same inode at that same size is what gets synced.
+
+
+def _swap_in_during_path_reads(monkeypatch: pytest.MonkeyPatch, log: Path, twin: Path) -> list[int]:
+    """Install ``twin`` at the log's path for the duration of every PATHNAME read.
+
+    The locked inode is put back before the read returns, so a later ``fsync``
+    and inode check on the locked descriptor both pass — the window the review
+    used. Counts the reads it served.
+    """
+    real_read = store.read_events
+    aside = log.with_name("aside")
+    served: list[int] = []
+
+    def swapped(session_directory: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        os.rename(log, aside)
+        os.rename(twin, log)
+        try:
+            served.append(1)
+            return real_read(session_directory, **kwargs)
+        finally:
+            os.rename(log, twin)
+            os.rename(aside, log)
+
+    monkeypatch.setattr(store, "read_events", swapped)
+    return served
+
+
+def _twin_with_the_keyed_row(tmp_path: Path, queue: AskQueue) -> Path:
+    """A second inode holding the only keyed row, minted by the real queue elsewhere."""
+    other = _queue(tmp_path / "elsewhere")
+    assert _keyed(other)["ok"]
+    twin = queue.session_dir / "twin"
+    queue.session_dir.mkdir(parents=True, exist_ok=True)
+    twin.write_bytes(store.asks_log_path(other.session_dir).read_bytes())
+    return twin
+
+
+def test_r2_1_keyed_enqueue_never_acknowledges_a_row_the_locked_inode_does_not_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    twin = _twin_with_the_keyed_row(tmp_path, queue)
+    log = store.asks_log_path(queue.session_dir)
+    log.touch()  # inode A: current, empty, the one the lock is taken on
+    with monkeypatch.context() as patch:
+        served = _swap_in_during_path_reads(patch, log, twin)
+        result = _keyed(queue)
+    on_disk = store.read_events(queue.session_dir)
+    # Whatever the answer, it must describe inode A: an acknowledgement needs
+    # the row to be there, framed. (Before the fix: ``existing`` over zero rows.)
+    if result.get("ok"):
+        assert [row["ask_id"] for row in on_disk] == [result["details"]["ask_id"]]
+        assert result["details"]["status"] == "queued"
+        assert log.read_bytes().endswith(b"\n")
+    else:
+        assert on_disk == []
+    assert served or result.get("ok")  # the race fixture was live for any pathname read
+
+
+def test_r2_1_bridge_recovery_never_finds_a_row_the_locked_inode_does_not_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.team_bridge.test_h5_queue_idem import MESSAGE_ID, SCOPE
+
+    queue = _queue(tmp_path)
+    twin = _twin_with_the_keyed_row(tmp_path, queue)
+    log = store.asks_log_path(queue.session_dir)
+    log.touch()
+    stub = _bridge_stub(tmp_path)
+    with monkeypatch.context() as patch:
+        served = _swap_in_during_path_reads(patch, log, twin)
+        verdict = stub.lookup(MESSAGE_ID, SCOPE)
+    assert served  # the unlocked first scan did see the twin's row
+    assert verdict == ("unavailable", "", "ask_log_unconfirmed")
+    assert log.read_bytes() == b""  # a lookup never writes
+    assert stub.lookup(MESSAGE_ID, SCOPE)[0] == "absent"
+
+
+def _drop_the_newline_once(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """A REAL short write: every byte of the row but its LF reaches the file."""
+    real_write = os.write
+    seen: list[tuple[int, int]] = []
+
+    def short(fd: int, data: bytes) -> int:
+        if not seen:
+            seen.append((real_write(fd, data[:-1]), len(data)))
+            return seen[0][0]
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", short)
+    return seen
+
+
+def test_r2_2_a_row_missing_only_its_newline_is_never_promoted_to_an_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.team_bridge.test_h5_queue_idem import MESSAGE_ID, SCOPE
+
+    queue = _queue(tmp_path)
+    log = store.asks_log_path(queue.session_dir)
+    with monkeypatch.context() as patch:
+        seen = _drop_the_newline_once(patch)
+        first = _keyed(queue)
+    assert seen and seen[0][0] == seen[0][1] - 1
+    assert first["ok"] is False and first["unconfirmed"] is True
+    torn = log.read_bytes()
+    assert torn and not torn.endswith(b"\n")
+    assert len(store.read_events(queue.session_dir)) == 1  # the tolerant view DOES parse it
+
+    retry = _keyed(queue)  # same key: not "existing", not a second mint
+    assert retry["ok"] is False and retry["unconfirmed"] is True
+    assert "details" not in retry
+    stub = _bridge_stub(tmp_path)
+    assert stub.lookup(MESSAGE_ID, SCOPE) == ("unavailable", "", "ask_log_unconfirmed")
+    assert log.read_bytes() == torn  # the tail is left exactly as it was found
+
+
+def test_r2_2_an_unparseable_torn_tail_is_indeterminate_not_absent(tmp_path: Path) -> None:
+    """The keyed row may be the fragment: an unframed tail never permits a mint."""
+    queue = _queue(tmp_path)
+    queue.session_dir.mkdir(parents=True, exist_ok=True)
+    log = store.asks_log_path(queue.session_dir)
+    torn = json.dumps(_queued("a-old")).encode() + b'\n{"v":1,"kind":"queued","ask_'
+    log.write_bytes(torn)
+    result = _keyed(queue)
+    assert result["ok"] is False and result["unconfirmed"] is True
+    assert log.read_bytes() == torn
+
+
+def test_r2_the_locked_read_is_the_descriptors_and_only_it_can_be_confirmed(
+    session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert store.append_event(session, _queued("a-1"))
+    log = _log(session)
+    with store.AskLogWriter(session) as writer:
+        assert writer.confirm_current() is False  # no descriptor read to vouch for
+        assert [e["ask_id"] for e in writer.read_events() or []] == ["a-1"]
+        assert writer.confirm_current() is True
+        assert writer.append(_queued("a-2"))  # the snapshot is spent by a write
+        assert writer.confirm_current() is False
+        assert [e["ask_id"] for e in writer.read_events() or []] == ["a-1", "a-2"]
+
+        # a previous-build writer appends unlocked AFTER the read: the snapshot
+        # no longer describes the log, so nothing is confirmed or appended on it
+        before_foreign = log.read_bytes()
+        foreign = os.open(log, store.append_flags())
+        try:
+            os.write(foreign, json.dumps(_queued("a-legacy")).encode() + b"\n")
+        finally:
+            os.close(foreign)
+        assert writer.confirm_current() is False
+        assert writer.append_outcome(_queued("a-3")) == store.APPEND_REFUSED
+        assert log.read_bytes().startswith(before_foreign)
+        assert [e["ask_id"] for e in writer.read_events() or []] == ["a-1", "a-2", "a-legacy"]
+
+        # replaced between the read and the sync: the synced inode is not current
+        real_fsync = os.fsync
+        twin = session / "twin"
+        twin.write_bytes(log.read_bytes())
+
+        def swap_then_sync(fd: int) -> None:
+            os.replace(twin, log)
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", swap_then_sync)
+        assert writer.confirm_current() is False
+        assert writer.read_events() is None  # the path now names another inode
+    assert [e["ask_id"] for e in store.read_events(session)] == ["a-1", "a-2", "a-legacy"]
+
+
+def test_r2_the_locked_read_refuses_an_unterminated_tail_and_an_unheld_lock(
+    session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    whole = json.dumps(_queued("a-1")).encode() + b"\n"
+    torn = whole + json.dumps(_queued("a-2")).encode()  # parseable, but no LF
+    _log(session).write_bytes(torn)
+    assert len(store.read_events(session)) == 2  # the tolerant path view
+    with store.AskLogWriter(session) as writer:
+        assert writer.read_events() is None
+        assert writer.confirm_current() is False
+    assert _log(session).read_bytes() == torn
+    _log(session).write_bytes(whole)
+    monkeypatch.setattr(store, "_try_lock", lambda fd: False)
+    with store.AskLogWriter(session) as writer:
+        assert not writer.acquired
+        assert writer.read_events() is None and writer.confirm_current() is False
