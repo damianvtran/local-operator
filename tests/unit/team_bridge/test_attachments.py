@@ -653,6 +653,10 @@ def _connector_rig(
             "deliver",
             receipt=allow_receipt,
             attachments_hash=carrier.attachments_hash if carrier is not None else None,
+            rendered_version=SCREENING_VERSION_V3 if carrier is not None else None,
+            rendered_template_sha256=(
+                SCREENING_TEMPLATE_V3_SHA256 if carrier is not None else None
+            ),
         )
 
     async def fake_deliver(owner: Any, payload: str, **kwargs: Any) -> str:
