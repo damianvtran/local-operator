@@ -2084,6 +2084,14 @@ def _apply_capability_change(
         **fields,
     )
     if live is not None:
+        if live.get("streams_incomplete"):
+            # The grant IS saved, but a stream's egress could not be VERIFIED stopped; say
+            # so rather than let the receipt read as complete.
+            print(
+                f"warning: {live['streams_incomplete']} open session stream(s) could not be "
+                "confirmed stopped; restarting this device's relay ends them",
+                file=sys.stderr,
+            )
         return (
             CapabilityChange(
                 device_id=str(live.get("device_id") or device_id),

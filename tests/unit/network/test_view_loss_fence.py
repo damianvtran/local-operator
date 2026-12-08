@@ -261,27 +261,41 @@ class _Sock:
         self.sent.append(data)
 
 
-def _writer_link(*, admitted: bool) -> tuple[Any, list[tuple[Any, str]]]:
-    """A bare ``PeerLink`` whose writer is real and whose server is a recording stub."""
+def _writer_link(*, admitted: bool, sock: Any = None) -> tuple[Any, list[str], Any]:
+    """A bare ``PeerLink`` whose writer is real and whose server is a recording stub.
+
+    Returns ``(link, ids the server was asked to tear down, the stream registered)``.
+    """
     from local_operator.network.relay import PeerLink
 
-    ended: list[tuple[Any, str]] = []
+    denied: list[str] = []
     link = object.__new__(PeerLink)
     link._closed = threading.Event()  # noqa: SLF001
-    link._fenced_streams = {}  # noqa: SLF001
+    link._flushing = threading.Event()  # noqa: SLF001
+    link._wake = threading.Event()  # noqa: SLF001
+    link._reader = None  # noqa: SLF001
+    link._egress_live = {}  # noqa: SLF001
     link._egress_cs = threading.Lock()  # noqa: SLF001
     link.codec = cast(Any, SimpleNamespace(seal=lambda frame: json.dumps(frame).encode()))
-    link.sock = cast(Any, _Sock())
+    link.sock = cast(Any, sock if sock is not None else _Sock())
     link.bytes_out = 0
     link.frames_out = 0
+
+    def fence(stream: Any) -> None:
+        stream.fenced = True
+        denied.append(stream.stream_id)
+
     link.server = cast(
         Any,
         SimpleNamespace(
             _egress_admitted=lambda _link: admitted,
-            _schedule_stream_end=lambda lnk, sid: ended.append((lnk, sid)),
+            _fence_denied_stream=fence,
+            link_closed=lambda *_a, **_k: None,
         ),
     )
-    return link, ended
+    stream = SimpleNamespace(stream_id="s1", fenced=False)
+    link.register_egress(stream)
+    return link, denied, stream
 
 
 def _written(link: Any) -> list[dict[str, Any]]:
@@ -294,32 +308,51 @@ CLOSED = {"op": "net_stream", "action": "closed", "stream": "s1", "reason": "vie
 
 def test_the_writer_drops_a_push_when_the_grant_lapsed_while_it_was_queued() -> None:
     """Admission is decided at the socket, not when the frame was queued."""
-    link, ended = _writer_link(admitted=False)
+    link, denied, stream = _writer_link(admitted=False)
 
     link._write(PUSH)  # noqa: SLF001
 
     assert _written(link) == []
-    assert [sid for _link, sid in ended] == ["s1"]
-    assert "s1" in link._fenced_streams  # noqa: SLF001
+    assert denied == ["s1"] and stream.fenced
+    link._write(PUSH)  # noqa: SLF001 — now dropped on the flag, without asking again
+    assert denied == ["s1"]
 
 
-def test_the_writer_sends_an_admitted_push_and_a_fence_outlives_the_close_notice() -> None:
-    """A fence lasts the link, so a push raced in behind ``closed`` is still dropped."""
-    link, ended = _writer_link(admitted=True)
+def test_an_orderly_streams_last_frames_are_written_before_its_generation_is_retired() -> None:
+    """Authorized data queued behind the owner's last frame is still owed to the peer."""
+    link, denied, _stream = _writer_link(admitted=True)
 
     link._write(PUSH)  # noqa: SLF001
-    assert link.fence_stream("s1", wait_s=0.5) is True
-    link._write(PUSH)  # noqa: SLF001 — fenced now: dropped
-    link._write(CLOSED)  # noqa: SLF001 — control frame: written
-    link._write(PUSH)  # noqa: SLF001 — a producer's last frame, behind the notice: dropped
+    link._write(PUSH)  # noqa: SLF001 — the owner's last frames...
+    link._write(CLOSED)  # noqa: SLF001 — ...then its notice retires the generation
+    link._write(PUSH)  # noqa: SLF001 — behind the notice: unknown generation, dropped
+
+    assert _written(link) == [PUSH, PUSH, CLOSED]
+    assert not denied and "s1" not in link._egress_live  # noqa: SLF001
+
+
+def test_a_push_for_a_stream_that_was_never_registered_is_dropped() -> None:
+    link, denied, _stream = _writer_link(admitted=True)
+
+    link._write({**PUSH, "stream": "never-opened"})  # noqa: SLF001
+
+    assert _written(link) == [] and not denied
+
+
+def test_a_fenced_stream_stays_dropped_through_its_close_notice() -> None:
+    link, _denied, stream = _writer_link(admitted=True)
+    link._write(PUSH)  # noqa: SLF001
+    stream.fenced = True
+
+    link._write(PUSH)  # noqa: SLF001 — fenced: dropped
+    link._write(CLOSED)  # noqa: SLF001 — the notice itself is control traffic: written
+    link._write(PUSH)  # noqa: SLF001 — raced in behind it: dropped
 
     assert _written(link) == [PUSH, CLOSED]
-    assert not ended
-    assert "s1" in link._fenced_streams  # noqa: SLF001
 
 
-def test_a_fence_reports_false_while_a_handoff_is_stuck_and_true_once_it_finishes() -> None:
-    link, _ended = _writer_link(admitted=True)
+def test_quiescence_is_reported_false_while_a_handoff_is_stuck_and_true_once_it_ends() -> None:
+    link, _denied, _stream = _writer_link(admitted=True)
     entered, release = threading.Event(), threading.Event()
 
     def slow_handoff() -> None:
@@ -330,31 +363,76 @@ def test_a_fence_reports_false_while_a_handoff_is_stuck_and_true_once_it_finishe
     threading.Thread(target=slow_handoff, daemon=True).start()
     assert entered.wait(5)
 
-    assert link.fence_stream("s1", wait_s=0.2) is False, "a handoff was still in progress"
+    assert link.quiesce_egress(wait_s=0.2) is False, "a handoff was still in progress"
     release.set()
-    assert link.fence_stream("s1", wait_s=5.0) is True
+    assert link.quiesce_egress(wait_s=5.0) is True
+
+
+def test_an_abort_unblocks_a_handoff_stuck_on_a_peer_that_does_not_read() -> None:
+    """The explicit transport abort, on a REAL socket: it must free the stuck writer.
+
+    The peer never reads, so ``sendall`` of a large frame blocks in the kernel with the
+    egress section held. ``quiesce_egress`` cannot succeed; ``abort`` must shut the socket
+    down (failing that ``sendall``), and only report True once the section is verifiably
+    free -- and no later push may begin.
+    """
+    import socket
+
+    mine, theirs = socket.socketpair()
+    mine.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    theirs.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    try:
+        link, _denied, _stream = _writer_link(admitted=True, sock=mine)
+        link.codec = cast(Any, SimpleNamespace(seal=lambda frame: frame["frame"]["blob"]))
+        big = {**PUSH, "frame": {"blob": b"x" * (16 * 1024 * 1024)}}
+        outcome: list[BaseException | None] = []
+
+        def writer() -> None:
+            try:
+                link._write(big)  # noqa: SLF001
+                outcome.append(None)
+            except OSError as exc:
+                outcome.append(exc)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while link._egress_cs.acquire(blocking=False):  # noqa: SLF001
+            link._egress_cs.release()  # noqa: SLF001 — writer not inside the section yet
+            assert time.monotonic() < deadline, "the writer never entered its handoff"
+            time.sleep(0.01)
+
+        assert link.quiesce_egress(wait_s=0.2) is False
+
+        assert link.abort("test-abort", wait_s=5.0) is True
+        thread.join(5)
+        assert not thread.is_alive() and outcome, "the stuck handoff was not released"
+        assert not link.alive
+        link._write(PUSH)  # noqa: SLF001 — nothing may begin after the abort
+        assert link.abort("again", wait_s=1.0) is True, "abort is idempotent"
+    finally:
+        mine.close()
+        theirs.close()
 
 
 class _TeardownLink:
-    def __init__(self, *, quiescent: bool, accepts_notice: bool = True) -> None:
-        self.alive = True
+    def __init__(self, *, quiescent: bool, abort_verified: bool = True, accepts: bool = True):
         self.quiescent = quiescent
-        self.accepts_notice = accepts_notice
+        self.abort_verified = abort_verified
+        self.accepts = accepts
         self.sent: list[dict[str, Any]] = []
-        self.closed_with: list[tuple[str, float]] = []
-        self.fenced: list[str] = []
+        self.aborted: list[str] = []
 
-    def fence_stream(self, stream_id: str, **_kwargs: Any) -> bool:
-        self.fenced.append(stream_id)
+    def quiesce_egress(self, **_kwargs: Any) -> bool:
         return self.quiescent
+
+    def abort(self, reason: str, **_kwargs: Any) -> bool:
+        self.aborted.append(reason)
+        return self.abort_verified
 
     def send(self, frame: dict[str, Any], **_kwargs: Any) -> bool:
         self.sent.append(frame)
-        return self.accepts_notice
-
-    def close(self, reason: str, *, flush_s: float = 0.0) -> None:
-        self.closed_with.append((reason, flush_s))
-        self.alive = False
+        return self.accepts
 
 
 def _teardown(link: Any) -> tuple[Any, Any, list[str]]:
@@ -368,20 +446,26 @@ def _teardown(link: Any) -> tuple[Any, Any, list[str]]:
         link=cast(Any, link),
         dial=cast(Any, object()),
     )
-    stub = SimpleNamespace(
-        _close_stream=lambda sid, **_kw: closed.append(sid),
-    )
+    stub = SimpleNamespace(_close_stream=lambda sid, **_kw: closed.append(sid))
     return RelayServer._end_fenced_stream, (stub, stream), closed
 
 
-def test_a_teardown_that_cannot_quiesce_aborts_the_transport_without_flushing() -> None:
-    link = _TeardownLink(quiescent=False)
+def test_a_teardown_that_cannot_quiesce_aborts_and_reports_what_the_abort_proved() -> None:
+    link = _TeardownLink(quiescent=False, abort_verified=True)
     end, (stub, stream), closed = _teardown(link)
 
     assert end(stub, stream) is True
-
-    assert link.closed_with == [("egress-not-quiescent", 0.0)]
+    assert link.aborted == ["egress-not-quiescent"] and stream.aborted
+    assert not link.sent, "the peer is not told over a transport that was aborted"
     assert closed == ["s9"] and stream.fenced and stream.ended.is_set()
+
+
+def test_a_teardown_whose_abort_is_not_verified_reports_incomplete_not_success() -> None:
+    link = _TeardownLink(quiescent=False, abort_verified=False)
+    end, (stub, stream), closed = _teardown(link)
+
+    assert end(stub, stream) is False
+    assert stream.quiesced is False and closed == ["s9"], "resources are still released"
 
 
 def test_a_quiescent_teardown_tells_the_peer_and_a_second_caller_joins_it() -> None:
@@ -391,11 +475,11 @@ def test_a_quiescent_teardown_tells_the_peer_and_a_second_caller_joins_it() -> N
     assert end(stub, stream) is True
     assert end(stub, stream) is True  # joined, not repeated
     assert [f["action"] for f in link.sent] == ["closed"]
-    assert link.fenced == ["s9"] and closed == ["s9"] and not link.closed_with
+    assert closed == ["s9"] and not link.aborted
 
 
 def test_a_close_notice_that_cannot_be_queued_still_releases_the_stream() -> None:
-    link = _TeardownLink(quiescent=True, accepts_notice=False)
+    link = _TeardownLink(quiescent=True, accepts=False)
     end, (stub, stream), closed = _teardown(link)
 
     assert end(stub, stream) is True
@@ -408,7 +492,7 @@ def test_a_second_teardown_waits_for_the_first_to_finish() -> None:
     gate = threading.Event()
 
     class _Slow(_TeardownLink):
-        def fence_stream(self, stream_id: str, **_kwargs: Any) -> bool:
+        def quiesce_egress(self, **_kwargs: Any) -> bool:
             gate.wait(5)
             return True
 
@@ -426,28 +510,30 @@ def test_a_second_teardown_waits_for_the_first_to_finish() -> None:
         target=lambda: results.append(RelayServer._end_fenced_stream(stub, stream)), daemon=True
     )
     first.start()
-    deadline = time.monotonic() + 5
-    while not stream.ending and time.monotonic() < deadline:
-        time.sleep(0.01)
+    time.sleep(0.2)
     second = threading.Thread(
         target=lambda: results.append(RelayServer._end_fenced_stream(stub, stream)), daemon=True
     )
     second.start()
     time.sleep(0.2)
-    assert results == [], "the second caller reported success before the first finished"
+    assert results == [], "neither caller may report before the egress is verified idle"
     gate.set()
     first.join(5)
     second.join(5)
     assert results == [True, True]
 
 
-def _record(**row: Any) -> Any:
-    member = SimpleNamespace(
-        device_id="d_peer", previous_ids=[], active=True, capabilities=["list", "view"]
-    )
-    for key, value in row.items():
-        setattr(member, key, value)
-    return SimpleNamespace(epoch=3, members=[member])
+def _raw(**row: Any) -> dict[str, Any]:
+    """A network record as STORED (raw JSON), with one member row for ``d_peer``."""
+    member: dict[str, Any] = {
+        "device_id": "d_peer",
+        "previous_ids": [],
+        "lifecycle": "active",
+        "removed_at": None,
+        "capabilities": ["list", "view"],
+    }
+    member.update(row)
+    return {"epoch": 3, "members": [member], "removed_ids": []}
 
 
 def _link_double(**fields: Any) -> Any:
@@ -462,47 +548,76 @@ def _link_double(**fields: Any) -> Any:
     return SimpleNamespace(**base)
 
 
-def _decide(record: Any, link: Any) -> str:
+def _decide(raw: Any, link: Any) -> str:
     from local_operator.network.relay import RelayServer
 
     def load(_network_id: str) -> Any:
-        if isinstance(record, BaseException):
-            raise record
-        return record
+        if isinstance(raw, BaseException):
+            raise raw
+        return raw
 
-    stub = SimpleNamespace(store_view=SimpleNamespace(network=load))
+    stub = SimpleNamespace(store_view=SimpleNamespace(raw_network=load))
     return RelayServer._view_decision(stub, link)  # type: ignore[arg-type]
 
 
-def test_the_decision_separates_allow_deny_and_unknown_from_a_validated_record() -> None:
-    assert _decide(_record(), _link_double()) == "allow"
-    rotated = _record(device_id="d_new", previous_ids=["d_peer"])
+def test_the_decision_separates_allow_deny_and_unknown_from_the_raw_record() -> None:
+    assert _decide(_raw(), _link_double()) == "allow"
+    rotated = _raw(device_id="d_new", previous_ids=["d_peer"])
     assert _decide(rotated, _link_double()) == "allow", "a rotated device's old id still resolves"
+    assert _decide(_raw(lifecycle="draining"), _link_double()) == "allow"
 
-    # A record that LOADED and VALIDATED and says no: a definitive denial.
+    # A record that validated and says no: a definitive denial.
+    burned = _raw()
+    burned["removed_ids"] = ["d_peer"]
     for label, record in {
-        "no view": _record(capabilities=["list"]),
-        "no capability at all": _record(capabilities=[]),
-        "inactive": _record(active=False),
-        "no such member": _record(device_id="d_other"),
+        "no view": _raw(capabilities=["list"]),
+        "no capability at all": _raw(capabilities=[]),
+        "removed": _raw(removed_at=1700000000.0),
+        "expired": _raw(lifecycle="expired"),
+        "no such member": _raw(device_id="d_other"),
+        "burned id": burned,
     }.items():
         assert _decide(record, _link_double()) == "deny", label
 
     # Everything this relay cannot vouch for: unavailable, never "no" and never "yes".
+    # Each of these is a shape the DECODER would have repaired into a confident answer.
+    def without(key: str) -> dict[str, Any]:
+        record = _raw()
+        del record["members"][0][key]
+        return record
+
+    junk_row = _raw()
+    junk_row["members"].append("not-an-object")
+    no_device_id = _raw()
+    no_device_id["members"].append({"capabilities": ["view"]})
+    bad_burned = _raw()
+    bad_burned["removed_ids"] = "d_peer"
     unknowns: dict[str, Any] = {
-        "caps not a list": _record(capabilities="view"),
-        "caps hold a non-string": _record(capabilities=["view", 7]),
-        "alias not iterable": _record(previous_ids=None),
-        "alias holds a non-string": _record(previous_ids=[1]),
+        "caps absent (decoder default: none)": without("capabilities"),
+        "lifecycle absent (decoder default: active)": without("lifecycle"),
+        "removed_at absent (decoder default: live)": without("removed_at"),
+        "lifecycle of an unknown value": _raw(lifecycle="whatever"),
+        "removed_at a string": _raw(removed_at="never"),
+        "removed_at a bool": _raw(removed_at=False),
+        "caps not a list": _raw(capabilities="view"),
+        "caps hold a non-string": _raw(capabilities=["view", 7]),
+        "alias not a list": _raw(previous_ids=None),
+        "alias holds a non-string": _raw(previous_ids=[1]),
+        "a row that is not an object (decoder drops it)": junk_row,
+        "a row without a device id": no_device_id,
+        "removed_ids not a list": bad_burned,
+        "members not a list": {"epoch": 3, "members": {}},
+        "record not an object": ["x"],
         "unreadable record": RuntimeError("torn"),
         "no record": None,
-        "bool epoch on the record": SimpleNamespace(epoch=True, members=_record().members),
+        "bool epoch on the record": {**_raw(), "epoch": True},
+        "epoch missing": {"members": _raw()["members"]},
     }
     for label, record in unknowns.items():
         assert _decide(record, _link_double()) == "unknown", label
 
-    ambiguous = _record()
-    ambiguous.members.append(SimpleNamespace(**vars(ambiguous.members[0])))
+    ambiguous = _raw()
+    ambiguous["members"].append(dict(ambiguous["members"][0]))
     assert _decide(ambiguous, _link_double()) == "unknown", "two rows answer to one id"
 
     for label, link in {
@@ -512,7 +627,7 @@ def test_the_decision_separates_allow_deny_and_unknown_from_a_validated_record()
         "closed link": _link_double(alive=False),
         "empty device id": _link_double(device_id=""),
     }.items():
-        assert _decide(_record(), link) == "unknown", label
+        assert _decide(_raw(), link) == "unknown", label
 
 
 def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
@@ -526,8 +641,8 @@ def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
     new_link = SimpleNamespace(network_id="n1", device_id="d_new", alive=True)
     other_link = SimpleNamespace(network_id="n1", device_id="d_other", alive=True)
     streams = {
-        "a": SimpleNamespace(stream_id="a", dial=object(), link=old_link),
-        "b": SimpleNamespace(stream_id="b", dial=object(), link=new_link),
+        "a": SimpleNamespace(stream_id="a", dial=object(), link=old_link, aborted=False),
+        "b": SimpleNamespace(stream_id="b", dial=object(), link=new_link, aborted=False),
         "c": SimpleNamespace(stream_id="c", dial=object(), link=other_link),
         "v": SimpleNamespace(stream_id="v", dial=None, link=new_link),
     }
@@ -535,12 +650,12 @@ def test_the_fence_targets_the_canonical_member_not_only_the_link_id() -> None:
         store_view=SimpleNamespace(network=lambda _nid: record),
         _streams=streams,
         _streams_lock=threading.Lock(),
-        _end_fenced_stream=lambda stream: ended.append(stream.stream_id),
+        _end_fenced_stream=lambda stream: ended.append(stream.stream_id) or True,
     )
 
     count = RelayServer._fence_view_streams(stub, "n1", "d_new")  # type: ignore[arg-type]
 
-    assert sorted(ended) == ["a", "b"] and count == (2, 0)
+    assert sorted(ended) == ["a", "b"] and count == (2, 0, 0)
 
 
 def test_the_owner_answers_the_view_probe_explicitly_even_when_nothing_is_granted(
