@@ -773,6 +773,24 @@ PROJECT_REMINDER_MESSAGE_TYPE = "project_reminder"
 #: becomes model-visible by being here.
 DIVERGENCE_NOTICE_MESSAGE_TYPE = "divergence_notice"
 
+#: The custom-message type of a TEAM RE-DERIVATION notice: a resumed session's
+#: locally chosen team binding followed a prose-only or narrowing definition
+#: edit instead of refusing (``network/move_team.py``, "Local re-derivation").
+#: Written ONCE per re-derivation by ``Session._journal_team_rederivation``,
+#: with the sentence in ``details["text"]`` (``move_team.rederivation_notice``,
+#: built from the session journal row ``team-rederivations.jsonl``).
+#:
+#: A transcript row because the restore runs in the owning runtime, which a TUI
+#: viewer, ``lop exec``, the desktop and the phone never see (review round 1,
+#: R1 on #4983): the desktop reducer paints a message-row custom's
+#: ``details.text``, the TUI has its branch in ``tui/session_presentation.py``,
+#: and the phone falls to its generic notice row. NOT model-visible (absent from
+#: ``MODEL_VISIBLE_INJECTED_TYPES``): the model already runs under the new
+#: definition; the notice is for the operator. Bookkeeping for the activity
+#: clock (``transcript.BOOKKEEPING_CUSTOM_TYPES``): opening a session is not
+#: working in it.
+TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE = "team_rederivation_notice"
+
 #: Every ``CustomMessage`` type ``harness/render.py`` delivers to the MODEL as a
 #: user turn — the ONE list of "the model genuinely received this text".
 #:

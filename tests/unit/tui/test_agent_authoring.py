@@ -91,7 +91,7 @@ async def test_user_editor_can_only_attest_current_global_prose(tmp_path, monkey
             # The concurrent edit is unreceipted but prose-only: the local
             # binding re-derives (move_team "Local re-derivation") and says so.
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
-            assert resumed.attachment_restore_info and not resumed.attachment_restore_notice
+            assert not resumed.attachment_restore_notice
         else:
             assert not resumed.active_team_name and resumed.attachment_restore_notice
     finally:

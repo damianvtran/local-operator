@@ -416,7 +416,9 @@ def _admission_failure_detail(error: BaseException) -> str:
             RuntimeRetiring,
         ),
     ):
-        # Safe by construction: these carry no owner-supplied text.
+        # Safe by construction: these carry no owner-supplied text, except
+        # ``AttachmentUnavailable.detail`` -- a widened team's reason, built from
+        # local definition names and sanitised/capped by ``admission_error``.
         return f"failed; {error}"
     if isinstance(error, TimeoutError):
         # BEFORE the ConnectionError arm: ``OwnerAckTimeout`` subclasses both,

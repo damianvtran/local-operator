@@ -1304,8 +1304,8 @@ async def test_resumed_local_team_uses_approved_manager_instructions(
         assert authority.rederived is not None
         prior = json.loads(before_preview)[move_team.KEY]
         rebound = json.loads(binding.read_bytes())[move_team.KEY]
-        assert authority.rederived["old_digest"] == prior["digest"]
-        assert authority.rederived["new_digest"] == rebound["digest"]
+        assert authority.rederived["team_old_digest"] == prior["digest"]
+        assert authority.rederived["team_new_digest"] == rebound["digest"]
         assert rebound["explicit_local"] is True and rebound != prior
         rows = (directory / move_team.REDERIVATION_JOURNAL_NAME).read_text().splitlines()
         assert len(rows) == 1 and json.loads(rows[0])["team"] == team.name
@@ -1437,7 +1437,7 @@ async def test_live_owner_retries_local_team_after_receipt_publication(
     monkeypatch.setattr(
         move_team,
         "_rederivation_widening",
-        lambda *_args, **_kwargs: "re-derivation refused by this fixture",
+        lambda *_args, **_kwargs: ("re-derivation refused by this fixture", []),
     )
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     actor = f"agent:{sid}" if case == "autonomous" else "desktop"

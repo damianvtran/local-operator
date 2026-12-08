@@ -24507,13 +24507,6 @@ class OperatorApp(App[None]):
         detail = str(getattr(session, "attachment_restore_notice", "") or "")
         if detail:
             self._system_notice(detail, "warning")
-        # A team binding re-derived from a prose-only/narrowed local edit: news,
-        # not a fault, so the same line at "info" level (move_team "Local
-        # re-derivation"). The session sets it only on the open that re-derived.
-        rederived = str(getattr(session, "attachment_restore_info", "") or "")
-        if rederived and rederived != self._interaction.restored_team_info:
-            self._interaction.restored_team_info = rederived
-            self._system_notice(rederived, "info")
         goal = str(getattr(session, "goal", "") or "").strip()
         if goal and goal != self._interaction.restored_goal_notice:
             self._interaction.restored_goal_notice = goal

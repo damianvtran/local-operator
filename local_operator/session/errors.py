@@ -20,7 +20,7 @@ from local_operator.session.runtime.types import (
 class AttachmentUnavailable(ValueError):
     code = "unresolved_attachment"
 
-    def __init__(self) -> None:
+    def __init__(self, detail: str = "") -> None:
         # Keyed (``session.attachment.refusal``) and rebuilt from ``code`` on
         # the viewer (:func:`admission_error`), so the peer and the owner read
         # the same remedy. It names the explicit re-attach (``/team <name>``)
@@ -30,7 +30,22 @@ class AttachmentUnavailable(ValueError):
         from local_operator.i18n.keys import session_attachment
         from local_operator.i18n.messages import render_resolved
 
-        super().__init__(render_resolved(session_attachment.refusal()))
+        # ``detail``: WHY a stored team was refused, when that is a widening
+        # of a local re-derivation (``Session.attachment_refusal_detail``,
+        # e.g. "role 'reviewer' gained tool pins: browser; run /team qa ...").
+        # The generic sentence cannot name the role or the one-step repair,
+        # and exec/the desktop/a viewer show nothing else (review round 1, R1
+        # on #4983). It crosses as its own bounded field (``error_detail``)
+        # and is sanitised again by :func:`admission_error`, the same carriage
+        # ``error_name``/``error_report`` use; absent, the sentence is bare.
+        self.detail = detail
+        sentence = render_resolved(session_attachment.refusal())
+        # i18n: ignore technical diagnostic appended verbatim (local definition names)
+        super().__init__(f"{sentence} ({detail})" if detail else sentence)
+
+
+#: Cap on :attr:`AttachmentUnavailable.detail` on the wire (sender and decoder).
+ATTACHMENT_DETAIL_LIMIT = 600
 
 
 class AttachmentMissing(ValueError):
@@ -1084,6 +1099,7 @@ def admission_error(
     child_code: str | None = None,
     resumable: bool | None = None,
     job_id: str | None = None,
+    detail: str | None = None,
 ) -> ValueError | None:
     """Decode only an enumerated category, never owner-supplied message text.
 
@@ -1150,7 +1166,9 @@ def admission_error(
             format_unsupported=format_unsupported is True,
         )
     if code == AttachmentUnavailable.code:
-        return AttachmentUnavailable()
+        # The widening reason rides ``error_detail`` like ``error_name``:
+        # sanitised and capped here, and absent on an older owner's frame.
+        return AttachmentUnavailable(detail=_wire_text(detail, limit=ATTACHMENT_DETAIL_LIMIT))
     if code == DocumentCarriageUnsupported.code:
         return DocumentCarriageUnsupported()
     if code == AttachmentMissing.code:

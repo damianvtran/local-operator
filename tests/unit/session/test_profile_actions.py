@@ -273,11 +273,17 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
             # current definitions (move_team "Local re-derivation") and says
             # so once instead of refusing the conversation.
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
-            assert resumed.attachment_restore_info and not resumed.attachment_restore_notice
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
         elif case == "widened-role":
             assert resumed.active_team is None and resumed.attachment_restore_notice
-            with pytest.raises(AttachmentUnavailable):
+            with pytest.raises(AttachmentUnavailable) as refused:
                 await send()
+            # The real serving admission names WHAT widened and the repair
+            # (review round 1, R1 on #4983), not only the generic sentence.
+            assert refused.value.detail == resumed.attachment_restore_notice
+            assert f"run /team {team.name} in this session" in str(refused.value)
             assert not handle.has_admitted_command(command_id) and not stream.requests
             assert json.loads(binding.read_bytes())[move_team.KEY] == original
             return
@@ -542,7 +548,9 @@ async def test_local_continuation_composes_only_one_exact_proposal(tmp_path, cas
         if case in {"two-proposals", "rebased", "unapproved", "malformed"}:
             # The proposals do not prove the chain, but it is prose-only: the
             # local binding re-derives (move_team "Local re-derivation").
-            assert resumed.attachment_restore_info and not resumed.attachment_restore_notice
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
         await resumed.prompt("Follow the approved chain without manual reattachment.")
         assert final in stream.requests[0].model_dump_json()
         after = json.loads(binding.read_bytes())[move_team.KEY]

@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.harness.message_types import TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
 from local_operator.resume import write_session_attachment
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -32,6 +33,7 @@ from local_operator.teams import Team, TeamRegistry
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.transcript import NoticeBlock
 from tests.unit.session.test_session import MODEL, ScriptedStream
+from tests.unit.tui.test_app_pilot import _transcript_text
 
 
 def _role_fields(**overrides: Any) -> AgentEditFields:
@@ -681,11 +683,12 @@ async def test_the_team_listing_footer_advertises_the_detach_verb(tmp_path) -> N
 
 
 @pytest.mark.asyncio
-async def test_a_rederived_team_binding_is_announced_once_as_info(tmp_path, monkeypatch) -> None:
+async def test_a_rederived_team_binding_is_announced_once_in_the_transcript(tmp_path) -> None:
     """A team whose manager prose was rewritten after binding restores by
     re-deriving its local binding (move_team "Local re-derivation"). The user
-    hears about it ONCE, through the same restore line at "info" level -- it is
-    news, not a fault -- and a re-adopt of the same session does not repeat it."""
+    hears about it ONCE, as a durable transcript notice (so a viewer, the
+    desktop and the phone replay it too, review round 1 R1 on #4983), painted
+    by the owning TUI at ``note`` weight -- news, not a fault."""
     agents = AgentRegistry(tmp_path)
     lead = agents.create_agent(_role_fields(name="lead", description="Leads", tags=["role"]))
     agents.set_agent_system_prompt(lead.id, "Original lead brief.")
@@ -713,22 +716,24 @@ async def test_a_rederived_team_binding_is_announced_once_as_info(tmp_path, monk
 
     resumed = stored()
     assert resumed.active_team_name == "drift" and not resumed.attachment_restore_notice
-    assert resumed.attachment_restore_info
 
     async def factory() -> Session:
+        await resumed.async_init()
         return resumed
 
     app = OperatorApp(factory)
-    seen: list[tuple[str, str]] = []
-    original = OperatorApp._system_notice
-
-    def spy(self: OperatorApp, text: str, kind: Any = "info", *args: Any, **kwargs: Any) -> Any:
-        seen.append((text, kind))
-        return original(self, text, kind, *args, **kwargs)
-
-    monkeypatch.setattr(OperatorApp, "_system_notice", spy)
-    async with app.run_test(size=(120, 24)) as pilot:
+    async with app.run_test(size=(160, 30)) as pilot:
         await _adopted(app, pilot, resumed)
-        app._report_attachment_restore(resumed)  # a re-adopt of the same session
-    lines = [(text, kind) for text, kind in seen if "current local definition" in text]
-    assert lines == [(resumed.attachment_restore_info, "info")], seen
+        shown = " ".join(_transcript_text(app).split())
+    assert shown.count("Team 'drift' now uses its current local definition") == 1, shown
+    await resumed.dispose()
+
+    again = stored()
+    await again.async_init()
+    notices = [
+        m
+        for m in again.history()
+        if getattr(m, "custom_type", None) == TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
+    ]
+    assert len(notices) == 1  # the matching reopen journals nothing new
+    await again.dispose()

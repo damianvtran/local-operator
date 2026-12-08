@@ -103,6 +103,34 @@ def _binding(directory: Path) -> dict[str, Any]:
     return json.loads((directory / LOCAL_BINDING_NAME).read_text())[KEY]
 
 
+def _notices(directory: Path) -> list[str]:
+    """The re-derivation notices as a COLD reader (viewer, desktop) replays them."""
+    from local_operator.harness.message_types import (
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
+    )
+    from local_operator.session.replay_cache import build_cold_replay
+
+    replay = build_cold_replay(
+        directory, key=None, want_checkpoint=False, through_id=None, strict_cut=False
+    )
+    return [
+        str(message.details["text"])
+        for message in replay.messages
+        if getattr(message, "custom_type", None) == TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
+    ]
+
+
+def _edit_binding(directory: Path, **changes: Any) -> None:
+    path = directory / LOCAL_BINDING_NAME
+    raw = json.loads(path.read_text())
+    for key, value in changes.items():
+        if value is None:
+            raw[KEY].pop(key, None)
+        else:
+            raw[KEY][key] = value
+    path.write_text(json.dumps(raw))
+
+
 async def _reopen(root: Path) -> Any:
     session, _ = _session_with_stored_attachment(root, team=TEAM, scoped_profiles=True)
     return session
@@ -125,9 +153,7 @@ async def test_prose_only_manager_drift_restores_once_with_journal_and_notice(
     try:
         assert reopened.active_team_name == TEAM, reopened.attachment_restore_notice
         assert not reopened.attachment_restore_notice
-        info = reopened.attachment_restore_info
-        assert info.startswith(f"team '{TEAM}' now uses its current local definition"), info
-        assert "instructions changed for lead" in info and REDERIVATION_JOURNAL_NAME in info
+        await reopened.async_init()  # the boot step that journals the notice
         await reopened.prompt("sends are not blocked")
     finally:
         await reopened.dispose()
@@ -139,26 +165,38 @@ async def test_prose_only_manager_drift_restores_once_with_journal_and_notice(
     )
     assert after["manager"]["pins"] == before["manager"]["pins"]
     (row,) = _journal(directory)
-    assert row["team"] == TEAM and row["reason"] == "local definition changed (prose-only)"
-    assert (row["old_digest"], row["new_digest"]) == (before["digest"], after["digest"])
-    assert row["changed_roles"] == [
+    assert row["team"] == TEAM
+    assert row["reason"] == "local definition changed (role definitions, same permissions)"
+    # R4: the team-level digests are named as such, and every change carries
+    # its own old/new digest, so "old == new" at team level is not ambiguous.
+    assert (row["team_old_digest"], row["team_new_digest"]) == (before["digest"], after["digest"])
+    assert row["changes"] == [
         {
-            "role": "lead",
+            "what": "role",
+            "name": "lead",
             "id": before["manager"]["id"],
             "old_digest": before["manager"]["digest"],
             "new_digest": after["manager"]["digest"],
+            "ceiling": "same",
         }
     ]
-    assert row["removed_roles"] == [] and row["removed_teams"] == []
+    assert row["verified"] and all(isinstance(check, str) for check in row["verified"])
+    (notice,) = _notices(directory)
+    assert notice.startswith(f"Team '{TEAM}' now uses its current local definition"), notice
+    assert "definition changed for lead (same permissions)" in notice
+    # S3: the "not widened" clause lists exactly the checks the journal says ran.
+    assert "Checked and not widened: " + "; ".join(row["verified"]) in notice
+    assert REDERIVATION_JOURNAL_NAME in notice
 
     # Second open: the binding now matches, so no notice and no second row.
     again = await _reopen(tmp_path)
     try:
-        assert again.active_team_name == TEAM and not again.attachment_restore_info
-        assert not again.attachment_restore_notice
+        assert again.active_team_name == TEAM and not again.attachment_restore_notice
+        await again.async_init()
     finally:
         await again.dispose()
     assert len(_journal(directory)) == 1
+    assert len(_notices(directory)) == 1
 
 
 def test_mixed_member_and_manager_prose_drift_restores(tmp_path: Path) -> None:
@@ -169,7 +207,7 @@ def test_mixed_member_and_manager_prose_drift_restores(tmp_path: Path) -> None:
         _prose(agents, name, f"Rewritten {name} brief.")
     authority = _restore(tmp_path, directory)
     assert authority.rederived is not None
-    changed = {row["role"] for row in authority.rederived["changed_roles"]}
+    changed = {row["name"] for row in authority.rederived["changes"] if row["what"] == "role"}
     assert changed == {"lead", "designer", "iac-engineer"}
     assert len(_journal(directory)) == 1
 
@@ -189,12 +227,17 @@ def test_roster_contraction_restores_as_narrowed(tmp_path: Path) -> None:
     _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
     authority = _restore(tmp_path, directory)
     assert authority.rederived is not None
-    assert authority.rederived["removed_roles"] == ["qa-tester"]
-    assert [row["role"] for row in authority.rederived["changed_roles"]] == ["lead"]
-    assert authority.rederived["reason"] == "local definition changed (prose-only/narrowed)"
+    changes = authority.rederived["changes"]
+    assert [row["name"] for row in changes if row["what"] == "role"] == ["lead"]
+    (roster,) = [row for row in changes if row["what"] == "roster"]
+    assert roster["removed_roles"] == ["qa-tester"]
+    assert roster["old_structure"] != roster["new_structure"]
+    assert authority.rederived["reason"] == (
+        "local definition changed (role definitions, same permissions; roster contracted)"
+    )
     assert "qa-tester" not in _binding(directory)["delegation"]["roles"]
     notice = move_team.rederivation_notice(authority.rederived)
-    assert "instructions changed for lead" in notice and "removed qa-tester" in notice
+    assert "definition changed for lead" in notice and "removed qa-tester" in notice
 
 
 def test_bare_roster_contraction_still_restores(tmp_path: Path) -> None:
@@ -292,19 +335,28 @@ def test_a_higher_depth_is_a_widening() -> None:
             "may_delegate": True,
             "readonly_shell": False,
         },
-        "delegation": {"teams": {"t": {"id": "i"}}, "roles": {}, "max_depth": 2},
+        "delegation": {
+            "teams": {"t": {"id": "i", "structure": "s"}},
+            "roles": {},
+            "max_depth": 2,
+        },
     }
     actual = {
         **expected,
-        "delegation": {"teams": {"t": {"id": "i"}}, "roles": {}, "max_depth": 3},
+        "delegation": {
+            "teams": {"t": {"id": "i", "structure": "s"}},
+            "roles": {},
+            "max_depth": 3,
+        },
     }
     snapshot = cast(
         Any, SimpleNamespace(teams={}, roles={}, manager=(expected["manager"], None, ""))
     )
-    assert (
-        move_team._rederivation_widening(expected, snapshot, actual) == "delegation depth rose to 3"
+    assert move_team._rederivation_widening(expected, snapshot, actual) == (
+        "delegation depth rose to 3",
+        [],
     )
-    assert move_team._rederivation_widening(expected, snapshot, expected) is None
+    assert move_team._rederivation_widening(expected, snapshot, expected)[0] is None
 
 
 @pytest.mark.parametrize("marker", ["mesh", "fork-boundary", "non-explicit", "team-id"])
@@ -388,6 +440,9 @@ async def test_team_command_repairs_a_widened_binding(tmp_path: Path) -> None:
         notice = refused.attachment_restore_notice
         assert "role 'reviewer' gained tool pins: web_fetch" in notice, notice
         assert notice.endswith(f"run /team {TEAM} in this session to accept the current definition")
+        # R1: the same reason rides the owner's admission refusal (exec,
+        # desktop and attached viewers decode it from ``error_detail``).
+        assert refused.attachment_refusal_detail == notice
         team = refused.team_registry.get_team_by_name(TEAM)
         refused.attach_team(team)  # what /team <name> calls
         assert refused.active_team_name == TEAM
@@ -397,6 +452,399 @@ async def test_team_command_repairs_a_widened_binding(tmp_path: Path) -> None:
     repaired = await _reopen(tmp_path)
     try:
         assert repaired.active_team_name == TEAM and not repaired.attachment_restore_notice
-        assert not repaired.attachment_restore_info
+        assert not repaired.attachment_refusal_detail
     finally:
         await repaired.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Round 1 remediation: team-row authority (S1/R2/R3), older efforts (S2), and
+# cross-process visibility (R1/S4).
+# ---------------------------------------------------------------------------
+
+
+def _slots(root: Path, team: Any, **per_role: dict[str, Any] | None) -> None:
+    """Rewrite the roster with per-role slot overrides (``None`` drops a slot)."""
+    members = []
+    for slot in team.members:
+        update = per_role.get(slot.role, {})
+        if update is None:
+            continue
+        members.append(slot.model_copy(update=update))
+    TeamRegistry(root).update_team(team.id, TeamEditFields(members=members))
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda root, team: _slots(root, team, designer={"saver": True}), id="saver"),
+        pytest.param(lambda root, team: _slots(root, team, reviewer={"count": 8}), id="count"),
+        pytest.param(
+            lambda root, team: _slots(root, team, designer={"saver": True}, **{"qa-tester": None}),
+            id="saver-with-contraction",
+        ),
+        pytest.param(
+            lambda root, team: _slots(root, team, reviewer={"count": 8}, **{"qa-tester": None}),
+            id="count-with-contraction",
+        ),
+    ],
+)
+def test_team_slot_settings_never_widen_through_rederivation(tmp_path: Path, edit: Any) -> None:
+    """S1/R2/R3: slot saver and count are attested only by the team structure
+    digest. With prose drift alongside (so the exact path refuses and the
+    re-derivation runs), each still refuses -- with or without a contraction."""
+    team, directory = _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    edit(tmp_path, team)
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    text = str(refused.value)
+    assert f"team '{TEAM.casefold()}' changed its roster or slot settings" in text, text
+    assert text.endswith(f"run /team {TEAM} in this session to accept the current definition")
+    assert refused.value.widening is True
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_slot_tier_with_no_tier_journal_refuses(tmp_path: Path) -> None:
+    """S1: a binding without ``member_tiers`` cannot re-substitute the attested
+    tier, so a live tier edit stays in the structure digest and refuses."""
+    team, directory = _bound(tmp_path)
+    _edit_binding(directory, member_tiers=None)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    _slots(tmp_path, team, reviewer={"tier": "hi"})
+    with pytest.raises(TeamIdentityRefused, match="changed its roster or slot settings"):
+        _restore(tmp_path, directory)
+    assert _journal(directory) == []
+
+
+def test_slot_tier_under_contraction_keeps_the_recorded_tier(tmp_path: Path) -> None:
+    """S1/R2 (the F1 repro): a contraction plus a live slot tier edit. The
+    contraction is authenticated with the RECORDED pairs, and the adopted
+    snapshot carries those -- the live ``hi`` is never journaled as attested;
+    it can only reach a launch through ``live_member_roster``'s provider gate."""
+    team, directory = _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    _slots(tmp_path, team, reviewer={"tier": "hi"}, **{"qa-tester": None})
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    assert [(m.role, m.tier) for m in authority.team.members] == [
+        ("reviewer", None),
+        ("designer", None),
+    ]
+    assert _binding(directory)["member_tiers"] == {TEAM.casefold(): [[None, None], [None, None]]}
+    # The live ``hi`` reaches a launch only through the provider gate, which
+    # (no configured tier to compare: fail closed) keeps the attested tier.
+    live = TeamRegistry(tmp_path).get_team_by_name(TEAM)
+    assert live is not None and live.members[0].tier == "hi"
+    launch, held = move_team.live_member_roster(authority, authority.team, live)
+    assert launch is not None and launch.members[0].tier is None
+    assert held, "a provider-crossing tier must be held back with a reason"
+
+
+def _bound_nested(root: Path) -> tuple[Any, Any, Path]:
+    """``TEAM`` = lead over [reviewer, team:sub]; ``sub`` = sub-lead over [designer]."""
+    agents = AgentRegistry(root)
+    for name in ("lead", "reviewer", "designer", "sub-lead"):
+        _role(agents, name, f"Original {name} brief.")
+    _tags(agents, "lead", ["role", "tools:read,bash,todo", "delegate:yes"])
+    _tags(agents, "reviewer", ["role", "tools:read,grep"])
+    registry = TeamRegistry(root)
+    sub = registry.create_team(
+        TeamEditFields(name="sub", manager="sub-lead", members=[TeamMember(role="designer")])
+    )
+    team = registry.create_team(
+        TeamEditFields(
+            name=TEAM,
+            manager="lead",
+            members=[TeamMember(role="reviewer"), TeamMember(role="sub", kind="team")],
+        )
+    )
+    session, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    session.attach_team(team)
+    return team, sub, root / "sessions" / SID
+
+
+@pytest.mark.parametrize(
+    ("edit", "named"),
+    [
+        pytest.param(
+            # The nested manager moves to a role already in the recorded key
+            # set; the role keys only CONTRACT (sub-lead drops out).
+            lambda registry, sub: registry.update_team(sub.id, TeamEditFields(manager="designer")),
+            "team 'sub' changed its roster or slot settings",
+            id="nested-manager",
+        ),
+        pytest.param(
+            # A nested member re-wired to another recorded role.
+            lambda registry, sub: registry.update_team(
+                sub.id, TeamEditFields(members=[TeamMember(role="reviewer")])
+            ),
+            "team 'sub' changed its roster or slot settings",
+            id="member-moved-role",
+        ),
+    ],
+)
+def test_nested_team_structure_changes_refuse(tmp_path: Path, edit: Any, named: str) -> None:
+    _, sub, directory = _bound_nested(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    edit(TeamRegistry(tmp_path), sub)
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    assert named in str(refused.value), refused.value
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_prose_only_drift_in_a_nested_team_still_restores(tmp_path: Path) -> None:
+    """Prose never moves a team's structure digest (it excludes briefs), so a
+    rewritten nested lead plus rewritten team instructions still re-derive."""
+    team, sub, directory = _bound_nested(tmp_path)
+    before = _binding(directory)
+    _prose(AgentRegistry(tmp_path), "sub-lead", "Rewritten sub-lead brief.")
+    registry = TeamRegistry(tmp_path)
+    registry.update_team(sub.id, TeamEditFields(instructions="New sub instructions."))
+    registry.update_team(team.id, TeamEditFields(instructions="New root instructions."))
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    after = _binding(directory)
+    for key in (TEAM.casefold(), "sub"):
+        assert (
+            after["delegation"]["teams"][key]["structure"]
+            == before["delegation"]["teams"][key]["structure"]
+        )
+    assert [c["name"] for c in authority.rederived["changes"]] == ["sub-lead"]
+
+
+def test_contraction_with_unchanged_surviving_slots_restores(tmp_path: Path) -> None:
+    team, directory = _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    _slots(tmp_path, team, **{"qa-tester": None})
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    assert [m.role for m in authority.team.members] == ["reviewer", "designer"]
+
+
+def test_an_older_binding_without_role_efforts_refuses_an_effort_tag(tmp_path: Path) -> None:
+    """S2: without ``role_efforts`` nothing restores the attested tag, so a
+    changed role must hold ``effort`` at its floor."""
+    _, directory = _bound(tmp_path)
+    _edit_binding(directory, role_efforts=None)
+    _tags(AgentRegistry(tmp_path), "designer", ["role", "effort:hi"])
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    assert "role 'designer' changed and it sets effort hi" in str(refused.value), refused.value
+    assert _journal(directory) == []
+
+
+def test_an_older_binding_without_role_efforts_still_follows_prose(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    _edit_binding(directory, role_efforts=None)
+    _prose(AgentRegistry(tmp_path), "designer", "Rewritten designer brief.")
+    assert _restore(tmp_path, directory).rederived is not None
+
+
+def test_the_widening_reason_rides_the_admission_refusal_across_the_wire() -> None:
+    """R1: the owner frame carries ``error_detail``; the decoder every surface
+    uses (attach client: exec, TUI viewer, desktop) rebuilds the sentence with
+    it, sanitised and capped; an older frame without it stays bare."""
+    from local_operator.session.errors import (
+        ATTACHMENT_DETAIL_LIMIT,
+        AttachmentUnavailable,
+        admission_error,
+    )
+
+    reason = (
+        "drift-team: role 'reviewer' gained tool pins: browser; "
+        "run /team drift-team in this session to accept the current definition"
+    )
+    bare = str(AttachmentUnavailable())
+    decoded = admission_error(AttachmentUnavailable.code, detail=reason + "\x1b[31m")
+    assert isinstance(decoded, AttachmentUnavailable)
+    assert str(decoded) == f"{bare} ({reason}[31m)"
+    assert str(admission_error(AttachmentUnavailable.code)) == bare
+    long = admission_error(AttachmentUnavailable.code, detail="x" * 5000)
+    assert isinstance(long, AttachmentUnavailable)
+    assert len(long.detail) == ATTACHMENT_DETAIL_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_the_serving_refusal_names_the_widening(tmp_path: Path) -> None:
+    """R1: the owner's admission path (``serving.check_attachment``) raises the
+    refusal WITH the widening reason, which exec and the desktop print."""
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    _bound(tmp_path)
+    _tags(AgentRegistry(tmp_path), "reviewer", ["role", "tools:read,grep,browser"])
+    refused = await _reopen(tmp_path)
+    try:
+        serving = ServingSessionHandle.__new__(ServingSessionHandle)
+        serving._session = refused
+        error = serving._unresolved_attachment_error()
+        assert isinstance(error, AttachmentUnavailable)
+        text = str(error)
+        assert "role 'reviewer' gained tool pins: browser" in text, text
+        assert f"run /team {TEAM} in this session to accept the current definition" in text
+    finally:
+        await refused.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_viewer_paints_the_rederivation_notice(tmp_path: Path) -> None:
+    """R1: the notice is a transcript row, so a reader that never saw the
+    owning Session -- a cold replay, as a TUI viewer or the desktop does --
+    paints it through the TUI fold."""
+    from local_operator.session.replay_cache import build_cold_replay
+    from local_operator.tui.app import OperatorApp
+    from tests.unit.tui.conftest import await_session_boot
+    from tests.unit.tui.test_app_pilot import FakeSession, _factory, _transcript_text
+
+    _, directory = _bound(tmp_path)
+    _prose(AgentRegistry(tmp_path), "lead", "Rewritten lead brief.")
+    owner = await _reopen(tmp_path)
+    try:
+        await owner.async_init()
+    finally:
+        await owner.dispose()
+    (expected,) = _notices(directory)
+
+    replay = build_cold_replay(
+        directory, key=None, want_checkpoint=False, through_id=None, strict_cut=False
+    )
+    viewer = FakeSession()
+    viewer._history = list(replay.messages)  # type: ignore[attr-defined]
+    app = OperatorApp(lambda: _factory(viewer))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await await_session_boot(app)
+        await pilot.pause()
+        app._project_settled_rows(list(viewer._history))  # type: ignore[attr-defined]
+        await pilot.pause()
+        shown = " ".join(_transcript_text(app).split())
+    assert f"Team '{TEAM}' now uses its current local definition" in shown, shown
+    assert " ".join(expected.split())[:80] in shown
+
+
+# ---------------------------------------------------------------------------
+# X1: operator-approved roster changes (accepted team proposals) are adopted.
+# ---------------------------------------------------------------------------
+
+
+def _propose_members(root: Path, members: list[TeamMember], *, actor: str) -> str:
+    """File and APPLY a team proposal changing the roster, decided by ``actor``."""
+    from local_operator import profile_approval, profile_proposals
+
+    team = TeamRegistry(root).get_team_by_name(TEAM)
+    assert team is not None
+    before = profile_approval.snapshot(root, "team", team.id)
+    assert before is not None
+    after = {**before, "members": [m.model_dump(mode="json") for m in members]}
+    proposal = profile_proposals.file(
+        root,
+        profile_kind="team",
+        operation="update",
+        target_id=team.id,
+        name=team.name,
+        before=before,
+        after=after,
+        session_id=SID,
+    )
+    profile_proposals.apply(root, proposal["id"], actor=actor)
+    return str(proposal["id"])
+
+
+def _with_added(root: Path, *names: str) -> list[TeamMember]:
+    team = TeamRegistry(root).get_team_by_name(TEAM)
+    assert team is not None
+    return [*team.members, *(TeamMember(role=name) for name in names)]
+
+
+def test_an_operator_approved_roster_addition_restores(tmp_path: Path) -> None:
+    """X1 (the lopdev shape): the operator accepted a team proposal in the
+    desktop app that ADDED a role. The chain from the recorded structure to the
+    live one is approved, so the session restores, adopts the added role, and
+    the journal names the proposal."""
+    _, directory = _bound(tmp_path)
+    _role(AgentRegistry(tmp_path), "translator", "Translate.")
+    pid = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    assert authority.rederived["reason"] == (
+        f"local definition changed (operator-approved roster change {pid})"
+    )
+    added = [c for c in authority.rederived["changes"] if c.get("ceiling") == "added"]
+    assert [c["name"] for c in added] == ["translator"] and added[0]["approved_by"] == [pid]
+    assert "translator" in _binding(directory)["delegation"]["roles"]
+    assert [m.role for m in authority.team.members][-1] == "translator"
+    notice = move_team.rederivation_notice(authority.rederived)
+    assert f"roster change you approved ({pid})" in notice and "added translator" in notice
+    # Re-journaled: the next open matches exactly.
+    assert _restore(tmp_path, directory).rederived is None
+
+
+@pytest.mark.parametrize("actor", [f"agent:{SID}", f"conversation:{SID}"])
+def test_an_agent_or_conversation_decided_addition_refuses(tmp_path: Path, actor: str) -> None:
+    _, directory = _bound(tmp_path)
+    _role(AgentRegistry(tmp_path), "translator", "Translate.")
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor=actor)
+    before = (directory / LOCAL_BINDING_NAME).read_bytes()
+    with pytest.raises(TeamIdentityRefused, match="roles added to the roster: translator"):
+        _restore(tmp_path, directory)
+    assert (directory / LOCAL_BINDING_NAME).read_bytes() == before
+    assert _journal(directory) == []
+
+
+def test_an_unapproved_edit_before_the_approved_one_refuses(tmp_path: Path) -> None:
+    """A gap: the roster changed directly (no proposal) and only the LATER
+    change was approved, so no approved chain starts at the recorded structure."""
+    team, directory = _bound(tmp_path)
+    _role(AgentRegistry(tmp_path), "translator", "Translate.")
+    _slots(tmp_path, team, designer={"saver": True})  # unapproved, direct
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    with pytest.raises(TeamIdentityRefused, match="changed its roster or slot settings"):
+        _restore(tmp_path, directory)
+    assert _journal(directory) == []
+
+
+def test_an_approved_chain_of_two_proposals_restores(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    _role(agents, "translator", "Translate.")
+    _role(agents, "auditor", "Audit.")
+    first = _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    second = _propose_members(tmp_path, _with_added(tmp_path, "auditor"), actor="desktop")
+    authority = _restore(tmp_path, directory)
+    assert authority.rederived is not None
+    assert f"{first}, {second}" in authority.rederived["reason"]
+
+
+@pytest.mark.parametrize(
+    ("tags", "named"),
+    [
+        (["role", "class:proactive"], "its class is proactive"),
+        (["role", "effort:hi"], "it sets effort hi"),
+    ],
+)
+def test_an_approved_added_role_above_the_floors_refuses(
+    tmp_path: Path, tags: list[str], named: str
+) -> None:
+    _, directory = _bound(tmp_path)
+    agents = AgentRegistry(tmp_path)
+    _role(agents, "translator", "Translate.")
+    _tags(agents, "translator", tags)
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    with pytest.raises(TeamIdentityRefused) as refused:
+        _restore(tmp_path, directory)
+    assert f"role 'translator' changed and {named}" in str(refused.value), refused.value
+    assert _journal(directory) == []
+
+
+def test_an_approved_added_role_with_a_hosting_pin_refuses(tmp_path: Path) -> None:
+    _, directory = _bound(tmp_path)
+    _role(AgentRegistry(tmp_path), "translator", "Translate.")
+    _hosting(tmp_path, "translator", "openai")
+    _propose_members(tmp_path, _with_added(tmp_path, "translator"), actor="desktop")
+    with pytest.raises(TeamIdentityRefused, match="'translator' changed and it pins hosting"):
+        _restore(tmp_path, directory)

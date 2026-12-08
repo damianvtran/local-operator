@@ -670,7 +670,9 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
             from local_operator.network.move_team import REDERIVATION_JOURNAL_NAME
 
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
-            assert resumed.attachment_restore_info and not resumed.attachment_restore_notice
+            # The one-time notice is queued for ``async_init`` to journal.
+            assert resumed._pending_team_rederivation is not None
+            assert not resumed.attachment_restore_notice
             assert binding.read_bytes() != saved_binding
             journal = binding.parent / REDERIVATION_JOURNAL_NAME
             assert len(journal.read_text().splitlines()) == 1
@@ -809,7 +811,7 @@ async def test_desktop_receipt_cannot_authorize_a_different_already_resolved_pro
     monkeypatch.setattr(
         move_team,
         "_rederivation_widening",
-        lambda *_args, **_kwargs: "re-derivation refused by this fixture",
+        lambda *_args, **_kwargs: ("re-derivation refused by this fixture", []),
     )
     resumed, _ = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:

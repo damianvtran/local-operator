@@ -334,9 +334,6 @@ class SessionInteraction:
     retired: bool = False
     presentation_revision: int = 0
     restored_goal_notice: str = ""
-    #: The team re-derivation line already shown for this session (once per
-    #: session, like ``restored_goal_notice``), so a re-adopt cannot repeat it.
-    restored_team_info: str = ""
     aside_open: bool = False
     aside_generation: int = 0
     preparations: int = 0

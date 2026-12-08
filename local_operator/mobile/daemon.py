@@ -6719,6 +6719,8 @@ class MobileDaemon:
                 # comment above says so — and a silent divergence is exactly how
                 # one of them is forgotten.
                 reason=reply.get("error_reason"),
+                # A refused team's widening reason (``AttachmentUnavailable.detail``).
+                detail=reply.get("error_detail"),
                 # The child-op family's token + resumable flag (contract §3.3),
                 # the same carriage ``attach_client`` performs.
                 child_code=reply.get("code"),

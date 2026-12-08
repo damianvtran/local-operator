@@ -8681,6 +8681,14 @@ class RuntimeServer:
                     # side sanitises and caps it again and rebuilds the
                     # sentence, so no prose crosses.
                     frame["error_name"] = str(exc.filename)[:200]
+                if isinstance(exc, AttachmentUnavailable) and exc.detail:
+                    # WHY the stored team was refused (a widened definition),
+                    # as its own bounded field like ``error_name``: the far
+                    # side sanitises and caps it again and rebuilds the
+                    # sentence around it.
+                    from local_operator.session.errors import ATTACHMENT_DETAIL_LIMIT
+
+                    frame["error_detail"] = str(exc.detail)[:ATTACHMENT_DETAIL_LIMIT]
                 if isinstance(exc, OperatorAuthorityRequired) and exc.trigger:
                     # A token from a closed set, never text: the far side picks
                     # the sentence that matches the frame it refused (a refused

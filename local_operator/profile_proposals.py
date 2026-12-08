@@ -731,6 +731,81 @@ def _approved_instruction_preimages(
             yield instructions
 
 
+#: ``decided_by`` values that are a HUMAN OPERATOR deciding on an operator
+#: surface. ``agent:<sid>`` is an autonomous acceptance and ``conversation:<sid>``
+#: an approval routed through a conversation's card; :func:`apply` already
+#: refuses both for provider-authority fields (routing suggestions), and team
+#: authority (roster, slots) is the same class, so neither counts here.
+OPERATOR_SURFACE_ACTORS: frozenset[str] = frozenset({"desktop"})
+
+
+def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
+    """Every ACCEPTED, actually-applied update of team ``team_id``, oldest first.
+
+    Evidence for a local team binding that follows an operator-approved roster
+    change (``network/move_team.py``, "Operator-approved roster changes"),
+    never permission to write. The same proof ``_approved_instruction_preimages``
+    uses: the proposal names both images and the actor, its commitments match
+    the images, and the completed transaction journal ties both commitments to
+    that very decision on this device. Raw records only (``get``/
+    ``list_proposals`` can import legacy rows). Each edge is
+    ``{"id", "before", "after", "decided_by", "decided_at"}``; the caller
+    judges ``decided_by`` (see :data:`OPERATOR_SURFACE_ACTORS`).
+    """
+    transactions = root / "profile-transactions"
+    edges = []
+    for row in _iter_raw(root):
+        proposal_id, actor = row.get("id"), row.get("decided_by")
+        before, after, applied = row.get("before"), row.get("after"), row.get("applied")
+        if (
+            row.get("kind") != "team"
+            or row.get("operation") != "update"
+            or row.get("state") != STATE_ACCEPTED
+            or row.get("target_id") != team_id
+            or not isinstance(proposal_id, str)
+            or not isinstance(actor, str)
+            or not isinstance(before, dict)
+            or not isinstance(after, dict)
+            or not isinstance(applied, dict)
+            or applied.get("rebased") is not False
+        ):
+            continue
+        before_token, after_token = commitment(before), commitment(after)
+        if (
+            row.get("base_commitment") != before_token
+            or applied.get("after_commitment") != after_token
+        ):
+            continue
+        try:
+            _path(root, proposal_id)  # Validate the id before composing a journal path.
+        except ProposalError:
+            continue
+        journal = transactions / f"{_transaction_id(proposal_id, after_token)}.json"
+        if journal.is_symlink() or not journal.is_file():
+            continue
+        completed = _read(journal)
+        if (
+            completed is None
+            or completed.get("state") != "complete"
+            or completed.get("before") != before_token
+            or completed.get("after") != after_token
+            or completed.get("binding") != {"proposal_id": proposal_id, "actor": actor}
+        ):
+            continue
+        decided_at = row.get("decided_at")
+        edges.append(
+            {
+                "id": proposal_id,
+                "before": before,
+                "after": after,
+                "decided_by": actor,
+                "decided_at": decided_at if isinstance(decided_at, (int, float)) else 0.0,
+            }
+        )
+    edges.sort(key=lambda edge: (edge["decided_at"], edge["id"]))
+    return edges
+
+
 def _fold(root: Path, record: dict[str, Any], now: float) -> dict[str, Any]:
     """Presentation fold: expiry by clock, ``stale`` by the live image."""
     folded = dict(record)
