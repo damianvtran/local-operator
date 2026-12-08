@@ -939,7 +939,7 @@ def test_a_refused_notice_keeps_the_hold_in_the_long_hold_count(rig, monkeypatch
     def refuse(self, *a, **k):
         raise nstore.NotifyRefused("rate_limited", "refused")
 
-    monkeypatch.setattr(nstore.NotificationStore, "notify", refuse)
+    monkeypatch.setattr(nstore.NotificationStore, "_prepare_notify", refuse)
     _server, _wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
     assert run()["code"] == hr.WORK_SCOPE_HOLD
     assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None

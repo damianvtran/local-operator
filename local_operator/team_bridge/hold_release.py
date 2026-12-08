@@ -1151,31 +1151,36 @@ def raise_notice(
     # names the sender, the body or the hold code (CONTENT LAW).
     title = t(_k.held_title())
     body = t(_k.review_body()) if person else t(_k.held_body())
-    key = notice_key(owner.endpoint_id, message_id, person=person)
+    canonical = notice_key(owner.endpoint_id, message_id, person=True)
+
+    def still_person() -> bool:
+        current = store.work_scope_decision(owner, message_id)
+        return bool(current and current.get("eligible") and person_notice_class(current))
 
     def priority() -> str:
         return _banner_priority(
             str(owner.endpoint_id), str(decision.get("sender_digest") or ""), monotonic()
         )
 
-    raised = True
     try:
         at_cap = store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP
-        if person:
-            # The decision can be replaced, or its stamp can fail after the inbox
-            # commits. Recover the effect by endpoint/message before overflowing;
-            # never revise it for a new locale, banner window or designated session.
-            effect = notifications.notify_once(
-                session_id,
-                key=key,
-                title=title,
-                body_md=body,
-                priority=priority,
-                allow_create=not at_cap,
-            )
-            at_cap = effect == "skipped"
-            raised = effect == "created"
-        if at_cap:
+        # A policy re-screen can replace the decision with work_scope_hold. Its
+        # ordinary write must yield to a committed person receipt, even at cap.
+        # If the ordinary write wins the inbox lock first, the stale person
+        # attempt rechecks the class under that lock and never publishes.
+        effect = notifications.notify_once(
+            session_id,
+            key=canonical,
+            title=title,
+            body_md=body,
+            priority=priority,
+            allow_create=not at_cap,
+            ordinary_key=None if person else notice_key(owner.endpoint_id, message_id),
+            is_current=still_person if person else None,
+        )
+        if effect == "stale":
+            return "ineligible"
+        if effect == "skipped":
             waiting = store.unnotified_work_scope_holds(owner)
             notifications.notify(
                 session_id,
@@ -1186,19 +1191,17 @@ def raise_notice(
             )
             logger.info("bridge: hold notice code=overflow")
             return "overflow"
-        if not person:
-            notifications.notify(
-                session_id, title=title, body_md=body, priority=priority(), key=key
-            )
     except Exception:  # noqa: BLE001 — a notice is chrome; the hold stands
         logger.info("bridge: hold notice code=refused")
         return "refused"
     try:
-        store.mark_work_scope_notified(owner, message_id, now=time.time())
+        store.mark_work_scope_notified(
+            owner, message_id, now=time.time(), standing=effect != "nonstanding"
+        )
     except Exception:  # noqa: BLE001 — unrecorded: the 60-minute alert still counts it
         logger.info("bridge: hold notice code=unrecorded")
         return "refused"
-    outcome = "raised" if raised else "unchanged"
+    outcome = "raised" if effect == "created" else "unchanged"
     logger.info("bridge: hold notice code=%s", outcome)
     return outcome
 
@@ -1222,10 +1225,22 @@ def clear_notice(
 
     try:
         decision = store.work_scope_decision(owner, message_id)
-        if decision is None or decision.get("notified_at") is None:
+        if decision is None:
             return
         notifications = NotificationStore(config_dir)
-        key = notice_key(owner.endpoint_id, message_id, person=person_notice_class(decision))
+        canonical = notice_key(owner.endpoint_id, message_id, person=True)
+        key = (
+            canonical
+            if person_notice_class(decision)
+            else notice_key(owner.endpoint_id, message_id)
+        )
+        unstamped = decision.get("notified_at") is None
+        if unstamped or key != canonical:
+            # The current class (or a failed stamp) cannot erase an inbox receipt.
+            if notifications.has_notify_once_receipt(canonical):
+                key = canonical
+            elif unstamped:
+                return
         live = [
             (str(item["id"]), int(item["revision"]))
             for item in notifications.find_by_key(key)
@@ -1233,7 +1248,10 @@ def clear_notice(
         ]
         if live:
             notifications.apply("dismiss", ids=live, via=HOLD_RESOLVED_VIA)
-        store.mark_work_scope_cleared(owner, message_id, now=time.time())
+        if unstamped:
+            store.mark_work_scope_notified(owner, message_id, now=time.time(), standing=False)
+        elif decision.get("cleared_at") is None:
+            store.mark_work_scope_cleared(owner, message_id, now=time.time())
     except Exception:  # noqa: BLE001 — chrome; the decision already stands
         logger.info("bridge: hold notice code=clear_failed")
 

@@ -1241,6 +1241,23 @@ class NotificationStore:
                 parts.append(f"(no key: {row_title!r})")
         return f" (existing keys: {', '.join(parts)})"
 
+    @staticmethod
+    def _once_receipt_key(key: str) -> str:
+        if not key or key != key.strip() or len(key) > KEY_MAX:
+            raise ValueError("notify_once requires a canonical item key")
+        return "notify_once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _has_once_receipt(conn: sqlite3.Connection, receipt: str) -> bool:
+        return conn.execute("SELECT 1 FROM meta WHERE k=?", (receipt,)).fetchone() is not None
+
+    def has_notify_once_receipt(self, key: str) -> bool:
+        """Whether this exact effect was recorded, independent of item retention."""
+        receipt = self._once_receipt_key(key)
+        return self._read(
+            lambda conn: self._has_once_receipt(conn, receipt), False, "notify_once_receipt"
+        )
+
     def notify_once(
         self,
         session_id: str,
@@ -1250,38 +1267,54 @@ class NotificationStore:
         body_md: str,
         priority: Callable[[], str],
         allow_create: bool,
-    ) -> Literal["created", "unchanged", "skipped"]:
+        ordinary_key: str | None = None,
+        is_current: Callable[[], bool] | None = None,
+    ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
         """Publish a system notice once per inbox, even if its session moves.
 
-        The existing item key names the effect, not its payload or destination.
-        Remember its hash in ``meta`` in the same write transaction: an item can
-        be pruned or deleted with its session while the producer can still retry.
-        An extant pre-upgrade item (even dismissed) is already proof of the write.
-        A capped caller can recover such proof without creating a new item.
+        A receipt outlives a pruned/deleted item. An extant pre-upgrade item
+        (even dismissed) can prove publication too. Report whether any such
+        item is standing, even when the caller is capped and cannot publish.
 
-        Keep one digest per published/adopted key, not per attempt. This is a
-        receipt, not inbox history: neither item retention nor a receipt TTL
-        may forget a successful write while a producer can still redrive it.
+        ``ordinary_key`` opts out of creating/adopting a receipt: fall back to
+        a normal session-keyed write ONLY when no receipt exists. Check and
+        write in one transaction so this cannot race a once-only publication.
+        ``is_current`` can reject a stale caller after this write lock is acquired.
         """
-        if not key or key != key.strip() or len(key) > KEY_MAX:
-            raise ValueError("notify_once requires a canonical item key")
-        receipt = "notify_once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+        receipt = self._once_receipt_key(key)
 
-        def body(conn: sqlite3.Connection) -> Literal["created", "unchanged", "skipped"]:
-            if conn.execute("SELECT 1 FROM meta WHERE k=?", (receipt,)).fetchone():
-                return "unchanged"
-            # Look before the creation path's pruning, which could remove a legacy item.
-            exists = conn.execute(
-                "SELECT 1 FROM items WHERE key<>'' AND key=? LIMIT 1", (key,)
-            ).fetchone()
-            if not exists:
+        def body(
+            conn: sqlite3.Connection,
+        ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
+            if is_current is not None and not is_current():
+                return "stale"
+            recorded = self._has_once_receipt(conn, receipt)
+            if recorded or ordinary_key is None:
+                # Prefer a live item; inspect legacy proof before pruning could remove it.
+                item = conn.execute(
+                    "SELECT dismissed_at FROM items WHERE key<>'' AND key=? "
+                    "ORDER BY dismissed_at LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if recorded:
+                    return "standing" if item is not None and item[0] is None else "nonstanding"
+            else:
+                item = None
+            if item is None:
                 if not allow_create:
                     return "skipped"
                 self._prepare_notify(
-                    session_id, title=title, body_md=body_md, priority=priority(), key=key
+                    session_id,
+                    title=title,
+                    body_md=body_md,
+                    priority=priority(),
+                    key=key if ordinary_key is None else ordinary_key,
                 )(conn)
-            conn.execute("INSERT INTO meta(k, v) VALUES (?, '1')", (receipt,))
-            return "unchanged" if exists else "created"
+            if ordinary_key is None:
+                conn.execute("INSERT INTO meta(k, v) VALUES (?, '1')", (receipt,))
+            if item is None:
+                return "created"
+            return "standing" if item[0] is None else "nonstanding"
 
         return self._write(body, "notify_once")
 

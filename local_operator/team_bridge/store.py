@@ -11807,23 +11807,36 @@ class Store:
             (_owner_key(owner), owner.enrollment_generation),
         )
 
-    def _mark_work_scope(self, owner: OwnerSnapshot, message_id: str, column: str, now: float):
+    def _mark_work_scope(
+        self, owner: OwnerSnapshot, message_id: str, assignments: str, stamps: tuple[float, ...]
+    ) -> None:
         with self._connect() as conn:
             self._init(conn)
             self._begin_write(conn)
             self._require_live(conn, owner)
             self._ensure_work_scope_tables(conn)
             conn.execute(
-                f"UPDATE work_scope_decisions SET {column} = ? WHERE owner_key = ? "
+                f"UPDATE work_scope_decisions SET {assignments} WHERE owner_key = ? "
                 "AND message_id = ?",
-                (float(now), _owner_key(owner), message_id),
+                (*stamps, _owner_key(owner), message_id),
             )
 
-    def mark_work_scope_notified(self, owner: OwnerSnapshot, message_id: str, *, now: float):
-        self._mark_work_scope(owner, message_id, "notified_at", now)
+    def mark_work_scope_notified(
+        self, owner: OwnerSnapshot, message_id: str, *, now: float, standing: bool = True
+    ) -> None:
+        # A past notice suppresses the long-hold alert, but if it is gone or
+        # dismissed it cannot use a standing slot. Commit both stamps together
+        # without changing the hold or reopening an already cleared notice.
+        stamp = float(now)
+        assignments = "notified_at = COALESCE(notified_at, ?)"
+        stamps = (stamp,)
+        if not standing:
+            assignments += ", cleared_at = COALESCE(cleared_at, ?)"
+            stamps = (stamp, stamp)
+        self._mark_work_scope(owner, message_id, assignments, stamps)
 
-    def mark_work_scope_cleared(self, owner: OwnerSnapshot, message_id: str, *, now: float):
-        self._mark_work_scope(owner, message_id, "cleared_at", now)
+    def mark_work_scope_cleared(self, owner: OwnerSnapshot, message_id: str, *, now: float) -> None:
+        self._mark_work_scope(owner, message_id, "cleared_at = ?", (float(now),))
 
     def standing_work_scope_notices(self, owner: OwnerSnapshot) -> int:
         rows = self._work_scope_rows(

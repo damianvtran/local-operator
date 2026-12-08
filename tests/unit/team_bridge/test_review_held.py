@@ -1079,7 +1079,7 @@ def test_the_overflow_waiting_count_ignores_review_holds(
     def refuse(self, *a, **k):
         raise nstore.NotifyRefused("rate_limited", "refused")
 
-    monkeypatch.setattr(nstore.NotificationStore, "notify", refuse)
+    monkeypatch.setattr(nstore.NotificationStore, "_prepare_notify", refuse)
     _server, _wakes, run = _spine(monkeypatch, config_dir, owner, Runner(NEW_WORK))
     assert run()["code"] == hr.WORK_SCOPE_HOLD
     assert store.unnotified_work_scope_holds(owner) == 1
