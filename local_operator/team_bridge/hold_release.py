@@ -1066,8 +1066,18 @@ class ReleaseSigningUnavailable(Exception):
 _last_banner: dict[tuple[str, str], float] = {}
 
 
-def notice_key(endpoint_id: str, message_id: str) -> str:
-    return f"team-bridge-held:{endpoint_id}:{message_id}"
+def notice_key(endpoint_id: str, message_id: str, *, person: bool = False) -> str:
+    key = f"team-bridge-held:{endpoint_id}:{message_id}"
+    if person:
+        from local_operator.notifications.store import KEY_MAX
+
+        if len(key) > KEY_MAX:
+            # The ordinary writer truncates keys. For a once-only effect that
+            # would merge distinct valid endpoint/message pairs. Keep the usual
+            # key where possible. An old truncated key cannot prove which full
+            # pair it named, so it is not adopted for an overlong key.
+            return "team-bridge-held:sha256:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return key
 
 
 def overflow_key(endpoint_id: str) -> str:
@@ -1094,12 +1104,12 @@ def raise_notice(
     message_id: str,
     monotonic: Any = time.monotonic,
 ) -> str:
-    """Raise (once) the per-message notice for an eligible work-scope hold.
+    """Raise the per-message notice for an eligible work-scope or person review hold.
 
     Returns a closed code: ``raised`` | ``unchanged`` | ``ineligible`` |
-    ``badge_only`` (a review hold: no inbox item) | ``overflow`` | ``refused``.
-    ``notified_at`` is written ONLY after ``notify`` returned, because the
-    60-minute alert skips a hold only once its own notice is recorded (DESIGN
+    ``badge_only`` (no per-hold item) | ``overflow`` | ``refused``.
+    ``notified_at`` is written ONLY after the inbox confirms a notice, because
+    the 60-minute alert skips a hold only once its own notice is recorded (DESIGN
     §2.4): a refused notice must leave the hold visible to the long-hold alert.
     """
 
@@ -1141,8 +1151,31 @@ def raise_notice(
     # names the sender, the body or the hold code (CONTENT LAW).
     title = t(_k.held_title())
     body = t(_k.review_body()) if person else t(_k.held_body())
+    key = notice_key(owner.endpoint_id, message_id, person=person)
+
+    def priority() -> str:
+        return _banner_priority(
+            str(owner.endpoint_id), str(decision.get("sender_digest") or ""), monotonic()
+        )
+
+    raised = True
     try:
-        if store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP:
+        at_cap = store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP
+        if person:
+            # The decision can be replaced, or its stamp can fail after the inbox
+            # commits. Recover the effect by endpoint/message before overflowing;
+            # never revise it for a new locale, banner window or designated session.
+            effect = notifications.notify_once(
+                session_id,
+                key=key,
+                title=title,
+                body_md=body,
+                priority=priority,
+                allow_create=not at_cap,
+            )
+            at_cap = effect == "skipped"
+            raised = effect == "created"
+        if at_cap:
             waiting = store.unnotified_work_scope_holds(owner)
             notifications.notify(
                 session_id,
@@ -1153,16 +1186,10 @@ def raise_notice(
             )
             logger.info("bridge: hold notice code=overflow")
             return "overflow"
-        priority = _banner_priority(
-            str(owner.endpoint_id), str(decision.get("sender_digest") or ""), monotonic()
-        )
-        notifications.notify(
-            session_id,
-            title=title,
-            body_md=body,
-            priority=priority,
-            key=notice_key(owner.endpoint_id, message_id),
-        )
+        if not person:
+            notifications.notify(
+                session_id, title=title, body_md=body, priority=priority(), key=key
+            )
     except Exception:  # noqa: BLE001 — a notice is chrome; the hold stands
         logger.info("bridge: hold notice code=refused")
         return "refused"
@@ -1171,8 +1198,9 @@ def raise_notice(
     except Exception:  # noqa: BLE001 — unrecorded: the 60-minute alert still counts it
         logger.info("bridge: hold notice code=unrecorded")
         return "refused"
-    logger.info("bridge: hold notice code=raised")
-    return "raised"
+    outcome = "raised" if raised else "unchanged"
+    logger.info("bridge: hold notice code=%s", outcome)
+    return outcome
 
 
 #: ``dismissed_via`` on a held-message notice this module retired after Deliver/Discard.
@@ -1197,9 +1225,10 @@ def clear_notice(
         if decision is None or decision.get("notified_at") is None:
             return
         notifications = NotificationStore(config_dir)
+        key = notice_key(owner.endpoint_id, message_id, person=person_notice_class(decision))
         live = [
             (str(item["id"]), int(item["revision"]))
-            for item in notifications.find_by_key(notice_key(owner.endpoint_id, message_id))
+            for item in notifications.find_by_key(key)
             if not item.get("dismissed")
         ]
         if live:
@@ -1317,9 +1346,10 @@ def dismiss_stale_person_notices(store: Any, owner: Any, *, config_dir: Path) ->
         if message_id in held:
             continue
         store.mark_work_scope_cleared(owner, message_id, now=time.time())
+        key = notice_key(str(owner.endpoint_id), message_id, person=True)
         items = [
             (str(item["id"]), int(item["revision"]))
-            for item in notifications.find_by_key(notice_key(str(owner.endpoint_id), message_id))
+            for item in notifications.find_by_key(key)
             if not item.get("dismissed")
         ]
         if items:

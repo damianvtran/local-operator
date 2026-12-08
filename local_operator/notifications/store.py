@@ -50,7 +50,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 # THE CONTENTION SET IS SHARED, NOT RESTATED: ``session/attention.py`` records
 # the drift two hand-written lists produced (review round 1, MINOR-1 there).
@@ -1241,6 +1241,50 @@ class NotificationStore:
                 parts.append(f"(no key: {row_title!r})")
         return f" (existing keys: {', '.join(parts)})"
 
+    def notify_once(
+        self,
+        session_id: str,
+        *,
+        key: str,
+        title: str,
+        body_md: str,
+        priority: Callable[[], str],
+        allow_create: bool,
+    ) -> Literal["created", "unchanged", "skipped"]:
+        """Publish a system notice once per inbox, even if its session moves.
+
+        The existing item key names the effect, not its payload or destination.
+        Remember its hash in ``meta`` in the same write transaction: an item can
+        be pruned or deleted with its session while the producer can still retry.
+        An extant pre-upgrade item (even dismissed) is already proof of the write.
+        A capped caller can recover such proof without creating a new item.
+
+        Keep one digest per published/adopted key, not per attempt. This is a
+        receipt, not inbox history: neither item retention nor a receipt TTL
+        may forget a successful write while a producer can still redrive it.
+        """
+        if not key or key != key.strip() or len(key) > KEY_MAX:
+            raise ValueError("notify_once requires a canonical item key")
+        receipt = "notify_once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+        def body(conn: sqlite3.Connection) -> Literal["created", "unchanged", "skipped"]:
+            if conn.execute("SELECT 1 FROM meta WHERE k=?", (receipt,)).fetchone():
+                return "unchanged"
+            # Look before the creation path's pruning, which could remove a legacy item.
+            exists = conn.execute(
+                "SELECT 1 FROM items WHERE key<>'' AND key=? LIMIT 1", (key,)
+            ).fetchone()
+            if not exists:
+                if not allow_create:
+                    return "skipped"
+                self._prepare_notify(
+                    session_id, title=title, body_md=body_md, priority=priority(), key=key
+                )(conn)
+            conn.execute("INSERT INTO meta(k, v) VALUES (?, '1')", (receipt,))
+            return "unchanged" if exists else "created"
+
+        return self._write(body, "notify_once")
+
     def notify(
         self,
         session_id: str,
@@ -1292,6 +1336,42 @@ class NotificationStore:
         Raises :class:`NotifyRefused` over the unread or hourly new-item cap,
         and :class:`NotificationStoreBusy` when contention outlasts the budget.
         """
+        body = self._prepare_notify(
+            session_id,
+            title=title,
+            body_md=body_md,
+            priority=priority,
+            key=key,
+            links=links,
+            anchor_id=anchor_id,
+            session_title=session_title,
+            agent_id=agent_id,
+            team_id=team_id,
+            now=now,
+            episode=episode,
+            suppress_banner=suppress_banner,
+            agent_budget=agent_budget,
+        )
+        return self._write(body, "notify")
+
+    def _prepare_notify(
+        self,
+        session_id: str,
+        *,
+        title: str,
+        body_md: str = "",
+        priority: str = "normal",
+        key: str = "",
+        links: Iterable[Mapping[str, Any]] | None = None,
+        anchor_id: str = "",
+        session_title: str = "",
+        agent_id: str = "",
+        team_id: str = "",
+        now: int | None = None,
+        episode: str = "",
+        suppress_banner: bool = False,
+        agent_budget: bool = False,
+    ) -> Callable[[sqlite3.Connection], NotifyOutcome]:
         if priority not in _PRIORITY_RANK:
             raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
         title = " ".join(str(title or "").split())[:TITLE_MAX]
@@ -1475,7 +1555,7 @@ class NotificationStore:
                 action, item_id, revision, repeat, read, priority, seq, session_unread
             )
 
-        return self._write(body, "notify")
+        return body
 
     # -- reads --------------------------------------------------------------
 

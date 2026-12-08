@@ -3519,11 +3519,9 @@ async def handle_conversation_available(
                 await notify_screening_infra_hold(owner, config_dir, designation, code)
             if code == WORK_SCOPE_HOLD or code in REVIEW_HOLD_CODES:
                 # B4b DESIGN §2.1: raised HERE so fresh screens, batch results
-                # and answer-cache re-drives all reach it; the per-message key
-                # makes every re-drive an ``unchanged`` no-op. Review holds
-                # (``model_hold`` & co., operator report 2026-11-09) raise the
-                # same per-message notice in the designated session's inbox the
-                # moment they are written, not after the 60-minute count alert.
+                # and answer-cache re-drives all reach it. For a person's review
+                # hold, the inbox records the endpoint/message key once, even if
+                # this decision is replaced or the designated session changes.
                 await _notify_work_scope_hold(
                     store, owner, config_dir, designation, message_id, code=code
                 )

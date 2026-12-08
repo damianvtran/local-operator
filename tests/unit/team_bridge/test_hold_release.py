@@ -795,10 +795,11 @@ def test_the_notify_tool_cannot_write_a_bridge_key() -> None:
 # receipt, the reservation and the card all run as they do in production.
 
 
-def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY):
+def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY, policy=None):
     from local_operator.team_bridge.connector import conversation as conv
 
-    runner = _trusted_runner(runner, Policy())
+    policy = policy or Policy()
+    runner = _trusted_runner(runner, policy)
     from local_operator.team_bridge.types import ConversationFeedRef
     from tests.unit.team_bridge import test_conversation_delivery as tcd
 
@@ -817,7 +818,7 @@ def _spine(monkeypatch, config_dir, owner, runner, *, body=BODY):
         item = dict(item)
         item["allocation"] = {"tier": 3, "sender_account_id": "acc_sender"}
         return await screening.screen_message_async(
-            o, item, config_dir=config_dir, policy=Policy(), runner=runner
+            o, item, config_dir=config_dir, policy=policy, runner=runner
         )
 
     async def deliver(o, payload, *, session_id, config_dir, **_kw):

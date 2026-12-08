@@ -18,7 +18,10 @@ import asyncio
 import json
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -31,6 +34,7 @@ from tests.unit.team_bridge.test_hold_release import (  # noqa: F401 — ``rig``
     CONVERSATION_ID,
     DOUBT,
     MESSAGE_ID,
+    Policy,
     Runner,
     _decide,
     _item,
@@ -160,6 +164,211 @@ def test_person_notice_redrive_is_unchanged_not_a_second_row(rig) -> None:  # no
     [row] = _rows(config_dir)
     assert row["revision"] == 1  # no update, no second unread receipt
     assert len(_all_rows(config_dir)) == 1
+
+
+def _person_spine(config_dir, owner, monkeypatch, *, policy=None):
+    runner = Runner(DOUBT)
+    server, wakes, run = _spine(monkeypatch, config_dir, owner, runner, policy=policy)
+    stored = server.body_response
+    server.body_response = lambda: {**stored(), "sender_account_id": SENDER}
+    return runner, wakes, run
+
+
+def _notice_clock(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(hr, "raise_notice", partial(hr.raise_notice, monotonic=lambda: clock[0]))
+    return clock
+
+
+@pytest.mark.parametrize("designation", ["s1", "s2"], ids=["same-session", "new-session"])
+@pytest.mark.parametrize("initial_priority", ["high", "normal"])
+def test_notice_once_after_stale_decision_replacement(
+    rig, monkeypatch, designation, initial_priority  # noqa: F811
+) -> None:
+    config_dir, store, owner = rig
+    policy = Policy()
+    runner, wakes, run = _person_spine(config_dir, owner, monkeypatch, policy=policy)
+    clock = _notice_clock(monkeypatch)
+    if initial_priority == "normal":
+        # A preceding banner from this sender suppresses only the first attempt.
+        hr._banner_priority(owner.endpoint_id, hr.sender_digest(SENDER), clock[0])
+
+    assert run()["code"] == "model_hold"
+    [first] = _rows(config_dir)
+    assert first["priority"] == initial_priority
+    notifications = NotificationStore(config_dir)
+    notifications.apply("read", ids=[(first["id"], first["revision"])])
+    [original] = _rows(config_dir)
+    before = store.work_scope_decision(owner, MESSAGE_ID)
+    assert before["policy_epoch"] == 1 and before["notified_at"] is not None
+
+    policy.admission_revision = "rev-2"
+    assert (
+        store.publish_screening_policy(
+            owner,
+            version=policy.screening_version,
+            template_sha256=policy.template_sha256,
+            default_model=policy.default_model,
+            revision=policy.admission_revision,
+            expected_epoch=1,
+        )
+        == 2
+    )
+    store.update_designated_session(owner, designation)
+    clock[0] += 1 if initial_priority == "high" else hr.BANNER_WINDOW_S + 1
+    assert run()["code"] == "model_hold"
+    after = store.work_scope_decision(owner, MESSAGE_ID)
+    assert runner.calls == 2 and wakes == []
+    assert after["policy_epoch"] == 2 and after["notified_at"] is not None
+    assert store.standing_work_scope_notices(owner) == 1
+    assert _rows(config_dir) == [original]
+    assert notifications.list_items(state="unread")[0] == []
+    assert notifications.undelivered() == []
+
+
+def _refuse_stamp(*_args, **_kwargs):
+    raise sqlite3.OperationalError("synthetic stamp failure")
+
+
+@pytest.mark.parametrize("designation", ["s1", "s2"], ids=["same-session", "new-session"])
+def test_notice_once_when_decision_stamp_fails(rig, monkeypatch, designation) -> None:  # noqa: F811
+    config_dir, store, owner = rig
+    _runner, _wakes, run = _person_spine(config_dir, owner, monkeypatch)
+    clock = _notice_clock(monkeypatch)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(type(store), "mark_work_scope_notified", _refuse_stamp)
+        assert run()["code"] == "model_hold"
+    [original] = _rows(config_dir)
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
+    store.update_designated_session(owner, designation)
+    clock[0] += 1  # a retry would now compute normal instead of high
+    assert run()["code"] == "model_hold"
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
+    assert _rows(config_dir) == [original]
+
+
+def test_notice_retries_after_a_prewrite_failure(rig, monkeypatch) -> None:  # noqa: F811
+    config_dir, store, owner = rig
+    _runner, _wakes, run = _person_spine(config_dir, owner, monkeypatch)
+
+    def refuse_write(*_args, **_kwargs):
+        raise sqlite3.OperationalError("synthetic pre-write failure")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(NotificationStore, "_write", refuse_write)
+        assert run()["code"] == "model_hold"
+    assert _rows(config_dir) == []
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
+    assert run()["code"] == "model_hold"
+    [row] = _rows(config_dir)
+    assert row["revision"] == 1
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
+
+
+def test_notice_once_when_the_original_conversation_is_deleted(
+    rig, monkeypatch  # noqa: F811
+) -> None:
+    config_dir, store, owner = rig
+    _runner, _wakes, run = _person_spine(config_dir, owner, monkeypatch)
+    with monkeypatch.context() as failing:
+        failing.setattr(type(store), "mark_work_scope_notified", _refuse_stamp)
+        assert run()["code"] == "model_hold"
+    assert len(_rows(config_dir)) == 1
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
+
+    assert NotificationStore(config_dir).delete_session("s1") == 1
+    store.update_designated_session(owner, "s2")
+    assert run()["code"] == "model_hold"
+    assert _rows(config_dir) == []
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
+
+
+def test_notice_once_adopts_a_dismissed_preupgrade_item_at_cap(
+    rig, monkeypatch  # noqa: F811
+) -> None:
+    config_dir, store, owner = rig
+    _held(config_dir, owner, "human")
+    notifications = NotificationStore(config_dir)
+    previous = notifications.notify(
+        "s0", key=hr.notice_key(owner.endpoint_id, MESSAGE_ID), title="Existing notice"
+    )
+    notifications.apply("dismiss", ids=[(previous.item_id, previous.revision)])
+    [original] = _rows(config_dir)
+    assert original["dismissed"]
+
+    monkeypatch.setattr(hr, "STANDING_NOTICE_CAP", 1)
+    mid = "bcmsg_fillingcap"
+    _direct(store, owner, mid, code=hr.WORK_SCOPE_HOLD)
+    assert _raise(store, owner, config_dir, mid) == "raised"
+    assert store.standing_work_scope_notices(owner) == hr.STANDING_NOTICE_CAP
+    assert _raise(store, owner, config_dir) == "unchanged"
+    assert _rows(config_dir) == [original]
+    assert not notifications.find_by_key(hr.overflow_key(owner.endpoint_id))
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
+
+
+def test_notice_retries_if_receipt_write_rolls_back_item(rig, monkeypatch) -> None:  # noqa: F811
+    config_dir, store, owner = rig
+    _runner, _wakes, run = _person_spine(config_dir, owner, monkeypatch)
+    notifications = NotificationStore(config_dir)
+    notifications.notify("s0", title="Unrelated fixture")  # initialize the real schema
+    with closing(sqlite3.connect(notifications.path)) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER synthetic_receipt_failure BEFORE INSERT ON meta "
+            "WHEN NEW.k GLOB 'notify_once:*' "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic receipt failure'); END"
+        )
+    assert run()["code"] == "model_hold"
+    assert _rows(config_dir) == []
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is None
+
+    with closing(sqlite3.connect(notifications.path)) as conn, conn:
+        conn.execute("DROP TRIGGER synthetic_receipt_failure")
+    assert run()["code"] == "model_hold"
+    [row] = _rows(config_dir)
+    assert row["revision"] == 1
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
+
+
+def test_overlong_person_notice_keys_do_not_merge_distinct_messages() -> None:
+    from local_operator.notifications.store import KEY_MAX
+
+    endpoint = "bep_" + "e" * 124
+    first, second = "bcmsg_first", "bcmsg_second"
+    assert hr.notice_key(endpoint, first)[:KEY_MAX] == hr.notice_key(endpoint, second)[:KEY_MAX]
+    keys = [hr.notice_key(endpoint, mid, person=True) for mid in (first, second)]
+    assert all(key.startswith("team-bridge-held:") and len(key) <= KEY_MAX for key in keys)
+    assert keys[0] != keys[1]
+
+
+def test_notice_once_when_two_designations_race(rig, monkeypatch) -> None:  # noqa: F811
+    from local_operator.team_bridge.connector import conversation as conv
+
+    config_dir, store, owner = rig
+    _held(config_dir, owner, "human")
+    barrier = Barrier(2, timeout=5)
+    standing = store.standing_work_scope_notices
+
+    def simultaneous_count(o):
+        count = standing(o)
+        barrier.wait()
+        return count
+
+    monkeypatch.setattr(store, "standing_work_scope_notices", simultaneous_count)
+
+    def redrive(session_id):
+        asyncio.run(
+            conv._notify_work_scope_hold(
+                store, owner, config_dir, session_id, MESSAGE_ID, code="model_hold"
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(redrive, ["s1", "s2"]))
+    [row] = _rows(config_dir)
+    assert row["revision"] == 1
+    assert store.work_scope_decision(owner, MESSAGE_ID)["notified_at"] is not None
 
 
 @pytest.mark.parametrize("kind", ["agent", ""], ids=["agent", "unknown"])
