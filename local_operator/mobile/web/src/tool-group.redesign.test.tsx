@@ -1997,4 +1997,62 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		// Surrounding tools collapsed cleanly into tool-group bars without swallowing the ask rows.
 		expect(pinnedAsksView.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
 	});
+
+	it("renders prior settled wake and new active wake as separate TurnBars with isolated intents and elapsed clock", () => {
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				streaming
+				activeTurn
+				activeFallbackElapsedS={14}
+				entries={[
+					user("u1", "Watch deployments"),
+					answer("a1", "Watching."),
+					row({
+						id: "w1",
+						kind: "notice",
+						custom_type: "wake_prompt",
+						text: "Morning check",
+						details: { notice_kind: "wake" },
+						invocation_start: true,
+					}),
+					tool("t1", "bash", {
+						summary: "check-morning",
+						intent: "Checking morning builds",
+						elapsed_s: 14_400, // 4h old wake duration must NEVER leak into Wake 2!
+						tool_state: "done",
+					}),
+					row({
+						id: "w2",
+						kind: "notice",
+						custom_type: "wake_prompt",
+						text: "Afternoon check",
+						details: { notice_kind: "wake" },
+						invocation_start: true,
+					}),
+					tool("t2", "read", {
+						summary: "deploy.log",
+						intent: "Inspecting fresh deploy log",
+						elapsed_s: 3,
+						tool_state: "running",
+					}),
+				]}
+			/>,
+		);
+
+		const bars = [...container.querySelectorAll<HTMLElement>("[data-condensed-turn]")];
+		expect(bars).toHaveLength(2);
+
+		// Bar 1: Prior wake settled, NOT active, carries no live elapsed timer or new intent.
+		expect(bars[0].getAttribute("data-tool-group-active")).toBeNull();
+		expect(bars[0].querySelector("[data-tool-group-elapsed]")).toBeNull();
+		expect(bars[0].textContent).not.toContain("Inspecting fresh deploy log");
+
+		// Bar 2: New active wake shimmers with fresh intent and ONLY its own ~14s elapsed clock (never 4h!).
+		expect(bars[1].getAttribute("data-tool-group-active")).toBe("true");
+		expect(bars[1].textContent).toContain("Inspecting fresh deploy log");
+		expect(bars[1].textContent).not.toContain("Checking morning builds");
+		const elapsed = bars[1].querySelector("[data-tool-group-elapsed]");
+		expect(elapsed?.textContent).toBe("14s");
+	});
 });

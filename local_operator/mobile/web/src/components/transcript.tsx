@@ -1288,7 +1288,8 @@ export function Transcript({
 		watchedRunId,
 		previousRows: heldRowsRef.current,
 		quietRowIds,
-	}), [merged, live, effectiveActiveTurn, activeBlocked, openRunsKeys, hasMore, detachedOpener, watchedRunId, quietRowIds]);
+		quietGroups: groups,
+	}), [merged, live, effectiveActiveTurn, activeBlocked, openRunsKeys, hasMore, detachedOpener, watchedRunId, quietRowIds, groups]);
 	/* Overlap transfer for user-expanded bars (mirrors Desktop's
 	   `internalEpisodeKeys` transfer): when an appendable live tool group
 	   (`qg:<firstId>`) settles into `seg:<nextId>` (or a head-cut bar grows on
@@ -1374,7 +1375,17 @@ export function Transcript({
 	const pendingSeed = pendingStep.seed;
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
-	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
+	const turnMemberIds = new Set<string>();
+	for (const item of condensed.entries) {
+		if (item.kind === "turn") {
+			for (const id of item.segment.segmentIds) turnMemberIds.add(id);
+		}
+	}
+	const groupsByFirstId = new Map(
+		groups
+			.filter((group) => !group.rowIds.some((id) => turnMemberIds.has(id)))
+			.map((group) => [group.rowIds[0], group]),
+	);
 	const headCut = hiddenCount > 0 || hasMore;
 	const renderItems: Array<CondenseEntry | { kind: "quiet"; key: string; group: QuietGroup }> = [];
 	const claimedQuiet = new Set<string>();

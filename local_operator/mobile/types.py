@@ -960,6 +960,12 @@ class TranscriptEntry:
     calls_tools: bool = False
     custom_type: str = ""
     terminal: bool = False
+    # Sparse execution-invocation boundary stamp: ``True`` only on the first
+    # paintable work/trigger row of a new wake, scheduled task, peer, monitor,
+    # or job invocation (derived from journal ``attention_started``, stripped
+    # ``no_reply``, or live ``AgentStartEvent`` / idle delivery). Omitted on the
+    # wire when False so non-opening rows stay byte-identical.
+    invocation_start: bool = False
     # An Ask summary selected from the whole uncompressed argument list.
     # False opts out of question captions; absent means an older/unknown row.
     # Like summary, this must survive a frame cap dropping expansion details.
@@ -986,6 +992,8 @@ class TranscriptEntry:
             data.pop("custom_type", None)
         if not self.terminal:
             data.pop("terminal", None)
+        if not self.invocation_start:
+            data.pop("invocation_start", None)
         if self.ask_caption_safe is None:
             data.pop("ask_caption_safe", None)
         return data

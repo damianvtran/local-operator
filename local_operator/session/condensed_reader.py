@@ -60,14 +60,24 @@ from local_operator.session.condensed_projection import (
     RawRunRow,
     durable_record_from_entry,
     extract_media_refs,
+    find_preceding_job_result_raw_index,
     is_cross_session_record,
+    is_invocation_start_candidate,
+    is_invocation_user_clear,
     is_quiet_turn_close,
     is_statement_row,
     is_terminal_marker,
     paints_something,
     project_run,
 )
-from local_operator.session.open_frame import OPEN_FRAME_MAX_BYTES, StripMemo, clip_row
+from local_operator.session.open_frame import (
+    OPEN_FRAME_MAX_BYTES,
+    StripMemo,
+    attention_started_info,
+    clip_row,
+    find_preceding_job_result_index,
+    invocation_boundary_action,
+)
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import attach_journal_inline_ui
 from local_operator.session.transcript import (
@@ -301,12 +311,25 @@ def _strip_and_clip_entries(
     served: list[dict[str, Any]] = []
     surviving_raw: list[TranscriptEntry] = []
     surviving_seqs: list[int] = []
+    pending_invocation_start = False
     for row in visible:
+        att = attention_started_info(row)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_index(served, max_back=input_count)
+                if target is not None:
+                    served[target]["invocation_start"] = True
+                    pending_invocation_start = False
+                    continue
+            pending_invocation_start = True
+            continue
         stripped = strip_memo(row)
         if stripped is None:
             continue
         # Measure size on the unmutated memoized dict before copying and adding
-        # ``journal_seq`` so ``StripMemo._wire_sizes`` never caches a mutated dict.
+        # ``journal_seq`` / ``invocation_start`` so ``StripMemo._wire_sizes``
+        # never caches a mutated dict.
         if strip_memo.wire_size(stripped) > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
@@ -319,6 +342,13 @@ def _strip_and_clip_entries(
             )
         else:
             out_row = dict(stripped)
+        if pending_invocation_start:
+            action = invocation_boundary_action(out_row)
+            if action == "stamp":
+                out_row["invocation_start"] = True
+                pending_invocation_start = False
+            elif action == "clear":
+                pending_invocation_start = False
         eid = str(out_row.get("id") or "")
         raw_match = raw_by_id.get(eid)
         if raw_match is None:
@@ -768,8 +798,35 @@ def _raw_run_rows_from_entries(
     call_ops: dict[str, str] = {}
     call_intents: dict[str, str] = {}
     raw_rows: list[RawRunRow] = []
+    pending_invocation_start = False
     for seq, entry in entries_with_seq:
         wire = _wire_entry_dict(entry)
+        att = attention_started_info(wire)
+        if att is not None:
+            opener, input_count = att
+            if opener == "job_result":
+                target = find_preceding_job_result_raw_index(raw_rows, max_back=input_count)
+                if target is not None:
+                    prev_item = raw_rows[target]
+                    assert prev_item.record is not None
+                    raw_rows[target] = replace(
+                        prev_item, record=replace(prev_item.record, invocation_start=True)
+                    )
+                    pending_invocation_start = False
+                else:
+                    pending_invocation_start = True
+            else:
+                pending_invocation_start = True
+            raw_rows.append(
+                RawRunRow(
+                    seq=seq,
+                    entry_id=entry.id,
+                    ts_s=float(entry.ts),
+                    record=None,
+                    declared_call_ids=(),
+                )
+            )
+            continue
         declared_ids: list[str] = []
         if entry.type == "message" and isinstance(entry.payload, Mapping):
             if str(entry.payload.get("role") or "") == "assistant":
@@ -797,6 +854,12 @@ def _raw_run_rows_from_entries(
             supplements=supplements,
             diff_bindings=diff_bindings,
         )
+        if rec is not None and pending_invocation_start:
+            if is_invocation_user_clear(rec):
+                pending_invocation_start = False
+            elif is_invocation_start_candidate(rec):
+                rec = replace(rec, invocation_start=True)
+                pending_invocation_start = False
         raw_rows.append(
             RawRunRow(
                 seq=seq,
@@ -1369,6 +1432,12 @@ def _load_and_strip_span_bounded(
             cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
         return cost
 
+    # Track ``attention_started`` markers seen across EVERY loaded batch so
+    # ``_flatten`` stamps ``invocation_start`` cleanly even when a marker sits
+    # at one batch's edge and its opening row (or preceding ``job_result``)
+    # sits in an adjacent batch.
+    att_starts_by_seq: dict[int, tuple[str, int]] = {}
+
     def _process_batch(
         b_lo: int, b_hi: int
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
@@ -1415,6 +1484,10 @@ def _load_and_strip_span_bounded(
             entry = batch_raw.get(s)
             if entry is None:
                 continue
+            att = attention_started_info(_wire_entry_dict(entry))
+            if att is not None:
+                att_starts_by_seq[s] = att
+                continue
             if hide_cross_session:
                 rec = durable_record_from_entry(
                     _wire_entry_dict(entry),
@@ -1448,6 +1521,39 @@ def _load_and_strip_span_bounded(
             out_w.extend(w_e)
             out_r.extend(r_e)
             out_s.extend(e_sq)
+        if att_starts_by_seq and out_w:
+            att_ordered = sorted(att_starts_by_seq.items())
+            att_idx = 0
+            pending = False
+            emitted_prefix: list[dict[str, Any]] = []
+            for row, seq in zip(out_w, out_s, strict=True):
+                while att_idx < len(att_ordered) and att_ordered[att_idx][0] < seq:
+                    opener, input_count = att_ordered[att_idx][1]
+                    att_idx += 1
+                    if opener == "job_result":
+                        target = find_preceding_job_result_index(
+                            emitted_prefix, max_back=input_count
+                        )
+                        if target is not None:
+                            emitted_prefix[target]["invocation_start"] = True
+                            pending = False
+                            continue
+                    pending = True
+                if pending:
+                    action = invocation_boundary_action(row)
+                    if action == "stamp":
+                        row["invocation_start"] = True
+                        pending = False
+                    elif action == "clear":
+                        pending = False
+                emitted_prefix.append(row)
+            while att_idx < len(att_ordered):
+                opener, input_count = att_ordered[att_idx][1]
+                att_idx += 1
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(emitted_prefix, max_back=input_count)
+                    if target is not None:
+                        emitted_prefix[target]["invocation_start"] = True
         return out_w, out_r, out_s
 
     if direction == "backward":
@@ -3339,6 +3445,7 @@ def read_history_span(
         next_after_id: str | None = None
         last_emitted_seq: int | None = None
         buffered_remaining = 0
+        pending_invocation_start = False
 
         while handle.tell() < read_limit_offset:
             raw_line = handle.readline()
@@ -3358,13 +3465,31 @@ def read_history_span(
             is_end_row = entry.id == to_id
 
             wire = _wire_entry_dict(entry)
+            att = attention_started_info(wire)
+            if att is not None:
+                opener, input_count = att
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(emitted_rows, max_back=input_count)
+                    if target is not None:
+                        emitted_rows[target]["invocation_start"] = True
+                        pending_invocation_start = False
+                    else:
+                        pending_invocation_start = True
+                else:
+                    pending_invocation_start = True
+                prev_raw_id = entry.id
+                prev_raw_seq = this_seq
+                if is_end_row:
+                    reached_to_id = True
+                    break
+                continue
             stripped: dict[str, Any] | None = None
             if visible_transcript_rows([wire]):
                 s_row = strip_memo(wire)
                 if s_row is not None:
                     # Measure on unmutated ``s_row`` before copying/attaching
-                    # ``journal_seq``, and clip against ``min(OPEN_FRAME_MAX_BYTES, max_bytes)``
-                    # (R1-9).
+                    # ``journal_seq`` / ``invocation_start``, and clip against
+                    # ``min(OPEN_FRAME_MAX_BYTES, max_bytes)`` (R1-9).
                     if strip_memo.wire_size(s_row) > row_clip_budget:
                         out_row = dict(
                             clip_row(
@@ -3377,6 +3502,13 @@ def read_history_span(
                         )
                     else:
                         out_row = dict(s_row)
+                    if pending_invocation_start:
+                        action = invocation_boundary_action(out_row)
+                        if action == "stamp":
+                            out_row["invocation_start"] = True
+                            pending_invocation_start = False
+                        elif action == "clear":
+                            pending_invocation_start = False
                     if journal_order and this_seq is not None:
                         out_row["journal_seq"] = this_seq
                     stripped = out_row

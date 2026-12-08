@@ -782,6 +782,11 @@ class HistoryEntry(BaseModel):
     # reader with a verified page/index view. None must not add strict DTO keys
     # to legacy responses (the same exclude_if policy as open-frame facts).
     journal_seq: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    #: Sparse execution-invocation boundary marker emitted (``True``) on the
+    #: first paintable work/trigger row of a new wake, scheduled task, peer,
+    #: monitor, or job invocation. Omitted when absent/False so non-opening
+    #: rows carry zero extra wire bytes.
+    invocation_start: bool | None = Field(default=None, exclude_if=lambda value: not value)
     #: PRESENT ONLY ON A CLIPPED ROW (``session.row_clip``; ``docs/DESKTOP_API.md``
     #: §"Clipped rows"): the row was larger than its read's per-row budget, so
     #: its content is a projection and the full row is one ref fetch away. Absent

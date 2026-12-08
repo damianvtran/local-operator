@@ -51,6 +51,7 @@ import os
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Container
@@ -256,6 +257,14 @@ class DurableFoldState:
     #: transcript tail too, and the runtime read op (``supplements_for``) serves
     #: the mounted-anchor case on demand.
     supplements: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Entry ids of message rows opening a new execution invocation (derived
+    #: from journal ``attention_started`` markers, including the
+    #: ``opener == "job_result"`` preceding-entry rule) so ``_fold`` stamps
+    #: sparse ``invocation_start=True`` identically on rebuild and tail append.
+    invocation_start_ids: set[str] = field(default_factory=set)
+    #: True when the tail scan ended on an ``attention_started`` marker whose
+    #: opening paintable message has not yet been appended.
+    pending_invocation_start: bool = False
     offset: int = 0
     fingerprint: _FileFingerprint | None = None
     #: Serializes rebuilds of THIS session; concurrent opens of one session pay
@@ -399,6 +408,13 @@ class DurableFoldCache:
                     # incrementally so a later marker on this path sheds exactly
                     # what the full rebuild would.
                     state.injection_ids.add(entry.id)
+                if state.pending_invocation_start:
+                    action = _durable_invocation_entry_action(entry)
+                    if action == "stamp":
+                        state.invocation_start_ids.add(entry.id)
+                        state.pending_invocation_start = False
+                    elif action == "clear":
+                        state.pending_invocation_start = False
                 message = _entry_to_message(entry, _attachments(state.directory))
                 if message is None:
                     continue
@@ -423,6 +439,8 @@ class DurableFoldCache:
             elif entry.type == ENTRY_COMPACTION:
                 if not _rebuild_history_after_compaction(state, entry):
                     return False
+                kept_ids = {m.id for m in state.history}
+                state.invocation_start_ids.intersection_update(kept_ids)
                 rebuild_render = True
             elif entry.type == ENTRY_CUSTOM:
                 # Replay ignores custom entries; the durable projection reads a
@@ -430,6 +448,22 @@ class DurableFoldCache:
                 # exposes via ``latest_custom``. Track them here so a cached
                 # session never re-parses for them.
                 custom_type = entry.payload.get("custom_type")
+                if custom_type == "attention_started":
+                    opener, input_count = _attention_started_opener(entry)
+                    if opener == "job_result":
+                        target_id = _preceding_job_result_message_id(
+                            state.history,
+                            already_stamped=state.invocation_start_ids,
+                            max_back=input_count,
+                        )
+                        if target_id is not None:
+                            state.invocation_start_ids.add(target_id)
+                            state.pending_invocation_start = False
+                            rebuild_render = True
+                        else:
+                            state.pending_invocation_start = True
+                    else:
+                        state.pending_invocation_start = True
                 # Bookkeeping paints no row, but its independently validated
                 # display proof can change an already-loaded idle disclosure.
                 if custom_type == "frontend_peer_cycle_display_v1":
@@ -441,7 +475,11 @@ class DurableFoldCache:
                     if isinstance(details, dict):
                         _track_supplement(state.supplements, details)
         if rebuild_render:
-            state.render = _fold(state.history, state.directory)
+            state.render = _fold(
+                state.history,
+                state.directory,
+                invocation_start_message_ids=state.invocation_start_ids,
+            )
         state.entry_count += len(new_entries)
         state.offset += consumed
         state.fingerprint = fingerprint
@@ -566,7 +604,15 @@ class DurableFoldCache:
             entries, at_bof=at_bof, directory=state.directory
         )
         state.scan_from_bof = at_bof
-        state.render = _fold(state.history, state.directory)
+        inv_ids, pending_inv = _scan_invocation_start_entry_ids(entries)
+        kept_ids = {m.id for m in state.history}
+        state.invocation_start_ids = inv_ids & kept_ids
+        state.pending_invocation_start = pending_inv
+        state.render = _fold(
+            state.history,
+            state.directory,
+            invocation_start_message_ids=state.invocation_start_ids,
+        )
         state.prunes = {
             str(entry.payload.get("target")): str(entry.payload.get("notice", ""))
             for entry in entries
@@ -812,14 +858,173 @@ def _apply_prune_to(message: Message, notice: str) -> None:
     _apply_prune(message, notice)
 
 
+def _attention_started_opener(entry: TranscriptEntry) -> tuple[str, int]:
+    details = entry.payload.get("details") if isinstance(entry.payload, Mapping) else None
+    if not isinstance(details, Mapping):
+        return ("", 1)
+    opener = str(details.get("opener") or "")
+    raw_count = details.get("input_count")
+    count = (
+        raw_count
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 1
+        else 1
+    )
+    return (opener, count)
+
+
+def _durable_invocation_entry_action(entry: TranscriptEntry) -> str:
+    """Classify one ``ENTRY_MESSAGE`` for mobile ``invocation_start`` tracking.
+
+    Unlike desktop (where tool rows project from ``role="tool"`` entries),
+    ``fold_messages_to_entries`` emits tool rows from the ``role="assistant"``
+    message's ``tool_calls`` list — so an assistant message carrying non-quiet
+    tool calls IS a stamp target here (and ``fold_messages_to_entries`` stamps
+    the first emitted prose or tool row for that message id).
+    """
+    from local_operator.harness.hub_receipts import hub_receipt_marker
+    from local_operator.harness.rows import (
+        is_harness_chrome,
+        is_harness_injection,
+        is_quiet_turn_name,
+    )
+
+    payload = entry.payload if isinstance(entry.payload, Mapping) else {}
+    if payload.get("kind") == CUSTOM_KIND_CUSTOM:
+        ctype = str(payload.get("custom_type") or "")
+        details = payload.get("details")
+        details_map = details if isinstance(details, Mapping) else {}
+        if ctype == "wake_prompt":
+            if details_map.get("hidden") is True or details_map.get("wake_catchup"):
+                return "skip"
+            return "stamp" if str(details_map.get("text") or "").strip() else "skip"
+        if ctype == "hub_message":
+            if str(details_map.get("actor") or "").strip() == "operator":
+                return "clear"
+            body = str(details_map.get("body") or details_map.get("text") or "").strip()
+            return "stamp" if body else "skip"
+        if ctype == "peer_message":
+            return "stamp" if str(details_map.get("body") or "").strip() else "skip"
+        if ctype in ("job_result", "monitor_prompt", "team_bridge_message"):
+            return "stamp"
+        return "skip"
+
+    role = str(payload.get("role") or "")
+    if role == "user":
+        hub = hub_receipt_marker(payload)
+        if hub is not None:
+            return "clear" if str(hub.get("actor") or "").strip() == "operator" else "stamp"
+        if is_harness_injection(payload):
+            return "skip"
+        content = payload.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                    if is_harness_chrome(block["text"]):
+                        return "skip"
+        return "clear"
+    if role == "assistant":
+        content = payload.get("content")
+        has_text = False
+        if isinstance(content, str):
+            has_text = bool(content.strip())
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, Mapping) and block.get("type") in (None, "text"):
+                    txt = block.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        has_text = True
+                        break
+        if has_text:
+            return "stamp"
+        tool_calls = payload.get("tool_calls")
+        if isinstance(tool_calls, list) and any(
+            isinstance(tc, Mapping) and not is_quiet_turn_name(str(tc.get("name") or ""))
+            for tc in tool_calls
+        ):
+            return "stamp"
+        return "skip"
+    return "skip"
+
+
+def _preceding_job_result_message_id(
+    history: Sequence[AgentMessage],
+    *,
+    already_stamped: AbstractSet[str],
+    max_back: int = 1,
+) -> str | None:
+    """Earliest contiguous preceding ``job_result`` id in ``history`` (bounded by ``max_back``)."""
+    limit = max(1, max_back)
+    idx = len(history) - 1
+    found: str | None = None
+    steps = 0
+    while idx >= 0 and steps < limit:
+        msg = history[idx]
+        if getattr(msg, "custom_type", None) != "job_result" or msg.id in already_stamped:
+            break
+        found = msg.id
+        idx -= 1
+        steps += 1
+    return found
+
+
+def _scan_invocation_start_entry_ids(
+    entries: Sequence[TranscriptEntry],
+) -> tuple[set[str], bool]:
+    """Derive message entry ids that open a new invocation from raw journal entries."""
+    start_ids: set[str] = set()
+    pending = False
+    seen_messages: list[TranscriptEntry] = []
+    for entry in entries:
+        if entry.type == ENTRY_CUSTOM and entry.payload.get("custom_type") == "attention_started":
+            opener, input_count = _attention_started_opener(entry)
+            if opener == "job_result":
+                limit = max(1, input_count)
+                idx = len(seen_messages) - 1
+                target_id: str | None = None
+                steps = 0
+                while idx >= 0 and steps < limit:
+                    prev = seen_messages[idx]
+                    if (
+                        prev.payload.get("kind") != CUSTOM_KIND_CUSTOM
+                        or prev.payload.get("custom_type") != "job_result"
+                        or prev.id in start_ids
+                    ):
+                        break
+                    target_id = prev.id
+                    idx -= 1
+                    steps += 1
+                if target_id is not None:
+                    start_ids.add(target_id)
+                    pending = False
+                    continue
+            pending = True
+            continue
+        if entry.type != ENTRY_MESSAGE:
+            continue
+        if pending:
+            action = _durable_invocation_entry_action(entry)
+            if action == "stamp":
+                start_ids.add(entry.id)
+                pending = False
+            elif action == "clear":
+                pending = False
+        seen_messages.append(entry)
+    return start_ids, pending
+
+
 def _fold(
     history: list[AgentMessage],
     directory: Path | None = None,
+    *,
+    invocation_start_message_ids: AbstractSet[str] = frozenset(),
 ) -> list[Any]:
     from local_operator.mobile.projection import fold_messages_to_entries
 
     if directory is None:
-        return fold_messages_to_entries(history)
+        return fold_messages_to_entries(
+            history,
+            invocation_start_message_ids=invocation_start_message_ids,
+        )
     from local_operator.harness.peer_cycle_display import discover_records
 
     # Both indexed readers accept a directory: constructing Transcript here
@@ -833,6 +1038,7 @@ def _fold(
         session_id=directory.name,
         peer_cycle_display_records=records,
         proof_transcript=directory,
+        invocation_start_message_ids=invocation_start_message_ids,
     )
 
 
@@ -1487,6 +1693,7 @@ class _VerifiedJournal:
             messages.sort(key=lambda message: index.journal_rows[message.id])
 
         selected: dict[str, dict[str, Any]] = {}
+        inv_start_ids, _ = _scan_invocation_start_entry_ids(entries)
 
         def fold() -> list[Any]:
             return fold_messages_to_entries(
@@ -1495,6 +1702,7 @@ class _VerifiedJournal:
                 validated_peer_cycle_records=[
                     selected[key] for key in candidates if key in selected
                 ],
+                invocation_start_message_ids=inv_start_ids,
             )
 
         rows = fold()
@@ -1689,8 +1897,13 @@ def _journal_rows_page(
                 siblings = above[:stop]
                 recovered = True
         entry_ids.update(entry.id for entry in page.entries)
+        older_inv_ids, _ = _scan_invocation_start_entry_ids(older)
         messages = _page_messages(older, prunes, directory)
-        folded = _fold(messages + _pairing_messages(newer, messages, prunes, directory), directory)
+        folded = _fold(
+            messages + _pairing_messages(newer, messages, prunes, directory),
+            directory,
+            invocation_start_message_ids=older_inv_ids,
+        )
         rows = folded + rows + siblings
         if len(rows) >= limit:
             cut = _legacy_page_cut(rows, entry_ids, limit)

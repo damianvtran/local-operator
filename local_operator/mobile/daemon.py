@@ -2919,7 +2919,10 @@ def _durable_projection(
     fold = ProjectionFold(projection)
     # fold_history reads messages without mutating them, so the cached list
     # can be shared; the fold builds its own TranscriptEntry rows.
-    fold.fold_history(state.history)
+    fold.fold_history(
+        state.history,
+        invocation_start_message_ids=state.invocation_start_ids,
+    )
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds

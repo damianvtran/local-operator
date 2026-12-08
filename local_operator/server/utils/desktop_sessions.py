@@ -150,11 +150,15 @@ from local_operator.session.open_frame import (
     OPEN_FRAME_SNAPSHOT_BUDGET_S,
     StripMemo,
     align_page,
+    attention_started_info,
     build_frame,
+    find_preceding_job_result_index,
+    invocation_boundary_action,
     late_index_stop,
     page_seq_bounds,
     paintable,
     served_bytes,
+    stamp_invocation_starts,
     strip_entry,
     tail_head_reachable,
 )
@@ -192,11 +196,12 @@ from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
 from local_operator.session.session_search import search_store
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
+    ENTRY_MESSAGE,
     TRANSCRIPT_FILENAME,
+    _entry_to_message,
     _page_source_signature,
     custom_type_proven_absent,
     read_appended_entries_since,
-    read_appended_messages_since,
     read_entry_by_id,
     read_latest_custom,
     validate_page_request,
@@ -867,8 +872,10 @@ def _wire_entries(entries: Sequence[Any]) -> list[dict[str, Any]]:
     Reads only the page's rows, which the page cache shares read-only, and
     builds new dicts.
     """
-    return visible_transcript_rows(
-        [{**json.loads(row.to_json()), "ts_source": "entry"} for row in entries]
+    return stamp_invocation_starts(
+        visible_transcript_rows(
+            [{**json.loads(row.to_json()), "ts_source": "entry"} for row in entries]
+        )
     )
 
 
@@ -2862,7 +2869,7 @@ class DesktopSessionBridge:
                     break
                 if cut is not None and self.remote_row is None:
                     delta_result = await asyncio.to_thread(
-                        read_appended_messages_since,
+                        read_appended_entries_since,
                         self.root / "sessions" / self.session_id,
                         expected_ino=cut.ino,
                         offset=cut.offset,
@@ -2871,7 +2878,21 @@ class DesktopSessionBridge:
                     if self.remote is not remote or self._closing:
                         break
                     if delta_result is not None:
-                        messages, _ino, _new_offset = delta_result
+                        raw_gap_entries, _ino, _new_offset = delta_result
+                        stamped_gap = stamp_invocation_starts(
+                            self._wire_rows(raw_gap_entries, copy=False)
+                        )
+                        inv_start_ids = {
+                            str(row.get("id") or "")
+                            for row in stamped_gap
+                            if row.get("invocation_start") is True and row.get("id")
+                        }
+                        messages = [
+                            msg
+                            for entry in raw_gap_entries
+                            if entry.type == ENTRY_MESSAGE
+                            and (msg := _entry_to_message(entry)) is not None
+                        ]
                         msg_events = getattr(remote, "_message_events", None)
                         already_known = (
                             cut.painted_ids | msg_events
@@ -2890,7 +2911,10 @@ class DesktopSessionBridge:
                         if gap_rows:
                             if isinstance(msg_events, set):
                                 msg_events.update(claimed)
-                            self._event(HistoryDeltaEvent(messages=gap_rows))
+                            self._event(
+                                HistoryDeltaEvent(messages=gap_rows),
+                                invocation_start_ids=inv_start_ids or None,
+                            )
                     else:
                         # Gap exceeded COLD_GAP_MAX_BYTES, inode changed, or
                         # watermark sat on a torn trailing line: signal resync
@@ -3959,11 +3983,22 @@ class DesktopSessionBridge:
         self.publish(kind, payload)
         return True
 
-    def _event(self, event: Any) -> None:
+    def _event(
+        self,
+        event: Any,
+        *,
+        invocation_start_ids: set[str] | frozenset[str] | None = None,
+    ) -> None:
         if isinstance(event, HistoryDeltaEvent):
             # The facade can synthesize a catch-up delta from the journal in
             # this process, bypassing the owner's already projected event relay.
             payload = InlineUiEvents(sidecars=True).dump(event)
+            if invocation_start_ids:
+                raw_msgs = payload.get("messages")
+                if isinstance(raw_msgs, list):
+                    for msg_row in raw_msgs:
+                        if isinstance(msg_row, dict) and msg_row.get("id") in invocation_start_ids:
+                            msg_row["invocation_start"] = True
         else:
             payload = event.model_dump(mode="json")
         self.publish("event", payload)
@@ -5381,7 +5416,28 @@ class DesktopSessionBridge:
             "open_frame_cap" if open_frame else "history_cap"
         )
         fresh: list[dict[str, Any]] = []
+        pending_invocation_start = False
         for raw_row in wire_new:
+            att = attention_started_info(raw_row)
+            if att is not None:
+                opener, input_count = att
+                if opener == "job_result":
+                    target = find_preceding_job_result_index(fresh, max_back=input_count)
+                    if target is not None:
+                        fresh[target] = {**fresh[target], "invocation_start": True}
+                        pending_invocation_start = False
+                    elif (
+                        find_preceding_job_result_index(existing_entries, max_back=input_count)
+                        is not None
+                    ):
+                        # Preceding job_result lives in the cached page; fail closed so a fresh
+                        # read stamps that row cleanly without mutating cached entries in place.
+                        return None
+                    else:
+                        pending_invocation_start = True
+                else:
+                    pending_invocation_start = True
+                continue
             rid = raw_row.get("id")
             if rid in seen_ids:
                 continue
@@ -5394,6 +5450,13 @@ class DesktopSessionBridge:
             )
             if stripped is None:
                 continue
+            if pending_invocation_start:
+                action = invocation_boundary_action(stripped)
+                if action == "stamp":
+                    stripped = {**stripped, "invocation_start": True}
+                    pending_invocation_start = False
+                elif action == "clear":
+                    pending_invocation_start = False
             payload = stripped.get("payload")
             payload_map = payload if isinstance(payload, Mapping) else {}
             role = str(payload_map.get("role") or "")

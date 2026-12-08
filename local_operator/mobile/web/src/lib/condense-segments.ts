@@ -798,6 +798,13 @@ export function segmentLabelKind(
 	 * simply does not fire, and the cycle opener's own label is used.
 	 */
 	group?: { family: QuietGroupFamily } | null,
+	/*
+	 * When true, this span is a split invocation tail (`splitSpansForInvocations`):
+	 * derive the opener strictly from triggers inside `[span.from .. span.to]`
+	 * before its first tool call, never inheriting a prior invocation's cycle
+	 * initiator or scanning behind `span.from`.
+	 */
+	options?: { spanLocalOnly?: boolean },
 ): SegmentLabelKind | null {
 	for (let i = span.from; i <= span.to; i += 1) {
 		if (records[i].kind === "user") return { kind: "steered" };
@@ -806,27 +813,39 @@ export function segmentLabelKind(
 	if (group !== undefined && group !== null) {
 		return { kind: "group", family: group.family };
 	}
-	const cycle = cycles.find(
-		(candidate: TurnCycle) =>
-			candidate.start <= span.to && span.to <= candidate.closeIndex,
-	);
-	/*
-	 * A CYCLE THAT NEVER CLOSED (a follow-up that died mid-work, or is still
-	 * running) has no entry in `cycles` - a cycle is defined by its close - so its
-	 * opener is read the same way a cycle's initiators are: the triggers between
-	 * the previous close and the first step row.
-	 */
-	let opener: TriggerKind | null = cycle?.initiators.at(-1) ?? null;
-	if (cycle === undefined) {
-		const previous = cycles.filter(
-			(candidate: TurnCycle) => candidate.closeIndex < span.from,
-		);
+	let opener: TriggerKind | null = null;
+	if (options?.spanLocalOnly === true) {
 		for (
-			let i = (previous.at(-1)?.closeIndex ?? -1) + 1;
+			let i = span.from;
 			i <= span.to && records[i].kind !== "tool";
 			i += 1
 		) {
-			opener = triggerOf(records[i]) ?? opener;
+			const trigger = triggerOf(records[i]);
+			if (trigger !== null) opener = trigger;
+		}
+	} else {
+		const cycle = cycles.find(
+			(candidate: TurnCycle) =>
+				candidate.start <= span.to && span.to <= candidate.closeIndex,
+		);
+		/*
+		 * A CYCLE THAT NEVER CLOSED (a follow-up that died mid-work, or is still
+		 * running) has no entry in `cycles` - a cycle is defined by its close - so its
+		 * opener is read the same way a cycle's initiators are: the triggers between
+		 * the previous close and the first step row.
+		 */
+		opener = cycle?.initiators.at(-1) ?? null;
+		if (cycle === undefined) {
+			const previous = cycles.filter(
+				(candidate: TurnCycle) => candidate.closeIndex < span.from,
+			);
+			for (
+				let i = (previous.at(-1)?.closeIndex ?? -1) + 1;
+				i <= span.to && records[i].kind !== "tool";
+				i += 1
+			) {
+				opener = triggerOf(records[i]) ?? opener;
+			}
 		}
 	}
 	switch (opener) {

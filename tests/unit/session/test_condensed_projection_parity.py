@@ -2351,3 +2351,147 @@ def test_internal_episode_boundary_keeps_non_queued_asks_collapsed_and_pins_queu
         visible = [r.record.id for r in rows if r.record.id not in hidden]
         assert queued.id in visible
         assert "t-bash" in hidden
+
+
+def test_wake_invocation_separation_invariants_r2_r3_r6_d1_and_busy_control() -> None:
+    """Verify multi-wake separation matches Desktop PR #2276 across R2, R3, R6, D1,
+    settled quiet-group preservation, and mid-turn ``busy=true`` negative control."""
+    t0 = 1_700_000_000_000.0
+    t4h = t0 + 4 * 3600 * 1000.0
+
+    # 1. R2 + D1: Prior wake (4h earlier) + answering hidden/job wake -> split tail keeps
+    #    its local label (not prior wake's "wake") and sole answering bar keeps stamp_ts!
+    r2_d1_records = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Monitor"),
+        CondenseRecord(
+            kind="wake", id="w1", ts=t0 + 1000, text="Morning check", invocation_start=True
+        ),
+        CondenseRecord(
+            kind="tool",
+            id="t1",
+            ts=t0 + 2000,
+            tool_name="bash",
+            phase="done",
+            duration_s=4.0,
+            intent="Checking morning",
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 3000, tool_name="no_reply", phase="done"),
+        CondenseRecord(
+            kind="tool",
+            id="t2",
+            ts=t4h,
+            tool_name="read",
+            phase="done",
+            duration_s=2.0,
+            intent="Reading fresh report",
+            invocation_start=True,
+        ),
+        CondenseRecord(
+            kind="assistant",
+            id="a2",
+            ts=t4h + 5000,
+            text="Fresh report ready.",
+            streaming=False,
+            stop_reason="stop",
+        ),
+    ]
+    plan_r2_d1 = collapse_plan(build_rows(r2_d1_records), live=False)
+    segs = plan_r2_d1.runs[0].segments
+    assert len(segs) == 2
+    assert [r.record.id for r in segs[0].rows] == ["w1", "t1", "z1"]
+    assert segs[0].label_kind == {"kind": "wake"}
+    assert segs[0].stamp_ts is None
+    assert [r.record.id for r in segs[1].rows] == ["t2"]
+    assert segs[1].label_kind is None  # R2: never inherits prior "wake" label!
+    assert segs[1].stamp_ts == t4h + 5000  # D1: sole answering bar keeps stamp_ts!
+
+    # 2. R6: 3+ consecutive hidden wakes (non-quiet-group prefix) split iteratively into 3 bars.
+    r6_records = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Start"),
+        CondenseRecord(kind="assistant", id="a0", ts=t0 + 500, text="On it.", stop_reason="stop"),
+        CondenseRecord(
+            kind="tool",
+            id="t1",
+            ts=t0 + 10_000,
+            tool_name="bash",
+            phase="done",
+            duration_s=1.0,
+            invocation_start=True,
+        ),
+        CondenseRecord(
+            kind="tool",
+            id="t2",
+            ts=t0 + 70_000,
+            tool_name="read",
+            phase="done",
+            duration_s=2.0,
+            invocation_start=True,
+        ),
+        CondenseRecord(
+            kind="tool", id="t3", ts=t4h, tool_name="grep", phase="running", invocation_start=True
+        ),
+    ]
+    plan_r6 = collapse_plan(build_rows(r6_records), live=True)
+    r6_segs = plan_r6.runs[0].segments
+    assert [[r.record.id for r in s.rows] for s in r6_segs] == [["t1"], ["t2"], ["t3"]]
+    assert [s.key for s in r6_segs] == ["qg:t1", "seg:t2", "qg:t3"]
+
+    # 3. Settled quiet wakes still fold into ONE QuietGroup; active 3rd wake splits below it.
+    qg_settled = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Watch"),
+        CondenseRecord(kind="assistant", id="a0", ts=t0 + 100, text="Ready.", stop_reason="stop"),
+        CondenseRecord(kind="wake", id="w1", ts=t0 + 1000, text="w1", invocation_start=True),
+        CondenseRecord(
+            kind="tool", id="t1", ts=t0 + 2000, tool_name="bash", phase="done", duration_s=1.0
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 3000, tool_name="no_reply", phase="done"),
+        CondenseRecord(kind="wake", id="w2", ts=t0 + 60_000, text="w2", invocation_start=True),
+        CondenseRecord(
+            kind="tool", id="t2", ts=t0 + 61_000, tool_name="bash", phase="done", duration_s=1.0
+        ),
+        CondenseRecord(kind="tool", id="z2", ts=t0 + 62_000, tool_name="no_reply", phase="done"),
+    ]
+    plan_qg = collapse_plan(build_rows(qg_settled), live=False)
+    assert len(plan_qg.runs[0].segments) == 1
+    assert plan_qg.runs[0].segments[0].facts.group is not None
+    assert plan_qg.runs[0].segments[0].facts.group.count == 2
+
+    qg_plus_active = [
+        *qg_settled,
+        CondenseRecord(kind="wake", id="w3", ts=t4h, text="w3", invocation_start=True),
+        CondenseRecord(kind="tool", id="t3", ts=t4h + 1000, tool_name="read", phase="running"),
+    ]
+    plan_qg_live = collapse_plan(build_rows(qg_plus_active), live=True)
+    assert len(plan_qg_live.runs[0].segments) == 2
+    assert plan_qg_live.runs[0].segments[0].facts.group is not None
+    assert plan_qg_live.runs[0].segments[0].facts.group.count == 2
+    assert [r.record.id for r in plan_qg_live.runs[0].segments[1].rows] == ["w3", "t3"]
+
+    # 4. R3: Non-substantive bare no_reply prefix/tail never splits into a phantom bar.
+    r3_records = [
+        CondenseRecord(kind="tool", id="z0", ts=t0, tool_name="no_reply", phase="done"),
+        CondenseRecord(
+            kind="tool", id="t1", ts=t0 + 1000, tool_name="bash", phase="done", duration_s=2.0
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 2000, tool_name="no_reply", phase="done"),
+        CondenseRecord(kind="tool", id="r2", ts=t0 + 3000, tool_name="no_reply", phase="running"),
+    ]
+    plan_r3 = collapse_plan(build_rows(r3_records), live=True)
+    assert [[r.record.id for r in s.rows] for s in plan_r3.runs[0].segments] == [
+        ["z0", "t1", "z1", "r2"]
+    ]
+
+    # 5. Negative control: mid-turn busy=true wake (no invocation_start or quiet close) stays ONE.
+    busy_records = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Work"),
+        CondenseRecord(kind="wake", id="w1", ts=t0 + 1000, text="Start", invocation_start=True),
+        CondenseRecord(
+            kind="tool", id="t1", ts=t0 + 2000, tool_name="bash", phase="done", duration_s=2.0
+        ),
+        CondenseRecord(kind="wake", id="w-busy", ts=t0 + 3000, text="Busy courtesy wake"),
+        CondenseRecord(kind="tool", id="t2", ts=t0 + 4000, tool_name="read", phase="running"),
+    ]
+    plan_busy = collapse_plan(build_rows(busy_records), live=True)
+    assert [[r.record.id for r in s.rows] for s in plan_busy.runs[0].segments] == [
+        ["w1", "t1", "w-busy", "t2"]
+    ]
