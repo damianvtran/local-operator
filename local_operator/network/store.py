@@ -955,6 +955,17 @@ def load(network_id: str, root: Path | None = None) -> NetworkRecord:
     return NetworkRecord.from_json(data)
 
 
+def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None:
+    """The network record's parsed JSON EXACTLY as stored, or ``None`` if unreadable.
+
+    For a caller that must not accept what :func:`load` quietly repairs: the decoder drops
+    rows that are not objects and gives a missing field its default, which is right for
+    display and wrong for an authority decision (an absent ``capabilities`` list reads as
+    "no capabilities" rather than "this record cannot be trusted").
+    """
+    return _read_json(record_path(network_id, root))
+
+
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
     path = secrets_path(network_id, root)
     data = _read_json(path)
