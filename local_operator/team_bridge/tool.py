@@ -2132,7 +2132,7 @@ async def _direct_message(
         if isinstance(slot, reply_guard.Skipped):
             return slot.as_result(conversation_id)
         client_ref = str(uuid.uuid4())
-        ledger, outgoing_text = _begin_outbound(
+        ledger = _begin_outbound(
             runtime,
             endpoint_id,
             conversation_id,
@@ -2148,7 +2148,7 @@ async def _direct_message(
             result = await sender(
                 conversation_id,
                 client_ref=client_ref,
-                text=outgoing_text,
+                text=text,
                 tenant_id=runtime.tenant_id,
                 actor_endpoint_id=endpoint_id,
                 origin_session_id=runtime.session_id,
@@ -2633,20 +2633,17 @@ def _begin_outbound(
     text: str,
     thread_root_id: str,
     in_reply_to: str,
-) -> tuple[reply_guard.OutboundRecord | None, str]:
-    """Write the ledger row for a send and return the text to put on the wire.
+) -> reply_guard.OutboundRecord | None:
+    """Record authorship without changing the message body.
 
-    An ASK is a ``dm`` or ``channel_post`` with text and no
-    ``in_reply_to_message_id`` — the tool has no "expects a reply" flag, and an
-    answer to a delivered message is not a new question. Only an ask is given a
-    ``ref`` line. Everything here is best effort (the ledger fails open): when
-    no row could be written the text goes out unchanged, because a reference is
-    never worth a lost message. The line is appended HERE, after the secret scan
-    and the duplicate hash, which both saw the caller's own text.
+    A nonempty unbound ``dm`` or ``channel_post`` counts as an ask because the
+    tool has no "expects a reply" flag. Its ref is metadata for receipts and
+    local attribution, not message prose. The ledger fails open: a missing row
+    must not keep the message from being sent.
     """
 
     ask = bool(text.strip()) and not in_reply_to.strip()
-    record = reply_guard.record_outbound(
+    return reply_guard.record_outbound(
         runtime.config_dir,
         endpoint_id=endpoint_id,
         conversation_id=conversation_id,
@@ -2656,7 +2653,6 @@ def _begin_outbound(
         thread_root_id=thread_root_id,
         ask=ask,
     )
-    return record, (text + record.suffix if record is not None else text)
 
 
 def _post_receipt(
@@ -2702,9 +2698,8 @@ def _post_receipt(
     if mention_account_id:
         content += f" (mentioning {mention_account_id})"
     if ref:
-        # Display only: the line was appended to the text the recipient sees,
-        # and the sender is told so it can name this ask later.
-        content += f"; ref {ref} appended to your message"
+        # The sender can identify this ask later without signing the message.
+        content += f"; tracking ref {ref} (not part of the message)"
     receipt: dict[str, Any] = {
         "ok": True,
         "state": "sent",
@@ -4811,12 +4806,9 @@ async def execute_bridge(
         # retry re-sends this exact body, so that retry is idempotent on the
         # server; a second tool call mints a second ref and is a second message.
         client_ref = str(uuid.uuid4())
-        # The ledger row and the ask's ref are decided HERE, not in
-        # ``pre_http_guard``: the text is fixed before the client calls the
-        # guard. The duplicate hash is taken from ``params.body`` there, so the
-        # appended ref cannot change it; a duplicate the guard then skips
-        # discards the row below like any send that did not land.
-        ledger, outgoing_text = _begin_outbound(
+        # Track the attempt before dispatch; if ``pre_http_guard`` skips a
+        # duplicate, discard this row like any send that did not land.
+        ledger = _begin_outbound(
             runtime,
             endpoint_id,
             channel_id,
@@ -4838,7 +4830,7 @@ async def execute_bridge(
                 result = await sender(
                     channel_id,
                     client_ref=client_ref,
-                    text=outgoing_text,
+                    text=params.body,
                     tenant_id=runtime.tenant_id,
                     actor_endpoint_id=endpoint_id,
                     origin_session_id=runtime.session_id,

@@ -769,16 +769,12 @@ def release(
 class OutboundRecord:
     """One ledger row this send owns: confirm it on success, discard on failure.
 
-    ``ref`` is set only for an ask (module docstring); ``suffix`` is what the
-    tool appends to the outgoing text. Empty when there is no ref.
+    ``ref`` is set only for an ask (module docstring) and stays in metadata,
+    separate from the text sent to the recipient.
     """
 
     row_id: int
     ref: str | None = None
-
-    @property
-    def suffix(self) -> str:
-        return f"\n— ref {self.ref}" if self.ref else ""
 
 
 def _mint_ref(conn: sqlite3.Connection, endpoint_id: str, conversation_id: str) -> str | None:
