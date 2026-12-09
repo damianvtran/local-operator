@@ -2442,10 +2442,64 @@ def test_the_advertised_set_is_the_dispatch_table() -> None:
     from local_operator.providers import usage as usage_mod
 
     assert usage_mod.USAGE_PROVIDERS == frozenset(usage_mod._FETCHERS)
-    # Muse joins the live fetchers with a passive sign-in receipt route: without
-    # its dispatch entry a signed-in account disappears from every usage surface.
-    assert usage_mod.USAGE_PROVIDERS is not None and len(usage_mod.USAGE_PROVIDERS) == 14
+    assert usage_mod.PASSIVE_USAGE_PROVIDERS <= usage_mod.USAGE_PROVIDERS
+    # Muse and Google AI Ultra join the live fetchers with passive observation
+    # routes: without dispatch entries, signed-in accounts disappear from
+    # usage_kinds and every usage surface.
+    assert usage_mod.USAGE_PROVIDERS is not None and len(usage_mod.USAGE_PROVIDERS) == 15
     assert not hasattr(usage_mod, "OAUTH_USAGE_PROVIDERS")
+
+
+@pytest.mark.asyncio
+async def test_google_ai_ultra_passive_observation_dispatches_without_http() -> None:
+    """Google AI Ultra registers an OAuth passive route and never probes the network."""
+    from local_operator.providers.usage import google_ai_ultra_usage_report, usage_kinds
+
+    assert usage_kinds("google-ai-ultra") == (True, False)
+
+    now = int(time.time() * 1000)
+    creds: dict[str, Any] = {
+        "allowance_observation": {
+            "observed_at": now - 1_000,
+            "resets_at": now + 3_600_000,
+        }
+    }
+
+    def forbid_network(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected HTTP request: {request.method} {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbid_network)) as client:
+        with_token = await fetch_usage(
+            client,
+            "google-ai-ultra",
+            access_token="synthetic-oauth",
+            oauth_creds=creds,
+        )
+        without_token = await fetch_usage(
+            client,
+            "google-ai-ultra",
+            oauth_creds=creds,
+        )
+        unknown_report = await fetch_usage(
+            client,
+            "google-ai-ultra",
+            access_token="synthetic-oauth",
+        )
+        api_key_only = await fetch_usage(
+            client,
+            "google-ai-ultra",
+            api_key="not-an-oauth-login",
+        )
+
+    expected = google_ai_ultra_usage_report(creds)
+    assert with_token == expected
+    assert without_token == expected
+    assert with_token is not None
+    assert with_token.provider == "google-ai-ultra"
+    assert len(with_token.limits) == 1
+    assert with_token.limits[0].id == "google-ai-ultra:monthly"
+    assert unknown_report == google_ai_ultra_usage_report({})
+    assert api_key_only is None
 
 
 @pytest.mark.asyncio

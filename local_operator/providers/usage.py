@@ -224,6 +224,7 @@ FetcherKind = Literal[
     "zai-quota",
     "radient-balance",
     "meta-muse-observation",
+    "google-ai-ultra-observation",
 ]
 
 #: Provider id (canonical) -> ``(oauth_fetcher, api_key_fetcher)``.
@@ -253,6 +254,10 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
     # Register it here so enumeration, shared caching and every surface use
     # the same report; probing inference for quota would spend the allowance.
     "meta-muse": ("meta-muse-observation", None),
+    # Google AI Ultra's OAuth row owns passive allowance observations recorded
+    # from normal inference rather than a public quota API. Register it here so
+    # enumeration, usage_kinds, and dispatch stay in lockstep without probing Google.
+    "google-ai-ultra": ("google-ai-ultra-observation", None),
     "openrouter": (None, "openrouter"),
     "anthropic": ("anthropic-oauth", None),
     "openai": ("openai-oauth", None),
@@ -273,6 +278,11 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
     "zai-oauth": ("zai-quota", "zai-quota"),
 }
 
+#: Providers whose usage reports project passive observations stored on their
+#: auth row rather than polling a live quota endpoint. Callers consult this set
+#: to skip network refreshes and avoid claiming a live probe exists.
+PASSIVE_USAGE_PROVIDERS: frozenset[str] = frozenset({"meta-muse", "google-ai-ultra"})
+
 #: Providers with a quota source (live or passive), for callers that only need the question
 #: "does this provider report usage?" answered without importing every fetcher.
 #:
@@ -280,8 +290,7 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
 #: the UI, so a hand-written duplicate that drifted one way would silently unreach
 #: a provider with a working fetcher, and the other way would advertise a provider
 #: no fetcher serves.
-PASSIVE_USAGE_PROVIDERS: frozenset[str] = frozenset({"meta-muse", "google-ai-ultra"})
-USAGE_PROVIDERS: frozenset[str] = frozenset(_FETCHERS) | PASSIVE_USAGE_PROVIDERS
+USAGE_PROVIDERS: frozenset[str] = frozenset(_FETCHERS)
 
 
 @dataclass
@@ -2910,8 +2919,15 @@ async def fetch_usage(
             # account whose 7-day window reports fine, this is why.
             return report
     oauth_kind, api_kind = routes
-    if access_token and oauth_kind is not None:
-        return await _run_fetcher(client, oauth_kind, access_token, account_id, creds=oauth_creds)
+    # Passive observation routes project the stored OAuth row without touching
+    # the network, so an OAuth row with no active bearer token still yields its
+    # passive report when ``oauth_creds`` is supplied.
+    if oauth_kind is not None and (
+        access_token or (oauth_creds is not None and provider in PASSIVE_USAGE_PROVIDERS)
+    ):
+        return await _run_fetcher(
+            client, oauth_kind, access_token or "", account_id, creds=oauth_creds
+        )
     if api_key and api_kind is not None:
         return await _run_fetcher(client, api_kind, api_key, account_id)
     return None
@@ -3091,6 +3107,8 @@ async def _run_fetcher(
     """One fetcher by kind. Split out so the credential choice above stays legible."""
     if kind == "meta-muse-observation":
         return meta_muse_usage_report(creds)
+    if kind == "google-ai-ultra-observation":
+        return google_ai_ultra_usage_report(creds or {})
     if kind == "openrouter":
         return await fetch_openrouter(client, secret)
     if kind == "anthropic-oauth":
