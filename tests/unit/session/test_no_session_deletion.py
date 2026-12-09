@@ -5416,6 +5416,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "once it exceeds 16 MiB, guarded by stat.S_ISREG(st.st_mode); never renames directories "
         "or touches sessions/.",
     ),
+    (
+        "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cloned_marketplace_dir",
+        "shutil.rmtree",
+        "Deletes only a cloned Git marketplace subdir directly under <config_root>/marketplaces/ "
+        "after MARKETPLACE_ID_RE slug validation, parent == marketplaces_dir check, non-symlink "
+        "check, and resolved containment inside marketplaces_dir; never touches sessions/.",
+    ),
+    (
+        "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cached_marketplace_json",
+        "<path>.unlink",
+        "Unlinks only the cached manifest JSON <config_root>/marketplaces/<id>.json after "
+        "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
+        "checks; never deletes directories or touches sessions/.",
+    ),
 )
 
 
