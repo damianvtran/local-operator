@@ -162,6 +162,15 @@ def definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
     return wrapped
 
 
+def _sync_directory(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _durable_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name("." + path.name + "." + uuid.uuid4().hex)
@@ -172,12 +181,7 @@ def _durable_json(path: Path, value: Any) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
-        if os.name != "nt":
-            fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        _sync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -405,6 +409,48 @@ def restore_agent_image(registry: Any, name: str, image: dict[str, Any] | None) 
     registry.set_agent_system_prompt(row.id, str(image["instructions"]))
 
 
+def _publication_conflict() -> ValueError:
+    from local_operator.network.team_follow_publisher import TeamFollowRefused
+
+    return TeamFollowRefused("team follow publication outcome is unconfirmed; recovery required")
+
+
+def _read_publication_journal(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink():
+        raise _publication_conflict()
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _publication_conflict() from exc
+    if (
+        not isinstance(record, dict)
+        or type(record.get("schema")) is not int
+        or record["schema"] != 1
+    ):
+        raise _publication_conflict()
+    return record
+
+
+def _require_settled_publication(path: Path, before: str) -> None:
+    record = _read_publication_journal(path)
+    if record is None:
+        return
+    state = record.get("state")
+    if not (
+        (state == "complete" and record.get("after") == before)
+        or (state == "rolled_back" and record.get("before") == before)
+    ):
+        raise _publication_conflict()
+    try:
+        # A previous writer may have observed an error after rename. Do not
+        # extend even an exact visible terminal pair until its journal is durable.
+        _sync_directory(path.parent)
+    except OSError as exc:
+        raise _publication_conflict() from exc
+
+
 @contextmanager
 def atomic_edit(
     root: Path,
@@ -415,6 +461,7 @@ def atomic_edit(
     backup: Callable[[Any], None] | None = None,
     transaction_id: str | None = None,
     completed_binding: Callable[[Any, Any], dict[str, Any] | None] | None = None,
+    publication_journal: Path | None = None,
 ) -> Iterator[None]:
     """Exception-atomic legacy edit; signed continuations use ``transact``.
 
@@ -423,6 +470,10 @@ def atomic_edit(
     is still journaled before any mutation and restored on ordinary failure.
     A process death leaves explicit ``prepared`` bookkeeping; no unsigned
     journal is ever treated as authority to replay or restore after restart.
+
+    For a managed team publication, ``read`` covers the exact row AND outbox.
+    Its per-team intent fences the next save until the pair is settled; only a
+    durable ``complete`` record acknowledges the attempted successor.
     """
     with definition_lock(root):
         before = read()
@@ -436,15 +487,18 @@ def atomic_edit(
         _validate_identity(edit_id)
         consume_key = _consumed_key(root, edit_id)
         _raise_if_consumed(consume_key)
-        path = Path(root) / "profile-transactions" / (edit_id + ".json")
-        if transaction_id is not None and path.exists():
+        path = publication_journal or Path(root) / "profile-transactions" / (edit_id + ".json")
+        before_token = commitment(before)
+        if publication_journal is not None:
+            _require_settled_publication(path, before_token)
+        elif transaction_id is not None and path.exists():
             # A NAMED edit is ONE operation, so a journal already on disk is that
             # operation's own earlier attempt: either it landed (complete), it was
             # restored (rolled_back), or it died mid-write (prepared, outcome
             # unknown). Only the restored case may run again; an unknown outcome
             # needs a fresh decision from the person, never a replay.
             seen = json.loads(path.read_text(encoding="utf-8"))
-            if seen.get("state") == "rolled_back" and commitment(before) == seen.get("before"):
+            if seen.get("state") == "rolled_back" and before_token == seen.get("before"):
                 path.unlink()
             elif seen.get("state") == "complete":
                 raise _consumed_error()
@@ -457,15 +511,43 @@ def atomic_edit(
         record = {
             "schema": 1,
             "state": "prepared",
-            "before": commitment(before),
+            "before": before_token,
             "before_image": before,
             "after": None,
         }
+
+        def rollback(primary: Exception) -> None:
+            try:
+                # Read only the published image. Recovery here could rename a
+                # backup under the still-active fault and mask the save error.
+                if commitment(read()) != record["before"]:
+                    restore(before)
+                    if commitment(read()) != record["before"]:
+                        raise DefinitionTransactionConflict(
+                            "rollback did not restore its commitment; recovery required"
+                        )
+                if publication_journal is not None:
+                    # The inner swap could have restored the old directory
+                    # entry but failed to sync it. Exact bytes alone do not
+                    # prove a durable rollback in that case.
+                    _sync_directory(Path(root) / "teams")
+                _durable_json(path, {**record, "state": "rolled_back"})
+            except Exception as secondary:
+                primary.add_note(
+                    "definition rollback is unconfirmed; recovery required "
+                    f"({type(secondary).__name__})"
+                )
+                raise primary from secondary
+
         # Install ownership only once preflight can no longer refuse: otherwise
         # a consumed/conflicting edit leaves a phantom nested transaction behind.
         active[key] = owner
         try:
             _durable_json(path, record)
+            if publication_journal is not None:
+                # The journal directory may be new. Its entry in the config
+                # root must survive a crash before the signed row can advance.
+                _sync_directory(Path(root))
             if backup is not None:
                 backup(before)
             try:
@@ -475,30 +557,33 @@ def atomic_edit(
                     completed_binding(before, after) if completed_binding is not None else None
                 )
             except Exception as primary:
-                try:
-                    # Read only the published row. Recovery here could rename a
-                    # backup under the still-active fault and mask the save error.
-                    if commitment(read()) != record["before"]:
-                        restore(before)
-                        if commitment(read()) != record["before"]:
-                            raise DefinitionTransactionConflict(
-                                "rollback did not restore its commitment; recovery required"
-                            )
-                    record["state"] = "rolled_back"
-                    _durable_json(path, record)
-                except Exception as secondary:
-                    # Leave prepared/unknown bookkeeping intact unless readback
-                    # proved rollback. Normal registry access owns later recovery.
-                    primary.add_note(
-                        "definition rollback is unconfirmed; recovery required "
-                        f"({type(secondary).__name__})"
-                    )
-                    raise primary from secondary
+                rollback(primary)
                 raise
-            record.update(state="complete", after=commitment(after))
+            complete = {**record, "state": "complete", "after": commitment(after)}
             if binding is not None:
-                record["binding"] = binding
-            _durable_json(path, record)
+                complete["binding"] = binding
+            try:
+                _durable_json(path, complete)
+            except Exception as primary:
+                if publication_journal is None:
+                    raise  # Keep non-participating edits on their legacy path.
+                try:
+                    persisted = _read_publication_journal(path)
+                    if persisted != record:
+                        # Rename may have succeeded before the error. A visible
+                        # marker alone is not proof: verify the exact pair and
+                        # finish the fsync before acknowledging it as committed.
+                        if persisted != complete or commitment(read()) != complete["after"]:
+                            raise _publication_conflict()
+                        _sync_directory(path.parent)
+                except Exception as secondary:
+                    primary.add_note("team follow completion is unconfirmed; recovery required")
+                    raise primary from secondary
+                if persisted == record:
+                    # Only the exact, still-prepared intent proves the commit
+                    # point was not crossed. Restore and verify both filesets.
+                    rollback(primary)
+                    raise
             _mark_consumed(consume_key)
         finally:
             active.pop(key, None)
@@ -557,7 +642,16 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
         )
         root = Path(registry.config_dir)
         with definition_lock(root):
+            owner_publication = (
+                fn.__name__ == "update_team"
+                and kwargs.get("_ordinary_owner_save") is True
+                and registry._owner_publication_enabled()
+            )
             if getattr(_LOCAL, "owners", {}).get(str(root.resolve())) is registry:
+                if owner_publication:
+                    raise DefinitionTransactionConflict(
+                        "owner publication cannot run inside another definition transaction"
+                    )
                 return fn(*args, **kwargs)
             from local_operator.teams import Team
 
@@ -568,7 +662,36 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
             else:
                 team_id = str(target)
 
+            old_outbox = None
+            publication_journal = None
+            directory = registry.teams_dir / team_id
+            if owner_publication:
+                from local_operator.network.team_follow_publisher import snapshot_outbox
+
+                # A stable, per-team intent survives process loss and does not
+                # look like a profile approval journal. Check for it even when
+                # an interrupted restore might have left the outbox missing.
+                intent = root / "profile-transactions" / f".follow-{team_id}.intent"
+                old_outbox = snapshot_outbox(directory)
+                if old_outbox is not None:
+                    publication_journal = intent
+                elif _read_publication_journal(intent) is not None:
+                    raise _publication_conflict()
+
+            def read() -> Any:
+                row = team_image(registry, team_id)
+                if publication_journal is None:
+                    return row
+                from local_operator.network import team_follow_publisher
+
+                return {
+                    "row": row,
+                    "files": team_follow_publisher.publication_file_digests(directory),
+                }
+
             def restore(image: Any) -> None:
+                if publication_journal is not None:
+                    image = image["row"]
                 if image is None:
                     if team_image(registry, team_id) is not None:
                         registry.delete_team(team_id)
@@ -578,12 +701,23 @@ def team_definition_writer(fn: Callable[P, R]) -> Callable[P, R]:
                     # is different: its captured briefs ARE authoritative.
                     with registry._persistence_lock():
                         registry._load()
-                        registry._save_team_locked(
-                            Team.model_validate(image), briefs_authoritative=True
-                        )
+                        if old_outbox is None:
+                            registry._save_team_locked(
+                                Team.model_validate(image), briefs_authoritative=True
+                            )
+                        else:
+                            registry._save_team_locked(
+                                Team.model_validate(image),
+                                briefs_authoritative=True,
+                                restore_outbox=old_outbox,
+                            )
 
             with atomic_edit(
-                root, owner=registry, read=lambda: team_image(registry, team_id), restore=restore
+                root,
+                owner=registry,
+                read=read,
+                restore=restore,
+                publication_journal=publication_journal,
             ):
                 return fn(*args, **kwargs)
 

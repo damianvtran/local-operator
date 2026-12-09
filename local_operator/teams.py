@@ -58,7 +58,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping
 
 import yaml
 from pydantic import (
@@ -93,6 +93,12 @@ from local_operator.model.suggestion import ModelNotice, resolve_model_suggestio
 from local_operator.procstate import O_BINARY
 from local_operator.stat_cache import StatFileCache
 from local_operator.types import TeamRegistryLockTimeout, TeamRegistryRecoveryError
+
+if TYPE_CHECKING:
+    from local_operator.network.team_follow_publisher import OwnerLookup, StagedOutbox
+
+# No production enrolment or evidence provider until the custody/handoff gate.
+_TEAM_FOLLOW_PUBLICATION_ENABLED = False
 
 # Stat-validated YAML parse cache keyed by ``(path, st_dev, st_ino, st_size,
 # st_mtime_ns)``. Always returns a deep copy so in-place brief hydration
@@ -1512,7 +1518,14 @@ def _write_row_files_after(
 class TeamRegistry:
     """On-disk registry of teams under ``<config_dir>/teams``."""
 
-    def __init__(self, config_dir: Path, refresh_interval: float = 5.0) -> None:
+    def __init__(
+        self,
+        config_dir: Path,
+        refresh_interval: float = 5.0,
+        *,
+        _follow_owner_lookup: OwnerLookup | None = None,
+    ) -> None:
+        self._follow_owner_lookup = _follow_owner_lookup
         self.config_dir = Path(config_dir)
         self.teams_dir = self.config_dir / "teams"
         # No mkdir here: every interactive session constructs a registry, and
@@ -2227,6 +2240,10 @@ class TeamRegistry:
             )
             return self._save_team_locked(team, briefs_authoritative=True)
 
+    @staticmethod
+    def _owner_publication_enabled() -> bool:
+        return _TEAM_FOLLOW_PUBLICATION_ENABLED
+
     @team_definition_preflight
     @definition_writer
     @team_definition_writer
@@ -2236,6 +2253,7 @@ class TeamRegistry:
         fields: TeamEditFields,
         *,
         precondition: Callable[[Team], None] | None = None,
+        _ordinary_owner_save: bool = False,
     ) -> Team:
         """Apply ``fields`` to one team under the writer lock.
 
@@ -2322,6 +2340,10 @@ class TeamRegistry:
                 # dict, and treat None as "leave the stored value alone" --
                 # clearing is not expressible in v1.
                 candidate.model_suggestion = fields.model_suggestion
+            if _ordinary_owner_save and self._owner_publication_enabled():
+                return self._save_team_locked(
+                    candidate, briefs_authoritative=True, follow_before=current
+                )
             return self._save_team_locked(candidate, briefs_authoritative=True)
 
     @team_definition_preflight
@@ -2372,7 +2394,14 @@ class TeamRegistry:
         team.project = saved.project
         return saved
 
-    def _save_team_locked(self, team: Team, *, briefs_authoritative: bool) -> Team:
+    def _save_team_locked(
+        self,
+        team: Team,
+        *,
+        briefs_authoritative: bool,
+        follow_before: Team | None = None,
+        restore_outbox: StagedOutbox | None = None,
+    ) -> Team:
         """Validate and publish ``team`` while ``_persistence_lock`` is held."""
         # Defense in depth for ``model_construct`` and validation-bypassing
         # transports: reject before mkdir, temp creation, rename, or cleanup.
@@ -2435,6 +2464,31 @@ class TeamRegistry:
             staging = Path(tempfile.mkdtemp(prefix=f".{team_id}.", dir=self.teams_dir))
             try:
                 _write_row_files(staging, metadata, team)
+                outbox = restore_outbox
+                if follow_before is not None:
+                    from local_operator.network.team_follow_publisher import (
+                        stage_owner_save,
+                    )
+
+                    previous_metadata = yaml.safe_dump(
+                        follow_before.model_dump(mode="json", exclude={"instructions", "project"}),
+                        default_flow_style=False,
+                        sort_keys=False,
+                    )
+                    outbox = stage_owner_save(
+                        self.config_dir,
+                        team_dir,
+                        follow_before,
+                        team,
+                        previous_metadata,
+                        self._follow_owner_lookup,
+                        staging=staging,
+                    )
+                if outbox is not None:
+                    # The existing recoverable swap selects the entire row,
+                    # not independently committed definition and proof files.
+                    outbox.write(staging, team, metadata)
+                    _fsync_dir(staging)
                 if team_dir.exists():
                     self._swap_row_directory_locked(staging, team_dir)
                 else:
@@ -2456,6 +2510,13 @@ class TeamRegistry:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
         except Exception as exc:
+            if follow_before is not None:
+                from local_operator.network.team_follow_publisher import (
+                    TeamFollowRefused,
+                )
+
+                if isinstance(exc, TeamFollowRefused):
+                    raise  # The ordinary editor can report a typed refusal, not a server error.
             raise Exception(f"Failed to save team metadata: {exc}") from exc
         _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
         self._teams[team_id] = team

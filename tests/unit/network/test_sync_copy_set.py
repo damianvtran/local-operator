@@ -320,6 +320,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "It is never an entry of a session directory, so nothing under this name "
         "belongs in the session copy set.",
     ),
+    "local_operator/network/team_follow_publisher.py": (
+        1,
+        "``OUTBOX_FILE`` ('.follow-outbox.json') is the signed publication outbox in "
+        "the owner's registry row under ``<config>/teams/<team-id>/``. The team row "
+        "transaction commits it beside the team definition; it is not a session "
+        "directory entry and does not travel with session transfer.",
+    ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
         "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "
