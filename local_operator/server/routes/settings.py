@@ -395,17 +395,25 @@ def _keenable_confirmation_required(
     ``text`` is the whole localized notice; ``code`` is the stable token a client
     switches on (never the prose); ``confirmation`` is the token for exactly this
     operation, value and state, and ``stale`` is true when the client sent one
-    that no longer matches. The client shows the text, and only an explicit yes
-    retries with ``keenable_confirmation`` set to that token.
+    that no longer matches. ``dialog`` is the confirm card's own localized copy
+    (title, the two button labels and the line to show after a cancel), so a
+    Desktop client renders the same words the TUI card does without a second
+    copy of them. The client shows the text, and only an explicit yes retries
+    with ``keenable_confirmation`` set to that token.
     """
+    from local_operator.i18n.keys import web_search as _ws_copy
     from local_operator.web_search.providers import keenable_selection_message
 
-    body = keenable_selection_message().envelope(
-        code=error.code,
-        locale=resolve_language(manager.get_config().values.get("language", "auto")),
-    )
+    locale = resolve_language(manager.get_config().values.get("language", "auto"))
+    body = keenable_selection_message().envelope(code=error.code, locale=locale)
     body["confirmation"] = error.token
     body["stale"] = error.stale
+    body["dialog"] = {
+        "title": _ws_copy.keenable_confirm_title().envelope(locale=locale)["text"],
+        "confirm_label": _ws_copy.keenable_confirm_button().envelope(locale=locale)["text"],
+        "cancel_label": _ws_copy.keenable_cancel_button().envelope(locale=locale)["text"],
+        "cancelled": _ws_copy.keenable_change_cancelled().envelope(locale=locale)["text"],
+    }
     return HTTPException(409, body)
 
 
