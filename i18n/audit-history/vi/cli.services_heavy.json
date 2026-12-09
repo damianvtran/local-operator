@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "d4eca9435ffbf6c7703402629fafe59ff6d0a046f708c84081d98c36a52c0ee9",
+  "history_sha256": "93186c2305977021f73c236344b174d668f4fbffe342bc11f14f35800e5b8819",
   "entries": [
     {
       "locale": "vi",
@@ -99,6 +99,34 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head 87d20a1db): 3 new keys require_scope, uncontained, scope_required appended to the 16-key namespace; the 16 previously audited values are byte-identical to the prior target (sha256 b2cf933ee91db01a7044e738742cc7a250a00aee7c112b64b1c0fa5bd24166d1) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and vi must not ship cli.services_heavy (nor, by the per-locale gate, the locale) until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/vi.md. Placeholders preserved in order ({env_name}; {reason}; {env_name} then {reason}); literal 'uncontained' kept as the first word, systemd, =require, --require-scope and exit status 69 kept literal; {reason} untranslated. Choices: khe (slot), nhóm tiến trình, mã thoát 69, «lệnh không được bắt đầu» as in late_start; 'scope' kept Latin (systemd unit type); contained -> «chạy cách ly»; pronoun dropped per the vi guide. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "9b140924fff79e8003be95d05f51d4aadda0d963a1872dc8cab8a7489497e3c5",
+      "context_sha256": "75b3a07f3372bdfe3b3cba92b5d5f2559568539629eb139c7a430c715721b4c0",
+      "target_sha256": "55f2006bf931dbacfdc40f2f1317e7e2b0d9acea4d05247a73d50928bda71dfe",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ca10510c80ef; did not author the English source (commit 87d20a1db)",
+        "session": "ca10510c80ef",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "local-operator reviewer agent acting as independent i18n auditor (i18n-auditor role not available on this node), session e905bb471d24; did not author the English source (87d20a1db, coder job f3c8e2b69f0e) or the translation (coder ca10510c80ef / job e0ca7cd37754) and wrote no locale value",
+        "session": "e905bb471d24",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n audit for feat/heavy-scope-hold-until-absent at head a9797f10c, 2026-12-09. Target vi/cli.services_heavy target_sha256 55f2006bf931dbacfdc40f2f1317e7e2b0d9acea4d05247a73d50928bda71dfe (19 keys). The 3 new keys require_scope, uncontained, scope_required were read against the current en text and en .context.json notes: meaning preserved (refuse with exit status 69 unless a systemd user scope with memory/runtime limits is possible; equivalent env setting; uncontained disclosure that no systemd limit applies and the slot is held until the process group is empty; refusal with command not started); placeholders identical and in the same order ({env_name}; {reason}; {env_name} then {reason}); literal tokens kept untranslated: 'uncontained' as the first word, systemd, scope, --require-scope, =require, 69. ASCII punctuation as in the namespace; NFC precomposed diacritics. Terms match: khe (slot), mã thoát (as start_by), 'lệnh không được bắt đầu' (as late_start); 'scope' kept Latin; chạy cách ly for 'contained run'. NFC; no Cc/Cf, NBSP or bidi controls (U+202F only where the fr style guide requires it). The 16 previously audited keys differ from origin/main only by the JSON separator comma. Translator and auditor are the same model family (disclosed). No native-speaker review claimed."
     }
   ]
 }
