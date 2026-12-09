@@ -59,6 +59,7 @@ from local_operator.notification_claims import (
     TEAM_NOT_ATTACHED_STORAGE_PREFIX,
     TeamNotAttached,
     TeamRestoreSource,
+    is_team_restore_session_id,
     team_not_attached,
 )
 from local_operator.session.store_failures import BUSY_ERRONAMES
@@ -1368,6 +1369,14 @@ class NotificationStore:
         def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
             prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
             if not after_reattach and prior is not None and prior[0] == cause:
+                # A genuine repeat can restore the typed metadata of a V1
+                # episode whose item was evicted; do not recreate the item or
+                # infer a cause from retained prose.
+                if team_not_attached(code, team_id) is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
+                        (_TEAM_RESTORE_CURRENT_CLAIM + session_id, json.dumps([code, team_id])),
+                    )
                 return None
             key = TEAM_NOT_ATTACHED_STORAGE_PREFIX + new_item_id()
             if conn.execute(
@@ -1439,6 +1448,11 @@ class NotificationStore:
         The rolling quota keeps at most eight local admission times per device,
         also across restart. A failed custody check rolls the whole write back.
         """
+        if (
+            not is_team_restore_session_id(session_id)
+            or team_not_attached(claim.code, claim.team_id) is None
+        ):
+            return None
         canonical_cause = json.dumps([session_id, claim.code, claim.team_id]).encode()
         cause = hashlib.sha256(canonical_cause).hexdigest()
         receipt = _TEAM_RESTORE_ADMISSION + cause
@@ -1454,7 +1468,8 @@ class NotificationStore:
             stamp = now_ms()
             prior = conn.execute("SELECT v FROM meta WHERE k=?", (window_key,)).fetchone()
             recent = [
-                at for at in (json.loads(prior[0]) if prior else ())
+                at
+                for at in (json.loads(prior[0]) if prior else ())
                 if at > stamp - TEAM_RESTORE_WINDOW_MS
             ]
             if len(recent) >= TEAM_RESTORE_ADMISSIONS_PER_WINDOW:

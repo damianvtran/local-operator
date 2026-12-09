@@ -101,6 +101,7 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -916,7 +917,7 @@ def _digest_for(proof: Mapping[str, Any]) -> str:
 
 
 def _check_signature(
-    config_root: Path, proof: Mapping[str, Any], loaded: Any
+    config_root: Path, proof: Mapping[str, Any], loaded: Any, *, verify_only: bool = True
 ) -> tuple[bool, str, Any]:
     """Steps 1-5: anchor usable, no local key, same key, signature, kind/decision.
 
@@ -931,7 +932,7 @@ def _check_signature(
     if not loaded.usable or loaded.anchor is None:
         return False, "no_installed_anchor", None
     anchor = loaded.anchor
-    if anchor_key_held_locally(config_root, anchor.key_id):
+    if verify_only and anchor_key_held_locally(config_root, anchor.key_id):
         # This node could sign its own "decision": it has no independent approver.
         return False, "no_approver", anchor
     if proof.get("key_id") != anchor.key_id:
@@ -989,7 +990,12 @@ def bound_device(proof: Mapping[str, Any]) -> str:
 
 
 def verify_proof(
-    config_root: Path, proof: Any, *, network_id: str, device_id: str
+    config_root: Path,
+    proof: Any,
+    *,
+    network_id: str,
+    device_id: str,
+    fresh_anchor: bool = False,
 ) -> tuple[bool, str]:
     """Is ``proof`` the operator's signed word that ``device_id`` is theirs in ``network_id``?
 
@@ -999,13 +1005,13 @@ def verify_proof(
     caller's (:func:`is_operator_link` / :func:`operator_device`), because it
     changes without the anchor changing.
     """
-    from local_operator.operator.trust import anchor_bytes
+    from local_operator.operator.trust import anchor_bytes, load_anchor
 
     if not _well_formed(proof):
         return False, "malformed"
     if not network_id or not device_id:
         return False, "no_link_identity"
-    loaded = _installed_anchor()
+    loaded = load_anchor() if fresh_anchor else _installed_anchor()
     anchor_key = (
         hashlib.sha256(anchor_bytes(loaded.anchor)).hexdigest()
         if loaded.usable and loaded.anchor is not None
@@ -1039,6 +1045,28 @@ def verify_proof(
     # not match. Revoking the operator's device for this purpose is removing (or
     # burning) it in the network: :func:`_active_member`, read live on every use.
     return True, ""
+
+
+def has_current_own_proof(root: Path, network_id: str, *, for_device: str, self_id: str) -> bool:
+    """Verify our installed signer and exact retained presentation, not a peer ACK.
+
+    This proves only this device's local side of the binding. It cannot know
+    which bindings or anchor a remote holder currently has installed.
+    """
+    from local_operator.network.readiness import _can_sign_here
+    from local_operator.operator.trust import load_anchor
+
+    loaded = load_anchor()
+    if not loaded.usable or loaded.anchor is None:
+        return False
+    proofs = own_proofs(root, network_id, for_device=for_device)
+    return any(
+        _well_formed(proof)
+        and bound_device(proof) == self_id
+        and _network_of(proof["request"]) == network_id
+        and _check_signature(root, proof, loaded, verify_only=False)[0]
+        for proof in proofs
+    ) and _can_sign_here(loaded.anchor.key_id, config_root=root)
 
 
 def _node_self_id(root: Path, network_id: str) -> str:
@@ -1259,16 +1287,29 @@ def unique_operator_device(root: Path, network_id: str) -> str:
 
     try:
         record = net_store.load(network_id, root)
-        if record.trust != "active":
+        if record.trust != "active" or record.stale:
             return ""
         verified: set[str] = set()
         for member in record.active_members():
             device = member.device_id
             if record.is_burned(device):
                 continue
+            path = _stored_path(root, network_id, device)
+            if path is None:
+                return ""
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            # Absence is normal. Unreadable binding material isn't proof that
+            # the candidate never bound, so it cannot establish uniqueness.
+            if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444:
+                return ""
             proof = load_stored(root, network_id, device)
-            if proof is not None and verify_proof(
-                root, proof, network_id=network_id, device_id=device
+            if proof is None or not _well_formed(proof):
+                return ""
+            if verify_proof(
+                root, proof, network_id=network_id, device_id=device, fresh_anchor=True
             )[0]:
                 verified.add(device)
                 if len(verified) > 1:

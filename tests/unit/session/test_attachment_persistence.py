@@ -1906,7 +1906,9 @@ async def test_unattended_team_restore_inbox(
         stamp_team_restore_claims(tmp_path, [row], owner_device=peer_stamp.home_device)
         if case == "agent-started-peer":
             assert row[TEAM_NOT_ATTACHED_FIELD] == {
-                "kind": "team_not_attached", "code": "changed", "team_id": team.id,
+                "kind": "team_not_attached",
+                "code": "changed",
+                "team_id": team.id,
             }
         else:
             assert TEAM_NOT_ATTACHED_FIELD not in row  # No provable stable ID.

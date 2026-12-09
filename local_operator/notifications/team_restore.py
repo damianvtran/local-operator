@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from local_operator.notification_claims import TeamNotAttached, TeamRestoreCode, TeamRestoreSource
+from local_operator.notification_claims import (
+    TeamNotAttached,
+    TeamRestoreCode,
+    TeamRestoreSource,
+    is_team_restore_session_id,
+    team_restore_source,
+)
 from local_operator.notifications.store import TITLE_MAX, NotificationStore, excerpt
 
 if TYPE_CHECKING:
     from local_operator.network.move_team import TeamIdentityRefused
+    from local_operator.network.types import NetworkRecord
 
 
 @dataclass(frozen=True)
@@ -71,7 +81,7 @@ def _team_command_name(root: Path, team_id: str) -> str:
     return ""
 
 
-def render_notice(root: Path, claim: TeamNotAttached) -> tuple[str, str]:
+def render_notice(root: Path, claim: TeamNotAttached, *, reporter: str = "") -> tuple[str, str]:
     """Local copy only; a wire ID or carried name is never a command token."""
     from local_operator.config import read_config_values
     from local_operator.i18n.keys import session_attachment as copy
@@ -92,70 +102,250 @@ def render_notice(root: Path, claim: TeamNotAttached) -> tuple[str, str]:
     text = render(message.code, message.params, locale=locale)
     # The inbox title is bounded. Preserve the entire localized remedy in the
     # ordinary details body when a translation doesn't fit on the face.
-    return excerpt(text, TITLE_MAX), text if len(text) > TITLE_MAX else ""
+    body = text if len(text) > TITLE_MAX else ""
+    if reporter:
+        from local_operator.i18n.keys import tui_chrome_remote_park
+
+        # Keep the authenticated name inert on both plain-text and Markdown
+        # surfaces. Neutral glyphs avoid displaying Markdown escapes in the TUI.
+        label = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", " ", reporter)
+        label = label.translate(str.maketrans("[]<>`*_~\\", "［］‹›｀＊＿～＼"))
+        label = label.replace("://", "：//")
+        where = tui_chrome_remote_park.ask_hint_floor(device=label)
+        location = render(where.code, where.params, locale=locale)
+        body = f"{body}\n\n{location}" if body else location
+    return excerpt(text, TITLE_MAX), body
+
+
+def current_team_restore_record(
+    root: Path, source: TeamRestoreSource, self_id: str
+) -> NetworkRecord | None:
+    """Check exact live membership, not an advertised role or a rotated alias."""
+    from local_operator.network import store
+    from local_operator.network.types import ROLES
+
+    if team_restore_source(vars(source)) is None or not self_id or self_id == source.device_id:
+        return None
+    try:
+        record = store.load(source.network_id, root)
+        if (
+            record.network_id != source.network_id
+            or record.trust != "active"
+            or record.stale
+            or record.epoch != source.epoch
+            or record.self_device_id != self_id
+        ):
+            return None
+        for device_id in (self_id, source.device_id):
+            members = [m for m in record.members if m.device_id == device_id]
+            if (
+                len(members) != 1
+                or not members[0].active
+                or members[0].kind != "device"
+                or members[0].role not in ROLES
+                or record.is_burned(device_id)
+            ):
+                return None
+        return record
+    except Exception:  # noqa: BLE001 — no readable record means no typed authority
+        return None
 
 
 def current_team_restore_member(root: Path, source: TeamRestoreSource, self_id: str) -> bool:
-    """Check the exact local membership, not the advertised role or an alias."""
-    from local_operator.network import store
-
-    try:
-        record = store.load(source.network_id, root)
-        devices = {m.device_id for m in record.active_members()}
-        return (
-            record.network_id == source.network_id
-            and record.trust == "active"
-            and not record.stale
-            and record.epoch == source.epoch
-            and bool(self_id)
-            and record.self_device_id == self_id
-            and source.device_id != self_id
-            and {self_id, source.device_id} <= devices
-            and not record.is_burned(source.device_id)
-            and not record.is_burned(self_id)
-        )
-    except Exception:  # noqa: BLE001 — no readable record means no typed authority
-        return False
+    return current_team_restore_record(root, source, self_id) is not None
 
 
 def receives_team_restore_from(root: Path, source: TeamRestoreSource, self_id: str) -> bool:
-    from local_operator.network.operator_binding import own_proofs
+    from local_operator.network.operator_binding import has_current_own_proof
 
-    # The owner verifies our presentation against its anchor. Our receiving
-    # side corroborates only its own proof intended for this exact holder and
-    # network, without sharing any signed preimage through the catalogue.
-    return bool(own_proofs(root, source.network_id, for_device=source.device_id)) and (
-        current_team_restore_member(root, source, self_id)
+    # The holder checks unique recipient + VIEW at emission. The receiving side
+    # independently checks its *own* signer and retained proof; a peer ACK or
+    # a presentable record by itself isn't proof of either.
+    return current_team_restore_member(root, source, self_id) and has_current_own_proof(
+        root, source.network_id, for_device=source.device_id, self_id=self_id
     )
 
 
+def _native_path(root: Path, path: Path, *, directory: bool = False) -> bool:
+    """Distinguish true absence from symlinks, wrong types and unreadable paths."""
+    parts = path.relative_to(root).parts
+    for index, component in enumerate(parts):
+        root /= component
+        try:
+            info = root.lstat()
+        except FileNotFoundError:
+            return False
+        is_dir = directory or index < len(parts) - 1
+        kind = stat.S_ISDIR if is_dir else stat.S_ISREG
+        if (
+            not kind(info.st_mode)
+            or not info.st_mode & 0o444
+            or (is_dir and not info.st_mode & 0o111)
+        ):
+            raise ValueError("unreadable native team-restore evidence")
+    return True
+
+
+def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate native team-restore evidence key")
+    return obj
+
+
+def _native_json(root: Path, path: Path) -> dict[str, Any] | None:
+    if not _native_path(root, path):
+        return None
+    # Don't turn a disappearing/replaced record into legacy absence between
+    # lstat and read. O_NONBLOCK also refuses a swapped-in special file safely.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("native team-restore evidence is not a file")
+        value = json.load(handle, object_pairs_hook=_object_pairs)
+    if not isinstance(value, dict):
+        raise ValueError("invalid native team-restore evidence")
+    return value
+
+
+def native_user_origin(root: Path, directory: Path) -> bool:
+    """A material origin marker must be valid and top-level, not just falsy."""
+    from local_operator.resume import ORIGIN_NAME, is_user_session_origin
+
+    marker = _native_json(root, directory / ORIGIN_NAME)
+    if marker is None:
+        return True
+    origin = marker.get("origin")
+    return isinstance(origin, str) and bool(origin) and is_user_session_origin(origin)
+
+
+@dataclass(frozen=True)
+class TeamRestoreCustody:
+    """The native move indexes, read once per emission or inbox transaction."""
+
+    root: Path
+    tombstones: dict[str, Any]
+    handoffs: dict[str, Any]
+
+    @classmethod
+    def read(cls, root: Path) -> TeamRestoreCustody:
+        from local_operator.network.projection import tombstones_path
+        from local_operator.session.placement import handoff_journal_path
+
+        tombstones = _native_json(root, tombstones_path(root))
+        if tombstones is None:
+            entries = {}
+        elif "version" in tombstones or "sessions" in tombstones:
+            entries = tombstones.get("sessions")
+            if type(tombstones.get("version")) is not int or tombstones["version"] != 1:
+                raise ValueError("unknown tombstones version")
+        else:
+            entries = tombstones  # Native pre-envelope map.
+        handoffs = _native_json(root, handoff_journal_path(root))
+        pending = handoffs.get("entries") if handoffs is not None else {}
+        if handoffs is not None and (
+            type(handoffs.get("version")) is not int or handoffs["version"] != 1
+        ):
+            raise ValueError("unknown handoff journal version")
+        if (
+            not isinstance(entries, dict)
+            or not isinstance(pending, dict)
+            or any(not isinstance(row, dict) for row in entries.values())
+            or any(not isinstance(row, dict) for row in pending.values())
+        ):
+            raise ValueError("invalid native move index")
+        return cls(root, entries, pending)
+
+    def matches(self, session_id: str, holder: str, *, sending: bool) -> bool:
+        from local_operator.network.sync import (
+            REPLICA_CURSOR_NAME,
+            replica_dir,
+            staging_dir,
+        )
+        from local_operator.notifications.remote_attention import (
+            is_team_restore_session,
+        )
+        from local_operator.session import compression
+        from local_operator.session.placement import MESH_STAMP_VERSION, stamp_path
+
+        if not is_team_restore_session_id(session_id):
+            return False
+        root = self.root
+        if session_id in self.handoffs or _native_path(
+            root, staging_dir(root, session_id), directory=True
+        ):
+            return False  # A malformed entry also fails; no phase or sender can bless it.
+        if session_id in self.tombstones:
+            entry = self.tombstones[session_id]
+            if sending or not isinstance(entry, dict) or entry.get("device_id") != holder:
+                return False
+        replica = replica_dir(root, session_id)
+        if _native_path(root, replica, directory=True):
+            cursor = _native_json(root, replica / REPLICA_CURSOR_NAME)
+            if (
+                cursor is None
+                or cursor.get("owner_device") != holder
+                or not native_user_origin(root, replica)
+            ):
+                return False
+        directory = root / "sessions" / session_id
+        if not is_team_restore_session(root, session_id):
+            return False  # Protected local lineage can still name an absent directory.
+        if not _native_path(root, directory, directory=True):
+            return not sending  # An owner needs its own positive, native session evidence.
+        stamp = _native_json(root, stamp_path(root, session_id))
+        if stamp is None:
+            if not sending:
+                return False  # A local legacy conversation is ours, not the peer's.
+        else:
+            placement = stamp.get("placement")
+            if (
+                type(stamp.get("version")) is not int
+                or stamp["version"] != MESH_STAMP_VERSION
+                or stamp.get("session_id") != session_id
+                or stamp.get("home_device") != holder
+                or not isinstance(placement, dict)
+                or placement.get("home_device") != holder
+                or placement.get("mode") not in ("local", "peer", "pool")
+                or not isinstance(stamp.get("network_id"), str)
+                or placement.get("network_id") != stamp["network_id"]
+            ):
+                return False
+        if not sending:
+            return True
+        # A real transcript (including a stopped, empty or compressed one) is
+        # positive native evidence; a directory or a symlink to one isn't.
+        return any(
+            _native_path(root, path)
+            for path in (
+                compression.plain_path(directory),
+                *(directory / name for name in compression.ARCHIVE_FILENAMES),
+            )
+        )
+
+
+def team_restore_reporter(root: Path, source: TeamRestoreSource, self_id: str) -> str:
+    """The authenticated membership label, never the row's title or label."""
+    record = current_team_restore_record(root, source, self_id)
+    if record is None:
+        return ""
+    member = next(m for m in record.members if m.device_id == source.device_id)
+    return member.name.strip() or member.device_id
+
+
 def may_admit_team_restore(root: Path, session_id: str, source: TeamRestoreSource) -> bool:
-    """Read local custody and membership again at the inbox write boundary."""
-    from local_operator.network.projection import read_tombstones, self_device_id
-    from local_operator.network.sync import read_replica_cursor
-    from local_operator.session.placement import read_stamp
+    """Read the head's native conflicts and live authority inside SQLite."""
+    from local_operator.network.projection import self_device_id
     from local_operator.session.runtime import registry
 
-    if re.fullmatch(r"[a-f0-9]{12}", session_id) is None:
+    if not is_team_restore_session_id(session_id):
         return False
     try:
-        try:
-            (root / "sessions" / session_id).lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            stamp = read_stamp(root, session_id)
-            if stamp is None or stamp.home_device != source.device_id:
-                return False
-        if any(rec.session_id == session_id for rec, _ in registry.scan(root, reap=False)):
+        if not TeamRestoreCustody.read(root).matches(session_id, source.device_id, sending=False):
             return False
-        # A move FROM us to this holder corroborates the claim. A reference
-        # to any other holder conflicts, and is never resolved using row origin.
-        tombstone = read_tombstones(root).get(session_id)
-        if tombstone is not None and tombstone.get("device_id") != source.device_id:
-            return False
-        replica_owner = read_replica_cursor(root, session_id).get("owner_device")
-        if replica_owner not in (None, "", source.device_id):
+        if _native_path(root, registry.run_dir(root), directory=True) and any(
+            rec.session_id == session_id for rec, _ in registry.scan(root, reap=False, strict=True)
+        ):
             return False
         return receives_team_restore_from(root, source, self_device_id(root))
     except Exception:  # noqa: BLE001 — an unreadable authority grants nothing

@@ -77,7 +77,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -163,7 +163,11 @@ from local_operator.network.types import (
     new_pairing_nonce,
     trust_state,
 )
-from local_operator.notification_claims import TeamRestoreSource
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_FIELD,
+    TeamRestoreSource,
+    is_team_restore_session_id,
+)
 from local_operator.notifications.remote_attention import (
     AGENT_ORIGIN_KIND,
     OPERATOR_STARTED,
@@ -5579,6 +5583,10 @@ class LinkKind:
     RELIABLE = "reliable"
 
 
+class _StagedTeamRestoreAck(dict[str, Any]):
+    """Local marker for a catalogue ACK that needs a last check at emission."""
+
+
 class PeerLink:
     """One authenticated link: a socket, a codec, a reader and a writer."""
 
@@ -6107,6 +6115,8 @@ class PeerLink:
     def _write(self, frame: dict[str, Any]) -> None:
         if self._closed.is_set():
             return
+        if isinstance(frame, _StagedTeamRestoreAck):
+            self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])
         payload = self.codec.seal(frame)
         self.sock.sendall(payload)
         self.bytes_out += len(payload)
@@ -9780,6 +9790,10 @@ class RelayServer:
         # record length (see wire.py "Record compression").
         if granted.action in wire.NEVER_COMPRESS_OPS:
             return wire.UncompressedFrame(reply)
+        if granted.action == "net_catalog" and reply.get("op") == "ack":
+            rows = (reply.get("detail") or {}).get("sessions") or ()
+            if any(TEAM_NOT_ATTACHED_FIELD in row for row in rows):
+                return _StagedTeamRestoreAck(reply)
         return reply
 
     # -- slow ops (build plan §0 finding 4) ---------------------------------
@@ -10800,15 +10814,11 @@ class RelayServer:
         if rows is None:
             rows = self.local_session_rows()
         if wire.REMOTE_ATTENTION_V1 in link.capabilities:
-            from local_operator.network.operator_binding import (
-                is_operator_link,
-                unique_operator_device,
-            )
+            from local_operator.network.operator_binding import is_operator_link
             from local_operator.notifications.remote_attention import (
                 stamp_rows_for_viewer,
                 stamp_team_restore_claims,
             )
-            from local_operator.notifications.team_restore import current_team_restore_member
 
             # A VERIFIED operator link also collects the notices of sessions
             # STARTED here (no origin of their own). The verdict is the
@@ -10824,12 +10834,7 @@ class RelayServer:
             )
             # This is a separate typed-only recipient policy, not a change to
             # who sees ordinary attention, asks, or notice titles.
-            source = self._team_restore_link_source(link) if operator_viewer else None
-            if (
-                source is not None
-                and unique_operator_device(self.root, source.network_id) == source.device_id
-                and current_team_restore_member(self.root, source, self.identity.device_id)
-            ):
+            if operator_viewer and self._current_team_restore_recipient(link):
                 stamp_team_restore_claims(self.root, rows, owner_device=self.identity.device_id)
         return rows
 
@@ -14526,6 +14531,7 @@ class RelayServer:
         deadline) behind a budget-limited listing probe dials for itself after a
         failure rather than inheriting a claim about someone else's clock.
         """
+
         found = self._link_for(device_id)
         if found is not None:
             return found, "", []
@@ -18578,15 +18584,80 @@ class RelayServer:
 
     @staticmethod
     def _team_restore_link_source(link: PeerLink) -> TeamRestoreSource | None:
-        caps = {wire.REMOTE_ATTENTION_V1, wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2}
+        caps = {
+            wire.OPERATOR_BINDING_V1,
+            wire.REMOTE_ATTENTION_V1,
+            wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2,
+        }
         if (
             not caps <= link.capabilities
             or not caps <= link.local_capabilities
             or not link.peer_verified
             or link.phase != "member"
+            or not link.alive
+            or link.closing
         ):
             return None
         return TeamRestoreSource(link.device_id, link.network_id, link.epoch)
+
+    def _current_team_restore_recipient(self, link: PeerLink) -> bool:
+        from local_operator.network.operator_binding import unique_operator_device
+        from local_operator.notifications.team_restore import (
+            current_team_restore_record,
+        )
+
+        source = self._team_restore_link_source(link)
+        if source is None:
+            return False
+
+        def can_view() -> bool:
+            record = current_team_restore_record(self.root, source, self.identity.device_id)
+            if record is None:
+                return False
+            peer = next(m for m in record.members if m.device_id == source.device_id)
+            return {"list", "view"} <= set(peer.capabilities)
+
+        # An ordinary catalogue needs only LIST. The separate typed slot needs
+        # exact live VIEW and the sole anchor-bound recipient, even on a link
+        # whose initial membership or grants have since changed.
+        return (
+            can_view()
+            and unique_operator_device(self.root, source.network_id) == source.device_id
+            and self._team_restore_link_source(link) == source
+            and can_view()
+        )
+
+    def _finalize_team_restore_claims(self, link: PeerLink, rows: list[dict[str, Any]]) -> None:
+        """The writer may run after a handoff or grant change; strip just the slot."""
+        from local_operator.notification_claims import team_not_attached_block
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.notifications.team_restore import TeamRestoreCustody
+
+        staged = [row for row in rows if TEAM_NOT_ATTACHED_FIELD in row]
+        try:
+            custody = TeamRestoreCustody.read(self.root)
+            claims = NotificationStore(self.root).current_team_restore_claims(
+                [row["session_id"] for row in staged]
+            )
+        except Exception:  # noqa: BLE001 — an unavailable typed read cannot close the link
+            for row in staged:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+            return
+        for row in staged:
+            try:
+                session_id = row["session_id"]
+                current = (
+                    (claim := claims.get(session_id)) is not None
+                    and claim == team_not_attached_block(row[TEAM_NOT_ATTACHED_FIELD])
+                    and custody.matches(session_id, self.identity.device_id, sending=True)
+                )
+            except Exception:  # noqa: BLE001 — an unreadable slot is not a link failure
+                current = False
+            if not current:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+        if not self._current_team_restore_recipient(link):
+            for row in staged:
+                row.pop(TEAM_NOT_ATTACHED_FIELD, None)
 
     def _filter_team_restore_claims(self, link: PeerLink, rows: Sequence[dict[str, Any]]) -> None:
         """Trust only authenticated hop metadata and locally scoped proof.
@@ -18596,7 +18667,6 @@ class RelayServer:
         closed claims reach the commit-time custody check and per-holder quota.
         """
         from local_operator.notification_claims import (
-            TEAM_NOT_ATTACHED_FIELD,
             TEAM_NOT_ATTACHED_KIND,
             TEAM_NOT_ATTACHED_SOURCE_FIELD,
             TEAM_NOT_ATTACHED_STORAGE_PREFIX,
@@ -18630,15 +18700,15 @@ class RelayServer:
                     row.pop("notices", None)
             raw_claim = row.pop(TEAM_NOT_ATTACHED_FIELD, None)
             session_id = row.get("session_id")
-            if (
-                team_not_attached_block(raw_claim) is None
-                or not isinstance(session_id, str)
-                or re.fullmatch(r"[a-f0-9]{12}", session_id) is None
+            if team_not_attached_block(raw_claim) is None or not is_team_restore_session_id(
+                session_id
             ):
                 continue
             placement = row.get("placement")
             if isinstance(placement, dict) and placement.get("home_device") not in (
-                None, "", link.device_id
+                None,
+                "",
+                link.device_id,
             ):
                 continue  # The row disclaims local custody; never trust it as proof.
             if not checked:
@@ -18797,8 +18867,17 @@ class RelayServer:
         """
         peers: dict[str, dict[str, Any]] = {}
         sessions: list[dict[str, Any]] = []
+        attempted: set[tuple[str, str]] = set()
+        preferred_tried: set[str] = set()
         deadline = time.monotonic() + LISTING_PROBE_BUDGET_S
-        for record in store.list_networks(self.root):
+        records = store.list_networks(self.root)
+        proved: dict[str, list[str]] = {}
+        if not page and not only_device:
+            try:
+                proved = self._team_restore_catalog_networks(records)
+            except Exception:  # noqa: BLE001 — unproved routing cannot stop ordinary LIST
+                logger.debug("catalogue: team-restore route proof unavailable", exc_info=True)
+        for record in records:
             for member in record.active_members():
                 if member.device_id == self.identity.device_id:
                     continue
@@ -18816,9 +18895,18 @@ class RelayServer:
                 # field must never say. It dials the member's own recorded
                 # endpoints, so a dial-only install lists like any other.
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    link, unreachable_reason = None, NOT_ATTEMPTED_REASON
-                else:
+                link, unreachable_reason = None, NOT_ATTEMPTED_REASON
+                preferred = proved.get(member.device_id, ())
+                if preferred and member.device_id not in preferred_tried and remaining > 0:
+                    preferred_tried.add(member.device_id)
+                    # The existing dial flight deliberately returns ANY warm
+                    # link. Its network argument only narrows a cold dial; a
+                    # second inbound dial could evict the ordinary live link.
+                    link, unreachable_reason, _ = self._ensure_link_with_probe(
+                        member.device_id, network_id=preferred[0], probe_timeout_s=remaining
+                    )
+                    remaining = deadline - time.monotonic()
+                if link is None and remaining > 0:
                     link, unreachable_reason = self._ensure_link_with_reason(
                         member.device_id, probe_timeout_s=remaining
                     )
@@ -18846,6 +18934,7 @@ class RelayServer:
                 pages = bool(page) and wire.REMOTE_CATALOG_PAGE_V1 in link.capabilities
                 if pages and page is not None:
                     ask.update(page)
+                attempted.add((link.device_id, link.network_id))
                 reply = link.request(
                     ask,
                     timeout=max(0.5, min(self.settings.op_wait_s, deadline - time.monotonic())),
@@ -18908,7 +18997,128 @@ class RelayServer:
                     reply_rows.append(item)
                 self._filter_team_restore_claims(link, reply_rows)
                 sessions.extend(reply_rows)
+        if proved:
+            try:
+                self._add_other_team_restore_claims(
+                    records, peers, sessions, attempted, deadline, proved
+                )
+            except Exception:  # noqa: BLE001 — a typed read cannot fail the ordinary listing
+                logger.debug("catalogue: additional team-restore read failed", exc_info=True)
         return peers, sessions
+
+    def _team_restore_catalog_networks(
+        self, records: Sequence[NetworkRecord]
+    ) -> dict[str, list[str]]:
+        """Exact local proof targets for peers with more than one shared network."""
+        from local_operator.network.operator_binding import (
+            bound_devices,
+            has_current_own_proof,
+        )
+
+        self_id = self.identity.device_id
+        by_network = {
+            record.network_id: {
+                m.device_id for m in record.active_members() if m.device_id != self_id
+            }
+            for record in records
+            if record.trust == "active" and not record.stale
+        }
+        counts: Counter[str] = Counter(
+            device for members in by_network.values() for device in members
+        )
+        shared = {device for device, count in counts.items() if count > 1}
+        targets: dict[str, list[str]] = {}
+        if not shared:
+            return targets
+        for network_id, members in by_network.items():
+            candidates = members & shared
+            if not candidates:
+                continue
+            for device in candidates & bound_devices(self.root, network_id):
+                if has_current_own_proof(self.root, network_id, for_device=device, self_id=self_id):
+                    targets.setdefault(device, []).append(network_id)
+        return targets
+
+    def _add_other_team_restore_claims(
+        self,
+        records: Sequence[NetworkRecord],
+        peers: dict[str, dict[str, Any]],
+        sessions: list[dict[str, Any]],
+        attempted: set[tuple[str, str]],
+        deadline: float,
+        proved: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Overlay typed evidence from an already-live, exact-network link.
+
+        A second dial may evict the primary via the device identity fence.
+        Do not disrupt it or treat its different network as proved. Keep the
+        ordinary result, or use the sole successful reply if primary LIST failed.
+        """
+        from local_operator.notification_claims import TEAM_NOT_ATTACHED_SOURCE_FIELD
+
+        base = {(row["peer"]["device_id"], row.get("session_id")): row for row in sessions}
+        if not peers:
+            return
+        for record in records:
+            if time.monotonic() >= deadline:
+                return
+            if record.trust != "active" or record.stale:
+                continue
+            members = {m.device_id: m for m in record.active_members()}
+            candidates = {
+                d
+                for d in peers.keys() & members.keys() & proved.keys()
+                if record.network_id in proved[d] and (d, record.network_id) not in attempted
+            }
+            for device in sorted(candidates):
+                link = self._link_for(device, network_id=record.network_id)
+                if link is None or self._team_restore_link_source(link) is None:
+                    continue
+                attempted.add((device, record.network_id))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                reply = link.request(
+                    {"op": "net_catalog", "req": self._next_relay_req(), "locality": "remote"},
+                    timeout=min(self.settings.op_wait_s, remaining),
+                )
+                if (
+                    not reply
+                    or reply.get("op") != "ack"
+                    or not isinstance(reply.get("detail"), dict)
+                ):
+                    continue
+                rows = [
+                    dict(r) for r in reply["detail"].get("sessions") or () if isinstance(r, dict)
+                ]
+                self._filter_team_restore_claims(link, rows)
+                if not peers[device].get("reachable") and any(
+                    TEAM_NOT_ATTACHED_SOURCE_FIELD in row for row in rows
+                ):
+                    member = members[device]
+                    block = {
+                        "device_id": device,
+                        "name": member.name,
+                        "network_id": link.network_id,
+                        "reachable": True,
+                        "age_s": 0.0,
+                        "endpoints": list(member.endpoints),
+                        "reason": "",
+                    }
+                    peers[device] = block
+                    for row in rows:
+                        row["locality"] = "remote"
+                        row["peer"] = block
+                        sessions.append(row)
+                        base[device, row.get("session_id")] = row
+                    continue
+                for row in rows:
+                    if TEAM_NOT_ATTACHED_SOURCE_FIELD not in row:
+                        continue
+                    target = base.get((device, row["session_id"]))
+                    if target is not None and TEAM_NOT_ATTACHED_FIELD not in target:
+                        target[TEAM_NOT_ATTACHED_FIELD] = row[TEAM_NOT_ATTACHED_FIELD]
+                        target[TEAM_NOT_ATTACHED_SOURCE_FIELD] = row[TEAM_NOT_ATTACHED_SOURCE_FIELD]
 
     def _ctl_peer_session_rows(self, frame: dict[str, Any]) -> dict[str, Any]:
         """``peer_session_rows``: the federated listing, or a PAGED read of peers.

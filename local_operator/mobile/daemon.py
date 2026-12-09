@@ -12017,8 +12017,25 @@ def build_app(daemon: MobileDaemon):
         # it carries a nested `session` block — so the detail answered
         # false/false for EVERY item while the list row said `durable: True`.
         # Same reader, same rules as the list row.
-        session_key = _notification_row_session_id(answer.get("item"))
-        (answer.get("item") or {})["runtime_live"] = _session_is_live(daemon, session_key)
+        from local_operator.notification_claims import is_mirrored_team_restore_key
+
+        item = answer["item"]
+        session_key = _notification_row_session_id(item)
+        item["runtime_live"] = _session_is_live(daemon, session_key)
+        if not (item["runtime_live"] or item["durable"]) and is_mirrored_team_restore_key(
+            item.get("key"), session_key
+        ):
+            # A listing hit only proves LIST. Use the phone history route's
+            # owner resolution and VIEW-authorized read, without taking a lease
+            # or changing either local flag. Open will authorize again.
+            item["peer_view_available"] = False
+            try:
+                owner = await remote_row(session_key)
+                if owner is not None:
+                    await asyncio.to_thread(remote_read, relay_root, owner, "history", limit=1)
+                    item["peer_view_available"] = True
+            except (RemoteSessionError, MeshRefusal):
+                pass  # The inbox item remains readable even if its peer is not.
         return JSONResponse(answer)
 
     async def api_notifications_patch(request: Request) -> Response:

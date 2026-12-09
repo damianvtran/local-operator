@@ -114,7 +114,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -217,10 +217,12 @@ def origin_is_operator_started(origin: Any) -> bool:
 #: The stamp carries ``st_ctime_ns`` and ``st_mode`` because a ``chmod`` changes
 #: neither size nor mtime, and a memo keyed on those alone would keep serving
 #: the rows read before the registry was made unreadable.
-_lineage_memo: dict[str, tuple[tuple[int, int, int, int, int], dict[str, str] | None]] = {}
+_lineage_memo: dict[
+    tuple[str, bool], tuple[tuple[int, int, int, int, int], dict[str, str] | None]
+] = {}
 
 
-def _read_lineage_strict(path: Path) -> dict[str, str] | None:
+def _read_lineage_strict(path: Path, *, complete: bool = False) -> dict[str, str] | None:
     """``{child: origin}`` from an EXISTING registry, or ``None`` if it is not trustworthy.
 
     ``provenance.read_lineage`` deliberately swallows every error (a spawn's
@@ -228,25 +230,40 @@ def _read_lineage_strict(path: Path) -> dict[str, str] | None:
     — the permissive answer. This reader distinguishes the cases S6-r3 needs:
     an open/read error (permission, IO, a symlink refused by ``O_NOFOLLOW``),
     a 0-byte file and a file with no parseable row all answer ``None``.
-    ``record_lineage`` only ever appends complete JSON rows and never truncates,
-    so none of those is a state the harness itself leaves behind. Same
-    first-row-wins semantics as ``provenance.read_lineage``.
+    Ordinary forwarding keeps that conservative verdict. A complete typed
+    read accepts a valid, empty JSONL ledger (the guard can create it before
+    the first spawn) but rejects any malformed row or conflicting origin.
+    The first row for an id still wins.
     """
     out: dict[str, str] = {}
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
+        from local_operator.guardrails.provenance import _open_lineage_nofollow
+        from local_operator.notifications.team_restore import _object_pairs
+
+        fd = _open_lineage_nofollow(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, encoding="utf-8", errors="strict" if complete else "replace") as fh:
             for line in fh:
                 try:
-                    row = json.loads(line)
+                    row = json.loads(line, object_pairs_hook=_object_pairs if complete else None)
                 except ValueError:
+                    if complete:
+                        return None
                     continue
                 child = row.get("child") if isinstance(row, dict) else None
+                origin = row.get("origin") if isinstance(row, dict) else None
+                if complete and (
+                    not isinstance(child, str)
+                    or not child
+                    or not isinstance(origin, str)
+                    or not origin
+                    or (child in out and out[child] != origin)
+                ):
+                    return None
                 if isinstance(child, str) and child and child not in out:
-                    out[child] = str(row.get("origin") or "")
-    except OSError:
+                    out[child] = str(origin or "")
+    except (OSError, UnicodeError):
         return None
-    return out or None
+    return out if complete else out or None
 
 
 def _lineage_says_agent(root: Path, session_id: str) -> bool:
@@ -270,24 +287,30 @@ def _lineage_says_agent(root: Path, session_id: str) -> bool:
     return origin is not None and origin not in provenance._HUMAN_ORIGINS  # noqa: SLF001
 
 
-def _local_lineage(root: Path) -> dict[str, str] | None:
+def _local_lineage(root: Path, *, complete: bool = False) -> dict[str, str] | None:
     """Missing is empty; an existing but unreadable lineage is unknown."""
     from local_operator.guardrails import provenance
 
     path = provenance.lineage_path(root)
     try:
+        if complete:
+            from local_operator.notifications.team_restore import _native_path
+
+            if not _native_path(root, path):
+                return {}
         info = os.lstat(path)
     except FileNotFoundError:
-        return {}
-    except OSError:
+        return None if complete else {}  # A complete read already saw the file.
+    except (OSError, ValueError):
         return None
     stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_ino)
-    cached = _lineage_memo.get(str(path))
+    key = str(path), complete
+    cached = _lineage_memo.get(key)
     if cached is None or cached[0] != stamp:
         if len(_lineage_memo) > 16:
             _lineage_memo.clear()
-        _lineage_memo[str(path)] = (stamp, _read_lineage_strict(path))
-        cached = _lineage_memo[str(path)]
+        cached = stamp, _read_lineage_strict(path, complete=complete)
+        _lineage_memo[key] = cached
     return cached[1]
 
 
@@ -365,13 +388,16 @@ def is_team_restore_session(root: Path, session_id: str) -> bool:
     the owner's protected lineage first so deleting a child's marker cannot
     turn this typed-only exception into a new path to the operator's inbox.
     """
+    from local_operator.notifications.team_restore import native_user_origin
     from local_operator.resume import is_user_session_origin
 
-    lineage = _local_lineage(root)
+    lineage = _local_lineage(root, complete=True)
     if lineage is None or not is_user_session_origin(lineage.get(session_id, "")):
         return False
-    marker = _local_origin(root, session_id)
-    return marker is not None and is_user_session_origin(marker)
+    try:
+        return native_user_origin(root, root / "sessions" / session_id)
+    except (OSError, ValueError):
+        return False
 
 
 def is_operator_signed_card(record: Any) -> bool:
@@ -611,19 +637,20 @@ def stamp_team_restore_claims(
     not use the origin-viewer's `mine` set to decide which sessions qualify.
     """
     from local_operator.notifications.store import NotificationStore
-    from local_operator.session.placement import read_stamp
+    from local_operator.notifications.team_restore import TeamRestoreCustody
 
     try:
         by_id = {row["session_id"]: row for row in rows if row.get("session_id")}
         claims = NotificationStore(root).current_team_restore_claims(list(by_id))
+        if not claims:
+            return
+        custody = TeamRestoreCustody.read(root)
         for session_id, claim in claims.items():
-            # A cached catalogue row must not outlive local custody.
-            stamp = read_stamp(root, session_id)
-            if stamp is not None and stamp.home_device not in ("", owner_device):
-                continue
-            if (root / "sessions" / session_id).is_dir() and is_team_restore_session(
-                root, session_id
-            ):
+            try:
+                owns = custody.matches(session_id, owner_device, sending=True)
+            except (OSError, ValueError):
+                continue  # One unreadable session does not deny its neighbours.
+            if owns:
                 by_id[session_id][TEAM_NOT_ATTACHED_FIELD] = {
                     "kind": TEAM_NOT_ATTACHED_KIND,
                     "code": claim.code,
@@ -1189,23 +1216,42 @@ def raise_notice_item(
 
 
 def _raise_team_restore_notice(
-    root: Path, *, session_id: str, remote: RemoteTeamRestore
+    root: Path, *, session_id: str, remote: RemoteTeamRestore, pull_is_current: Callable[[], bool]
 ) -> str | None:
     """Mirror a typed edge using local copy and a commit-time authority check."""
     try:
         if not _inbox_reads_here():
             return "skipped"
+        from local_operator.network.projection import self_device_id
+        from local_operator.notification_claims import (
+            is_team_restore_session_id,
+            team_not_attached,
+        )
         from local_operator.notifications.store import NotificationStore
-        from local_operator.notifications.team_restore import may_admit_team_restore, render_notice
+        from local_operator.notifications.team_restore import (
+            may_admit_team_restore,
+            render_notice,
+            team_restore_reporter,
+        )
 
-        title, body = render_notice(root, remote.claim)
+        claim = team_not_attached(remote.claim.code, remote.claim.team_id)
+        if claim is None or not is_team_restore_session_id(session_id):
+            return "skipped"
+        reporter = team_restore_reporter(root, remote.source, self_device_id(root))
+        if not reporter:
+            return None
+        title, body = render_notice(root, claim, reporter=reporter)
         result = NotificationStore(root).mirror_team_restore_notice(
             session_id,
             source=remote.source,
-            claim=remote.claim,
+            claim=claim,
             title=title,
             body_md=body,
-            is_current=lambda: may_admit_team_restore(root, session_id, remote.source),
+            is_current=lambda: (
+                may_admit_team_restore(root, session_id, remote.source)
+                and team_restore_reporter(root, remote.source, self_device_id(root)) == reporter
+                and pull_is_current()
+            ),
         )
         if result is None or isinstance(result, str):
             return result
@@ -1277,7 +1323,7 @@ class RemoteAttentionWatcher:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self._notice: dict[tuple[str, str, str], int] = {}
-        self._typed_listing: tuple[Any, ...] | None = None
+        self._typed_seen: set[tuple[str, RemoteTeamRestore]] = set()
 
     def observe(
         self,
@@ -1296,15 +1342,38 @@ class RemoteAttentionWatcher:
         """
         try:
             from local_operator.session.peer_rows import (
+                current_team_restore_pull,
                 listing_read_at_ms,
                 notice_edges,
+                take_team_restore_pull,
             )
 
             if listed_at_ms is None:
                 listed_at_ms = listing_read_at_ms(self.root, rows)
-            fresh_typed_pull = rows is not self._typed_listing
+            pull = take_team_restore_pull(self.root, rows)
+            if pull is not None:
+                seen = set()
+                for session_id, remote in pull.claims:
+                    key = session_id, remote
+                    if (
+                        key in self._typed_seen
+                        or _raise_team_restore_notice(
+                            self.root,
+                            session_id=session_id,
+                            remote=remote,
+                            pull_is_current=lambda: current_team_restore_pull(
+                                self.root,
+                                pull,
+                                session_id=session_id,
+                                holder=remote.source.device_id,
+                            ),
+                        )
+                        is not None
+                    ):
+                        seen.add(key)
+                # Quota/custody refusals can retry only on the next real pull.
+                self._typed_seen = seen
             rows = tuple(rows)
-            self._typed_listing = rows
             silent = tuple(unanswered)
             # No completion edges: a remote turn-end is never an inbox row
             # (module doc, operator rule 2026-11-13). The settle stays — it
@@ -1323,21 +1392,6 @@ class RemoteAttentionWatcher:
                 self.root, (str(getattr(row, "owner_device", "") or "") for row in rows)
             )
             for notice in notices:
-                if notice.team_restore is not None:
-                    # Only a current unresolved episode can arrive; causal
-                    # dedup needs neither first-contact time nor sender revision.
-                    outcome = (
-                        _raise_team_restore_notice(
-                            self.root, session_id=notice.session_id, remote=notice.team_restore
-                        )
-                        if fresh_typed_pull
-                        else None
-                    )
-                    if outcome is None:
-                        # Retry after a fresh pull confirms the episode still
-                        # exists, not every time a watcher sees the same cache.
-                        self._notice.pop((notice.device_id, notice.session_id, notice.key), None)
-                    continue
                 baseline = baselines.get(notice.device_id)
                 if baseline is None:
                     baseline = origin_baseline_ms(self.root, notice.device_id)

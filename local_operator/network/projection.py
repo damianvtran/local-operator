@@ -77,6 +77,7 @@ from local_operator.notification_claims import (
     NoticeClaim,
     RemoteTeamRestore,
     is_team_not_attached_key,
+    is_team_restore_session_id,
     team_not_attached_block,
     team_restore_source,
 )
@@ -486,7 +487,12 @@ class PeerRow:
             # hop. Never accept this metadata in a create reply or other row.
             source = team_restore_source(data.get(TEAM_NOT_ATTACHED_SOURCE_FIELD))
             claim = team_not_attached_block(data.get(TEAM_NOT_ATTACHED_FIELD))
-            if source is not None and source.device_id == device_id and claim is not None:
+            if (
+                source is not None
+                and source.device_id == device_id
+                and claim is not None
+                and is_team_restore_session_id(data.get("session_id"))
+            ):
                 typed = RemoteTeamRestore(claim, source)
         return PeerRow(
             session_id=str(data.get("session_id") or ""),
@@ -671,10 +677,16 @@ class RelayPeerCatalog:
 
     # -- the protocol -------------------------------------------------------
 
+    def read_snapshot(self) -> tuple[list[PeerFacts], list[PeerRow]]:
+        """Both halves from ONE local relay reply, including typed hop evidence."""
+        detail = self._call(OP_PEER_ROWS) or {}
+        return self._parse_peers(detail), self._parse_rows(detail)
+
     def peers(self) -> list[PeerFacts]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_peers(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_peers(detail: dict[str, Any]) -> list[PeerFacts]:
         raw_peers = detail.get("peers")
         peers: dict[str, Any] = raw_peers if isinstance(raw_peers, dict) else {}
         return [
@@ -704,9 +716,10 @@ class RelayPeerCatalog:
         return None
 
     def _load(self) -> list[PeerRow]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_rows(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_rows(detail: dict[str, Any]) -> list[PeerRow]:
         rows: list[PeerRow] = []
         for item in detail.get("sessions") or ():
             if not isinstance(item, dict):

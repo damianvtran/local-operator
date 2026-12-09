@@ -41782,7 +41782,17 @@ class OperatorApp(App[None]):
         message.stop()
         self._close_notifications_view()
         if message.session_id and message.session_id != getattr(self._session, "session_id", ""):
-            self._select_sidebar_session(message.session_id)
+            if message.peer_row is not None:
+                # Keep the checked peer route; a listing change must not turn
+                # this gesture into a local open of a peer's conversation.
+                from local_operator.paths import config_dir
+
+                self._sidebar_navigation.intend(message.session_id)
+                self._run_session_transition(
+                    self._open_remote_session(message.session_id, message.peer_row, config_dir())
+                )
+            else:
+                self._select_sidebar_session(message.session_id)
 
     def on_notifications_view_open_network(self, message: NotificationsViewOpenNetwork) -> None:
         """``o`` on an owner credential-repair item: the ``/network`` panel (#3522 D1).

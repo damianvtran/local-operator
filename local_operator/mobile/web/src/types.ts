@@ -1477,9 +1477,11 @@ export interface NotificationItem {
 		dismissible: boolean;
 	} | null;
 	actions: { dismiss: boolean; answer: boolean; read: boolean };
-	/** Relay-only, like `/api/asks`: can the relay reach that conversation now. */
+	/** Relay-only, like `/api/asks`: local runtime and local transcript facts. */
 	runtime_live?: boolean;
 	durable?: boolean;
+	/** Relay detail only: the existing peer history route just authorized VIEW. */
+	peer_view_available?: boolean;
 	/** Detail answers only. */
 	body_md?: string;
 	links?: { label: string; url: string }[];

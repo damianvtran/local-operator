@@ -255,6 +255,20 @@ describe("detail", () => {
 		expect(((await screen.findByRole("button", { name: "Open conversation" })) as HTMLButtonElement).disabled).toBe(false);
 	});
 
+	it("offers the same conversation route for VIEW-authorized peer history only", async () => {
+		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: false, peer_view_available: false }));
+		render(<NotificationDetailScreen itemId="n_x" />);
+		const denied = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(denied.disabled).toBe(true);
+		cleanup();
+		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: false, peer_view_available: true }));
+		render(<NotificationDetailScreen itemId="n_x" />);
+		const view = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(view.disabled).toBe(false);
+		fireEvent.click(view);
+		expect(window.location.hash).toBe("#/s/abcdefabcdef");
+	});
+
 	it("RW8: drops a non-http link and keys duplicate URLs apart", async () => {
 		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.mocked(api.getNotification).mockResolvedValue(detail({}, [

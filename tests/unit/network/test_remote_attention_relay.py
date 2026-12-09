@@ -21,6 +21,7 @@ Pinned here, each over the wire rather than against a helper:
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 import uuid
@@ -30,7 +31,9 @@ from typing import Any
 
 import pytest
 
-from local_operator.network import operator_binding, relay, store as net_store, types, wire
+from local_operator.network import operator_binding, relay
+from local_operator.network import store as net_store
+from local_operator.network import types, wire
 from local_operator.network.projection import PeerRow
 from local_operator.notification_claims import (
     TEAM_NOT_ATTACHED_FIELD,
@@ -46,6 +49,7 @@ from local_operator.session.attention import AttentionStore
 from local_operator.session.placement import MeshStamp, SessionPlacement, write_stamp
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by import
     _live_link,
+    _pair,
     devices,
 )
 
@@ -242,7 +246,8 @@ def _post_restore(owner, sid) -> bool:
 
 def _typed_items(store: NotificationStore) -> list[dict[str, Any]]:
     return [
-        item for item in store.list_items(state="all", limit=80)[0]
+        item
+        for item in store.list_items(state="all", limit=80)[0]
         if ":team-not-attached:" in item["key"]
     ]
 
@@ -253,15 +258,22 @@ def test_network_team_restore_waits_for_bound_head_and_drains_through_real_catal
     from starlette.testclient import TestClient
 
     from local_operator.asks import store as ask_store
+    from local_operator.guardrails.provenance import ensure_lineage_registry
     from local_operator.mobile.daemon import MobileDaemon, build_app
     from local_operator.network.projection import write_tombstone
     from local_operator.notifications import items as inbox_items
-    from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, ORIGIN_NAME, ORIGIN_SUBAGENT
+    from local_operator.resume import (
+        ORIGIN_AGENT_WORKSTREAM,
+        ORIGIN_NAME,
+        ORIGIN_SUBAGENT,
+    )
 
     owner, head, host, port = pair
     network, link = _live_link(pair, monkeypatch)
     owner_id, head_id = owner.identity.device_id, head.identity.device_id
     foreign = "d_" + "c" * 32
+    assert ensure_lineage_registry(owner.root) is not None
+    assert ensure_lineage_registry(head.root) is not None
 
     def add_asks(sid: str, count: int) -> None:
         ask_time = ask_store.now_ms()
@@ -339,7 +351,9 @@ def test_network_team_restore_waits_for_bound_head_and_drains_through_real_catal
 
     def reconnect() -> relay.PeerLink:
         current, reason = head.dial(
-            network.network_id, host=f"{host}:{port}", epoch=network.epoch,
+            network.network_id,
+            host=f"{host}:{port}",
+            epoch=network.epoch,
             expected_device=owner_id,
         )
         assert current is not None, reason
@@ -373,7 +387,9 @@ def test_network_team_restore_waits_for_bound_head_and_drains_through_real_catal
         direct = _control(head, "peer_session_facts", peer=owner_id, session_id=sid)["record"]
         assert direct[TEAM_NOT_ATTACHED_FIELD] == full[sid][TEAM_NOT_ATTACHED_FIELD] == expected
         expected_source = {
-            "device_id": owner_id, "network_id": network.network_id, "epoch": link.epoch
+            "device_id": owner_id,
+            "network_id": network.network_id,
+            "epoch": link.epoch,
         }
         assert direct[TEAM_NOT_ATTACHED_SOURCE_FIELD] == expected_source
         assert full[sid][TEAM_NOT_ATTACHED_SOURCE_FIELD] == expected_source
@@ -408,17 +424,26 @@ def test_network_team_restore_waits_for_bound_head_and_drains_through_real_catal
     assert len(_typed_items(origin_store)) == 7
     clock[0] = stamp + 60_000
     watcher.observe(cached)
-    assert len(_typed_items(origin_store)) == 7  # Not another pull of the current refusal.
+    # Replacing a cache tuple or constructing a new watcher cannot spend the
+    # same authenticated pull again (or confer authority on a seeded row).
+    peer_rows.seed_peer_row(head.root, cached[0]._replace(id="b0b000000001"))
+    merged, _ = peer_rows.read_listing(head.root)
+    assert merged is not cached
+    ra.RemoteAttentionWatcher(head.root).observe(merged)
+    assert len(_typed_items(origin_store)) == 7
     poll(watcher)
     assert len(_typed_items(origin_store)) == 15
     clock[0] = stamp + 120_000
     poll(watcher)
     items = _typed_items(origin_store)
     assert {item["session_id"] for item in items} == set(sids) - {evicted}
+    reporter = net_store.load(network.network_id, head.root).member(owner_id)
+    assert reporter is not None and reporter.name == "device-a"
     for item in items:
         assert (item["title"], item["body_md"]) == team_restore.render_notice(
-            head.root, team_restore.TeamNotAttached("changed", TOKEN)
+            head.root, team_restore.TeamNotAttached("changed", TOKEN), reporter=reporter.name
         )
+        assert "device-a" in item["body_md"] and "Owner-controlled" not in item["body_md"]
         assert item["session_title"] == ""
         key_prefix = ra.notice_key(owner_id, item["session_id"], "team-not-attached:")
         assert item["key"].startswith(key_prefix)
@@ -482,11 +507,296 @@ def test_network_team_restore_fails_closed_if_membership_changes_before_commit(
     store = NotificationStore(head.root)
     assert _typed_items(store) == []
     with closing(sqlite3.connect(f"{store.path.as_uri()}?mode=ro", uri=True)) as conn:
-        assert conn.execute(
-            "SELECT k FROM meta WHERE k LIKE 'team-restore-admission:%' "
-            "OR k LIKE 'team-restore-window:%'"
-        ).fetchall() == []
+        assert (
+            conn.execute(
+                "SELECT k FROM meta WHERE k LIKE 'team-restore-admission:%' "
+                "OR k LIKE 'team-restore-window:%'"
+            ).fetchall()
+            == []
+        )
     link.close("test")
+
+
+def _set_owner_view(owner, network_id, head_id, *, allowed):
+    with net_store.mutate(network_id, owner.root) as record:
+        peer = record.member(head_id)
+        assert peer is not None and peer.device_id == head_id
+        peer.role = "read"
+        peer.capabilities = ["list", "view"] if allowed else ["list"]
+        net_store.save(record, owner.root)
+
+
+@pytest.mark.parametrize("change", ["view", "handoff"])
+def test_network_team_restore_rechecks_view_and_custody_after_staging(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    from local_operator.session.placement import (
+        HANDOFF_PHASE_PREPARED,
+        write_handoff_entry,
+    )
+
+    owner, head, _, _ = pair
+    network, link = _live_link(pair, monkeypatch)
+    _bind_team_restore_head(pair, link, monkeypatch)
+    head_id = head.identity.device_id
+    _restore_case(owner, SID)
+    assert _post_restore(owner, SID)
+    _set_owner_view(owner, network.network_id, head_id, allowed=False)
+    assert TEAM_NOT_ATTACHED_FIELD not in _catalog_row(link)  # LIST is still allowed.
+    _set_owner_view(owner, network.network_id, head_id, allowed=True)
+    assert TEAM_NOT_ATTACHED_FIELD in _catalog_row(link)
+
+    inbound = owner._link_for(head_id, network_id=network.network_id)
+    assert inbound is not None
+    write = inbound._write
+    observed = []
+
+    def revoke_in_writer(frame):
+        if isinstance(frame, relay._StagedTeamRestoreAck):
+            assert TEAM_NOT_ATTACHED_FIELD in frame["detail"]["sessions"][0]
+            observed.append(frame["req"])
+            if change == "view":
+                _set_owner_view(owner, network.network_id, head_id, allowed=False)
+            else:
+                write_handoff_entry(owner.root, SID, {"phase": HANDOFF_PHASE_PREPARED})
+        write(frame)
+
+    monkeypatch.setattr(inbound, "_write", revoke_in_writer)
+    assert TEAM_NOT_ATTACHED_FIELD not in _catalog_row(link)
+    assert observed == [41]
+
+
+def test_network_team_restore_requires_current_local_signer_not_presentable_proof(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.operator.keychain import default_file_path
+
+    owner, head, _, _ = pair
+    network, link = _live_link(pair, monkeypatch)
+    _bind_team_restore_head(pair, link, monkeypatch)
+    _restore_case(owner, SID)
+    assert _post_restore(owner, SID)
+    key = default_file_path(head.root)
+    held = key.with_suffix(".held-for-test")
+    key.rename(held)
+    try:
+        assert operator_binding.own_proofs(
+            head.root, network.network_id, for_device=owner.identity.device_id
+        )
+        assert TEAM_NOT_ATTACHED_FIELD in _catalog_row(link)  # Genuine holder ACK.
+        rows, _ = peer_rows.read_listing(head.root, ttl_s=0)
+        assert rows and rows[0].remote_team_restore is None
+        ra.RemoteAttentionWatcher(head.root).observe(rows)
+        assert _typed_items(NotificationStore(head.root)) == []
+    finally:
+        held.rename(key)
+    rows, _ = peer_rows.read_listing(head.root, ttl_s=0)
+    assert rows[0].remote_team_restore is not None
+    # A competing holder observed after the real pull may veto it, but a cache
+    # merge cannot confer authority or mint the fresh retry.
+    peer_rows.seed_peer_row(
+        head.root, rows[0]._replace(owner_device="d_" + "c" * 32, remote_team_restore=None)
+    )
+    merged, _ = peer_rows.read_listing(head.root)
+    ra.RemoteAttentionWatcher(head.root).observe(merged)
+    assert _typed_items(NotificationStore(head.root)) == []
+    rows, _ = peer_rows.read_listing(head.root, ttl_s=0)
+    ra.RemoteAttentionWatcher(head.root).observe(rows)
+    assert [item["session_id"] for item in _typed_items(NotificationStore(head.root))] == [SID]
+
+
+def test_network_team_restore_same_peer_uses_proved_network_without_duplicate_rows(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, head, host, port = pair
+    # Control when the real reconnect happens; no socket, proof or authorizer
+    # is stubbed. Two inbound links would trip the real duplicate fence.
+    monkeypatch.setattr(owner.redial, "due", lambda: [])
+    monkeypatch.setattr(head.redial, "due", lambda: [])
+    first, _, _ = _pair(pair, monkeypatch, role="read")
+    proved_network, _, _ = _pair(pair, monkeypatch, role="read")
+    assert first.network_id != proved_network.network_id
+    head.start()
+    owner_id, head_id = owner.identity.device_id, head.identity.device_id
+    ordinary, reason = head.dial(
+        first.network_id, host=f"{host}:{port}", epoch=first.epoch, expected_device=owner_id
+    )
+    assert ordinary is not None, reason
+    # Use opposite directions so each side admits one inbound link under the
+    # existing identity rule. The actual fan-out must reuse, not replace either.
+    reverse, reason = owner.dial(
+        proved_network.network_id,
+        host=f"127.0.0.1:{head.settings.port}",
+        epoch=proved_network.epoch,
+        expected_device=head_id,
+    )
+    assert reverse is not None, reason
+    proved = head._link_for(owner_id, network_id=proved_network.network_id)
+    assert proved is not None and not proved.outbound
+    assert head._link_for(owner_id) is ordinary
+    _bind_team_restore_head(pair, proved, monkeypatch)
+    _restore_case(owner, SID)
+    assert _post_restore(owner, SID)
+    assert TEAM_NOT_ATTACHED_FIELD not in _catalog_row(ordinary)
+    assert TEAM_NOT_ATTACHED_FIELD in _catalog_row(proved)
+    # A control-only real pull reads each relevant link once, keeping one
+    # ordinary row regardless of which network supplied its typed evidence.
+    requests = []
+    send = relay.PeerLink.request
+
+    def capture(self, frame, **kwargs):
+        if self.server is head and frame.get("op") == "net_catalog":
+            requests.append(self.network_id)
+        return send(self, frame, **kwargs)
+
+    monkeypatch.setattr(relay.PeerLink, "request", capture)
+    rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+    assert not unanswered and len(rows) == 1, rows
+    [row] = rows
+    assert (
+        row.remote_team_restore is not None
+        and row.remote_team_restore.source.network_id == proved_network.network_id
+    )
+    assert requests == [ordinary.network_id, proved_network.network_id]
+
+    # If the ordinary primary no longer grants LIST, the exact proved
+    # network is still discoverable; there is still only one ordinary row.
+    with net_store.mutate(ordinary.network_id, owner.root) as record:
+        viewer = record.member(head.identity.device_id)
+        assert viewer is not None
+        viewer.capabilities = []
+        net_store.save(record, owner.root)
+    rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+    assert not unanswered and len(rows) == 1
+    assert rows[0].remote_team_restore == row.remote_team_restore
+    _set_owner_view(owner, first.network_id, head_id, allowed=True)
+
+    # A warm but unproved network stays up if no proved alternate is live.
+    proved.close("test")
+    assert reverse._closed.wait(timeout=3)
+    requests.clear()
+    rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+    assert not unanswered and len(rows) == 1 and rows[0].remote_team_restore is None
+    assert requests == [first.network_id]
+    assert head._link_for(owner_id) is ordinary and ordinary.alive
+    assert _catalog_row(ordinary).get(TEAM_NOT_ATTACHED_FIELD) is None
+
+    # After natural link loss, the same bounded cold dial prefers the exact
+    # proof target without weakening the duplicate fence or duplicating rows.
+    incoming = owner._link_for(head_id, network_id=first.network_id)
+    assert incoming is not None
+    ordinary.close("test")
+    assert incoming._closed.wait(timeout=3)
+    assert head._link_for(owner_id) is None
+    requests.clear()
+    rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+    assert not unanswered and len(rows) == 1
+    assert rows[0].remote_team_restore == row.remote_team_restore
+    assert requests == [proved_network.network_id]
+    ra.RemoteAttentionWatcher(head.root).observe(rows)
+    assert [item["session_id"] for item in _typed_items(NotificationStore(head.root))] == [SID]
+
+
+@pytest.mark.asyncio
+async def test_network_team_restore_open_uses_view_on_phone_and_tui(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.testclient import TestClient
+
+    from local_operator.harness.types import Message
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.notifications import items as inbox_items
+    from local_operator.session.transcript import Transcript
+    from tests.unit.tui.test_notifications_page import _app, _page, _page_idle, _settle
+
+    owner, head, _, _ = pair
+    network, link = await asyncio.to_thread(_live_link, pair, monkeypatch)
+    await asyncio.to_thread(_bind_team_restore_head, pair, link, monkeypatch)
+    _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
+    directory = _restore_case(owner, SID)
+    await Transcript(directory).append_message(Message.user("Read-only peer history evidence"))
+    assert _post_restore(owner, SID)
+    rows, _ = await asyncio.to_thread(peer_rows.read_listing, head.root, ttl_s=0)
+    await asyncio.to_thread(ra.RemoteAttentionWatcher(head.root).observe, rows)
+    [item] = _typed_items(NotificationStore(head.root))
+
+    def close_project_reader() -> None:
+        with inbox_items._SHARED_REGISTRIES_LOCK:
+            project_reader = inbox_items._SHARED_REGISTRIES.pop(str(head.root), None)
+        if project_reader is not None:
+            project_reader.close()
+            project_reader._thread.join(timeout=2)
+            assert not project_reader._thread.is_alive()
+
+    def phone_reads():
+        phone = TestClient(
+            build_app(MobileDaemon(port=0, password="fixture")), follow_redirects=False
+        )
+        try:
+            path = f"/api/notifications/{item['id']}"
+            assert phone.get(path).status_code == 401
+            assert phone.post("/login", data={"password": "fixture"}).status_code in (200, 303)
+            detail = phone.get(path)
+            assert detail.status_code == 200, detail.text
+            row = detail.json()["item"]
+            assert row["runtime_live"] is False and row["durable"] is False
+            assert row["peer_view_available"] is True
+            history = f"/api/sessions/{SID}/history"
+            answer = phone.get(history)
+            assert answer.status_code == 200 and "Read-only peer history evidence" in answer.text
+            stale = owner.root / "held-for-test"
+            directory.rename(stale)
+            try:
+                assert phone.get(path).json()["item"]["peer_view_available"] is False
+                assert phone.get(history).status_code in (403, 404)
+            finally:
+                stale.rename(directory)
+            _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=False)
+            assert phone.get(path).json()["item"]["peer_view_available"] is False
+            assert phone.get(history).status_code == 403
+        finally:
+            phone.close()
+            close_project_reader()
+
+    await asyncio.to_thread(phone_reads)
+    app = _app()
+    async with app.run_test(size=(140, 32)) as pilot:
+        await _settle(pilot)
+        app._cmd_notifications_page("", app._system_notice)
+        await _page_idle(app, pilot)
+        view = _page(app)
+        assert view.current["id"] == item["id"]
+        await pilot.press("o")
+        await _page_idle(app, pilot)
+        assert app._notifications_view is view and "unavailable" in view.notice
+        assert app._session.session_id != SID
+        _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
+        stale = owner.root / "held-for-test"
+        directory.rename(stale)
+        try:
+            await pilot.press("o")
+            await _page_idle(app, pilot)
+            assert app._notifications_view is view and "unavailable" in view.notice
+            assert app._session.session_id != SID
+        finally:
+            stale.rename(directory)
+        await pilot.press("o")
+        async with asyncio.timeout(12):
+            while app._session.session_id != SID:
+                await pilot.pause()
+        assert app._notifications_view is None
+        assert app._session.runtime_locality == "another-machine"
+        assert not (head.root / "sessions" / SID).exists()
+        # A read-only open is a viewer adoption, not a request to start or drive.
+        from local_operator.session.runtime import registry
+
+        assert all(rec.session_id != SID for rec, _ in registry.scan(owner.root, reap=False))
+    close_project_reader()
 
 
 #: The owner-side key of the forwarded ask, spelled literally so this cell fails

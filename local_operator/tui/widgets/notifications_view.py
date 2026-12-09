@@ -36,7 +36,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from rich.text import Text
 from textual.binding import Binding
@@ -46,10 +46,14 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from local_operator.i18n import keys as i18n_keys
+from local_operator.notification_claims import is_mirrored_team_restore_key
 from local_operator.paths import config_dir
 from local_operator.tui import notifications_model as model
 from local_operator.tui import notifications_render as render
 from local_operator.tui.i18n_status import display_tr
+
+if TYPE_CHECKING:
+    from local_operator.resume import SessionRow
 
 _t = display_tr(
     "tui.notifications",
@@ -85,9 +89,10 @@ class NotificationsViewAnswerRequested(Message):
 class NotificationsViewOpenConversation(Message):
     """``o``: switch to the item's conversation (the page closes first)."""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, peer_row: SessionRow | None = None) -> None:
         super().__init__()
         self.session_id = session_id
+        self.peer_row = peer_row
 
 
 class NotificationsViewOpenNetwork(Message):
@@ -202,6 +207,7 @@ class NotificationsView(Vertical):
         #: :meth:`_conversation_target`), resolved off-thread with each load so a
         #: hint repaint never touches the disk.
         self._no_conversation: frozenset[str] = frozenset()
+        self._peer_open_pending = False
         self.cursor_id = ""
         #: True while the detail pane owns the keys (DT3). In the wide layout the
         #: detail is a second scrollable pane next to the list; without a mode
@@ -687,7 +693,7 @@ class NotificationsView(Vertical):
         return (str(row["id"]), int(row.get("revision") or 1))
 
     def _conversation_target(self, row: dict[str, Any] | None) -> str:
-        """Where ``o`` goes for ``row``: ``conversation``, ``network`` or ``""`` (nowhere).
+        """Where ``o`` goes: local ``conversation``, ``peer``, ``network`` or nowhere.
 
         THE FIRST ITEMS WITH NO CONVERSATION BEHIND THEM (#3522 D1/U2). An owner's
         credential-repair item (``credentials/repair_inbox``) is filed under a
@@ -695,8 +701,8 @@ class NotificationsView(Vertical):
         is no longer available" — untrue (nothing was removed) and it threw away
         the operator's place on the one item that asks them to act. That item's
         full rows live in the ``/network`` panel, and its source label already
-        says ``/network``, so ``o`` opens it. Any OTHER row whose session has no
-        conversation directory here offers no ``o`` (and no ``a``) at all.
+        says ``/network``, so ``o`` opens it. A typed peer receipt instead uses
+        the peer's VIEW read. Other rows still need a local conversation.
         """
         session_id = str(((row or {}).get("session") or {}).get("id") or "")
         if not session_id:
@@ -707,6 +713,8 @@ class NotificationsView(Vertical):
 
         if session_id == REPAIR_SESSION_ID:
             return "network"
+        if is_mirrored_team_restore_key((row or {}).get("key"), session_id):
+            return "peer"
         return "" if session_id in self._no_conversation else "conversation"
 
     def _open_hint(self, row: dict[str, Any]) -> list[tuple[str, str]]:
@@ -714,7 +722,7 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             return [("o", "/network")]  # i18n: ignore a slash command is a technical identifier
-        if target == "conversation":
+        if target in ("conversation", "peer"):
             return [("o", _t(_k.hint_conversation()))]
         return []
 
@@ -725,9 +733,45 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             self.post_message(NotificationsViewOpenNetwork())
-        elif target == "conversation":
-            session_id = str(((row or {}).get("session") or {}).get("id") or "")
-            self.post_message(NotificationsViewOpenConversation(session_id))
+        elif target in ("conversation", "peer"):
+            assert row is not None
+            session_id = str((row.get("session") or {}).get("id") or "")
+            if target == "conversation":
+                self.post_message(NotificationsViewOpenConversation(session_id))
+            elif not self._peer_open_pending:
+                self._peer_open_pending = True
+                self.run_worker(self._open_peer_conversation(session_id, str(row["id"])))
+
+    async def _open_peer_conversation(self, session_id: str, item_id: str) -> None:
+        from local_operator.network.projection import peer_stored_history_page
+        from local_operator.session.remote_open import remote_row_for
+
+        def resolve_viewable_peer() -> SessionRow | None:
+            row = remote_row_for(session_id, self._root)
+            if row is None or not row.reachable:
+                return None
+            # A catalogue row is only LIST. The same bounded cold VIEW read
+            # the remote viewer uses can refuse without engaging a runtime.
+            page = peer_stored_history_page(
+                self._root, device_id=row.owner_device, session_id=session_id, limit=1
+            )
+            return row if page is not None else None
+
+        try:
+            peer_row = await asyncio.to_thread(resolve_viewable_peer)
+        except OSError:
+            peer_row = None
+        finally:
+            self._peer_open_pending = False
+        # A slow peer must not open over a different choice or a closed inbox.
+        if not self.is_mounted or (self.detail_row or {}).get("id") != item_id:
+            return
+        if peer_row is None:
+            refused = display_tr("wire.errors.desktop")
+            self.notice = refused(i18n_keys.wire_errors_desktop.runtime_unreachable())
+            self._paint()
+            return
+        self.post_message(NotificationsViewOpenConversation(session_id, peer_row=peer_row))
 
     def action_cycle(self, attribute: str) -> None:
         if self._confirm is not None or self.view_mode == "detail":

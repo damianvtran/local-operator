@@ -46,6 +46,32 @@ def is_team_not_attached_key(key: str) -> bool:
     return key.strip().startswith(TEAM_NOT_ATTACHED_KEY_PREFIX)
 
 
+def is_team_restore_session_id(value: object) -> bool:
+    # The native predicate is imported lazily: resume imports this wire leaf.
+    from local_operator.session_files.family import SESSION_ID
+
+    return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
+
+
+def is_mirrored_team_restore_key(key: object, session_id: str) -> bool:
+    """Recognize the local receipt's key, not a title or an ordinary peer item."""
+    if not isinstance(key, str):
+        return False
+    parts = key.split(":", 3)
+    if len(parts) != 4:
+        return False
+    prefix, device, session, tag = parts
+    return (
+        prefix == "remote-notice"
+        and re.fullmatch(r"d_[a-f0-9]{32}", device) is not None
+        and session == session_id
+        and is_team_restore_session_id(session)
+        and tag.startswith(TEAM_NOT_ATTACHED_KEY_PREFIX)
+        and re.fullmatch(r"[a-f0-9]{32}", tag.removeprefix(TEAM_NOT_ATTACHED_KEY_PREFIX))
+        is not None
+    )
+
+
 def team_not_attached_block(value: object) -> TeamNotAttached | None:
     """One closed slot: no owner-controlled title, key, time, or priority."""
     if (

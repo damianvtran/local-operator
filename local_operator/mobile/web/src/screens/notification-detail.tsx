@@ -197,10 +197,9 @@ export function NotificationDetailScreen({ itemId }: { itemId: string }) {
 					</p>
 					{item.dismissed ? <p role="status" className="rounded-md bg-surface px-3 py-2 text-body-sm text-ink-muted">{messageRuntime.t("relay.notifications.detail.dismissed")}</p> : null}
 					<div className="flex flex-col gap-2 pt-1">
-						{/* A conversation with neither a live runtime nor a durable transcript
-						    cannot be opened (review RW7; #2939 adds both flags per row for
-						    exactly this). Absent flags are an older relay: no claim, offer it. */}
-						{detail.session.id ? <Button variant="primary" className="w-full" disabled={item.runtime_live === false && item.durable === false}
+						{/* A local runtime, local transcript, or an owner-authorized peer
+						    history read can back Open. Absent local flags are an older relay. */}
+						{detail.session.id ? <Button variant="primary" className="w-full" disabled={item.runtime_live === false && item.durable === false && item.peer_view_available !== true}
 							onClick={() => navigate(`/s/${encodeURIComponent(detail.session.id)}`)}>
 							{messageRuntime.t("relay.notifications.detail.open_conversation")}</Button> : null}
 						<div className="flex gap-2">

@@ -14,14 +14,20 @@ import pytest
 
 from local_operator.i18n.keys import session_attachment as copy
 from local_operator.i18n.messages import render
-from local_operator.network import identity, store as net_store, types, wire
-from local_operator.network.projection import PeerRow, write_tombstone
+from local_operator.network import identity
+from local_operator.network import store as net_store
+from local_operator.network import types, wire
+from local_operator.network.projection import PeerRow, tombstones_path, write_tombstone
 from local_operator.network.relay import NetworkSettings, PeerLink, RelayServer
-from local_operator.network.sync import write_replica_cursor
+from local_operator.network.sync import (
+    REPLICA_CURSOR_NAME,
+    replica_dir,
+    write_replica_cursor,
+)
 from local_operator.notification_claims import (
     TEAM_NOT_ATTACHED_FIELD,
-    TEAM_NOT_ATTACHED_SOURCE_FIELD,
     TEAM_NOT_ATTACHED_KEY_PREFIX,
+    TEAM_NOT_ATTACHED_SOURCE_FIELD,
     TEAM_NOT_ATTACHED_STORAGE_PREFIX,
     TeamNotAttached,
     TeamRestoreSource,
@@ -32,6 +38,7 @@ from local_operator.notifications.delivery import PARK_ITEM_PREFIXES
 from local_operator.notifications.items import is_remote_key
 from local_operator.notifications.store import NotificationStore, NotifyOutcome
 from local_operator.resume import SessionRow
+from local_operator.session import peer_rows, placement
 from local_operator.teams import Team, TeamRegistry
 
 SID = "a1b2c3d4e5f6"
@@ -132,6 +139,12 @@ def test_decoder_drops_only_malformed_claim(patch):
     assert parsed.notices == (("ordinary", 1, "normal", "Build passed", 42),)
 
 
+@pytest.mark.parametrize("bad_id", ["a" * 11, "a" * 13, "A1b2c3d4e5f6", "../outside", True])
+def test_decoder_rejects_noncanonical_session_ids(bad_id):
+    row = _row(session_id=bad_id, team_restore_notice=_typed(), _team_restore_source=_source())
+    assert PeerRow.from_json(row, device_id=OWNER, local_catalogue=True).team_restore is None
+
+
 def test_only_local_catalogue_can_attest_the_source():
     row = _row(team_restore_notice=_typed(), _team_restore_source=_source())
     assert PeerRow.from_json(row, device_id=OWNER).team_restore is None
@@ -166,7 +179,11 @@ def test_relay_overwrites_remote_provenance_without_creating_state(tmp_path, mon
     server = RelayServer(
         root=tmp_path, settings=NetworkSettings(port=0, listen_address="127.0.0.1")
     )
-    caps = {wire.REMOTE_ATTENTION_V1, wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2}
+    caps = {
+        wire.OPERATOR_BINDING_V1,
+        wire.REMOTE_ATTENTION_V1,
+        wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2,
+    }
     peer = cast(
         PeerLink,
         SimpleNamespace(
@@ -175,6 +192,8 @@ def test_relay_overwrites_remote_provenance_without_creating_state(tmp_path, mon
             local_capabilities=caps,
             peer_verified=case != "unverified",
             phase="reconcile" if case == "stale" else "member",
+            alive=True,
+            closing=False,
         ),
     )
     monkeypatch.setattr(team_restore, "receives_team_restore_from", lambda *_: case != "no-proof")
@@ -216,7 +235,26 @@ def test_exact_current_member_does_not_accept_an_alias(tmp_path, case):
     assert team_restore.current_team_restore_member(tmp_path, source, SOURCE) is (case == "valid")
 
 
-@pytest.mark.parametrize("case", ["local", "replica-conflict", "move-conflict", "moved-to-holder"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "local",
+        "replica-conflict",
+        "move-conflict",
+        "moved-to-holder",
+        "corrupt-stamp",
+        "corrupt-tombstones",
+        "corrupt-replica",
+        "corrupt-handoff",
+        "material-null-tombstone",
+        "material-null-handoff",
+        "pending",
+        "lineage-conflict",
+        "unknown-stamp",
+        "missing-replica-cursor",
+        "unreadable-tombstones",
+    ],
+)
 def test_inbox_write_rechecks_current_custody(tmp_path, monkeypatch, case):
     head = identity.mint(tmp_path, name="fixture-head")
 
@@ -228,19 +266,49 @@ def test_inbox_write_rechecks_current_custody(tmp_path, monkeypatch, case):
         (tmp_path / "sessions" / SID).mkdir(parents=True)
     elif case == "replica-conflict":
         write_replica_cursor(tmp_path, SID, {"owner_device": OTHER})
-    else:
+    elif case in {"move-conflict", "moved-to-holder"}:
         write_tombstone(
             SID, device_id=OWNER if case == "moved-to-holder" else OTHER, config_dir=tmp_path
         )
-    ra.RemoteAttentionWatcher(tmp_path).observe([_observed_row(_typed())])
-    assert len(NotificationStore(tmp_path).list_items()[0]) == (case == "moved-to-holder")
+    elif case == "pending":
+        placement.write_handoff_entry(tmp_path, SID, {"phase": placement.HANDOFF_PHASE_PREPARED})
+    elif case == "missing-replica-cursor":
+        replica_dir(tmp_path, SID).mkdir(parents=True)
+    elif case == "lineage-conflict":
+        from local_operator.guardrails.provenance import record_lineage
+
+        record_lineage(SID, origin="subagent", state_root=tmp_path)
+    else:
+        path, content = {
+            "corrupt-stamp": (placement.stamp_path(tmp_path, SID), "{"),
+            "unknown-stamp": (placement.stamp_path(tmp_path, SID), '{"version":500}'),
+            "corrupt-tombstones": (tombstones_path(tmp_path), "{"),
+            "unreadable-tombstones": (tombstones_path(tmp_path), "{}"),
+            "corrupt-replica": (replica_dir(tmp_path, SID) / REPLICA_CURSOR_NAME, "{"),
+            "corrupt-handoff": (placement.handoff_journal_path(tmp_path), "{"),
+            "material-null-tombstone": (tombstones_path(tmp_path), f'{{"{SID}":null}}'),
+            "material-null-handoff": (
+                placement.handoff_journal_path(tmp_path),
+                f'{{"version":1,"entries":{{"{SID}":null}}}}',
+            ),
+        }[case]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        if case == "unreadable-tombstones":
+            path.chmod(0)
+    source = TeamRestoreSource(OWNER, NETWORK, 1)
+    assert team_restore.may_admit_team_restore(tmp_path, SID, source) is (case == "moved-to-holder")
 
 
 def _observed_row(block: dict[str, Any], *, owner: str = OWNER) -> SessionRow:
     row = _row(team_restore_notice=block, _team_restore_source=_source(owner))
     peer = PeerRow.from_json(row, device_id=owner, local_catalogue=True)
     return SessionRow(
-        SID, 0, "remote session", locality="remote", owner_device=owner,
+        SID,
+        0,
+        "remote session",
+        locality="remote",
+        owner_device=owner,
         remote_team_restore=peer.team_restore,
     )
 
@@ -253,6 +321,7 @@ def test_origin_renders_in_its_own_language_and_blocks_replay(
     tmp_path, monkeypatch, code, installed_name
 ):
     monkeypatch.setattr(team_restore, "may_admit_team_restore", lambda *_: True)
+    monkeypatch.setattr(team_restore, "team_restore_reporter", lambda *_: "Laptop")
     (tmp_path / "config.yml").write_text("values:\n  language: fr\n", encoding="utf-8")
     if installed_name:
         TeamRegistry(tmp_path).save_team(
@@ -265,25 +334,48 @@ def test_origin_renders_in_its_own_language_and_blocks_replay(
         )
     block = _typed(code=code)
     store = NotificationStore(tmp_path)
-    ra.RemoteAttentionWatcher(tmp_path).observe([_observed_row(block)])
+
+    def mirror(owner=OWNER):
+        typed = _observed_row(block, owner=owner).remote_team_restore
+        assert typed is not None
+        return ra._raise_team_restore_notice(
+            tmp_path,
+            session_id=SID,
+            remote=typed,
+            pull_is_current=lambda: True,
+        )
+
+    # Local rows or synthetic iterables are not a fresh authenticated pull.
+    row = _observed_row(block)
+    peer_rows.seed_peer_row(tmp_path, row)
+    cached = peer_rows.cached_listing(tmp_path)
+    assert cached is not None
+    ra.RemoteAttentionWatcher(tmp_path).observe(cached[0])
+    assert not store.path.exists()
+    assert mirror() is not None
     [item] = store.list_items()[0]
     expected = (
         copy.team_definition_changed(team=installed_name)
         if code == "changed" and installed_name == "sparrow"
         else copy.team_restore_unverified()
     )
-    assert (item["body_md"] or item["title"]) == render(expected.code, expected.params, locale="fr")
+    message = render(expected.code, expected.params, locale="fr")
+    assert message == item["title"] or item["body_md"].startswith(message + "\n\n")
+    from local_operator.i18n.keys.tui_chrome_remote_park import ask_hint_floor
+
+    location = ask_hint_floor(device="Laptop")
+    assert item["body_md"].endswith(render(location.code, location.params, locale="fr"))
     assert TEAM_ID not in (item["title"] + item["body_md"])
     assert item["key"].startswith(ra.notice_key(OWNER, SID, TEAM_NOT_ATTACHED_KEY_PREFIX))
     assert item["session_title"] == ""
 
     store.apply("read", ids=[(item["id"], 1)], via="explicit")
     # Another poller or a cold restart cannot flip the receipt back to unread.
-    ra.RemoteAttentionWatcher(tmp_path).observe([_observed_row(block)])
+    assert mirror() == "unchanged"
     persisted = store.get(item["id"])
     assert persisted is not None and persisted["read"] and store.list_items()[0] == []
     store.delete_session(SID)  # A receipt outlives retention/removal of the item.
-    ra.RemoteAttentionWatcher(tmp_path).observe([_observed_row(block, owner=OTHER)])
+    assert mirror(OTHER) == "unchanged"
     assert store.list_items(state="all")[0] == []  # Same cause after a move.
 
 
@@ -366,3 +458,8 @@ def test_current_legacy_episode_is_read_without_a_new_write(tmp_path):
         assert not conn.execute(
             "SELECT k FROM meta WHERE k LIKE 'team-restore-current-claim:%'"
         ).fetchall()
+    store.delete_session(SID)
+    assert store.current_team_restore_claims([SID]) == {}
+    assert _record(store) is None  # Re-observation repairs only the claim, not the item.
+    assert store.current_team_restore_claims([SID]) == {SID: TeamNotAttached("changed", TEAM_ID)}
+    assert store.list_items(state="all")[0] == []
