@@ -5,7 +5,8 @@
   "session.attachment.agent_unrestored": "Hồ sơ {agent} chưa được gắn: định nghĩa của hồ sơ này không có trên thiết bị này. Chỉ người vận hành mới có thể gắn lại, bằng cách chạy /agent {agent} trong khung soạn thảo của phiên này.",
   "session.attachment.refusal": "Không thể khôi phục nhóm hoặc hồ sơ của phiên này nên tin nhắn chưa được gửi. Gắn lại bằng cách chạy /team <name> hoặc /agent <name> trong phiên này, hoặc tách ra bằng /team clear hoặc /agent clear.",
   "session.attachment.team_definition_changed": "Định nghĩa của nhóm {team} đã thay đổi nên nhóm không hoạt động ở đây. Kiểm tra định nghĩa rồi chạy /team {team} để gắn lại nhóm.",
+  "session.attachment.team_definition_changed_here": "Nhóm {team} không hoạt động: định nghĩa đã đổi (thiết bị này áp dụng bản mới lúc {updated_at}). Chỉ người vận hành mới có thể gắn lại nhóm: kiểm tra định nghĩa rồi chạy /team {team}.",
   "session.attachment.team_definition_missing": "Nhóm {team} chưa có sẵn ở đây. Chờ đồng bộ xong các định nghĩa rồi thử lại.",
-  "session.attachment.team_authority_missing": "Nhóm {team} không hoạt động ở đây vì không thể xác minh việc gắn nhóm. Để gắn nhóm thủ công, chạy /team {team}.",
+  "session.attachment.team_authority_missing": "Nhóm {team} không hoạt động ở đây vì không xác minh được quyền sử dụng đã ghi nhận cho phiên này. Chỉ người vận hành mới có thể gắn lại nhóm bằng /team {team}.",
   "session.attachment.team_restore_unverified": "Nhóm của phiên này không hoạt động ở đây vì không xác minh được việc gắn nhóm. Chỉ người vận hành mới có thể gắn lại nhóm bằng /team."
 }
