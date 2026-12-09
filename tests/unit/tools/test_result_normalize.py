@@ -196,13 +196,12 @@ def test_clean_terminal_output_preserves_lines_after_unterminated_osc_or_c1() ->
     assert "ok line 1\n" in cleaned_c1
     assert "ERROR: must survive\n" in cleaned_c1
 
-    # Linear-time safety on pathological unclosed ESC] runs (no catastrophic backtracking).
+    # Linear-time safety on pathological unclosed ESC] and C1 runs (no backtracking ReDoS).
     import time
 
     t0 = time.perf_counter()
-    pathological = "\x1b]" * 50_000
-    res = clean_terminal_output(pathological)
-    assert res == ""
+    assert clean_terminal_output("\x1b]" * 50_000) == ""
+    assert clean_terminal_output("\x9d" * 50_000) == "\x9d" * 50_000
     assert (time.perf_counter() - t0) < 1.0
 
 
@@ -238,10 +237,9 @@ async def test_execute_bash_re_redacts_ansi_adjacent_and_ansi_split_credentials(
 ) -> None:
     """Regression for PR #4998 MAJOR-2: ANSI-adjacent or ANSI-split shape credentials
     must be redacted after terminal cleaning in both inline output and spill files."""
-    from pathlib import Path
-
     from local_operator.harness.types import ToolContext
     from local_operator.tools.builtin import execute_bash
+    from local_operator.tools.spill import get_store
     from local_operator.variables import VariableStore
 
     store = VariableStore(cwd=str(tmp_path))
@@ -265,9 +263,12 @@ async def test_execute_bash_re_redacts_ansi_adjacent_and_ansi_split_credentials(
     assert "\x1b" not in res.text
     assert ghp_tok not in res.text
     assert akia_tok not in res.text
-    # Check spill file on disk if produced.
-    spill_path = (res.details or {}).get("output_path")
-    if isinstance(spill_path, str) and Path(spill_path).exists():
-        spill_text = Path(spill_path).read_text(encoding="utf-8", errors="replace")
-        assert ghp_tok not in spill_text
-        assert akia_tok not in spill_text
+    # Read back the actual oversized spill handle and verify no credential leaked to disk.
+    spill = (res.details or {}).get("spill")
+    assert isinstance(spill, dict) and isinstance(spill.get("handle"), str)
+    spill_result = get_store().read_lines(spill["handle"], 1, 20)
+    assert spill_result is not None
+    spill_lines, _ = spill_result
+    spill_text = "\n".join(spill_lines)
+    assert ghp_tok not in spill_text
+    assert akia_tok not in spill_text

@@ -1633,7 +1633,7 @@ def elide_unchanged_snapshot_lines(
 # UTF-8 C1 character.
 _TERMINAL_ESCAPE_RE: Final = re.compile(
     r"\x1b[\]PX^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)"
-    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\r\n]*(?:\x07|\x9c|\x1b\\)"
+    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\x9d\x90\x98\x9e\x9f\r\n]*(?:\x07|\x9c|\x1b\\)"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*$"
     r"|\x1b[ -/]+[0-~]"
