@@ -302,9 +302,25 @@ GUARD_CONSENT_GATE = "guard consent"
 #: prompt-injected agent cannot silently exfiltrate local secrets.
 VAULT_SHARE_GATE = "vault share"
 
+#: The gate "tool name" for opt-in ``confirm_before_send=True`` on first-party
+#: built-in plugins (Google Workspace, Microsoft 365). Contains spaces so no
+#: registered tool can carry it.
+#:
+#: WHY IT IS NEVER AUTO-APPROVED. When an operator explicitly enables
+#: ``confirm_before_send=True`` on a built-in mail/share plugin, ``--yolo``,
+#: ``/approvals auto``, and approve-all must still require explicit human
+#: confirmation (or fail closed headless) before outbound egress.
+PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
+
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
 _PERSON_ONLY_GATES: frozenset[str] = frozenset(
-    {ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE, VAULT_SHARE_GATE}
+    {
+        ACCOUNT_PROFILE_GATE,
+        COMMUNITY_POST_GATE,
+        GUARD_CONSENT_GATE,
+        VAULT_SHARE_GATE,
+        PLUGIN_SEND_CONFIRM_GATE,
+    }
 )
 
 
@@ -1867,6 +1883,7 @@ __all__ = [
     "CARD_APPROVAL_REFUSED_NOTICE",
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
+    "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",
     "SUPERVISOR_FD_FLAG",
     "VAULT_SHARE_GATE",

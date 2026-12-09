@@ -100,6 +100,22 @@ VirtualServerProvider = Callable[[Path, Path | None], Sequence[VirtualMcpServer]
 
 _PROVIDERS_LOCK = threading.RLock()
 _PROVIDERS: dict[str, VirtualServerProvider] = {}
+_DEFAULT_BUILTIN_PROVIDER_ID = "local-operator-builtins"
+
+
+def _resolve_default_builtin_servers(
+    cwd: Path,
+    boundary: Path | None,
+) -> Sequence[VirtualMcpServer]:
+    """Lazily resolve built-in native plugin servers without top-level plugin imports.
+
+    Imported ONLY when :func:`resolve_virtual_servers` actually runs so
+    importing ``cli``, ``session_factory``, or ``mcp`` never pulls
+    ``local_operator.plugins.*`` onto the startup import graph.
+    """
+    from local_operator.plugins.builtins import resolve_builtin_virtual_servers
+
+    return resolve_builtin_virtual_servers(cwd, boundary)
 
 
 def register_virtual_server_provider(provider_id: str, provider: VirtualServerProvider) -> None:
@@ -127,15 +143,22 @@ def resolve_virtual_servers(
     cwd: Path | str,
     *,
     boundary: Path | None = None,
+    include_default_builtins: bool = True,
 ) -> list[VirtualMcpServer]:
     """Collect active :class:`VirtualMcpServer` instances from all registered providers.
 
+    Explicitly registered providers run first (so callers and tests can supply
+    overrides by server name); built-in native plugins (Google Workspace,
+    Microsoft 365) are resolved lazily afterwards only when enabled or connected.
     Provider failures are isolated and logged so one misbehaving provider
     cannot break MCP discovery for the rest of the session.
     """
     cwd_path = Path(cwd).expanduser()
     with _PROVIDERS_LOCK:
         snapshot = sorted(_PROVIDERS.items(), key=lambda item: item[0])
+
+    if include_default_builtins and _DEFAULT_BUILTIN_PROVIDER_ID not in dict(snapshot):
+        snapshot.append((_DEFAULT_BUILTIN_PROVIDER_ID, _resolve_default_builtin_servers))
 
     resolved: list[VirtualMcpServer] = []
     seen_names: set[str] = set()
