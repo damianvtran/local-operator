@@ -873,6 +873,21 @@ order.
 | Phone app that declares it | yes | journal slot, `user` — matches `/history` |
 | Relay web SPA | yes | held tab: the row keeps its held slot and repaints (upsert by id); fresh mount: journal order |
 
+### Incremental deltas, compact tails, and lazy tool details
+
+| Capability | Contract |
+|---|---|
+| `capabilities.projection_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: projection_delta` (`trim_head` / `append_text` / `upsert` / `meta` / `remove_meta`) on `GET /api/sessions/{id}/events` |
+| `capabilities.lazy_tool_details = {"available": true, "version": 1}` | `?tail=<N>` (clamped `20..80`), `?details=lazy` (stamps `details_lazy: true`), and `GET /api/sessions/{id}/entries/{entry_id}/details` |
+| `capabilities.list_delta = {"available": true, "version": 1}` | `?delta=1` emits `event: sessions_delta` (`base_digest`, `digest`, `upsert`, `remove`, optional `order`/`fields`/`remove_fields`) on `GET /api/sessions/events` |
+
+All three are additive and opt-in per stream; clients that omit the query
+parameters receive legacy full snapshots. Both delta streams fall back to full
+`projection` / `sessions` frames whenever a delta reaches 75% of full size or a
+transcript reorders/shrinks. Authenticated JSON reads also emit Weak ETags
+(`W/"..."`) with `304 Not Modified` and gzip compression (`Vary: Accept-Encoding`),
+while `text/event-stream` SSE responses are strictly exempt from compression.
+
 ### The transfer verb — a conversation's move (`POST /api/sessions/{id}/transfer`)
 
 The write half, and the relay's half of

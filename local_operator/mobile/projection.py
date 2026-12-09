@@ -1421,6 +1421,324 @@ def steer_journal_order_frame(frame: dict[str, Any], *, declared: bool) -> dict[
     return out
 
 
+#: Minimum rows allowed by ``?tail=<N>`` on ``GET /api/sessions/{id}/events``.
+TAIL_PARAM_MIN = 20
+
+#: Tool names whose details are rendered live even while collapsed (media cards
+#: and calm-ask summaries) and therefore never stripped by ``?details=lazy``.
+_LAZY_DETAILS_EXEMPT_TOOLS = frozenset(
+    {
+        "generate_image",
+        "generate_video",
+        "generate_voiceover",
+        "generate_sound_effect",
+        "ask",
+    }
+)
+_LAZY_DETAILS_SETTLED_STATES = frozenset({"done", "failed", "interrupted"})
+_LAZY_DETAILS_ALWAYS_STRIP = ("output", "diff", "partial")
+_LAZY_DETAILS_SMALL_ARGS_BYTES = 256
+_LAZY_DETAILS_OP_TOOLS = frozenset({"todo", "jobs"})
+_LAZY_DETAILS_REPR_RE = re.compile(r"=\s*['\"]")
+_APPEND_TEXT_MUTABLE_KEYS = frozenset({"text", "final", "text_complete", "elapsed_s"})
+_PROJECTION_DELTA_TOP_KEYS = frozenset({"transcript", "digest", "version", "session_id"})
+_SESSIONS_DELTA_TOP_KEYS = frozenset({"sessions", "digest"})
+
+
+def parse_tail_param(raw: str | None) -> int | None:
+    """Parse ``?tail=<N>`` clamped to ``[20, PROJECTION_TRANSCRIPT_LIMIT]``.
+
+    Absent or invalid values return ``None`` (preserving full 80-row default).
+    """
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return max(TAIL_PARAM_MIN, min(value, PROJECTION_TRANSCRIPT_LIMIT))
+
+
+def tail_slice_frame(frame: dict[str, Any], *, tail: int | None) -> dict[str, Any]:
+    """Slice ``frame['transcript']`` to its newest ``tail`` rows when larger.
+
+    Sets ``transcript_has_older=True``, omits ``transcript_head_pinned`` (sparse
+    unpinned seed so clients paginate cleanly from the oldest tail row without
+    duplicating the opener), and prunes ``inline_ui.messages`` to surviving ids.
+    Never mutates ``frame``.
+    """
+    if tail is None:
+        return frame
+    rows = frame.get("transcript")
+    if not isinstance(rows, list) or len(rows) <= tail:
+        return frame
+    sliced = rows[-tail:]
+    out = dict(frame)
+    out["transcript"] = sliced
+    out["transcript_has_older"] = True
+    out.pop("transcript_head_pinned", None)
+    inline_ui = out.get("inline_ui")
+    if isinstance(inline_ui, dict):
+        messages = inline_ui.get("messages")
+        if isinstance(messages, dict):
+            kept_ids = {row.get("id") for row in sliced if isinstance(row, dict)}
+            pruned = {k: v for k, v in messages.items() if k in kept_ids}
+            if pruned:
+                out["inline_ui"] = {**inline_ui, "messages": pruned}
+            else:
+                out.pop("inline_ui", None)
+    return out
+
+
+def lazy_tool_details_frame(frame: dict[str, Any], *, enabled: bool) -> dict[str, Any]:
+    """Strip bulky collapsed tool payloads when ``?details=lazy`` is opted in.
+
+    Runs per-client AFTER ``steer_journal_order_frame`` and ``tail_slice_frame``
+    and BEFORE ``_frame_digest``, never mutating the shared frame. Preserves
+    every field collapsed rows and turn-condensing inspect (``user_run``,
+    ``delivery``, ``bridge_row``, ``bridge_copy``, small ``args <= 256 B``,
+    ``todo``/``jobs`` ``args.op``, and bare/repr-summary ``args``) and stamps
+    ``"details_lazy": True`` whenever any detail field was stripped.
+    """
+    if not enabled:
+        return frame
+    rows = frame.get("transcript")
+    if not isinstance(rows, list) or not rows:
+        return frame
+    changed = False
+    out_rows: list[dict[str, Any]] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.get("kind") != "tool"
+            or row.get("tool_state") not in _LAZY_DETAILS_SETTLED_STATES
+        ):
+            out_rows.append(row)
+            continue
+        details = row.get("details")
+        if not isinstance(details, dict) or not details or details.get("user_run") is True:
+            out_rows.append(row)
+            continue
+        tool_name = str(row.get("tool_name") or "").strip().lower()
+        if tool_name in _LAZY_DETAILS_EXEMPT_TOOLS:
+            out_rows.append(row)
+            continue
+        new_details = dict(details)
+        stripped = False
+        for key in _LAZY_DETAILS_ALWAYS_STRIP:
+            if key in new_details and new_details[key]:
+                del new_details[key]
+                stripped = True
+        if "args" in new_details and new_details["args"]:
+            args = new_details["args"]
+            summary = str(row.get("summary") or "").strip()
+            bare_summary = (
+                not summary
+                or summary.lower() == tool_name
+                or bool(_LAZY_DETAILS_REPR_RE.search(summary))
+            )
+            small_args = (
+                len(json.dumps(args, separators=(",", ":"), default=str))
+                <= _LAZY_DETAILS_SMALL_ARGS_BYTES
+            )
+            if not (small_args or bare_summary):
+                if tool_name in _LAZY_DETAILS_OP_TOOLS and isinstance(args, dict) and "op" in args:
+                    kept_args = {"op": args["op"]}
+                    if args != kept_args:
+                        new_details["args"] = kept_args
+                        stripped = True
+                else:
+                    del new_details["args"]
+                    stripped = True
+        if stripped:
+            changed = True
+            out_rows.append({**row, "details": new_details, "details_lazy": True})
+        else:
+            out_rows.append(row)
+    if not changed:
+        return frame
+    return {**frame, "transcript": out_rows}
+
+
+def build_projection_delta(
+    prev: dict[str, Any],
+    curr: dict[str, Any],
+    *,
+    digest: str | None = None,
+) -> dict[str, Any] | None:
+    """Compute an incremental ``projection_delta`` from ``prev`` to ``curr``.
+
+    Returns ``None`` whenever the transcript reordered, shrank unexpectedly,
+    changed session id, or cannot be aligned cleanly — signalling the caller to
+    emit a full ``event: projection`` snapshot instead.
+    """
+    if prev.get("session_id") != curr.get("session_id"):
+        return None
+    prev_rows = prev.get("transcript") or []
+    curr_rows = curr.get("transcript") or []
+    if not isinstance(prev_rows, list) or not isinstance(curr_rows, list):
+        return None
+
+    ops: list[dict[str, Any]] = []
+    prev_aligned: list[dict[str, Any]] = prev_rows
+
+    if prev_rows and curr_rows:
+        if (
+            prev.get("transcript_head_pinned")
+            and curr.get("transcript_head_pinned")
+            and len(prev_rows) >= 2
+            and len(curr_rows) >= 2
+            and prev_rows[0].get("id") == curr_rows[0].get("id")
+        ):
+            target_id = curr_rows[1].get("id")
+            trim_k = -1
+            for idx in range(1, len(prev_rows)):
+                if prev_rows[idx].get("id") == target_id:
+                    trim_k = idx - 1
+                    break
+            if trim_k < 0:
+                return None
+            if trim_k > 0:
+                ops.append({"op": "trim_head", "count": trim_k, "keep_pinned_first": True})
+                prev_aligned = [prev_rows[0], *prev_rows[1 + trim_k :]]
+        else:
+            target_id = curr_rows[0].get("id")
+            trim_k = -1
+            for idx, row in enumerate(prev_rows):
+                if row.get("id") == target_id:
+                    trim_k = idx
+                    break
+            if trim_k < 0:
+                return None
+            if trim_k > 0:
+                ops.append({"op": "trim_head", "count": trim_k, "keep_pinned_first": False})
+                prev_aligned = prev_rows[trim_k:]
+    elif prev_rows and not curr_rows:
+        return None
+
+    if len(curr_rows) < len(prev_aligned):
+        return None
+    for idx in range(len(prev_aligned)):
+        if prev_aligned[idx].get("id") != curr_rows[idx].get("id"):
+            return None
+
+    for idx in range(len(prev_aligned)):
+        old = prev_aligned[idx]
+        new = curr_rows[idx]
+        if old == new:
+            continue
+        old_text = old.get("text")
+        new_text = new.get("text")
+        if (
+            isinstance(old_text, str)
+            and isinstance(new_text, str)
+            and new_text.startswith(old_text)
+            and (old.keys() - _APPEND_TEXT_MUTABLE_KEYS) == (new.keys() - _APPEND_TEXT_MUTABLE_KEYS)
+            and all(old[k] == new[k] for k in old.keys() - _APPEND_TEXT_MUTABLE_KEYS)
+            and all((k in old) == (k in new) for k in ("final", "text_complete", "elapsed_s"))
+        ):
+            op: dict[str, Any] = {
+                "op": "append_text",
+                "id": new["id"],
+                "delta": new_text[len(old_text) :],
+            }
+            for k in ("final", "text_complete", "elapsed_s"):
+                if k in new and new[k] != old.get(k):
+                    op[k] = new[k]
+            ops.append(op)
+        else:
+            ops.append({"op": "upsert", "row": new})
+
+    for idx in range(len(prev_aligned), len(curr_rows)):
+        ops.append({"op": "upsert", "row": curr_rows[idx]})
+
+    meta = {
+        k: v
+        for k, v in curr.items()
+        if k not in _PROJECTION_DELTA_TOP_KEYS and (k not in prev or prev[k] != v)
+    }
+    remove_meta = [k for k in prev if k not in _PROJECTION_DELTA_TOP_KEYS and k not in curr]
+
+    delta: dict[str, Any] = {
+        "session_id": curr.get("session_id", ""),
+        "base_version": prev.get("version", 0),
+        "version": curr.get("version", 0),
+    }
+    if digest is not None:
+        delta["digest"] = digest
+    if meta:
+        delta["meta"] = meta
+    if remove_meta:
+        delta["remove_meta"] = remove_meta
+    if ops:
+        delta["transcript_ops"] = ops
+    return delta
+
+
+def build_sessions_delta(
+    prev_frame: dict[str, Any],
+    prev_digest: str,
+    curr_frame: dict[str, Any],
+    curr_digest: str,
+) -> dict[str, Any]:
+    """Compute an incremental ``sessions_delta`` from ``prev_frame`` to ``curr_frame``.
+
+    Omits unchanged top-level keys (notably the 4-8 KiB ``capabilities`` dict),
+    emits ``order`` only when the session-id order changed, and includes only
+    new/changed ``SessionSummary`` rows in ``upsert``.
+    """
+    prev_sessions = prev_frame.get("sessions") or []
+    curr_sessions = curr_frame.get("sessions") or []
+    prev_by_id = {
+        row["session_id"]: row
+        for row in prev_sessions
+        if isinstance(row, dict) and "session_id" in row
+    }
+    curr_by_id = {
+        row["session_id"]: row
+        for row in curr_sessions
+        if isinstance(row, dict) and "session_id" in row
+    }
+    upsert = [
+        row
+        for row in curr_sessions
+        if isinstance(row, dict)
+        and "session_id" in row
+        and prev_by_id.get(row["session_id"]) != row
+    ]
+    remove = [sid for sid in prev_by_id if sid not in curr_by_id]
+    prev_order = [
+        row["session_id"] for row in prev_sessions if isinstance(row, dict) and "session_id" in row
+    ]
+    curr_order = [
+        row["session_id"] for row in curr_sessions if isinstance(row, dict) and "session_id" in row
+    ]
+    fields = {
+        k: v
+        for k, v in curr_frame.items()
+        if k not in _SESSIONS_DELTA_TOP_KEYS and (k not in prev_frame or prev_frame[k] != v)
+    }
+    remove_fields = [
+        k for k in prev_frame if k not in _SESSIONS_DELTA_TOP_KEYS and k not in curr_frame
+    ]
+
+    delta: dict[str, Any] = {
+        "base_digest": prev_digest,
+        "digest": curr_digest,
+    }
+    if upsert:
+        delta["upsert"] = upsert
+    if remove:
+        delta["remove"] = remove
+    if prev_order != curr_order:
+        delta["order"] = curr_order
+    if fields:
+        delta["fields"] = fields
+    if remove_fields:
+        delta["remove_fields"] = remove_fields
+    return delta
+
+
 def _opening_user_row(
     rows: Sequence[Any], kind: Callable[[Any], str], custom_type: Callable[[Any], str]
 ) -> tuple[Any | None, bool]:

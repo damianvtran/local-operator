@@ -268,6 +268,24 @@ class DurableFoldState:
     pending_invocation_start: bool = False
     offset: int = 0
     fingerprint: _FileFingerprint | None = None
+    #: True when ``render`` matches a plain ``fold_messages_to_entries(history)``
+    #: (no peer-cycle display records and no >8 KiB tool-output truncation), so
+    #: ``_durable_projection`` can cap ``render`` directly instead of folding twice.
+    render_matches_plain_fold: bool = False
+    #: Value of ``cross_session_hidden()`` active when ``render`` was built (or
+    #: ``None`` if a toggle raced the fold); ``_durable_projection`` reuses
+    #: ``render`` only when this matches the current visibility setting.
+    render_hide_cross: bool | None = None
+    #: Cached capped fold output for ``_durable_projection``, keyed by
+    #: ``(fingerprint, hide_cross_session)`` so warm opens/reconnects avoid
+    #: re-running ``ProjectionFold.fold_history`` and roster construction.
+    capped_key: tuple[_FileFingerprint | None, bool] | None = None
+    capped_transcript: list[Any] | None = None
+    capped_has_older: bool = False
+    capped_head_pinned: bool = False
+    capped_opener_absent: bool = False
+    roster_fingerprint: _FileFingerprint | None = None
+    roster_rows: list[Any] | None = None
     #: Serializes rebuilds of THIS session; concurrent opens of one session pay
     #: one fold, not one per caller.
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -476,11 +494,21 @@ class DurableFoldCache:
                     if isinstance(details, dict):
                         _track_supplement(state.supplements, details)
         if rebuild_render:
+            from local_operator.cross_session import cross_session_hidden
+
+            hide_before = cross_session_hidden()
             state.render = _fold(
                 state.history,
                 state.directory,
                 invocation_start_message_ids=state.invocation_start_ids,
             )
+            hide_after = cross_session_hidden()
+            state.render_matches_plain_fold = _render_matches_plain_fold(state.render)
+            state.render_hide_cross = hide_before if hide_before == hide_after else None
+            state.capped_key = None
+            state.capped_transcript = None
+        state.roster_fingerprint = None
+        state.roster_rows = None
         state.entry_count += len(new_entries)
         state.offset += consumed
         state.fingerprint = fingerprint
@@ -609,11 +637,21 @@ class DurableFoldCache:
         kept_ids = {m.id for m in state.history}
         state.invocation_start_ids = inv_ids & kept_ids
         state.pending_invocation_start = pending_inv
+        from local_operator.cross_session import cross_session_hidden
+
+        hide_before = cross_session_hidden()
         state.render = _fold(
             state.history,
             state.directory,
             invocation_start_message_ids=state.invocation_start_ids,
         )
+        hide_after = cross_session_hidden()
+        state.render_matches_plain_fold = _render_matches_plain_fold(state.render)
+        state.render_hide_cross = hide_before if hide_before == hide_after else None
+        state.capped_key = None
+        state.capped_transcript = None
+        state.roster_fingerprint = None
+        state.roster_rows = None
         state.prunes = {
             str(entry.payload.get("target")): str(entry.payload.get("notice", ""))
             for entry in entries
@@ -1046,6 +1084,23 @@ def invocation_start_ids_for_session(session: Any) -> frozenset[str]:
         except Exception:  # noqa: BLE001 — best-effort attach parity
             return frozenset()
     return frozenset()
+
+
+def _render_matches_plain_fold(rows: Sequence[Any]) -> bool:
+    """Whether ``state.render`` (folded with ``session_id``) is byte-identical
+    to a plain ``fold_messages_to_entries(history)`` (``session_id=None``).
+
+    ``fold_messages_to_entries`` diverges under ``session_id`` in exactly two
+    places: marking tool rows with >8 KiB output as ``text_complete=False``,
+    and attaching ``peer_cycle`` records in ``row.details``. When neither
+    occurred, ``_durable_projection`` can cap ``state.render`` directly without
+    paying a second full fold pass.
+    """
+    return not any(
+        "peer_cycle" in getattr(row, "details", ())
+        or (getattr(row, "kind", None) == "tool" and not getattr(row, "text_complete", True))
+        for row in rows
+    )
 
 
 def _fold(

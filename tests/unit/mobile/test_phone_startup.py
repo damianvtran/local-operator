@@ -208,7 +208,8 @@ async def session_stream_response(app, session_id):
 async def open_session_stream(app, session_id):
     response = await session_stream_response(app, session_id)
     frame = await anext(response.body_iterator)
-    assert f'"session_id": "{session_id}"' in frame
+    data_line = next(line for line in frame.splitlines() if line.startswith("data:"))
+    assert json.loads(data_line[5:].strip())["session_id"] == session_id
     return response.body_iterator
 
 

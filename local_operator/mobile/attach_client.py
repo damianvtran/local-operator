@@ -37,6 +37,7 @@ import asyncio
 import base64
 import json
 import logging
+import socket
 import time
 import uuid
 from contextvars import ContextVar
@@ -1181,10 +1182,12 @@ class AttachClient:
         on_operator_prompt: Callable[[str], None] | None = None,
         origin: str = "",
         inline_ui: bool = False,
+        suppress_projections: bool = False,
     ) -> None:
         self._surface = surface
         self._wants_inline_ui = inline_ui
         self._inline_ui_supported = False
+        self._suppress_projections = bool(suppress_projections)
         #: ADR 0009: ``"mobile"`` when this client carries the PHONE's human
         #: input (declared by the mobile daemon only), else ``""``. Sent as the
         #: auth frame's ``origin`` key, which the owner reads once at auth time
@@ -1521,6 +1524,12 @@ class AttachClient:
             )
         except OSError as exc:
             raise ConnectionError(f"owner socket unreachable: {exc}") from exc
+        sock = writer.get_extra_info("socket")
+        if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         self._reader = reader
         self._writer = writer
         # The owner needs both facts and they answer different questions:
@@ -1540,6 +1549,11 @@ class AttachClient:
         # keeps catching every other retirement exactly as before.
         if self._cwd_adoption:
             auth["cwd_adoption"] = True
+        if self._suppress_projections:
+            # Additive: asks the runtime to still send ``welcome`` (for the
+            # identity check and residency registration) while skipping later
+            # ``projection`` broadcasts already delivered on the daemon dial.
+            auth["suppress_projections"] = True
         if self._surface == "desktop":
             auth["surface"] = "desktop"
         # The caller declares it understands v1; the selected record decides

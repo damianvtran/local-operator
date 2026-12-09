@@ -2739,6 +2739,11 @@ class _ClientConn:
     #: while ``RuntimeServer.phone_watchers == 0`` (declared in the daemon auth
     #: frame). Legacy daemons leave this ``False`` and receive every repaint.
     watch_gated_projections: bool = False
+    #: Whether an ``attach`` connection suppresses subsequent ``projection``
+    #: repaints after ``welcome`` (the mobile daemon already receives live
+    #: projections on its ``daemon`` control connection and keeps an attach
+    #: socket only for residency / ``phone_viewer`` / move retirement).
+    suppress_projections: bool = False
     #: Last lightweight ``status_meta`` signature sent to this connection while
     #: full projections are watch-gated, so unchanged streaming ticks emit zero
     #: daemon frames.
@@ -5961,6 +5966,7 @@ class RuntimeServer:
         # retirable (see ``_ClientConn.cwd_adoption``). Absent is FALSE.
         cwd_adoption = kind == "attach" and bool(frame.get("cwd_adoption"))
         watch_gated_projections = kind == "daemon" and bool(frame.get("watch_gated_projections"))
+        suppress_projections = kind == "attach" and bool(frame.get("suppress_projections"))
         # Which action-carrying receipts this client consumes itself. Parsed
         # ONCE here rather than per command: the answer cannot change for the
         # life of a connection. Absent (the common case today, and every
@@ -6069,6 +6075,7 @@ class RuntimeServer:
             ),
             cwd_adoption=cwd_adoption,
             watch_gated_projections=watch_gated_projections,
+            suppress_projections=suppress_projections,
             operator_nonce=client_nonce,
             operator_salt=server_salt,
             relay_nonce=relay_nonce,
@@ -11822,6 +11829,7 @@ class RuntimeServer:
             conn
             for conn in list(self._clients.values())
             if not (conn.wants_events and conn.wants_frontend)
+            and not conn.suppress_projections
             and (
                 include_unwatched_daemons
                 or not (
