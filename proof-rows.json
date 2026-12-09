@@ -1,0 +1,109 @@
+{
+  "intact": {
+    "synthetic_session": "56f6495dfab6",
+    "supervisor_start": "2026-12-09 10:07:44,875 - INFO - started a runtime for 56f6495dfab6 (wake due 1796810862498, 0.6s overdue, took 1.7s)",
+    "reap": "reap isolated runtime sid=56f6495dfab6 pid=90 SIGTERM",
+    "wake_prompt": {
+      "id": "30b71a3b2e264724a364b31f55639bd5",
+      "one_shot": false,
+      "wake_ids": [
+        "w1"
+      ],
+      "text": "(alarm) Scheduled wake(s) delivered at this start, listed in due order, each with its own id and due time. None was missed: no runtime was running when they came due (or they are due shortly). Handle each one now.\n\n- w1 (due 10:07 AM UTC): came due while no runtime was running; delivered at this start.\n  Message: F4939 intact: unattended fixture wake. Acknowledge without tools."
+    },
+    "system_prefix": {
+      "id": "94de08c84d3a4bfda8aa98d8d302e2fa",
+      "team_brief_present": true,
+      "attachment_notice": null
+    },
+    "session_state": {
+      "id": "5cec90dcfe69415da479440c3f14198c",
+      "attachment_notice": null
+    },
+    "mock_reply": {
+      "id": "47313c63ec28492ca96ac44574ab1498",
+      "text": "Hello from the mock provider!"
+    },
+    "operator_view": null
+  },
+  "changed": {
+    "synthetic_session": "004a7ca75144",
+    "supervisor_start": "2026-12-09 10:07:57,298 - INFO - started a runtime for 004a7ca75144 (wake due 1796810874984, 0.6s overdue, took 1.7s)",
+    "reap": "reap isolated runtime sid=004a7ca75144 pid=184 SIGTERM",
+    "wake_prompt": {
+      "id": "9d335fb67d50428197d7218c6b8f904d",
+      "one_shot": false,
+      "wake_ids": [
+        "w1"
+      ],
+      "text": "(alarm) Scheduled wake(s) delivered at this start, listed in due order, each with its own id and due time. None was missed: no runtime was running when they came due (or they are due shortly). Handle each one now.\n\n- w1 (due 10:07 AM UTC): came due while no runtime was running; delivered at this start.\n  Message: F4939 changed: unattended fixture wake. Acknowledge without tools."
+    },
+    "system_prefix": {
+      "id": "0e89ed5ea9f7492eb4d1266896fbb372",
+      "team_brief_present": false,
+      "attachment_notice": "<attachment-notice>\nTeam release-proof-changed is not attached: its definition or recorded authority is not available on this device. Only the operator can re-attach it, by running /team release-proof-changed in this session's composer (on this device or from another device driving it); do not try to attach it yourself.\n</attachment-notice>"
+    },
+    "session_state": {
+      "id": "823dcb5965ca4a9fb26d5ad08dd6f1c5",
+      "attachment_notice": "<attachment-notice>\nTeam release-proof-changed is not attached: its definition or recorded authority is not available on this device. Only the operator can re-attach it, by running /team release-proof-changed in this session's composer (on this device or from another device driving it); do not try to attach it yourself.\n</attachment-notice>"
+    },
+    "mock_reply": {
+      "id": "995f7dbaedf14a6a9b278bc055eaad1e",
+      "text": "Hello from the mock provider!"
+    },
+    "operator_view": {
+      "text": "Team release-proof-changed changed and isn’t active here — review it, then run /team release-proof-changed to re-attach.",
+      "grid": [
+        84,
+        26
+      ],
+      "notice_region": [
+        2,
+        7,
+        80,
+        2
+      ],
+      "body_cells": 74
+    }
+  },
+  "unverified": {
+    "synthetic_session": "5ab259659c2f",
+    "supervisor_start": "2026-12-09 10:08:09,388 - INFO - started a runtime for 5ab259659c2f (wake due 1796810887069, 0.6s overdue, took 1.7s)",
+    "reap": "reap isolated runtime sid=5ab259659c2f pid=278 SIGTERM",
+    "wake_prompt": {
+      "id": "9b5a56260a0049f39d72aab816f0c971",
+      "one_shot": false,
+      "wake_ids": [
+        "w1"
+      ],
+      "text": "(alarm) Scheduled wake(s) delivered at this start, listed in due order, each with its own id and due time. None was missed: no runtime was running when they came due (or they are due shortly). Handle each one now.\n\n- w1 (due 10:08 AM UTC): came due while no runtime was running; delivered at this start.\n  Message: F4939 unverified: unattended fixture wake. Acknowledge without tools."
+    },
+    "system_prefix": {
+      "id": "33d5bd5c54d642ae9e27a5917168c190",
+      "team_brief_present": false,
+      "attachment_notice": "<attachment-notice>\nTeam release-proof-unverified is not attached: its definition or recorded authority is not available on this device. Only the operator can re-attach it, by running /team release-proof-unverified in this session's composer (on this device or from another device driving it); do not try to attach it yourself.\n</attachment-notice>"
+    },
+    "session_state": {
+      "id": "ba22e8816a9a4823b8608a5650603890",
+      "attachment_notice": "<attachment-notice>\nTeam release-proof-unverified is not attached: its definition or recorded authority is not available on this device. Only the operator can re-attach it, by running /team release-proof-unverified in this session's composer (on this device or from another device driving it); do not try to attach it yourself.\n</attachment-notice>"
+    },
+    "mock_reply": {
+      "id": "08525eee575b445f913b0f4cc9e62426",
+      "text": "Hello from the mock provider!"
+    },
+    "operator_view": {
+      "text": "This session’s team isn’t active here because its attachment couldn’t be verified. Only the operator can re-attach it with /team.",
+      "grid": [
+        84,
+        26
+      ],
+      "notice_region": [
+        2,
+        7,
+        80,
+        2
+      ],
+      "body_cells": 74
+    }
+  }
+}
