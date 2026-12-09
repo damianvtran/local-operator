@@ -716,6 +716,10 @@ def test_an_abort_after_the_scope_started_returns_the_aborted_error(
     assert fake.stops == [unit] and fake.resets == []  # type: ignore[attr-defined]
     time.sleep(0.2)
     assert not marker.exists()
+    # N-a: the command began INSIDE the scope, so the row says so, and how it ended.
+    (row,) = _releases()
+    assert row["contained"] == "scope" and row["unit"] == unit, row
+    assert row["scope_result"] == heavy_scope.SCOPE_ABORTED and "uncontained_reason" not in row
 
 
 def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
@@ -826,8 +830,8 @@ def test_real_scope_lifted_by_the_command_is_not_recorded_as_contained(env: Path
         'systemctl --user set-property --runtime "$u" MemoryMax=infinity || exit 3; '
         "echo lifted; sleep 2"
     )
-    # The sleep keeps the scope alive across the watch's idle re-read: memory.max
-    # sends no event, and the read at the emptying races systemd's rmdir.
+    # The sleep keeps the shell alive past the lift; lift-then-exit at once is
+    # its own repeated cell below (S-2a), now seen through the inotify watch.
     result = _run({"command": lift + HEAVY_TAIL, "memory_mb": 256})
     assert "lifted" in _text(result), _text(result)
     details = result.details or {}
@@ -875,3 +879,192 @@ def test_real_scope_aborted_in_its_start_window_leaves_no_unit(
     (unit,) = units
     state = _unit_state(unit)
     assert "ActiveState=active" not in state and "LoadState=loaded" not in state, state
+    # N-a: the S line had arrived, so the command was killed inside its scope.
+    (row,) = _releases()
+    assert row["contained"] == "scope" and row["scope_result"] == heavy_scope.SCOPE_ABORTED, row
+
+
+@_needs_real_scope
+def test_real_scope_aborted_before_its_start_report_leaves_no_unit(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-b, the M2 window itself: systemd has registered the call's scope but
+    ``systemd-run`` has not exec'd the trampoline (no S line) when the abort kills
+    it. The window is held open on purpose: the scope's start job is ordered
+    after a blocker service that takes 30 s to start. Without the call's own
+    ``stop``, that unit stays loaded (and ends failed, never unloaded)."""
+    import subprocess
+
+    from local_operator.harness.types import AbortSignal
+    from local_operator.tools.builtin import FAULT_ABORTED, FAULT_KEY
+
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: _SCOPE)
+    blocker = f"lop-test-blocker-{os.getpid()}-{time.monotonic_ns()}.service"
+    subprocess.run(
+        [str(heavy_scope.system_binary("systemd-run")), "--user", "--no-block", "--quiet"]
+        + [f"--unit={blocker}", "-p", "Type=oneshot", "--", "sleep", "30"],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=10,
+    )
+    signal = AbortSignal()
+    real_argv, real_report = heavy_scope.scope_argv, heavy_scope.read_report
+    units: list[str] = []
+    before_abort: list[str] = []
+
+    def held_start(unit: str, *a: Any, **kw: Any) -> list[str]:
+        units.append(unit)
+        argv = real_argv(unit, *a, **kw)
+        at = argv.index("--")
+        return argv[:at] + ["-p", f"After={blocker}"] + argv[at:]
+
+    def abort_once_registered(fd: int, timeout: float | None = None, **kw: Any) -> Any:
+        deadline = time.monotonic() + 10
+        while "LoadState=loaded" not in _unit_state(units[0]):
+            assert time.monotonic() < deadline, "the scope was never registered"
+            time.sleep(0.02)
+        before_abort.append(_unit_state(units[0]))
+        signal.abort("operator")
+        return real_report(fd, timeout, **kw)  # EOF once the attempt is killed
+
+    monkeypatch.setattr(heavy_scope, "scope_argv", held_start)
+    monkeypatch.setattr(heavy_scope, "read_report", abort_once_registered)
+
+    async def call() -> Any:
+        from local_operator.tools import builtin
+
+        return await builtin.execute_bash(
+            "t", {"command": "sleep 30" + HEAVY_TAIL, "memory_mb": 256}, signal, None, None
+        )
+
+    try:
+        started = time.monotonic()
+        result = asyncio.run(call())
+        assert time.monotonic() - started < 10  # never waited out the blocker
+        assert result.is_error and (result.details or {}).get(FAULT_KEY) == FAULT_ABORTED
+        (unit,) = units
+        # The window was hit: registered, start job still waiting, no S line.
+        assert "ActiveState=active" not in before_abort[0], before_abort
+        state = _unit_state(unit)
+        assert "ActiveState=active" not in state and "LoadState=loaded" not in state, state
+        (row,) = _releases()
+        # The command never began: nothing ran inside the scope.
+        assert row["contained"] == "uncontained"
+        assert row["uncontained_reason"] == "aborted-during-start"
+    finally:
+        heavy_scope.stop_own_unit(blocker)
+
+
+# -- escapes the watch observes are never recorded as contained (S-2a) -------------------
+#
+# Each measured escape, repeated: the first round's misses were races (5/5, 7/14,
+# 1/1 "contained"), so one pass proves little. Every call must end uncontained,
+# in the result's details AND on its release row.
+
+_ESCAPE_REPEATS = 10
+_BUS = 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" '
+_OWN_UNIT = 'u=$(basename "$(cut -d: -f3 /proc/self/cgroup)"); '
+_OWN_CGROUP = "cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); "
+
+
+def _repeat_escape(command: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """``(text, contained, reason, row contained, row reason)`` for each repeat."""
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: _SCOPE)
+    seen = []
+    for _ in range(_ESCAPE_REPEATS):
+        result = _run({"command": command + HEAVY_TAIL, "memory_mb": 256})
+        details = result.details or {}
+        row = _releases()[-1]
+        seen.append(
+            (
+                _text(result).strip(),
+                details.get("heavy_scope_contained"),
+                details.get("heavy_scope_uncontained_reason"),
+                row.get("contained"),
+                row.get("uncontained_reason"),
+            )
+        )
+    return seen
+
+
+def _all_uncontained(seen: list[tuple[Any, ...]], reason: str, text: str) -> None:
+    # ``text`` proves the escape itself ran (a failed lift exits 3 before it).
+    wrong = [s for s in seen if text not in s[0] or s[1:] != ("uncontained", reason) * 2]
+    assert not wrong, f"{len(wrong)}/{len(seen)} not recorded as {reason}: {wrong}"
+
+
+@_needs_real_scope
+def test_real_scope_lift_then_exit_at_once_is_never_contained(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (i): set-property MemoryMax=infinity, then exit within milliseconds."""
+    lift = _OWN_UNIT + _BUS + 'systemctl --user set-property --runtime "$u" MemoryMax=infinity'
+    seen = _repeat_escape(lift + " || exit 3; echo lifted", monkeypatch)
+    _all_uncontained(seen, heavy_scope.CEILING_LIFTED, "lifted")
+
+
+@_needs_real_scope
+def test_real_scope_lifted_by_a_direct_memory_max_write_is_never_contained(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (iv): memory.max is the user's own file; ``echo max >`` lifts it directly."""
+    write = _OWN_CGROUP + 'echo max > "$cg/memory.max" || exit 3; echo lifted'
+    _all_uncontained(_repeat_escape(write, monkeypatch), heavy_scope.CEILING_LIFTED, "lifted")
+
+
+@_needs_real_scope
+def test_real_scope_lift_then_restore_still_says_lifted(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (i): a lift put back before the exit was still a lift (sticky)."""
+    lift = (
+        _OWN_UNIT
+        + _OWN_CGROUP
+        + 'orig=$(cat "$cg/memory.max"); '
+        + _BUS
+        + 'systemctl --user set-property --runtime "$u" MemoryMax=infinity || exit 3; '
+        + _BUS
+        + 'systemctl --user set-property --runtime "$u" MemoryMax="$orig" || exit 4; '
+        + '[ "$(cat "$cg/memory.max")" = "$orig" ] && echo restored'
+    )
+    _all_uncontained(_repeat_escape(lift, monkeypatch), heavy_scope.CEILING_LIFTED, "restored")
+
+
+@_needs_real_scope
+def test_real_scope_shell_that_execs_into_its_own_scope_is_never_contained(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (ii): ``exec systemd-run --user --scope`` moves the shell's pid out."""
+    leave = _BUS + "exec systemd-run --user --scope --quiet -- sh -c 'echo moved; sleep 0.3'"
+    _all_uncontained(_repeat_escape(leave, monkeypatch), heavy_scope.LEFT_SCOPE, "moved")
+
+
+@_needs_real_scope
+def test_real_scope_shell_that_writes_itself_into_a_sibling_is_never_contained(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (ii): ``echo $$ > <sibling>/cgroup.procs``; the sibling is this test's own scope."""
+    import subprocess
+
+    unit = f"lop-test-sibling-{os.getpid()}-{time.monotonic_ns()}.scope"
+    holder = subprocess.Popen(
+        [str(heavy_scope.system_binary("systemd-run")), "--user", "--scope", "--quiet"]
+        + [f"--unit={unit}", "--", "sleep", "120"],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        cgroup = ""
+        while not cgroup.startswith("/"):
+            assert time.monotonic() < deadline, "the sibling scope never started"
+            _, out = heavy_scope._run_quiet(
+                ["systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value"]
+            )
+            cgroup = out.strip()
+            time.sleep(0.05)
+        move = f'echo $$ > "/sys/fs/cgroup{cgroup}/cgroup.procs" || exit 3; echo moved; sleep 0.3'
+        _all_uncontained(_repeat_escape(move, monkeypatch), heavy_scope.LEFT_SCOPE, "moved")
+    finally:
+        heavy_scope.stop_own_unit(unit)
+        holder.wait(timeout=10)

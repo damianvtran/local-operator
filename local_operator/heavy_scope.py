@@ -31,10 +31,13 @@ CEILING, NOT BOUNDARY
 The scope is a ceiling against ACCIDENTAL memory spikes, never a boundary
 against a payload that sets out to escape it: the payload runs as the user
 that owns the scope, and ``systemctl --user set-property --runtime <unit>
-MemoryMax=infinity``, a nested ``systemd-run --user --scope``, or writing its
-pid into a sibling cgroup's ``cgroup.procs`` each lifts or leaves it (all
-measured). Its MemoryMax is :func:`scope_ceiling` of the stated budget: x1.25,
-at least +512 MiB, and never above half of physical RAM (that cap wins).
+MemoryMax=infinity``, a direct ``echo max > memory.max`` (the scope's
+``memory.max`` is owned by the user), a nested ``systemd-run --user --scope``,
+or writing its pid into a sibling cgroup's ``cgroup.procs`` each lifts or
+leaves it (all measured). What the bash tool's watch can and cannot observe of
+that is listed at :class:`BashScopeWatch`. Its MemoryMax is
+:func:`scope_ceiling` of the stated budget: x1.25, at least +512 MiB, and never
+above half of physical RAM (that cap wins).
 
 Without a scope (macOS, CI runners and containers with no user bus,
 ``systemd-run`` missing or failing to start, ``LOCAL_OPERATOR_HEAVY_SCOPE=off``)
@@ -78,6 +81,7 @@ import re
 import select
 import selectors
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -462,10 +466,23 @@ def _own_cgroup(path: Path = Path("/proc/self/cgroup")) -> str:
 
 
 def _run_quiet(argv: Sequence[str], timeout: float = _SYSTEMCTL_TIMEOUT_S) -> tuple[int, str]:
-    """``(returncode, stdout)``; ``(-1, "")`` when it cannot run or overruns."""
+    """``(returncode, stdout)``; ``(-1, "")`` when it cannot run or overruns.
+
+    A bare program name (every ``systemctl`` call, the probe's ``systemd-run``)
+    is resolved with :func:`system_binary`, NEVER ``PATH`` (PR #5026 S-5a): a
+    ``systemctl`` earlier on the PATH the runtime inherited must not be the one
+    that answers for, stops or unloads a unit. Not found there: ``(-1, "")``,
+    exactly like a call that failed, which every caller already handles.
+    """
+    command = list(argv)
+    if command and os.sep not in command[0]:
+        found = system_binary(command[0])
+        if found is None:
+            return -1, ""
+        command[0] = found
     try:
         done = subprocess.run(
-            list(argv),
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -493,8 +510,6 @@ def probe(*, refresh: bool = False) -> Probe:
 
 
 def _probe() -> Probe:
-    import shutil
-
     if not sys.platform.startswith("linux"):
         return Probe(False, f"platform-{sys.platform}")
     if not (_CGROUP_ROOT / "cgroup.controllers").exists():
@@ -502,9 +517,11 @@ def _probe() -> Probe:
     own = _own_cgroup()
     if any(p.startswith(UNIT_PREFIX) and p.endswith(".scope") for p in own.split("/")):
         return Probe(False, "nested-in-heavy-scope", nested=True)
-    if shutil.which("systemd-run") is None:
+    # System directories only, never PATH (S-5a): the same lookup _run_quiet
+    # uses, so "found" here means the binary every later call will run.
+    if system_binary("systemd-run") is None:
         return Probe(False, "no-systemd-run")
-    if shutil.which("systemctl") is None:
+    if system_binary("systemctl") is None:
         return Probe(False, "no-systemctl")
     code, state = _run_quiet(["systemctl", "--user", "is-system-running"], timeout=2.0)
     if state.strip() not in ("running", "degraded"):
@@ -956,10 +973,13 @@ def _parse_report(data: bytes) -> tuple[str | None, int | None]:
 # escape it: the command runs as the same user that owns the scope, and each of
 # these lifts or leaves it (measured on systemd 252):
 # ``systemctl --user set-property --runtime <unit> MemoryMax=infinity``, a
-# nested ``systemd-run --user --scope``, or writing its pid into a sibling
-# cgroup's ``cgroup.procs``. The watch records what it can OBSERVE of that
-# (the effective ``memory.max`` at exit, the shell leaving the cgroup) and the
-# row then says ``uncontained``; it does not chase escapes.
+# direct ``echo max > memory.max``, a nested ``systemd-run --user --scope``
+# (or ``exec`` of one), or writing its pid into a sibling cgroup's
+# ``cgroup.procs``. The watch records what it can OBSERVE of that (any
+# ``memory.max`` value other than the one asked for, seen at any point; the
+# shell alive outside the cgroup) and the row then says ``uncontained``; it
+# does not chase escapes. What it does NOT observe is listed at
+# :class:`BashScopeWatch`, and is never called an escape it saw.
 
 #: ``scope_result`` when the shell exited but its scope still holds processes
 #: (a ``cmd &`` leftover). They stay capped in the scope; the call's
@@ -971,6 +991,11 @@ SCOPE_POPULATED = "populated"
 #: timeout a scope carries is RuntimeMaxSec (the 7-day backstop), so the row
 #: names the backstop rather than a generic ``timeout``.
 SCOPE_RUNTIME_MAX = "runtime-max"
+
+#: ``scope_result`` when the call was aborted during the start AFTER the
+#: command had begun inside its scope (it was killed with the attempt and the
+#: unit stopped): the call ran contained, and ended aborted (PR #5026 N-a).
+SCOPE_ABORTED = "aborted"
 
 #: systemd's Result for a kernel OOM kill inside the unit, and what
 #: ``scope_result`` says whenever ``memory.events`` counted one.
@@ -995,8 +1020,9 @@ SCOPE_START_TIMEOUT = "scope-start-timeout"
 #: Recorded when the host's RAM is unmeasurable: no half-RAM cap can be set,
 #: and the rule is that a scope is never above it, so none is made.
 HOST_MEMORY_UNKNOWN = "host-memory-unknown"
-#: The scope ran, but at its end the ceiling was not the one asked for
-#: (``memory.max`` changed), or the shell had moved to another cgroup.
+#: The scope ran, but its ceiling was seen at some point to be other than the
+#: one asked for (``memory.max`` changed, even if restored later), or the shell
+#: was seen alive outside the scope's cgroup.
 CEILING_LIFTED = "ceiling-lifted"
 LEFT_SCOPE = "left-scope"
 
@@ -1200,9 +1226,12 @@ class Verdict:
     peak_source: str = PEAK_NONE
     #: ``memory.max`` as last read while the cgroup existed (``max`` or bytes).
     memory_max_at_exit: str | None = None
-    #: That value is not the limit the scope was started with.
+    #: ``memory.max`` was seen, at ANY read while the scope was watched, to be
+    #: other than the limit asked for (sticky: a lift restored later still
+    #: counts), or it changed and could no longer be read to prove otherwise.
     ceiling_lifted: bool = False
-    #: The shell was seen in another cgroup while it was still alive.
+    #: The shell was seen alive (not exiting) in another cgroup, or alive while
+    #: its scope was already empty or gone.
     left_scope: bool = False
 
     @property
@@ -1233,6 +1262,40 @@ _WATCH_IDLE_S = 1.0
 _QUICK_WAIT_S = RESULT_SETTLE_S + 2.0
 
 
+#: ``<linux/inotify.h>``: the one event the ``memory.max`` watch asks for.
+_IN_MODIFY = 0x00000002
+_INOTIFY_EVENT = struct.Struct("iIII")  # wd, mask, cookie, len (+ len name bytes)
+
+#: ``PF_EXITING`` in ``/proc/<pid>/stat`` field 9: set at the top of
+#: ``do_exit``, BEFORE the task leaves its cgroup, and stays set until it is a
+#: zombie. A task with it is exiting, never "alive outside the scope".
+_PF_EXITING = 0x00000004
+
+
+def _inotify_modify(path: Path) -> int | None:
+    """A non-blocking inotify descriptor watching ``path`` for ``IN_MODIFY``, or None.
+
+    ``memory.max`` sends no EPOLLPRI, so a lift followed within the 1 s idle
+    re-read by an exit or a restore was never seen (S-2a). inotify fires for
+    systemd's ``set-property`` write and for a direct write alike (measured on
+    systemd 252, kernel 6.18). Python has no inotify binding, hence libc.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # IN_NONBLOCK / IN_CLOEXEC are O_NONBLOCK / O_CLOEXEC by definition.
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        if libc.inotify_add_watch(fd, os.fsencode(path), _IN_MODIFY) < 0:
+            os.close(fd)
+            return None
+    except (OSError, AttributeError):  # not Linux, or no libc symbol
+        return None
+    return int(fd)
+
+
 def _cgroup_path(cgroup: str | Path) -> Path:
     path = Path(cgroup)
     if not str(cgroup).startswith(str(_CGROUP_ROOT)):
@@ -1260,6 +1323,21 @@ class BashScopeWatch:
     watching until the scope empties, bounded by ``bound_s`` (RuntimeMaxSec plus
     :data:`HOLD_GRACE_S`; systemd ends the scope by then), so a leftover later
     OOM-killed does not leave a failed unit loaded forever (m1).
+
+    ESCAPES IT OBSERVES (PR #5026 S-2a): an inotify ``IN_MODIFY`` watch on
+    ``memory.max`` sits in the same epoll, so a lift by ``set-property`` or a
+    direct write wakes the thread at once and is recorded even when the shell
+    restores it or exits a moment later (``ceiling_lifted`` is sticky); and the
+    shell is checked BEFORE an empty or vanished cgroup is taken as the end, so a
+    shell that moved out (``exec systemd-run --scope``, a ``cgroup.procs``
+    write) and is still running is ``left_scope``.
+
+    WHAT IT DOES NOT OBSERVE, so the row may still say ``scope`` after it: a
+    CHILD process that leaves the scope (only the shell is followed; the
+    child is then outside the ceiling, the shell's call is not); a shell that
+    moves out and exits before the thread reads it (its pid is then gone); and
+    a lift undone within microseconds of the write, before the woken thread
+    reads ``memory.max`` (two back-to-back direct writes).
     """
 
     def __init__(
@@ -1281,6 +1359,8 @@ class BashScopeWatch:
         self.oom_kills: int | None = None
         self.memory_max: str | None = None
         self.left_scope = False
+        #: Sticky: a ``memory.max`` other than the limit was read at least once.
+        self.ceiling_lifted = False
         self._started = time.monotonic()
         self._deadline = self._started + runtime_max_s + HOLD_GRACE_S
         self._max_fd: int | None = None
@@ -1297,11 +1377,24 @@ class BashScopeWatch:
         #: write to a closed (and possibly reused) descriptor must never happen.
         self._wake_lock = threading.Lock()
         self._wake_open = True
+        # The memory.max watch is drained by _look even without an epoll (a
+        # plain directory in tests): a change it saw then still counts.
+        self._inotify = (
+            _inotify_modify(self.tracker.cgroup_dir / "memory.max")
+            if self._max_fd is not None
+            else None
+        )
         if self.tracker._epoll is not None:
-            try:
-                self.tracker._epoll.register(self._wake_r, select.EPOLLIN)
-            except OSError:
-                pass
+            for fd in (self._wake_r, self._inotify):
+                if fd is None:
+                    continue
+                try:
+                    self.tracker._epoll.register(fd, select.EPOLLIN)
+                except OSError:
+                    pass
+        # Re-read once AFTER the watch is armed: a lift between the scope's
+        # start and here sent its event to nobody (S-2a).
+        self._read_max()
         self._exited = threading.Event()
         self._quick: Verdict | None = None
         self._quick_ready = threading.Event()
@@ -1337,32 +1430,36 @@ class BashScopeWatch:
     def _run(self) -> None:
         state = "unknown"
         try:
-            while True:
-                state = self._look()
-                if state != "populated":
-                    break
-                if self._exited.is_set() and not self._quick_ready.is_set():
-                    self._publish_quick(self._populated_verdict())
-                if time.monotonic() >= self._deadline:
-                    break
-                if not self.tracker.wait(_WATCH_IDLE_S):
-                    # No epoll (a plain directory in tests): poll. Before the
-                    # exit the nudge ends the wait early; after it, sleep (an
-                    # already-set Event would return at once and spin).
-                    if self._exited.is_set():
-                        time.sleep(POLL_S)
-                    else:
-                        self._exited.wait(POLL_S)
-                self._drain_wake()
-            final = self._end(state)
-        except Exception:  # noqa: BLE001 - a watch must never take the runtime down
-            final = Verdict("unknown")
+            try:
+                while True:
+                    state = self._look()
+                    if state != "populated":
+                        break
+                    if self._exited.is_set() and not self._quick_ready.is_set():
+                        self._publish_quick(self._populated_verdict())
+                    if time.monotonic() >= self._deadline:
+                        break
+                    if not self.tracker.wait(_WATCH_IDLE_S):
+                        # No epoll (a plain directory in tests): poll. Before the
+                        # exit the nudge ends the wait early; after it, sleep (an
+                        # already-set Event would return at once and spin).
+                        if self._exited.is_set():
+                            time.sleep(POLL_S)
+                        else:
+                            self._exited.wait(POLL_S)
+                    self._drain_wake()
+                final = self._end(state)
+            except Exception:  # noqa: BLE001 - a watch must never take the runtime down
+                final = Verdict("unknown")
+            # Both verdicts BEFORE the close: closing the inotify descriptor
+            # waits out an fsnotify SRCU grace period (measured 40-55 ms on a
+            # third of calls), which the tool result must never wait for.
+            if not self._quick_ready.is_set():
+                self._publish_quick(final)
+            self._final = final
+            self._final_ready.set()
         finally:
             self._close()
-        if not self._quick_ready.is_set():
-            self._publish_quick(final)
-        self._final = final
-        self._final_ready.set()
 
     def _publish_quick(self, verdict: Verdict) -> None:
         self._quick = verdict
@@ -1376,70 +1473,113 @@ class BashScopeWatch:
             pass
 
     def _look(self) -> str:
-        """``populated``, ``empty`` (final figures read) or ``gone``."""
-        populated = _counter(self.tracker._read("cgroup.events"), "populated")
-        if populated is None:
-            return "gone"
-        if not self._exited.is_set():
-            self._check_shell()
-        self._read_max()
-        if populated:
-            self.tracker.sample()
-            return "populated"
-        # Empty: memory.events first (sample() keeps it only when memory.peak
-        # exists, i.e. kernel >= 5.19), then the final peak.
-        oom = _counter(self.tracker._read("memory.events"), "oom_kill")
-        self.oom_kills = oom if oom is not None else self.oom_kills
-        self.tracker.sample()
-        if self.tracker.oom_kills is not None:
-            self.oom_kills = self.tracker.oom_kills
-        return "empty"
+        """``populated``, ``empty`` (final figures read) or ``gone``.
 
-    def _check_shell(self) -> None:
-        """Whether the (still-running) shell now sits in another cgroup.
+        Order matters (S-2a, mA). ``memory.max`` is read first, while the
+        cgroup may still exist. The end state comes next: figures the epoll
+        wake already read through :meth:`_ScopeTracker.sample` ARE the end
+        (re-reading ``cgroup.events`` by path then found it removed and cost a
+        ``systemctl show`` while the result waited). Only THEN is the shell
+        checked, and before any return: a scope seen empty or gone while the
+        shell is still alive means the shell left it (checked after, never
+        before, the emptiness, so a shell exiting in between is not flagged).
+        """
+        modified = self._drain_inotify()
+        if not self._read_max() and modified and self.limit_bytes is not None:
+            # It changed and can no longer be read: never call it contained.
+            self.ceiling_lifted = True
+        if self.tracker.final_peak is not None:
+            self.oom_kills = self.tracker.oom_kills
+            state = "empty"
+        else:
+            populated = _counter(self.tracker._read("cgroup.events"), "populated")
+            if populated:
+                state = "populated"
+                self.tracker.sample()
+            elif populated is None:
+                state = "gone"
+            else:
+                state = "empty"
+                # memory.events first (sample() keeps it only when memory.peak
+                # exists, i.e. kernel >= 5.19), then the final peak.
+                oom = _counter(self.tracker._read("memory.events"), "oom_kill")
+                self.oom_kills = oom if oom is not None else self.oom_kills
+                self.tracker.sample()
+                if self.tracker.oom_kills is not None:
+                    self.oom_kills = self.tracker.oom_kills
+        if not self._exited.is_set() and self._check_shell() and state != "populated":
+            self.left_scope = True
+        return state
+
+    def _check_shell(self) -> bool:
+        """Whether the shell is still running (not exiting); flags it if in another cgroup.
 
         Only before the caller says the shell exited (after the reap its pid
-        can be reused) and only for a LIVE process: an exited, not yet reaped
-        shell no longer reads the scope's path (measured: the lifted-ceiling
-        cell flagged its own zombie), so a zombie is never "left".
+        can be reused) and only for a LIVE process: an exiting or exited, not
+        yet reaped shell no longer reads the scope's path (measured: the
+        lifted-ceiling cell flagged its own zombie), so it is never "left".
         """
         if self.pid is None:
-            return
+            return False
         proc = Path(f"/proc/{int(self.pid)}")
         try:
             stat = (proc / "stat").read_text()
         except OSError:
-            return
-        # ``pid (comm) S …``: the state follows the LAST ``)`` (comm may hold one).
-        state = stat.rpartition(")")[2].split()[:1]
-        if not state or state[0] in ("Z", "X", "x"):
-            return
+            return False
+        # ``pid (comm) S ppid pgrp session tty tpgid flags …``: the fields
+        # follow the LAST ``)`` (comm may hold one).
+        fields = stat.rpartition(")")[2].split()
+        if len(fields) < 7 or fields[0] in ("Z", "X", "x"):
+            return False
+        if not fields[6].isdigit() or int(fields[6]) & _PF_EXITING:
+            return False
         # Read here, not through ``_own_cgroup`` (the probe's seam, which tests
         # strip of ``lop-heavy-*`` parts to hide an outer scope).
         try:
             lines = (proc / "cgroup").read_text().splitlines()
         except OSError:
-            return
+            return False
         own = next((line[3:] for line in lines if line.startswith("0::")), "")
         if own and own != self.cgroup_rel and not own.endswith(" (deleted)"):
             self.left_scope = True
+        return True
 
-    def _read_max(self) -> None:
+    def _drain_inotify(self) -> bool:
+        """Empty the ``memory.max`` watch; whether it reported a write."""
+        modified = False
+        while self._inotify is not None:
+            try:
+                data = os.read(self._inotify, 4096)
+            except OSError:  # EAGAIN: drained
+                break
+            if not data:
+                break
+            offset = 0
+            while offset + _INOTIFY_EVENT.size <= len(data):
+                _wd, mask, _cookie, length = _INOTIFY_EVENT.unpack_from(data, offset)
+                modified = modified or bool(mask & _IN_MODIFY)
+                offset += _INOTIFY_EVENT.size + length
+        return modified
+
+    def _read_max(self) -> bool:
+        """Read ``memory.max`` (sticky ``ceiling_lifted``); False when it is unreadable."""
         if self._max_fd is None:
-            return
+            return False
         try:
             raw = os.pread(self._max_fd, 64, 0).decode(errors="replace").strip()
         except OSError:
             os.close(self._max_fd)
             self._max_fd = None
-            return
-        if raw:
-            self.memory_max = raw
+            return False
+        if not raw:
+            return False
+        self.memory_max = raw
+        if self.limit_bytes is not None and raw != str(self.limit_bytes):
+            self.ceiling_lifted = True
+        return True
 
     def _lifted(self) -> bool:
-        if self.memory_max is None or self.limit_bytes is None:
-            return False
-        return self.memory_max != str(self.limit_bytes)
+        return self.ceiling_lifted
 
     def _populated_verdict(self) -> Verdict:
         oom = _counter(self.tracker._read("memory.events"), "oom_kill")
@@ -1485,9 +1625,10 @@ class BashScopeWatch:
 
     def _close(self) -> None:
         self.tracker._close()
-        if self._max_fd is not None:
-            os.close(self._max_fd)
-            self._max_fd = None
+        for fd in (self._max_fd, self._inotify):
+            if fd is not None:
+                os.close(fd)
+        self._max_fd = self._inotify = None
         with self._wake_lock:
             if self._wake_open:
                 self._wake_open = False

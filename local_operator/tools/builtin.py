@@ -3162,11 +3162,15 @@ class _BashScope:
     ``contained`` is ``scope`` (a ``lop-heavy-*`` systemd scope with
     MemoryMax), ``outer-scope`` (this runtime already runs in one), or
     ``uncontained`` with ``uncontained_reason``. A scope that was observably
-    lifted or left by the end (``memory.max`` changed, the shell moved to
-    another cgroup) is reported ``uncontained`` too, with that reason: the
-    scope is a ceiling against accidents, not a boundary (see
-    :mod:`local_operator.heavy_scope`). The verdict comes from the call's
-    :class:`heavy_scope.BashScopeWatch`, opened when the scope reported.
+    lifted or left (``memory.max`` seen other than the limit at any point, by
+    ``set-property`` or a direct write to the user-owned file; the shell seen
+    alive outside the cgroup) is reported ``uncontained`` too, with that
+    reason: the scope is a ceiling against accidents, not a boundary (see
+    :mod:`local_operator.heavy_scope`). NOT observed, so still ``scope``: a
+    child process that leaves (only the shell is followed), a shell that moves
+    out and exits before the watch reads it, and a lift undone within
+    microseconds (:class:`heavy_scope.BashScopeWatch` lists them). The verdict
+    comes from the call's watch, opened when the scope reported.
     ``notes`` are the one-line disclosures this call adds to its result.
     """
 
@@ -3189,7 +3193,15 @@ class _BashScope:
         self.runtime_max_s = runtime_max_s
         self.uncontained_reason = uncontained_reason
         self.notes: list[str] = []
+        #: The scope's end when no watch ever ran (:meth:`aborted_in`).
+        self.start_result: str | None = None
         self._quick: asyncio.Future[heavy_scope.Verdict] | None = None
+
+    def aborted_in(self, unit: str) -> "_BashScope":
+        """Aborted during the start, after the command began inside ``unit`` (N-a)."""
+        self.contained, self.unit, self.uncontained_reason = "scope", unit, None
+        self.start_result = heavy_scope.SCOPE_ABORTED
+        return self
 
     def scoped(self, unit: str, watch: heavy_scope.BashScopeWatch) -> "_BashScope":
         """This plan, now running in ``unit`` under ``watch``."""
@@ -3252,6 +3264,8 @@ class _BashScope:
             row["memory_peak_bytes"] = None if sampled else found.memory_peak_bytes
             row["memory_max_at_exit"] = found.memory_max_at_exit
             row["ceiling_lifted"] = True if found.ceiling_lifted else None
+        else:
+            row["scope_result"] = self.start_result
         return row
 
     def details(self, found: heavy_scope.Verdict | None = None) -> dict[str, Any]:
@@ -3264,7 +3278,7 @@ class _BashScope:
             "heavy_scope_uncontained_reason": reason,
             "heavy_scope_memory_budget_mb": self.budget_mb if scoped else None,
             "heavy_scope_memory_max_mb": self.memory_max_mb if scoped else None,
-            "heavy_scope_result": found.scope_result if found is not None else None,
+            "heavy_scope_result": found.scope_result if found is not None else self.start_result,
             "heavy_scope_memory_max_at_exit": found.memory_max_at_exit if found else None,
             "heavy_scope_ceiling_lifted": True if found and found.ceiling_lifted else None,
         }
@@ -5900,7 +5914,14 @@ async def execute_bash(
             # killed with its attempt.
             await _reap_attempt()
             await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
-            plan.fell_back("aborted-during-start")
+            started_inside = started.cgroup is not None and started.errno is None
+            if started_inside and str(started.cgroup).endswith("/" + unit):
+                # The S line arrived (and the exec did not fail): the command
+                # began INSIDE its scope and was killed there, so the row says
+                # ``scope`` with an ``aborted`` result, not uncontained (N-a).
+                plan.aborted_in(unit)
+            else:
+                plan.fell_back("aborted-during-start")
             why = (signal.reason if signal is not None else None) or "aborted"
             return None, plan, f"aborted ({why}): {params.command}"
         if started.started_late:

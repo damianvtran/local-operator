@@ -154,58 +154,78 @@ def test_an_unreadable_file_is_refused_and_never_renamed(tmp_path: Path) -> None
 # -- bash.heavy_jobs.scope: the agent may turn it on, never off (PR #5026 S-3) --
 
 
-@pytest.mark.parametrize("off", [False, "false", "off", "0", 0])
-def test_the_agent_seam_refuses_turning_the_heavy_scope_off(tmp_path: Path, off: Any) -> None:
+#: Every spelling the registry stores as off: the typed value, its numeric
+#: forms, and each text form ``settings_io.coerce`` accepts, in any case and
+#: with surrounding blanks.
+_OFF_SPELLINGS = [False, 0, 0.0, "false", "False", "FALSE", "off", "OFF", "no", "No", "0", " off "]
+
+#: The keys the agent may switch on but never off (PR #5026 S-3, S-3a):
+#: ``bash.memory.enabled`` off removes the heavy-call scope too.
+_ON_ONLY_KEYS = ["bash.heavy_jobs.scope", "bash.memory.enabled"]
+
+
+@pytest.mark.parametrize("key", _ON_ONLY_KEYS)
+@pytest.mark.parametrize("off", _OFF_SPELLINGS)
+def test_the_agent_seam_refuses_turning_the_heavy_scope_off(
+    tmp_path: Path, key: str, off: Any
+) -> None:
     """Turning the kernel memory ceiling off is the operator's call, never the model's."""
     manager = ConfigManager(tmp_path)
     with pytest.raises(ValueError) as refusal:
-        settings_control.apply(manager, _row("bash.heavy_jobs.scope"), off)
+        settings_control.apply(manager, _row(key), off)
     assert "operator setting" in str(refusal.value)
-    assert "lop config edit bash.heavy_jobs.scope false" in str(refusal.value)
+    assert f"lop config edit {key} false" in str(refusal.value)
     assert not (tmp_path / "config.yml").exists()
 
 
+@pytest.mark.parametrize("key", _ON_ONLY_KEYS)
+def test_the_agent_seam_still_turns_the_heavy_scope_on(tmp_path: Path, key: str) -> None:
+    settings_control.apply(ConfigManager(tmp_path), _row(key), True)
+    path = tuple(_row(key).path)
+    assert ConfigManager(tmp_path).get_nested_value(path, None) is True
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", _ON_ONLY_KEYS)
 async def test_the_setting_tool_refuses_off_and_allows_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     from local_operator.tools import builtin
 
     monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
-    refused = await builtin.execute_setting(
-        "t", {"op": "set", "key": "bash.heavy_jobs.scope", "value": False}
-    )
+    refused = await builtin.execute_setting("t", {"op": "set", "key": key, "value": False})
     assert refused.is_error
     assert "operator setting" in getattr(refused.content[0], "text", "")
     assert not (tmp_path / "config.yml").exists()
-    allowed = await builtin.execute_setting(
-        "t", {"op": "set", "key": "bash.heavy_jobs.scope", "value": True}
-    )
+    allowed = await builtin.execute_setting("t", {"op": "set", "key": key, "value": True})
     assert not allowed.is_error
-    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is True
+    assert ConfigManager(tmp_path).get_nested_value(tuple(_row(key).path), None) is True
 
 
+@pytest.mark.parametrize("key", _ON_ONLY_KEYS)
 def test_operator_surfaces_still_turn_the_heavy_scope_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     """/settings (the registry funnel) and ``lop config edit`` are unchanged."""
     import argparse
 
     from local_operator import cli
 
+    path = tuple(_row(key).path)
     manager = ConfigManager(tmp_path)
-    settings_io.write_setting(manager, _row("bash.heavy_jobs.scope"), False, notify=False)
-    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False
-    settings_io.write_setting(manager, _row("bash.heavy_jobs.scope"), True, notify=False)
+    settings_io.write_setting(manager, _row(key), False, notify=False)
+    assert ConfigManager(tmp_path).get_nested_value(path, None) is False
+    settings_io.write_setting(manager, _row(key), True, notify=False)
     monkeypatch.setattr(cli, "config_dir", lambda: tmp_path)
-    code = cli.config_edit_command(argparse.Namespace(key="bash.heavy_jobs.scope", value="false"))
+    code = cli.config_edit_command(argparse.Namespace(key=key, value="false"))
     assert code == 0
-    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False
+    assert ConfigManager(tmp_path).get_nested_value(path, None) is False
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", _ON_ONLY_KEYS)
 async def test_patch_v1_settings_still_turns_the_heavy_scope_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     import httpx
     from fastapi import FastAPI
@@ -229,6 +249,6 @@ async def test_patch_v1_settings_still_turns_the_heavy_scope_off(
         base_url="http://localhost",
         headers={"Authorization": f"Bearer {token}"},
     ) as client:
-        response = await client.patch("/v1/settings/bash.heavy_jobs.scope", json={"value": False})
+        response = await client.patch(f"/v1/settings/{key}", json={"value": False})
     assert response.status_code == 200, response.text
-    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False
+    assert ConfigManager(tmp_path).get_nested_value(tuple(_row(key).path), None) is False

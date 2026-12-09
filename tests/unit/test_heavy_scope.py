@@ -416,6 +416,73 @@ def test_system_binary_never_reads_path(tmp_path: Path, monkeypatch: pytest.Monk
     assert heavy_scope.system_binary("systemd-run") == str(real)
 
 
+# -- systemctl and the probe's systemd-run never come from PATH (S-5a / mB) ----------
+
+
+def _impostors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``systemctl`` and ``systemd-run`` impostors first on PATH; each logs its argv."""
+    onpath = tmp_path / "onpath"
+    onpath.mkdir()
+    log = tmp_path / "impostor.log"
+    for name in ("systemctl", "systemd-run"):
+        script = onpath / name
+        script.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\necho running\nexit 0\n')
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{onpath}{os.pathsep}{os.environ.get('PATH', '')}")
+    return log
+
+
+def test_a_path_only_systemctl_is_never_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _impostors(tmp_path, monkeypatch)
+    empty = tmp_path / "no-system-bin"
+    empty.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(empty),))
+    assert heavy_scope._run_quiet(["systemctl", "--user", "is-system-running"]) == (-1, "")
+    heavy_scope.stop_own_unit("lop-heavy-0-1-2.scope")
+    heavy_scope.reset_failed("lop-heavy-0-1-2.scope")
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-2.scope", tmp_path / "gone")
+    tracker.kill()
+    assert tracker.result() == "unknown"  # no systemctl: unknown, never a PATH answer
+    assert not log.exists(), log.read_text()
+
+
+def test_the_probe_never_takes_systemd_run_or_systemctl_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if (
+        not sys.platform.startswith("linux")
+        or not (heavy_scope._CGROUP_ROOT / "cgroup.controllers").exists()
+    ):
+        pytest.skip("the probe reaches the binary checks on cgroup2 Linux only")
+    heavy_outer_scope.neutralise(monkeypatch)
+    log = _impostors(tmp_path, monkeypatch)
+    empty = tmp_path / "no-system-bin"
+    empty.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(empty),))
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "no-systemd-run")
+    only_launcher = tmp_path / "launcher-only"
+    only_launcher.mkdir()
+    (only_launcher / "systemd-run").symlink_to(tmp_path / "onpath" / "systemd-run")
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(only_launcher),))
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "no-systemctl")
+    assert not log.exists(), log.read_text()
+
+
+def test_a_bare_name_runs_the_system_dir_binary_by_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _impostors(tmp_path, monkeypatch)
+    system = tmp_path / "sys"
+    system.mkdir()
+    real = system / "systemctl"
+    real.write_text('#!/bin/sh\necho "$0"\n')
+    real.chmod(0o755)
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(system),))
+    assert heavy_scope._run_quiet(["systemctl", "--user", "show", "x"]) == (0, f"{real}\n")
+
+
 def test_a_late_start_report_is_seen_after_the_kill() -> None:
     """m3: the attempt is killed FIRST, then the pipe is drained without blocking."""
     read_fd, write_fd = os.pipe()
@@ -1689,6 +1756,170 @@ def test_watch_records_a_shell_that_left_its_cgroup(
     watch._run()
     found = watch.quick()
     assert found.left_scope and found.escaped == heavy_scope.LEFT_SCOPE
+
+
+def test_watch_takes_final_figures_the_wake_already_read_without_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mA: figures ``sample()`` read on the epoll wake ARE the end; systemd's rmdir after
+    them is not a "gone" cgroup to settle with ``systemctl show`` while the result waits."""
+    import shutil
+
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.peak": "4242\n",
+        "memory.max": f"{64 * 1024 * 1024}\n",
+    }
+    cgroup, calls = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    watch.tracker.sample()  # what the epoll wake does
+    assert watch.tracker.final_peak == 4242
+    shutil.rmtree(cgroup)  # systemd removes the emptied cgroup
+    watch._run()
+    found = watch.quick()
+    assert found.scope_result == "collected" and found.oom_kills == 0
+    assert (found.memory_peak_bytes, found.peak_source) == (4242, heavy_scope.PEAK_KERNEL)
+    assert calls == []
+
+
+def test_watch_checks_the_shell_before_taking_a_vanished_cgroup_as_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (ii): the scope is already gone, the shell is alive elsewhere: left, not contained."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    _watch_fixture(tmp_path, monkeypatch, None, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=os.getpid(), limit_mb=64, start=False
+    )
+    watch._run()
+    found = watch.quick()
+    assert found.left_scope and found.escaped == heavy_scope.LEFT_SCOPE
+
+
+def _own_cgroup_rel() -> str:
+    lines = Path(f"/proc/{os.getpid()}/cgroup").read_text().splitlines()
+    return next(line[3:] for line in lines if line.startswith("0::"))
+
+
+def test_watch_records_a_live_shell_whose_scope_emptied_as_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a: empty while the shell runs means it is elsewhere, whatever its path reads."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", tmp_path)
+    # The fake scope IS this process's own cgroup path, so the path check alone
+    # cannot flag it: only the "alive while empty" rule can.
+    cgroup = tmp_path / _own_cgroup_rel().lstrip("/")
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    (cgroup / "memory.events").write_text("oom_kill 0\n")
+    watch = heavy_scope.BashScopeWatch("x.scope", cgroup, pid=os.getpid(), limit_mb=64, start=False)
+    watch._run()
+    assert watch.quick().escaped == heavy_scope.LEFT_SCOPE
+
+
+def test_watch_never_calls_an_exited_shell_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The negative of the rule above: a zombie (exited, unreaped) shell is not 'alive'."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    _watch_fixture(
+        tmp_path,
+        monkeypatch,
+        {"cgroup.events": "populated 0\n", "memory.events": "oom_kill 0\n"},
+        ["LoadState=not-found\n"],
+    )
+    child = subprocess.Popen(["true"])
+    try:
+        stat = Path(f"/proc/{child.pid}/stat")
+        deadline = time.monotonic() + 5
+        while stat.read_text().rpartition(")")[2].split()[0] != "Z":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        watch = heavy_scope.BashScopeWatch(
+            _UNIT, f"/app.slice/{_UNIT}", pid=child.pid, limit_mb=64, start=False
+        )
+        watch._run()
+        found = watch.quick()
+    finally:
+        child.wait()
+    assert not found.left_scope and found.escaped is None
+
+
+def test_watch_keeps_a_lift_that_was_restored_before_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (i): ``ceiling_lifted`` is sticky; a restore does not make the call contained."""
+    limit = str(64 * 1024 * 1024)
+    files = {
+        "cgroup.events": "populated 1\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    assert watch._look() == "populated"
+    (cgroup / "memory.max").write_text(limit + "\n")  # restored
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    watch._run()
+    found = watch.quick()
+    assert found.memory_max_at_exit == limit
+    assert found.ceiling_lifted and found.escaped == heavy_scope.CEILING_LIFTED
+
+
+def test_watch_reads_memory_max_once_its_change_watch_is_armed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lift before the watch opened sent its event to nobody: the open re-reads."""
+    files = {
+        "cgroup.events": "populated 1\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    (cgroup / "memory.max").write_text(str(64 * 1024 * 1024) + "\n")
+    try:
+        assert watch.ceiling_lifted
+    finally:
+        watch._close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify is Linux-only")
+def test_watch_calls_a_changed_but_unreadable_ceiling_lifted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write the inotify watch saw, then no file to read: never proven, never contained."""
+    limit = str(64 * 1024 * 1024)
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 0\n", "memory.max": limit}
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    try:
+        assert watch._inotify is not None and not watch.ceiling_lifted
+        (cgroup / "memory.max").write_text(limit)  # a write, same value
+        assert watch._look() == "populated" and not watch.ceiling_lifted  # readable: equal
+        (cgroup / "memory.max").write_text("max")
+        # kernfs answers ENODEV once the cgroup is removed; a directory fd's
+        # EISDIR is the same failure for pread.
+        assert watch._max_fd is not None
+        os.close(watch._max_fd)
+        watch._max_fd = os.open(tmp_path, os.O_RDONLY)
+        watch._look()
+        assert watch.ceiling_lifted
+    finally:
+        watch._close()
 
 
 def test_restore_prefix_unsets_added_and_restores_rewritten_variables() -> None:
