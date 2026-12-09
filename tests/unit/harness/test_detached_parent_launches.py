@@ -160,16 +160,18 @@ def _session(directory: Path, teams: TeamRegistry, stream: Any = None, tools=Non
     )
 
 
-def make_detached(tmp_path: Path, teams: TeamRegistry, stream: Any = None, tools=None) -> Session:
+def make_detached(
+    tmp_path: Path, teams: TeamRegistry, stream: Any = None, tools=None, team: str = "synthalpha"
+) -> Session:
     """A real arrival whose team restore is refused: no authority, team recorded."""
     directory = tmp_path / "sess-0000synthetic"
     directory.mkdir(exist_ok=True)
-    write_session_attachment(directory, team="synthalpha", agent="", goal="")
+    write_session_attachment(directory, team=team, agent="", goal="")
     require_replica_reauthorization(directory)
     session = _session(directory, teams, stream, tools)
     assert session.active_team is None
     assert getattr(session, "_team_authority", None) is None
-    assert session._unresolved_team == "synthalpha"
+    assert session._unresolved_team == team.strip()
     return session
 
 
@@ -384,7 +386,7 @@ async def test_a_detached_parent_resumes_its_finished_child_teamless(tmp_path, t
     text = seen["effective_prompt"]
     # Read off the module (not imported by name) so this file still collects
     # on a tree without the notice, and each cell fails on its own assertion.
-    notice = subagent_mod.TEAMLESS_RESUME_NOTICE.format(born="synthalpha", team="synthalpha")
+    notice = subagent_mod.teamless_resume_notice("synthalpha", "synthalpha")
     assert text.startswith(notice) and text.count("[team notice:") == 1
     assert "[team:" not in text and BRIEF not in text and "Teammates:" not in text
     await parent.dispose()
@@ -495,8 +497,11 @@ async def test_a_teamless_resume_keeps_the_birth_team_for_after_reattach(tmp_pat
     lineage = (_alpha_id(teams),)
     _finished_child(comms, tmp_path, "job-c", team_lineage=lineage)
     directory = comms._records["job-c"].session_dir
-    # The continuation the resume registers, record first (the usual order).
-    comms.record_launch("job-r", "job-c", agent_role="coder", teamless_from="synthalpha")
+    birth = {"team_name": "synthalpha", "team_lineage": lineage, "depth": 1}
+    teamless = {"teamless": True, "teamless_from": "synthalpha"}
+    # The continuation the resume registers, record first (the usual order),
+    # with the BIRTH facts passed explicitly (``LaunchTarget.birth``).
+    comms.record_launch("job-r", "job-c", agent_role="coder", **birth, **teamless)
     comms.attach("job-r", FakeChild(), directory)  # type: ignore[arg-type]
     record = comms._records["job-r"]
     assert (record.team_name, record.team_lineage, record.depth) == ("synthalpha", lineage, 1)
@@ -505,13 +510,14 @@ async def test_a_teamless_resume_keeps_the_birth_team_for_after_reattach(tmp_pat
     record.child = None
     record.outcome = "completed"
     comms.attach("job-r2", FakeChild(), directory)  # type: ignore[arg-type]
-    comms.record_launch("job-r2", "job-c", agent_role="coder", teamless_from="synthalpha")
+    comms.record_launch("job-r2", "job-c", agent_role="coder", **birth, **teamless)
     again = comms._records["job-r2"]
     assert (again.team_name, again.team_lineage, again.depth) == ("synthalpha", lineage, 1)
     assert again.teamless_from == "synthalpha"
     restored = SubagentComms(parent)
     restored.restore(comms.snapshot())
     assert restored._records["job-r2"].teamless_from == "synthalpha"
+    assert restored._records["job-r2"].teamless is True
     await parent.dispose()
 
 
@@ -578,4 +584,368 @@ async def test_a_teamless_resume_through_the_hub_tool(tmp_path, teams):
         await asyncio.sleep(0.02)
     listing = _text(await execute_hub("h2", {"op": "list"}, None, None, ctx))
     assert "resumed teamless: runs without team synthalpha's brief" in listing
+    await parent.dispose()
+
+
+# -- round 1 remediation ------------------------------------------------------------
+
+
+async def _hub_resume(
+    parent: Session,
+    tmp_path: Path,
+    stream: Recording,
+    *,
+    job_id: str = "job-c",
+    agent_role: str = "coder",
+    birth: dict[str, Any] | None = None,
+    birth_row: str = "",
+) -> tuple[str, str, Path, Any]:
+    """``hub op='resume'`` of a finished child end to end, run to completion.
+
+    Returns the receipt, the new job id, the child's directory and the first
+    provider request the resumed child made. ``birth`` is ``record_launch``'s
+    team facts as recorded (``None``: a legacy row that recorded none).
+    """
+    child_dir = tmp_path / f"child-{job_id}synthetic"
+    transcript = Transcript(child_dir)
+    await transcript.append_message(
+        Message(role="user", content=[TextContent(text=birth_row + "build")])
+    )
+    await transcript.append_message(
+        Message(role="assistant", content=[TextContent(text="built")], stop_reason="stop")
+    )
+    comms = parent.subagent_comms
+    if job_id not in comms._records:
+        comms.record_launch(job_id, "button", agent_role=agent_role, **(birth or {}))
+    comms._records[job_id].session_dir = child_dir
+    comms._records[job_id].outcome = "completed"
+    ctx = parent._build_tool_context()
+    seen = len(stream.requests)
+    receipt = _text(
+        await execute_hub(
+            "h1", {"op": "resume", "to": [job_id], "message": "add a tooltip"}, None, None, ctx
+        )
+    )
+    assert "resume: 1/1" in receipt, receipt
+    new_id = receipt.split("resumed as job ", 1)[1].split()[0]
+    for _ in range(250):
+        if len(stream.requests) > seen:
+            break
+        await asyncio.sleep(0.02)
+    assert len(stream.requests) > seen, "the resumed child never made a provider call"
+    for _ in range(250):
+        if not any(row.status == "running" for row in comms.roster()):
+            break
+        await asyncio.sleep(0.02)
+    return receipt, new_id, child_dir, stream.requests[seen]
+
+
+def _user_rows(request: Any) -> list[str]:
+    return [
+        "\n".join(getattr(c, "text", "") for c in m.content)
+        for m in request.messages
+        if m.role == "user"
+    ]
+
+
+async def _hub_list(parent: Session) -> tuple[str, list[dict[str, Any]]]:
+    result = await execute_hub("h2", {"op": "list"}, None, None, parent._build_tool_context())
+    return _text(result), list((result.details or {}).get("children") or [])
+
+
+@pytest.mark.asyncio
+async def test_a_reopened_teamless_child_keeps_team_launches_paused(tmp_path, teams):
+    """S1: the restriction lives in the child's ``origin.json``, so a stopped
+    teamless child reconstructed from disk still refuses ``team:`` launches,
+    still launches plain roles, and still resumes its own children teamless."""
+    stream = Recording()
+    parent = make_detached(tmp_path, teams, stream)
+    alpha = teams.get_team_by_name("synthalpha")
+    assert alpha is not None
+    birth = {"team_name": "synthalpha", "team_lineage": (str(alpha.id),), "depth": 1}
+    _, _, child_dir, _ = await _hub_resume(parent, tmp_path, stream, birth=birth)
+    marker = json.loads((child_dir / "origin.json").read_text(encoding="utf-8"))
+    assert marker["detached_team"] == "synthalpha"
+    await parent.dispose()
+
+    # The real reopen path: a fresh Session on the stopped child's directory.
+    reopened = _session(child_dir, teams)
+    assert reopened._origin_parent_session_id  # it is still known as a child
+    assert getattr(reopened, "_team_authority", None) is None
+    assert reopened._detached_team == "synthalpha"
+    for agent in ("team:synthother", "team:synthalpha"):
+        with pytest.raises(TeamLaunchError, match=PAUSED):
+            resolve_launch_target(agent, reopened)
+    tool = build_task_tool(reopened._build_tool_context())
+    assert tool is not None
+    result = await tool.execute(
+        "t1",
+        {"agent": "team:synthother", "prompt": "go", "label": "lead"},
+        None,
+        None,
+        reopened._build_tool_context(),
+    )
+    assert PAUSED in _text(result) and list(reopened.jobs.list()) == []
+    plain = resolve_launch_target("coder", reopened)
+    assert plain.team is None and plain.detached_team == "synthalpha"
+    carried = subagent_mod.CarriedLaunch(
+        team_name="synthother", team_lineage=(str(alpha.id),), depth=2, reports_to=""
+    )
+    again = resolve_launch_target("coder", reopened, carried=carried)
+    assert again.team is None and again.authority is None
+    assert again.teamless and again.teamless_from == "synthother"
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_reopened_plain_child_of_a_detached_parent_keeps_team_launches_paused(
+    tmp_path, teams
+):
+    """S1, fresh-launch variant: a plain-role child built under a detached
+    parent is reopened from disk with team launches still paused."""
+    parent = make_detached(tmp_path, teams)
+    target = resolve_launch_target("task", parent)
+    text, profile = _effective_prompt("go", "task", parent, target)
+    child = await subagent_mod._build_child_session(
+        label="c",
+        prompt=text,
+        parent_session=parent,
+        model_spec=None,
+        job_id="job-c",
+        agent="task",
+        profile=profile,
+        target=target,
+    )
+    directory = child.transcript.directory
+    await child.dispose()
+    await parent.dispose()
+    reopened = _session(directory, teams)
+    with pytest.raises(TeamLaunchError, match=PAUSED):
+        resolve_launch_target("team:synthother", reopened)
+    assert resolve_launch_target("coder", reopened).team is None
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "marker", ['{"origin": "subagent", "parent": "x"', "[]", '{"detached_team": 5}']
+)
+async def test_an_unreadable_child_marker_keeps_team_launches_paused(tmp_path, teams, marker):
+    """S1 fail-closed: a marker that exists but cannot say whether the child was
+    restricted pauses team launches and says the record could not be read;
+    plain roles still work, and attaching a team lifts it."""
+    directory = tmp_path / "child-unreadable"
+    directory.mkdir()
+    (directory / "origin.json").write_text(marker, encoding="utf-8")
+    reopened = _session(directory, teams)
+    with pytest.raises(TeamLaunchError) as refused:
+        resolve_launch_target("team:synthother", reopened)
+    message = str(refused.value)
+    assert PAUSED in message and "restriction record could not be read" in message
+    assert "(unrecorded team)" not in message
+    assert resolve_launch_target("coder", reopened).team is None
+    team = teams.get_team_by_name("synthorg")
+    assert team is not None
+    reopened.attach_team(team)
+    assert subagent_mod.detached_team_name(reopened) == ""
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_child_marker_without_the_restriction_is_unrestricted(tmp_path, teams):
+    """A child built under an attached or never-teamed parent is unchanged."""
+    directory = tmp_path / "child-plain"
+    directory.mkdir()
+    (directory / "origin.json").write_text('{"origin": "subagent", "parent": "p"}', "utf-8")
+    reopened = _session(directory, teams)
+    assert reopened._detached_team == ""
+    assert resolve_launch_target("team:synthalpha", reopened).is_team_launch
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_child_whose_restriction_cannot_be_recorded_does_not_start(
+    tmp_path, teams, monkeypatch
+):
+    """S1: the marker write is best-effort; the restriction is not."""
+    parent = make_detached(tmp_path, teams)
+    monkeypatch.setattr(subagent_mod, "mark_session_origin", lambda *a, **k: None)
+    target = resolve_launch_target("task", parent)
+    text, profile = _effective_prompt("go", "task", parent, target)
+    with pytest.raises(TeamLaunchError, match="could not record"):
+        await subagent_mod._build_child_session(
+            label="c",
+            prompt=text,
+            parent_session=parent,
+            model_spec=None,
+            job_id="job-c",
+            agent="task",
+            profile=profile,
+            target=target,
+        )
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_child_record_resumes_teamless_with_the_generic_notice(tmp_path, teams):
+    """S2: a record with no birth-team metadata (pre-BEN-7: depth 0) still
+    replays whatever brief it was born with, so it gets the generic notice and
+    the teamless marker, and nothing is inferred or granted from the gap."""
+    stream = Recording()
+    parent = make_detached(tmp_path, teams, stream)
+    alpha = teams.get_team_by_name("synthalpha")
+    assert alpha is not None
+    receipt, new_id, _, request = await _hub_resume(
+        parent, tmp_path, stream, birth=None, birth_row=alpha.member_preamble("coder")
+    )
+    assert "teamless (without its former team's brief" in receipt
+    system = "\n\n".join(request.system_blocks)
+    assert "[team:" not in system and BRIEF not in system and "Teammates:" not in system
+    rows = _user_rows(request)
+    assert sum(row.count("[team notice:") for row in rows) == 1
+    assert rows[-1].startswith(
+        "[team notice: you now run without your former team's brief. "
+        "Team synthalpha is not attached on your parent"
+    )
+    record = parent.subagent_comms._records[new_id]
+    assert record.teamless and record.teamless_from == ""
+    # "Unknown" stays unknown: no team, lineage or depth was invented for it.
+    assert (record.team_name, record.team_lineage, record.depth) == ("", (), 0)
+    listing, children = await _hub_list(parent)
+    assert "resumed teamless: runs without its former team's brief" in listing
+    row = next(item for item in children if item["job_id"] == new_id)
+    assert row["teamless"] is True and row["teamless_from"] == ""
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_child_recorded_as_born_teamless_resumes_without_a_notice(tmp_path, teams):
+    """S2 control: a record that SAYS it was born without a team has no brief to
+    drop, so its resume carries no notice and is not marked teamless."""
+    parent = make_detached(tmp_path, teams)
+    carried = subagent_mod.CarriedLaunch(
+        team_name="", team_lineage=(), depth=1, reports_to="", recorded=("", (), 1)
+    )
+    target = resolve_launch_target("coder", parent, carried=carried)
+    assert target.team is None and not target.teamless and target.birth == ("", (), 1)
+    text, _ = _effective_prompt("go", "coder", parent, target)
+    assert "[team notice:" not in text
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_resume_at_the_roster_cap_keeps_the_nested_birth_team(tmp_path, teams):
+    """R1: with a full ledger the continuation's registration evicts its own
+    predecessor before ``attach`` could fold the birth facts over. They are
+    registered explicitly, so a nested child keeps (synthother, its lineage,
+    depth 2) across the resume and a sidecar reload, in either order."""
+    from local_operator.harness.comms import MAX_RECORDS
+
+    stream = Recording()
+    parent = make_detached(tmp_path, teams, stream)
+    comms = parent.subagent_comms
+    alpha, other = teams.get_team_by_name("synthalpha"), teams.get_team_by_name("synthother")
+    assert alpha is not None and other is not None
+    lineage = (str(alpha.id), str(other.id))
+    comms.record_launch("job-lead", "lead", agent_role="team:synthother", team_name="synthother")
+    comms._records["job-lead"].settled_at = 1.0
+    comms._records["job-lead"].outcome = "completed"
+    birth = {"team_name": "synthother", "team_lineage": lineage, "depth": 2}
+    comms.record_launch("job-w", "worker", agent_role="coder", parent_job_id="job-lead", **birth)
+    # Newer settled fillers: the never-settled predecessor is the eviction victim.
+    for index in range(MAX_RECORDS - len(comms._records)):
+        comms.record_launch(f"job-fill-{index}", f"fill {index}", agent_role="coder")
+        comms._records[f"job-fill-{index}"].settled_at = 100.0 + index
+        comms._records[f"job-fill-{index}"].outcome = "completed"
+    assert len(comms._records) == MAX_RECORDS
+
+    _, new_id, child_dir, request = await _hub_resume(
+        parent, tmp_path, stream, job_id="job-w", birth=birth
+    )
+    assert "job-w" not in comms._records  # the cap path really evicted it
+    assert "SENTINEL-OTHER-BRIEF" not in "\n\n".join(request.system_blocks)
+    record = comms._records[new_id]
+    assert (record.team_name, record.team_lineage, record.depth) == ("synthother", lineage, 2)
+    assert record.teamless and record.teamless_from == "synthother"
+    restored = SubagentComms(parent)
+    restored.restore(comms.snapshot())
+    again = restored._records[new_id]
+    assert (again.team_name, again.team_lineage, again.depth) == ("synthother", lineage, 2)
+    carried = restored._carried_launch(again)
+    assert (carried.team_name, carried.team_lineage, carried.depth) == ("synthother", lineage, 2)
+
+    # The eager-factory order: attach first, then the registration.
+    again.child = None
+    again.outcome = "completed"
+    target = resolve_launch_target("coder", parent, carried=restored._carried_launch(again))
+    assert target.birth is not None and target.birth == ("synthother", lineage, 2)
+    restored.attach("job-eager", FakeChild(), child_dir)  # type: ignore[arg-type]
+    restored.record_launch(
+        "job-eager",
+        "worker",
+        agent_role="coder",
+        team_name=target.birth[0],
+        team_lineage=target.birth[1],
+        depth=target.birth[2],
+        teamless=True,
+        teamless_from=target.teamless_from,
+    )
+    eager = restored._records["job-eager"]
+    assert (eager.team_name, eager.team_lineage, eager.depth) == ("synthother", lineage, 2)
+    await parent.dispose()
+
+
+MALFORMED = "synth\nalpha\x07<!-- x -->" + "y" * 200
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_team_label_gets_generic_copy(tmp_path, teams):
+    """R2: the unresolved attachment label and a recorded birth team are not
+    validated names; the new copy renders them only within the bound the
+    restore notice uses, and generically otherwise."""
+    stream = Recording()
+    parent = make_detached(tmp_path, teams, stream, team=MALFORMED)
+    tool = build_task_tool(parent._build_tool_context())
+    assert tool is not None
+    refusal = _text(
+        await tool.execute(
+            "t1",
+            {"agent": "team:synthother", "prompt": "go", "label": "lead"},
+            None,
+            None,
+            parent._build_tool_context(),
+        )
+    )
+    assert PAUSED in refusal and "this session's team isn't attached here" in refusal
+    receipt, new_id, _, request = await _hub_resume(
+        parent,
+        tmp_path,
+        stream,
+        birth={"team_name": "bad\nteam\x1b[2J", "team_lineage": (), "depth": 1},
+    )
+    notice = _user_rows(request)[-1]
+    assert notice.startswith(
+        "[team notice: you now run without your former team's brief. "
+        "Your parent's team is not attached on your parent"
+    )
+    listing, _ = await _hub_list(parent)
+    for text in (refusal, notice.split("]\n\n", 1)[0], receipt, listing):
+        for fragment in ("synth\nalpha", "\x07", "<!--", "y" * 100, "bad\nteam", "\x1b"):
+            assert fragment not in text
+    assert "teamless (without its former team's brief" in receipt
+    assert "resumed teamless: runs without its former team's brief" in listing
+    led = subagent_mod.teamless_resume_refused_message(MALFORMED, "team:x\ny")
+    assert "\n" not in led and "\x07" not in led and led.startswith("This child led a team")
+    await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_hub_list_row_carries_no_teamless_keys(tmp_path, teams):
+    """R3: only a teamless resume's row gains detail keys."""
+    parent = make_attached(tmp_path, teams)
+    _finished_child(parent.subagent_comms, tmp_path, "job-c", team_name="synthorg")
+    _, children = await _hub_list(parent)
+    assert children and all(
+        "teamless" not in row and "teamless_from" not in row for row in children
+    )
     await parent.dispose()

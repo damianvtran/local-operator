@@ -509,6 +509,54 @@ def origin_parent_session_id(session_dir: Path | None) -> str:
     return parent if isinstance(parent, str) else ""
 
 
+#: ``origin.json``'s key for the team that was NOT attached above a child when
+#: it was built (``harness.subagent.detached_team_name``). Its presence is what
+#: keeps a reopened child's team launches paused.
+ORIGIN_DETACHED_TEAM_KEY = "detached_team"
+
+#: What :func:`origin_detached_team` answers when the marker exists but cannot
+#: say whether the child was restricted. Deliberately not a valid team name, so
+#: every display point falls back to generic copy for it, and never empty, so
+#: the reopened session keeps team launches paused (fail closed).
+UNRECORDED_DETACHED_TEAM = "(unrecorded team)"
+
+
+def origin_detached_team(session_dir: Path | None) -> str:
+    """The team not attached above this child when it was built, or ``""``.
+
+    Written into ``origin.json`` by ``harness.subagent._construct_child_session``
+    for a child built under a detached session, so the restriction outlives the
+    live object: a stopped child reopened from disk must not read as a
+    never-teamed session and regain ``team:`` launches.
+
+    Fails CLOSED, unlike :func:`origin_parent_session_id`: a missing marker is
+    a session nothing restricted (the user's own, or a child built before this
+    key existed, both unrestricted before it too), but a marker that exists and
+    cannot be read or parsed, or carries the key with a non-string value, may
+    have held a restriction, so it answers :data:`UNRECORDED_DETACHED_TEAM`.
+    The cost of a false positive is paused team launches until the operator
+    attaches a team, which lifts the restriction (``detached_team_name``).
+    """
+    if session_dir is None:
+        return ""
+    try:
+        raw = (Path(session_dir) / ORIGIN_NAME).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return UNRECORDED_DETACHED_TEAM
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return UNRECORDED_DETACHED_TEAM
+    if not isinstance(payload, dict):
+        return UNRECORDED_DETACHED_TEAM
+    if ORIGIN_DETACHED_TEAM_KEY not in payload:
+        return ""
+    value = payload[ORIGIN_DETACHED_TEAM_KEY]
+    return value if isinstance(value, str) and value else UNRECORDED_DETACHED_TEAM
+
+
 def root_key(root: str) -> str:
     """The lowercase basename an explained-check matches on.
 

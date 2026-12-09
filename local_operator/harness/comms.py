@@ -528,10 +528,13 @@ class ChildInfo:
     #: so an old record reads honestly rather than inventing an attribution.
     ended_by: str = ""
     cancel_reason: str = ""
-    #: The team this child's LATEST run went without: set when it was resumed
-    #: TEAMLESS under a detached parent (``resolve_launch_target``), ``""``
-    #: otherwise. The listing says so, so the parent does not read the child's
-    #: work as done under its team's rules.
+    #: Whether this child's LATEST run was resumed TEAMLESS under a detached
+    #: parent while it may have run under a team brief before
+    #: (``LaunchTarget.teamless``). The listing says so, so the parent does not
+    #: read the child's work as done under its team's rules.
+    teamless: bool = False
+    #: The team that teamless run goes without, as recorded; ``""`` when the
+    #: record does not know it (a legacy row), which is still ``teamless``.
     teamless_from: str = ""
 
 
@@ -714,9 +717,11 @@ class _ChildRecord:
     team_name: str = ""
     team_lineage: tuple[str, ...] = ()
     depth: int = 0
-    #: The team this attempt runs WITHOUT, when it was resumed teamless under a
-    #: detached parent (see ``ChildInfo.teamless_from``). The birth facts above
-    #: are kept as they were, so a resume after re-attach re-enters that team.
+    #: This attempt was resumed teamless under a detached parent (see
+    #: ``ChildInfo.teamless``), and the team it runs WITHOUT (``""`` when
+    #: unknown). The birth facts above are kept as they were, so a resume
+    #: after re-attach re-enters that team.
+    teamless: bool = False
     teamless_from: str = ""
     #: The child's transcript directory. Set at attach; the whole basis of
     #: resume, and the reason a record outlives the job row.
@@ -1354,6 +1359,7 @@ class RosterPass:
             ),
             ended_by=record.ended_by,
             cancel_reason=record.cancel_reason,
+            teamless=record.teamless,
             teamless_from=record.teamless_from,
         )
 
@@ -1609,6 +1615,7 @@ class SubagentComms:
         team_name: str = "",
         team_lineage: tuple[str, ...] = (),
         depth: int = 0,
+        teamless: bool = False,
         teamless_from: str = "",
     ) -> None:
         """Note a child that has been registered but may not have started.
@@ -1649,14 +1656,13 @@ class SubagentComms:
             existing.effort = effort
             existing.model_selector = model_selector
             existing.model_selection_source = model_selection_source
+            # Always the BIRTH facts: a teamless resume passes the record's own
+            # (``LaunchTarget.birth``), never its teamless launch facts.
+            existing.team_name = team_name
+            existing.team_lineage = tuple(team_lineage)
+            existing.depth = depth
+            existing.teamless = teamless
             existing.teamless_from = teamless_from
-            if not teamless_from:
-                existing.team_name = team_name
-                existing.team_lineage = tuple(team_lineage)
-                existing.depth = depth
-            # A TEAMLESS resume leaves the birth facts the continuation fold in
-            # ``attach`` already carried over: they are what a resume after the
-            # operator re-attaches re-enters (see ``_ChildRecord.teamless_from``).
             existing.job_ref = self.job(job_id)
             self._notify_change()
             return
@@ -1674,6 +1680,7 @@ class SubagentComms:
             team_name=team_name,
             team_lineage=tuple(team_lineage),
             depth=depth,
+            teamless=teamless,
             teamless_from=teamless_from,
         )
         self._records[job_id].job_ref = self.job(job_id)
@@ -2456,7 +2463,11 @@ class SubagentComms:
                     "team_lineage": list(record.team_lineage),
                     "depth": record.depth,
                     # Only when set, so every other row's shape is unchanged.
-                    **({"teamless_from": record.teamless_from} if record.teamless_from else {}),
+                    **(
+                        {"teamless": True, "teamless_from": record.teamless_from}
+                        if record.teamless
+                        else {}
+                    ),
                     # Read off the retained row when there is one, because the
                     # runner keeps that label current (a provider fallback
                     # rewrites it); the restored copy covers a row that did
@@ -2580,6 +2591,8 @@ class SubagentComms:
                 restricted=bool(row.get("restricted")),
                 # Missing on a pre-BEN-7 sidecar: "unknown", see the field.
                 team_name=str(row.get("team_name") or ""),
+                # A row carrying only a nonempty name is teamless as well.
+                teamless=row.get("teamless") is True or bool(row.get("teamless_from")),
                 teamless_from=str(row.get("teamless_from") or ""),
                 team_lineage=tuple(str(item) for item in row.get("team_lineage") or () if item),
                 depth=(
@@ -2769,10 +2782,13 @@ class SubagentComms:
         record = self._record(job_id)
         return record.label if record is not None else job_id
 
-    def teamless_from(self, job_id: str) -> str:
-        """The team ``job_id``'s run goes without (a teamless resume), or ``""``."""
+    def teamless_state(self, job_id: str) -> tuple[bool, str]:
+        """Whether ``job_id``'s run was resumed teamless, and the team it goes
+        without (``""`` when unknown or not teamless)."""
         record = self._record(job_id)
-        return record.teamless_from if record is not None else ""
+        if record is None or not record.teamless:
+            return False, ""
+        return True, record.teamless_from
 
     def last_model_label(self, job_id: str) -> str:
         """The model a child last ran on, or ``""`` when nothing recorded it.
@@ -4735,7 +4751,11 @@ class SubagentComms:
                 role = str(getattr(team, "manager", role)) if team is not None else role
             reports_to = describe_reports_to(parent.team_name, role, parent.job_id)
         return CarriedLaunch(
-            team_name=team_name, team_lineage=tuple(lineage), depth=depth, reports_to=reports_to
+            team_name=team_name,
+            team_lineage=tuple(lineage),
+            depth=depth,
+            reports_to=reports_to,
+            recorded=(record.team_name, tuple(record.team_lineage), record.depth),
         )
 
     # -- child -> parent ------------------------------------------------------

@@ -144,6 +144,7 @@ from local_operator.agent_profiles import (
     READ_ONLY_TOOLS,
     filter_tools,
 )
+from local_operator.divergence import ORIGIN_DETACHED_TEAM_KEY, origin_detached_team
 from local_operator.harness.intent import (
     ACTIVITY_RESPONDING,
     ACTIVITY_THINKING,
@@ -1740,11 +1741,23 @@ class LaunchTarget:
     #: launches paused too: a teamless child of a detached session must not
     #: regain a team from the live registry one level down.
     detached_team: str = ""
-    #: Set only on a TEAMLESS RESUME: the team the child was born under and
-    #: now runs without. Drives the one-time notice in its first resumed turn
+    #: Set only on a TEAMLESS RESUME of a child that may have run under a
+    #: team brief: drives the one-time notice in its first resumed turn
     #: (:func:`_effective_prompt`) and the ``resumed teamless`` line on the
-    #: parent's hub receipt and listing.
+    #: parent's hub receipt and listing. Kept apart from ``teamless_from``
+    #: because a legacy record does not know its birth team, and such a child
+    #: still replays whatever brief it was born with.
+    teamless: bool = False
+    #: The team the child was born under and now runs without, as recorded;
+    #: ``""`` when the record does not say (the notice then uses generic copy).
     teamless_from: str = ""
+    #: On ANY resume under a detached parent: the record's own BIRTH team,
+    #: lineage and depth, exactly as stored (``CarriedLaunch.recorded``). The
+    #: continuation is registered with these, not with this target's teamless
+    #: launch facts, so they survive even when the roster cap evicts the
+    #: predecessor before ``SubagentComms.attach`` could fold them over; a
+    #: resume after the operator re-attaches re-enters that birth team.
+    birth: tuple[str, tuple[str, ...], int] | None = None
 
 
 def inherits_bound_team_authority(agent: str, target: LaunchTarget) -> bool:
@@ -1782,6 +1795,13 @@ class CarriedLaunch:
     team_lineage: tuple[str, ...]
     depth: int
     reports_to: str
+    #: The record's team, lineage and depth AS STORED, before the legacy
+    #: fallback in ``SubagentComms._carried_launch`` fills an unknown depth
+    #: (0) from the live ancestry. A teamless resume re-registers these
+    #: verbatim (``LaunchTarget.birth``), so "unknown" stays unknown and a
+    #: later resume derives it exactly as it would have. ``None``: the three
+    #: fields above are already the stored ones.
+    recorded: tuple[str, tuple[str, ...], int] | None = None
 
 
 def _session_lineage(session: "Session") -> tuple[str, ...]:
@@ -1885,11 +1905,42 @@ def detached_team_name(session: Any) -> str:
     return ""
 
 
+def shown_team_name(name: str) -> str:
+    """``name`` as it may appear in model- or parent-facing copy, else ``""``.
+
+    The unresolved team comes from ``attachment.json`` (another device, or a
+    hand edit) and a birth team from the roster sidecar, so neither is a
+    validated name. The bound is the one the session's own restore notice
+    applies to the same input (``session.session._NOTICE_NAME_RE``); a name
+    outside it (multiline, control characters, oversized) answers ``""`` and
+    the caller uses generic copy, so the raw value is never rendered.
+    """
+    from local_operator.session.session import plain_notice_name
+
+    return plain_notice_name(name)
+
+
 def team_launch_paused_message(team: str) -> str:
     """Why a ``team:`` launch is refused under a detached session, and what works."""
+    from local_operator.divergence import UNRECORDED_DETACHED_TEAM
+
+    if team == UNRECORDED_DETACHED_TEAM:
+        # A reopened child whose ``origin.json`` exists but could not be read:
+        # it may have been built under a detached session, so it fails closed.
+        return (
+            "this session's team restriction record could not be read, so team launches "
+            "are paused until the operator attaches a team with /team; plain role "
+            "launches still work"
+        )
+    shown = shown_team_name(team)
+    if not shown:
+        return (
+            "this session's team isn't attached here, so team launches are paused until "
+            "the operator re-attaches it with /team; plain role launches still work"
+        )
     return (
-        f"team {team!r} isn't attached here, so team launches are paused until the "
-        f"operator re-attaches it with /team {team}; plain role launches still work"
+        f"team '{shown}' isn't attached here, so team launches are paused until the "
+        f"operator re-attaches it with /team {shown}; plain role launches still work"
     )
 
 
@@ -1901,10 +1952,17 @@ def teamless_resume_refused_message(team: str, agent: str) -> str:
     be a manager with nothing to manage. A fresh plain-role launch is the
     remedy that works now; re-attaching is the other one, not the only one.
     """
+    # ``agent`` is the RECORDED ``team:<name>`` role (roster sidecar), so it
+    # gets the same bound as the team name rather than verbatim rendering.
+    sub = agent[len(TEAM_LAUNCH_PREFIX) :] if agent.lower().startswith(TEAM_LAUNCH_PREFIX) else ""
+    who = f"{TEAM_LAUNCH_PREFIX}{shown_team_name(sub)}" if shown_team_name(sub) else "This child"
+    shown = shown_team_name(team)
+    where = f"team '{shown}' isn't" if shown else "this session's team isn't"
+    remedy = f"/team {shown}" if shown else "/team"
     return (
-        f"{agent} led a team of its own, which cannot run while team {team!r} isn't "
+        f"{who} led a team of its own, which cannot run while {where} "
         "attached here; launch a fresh 'task' (or a plain role) for the work instead. "
-        f"Team launches stay paused until the operator re-attaches with /team {team}"
+        f"Team launches stay paused until the operator re-attaches with {remedy}"
     )
 
 
@@ -1913,12 +1971,26 @@ def teamless_resume_refused_message(team: str, agent: str) -> str:
 #: without this the child would keep following remembered team rules as if
 #: they were current. Model-facing, so English.
 TEAMLESS_RESUME_NOTICE = (
-    "[team notice: you now run without team {born}'s brief. Team {team} is not "
+    "[team notice: you now run without {born}'s brief. {team} is not "
     "attached on your parent, so this resume carries no team brief and no roster. "
     "Team instructions earlier in this conversation are no longer current: do not "
     "act on them as if they were, and do not launch team: subagents (team launches "
     "are paused until the operator re-attaches the team).]\n\n"
 )
+
+
+def teamless_resume_notice(born: str, team: str) -> str:
+    """:data:`TEAMLESS_RESUME_NOTICE` for ``born`` (birth) and ``team`` (detached).
+
+    Either name may be unknown (a legacy record has no birth team; an
+    unreadable child marker has no detached team) or malformed; each then
+    reads generically ("your former team", "Your parent's team"), never raw.
+    """
+    shown_born, shown_team = shown_team_name(born), shown_team_name(team)
+    return TEAMLESS_RESUME_NOTICE.format(
+        born=f"team {shown_born}" if shown_born else "your former team",
+        team=f"Team {shown_team}" if shown_team else "Your parent's team",
+    )
 
 
 def _require_roster_slot(roster: Any, name: str, *, kind: str) -> None:
@@ -1995,7 +2067,18 @@ def resolve_launch_target(
             if sub_name:
                 raise TeamLaunchError(teamless_resume_refused_message(detached, agent))
             fresh = resolve_launch_target(agent, parent_session)
-            return replace(fresh, teamless_from=carried.team_name)
+            birth = carried.recorded or (carried.team_name, carried.team_lineage, carried.depth)
+            born, _lineage, born_depth = birth
+            # "Resumed teamless" (notice + listing) whenever the child may have
+            # run under a brief: a known birth team, OR a legacy record
+            # (depth 0 = unknown) whose replayed launch row can still hold one.
+            # Only a record that says it was born teamless needs neither.
+            return replace(
+                fresh,
+                teamless=bool(born) or born_depth <= 0,
+                teamless_from=born,
+                birth=(born, tuple(_lineage), born_depth),
+            )
         # A resume re-enters the team the child was BORN under, at the depth
         # its record carries. Checks that guarded its original launch are not
         # re-run: it already exists. That includes the depth cap — a child
@@ -2588,14 +2671,28 @@ def run_subagent(
             effort=effort or "",
             model_selector=model_selector,
             model_selection_source=job.model_selection_source if job is not None else "",
-            # A TEAMLESS resume keeps the record's BIRTH team, lineage and depth
-            # (``record_launch`` leaves them to the continuation fold), so a
-            # resume after the operator re-attaches re-enters that team through
-            # the authority-checked path rather than staying teamless forever.
-            team_name="" if target.teamless_from else str(getattr(target.team, "name", "") or ""),
-            team_lineage=() if target.teamless_from else target.team_lineage,
-            depth=0 if target.teamless_from else target.depth,
-            **({"teamless_from": target.teamless_from} if target.teamless_from else {}),
+            # A resume under a detached parent registers the record's BIRTH
+            # team, lineage and depth explicitly (``LaunchTarget.birth``), not
+            # its teamless launch facts and not left to the continuation fold:
+            # at the roster cap ``record_launch`` evicts the predecessor before
+            # ``attach`` could fold anything over. A resume after the operator
+            # re-attaches re-enters that team through the authority-checked path.
+            **(
+                {
+                    "team_name": target.birth[0],
+                    "team_lineage": target.birth[1],
+                    "depth": target.birth[2],
+                }
+                if target.birth is not None
+                else {
+                    "team_name": str(getattr(target.team, "name", "") or ""),
+                    "team_lineage": target.team_lineage,
+                    "depth": target.depth,
+                }
+            ),
+            **(
+                {"teamless": True, "teamless_from": target.teamless_from} if target.teamless else {}
+            ),
         )
     if queued:
         logger.info("subagent job %s (%s) queued: manager at capacity", job_id, label)
@@ -2735,11 +2832,9 @@ def _teamless_notice(target: LaunchTarget | None) -> str:
     It rides the launch row only, so the child reads it once, in the turn the
     resume opens, never on later turns. Every other launch gains no bytes.
     """
-    if target is None or not target.teamless_from:
+    if target is None or not target.teamless:
         return ""
-    return TEAMLESS_RESUME_NOTICE.format(
-        born=target.teamless_from, team=target.detached_team or target.teamless_from
-    )
+    return teamless_resume_notice(target.teamless_from, target.detached_team)
 
 
 def _child_failure_cause(evidence: str) -> str:
@@ -5257,13 +5352,29 @@ async def _construct_child_session(
     # writer in the same function is how the marker's shape and the directory's mtime
     # start disagreeing between them.
     parent_id = getattr(parent_session, "session_id", None)
+    # The team NOT attached above this child: the target's when the launch was
+    # resolved, else the parent's own (a target-less build).
+    detached = target.detached_team if target is not None else detached_team_name(parent_session)
     mark_session_origin(
         session_dir,
         ORIGIN_SUBAGENT,
         label=label,
         agent=agent,
         **({"parent": parent_id} if isinstance(parent_id, str) and parent_id else {}),
+        # Durable, so a stopped child reopened from disk keeps team launches
+        # paused (``Session.__init__`` reads it back before any turn). A resume
+        # under an attached parent rewrites the marker without it, lifting the
+        # restriction exactly as the live stamp below does.
+        **({ORIGIN_DETACHED_TEAM_KEY: detached} if detached else {}),
     )
+    if detached and origin_detached_team(session_dir) != detached:
+        # ``mark_session_origin`` is best-effort; this restriction is not. A
+        # child whose restriction did not reach disk would reopen as a
+        # never-teamed session, so it does not start at all.
+        raise TeamLaunchError(
+            "could not record this child's paused team launches in its session "
+            "directory; not starting it"
+        )
     # Birth metadata must be durable before publication, without its fsync
     # blocking the parent or other children sharing this event loop.
     transcript = await asyncio.to_thread(Transcript, session_dir)
@@ -6199,12 +6310,12 @@ async def _construct_child_session(
         child._team_authority = target.authority
         child._team_lineage = tuple(target.team_lineage)
         child._delegation_depth = target.depth
-        if target.detached_team:
-            # Carried down so this child's own launches and resumes keep team
-            # launches paused (``detached_team_name``): it runs under a
-            # session whose team authority is withheld, and must not regain
-            # it from the live registry one level down.
-            child._detached_team = target.detached_team
+    # Carried down so this child's own launches and resumes keep team launches
+    # paused (``detached_team_name``): it runs under a session whose team
+    # authority is withheld, and must not regain it from the live registry one
+    # level down. Set unconditionally: the value is what the marker above now
+    # says, which is also what ``Session.__init__`` read back.
+    child._detached_team = detached
     if mcp is not None:
         mcp.attach(child)
         # Diagnostics only, and BORROWED: unlike attach_mcp_dispose this adds no

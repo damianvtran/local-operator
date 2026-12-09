@@ -99,7 +99,11 @@ from local_operator.compaction.marker import (
     with_capture_elision_frontier,
 )
 from local_operator.compaction.tokens import IMAGE_TOKEN_ESTIMATE, approx_text_tokens
-from local_operator.divergence import DivergenceJudge, origin_parent_session_id
+from local_operator.divergence import (
+    DivergenceJudge,
+    origin_detached_team,
+    origin_parent_session_id,
+)
 from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
@@ -769,6 +773,20 @@ def _notice_name(name: str) -> str:
         return name
     shown = ascii(name[:_NOTICE_NAME_MAX_CHARS])
     return shown.replace("<", "\\x3c").replace(">", "\\x3e")
+
+
+def plain_notice_name(name: str) -> str:
+    """``name`` when it is safe to place verbatim in model-facing text, else ``""``.
+
+    Decided BY :func:`_notice_name`, the restore notice's own sanitiser, so the
+    two can never disagree about which names are safe: it passes a valid name
+    through unchanged and turns anything else into a quoted repr, which never
+    equals the input. Exists for callers whose copy also tells the reader to
+    type the name back (``/team <name>``): an escaped repr is useless there, so
+    a malformed name (multiline, control characters, oversized, a hand-edited
+    sidecar) gets generic copy instead.
+    """
+    return name if isinstance(name, str) and name and _notice_name(name) == name else ""
 
 
 def _text(message: Msg) -> str:
@@ -5422,11 +5440,16 @@ class Session:
         self._team_lineage: tuple[str, ...] | None = None
         #: Hops below the top session: 0 here, stamped on every child.
         self._delegation_depth: int = 0
-        #: The team NOT attached above this CHILD, stamped by
-        #: ``harness.subagent._build_child_session`` when it was built under a
-        #: detached session; ``""`` otherwise. Keeps its own team launches
-        #: paused and its resumes teamless (``subagent.detached_team_name``).
-        self._detached_team: str = ""
+        #: The team NOT attached above this CHILD, or ``""``. Keeps its own
+        #: team launches paused and its resumes teamless
+        #: (``subagent.detached_team_name``). Read from the child's durable
+        #: ``origin.json`` HERE, before any turn runs, so a stopped child
+        #: reopened from disk keeps the restriction it was built with (it is
+        #: never-teamed only when the marker says so; an unreadable marker
+        #: fails closed, see ``divergence.origin_detached_team``).
+        #: ``harness.subagent._construct_child_session`` re-stamps it for a
+        #: live build, from the marker it has just written.
+        self._detached_team: str = origin_detached_team(transcript.directory)
         #: User-facing copy explaining why a stored attachment did NOT come
         #: back ("" when it did, or when there was none). Set by
         #: :meth:`_restore_attachment` for a team or profile that failed to
