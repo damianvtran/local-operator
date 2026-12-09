@@ -263,7 +263,16 @@ _EVENT_TYPES = (
     "request_decided",
     "request_revoked",
     "request_expired",
+    # Human message edit (hub contract §6). The hub emits it ONLY to a caller
+    # that sent ``accept=message_edited``, which this client does only while the
+    # ``message_edit`` capability reads on (``pull.events``), so a pre-edit build
+    # never meets it and the closed-set refusal above still protects that build.
+    "message_edited",
 )
+#: The edit event's type, projected onto the SAME ``message_available`` ref
+#: prefix (with an ``/edit_of=`` tag) so every hold-key reader and the feed
+#: planner keep working unchanged.
+MESSAGE_EDITED_TYPE = "message_edited"
 #: The pair subject-ref kinds a feed event may carry (bridge.go
 #: BridgeEventIDs). Conversation deliveries are projected SEPARATELY below:
 #: their subject is a conversation message plus the member's mention bit, not
@@ -1115,6 +1124,20 @@ class ConversationFeedRef:
     #: post under the reply itself, which the hub refuses (``invalid_root``).
     #: In-memory only: never encoded, so the persisted ref grammar is unchanged.
     thread_root_known: bool = True
+    #: A HUMAN EDIT of an earlier message (hub contract §6, client design §4). Then
+    #: ``message_id`` is the hub-minted ``revision_id`` (a ``bcmsg_`` id of its
+    #: own) and becomes the local subject, so every receipt, hold, claim and
+    #: release row is keyed per revision with no migration and the original's
+    #: write-once rows are never touched. ``edit_of`` is the ORIGINAL message id
+    #: and ``revision`` the revision number (>= 2). Both or neither. Persisted as
+    #: ONE tag ``/edit_of=<bcmsg_X>:<N>`` so the longest ref stays within the
+    #: released readers' part cap. A released build does NOT read it: its
+    #: ``wake.parse_event_ref`` refuses any ref with a second ``:``, so after a
+    #: rollback a persisted edit ref is dropped (the feed planner skips it, its
+    #: retry row goes down the pair lane and backs off or retires). That fails
+    #: safe: the revision is lost, nothing unscreened is delivered.
+    edit_of: str | None = None
+    revision: int | None = None
 
     def validated(self) -> "ConversationFeedRef":
         """Refuse a ref the parser could not read back (never guess)."""
@@ -1160,6 +1183,29 @@ class ConversationFeedRef:
             # A mention is ALWAYS a wake (being named is being named), and no released
             # writer minted an alias on a feed row that carried the passive bit.
             raise TeamBridgeTypeError("passive never rides a mention or a legacy alias")
+        if (self.edit_of is None) != (self.revision is None):
+            raise TeamBridgeTypeError("edit_of and revision travel together")
+        if self.edit_of is not None:
+            if (
+                not isinstance(self.edit_of, str)
+                or _CONVERSATION_MESSAGE_ID.fullmatch(self.edit_of) is None
+            ):
+                raise TeamBridgeTypeError("edit_of is not a bcmsg_ id")
+            if self.edit_of == self.message_id:
+                # The revision is its own subject: reusing the original's id would
+                # collide with its write-once screening receipt and its hold.
+                raise TeamBridgeTypeError("an edit's revision id must differ from edit_of")
+            if (
+                not isinstance(self.revision, int)
+                or isinstance(self.revision, bool)
+                or self.revision < 2
+            ):
+                raise TeamBridgeTypeError("revision must be an integer >= 2")
+            if self.legacy_alias is not None:
+                raise TeamBridgeTypeError("an edit never rides a legacy alias")
+            if self.sender_kind != "human":
+                # Agents can never edit (operator rule): an edit ref names a person.
+                raise TeamBridgeTypeError("only a human message can be edited")
         return self
 
     def encode(self) -> str:
@@ -1186,20 +1232,22 @@ class ConversationFeedRef:
         if self.passive:
             self.validated()
             encoded += "/passive=1"
+        if self.edit_of is not None:
+            self.validated()
+            encoded += f"/edit_of={self.edit_of}:{self.revision}"
         return encoded
 
 
 #: The most ``/``-separated parts a conversation feed ref may carry. The
 #: longest shape the grammar can produce is the 4 fixed locator parts, the
-#: optional positional sender kind, and the five known tags
+#: optional positional sender kind, and the six known tags
 #: (``legacy_alias``, ``thread_root``, ``addressed``, ``relation``,
-#: ``passive``) — 4 + 1 + 5 = 10. ``encode`` emits at most 9, because its own
-#: rules refuse the alias-plus-routing/passive combinations the grammar states
-#: separately. 11 is deliberate slack above both: each unknown future tag
-#: costs one part and is ignored by the existing rule, so two of them still
-#: parse beside the longest ref ``encode`` writes. Deliberately NOT raised
-#: with ``passive``: released readers cap at 11, and every ref this build
-#: writes (at most 9 parts) still fits under their cap after a rollback.
+#: ``passive``, ``edit_of``) — 4 + 1 + 6 = 11. ``encode`` emits at most 10,
+#: because its own rules refuse the alias-plus-routing/passive/edit
+#: combinations the grammar states separately. Deliberately NOT raised with
+#: ``passive`` or ``edit_of``: released readers cap at 11, and every ref this
+#: build writes (at most 10 parts) still fits under their cap after a
+#: rollback, with one part of slack for an unknown future tag.
 #: The total only needs to stop a ref from growing without limit; the
 #: positional slots are bounded separately.
 _MAX_CONVERSATION_REF_PARTS = 11
@@ -1308,6 +1356,16 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
     # known name is a damaged row and reads as malformed, never as "wake" or "quiet".
     if "passive" in tags and tags["passive"] != "1":
         return None
+    edit_of: str | None = None
+    revision: int | None = None
+    if "edit_of" in tags:
+        # ONE spelling, ``<bcmsg_X>:<N>`` with N canonical decimal. A known tag
+        # with a malformed value is a damaged row and reads as malformed, never as
+        # a plain arrival: dropping the tag would lose the "this is an edit" fact.
+        original, sep, revision_text = tags["edit_of"].partition(":")
+        if not sep or _CANONICAL_DECIMAL.fullmatch(revision_text) is None:
+            return None
+        edit_of, revision = original, int(revision_text)
     try:
         return ConversationFeedRef(
             conversation_id=conversation_id,
@@ -1320,6 +1378,8 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
             addressed=tags.get("addressed") or None,
             sender_relation=tags.get("relation") or None,
             passive="passive" in tags,
+            edit_of=edit_of,
+            revision=revision,
         ).validated()
     except TeamBridgeTypeError:
         return None
@@ -1541,12 +1601,15 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
         ids = raw.get("ids")
         if not isinstance(ids, Mapping):
             raise TeamBridgeTypeError(f"events[{index}].ids must be a mapping")
+        if event_type == MESSAGE_EDITED_TYPE and "conversation_id" not in ids:
+            # Edits exist only on conversation messages; never a pair-lane subject.
+            raise TeamBridgeTypeError(f"events[{index}] message_edited carries no conversation_id")
         if "conversation_id" in ids:
             # THE CONVERSATION SUBJECT (design D6). It is a distinct lane, not
             # a pair message with extra keys: route it as its own ref so the
             # connector can never hand it to the pair inbox reader. An empty
             # value is malformed, never a fallback to the pair lane.
-            if event_type != CONVERSATION_FEED_TYPE:
+            if event_type not in (CONVERSATION_FEED_TYPE, MESSAGE_EDITED_TYPE):
                 raise TeamBridgeTypeError(
                     f"events[{index}] carries conversation_id on {event_type!r}"
                 )
@@ -1616,6 +1679,40 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
             at = raw.get("at")
             if not isinstance(at, str) or not at:
                 raise TeamBridgeTypeError(f"events[{index}].at must be a non-empty string")
+            edit_of: str | None = None
+            revision: int | None = None
+            if event_type == MESSAGE_EDITED_TYPE:
+                # The REVISION is the local subject (client design §4): its own
+                # ``bcmsg_`` id keys every receipt/hold/release row, so the
+                # original's write-once evidence is never reused or rewritten.
+                # ``conversation_seq`` is the original's (the edit takes only a
+                # cursor position) and the routing facts above are the original
+                # delivery's, copied by the hub, never recomputed from new text.
+                revision_id = ids.get("revision_id")
+                if (
+                    not isinstance(revision_id, str)
+                    or _CONVERSATION_MESSAGE_ID.fullmatch(revision_id) is None
+                ):
+                    raise TeamBridgeTypeError(
+                        f"events[{index}].ids.revision_id must be a bcmsg_ id"
+                    )
+                raw_revision = ids.get("revision")
+                if (
+                    isinstance(raw_revision, bool)
+                    or not isinstance(raw_revision, (int, str))
+                    or _CANONICAL_DECIMAL.fullmatch(str(raw_revision)) is None
+                    or int(raw_revision) < 2
+                ):
+                    raise TeamBridgeTypeError(
+                        f"events[{index}].ids.revision must be an integer >= 2"
+                    )
+                if kind != "human":
+                    # Agents never edit (operator rule; hub §3). An edit naming a
+                    # non-person is DROPPED rather than refusing the page: the
+                    # original stays exactly as delivered, which is the invariant.
+                    continue
+                edit_of, revision = message_id, int(raw_revision)
+                message_id = revision_id
             refs.append(
                 ConversationFeedRef(
                     conversation_id=conversation_id,
@@ -1627,6 +1724,8 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
                     addressed=addressed,
                     sender_relation=relation,
                     passive=passive,
+                    edit_of=edit_of,
+                    revision=revision,
                 )
                 .validated()
                 .encode()
@@ -1652,7 +1751,9 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
     if raw_cursor is None:
         raise TeamBridgeTypeError("events result.cursor is required on a 200 answer")
     cursor = feed_seq(raw_cursor)
-    return cursor, tuple(refs), not refs
+    # Resync is the hub's EMPTY page, not an empty projection: a page whose only
+    # event was a dropped non-human edit is an ordinary advance, never a resync.
+    return cursor, tuple(refs), not events
 
 
 class ReplyWindowParams(TypedDict, total=False):

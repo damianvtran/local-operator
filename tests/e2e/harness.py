@@ -378,6 +378,9 @@ def build_session(
     # capability gap ship (see ``test_viewer_attach_e2e``'s module docstring).
     from local_operator.variables import VariableStore
 
+    # Default `Session.cwd` to `directory` alongside `VariableStore` so callers
+    # omitting `cwd` never fall back to `Session`'s `"."` default (the live repo checkout).
+    resolved_cwd = str(cwd) if cwd is not None else str(directory)
     return Session(
         model=model,
         stream_fn=stream,
@@ -385,8 +388,8 @@ def build_session(
         transcript=Transcript(directory),
         system_blocks_provider=lambda *_args: [],
         yolo=True,
-        cwd=str(cwd) if cwd is not None else None,
-        variables=VariableStore(cwd=str(cwd) if cwd is not None else str(directory)),
+        cwd=resolved_cwd,
+        variables=VariableStore(cwd=resolved_cwd),
     )
 
 

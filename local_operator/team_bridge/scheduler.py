@@ -415,9 +415,14 @@ class AcceptedLaw:
     # empty when the hub does not send one. See ``_consent_receipt_is_current``.
     consent_accepted_versions: tuple[str, ...] = ()
     # The addressed-aware template the hub offers beside ``version``
-    # (``client.screening_addressed_version``): ``bridge-screen-v5`` or "". An
-    # optional per-message render upgrade, so a miss never refuses the law.
+    # (``client.screening_addressed_version``): ``bridge-screen-v8``/``v7``/``v6``/``v5`` or "".
+    # An optional per-message render upgrade, so a miss never refuses the law.
     addressed_version: str = ""
+    # Optional modality template offers (``screening_images_versions`` /
+    # ``screening_files_versions``): ``bridge-screen-images-v8`` / ``bridge-screen-files-v8``
+    # or "" (falling back to v3 / v4).
+    images_version: str = ""
+    files_version: str = ""
 
 
 def _stage_text_floor(kind: str, version: Any, text: Any) -> tuple[str, str]:
@@ -509,6 +514,8 @@ def _normalize_accepted_status(status: "Mapping[str, Any]", owner: Any, store: A
         _api_supported,
         _screening_is_trusted,
         screening_addressed_version,
+        screening_files_version,
+        screening_images_version,
         screening_template_sha256,
     )
     from local_operator.team_bridge.store import StoreRefused
@@ -602,6 +609,8 @@ def _normalize_accepted_status(status: "Mapping[str, Any]", owner: Any, store: A
         consent_sha=consent_sha,
         consent_accepted_versions=accepted_versions,
         addressed_version=screening_addressed_version(status),
+        images_version=screening_images_version(status),
+        files_version=screening_files_version(status),
     )
 
 
@@ -639,6 +648,8 @@ class AcceptedCapture:
         "consent_sha",
         "source",
         "addressed_version",
+        "images_version",
+        "files_version",
     )
 
     def __init__(
@@ -662,6 +673,8 @@ class AcceptedCapture:
         source: Any = None,
         consent_accepted_versions: "tuple[str, ...]" = (),
         addressed_version: str = "",
+        images_version: str = "",
+        files_version: str = "",
     ) -> None:
         if token is not _CAPTURE_TOKEN:
             raise ValueError("AcceptedCapture is minted only by the verified status path")
@@ -687,6 +700,8 @@ class AcceptedCapture:
         self.consent_sha = consent_sha
         self.source = source
         self.addressed_version = addressed_version
+        self.images_version = images_version
+        self.files_version = files_version
         object.__setattr__(self, "_locked", True)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -763,8 +778,10 @@ class _CyclePolicy:
     admission_revision: str
     approved_serving_identities: tuple[str, ...]
     provider: str
-    # Render option only (``PolicySnapshot.addressed_version``); never published.
+    # Render options only (``PolicySnapshot.*_version``); never published as policy version.
     addressed_version: str = ""
+    images_version: str = ""
+    files_version: str = ""
     # A8: the privacy-pass control generation this policy was published under
     # while ENABLED (0 = off). Read FRESH at publication; see privacy_pass.
     privacy_generation: int = 0
@@ -873,6 +890,8 @@ async def verified_status_capture(
         consent_sha=law.consent_sha,
         source="sdk-verified",
         addressed_version=law.addressed_version,
+        images_version=law.images_version,
+        files_version=law.files_version,
     )
 
 
@@ -1116,6 +1135,24 @@ async def run_screening_cycle(
         if len(chain) > 1
         else ""
     )
+    addressed_version = str(getattr(capture, "addressed_version", "") or "")
+    addressed_part = (
+        f"|addressed={addressed_version}|{screening_template_sha256(addressed_version) or ''}"
+        if addressed_version
+        else ""
+    )
+    images_version = str(getattr(capture, "images_version", "") or "")
+    images_part = (
+        f"|images={images_version}|{screening_template_sha256(images_version) or ''}"
+        if images_version
+        else ""
+    )
+    files_version = str(getattr(capture, "files_version", "") or "")
+    files_part = (
+        f"|files={files_version}|{screening_template_sha256(files_version) or ''}"
+        if files_version
+        else ""
+    )
     revision = (
         "accepted:"
         + hashlib.sha256(
@@ -1124,6 +1161,9 @@ async def run_screening_cycle(
                 + ",".join(sorted(selection.approved_identities))
                 + chain_part
                 + privacy_part
+                + addressed_part
+                + images_part
+                + files_part
             ).encode("utf-8")
         ).hexdigest()[:32]
     )
@@ -1185,7 +1225,9 @@ async def run_screening_cycle(
         provider=selection.provider,
         # Re-checked against the template it names: a capture is only ever minted
         # with "" or a version whose embedded bytes the status read matched.
-        addressed_version=str(getattr(capture, "addressed_version", "") or ""),
+        addressed_version=addressed_version,
+        images_version=images_version,
+        files_version=files_version,
         privacy_generation=privacy_authority.policy_generation,
     )
     cycle = AccountScreeningCycle(store=store, owner=owner, holder=holder, ttl=ttl)

@@ -49,6 +49,7 @@ from local_operator.projects import (
     PROJECT_PROGRESS_STALE_S,
     Project,
     ProjectEdit,
+    ProjectMilestone,
     ProjectRegistry,
     stale_projects_fingerprint,
     stale_projects_for_session,
@@ -735,3 +736,257 @@ async def test_a_quiet_turn_is_not_nudged_for_a_stale_project(tmp_path) -> None:
         assert not any(stream.reminders(index) for index in range(len(stream.requests)))
     finally:
         await session.dispose()
+
+
+# -- Pillar 2: Gemini 4+ wire-immutable dispatched project reminders ----------
+
+
+GEMINI_4_MODEL = ModelSpec(
+    provider="google-vertex",
+    model_id="gemini-4-neon",
+    context_window=1_000_000,
+    reasoning_efforts=("low", "medium", "high", "xhigh"),
+    reasoning_effort="xhigh",
+)
+
+
+def _project_reminder_pairs(messages: list[Message]) -> list[tuple[str, str]]:
+    return [
+        (msg.id, msg.text)
+        for msg in messages
+        if msg.role == "user" and "<system-reminder>" in msg.text
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_dispatched_project_reminders_stay_wire_immutable_across_updates_and_turns(
+    tmp_path,
+) -> None:
+    """Both Tier-1 stale and Tier-2 sync project reminders stay byte-identical
+    once dispatched on Gemini 4+, survive project updates and new user turns,
+    never evict each other, match ``_wire_legal_snapshot``, and stay out of
+    ``_render_for_compaction`` and ``transcript.jsonl``."""
+    store = ProjectRegistry(tmp_path / "config")
+    project_id = registered(store, "payments-migration")
+    store.update_project(
+        project_id,
+        ProjectEdit(
+            progress="2026-09-26: old progress",
+            milestones=[ProjectMilestone(name="m1"), ProjectMilestone(name="m2")],
+        ),
+        reporter=SESSION,
+    )
+    backdate(store, project_id, PROJECT_PROGRESS_STALE_S + 60)
+    store = ProjectRegistry(tmp_path / "config")
+
+    class _SyncAndTurnStream:
+        def __init__(self) -> None:
+            self.turn_requests: list[ChatRequest] = []
+            self.sync_requests: list[ChatRequest] = []
+            self._turn_script: list[list[StreamEvent]] = [
+                # Turn 1: worked tool -> prose -> Tier-1 stale reminder -> update -> prose
+                worked_turn("c-list"),
+                prose("Done checking."),
+                tool_call(
+                    "c-upd",
+                    "project",
+                    {
+                        "op": "update",
+                        "name": "payments-migration",
+                        "progress": "2026-12-08: refreshed",
+                    },
+                ),
+                prose("Updated progress."),
+                # Turn 2: todo done (fresh project -> Tier-2 compact sync VERDICT: update)
+                # -> Tier-2 project reminder -> milestone update -> prose
+                tool_call("c-todo", "todo", {"op": "done", "items": ["finish m1"]}),
+                prose("Completed m1."),
+                tool_call(
+                    "c-ms",
+                    "project",
+                    {
+                        "op": "milestone",
+                        "name": "payments-migration",
+                        "milestone": "m1",
+                        "milestone_completed": True,
+                        "progress": "2026-12-08: m1 done",
+                    },
+                ),
+                prose("Milestone synced."),
+                # Turn 3: simple chat turn (neither reminder may vanish!)
+                prose("Acknowledged."),
+            ]
+
+        def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+            if request.purpose == "project_sync":
+                self.sync_requests.append(request)
+                events = prose(
+                    "VERDICT: update\nACTIONS:\n"
+                    "- Mark milestone 'm1' complete on payments-migration"
+                )
+            else:
+                idx = len(self.turn_requests)
+                self.turn_requests.append(request)
+                events = self._turn_script[idx] if idx < len(self._turn_script) else []
+
+            async def gen():
+                for ev in events:
+                    yield ev
+                if not events:
+                    yield StreamEndEvent(stop_reason="stop")
+
+            return gen()
+
+    stream = _SyncAndTurnStream()
+    context = ToolContext(cwd=str(tmp_path), session_id=SESSION, project_registry=store)
+    tools = create_tools(context, ["project", "todo"])
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+        project_registry=store,
+    )
+
+    # Turn 1: triggers Tier-1 stale project reminder (R1).
+    await session.prompt("check payments-migration")
+    assert len(stream.turn_requests) == 4
+    r1_list = _project_reminder_pairs(stream.turn_requests[2].messages)
+    assert len(r1_list) == 1
+    r1 = r1_list[0]
+    assert "payments-migration" in r1[1]
+    # Call 3 (after project op=update refreshed the project!) MUST keep R1 byte-identical.
+    assert _project_reminder_pairs(stream.turn_requests[3].messages) == [r1]
+
+    # Turn 2: triggers Tier-2 compact sync -> R2, while R1 stays pinned!
+    builtin.TODO_STORE[SESSION] = [{"text": "finish m1", "status": "pending"}]
+    await session.prompt("finish milestone m1")
+    assert len(stream.sync_requests) == 1
+    assert stream.sync_requests[0].isolated is True
+    assert len(stream.turn_requests) == 8
+    # Call 4 & 5 still carry R1 across the new user turn.
+    assert _project_reminder_pairs(stream.turn_requests[4].messages) == [r1]
+    assert _project_reminder_pairs(stream.turn_requests[5].messages) == [r1]
+    # Call 6 carries BOTH R1 (not evicted!) and Tier-2 R2.
+    r1_r2 = _project_reminder_pairs(stream.turn_requests[6].messages)
+    assert len(r1_r2) == 2
+    assert r1_r2[0] == r1
+    r2 = r1_r2[1]
+    assert "Mark milestone 'm1' complete on payments-migration" in r2[1]
+    # Call 7 (after milestone updated) still carries BOTH R1 and R2 byte-identical.
+    assert _project_reminder_pairs(stream.turn_requests[7].messages) == [r1, r2]
+
+    # Turn 3: next user turn advances sync_turn_seq, yet BOTH dispatched R1 and R2 stay pinned!
+    await session.prompt("just chatting")
+    assert len(stream.turn_requests) == 9
+    assert _project_reminder_pairs(stream.turn_requests[8].messages) == [r1, r2]
+
+    # _wire_legal_snapshot render matches dispatched turn prefix byte-for-byte.
+    snap = session._render_history(session._wire_legal_snapshot(), read_only=True)
+    assert _project_reminder_pairs(snap) == [r1, r2]
+    dispatched_len = len(stream.turn_requests[8].messages)
+    assert [(m.id, m.role, m.text) for m in snap[:dispatched_len]] == [
+        (m.id, m.role, m.text) for m in stream.turn_requests[8].messages
+    ]
+
+    # _render_for_compaction strips all unpersisted reminders; transcript never leaks them.
+    assert _project_reminder_pairs(session._render_for_compaction()) == []
+    raw_transcript = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert "<system-reminder>" not in raw_transcript
+    assert PROJECT_REMINDER_MESSAGE_TYPE not in raw_transcript
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_unsent_project_reminders_still_expire_before_dispatch(tmp_path) -> None:
+    """Unsent Tier-1 and Tier-2 project reminders on Gemini 4+ expire normally before dispatch."""
+    store = stale_store(tmp_path, "payments-migration")
+    session = Session(
+        model=GEMINI_4_MODEL,
+        stream_fn=ScriptedStream([]),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+        project_registry=store,
+    )
+    stale = stale_projects_for_session(store, SESSION)
+    tier1 = CustomMessage(
+        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+        attribution="system",
+        details={
+            "text": _project_reminder_text(stale),
+            "fingerprint": stale_projects_fingerprint(stale),
+        },
+    )
+    tier2 = CustomMessage(
+        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+        attribution="system",
+        details={
+            "text": "<system-reminder>\nSync m1\n</system-reminder>",
+            "sync_fingerprint": (("id", "active", 1, 1, 0, 0),),
+            "sync_turn_seq": session._project_sync_turn_seq,
+        },
+    )
+    session._context.messages.extend([Message.user("work"), tier1, tier2])
+
+    # Before dispatch, refresh the project and advance sync_turn_seq -> both expire.
+    project = store.get_project_by_name("payments-migration")
+    assert project is not None
+    store.update_project(project.id, ProjectEdit(progress="2026-12-08: fresh"), reporter=SESSION)
+    session._project_sync_turn_seq += 1
+
+    rendered = session._render_history(list(session._context.messages), read_only=True)
+    assert _project_reminder_pairs(rendered) == []
+    await session.dispose()
+
+
+def test_default_convert_to_llm_keeps_wire_pinned_reminders_alongside_newest() -> None:
+    """``wire_pinned=True`` lets already-dispatched reminders survive a newer nudge
+    while unpinned older reminders still follow the newest-only drop rule."""
+    pinned_todo = CustomMessage(
+        id="t1",
+        custom_type=TODO_REMINDER_MESSAGE_TYPE,
+        details={"text": "todo 1", "wire_pinned": True},
+    )
+    unpinned_todo = CustomMessage(
+        id="t2",
+        custom_type=TODO_REMINDER_MESSAGE_TYPE,
+        details={"text": "todo 2"},
+    )
+    newest_todo = CustomMessage(
+        id="t3",
+        custom_type=TODO_REMINDER_MESSAGE_TYPE,
+        details={"text": "todo 3"},
+    )
+    pinned_proj = CustomMessage(
+        id="p1",
+        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+        details={"text": "proj 1", "wire_pinned": True},
+    )
+    newest_proj = CustomMessage(
+        id="p2",
+        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+        details={"text": "proj 2"},
+    )
+    rendered = _default_convert_to_llm(
+        [
+            Message.user("hi"),
+            pinned_todo,
+            unpinned_todo,
+            pinned_proj,
+            newest_todo,
+            newest_proj,
+        ]
+    )
+    assert [(m.id, m.text) for m in rendered] == [
+        (rendered[0].id, "hi"),
+        ("t1", "todo 1"),
+        ("p1", "proj 1"),
+        ("t3", "todo 3"),
+        ("p2", "proj 2"),
+    ]

@@ -189,6 +189,8 @@ export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
 	/* Additive, optional for the same reason as the limit fields above. */
 	provider_name?: string;
+	/** Local daemon copy explaining passive allowance data, not provider prose. */
+	notes?: string | null;
 	account_index?: number;
 	account_count?: number;
 	state?: "available" | "partial" | "unavailable" | "reauth_required";

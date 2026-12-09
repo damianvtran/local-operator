@@ -123,7 +123,9 @@ def take_result(ref: ConversationFeedRef, body_hash: str) -> Any:
     """
 
     state = _ACTIVE.get()
-    if state is None:
+    if state is None or ref.edit_of is not None:
+        # An edit is never batch-screened (``prescreen_conversation_refs`` skips
+        # it), so no batch verdict may ever stand in for its forced review.
         return None
     entry = state.results.pop((ref.conversation_id, ref.message_id), None)
     if entry is None or entry[0] != body_hash:
@@ -229,6 +231,11 @@ async def prescreen_conversation_refs(
 
     candidates: list[tuple[ConversationFeedRef, Any, dict[str, Any]]] = []
     for ref in refs:
+        if ref.edit_of is not None:
+            # A human EDIT is screened alone by its handler (client design §5):
+            # it may be forced into owner review, and a batch verdict commits a
+            # receipt before the handler could apply that.
+            continue
         try:
             fetched = await _conversation._fetch_body(client, ref, owner, access)
         except Exception:  # noqa: BLE001 — the handler re-reads and decides

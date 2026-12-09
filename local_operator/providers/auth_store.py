@@ -77,7 +77,7 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from local_operator.paths import config_dir
 from local_operator.providers.registry import (
@@ -1253,6 +1253,10 @@ def _identity_key_for(provider: str, credential: dict[str, Any]) -> str | None:
         bedrock_identity = identity_key(credential)
         if bedrock_identity is not None:
             return bedrock_identity
+    if provider == "google-ai-ultra":
+        # Only a verified Google subject can replace a row; email is display
+        # data and can change while the same account retains its selection.
+        return str(credential["account_id"])
     if credential.get("type") == "api_key" or credential.get("source") == "login":
         return None
     custody = credential.get(MESH_CUSTODY_IDENTITY_KEY)
@@ -2672,7 +2676,9 @@ class AuthStore:
             logger.debug("bridge display purge after logout failed", exc_info=True)
 
     def upsert_credential(self, provider: str, credential: dict[str, Any]) -> StoredCredential:
-        """Seal Muse/Bedrock secrets before metadata serialization; preserve other providers."""
+        """Seal device-local secrets before metadata serialization."""
+        if self._storage_id(provider) == "google-ai-ultra":
+            return self._upsert_google_ai_ultra(credential)
         if self._storage_id(provider) == "bedrock":
             return self._upsert_bedrock_credential(credential)
         if self._storage_id(provider) != "meta-muse":
@@ -2700,6 +2706,101 @@ class AuthStore:
             if old.id == row.id:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
+
+    def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
+        from local_operator.providers.google_ai_ultra_credentials import (
+            REF_FIELD,
+            delete_key,
+            seal_credential,
+        )
+
+        base = self._config_dir or self._db_path.parent
+        sealed = seal_credential(credential, base)
+        prior = None
+        try:
+            with self._conn.transaction():
+                # Serialize the replacement and the reference lookup. On a
+                # same-sub relogin preserve the explicit account choice and
+                # delete precisely the prior key, not a sibling's enrollment.
+                prior = next(
+                    (
+                        row
+                        for row in self.list_credentials("google-ai-ultra", include_disabled=True)
+                        if row.data.get("account_id") == sealed["account_id"]
+                    ),
+                    None,
+                )
+                if prior is not None:
+                    if prior.data.get("selected") is True:
+                        sealed["selected"] = True
+                    if isinstance(prior.data.get("allowance_observation"), dict):
+                        # The allowance belongs to the Google subject, not its
+                        # expiring consent grant or locally rotated proof key.
+                        sealed["allowance_observation"] = prior.data["allowance_observation"]
+                    # The send watermark, unlike the display, belongs to the
+                    # replaced grant. In-flight writes still check its key ref.
+                row = self._upsert_credential_metadata("google-ai-ultra", sealed, _notify=False)
+        except BaseException:
+            if not any(
+                entry.data.get(REF_FIELD) == sealed[REF_FIELD]
+                for entry in self.list_credentials("google-ai-ultra", include_disabled=True)
+            ):
+                delete_key(sealed, base)
+            raise
+        if prior is not None:
+            delete_key(prior.data, base)
+        return self._after_credential_write("google-ai-ultra", row.id)
+
+    @staticmethod
+    def google_ai_ultra_account(rows: Iterable[StoredCredential]) -> StoredCredential | None:
+        """Use the explicit choice or the first saved plan account, never a quota pool."""
+        first = None
+        for row in rows:
+            if (
+                row.provider != "google-ai-ultra"
+                or row.credential_type != "oauth"
+                or row.disabled_cause
+            ):
+                continue
+            if row.data.get("selected") is True:
+                return row
+            if first is None:
+                first = row
+        return first
+
+    def select_google_ai_ultra_account(self, credential_id: int) -> bool:
+        """Choose the OAuth row, never an ambient/API-key credential."""
+        if not 0 < credential_id < 2**63:
+            return False
+        with self._conn.transaction():
+            row = self.get_credential(credential_id)
+            if (
+                row is None
+                or row.provider != "google-ai-ultra"
+                or row.credential_type != "oauth"
+                or row.disabled_cause is not None
+            ):
+                self._conn.commit()
+                return False
+            self._conn.execute(
+                "UPDATE auth_credentials SET data = CASE WHEN id = ? "
+                "THEN json_set(data, '$.selected', json('true')) "
+                "ELSE json_remove(data, '$.selected') END "
+                "WHERE provider = 'google-ai-ultra'",
+                (row.id,),
+            )
+            self._conn.commit()
+        self._publish_account_file()
+        return True
+
+    def remove_google_ai_ultra_account(self, credential_id: int) -> bool:
+        if not 0 < credential_id < 2**63:
+            return False
+        row = self.get_credential(credential_id)
+        if row is None or row.provider != "google-ai-ultra" or row.credential_type != "oauth":
+            return False
+        self.delete_credential(row.id)
+        return True
 
     def _upsert_bedrock_credential(self, credential: dict[str, Any]) -> StoredCredential:
         """Bedrock seal hook: secret -> encrypted store, descriptor -> auth.db.
@@ -3203,6 +3304,56 @@ class AuthStore:
         ).fetchone()
         return self._row_to_credential(row) if row else None
 
+    def record_google_ai_ultra_outcome(
+        self,
+        access: OAuthAccess,
+        outcome: Literal["exhausted", "served", "unauthorized"],
+        *,
+        sent_at_ms: int,
+        retry_after_ms: int | None = None,
+    ) -> bool:
+        """Keep only provider-proven allowance data and never cross enrollment."""
+        from local_operator.providers.google_ai_ultra_credentials import REF_FIELD
+
+        ref = (access.raw or {}).get(REF_FIELD)
+        if access.kind != "oauth" or not ref:
+            return False
+        observed_at = self._now_ms()
+
+        def update(data: dict[str, Any]) -> bool:
+            if data.get(REF_FIELD) != ref:
+                return False  # removed or re-enrolled while the request was in flight
+            if outcome == "unauthorized":
+                if data.get("access") != access.access_token:
+                    return False  # a newer access token arrived while this one was in use
+                # Delay renewal until the next actual request, on this same row.
+                data["expires"] = min(data.get("expires") or observed_at, observed_at)
+                return True
+            # Keep ordering even when success leaves no usage to display. At
+            # the same millisecond, a serving turn wins over exhaustion: the
+            # timestamps cannot prove that the 429 was from a later send.
+            last = data.get("allowance_outcome")
+            if isinstance(last, dict):
+                last_sent = last.get("sent_at")
+                if type(last_sent) is int and (
+                    sent_at_ms < last_sent
+                    or (sent_at_ms == last_sent and (outcome == "exhausted" or last.get("served")))
+                ):
+                    return False
+            data["allowance_outcome"] = {"sent_at": sent_at_ms, "served": outcome == "served"}
+            if outcome == "served":
+                data.pop("allowance_observation", None)
+            else:
+                data["allowance_observation"] = {
+                    "observed_at": observed_at,
+                    "resets_at": (
+                        (observed_at + retry_after_ms) if retry_after_ms is not None else None
+                    ),
+                }
+            return True
+
+        return self._update_payload(access.credential_id, update)
+
     def record_muse_usage(self, access: OAuthAccess, value: object) -> bool:
         """Retain a passive receipt only on the account/key that actually served.
 
@@ -3261,6 +3412,23 @@ class AuthStore:
     def delete_credential(self, credential_id: int) -> None:
         """Remove a row entirely (logout)."""
         row = self.get_credential(credential_id)
+        if row is not None and row.provider == "google-ai-ultra":
+            from local_operator.providers.google_ai_ultra_credentials import delete_key
+
+            with self._conn.transaction():
+                row = self.get_credential(credential_id)
+                if row is None:
+                    self._conn.commit()
+                    return
+                self._conn.execute(
+                    "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
+                )
+                self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
+                self._conn.commit()
+            # Never erase a working signing key if the row deletion fails.
+            delete_key(row.data, self._config_dir or self._db_path.parent)
+            self._publish_account_file()
+            return
         if row is not None and row.provider == "bedrock":
             # Metadata first, then the sealed secret: a failed delete must
             # never leave a row pointing at a ref that no longer exists.
@@ -3359,7 +3527,8 @@ class AuthStore:
     ) -> int:
         """Logout: wipe every credential stored under ``provider``. Returns count."""
         rows = self.list_credentials(
-            provider, include_disabled=self._storage_id(provider) == "meta-muse"
+            provider,
+            include_disabled=self._storage_id(provider) in ("meta-muse", "google-ai-ultra"),
         )
         for row in rows:
             self.delete_credential(row.id)
@@ -3541,6 +3710,14 @@ class AuthStore:
         provider that refreshes its own rows), then the flavour that aliases
         onto it.
         """
+        if provider == "google-ai-ultra":
+            from functools import partial
+
+            from local_operator.providers.oauth.google_ai_ultra import (
+                refresh_google_ai_ultra,
+            )
+
+            return partial(refresh_google_ai_ultra, base=self._config_dir or self._db_path.parent)
         definition = get_provider_definition(provider)
         if definition is not None and definition.refresh_token is not None:
             return definition.refresh_token
@@ -4007,6 +4184,9 @@ class AuthStore:
         is NOT a tombstone. An unreadable marker must never suppress a refresh
         that might work, so "unknown" has to fall on the side that keeps trying.
         """
+        expiry = creds.get("refresh_expires")
+        if creds.get("dpop_secret_ref") and type(expiry) is int and expiry <= AuthStore._now_ms():
+            return expiry
         marker = creds.get(GRANT_DEAD_AT_KEY)
         if isinstance(marker, bool) or not isinstance(marker, (int, float)):
             return None
@@ -6408,6 +6588,8 @@ class AuthStore:
         It must never be used to return a bearer to a remote catalogue requester.
         """
         provider = self._storage_id(provider)
+        if provider == "google-ai-ultra":
+            return None  # Its fixed catalogue does not need or return a grant.
         # A mesh catalogue is read with already-approved OWNER row identities.
         # Filter before refresh, not after bearer selection: a denied login must
         # never incur an IdP request. Ambient keys cannot satisfy a row-scoped
@@ -6801,6 +6983,20 @@ class AuthStore:
             if not read_only:
                 self._set_sticky(provider, session_id, credential_id)
 
+        if self._storage_id(provider) == "google-ai-ultra":
+            # The subscription is one explicitly chosen account. Another row,
+            # command-line key, project, or endpoint cannot inherit its turn.
+            if persisted_kinds is not None and "oauth" not in persisted_kinds:
+                return None, None
+            return await self._resolve_google_ai_ultra(
+                session_id,
+                force_refresh=force_refresh,
+                read_only=read_only,
+                local_oauth_only=local_oauth_only,
+                exclude_keys=exclude_keys,
+                exclude_credential_ids=exclude_credential_ids,
+            )
+
         # 1. Runtime override
         runtime = self._runtime_overrides.get(provider)
         if runtime and persisted_kinds is None:
@@ -6968,6 +7164,67 @@ class AuthStore:
             )
 
         return None, None
+
+    async def _resolve_google_ai_ultra(
+        self,
+        session_id: str | None,
+        *,
+        force_refresh: bool,
+        read_only: bool,
+        local_oauth_only: bool,
+        exclude_keys: Collection[str] | None,
+        exclude_credential_ids: Collection[int] | None,
+    ) -> tuple[str | None, StoredCredential | None]:
+        from local_operator.providers.google_ai_ultra_credentials import load_key
+        from local_operator.providers.oauth.callback_server import ConfigurationError
+        from local_operator.providers.oauth.google_ai_ultra import DesktopClient
+
+        provider = "google-ai-ultra"
+        rows = [row for row in self.list_credentials(provider) if row.credential_type == "oauth"]
+        boundary = getattr(self, "_account_request_boundaries", {}).get(session_id)
+        pinned = boundary.picks.get(provider) if boundary is not None else None
+        # Remember the initial decision across the whole request, even if an
+        # account-control action arrives during streaming or a refresh awaits.
+        row = (
+            next((entry for entry in rows if entry.id == pinned), None)
+            if pinned is not None
+            else self.google_ai_ultra_account(rows)
+        )
+        if row is None or row.id in (exclude_credential_ids or ()):
+            return None, None
+        if not read_only:
+            self._set_sticky(provider, session_id, row.id)
+        try:
+            configured = DesktopClient.configured().client_id
+        except ConfigurationError:
+            return None, row
+        if row.data.get("client_id") != configured:
+            return None, row
+        if local_oauth_only and (force_refresh or self._needs_refresh(row.data)):
+            return None, row
+        if (
+            await asyncio.to_thread(load_key, row.data, self._config_dir or self._db_path.parent)
+            is None
+        ):
+            return None, row
+        try:
+            creds = await self._ensure_oauth_fresh(row, force=force_refresh)
+        except AuthStoreError:
+            if force_refresh:
+                raise
+            return None, row
+        key = creds.get("access")
+        stored = self.get_credential(row.id)
+        if (
+            not isinstance(key, str)
+            or not key
+            or key in (exclude_keys or ())
+            or stored is None
+            or stored.disabled_cause is not None
+            or stored.data.get("dpop_secret_ref") != creds.get("dpop_secret_ref")
+        ):
+            return None, row
+        return key, stored
 
     async def get_persisted_api_key(
         self,

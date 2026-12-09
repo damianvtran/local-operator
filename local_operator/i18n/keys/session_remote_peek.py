@@ -11,3 +11,14 @@ from ..messages import Msg
 
 def display_too_large(*, bytes: str, messages: str) -> Msg:
     return Msg("session.remote_peek.display_too_large", {"bytes": bytes, "messages": messages})
+
+
+def journal_fallback() -> Msg:
+    return Msg("session.remote_peek.journal_fallback", {})
+
+
+def window_trimmed(*, shown: str, requested: str, limit: str) -> Msg:
+    return Msg(
+        "session.remote_peek.window_trimmed",
+        {"shown": shown, "requested": requested, "limit": limit},
+    )

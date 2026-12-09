@@ -16,7 +16,9 @@ import copy
 import hashlib
 import re
 import threading
+from collections import deque
 from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -35,9 +37,15 @@ from local_operator.harness.types import (
 )
 from local_operator.tools.result_normalize import (
     RESULT_NORMALIZATION_DEFAULT,
+    elide_unchanged_snapshot_lines,
+    is_eligible_snapshot_text,
+    is_search_tool,
+    is_snapshot_tool,
     normalize_tool_text,
     seen_url_key,
     shown_urls,
+    snapshot_exact_hash,
+    snapshot_header_and_body_lines,
 )
 
 if TYPE_CHECKING:
@@ -653,6 +661,80 @@ class SeenUrlLedger:
         return len(self._keys)
 
 
+class SnapshotDiffLedger:
+    """Recent multi-line MCP snapshot lines already shown in one session's context.
+
+    Mirrors :class:`SeenUrlLedger` for non-search, non-JSON structured snapshot
+    tools (accessibility/UI trees, DOM listings, table dumps, status listings).
+    Holding the last ``max_history`` snapshots per tool allows repeated calls —
+    including alternating between two views — to emit only the header and
+    changed/new lines at tool-result creation time with zero cached-prefix
+    invalidation. Dropped automatically on compaction and session disposal via
+    :meth:`McpManager.forget_seen_urls`.
+    """
+
+    MAX_TOOLS_DEFAULT = 16
+    MAX_HISTORY_PER_TOOL = 2
+    MAX_LINES_PER_SNAPSHOT = 2_048
+
+    def __init__(
+        self,
+        *,
+        max_tools: int = MAX_TOOLS_DEFAULT,
+        max_history: int = MAX_HISTORY_PER_TOOL,
+        max_lines_per_snapshot: int = MAX_LINES_PER_SNAPSHOT,
+    ) -> None:
+        self.lock = threading.Lock()
+        self._max_tools = max(1, int(max_tools))
+        self._max_history = max(1, int(max_history))
+        self._max_lines_per_snapshot = max(1, int(max_lines_per_snapshot))
+        # LRU dict: tool_key -> (last_header, last_exact_hash, deque[frozenset[str]])
+        self._entries: dict[str, tuple[str, str | None, deque[frozenset[str]]]] = {}
+
+    def snapshot(
+        self, tool_key: str
+    ) -> tuple[str | None, frozenset[str], frozenset[str], str | None]:
+        """Return ``(last_header, recent_union, prev_lines, last_exact_hash)``."""
+        entry = self._entries.get(tool_key)
+        if entry is None:
+            return None, frozenset(), frozenset(), None
+        last_header, last_exact_hash, history = entry
+        if not history:
+            return last_header, frozenset(), frozenset(), last_exact_hash
+        merged: set[str] = set()
+        for snap in history:
+            merged.update(snap)
+        return last_header, frozenset(merged), history[-1], last_exact_hash
+
+    def record(
+        self,
+        tool_key: str,
+        header: str,
+        body_lines: Iterable[str],
+        *,
+        exact_hash: str | None = None,
+    ) -> None:
+        if not tool_key:
+            return
+        collected: set[str] = set()
+        for line in body_lines:
+            if line:
+                collected.add(line)
+                if len(collected) >= self._max_lines_per_snapshot:
+                    break
+        if not collected:
+            return
+        existing = self._entries.pop(tool_key, None)
+        history = existing[2] if existing is not None else deque(maxlen=self._max_history)
+        history.append(frozenset(collected))
+        self._entries[tool_key] = (header, exact_hash, history)
+        while len(self._entries) > self._max_tools:
+            del self._entries[next(iter(self._entries))]
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
 def format_mcp_result(
     result: CallToolResult | dict[str, Any],
     tool_call_id: str = "",
@@ -664,16 +746,18 @@ def format_mcp_result(
     mcp_tool_name: str = "",
     search_snippet_chars: int = 0,
     seen_urls: SeenUrlLedger | None = None,
+    snapshot_diffs: SnapshotDiffLedger | None = None,
     text_rendering: bool = False,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
     See ``_format_mcp_result`` for the flattening. ``seen_urls`` is the
-    session's ``SeenUrlLedger``: under a normalizing mode its snapshot drives
-    seen-URL snippet elision, and the URLs this result shows the model are
-    recorded in it afterwards, under its lock (see ``SeenUrlLedger`` for why).
-    ``text_rendering`` is ``mcp.result_text_rendering``
-    (``result_normalize.render_result_text``).
+    session's ``SeenUrlLedger`` and ``snapshot_diffs`` is the session's
+    ``SnapshotDiffLedger``: under a normalizing mode their snapshots drive
+    seen-URL snippet elision and multi-line snapshot line-diff elision, and
+    only content that actually reaches the model (non-error, non-spilled) is
+    recorded back under lock. ``text_rendering`` is
+    ``mcp.result_text_rendering`` (``result_normalize.render_result_text``).
     """
     kwargs: dict[str, Any] = {
         "producer_scope": producer_scope,
@@ -682,22 +766,72 @@ def format_mcp_result(
         "search_snippet_chars": search_snippet_chars,
         "text_rendering": text_rendering,
     }
-    if seen_urls is None or normalization == "off":
+    if normalization == "off" or (seen_urls is None and snapshot_diffs is None):
         return _format_mcp_result(result, tool_call_id, tool_name, context, **kwargs)
-    with seen_urls.lock:
+    # Canonical lock order (seen_urls -> snapshot_diffs) avoids any deadlock.
+    snapshot_key = tool_name or mcp_tool_name
+    use_snapshot_diff = (
+        snapshot_diffs is not None
+        and bool(snapshot_key)
+        and is_snapshot_tool(mcp_tool_name)
+        and not is_search_tool(mcp_tool_name)
+    )
+    with ExitStack() as stack:
+        if seen_urls is not None:
+            stack.enter_context(seen_urls.lock)
+        if use_snapshot_diff and snapshot_diffs is not None:
+            stack.enter_context(snapshot_diffs.lock)
         shown: list[str] = []
+        recorded_snapshots: list[tuple[str, tuple[str, ...], str]] = []
+        truncation_flag: list[bool] = []
+        prev_header: str | None = None
+        prev_lines: frozenset[str] = frozenset()
+        last_snap_lines: frozenset[str] = frozenset()
+        last_exact_hash: str | None = None
+        if use_snapshot_diff and snapshot_diffs is not None:
+            prev_header, prev_lines, last_snap_lines, last_exact_hash = snapshot_diffs.snapshot(
+                snapshot_key
+            )
         formatted = _format_mcp_result(
             result,
             tool_call_id,
             tool_name,
             context,
-            seen=seen_urls.snapshot(),
-            shown=shown,
+            seen=seen_urls.snapshot() if seen_urls is not None else frozenset(),
+            shown=shown if seen_urls is not None else None,
+            prev_snapshot_header=prev_header,
+            prev_snapshot_lines=prev_lines,
+            last_snapshot_lines=last_snap_lines,
+            last_snapshot_exact_hash=last_exact_hash,
+            recorded_snapshots=recorded_snapshots if use_snapshot_diff else None,
+            truncation_flag=truncation_flag if use_snapshot_diff else None,
             **kwargs,
         )
         if not formatted.is_error:
             text = formatted.text
-            seen_urls.record(url for url in shown if url in text)
+            if seen_urls is not None:
+                seen_urls.record(url for url in shown if url in text)
+            if use_snapshot_diff and snapshot_diffs is not None and len(recorded_snapshots) == 1:
+                was_truncated = bool(truncation_flag and truncation_flag[0])
+                snap_header, snap_lines, exact_hash = recorded_snapshots[0]
+                if not was_truncated:
+                    snapshot_diffs.record(
+                        snapshot_key,
+                        snap_header,
+                        snap_lines,
+                        exact_hash=exact_hash,
+                    )
+                else:
+                    # Only record lines that actually survived inline before
+                    # spill/truncation, and never allow truncated snapshots to
+                    # match future exact-duplicate receipts.
+                    visible = {line for line in text.splitlines() if line.strip()}
+                    snapshot_diffs.record(
+                        snapshot_key,
+                        snap_header,
+                        (line for line in snap_lines if line in visible),
+                        exact_hash=None,
+                    )
         return formatted
 
 
@@ -714,6 +848,12 @@ def _format_mcp_result(
     text_rendering: bool = False,
     seen: frozenset[str] = frozenset(),
     shown: list[str] | None = None,
+    prev_snapshot_header: str | None = None,
+    prev_snapshot_lines: frozenset[str] = frozenset(),
+    last_snapshot_lines: frozenset[str] = frozenset(),
+    last_snapshot_exact_hash: str | None = None,
+    recorded_snapshots: list[tuple[str, tuple[str, ...], str]] | None = None,
+    truncation_flag: list[bool] | None = None,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
@@ -762,6 +902,20 @@ def _format_mcp_result(
 
     parts: list[str] = []
     images: list[ImageContent] = []
+    # Count non-resource text blocks up front so multi-block MCP results never
+    # mix diffed/identical blocks or consume multiple history slots per call.
+    non_resource_text_blocks = sum(
+        1
+        for blk in blocks
+        if (
+            (blk.get("type") if isinstance(blk, dict) else blk.type) not in {"image", "resource"}
+            and (
+                (_dict_block_text(blk) if isinstance(blk, dict) else _model_block_text(blk))
+                is not None
+            )
+        )
+    )
+    single_text_block = non_resource_text_blocks == 1
     for block in blocks:
         has_claim = producer_scope is not None and _capture_claim_of(block) is not None
         image, placeholder, source_sha256 = _block_image(block, compute_source_sha256=has_claim)
@@ -795,6 +949,7 @@ def _format_mcp_result(
             # ``local_operator.tools.result_normalize``.
             if shown is not None:
                 shown.extend(shown_urls(rendered, tool_name=mcp_tool_name))
+            raw_rendered = rendered
             rendered = normalize_tool_text(
                 rendered,
                 normalization,
@@ -803,6 +958,28 @@ def _format_mcp_result(
                 seen_urls=seen,
                 text_rendering=text_rendering,
             )
+            # Check raw pre-normalization text too so JSON payloads rewritten by
+            # text_rendering (columnar tables, rendered web pages) are never
+            # snapshot-diffed or stripped of their schema/URL boundaries.
+            if (
+                recorded_snapshots is not None
+                and single_text_block
+                and normalization != "off"
+                and is_eligible_snapshot_text(raw_rendered)
+                and is_eligible_snapshot_text(rendered)
+            ):
+                snap_header, snap_body = snapshot_header_and_body_lines(rendered)
+                exact_hash = snapshot_exact_hash(rendered)
+                recorded_snapshots.append((snap_header, snap_body, exact_hash))
+                if prev_snapshot_lines:
+                    rendered, _elided = elide_unchanged_snapshot_lines(
+                        rendered,
+                        previous_header=prev_snapshot_header,
+                        previous_lines=prev_snapshot_lines,
+                        last_snapshot_lines=last_snapshot_lines,
+                        last_exact_hash=last_snapshot_exact_hash,
+                        tool_name=mcp_tool_name or tool_name,
+                    )
         parts.append(rendered)
 
     text = "\n\n".join(parts)
@@ -819,7 +996,11 @@ def _format_mcp_result(
         # A session without ``read`` cannot page a spill, so its MCP results are
         # inlined up to the larger bound instead of cut at 8 KiB behind a footer
         # it cannot follow (see ``UNREADABLE_SPILL_INLINE_LIMIT_CHARS``).
+        pre_spill_text = text
         text, spill = spill_truncate(text, tool_name, context, result_inline_limit(context))
+        was_truncated = spill is not None or text != pre_spill_text
+        if truncation_flag is not None and was_truncated:
+            truncation_flag.append(True)
         if spill is not None:
             details.update(spill)
             if server_result is not None:

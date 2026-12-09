@@ -9,6 +9,11 @@
     "tone": "calm, factual",
     "note": "Says three facts: a message to the owner's agent was held; the reason is that it may be asking the agent to take on NEW work (not that it is harmful); the owner can open Agent messages to deliver or discard it. 'Deliver' and 'discard' are the two button names in the app. Must not name the sender or the place, and must not suggest urgency."
   },
+  "cli.team_bridge_hold.review.body": {
+    "role": "local owner notification (inbox item) body for one held message whose hold is a plain review, not a work-scope hold",
+    "tone": "calm, factual",
+    "note": "Raised for a held message from a person (not an agent). Says two facts: a message to the owner's agent was held for the owner's review; the owner can open Agent messages to deliver or discard it. It deliberately gives NO reason, sender, conversation, body or hold code: this text can reach a phone lock screen. Unlike cli.team_bridge_hold.held.body it must NOT say the message may ask the agent to take on new work. 'Deliver' and 'discard' are the two button names in the app. Must not suggest urgency."
+  },
   "cli.team_bridge_hold.more.title": {
     "role": "local owner notification title, the single overflow item once ten held-message notices are standing",
     "tone": "calm, factual",
@@ -38,5 +43,11 @@
     "role": "local owner notification body after Discard",
     "tone": "calm, factual",
     "note": "States that the message was discarded and that the sender was told it was not delivered. Do not say 'deleted' or 'blocked'."
+  },
+  "cli.team_bridge_hold.superseded.body": {
+    "role": "refusal text returned by the desktop Agent messages holds API (409, code hold_superseded) when the owner presses Deliver or Discard on a held message whose sender has since EDITED it; the review moved to the new version, which appears as its own held item",
+    "tone": "plain, calm, tells the user what to do instead",
+    "width": "one or two short sentences; shown inline on the held-message row or as a toast",
+    "note": "'Review' is the same owner review of held messages as the other strings here (deliver or discard); 'the new version' is the edited message. Nothing was delivered or discarded. No placeholders."
   }
 }

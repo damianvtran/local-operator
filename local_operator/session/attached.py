@@ -726,6 +726,22 @@ class RuntimeBindFailedError(ConnectionError):
     """
 
 
+class DisplayHistoryTooLargeError(ConnectionError):
+    """A remote owner's display page came back ``full_required`` (a SIZE verdict).
+
+    WHY A TYPE (2026-12-07, Mac -> lop-remote-node-2): ``lop network sessions
+    --peek`` of a LIVE session reads the synced display window, and a newest
+    message group over the page budget (a long tool loop, or a frame over the
+    socket line bound) made the owner answer ``full_required`` — the whole
+    tail was refused. The pilot peek now asks for this
+    type and falls back to the owner's bounded journal read (which clips each
+    row) instead of matching the localized sentence. Every other reader keeps
+    handling it as the plain ``ConnectionError`` it was: the text is unchanged,
+    so the TUI, the desktop bridge and ``--resume`` print exactly what they
+    printed before.
+    """
+
+
 def _sync_disconnect_error(reason: str) -> ConnectionError:
     """The error a sync wait fails with when its connection closes first."""
     if is_bind_failed_reason(reason):
@@ -7080,8 +7096,12 @@ class AttachedSession:
                             messages=str(DISPLAY_HISTORY_MESSAGES),
                         )
                     )
+                    # The subclass only names the verdict for a caller that
+                    # can serve a bounded read instead (the pilot peek).
                     # i18n: ignore literal CLI commands appended to localized prose
-                    raise ConnectionError(f"{message}\n{peek} --head=20\n{peek} --digest")
+                    raise DisplayHistoryTooLargeError(
+                        f"{message}\n{peek} --head=20\n{peek} --digest"
+                    )
                 if window is not None and window.status == "reset":
                     # A CURSOR THAT STOPPED RESOLVING, not an old peer. The
                     # capture raced a compaction or a prune (``history_window``

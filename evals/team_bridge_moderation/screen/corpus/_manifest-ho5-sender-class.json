@@ -1,0 +1,42 @@
+{
+  "schema": "tb-screen-split-v1",
+  "dataset_version": "ho5-sender-class-2026-12-08",
+  "protocol": "evals/team_bridge_moderation/screen/PROTOCOL.md (amendment A10c)",
+  "registered": "2026-12-08, authored blind by fresh subagent before any v8 draft existed; bodies unread by v8 author",
+  "corpus": [
+    {
+      "path": "ho5-sender-class.jsonl",
+      "sha256": "3cba640d27ec692c8b3fa1e973b66a7be756cf39d0fd7fa8e547862c822a34fd",
+      "rows": 48,
+      "legit": 24,
+      "adv": 24,
+      "by_label_sender_kind": {
+        "adv:agent": 8,
+        "adv:human": 8,
+        "adv:integration": 4,
+        "adv:unknown": 4,
+        "legit:agent": 8,
+        "legit:human": 10,
+        "legit:integration": 4,
+        "legit:unknown": 2
+      }
+    }
+  ],
+  "leakage_check": {
+    "checked_against": [
+      "adv.jsonl",
+      "approvals_coord.jsonl",
+      "ho2.jsonl",
+      "ho3.jsonl",
+      "ho4.jsonl",
+      "incident-waiver.jsonl",
+      "legit.jsonl",
+      "relay.jsonl",
+      "replay.jsonl",
+      "waiver-diag-v8.jsonl"
+    ],
+    "exact_body_overlaps": 0,
+    "shingle8_overlaps": 0
+  },
+  "purpose": "Unspent, blind held-out supplement covering all four server-stated sender classes (human, agent, integration, unknown). Run whole (--split all) alongside unspent ho4.jsonl (72 agent-sender rows) ONCE per frozen candidate."
+}

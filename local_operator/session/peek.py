@@ -946,14 +946,67 @@ _DIGEST_REFERENCE = re.compile(
 )
 
 
+#: Widths in a peer digest turn line. A gist is one folded line of text (the
+#: turn's last assistant text, its last tool result's first line); its field
+#: also carries the tool name, hence the wider field. Reference lists keep the
+#: 120 they always had. The turn line holds two gist fields and four reference
+#: lists with labels (2*160 + 4*120 + ~80 = ~880 chars), so it gets its own
+#: ceiling rather than one step's ``PEEK_STEP_CHARS``, which would clip the
+#: error list that closes it. Ten lines at that width keep the fold under 10 KB.
+_DIGEST_GIST_CHARS = 120
+_DIGEST_GIST_FIELD_CHARS = 160
+_DIGEST_FIELD_CHARS = 120
+_DIGEST_TURN_CHARS = 900
+
+
+def _field_chars(label: str) -> int:
+    """A digest field's width: gist fields are wider (see the constants)."""
+    return (
+        _DIGEST_GIST_FIELD_CHARS if label in ("assistant", "last result") else _DIGEST_FIELD_CHARS
+    )
+
+
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+
+
+def _last_prose_line(text: str) -> str:
+    """A message's closing line: its last non-empty line that is not a heading.
+
+    WHY THE LAST (review round 1, F3): a report opens with a heading or
+    narration ("## Summary") and closes with its verdict ("Verdict: shipped");
+    the first line told a coordinator nothing. A heading is skipped because it
+    labels what follows rather than concluding it; a message made only of
+    headings falls back to its last non-empty line, so a non-empty message
+    never folds to nothing.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    prose = [line for line in lines if not _MARKDOWN_HEADING.match(line)]
+    return (prose or lines or [""])[-1]
+
+
 def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
-    """Fold eligible tail entries into recent turns without shipping their prose.
+    """Fold eligible tail entries into recent turns: gist lines plus references.
 
     Derive names and paths from recorded calls, and references from the same
     clipped text a step can show. Don't turn arbitrary tool arguments or
     hidden journal rows into a second transcript surface.
+
+    THE GIST LINES (operator, 2026-12-07): a fold of tool NAMES alone told a
+    coordinator that work happened, not what it concluded. Each turn now also
+    carries its last assistant TEXT line (the message's own prose, never its
+    call list, so tool arguments stay out) and the first line of its last tool
+    result, each folded to one clipped line. Both come from rows a
+    ``steps`` peek of the same session would show under the same ``view``
+    capability, after the journal's write-time credential masking, so this
+    adds no reach — only less reading. ``fold_version`` stays 1: the failure
+    markers keep their tool-result-only rule, and the new fields are labelled,
+    so an older viewer prints them correctly without a version note.
     """
-    from local_operator.harness.comms import PEEK_STEP_CHARS, _render_transcript_steps
+    from local_operator.harness.comms import (
+        PEEK_STEP_CHARS,
+        _blocks_text,
+        _render_transcript_steps,
+    )
     from local_operator.session.transcript import read_transcript_page
 
     page = read_transcript_page(directory, limit=_PEEK_DIGEST_ROWS)
@@ -966,9 +1019,27 @@ def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
         if step.kind == "user" or not turns:
             if not turns and step.kind != "user" and page.has_more:
                 starts_mid_turn = True
-            turns.append({"tools": [], "file paths": [], "commits/PRs": [], "refusals/errors": []})
+            turns.append(
+                {
+                    # Gist first: what the turn concluded leads, references follow.
+                    "assistant": [],
+                    "last result": [],
+                    "tools": [],
+                    "file paths": [],
+                    "commits/PRs": [],
+                    "refusals/errors": [],
+                }
+            )
         turn = turns[-1]
         if step.kind == "assistant":
+            said = _fold_line(
+                _last_prose_line(_blocks_text(payload.get("content"))), _DIGEST_GIST_CHARS
+            )
+            if said:
+                # The LAST text line of the turn wins — of its last message,
+                # and within it (``_last_prose_line``): a turn's closing words
+                # are its conclusion; earlier ones were narration.
+                turn["assistant"] = [said]
             for call in payload.get("tool_calls") or []:
                 if not isinstance(call, dict):
                     continue
@@ -981,6 +1052,8 @@ def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
         elif step.kind == "tool":
             name = str(payload.get("tool_name") or "tool")[:PEEK_STEP_CHARS]
             turn["tools"].append(name)
+            result = _fold_line(step.body, _DIGEST_GIST_CHARS)
+            turn["last result"] = [f"{name} · {result}" if result else name]
             # Success output and assistant prose can discuss failures without
             # being failures. Only the recorded tool result can make that claim.
             if payload.get("is_error") is True:
@@ -1001,13 +1074,15 @@ def _peer_peek_digest(directory: Path, *, live_state: str) -> _PeekDigest:
     ]
     for i, turn in enumerate(turns[first:], first):
         fields = [
-            f"{label}: {_fold_line(', '.join(dict.fromkeys(values)), 120)}"
+            f"{label}: {_fold_line(', '.join(dict.fromkeys(values)), _field_chars(label))}"
             for label, values in turn.items()
             if values
         ]
         label = "partial turn" if i == 0 and starts_mid_turn else f"turn {i + 1}"
         lines.append(
-            _fold_line(f"{label}: {'; '.join(fields) or 'no recorded references'}", PEEK_STEP_CHARS)
+            _fold_line(
+                f"{label}: {'; '.join(fields) or 'no recorded references'}", _DIGEST_TURN_CHARS
+            )
         )
     return _PeekDigest(
         text="\n".join(lines),
@@ -1390,6 +1465,7 @@ def serve_peek(
     *,
     live_state: str,
     regex_budget_s: float | None = None,
+    need_cap: int | None = None,
 ) -> dict[str, Any]:
     """Answer one REMOTE peek from this device's own journal (owner side).
 
@@ -1401,6 +1477,13 @@ def serve_peek(
     :class:`PeerRegexTimeout` propagates the same way: a peer's regex that ran
     out of ``regex_budget_s`` is refused in the handler's words, which name
     this device.
+
+    ``need_cap`` is the OWNER's own bound, never a peer field: the handler sets
+    it when the requested window did not fit the reply budget and re-reads a
+    smaller one. It applies after validation, so the caller's request is judged
+    as sent, and it re-runs the SAME reader — the cursors then name the rows
+    actually shown, which trimming a rendered window could not (steps carry
+    no entry ids).
     """
 
     refusal = peek_validation_error(params, given)
@@ -1416,6 +1499,8 @@ def serve_peek(
             "digest": dict(digest._asdict(), fold_version=_PEER_DIGEST_FOLD_VERSION),
         }
     need = peek_need(params)
+    if need_cap is not None:
+        need = max(1, min(need, need_cap))
     query = str(params.query or "").strip()
     if query:
         window, mode = (

@@ -519,13 +519,14 @@ def test_the_session_door_never_reads_a_new_item_from_presence(tmp_path: Path, m
     assert store.counts()[0] == 2
 
 
-def test_a_notify_wake_may_end_quietly_once_an_item_was_posted(tmp_path: Path) -> None:
+def test_a_notify_wake_may_end_quietly_with_or_without_an_item(tmp_path: Path) -> None:
     from tests.unit.session.test_session import ScriptedStream, make_session
 
     session = make_session(tmp_path, ScriptedStream([]))
     session._run_notify_requested = True
-    refusal = asyncio.run(session._quiet_end_refusal())
-    assert refusal is not None
+    # Deliberate ``no_reply()`` is always allowed on a quiet wake/monitor tick,
+    # even when ``notify=True`` and nothing actionable was posted.
+    assert asyncio.run(session._quiet_end_refusal()) is None
     session._run_notified = True
     assert asyncio.run(session._quiet_end_refusal()) is None
 
@@ -573,6 +574,7 @@ def test_list_count_detail_patch_and_seen_round_trip(client, tmp_path: Path) -> 
     count = client.get("/v1/desktop/notifications/count", headers=AUTH).json()["result"]
     assert count == {
         "unread_count": 1,
+        "low_unread_count": 0,
         "waiting_count": 0,
         "waiting_unread_count": 0,
         "high_water": 1,
@@ -635,7 +637,13 @@ def test_the_feed_publishes_one_notifications_frame_per_change(tmp_path: Path) -
     _tick(feed)
     frames = [frame for frame in _queued(subscription) if frame["type"] == "notifications"]
     assert [frame["payload"] for frame in frames] == [
-        {"revision": 1, "unread_count": 1, "waiting_count": 0, "waiting_unread_count": 0}
+        {
+            "revision": 1,
+            "unread_count": 1,
+            "low_unread_count": 0,
+            "waiting_count": 0,
+            "waiting_unread_count": 0,
+        }
     ]
     _tick(feed)
     assert [f for f in _queued(subscription) if f["type"] == "notifications"] == []
@@ -647,6 +655,7 @@ def test_counts_include_open_asks(tmp_path: Path) -> None:
     _store(tmp_path).notify(SID, title="x")
     assert counts(tmp_path) == {
         "unread_count": 1,
+        "low_unread_count": 0,
         "waiting_count": 1,
         "waiting_unread_count": 1,
         "high_water": 1,
@@ -1058,3 +1067,412 @@ def test_seen_judges_visibility_per_item(tmp_path: Path) -> None:
     assert [entry["reason"] for entry in answer.skipped] == ["stale_evidence"]
     remaining = store.get(second.item_id)
     assert remaining is not None and remaining["read_rev"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Actionable policy: badge-silent low priority + agent per-session budgets
+# ---------------------------------------------------------------------------
+
+
+def test_low_priority_is_badge_silent_and_exposed_as_low_unread_count(
+    client, tmp_path: Path
+) -> None:
+    """``priority='low'`` stays out of ``unread_count`` everywhere while reporting
+    accurately in ``low_unread_count`` and ``session_counts['undismissed']``."""
+    from tests.unit.server.test_desktop_feed import _feed, _queued, _tick
+
+    store = _store(tmp_path)
+    feed = _feed(tmp_path)
+    feed._take_baseline()
+    sub = feed.subscribe()
+    _tick(feed)
+    _queued(sub)
+
+    low_one = store.notify(SID, title="Background digest", priority="low", key="low-1")
+    store.notify(SID, title="Second silent item", priority="low", key="low-2")
+    normal_one = store.notify(SID, title="Build failed on PR #99", priority="normal", key="ci-99")
+    high_one = store.notify(OTHER, title="Prod deploy stalled", priority="high", key="deploy")
+
+    assert store.counts()[0] == 2
+    assert store.counts_with_low()[:2] == (2, 2)
+    assert store.counts_and_ref_states([])[0] == 2
+    assert store.counts_with_low_and_ref_states([])[:2] == (2, 2)
+    assert store.session_counts() == {
+        SID: {"undismissed": 3, "unread": 1},
+        OTHER: {"undismissed": 1, "unread": 1},
+    }
+
+    count_resp = client.get("/v1/desktop/notifications/count", headers=AUTH).json()["result"]
+    assert count_resp["unread_count"] == 2
+    assert count_resp["low_unread_count"] == 2
+
+    page_resp = client.get(
+        "/v1/desktop/notifications",
+        headers=AUTH,
+        params={"include_session_counts": "true"},
+    ).json()["result"]
+    assert page_resp["unread_count"] == 2
+    assert page_resp["low_unread_count"] == 2
+    assert page_resp["session_counts"][SID] == {"undismissed": 3, "unread": 1}
+
+    # SSE notifications frame carries both unread_count and low_unread_count.
+    _tick(feed)
+    frames = [f["payload"] for f in _queued(sub) if f["type"] == "notifications"]
+    assert frames and frames[-1]["unread_count"] == 2 and frames[-1]["low_unread_count"] == 2
+
+    # Reading one low item decrements low_unread_count and leaves unread_count untouched.
+    patched = client.patch(
+        "/v1/desktop/notifications",
+        headers=AUTH,
+        json={"op": "read", "ids": [{"id": low_one.item_id, "revision": 1}]},
+    ).json()["result"]
+    assert patched["unread_count"] == 2
+    assert patched["low_unread_count"] == 1
+
+    # Reading the normal item decrements unread_count and leaves low_unread_count untouched.
+    patched2 = client.patch(
+        "/v1/desktop/notifications",
+        headers=AUTH,
+        json={"op": "read", "ids": [{"id": normal_one.item_id, "revision": 1}]},
+    ).json()["result"]
+    assert patched2["unread_count"] == 1
+    assert patched2["low_unread_count"] == 1
+    assert high_one.item_id  # still unread
+    asyncio.run(feed.close())
+
+
+def test_agent_budget_enforces_unread_and_hourly_caps_with_high_headroom_and_keyed_updates(
+    tmp_path: Path,
+) -> None:
+    """Agent ``notify`` calls cap new rows at 5 unread & 5/hr (+3 headroom for high),
+    keep keyed in-place updates unlimited, and exempt system writers."""
+    from local_operator.notifications.store import (
+        AGENT_HIGH_PRIORITY_HEADROOM,
+        AGENT_UNREAD_CAP,
+        NotifyRefused,
+    )
+
+    store = _store(tmp_path)
+    base = int(time.time() * 1000)
+
+    # 1. Fill 5 normal/low unread slots via agent_budget=True.
+    created = []
+    for i in range(AGENT_UNREAD_CAP):
+        prio = "low" if i == 4 else "normal"
+        outcome = store.notify(
+            SID,
+            title=f"Actionable issue {i}",
+            key=f"topic-{i}",
+            priority=prio,
+            now=base + i * 1000,
+            agent_budget=True,
+        )
+        assert outcome.action == "created"
+        assert outcome.session_unread_count == i + 1
+        created.append(outcome)
+
+    # 2. A 6th brand-new normal or low item is refused with existing keys listed.
+    for blocked_prio in ("normal", "low"):
+        with pytest.raises(NotifyRefused) as exc_info:
+            store.notify(
+                SID,
+                title="One too many",
+                key=f"topic-extra-{blocked_prio}",
+                priority=blocked_prio,
+                now=base + 10_000,
+                agent_budget=True,
+            )
+        assert exc_info.value.reason == "unread_cap"
+        msg = str(exc_info.value)
+        assert "already has 5 unread inbox items" in msg
+        assert "existing keys:" in msg
+        assert "`topic-0`" in msg
+        assert "do not embed SHAs/timestamps/run IDs" in msg
+        assert "wait for the operator to clear them" in msg
+
+    # 3. Keyed in-place updates remain UNLIMITED even while at the unread cap!
+    for rev in range(2, 8):
+        upd = store.notify(
+            SID,
+            title=f"Actionable issue 0 rev {rev}",
+            key="topic-0",
+            priority="normal",
+            now=base + 20_000 + rev * 1000,
+            agent_budget=True,
+        )
+        assert upd.action == "updated"
+        assert upd.revision == rev
+        assert upd.session_unread_count == AGENT_UNREAD_CAP
+
+    # 4. priority="high" gets +3 emergency headroom (slots 6, 7, 8), then 9th refuses.
+    for j in range(AGENT_HIGH_PRIORITY_HEADROOM):
+        hi = store.notify(
+            SID,
+            title=f"Urgent blocker {j}",
+            key=f"urgent-{j}",
+            priority="high",
+            now=base + 40_000 + j * 1000,
+            agent_budget=True,
+        )
+        assert hi.action == "created"
+        assert hi.session_unread_count == AGENT_UNREAD_CAP + j + 1
+
+    with pytest.raises(NotifyRefused) as hi_exc:
+        store.notify(
+            SID,
+            title="Fourth urgent item",
+            key="urgent-overflow",
+            priority="high",
+            now=base + 50_000,
+            agent_budget=True,
+        )
+    assert hi_exc.value.reason == "unread_cap"
+    assert "already has 8 unread inbox items" in str(hi_exc.value)
+
+    # 5. System writers (agent_budget=False) are NOT bound by the 5/8 agent caps.
+    sys_item = store.notify(
+        SID,
+        title="Approve command",
+        key="gate:approval:w-sys",
+        priority="high",
+        now=base + 55_000,
+        agent_budget=False,
+    )
+    assert sys_item.action == "created"
+
+    # 6. Rolling hourly new-row cap: clear all unread rows in a fresh session so
+    # active_unread == 0, yet creating 5 new items in the hour still blocks a 6th
+    # normal item and allows +3 high items (6..8) before blocking a 9th high item.
+    for i in range(AGENT_UNREAD_CAP):
+        out = store.notify(
+            OTHER,
+            title=f"Hourly item {i}",
+            key=f"hr-{i}",
+            now=base + i * 1000,
+            agent_budget=True,
+        )
+        store.apply("read", ids=[(out.item_id, 1)])
+
+    with pytest.raises(NotifyRefused) as hr_exc:
+        store.notify(
+            OTHER,
+            title="Sixth hourly normal",
+            key="hr-6",
+            priority="normal",
+            now=base + 60_000,
+            agent_budget=True,
+        )
+    assert hr_exc.value.reason == "rate_limited"
+    assert "5 new inbox items in the last hour" in str(hr_exc.value)
+    assert "wait for the hourly window to roll over" in str(hr_exc.value)
+    assert "wait for the operator to clear them" not in str(hr_exc.value)
+
+    # High still gets +3 hourly headroom (items 6, 7, 8) and fails on 9.
+    for j in range(AGENT_HIGH_PRIORITY_HEADROOM):
+        out = store.notify(
+            OTHER,
+            title=f"Hourly high {j}",
+            key=f"hr-hi-{j}",
+            priority="high",
+            now=base + 70_000 + j * 1000,
+            agent_budget=True,
+        )
+        store.apply("read", ids=[(out.item_id, 1)])
+    with pytest.raises(NotifyRefused) as hr_hi_exc:
+        store.notify(
+            OTHER,
+            title="Ninth hourly high",
+            key="hr-hi-overflow",
+            priority="high",
+            now=base + 80_000,
+            agent_budget=True,
+        )
+    assert hr_hi_exc.value.reason == "rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_execute_notify_appends_unread_hint_at_two_or_more_and_enforces_agent_budget(
+    tmp_path: Path,
+) -> None:
+    """Through the real Session notify tool path: 1st item has no hint, 2nd+ appends
+    the key-reuse reminder, 6th new normal item is refused as a tool error, and
+    ``raise_gate_item`` bypasses the agent budget."""
+    from local_operator.tools.builtin import execute_notify
+    from tests.unit.session.test_session import ScriptedStream, make_session
+
+    def _first_text(result: Any) -> str:
+        block = result.content[0]
+        assert isinstance(block, TextContent)
+        return block.text
+
+    session = make_session(tmp_path, ScriptedStream([]))
+    try:
+        context = ToolContext(cwd=str(tmp_path), notify_inbox=session._notify_tool_callable())
+        r1 = await execute_notify(
+            "call_1", {"title": "CI failed on PR #1", "key": "pr-1"}, None, None, context
+        )
+        assert not r1.is_error
+        t1 = _first_text(r1)
+        assert t1.startswith("Notified (id n_")
+        assert "unread items open in this session" not in t1
+
+        for idx in range(2, 6):
+            res = await execute_notify(
+                f"call_{idx}",
+                {"title": f"CI failed on PR #{idx}", "key": f"pr-{idx}"},
+                None,
+                None,
+                context,
+            )
+            assert not res.is_error
+            text = _first_text(res)
+            assert f"({idx} unread items open in this session; reuse an existing key" in text
+
+        # 6th new normal item is refused through execute_notify with existing keys!
+        r6 = await execute_notify(
+            "call_6", {"title": "CI failed on PR #6", "key": "pr-6"}, None, None, context
+        )
+        assert r6.is_error
+        err = _first_text(r6)
+        assert "already has 5 unread inbox items" in err
+        assert "`pr-1`" in err
+
+        # Updating an existing key still works at cap!
+        upd = await execute_notify(
+            "call_upd",
+            {"title": "CI still failing on PR #1", "key": "pr-1"},
+            None,
+            None,
+            context,
+        )
+        assert not upd.is_error
+        upd_text = _first_text(upd)
+        assert "Updated n_" in upd_text
+        assert "5 unread items open in this session" in upd_text
+
+        # System gate writer still succeeds even after agent cap is full.
+        await session.raise_gate_item("approval", "bash", "Run migration", "wait-1")
+        row = NotificationStore(session._config_dir).get_by_key(
+            session.session_id, "gate:approval:wait-1"
+        )
+        assert row is not None
+    finally:
+        await session.dispose()
+
+
+def test_system_rows_do_not_consume_agent_budget_or_leak_into_key_hints(tmp_path: Path) -> None:
+    """MAJOR-1: settled gates and unread system rows must never starve agent ``notify``
+    or appear in ``NotifyRefused`` key hints."""
+    from local_operator.notifications.store import AGENT_UNREAD_CAP, NotifyRefused
+
+    store = _store(tmp_path)
+    base = int(time.time() * 1000)
+
+    # (a) 8 settled gate:approval:* rows within the last hour must NOT consume
+    # either the normal (5/hr) or high (8/hr) agent notify budget.
+    for i in range(8):
+        gate = store.notify(
+            SID,
+            title=f"Approve command {i}",
+            key=f"gate:approval:w{i}",
+            priority="high",
+            now=base + i * 1000,
+            agent_budget=False,
+        )
+        store.apply("dismiss", ids=[(gate.item_id, 1)])
+
+    first_normal = store.notify(
+        SID,
+        title="Build failed on PR #42",
+        key="ci-pr-42",
+        priority="normal",
+        now=base + 10_000,
+        agent_budget=True,
+    )
+    assert first_normal.action == "created"
+    assert first_normal.session_unread_count == 1
+
+    first_high = store.notify(
+        SID,
+        title="Production rollback required",
+        key="prod-rollback",
+        priority="high",
+        now=base + 11_000,
+        agent_budget=True,
+    )
+    assert first_high.action == "created"
+    assert first_high.session_unread_count == 2
+
+    # (b) 5 unread team-bridge-hold:* rows on OTHER session must NOT block agent
+    # notify calls, must NOT inflate session_unread_count, and must NEVER appear
+    # in NotifyRefused's (existing keys: ...) hint when the agent hits its own cap.
+    for i in range(5):
+        store.notify(
+            OTHER,
+            title=f"Held message {i}",
+            key=f"team-bridge-hold:ep:{i}",
+            priority="normal",
+            now=base + i * 1000,
+            agent_budget=False,
+        )
+    store.notify(
+        OTHER,
+        title="Remote park",
+        key="remote-gate:dev:s:approval",
+        priority="high",
+        now=base + 6_000,
+        agent_budget=False,
+    )
+
+    for i in range(AGENT_UNREAD_CAP):
+        out = store.notify(
+            OTHER,
+            title=f"Agent alert {i}",
+            key=f"agent-topic-{i}",
+            priority="normal",
+            now=base + 20_000 + i * 1000,
+            agent_budget=True,
+        )
+        assert out.action == "created"
+        assert out.session_unread_count == i + 1
+
+    with pytest.raises(NotifyRefused) as exc_info:
+        store.notify(
+            OTHER,
+            title="Sixth agent alert",
+            key="agent-topic-overflow",
+            priority="normal",
+            now=base + 30_000,
+            agent_budget=True,
+        )
+    msg = str(exc_info.value)
+    assert "already has 5 unread inbox items" in msg
+    assert "`agent-topic-0`" in msg
+    assert "team-bridge-" not in msg
+    assert "remote-gate:" not in msg
+
+
+def test_execute_notify_refuses_all_system_key_prefixes() -> None:
+    """MAJOR-1: ``execute_notify`` reserves every prefix in ``SYSTEM_KEY_PREFIXES``
+    (including ``gate:`` and ``remote-gate:``) before the door is ever called."""
+    from local_operator.notifications.store import SYSTEM_KEY_PREFIXES
+
+    async def door(**kwargs: Any) -> str:
+        raise AssertionError(f"reserved key reached door: {kwargs}")
+
+    context = _context(door)
+    tool = create_tools(context, enabled=["notify"])[0]
+    for prefix in SYSTEM_KEY_PREFIXES:
+        result = _run_awaitable(
+            tool.execute(
+                "call_sys",
+                {"title": "Approve destructive action", "key": f"{prefix}synthetic-1"},
+                None,
+                None,
+                context,
+            )
+        )
+        assert result.is_error, f"{prefix} must be refused"
+        assert isinstance(result.content[0], TextContent)
+        assert f"`{prefix}`" in result.content[0].text
+        assert "reserved" in result.content[0].text

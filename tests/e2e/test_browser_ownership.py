@@ -139,6 +139,7 @@ def _session(root: Path) -> Session:
         tools=[],
         transcript=Transcript(directory),
         system_blocks_provider=lambda: [],
+        cwd=str(root),
     )
     session.add_dispose_hook(lease.release)
     return session
@@ -406,6 +407,7 @@ def _unleased_session(root: Path) -> Session:
         tools=[],
         transcript=Transcript(directory),
         system_blocks_provider=lambda: [],
+        cwd=str(root),
     )
 
 
@@ -690,6 +692,7 @@ async def test_pending_approval_child_tab_is_handed(
         tools=[],
         transcript=Transcript(headless_tui_env / "sessions" / "synthetic-child"),
         system_blocks_provider=lambda *_: [],
+        cwd=str(headless_tui_env),
         parent_session=parent,
         parent_session_id=parent.session_id,
     )
@@ -730,6 +733,7 @@ async def test_retain_in_child_names_parent_handoff(
         tools=[],
         transcript=Transcript(headless_tui_env / "sessions" / "synthetic-child"),
         system_blocks_provider=lambda *_: [],
+        cwd=str(headless_tui_env),
         parent_session=parent,
         parent_session_id=parent.session_id,
     )
@@ -1041,6 +1045,7 @@ async def test_child_open_result_drops_top_level_left_open_reminder(
         tools=[],
         transcript=Transcript(headless_tui_env / "sessions" / "synthetic-child"),
         system_blocks_provider=lambda *_: [],
+        cwd=str(headless_tui_env),
         parent_session=parent,
         parent_session_id=parent.session_id,
     )
@@ -1303,6 +1308,7 @@ async def test_another_session_cannot_reach_a_tab_held_for_a_handoff(
         tools=[],
         transcript=Transcript(other_dir),
         system_blocks_provider=lambda: [],
+        cwd=str(headless_tui_env),
     )
     other.add_dispose_hook(lease.release)
     try:
@@ -1497,6 +1503,7 @@ async def test_another_session_never_reopens_this_sessions_handoff(
         tools=[],
         transcript=Transcript(other_dir),
         system_blocks_provider=lambda: [],
+        cwd=str(headless_tui_env),
     )
     other.add_dispose_hook(lease.release)
     try:

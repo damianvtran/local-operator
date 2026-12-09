@@ -46,6 +46,7 @@ import codecs
 import contextlib
 import difflib
 import fnmatch
+import hashlib
 import heapq
 import json
 import logging
@@ -2310,6 +2311,7 @@ def _image(
     mime_type: str,
     *,
     details: dict[str, Any] | None = None,
+    source_sha256: str | None = None,
 ) -> ToolResult:
     """Build an image result: a one-line caption FOLLOWED BY the image block.
 
@@ -2327,7 +2329,11 @@ def _image(
         tool_name=tool_name,
         content=[
             TextContent(text=caption),
-            ImageContent(data=base64.b64encode(payload).decode("ascii"), mime_type=mime_type),
+            ImageContent(
+                data=base64.b64encode(payload).decode("ascii"),
+                mime_type=mime_type,
+                source_sha256=source_sha256,
+            ),
         ],
         details=details,
     )
@@ -4592,9 +4598,23 @@ def _decode_and_redact_streams(
     credential. Recorded rather than locked: a mutex here would serialise the
     pass this change exists to move off the loop.
     """
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    def _scrub_stream(raw: str) -> str:
+        redacted = _redact_tool_text(raw, context)
+        cleaned = clean_terminal_output(redacted)
+        if cleaned != redacted:
+            # Re-run redaction whenever ANSI/CR stripping altered the text so
+            # credentials that were ANSI-adjacent (breaking token boundaries)
+            # or split across ANSI color codes (e.g. `grep --color=always`)
+            # cannot reassemble in plaintext in inline output, background jobs,
+            # or on-disk spill files.
+            cleaned = _redact_tool_text(cleaned, context)
+        return truncate_output(cleaned, _REDACT_STREAM_LIMIT_CHARS)
+
     return (
-        _redact_settled_stream(stdout_chunks.decode(), context),
-        _redact_settled_stream(stderr_chunks.decode(), context),
+        _scrub_stream(stdout_chunks.decode()),
+        _scrub_stream(stderr_chunks.decode()),
     )
 
 
@@ -10940,6 +10960,7 @@ async def _read_path(
             payload,
             wire_mime,
             details={"path": str(path), "mime_type": wire_mime},
+            source_sha256=hashlib.sha256(data).hexdigest(),
         )
 
     if b"\x00" in data[:_BINARY_PEEK_BYTES]:
@@ -17932,6 +17953,7 @@ def _mesh_send_argv(
     mailbox: bool = False,
     wake: bool = True,
     now: bool = False,
+    queue: bool = False,
 ) -> list[str]:
     """The one spelling of a mesh send (design §3A): ``--json`` BEFORE the act —
     a trailing one would be delivered to the peer as payload — and the text
@@ -17939,7 +17961,10 @@ def _mesh_send_argv(
 
     ``mailbox`` is the ``send peer=`` spelling (a ``peer_message``, local-send
     parity); without it ``--send`` drives a turn, which ``sessions resume peer=
-    prompt=`` still wants."""
+    prompt=`` still wants.
+
+    ``queue`` asks the CLI to hold the message for a peer that is not answering
+    (``network/mailqueue.py``); it is never combined with ``now``."""
     flags: list[str] = []
     if mailbox:
         flags.append("--mailbox")
@@ -17947,6 +17972,8 @@ def _mesh_send_argv(
             flags.append("--now")
         elif not wake:
             flags.append("--no-wake")
+        if queue and not now:
+            flags.append("--queue")
     return [
         "network",
         "sessions",
@@ -18024,8 +18051,23 @@ async def _execute_send_peer(
         )
 
     timeout = _mesh_pilot_timeout_s()
+    # THE SEND QUEUE ONLY FOR AN EXACT ``session=`` ID, never for ``target=``
+    # (an id-or-name, possibly a substring) and never with ``now``: a message
+    # held for later must not resolve to a different conversation once the peer
+    # answers, and a steer is about the turn running now. ``target`` and
+    # ``session`` are merged into ``address`` above, so the decision is made here.
+    # ``session`` must also BE an exact id (the 12-hex contract): a name passed
+    # there is sent live as before, just never held for later (review M1).
+    from local_operator.projects import is_session_id
+
     argv = _mesh_send_argv(
-        peer, address, params.message, mailbox=True, wake=bool(params.wake), now=bool(params.now)
+        peer,
+        address,
+        params.message,
+        mailbox=True,
+        wake=bool(params.wake),
+        now=bool(params.now),
+        queue=bool(session) and is_session_id(session) and not params.now,
     )
     try:
         code, payload, stderr = await _mesh_cli_json(argv, timeout, context)
@@ -18119,7 +18161,11 @@ def _mesh_send_failed(payload: Mapping[str, Any]) -> bool:
     """
     if payload.get("ok") is not False:
         return False
-    return str(payload.get("outcome") or "") != "running"
+    # ``queued_for_peer`` is not delivered yet (``ok`` stays False for scripts),
+    # but it is NOT a failure for the agent: the message is held durably and the
+    # sender is told if it expires. Flagging it would invite a retry, and a retry
+    # is how a second copy gets made.
+    return str(payload.get("outcome") or "") not in ("running", "queued_for_peer")
 
 
 # A pathological attention turn must not retain every unique payload forever.
@@ -21802,6 +21848,12 @@ def _sessions_peek_mesh_journal(
                 anchor=str(request.get("before_id") or request.get("around_id") or ""),
                 query=str(request.get("query") or "").strip(),
             )
+    if payload.get("display_fallback"):
+        details["display_fallback"] = payload["display_fallback"]
+    if payload.get("note"):
+        # The CLI's note (a live tail served from the journal because the
+        # display page was too large) leads the text, as the tail's does.
+        text = f"note: {payload['note']}\n{text}"
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)
@@ -40543,13 +40595,14 @@ class NotifyParams(BaseModel):
         description="Markdown: what happened, numbers, what they may want to do.",
     )
     priority: Literal["normal", "high", "low"] = Field(
-        "normal", description="high also raises a banner; reserve for what needs them soon."
+        "normal",
+        description="normal: actionable; high: urgent (+OS banner); low: silent (no badge).",
     )
     key: str = Field(
         "",
         max_length=120,
         description=(
-            "Stable id for the thing; reuse it to update the same item instead of adding another."
+            "Stable topic id (never SHAs/timestamps/run counts); reuse to update one item."
         ),
     )
     links: list[NotifyLink] = Field(default_factory=list, max_length=5)
@@ -40589,12 +40642,10 @@ class NotifyParams(BaseModel):
 #: validator can only refuse a call already made, and the paragraph is what
 #: stops a call that had nothing to say from being made at all.
 _NOTIFY_DESCRIPTION = (
-    "Post an item to the operator's Notifications inbox; it stays until read or "
-    "dismissed, on every device. For FYI results, metrics (a markdown table in "
-    "`body`) or events to see on return; never routine progress or a question "
-    "(`ask` notifies). Pass a "
-    "stable `key` so a repeat (a wake tick, a new count) updates one item. "
-    "`title` must say what happened — a placeholder (`x`, `done`) is refused."
+    "Post an operator-actionable inbox item (failure, blocker, needed review/decision, "
+    "or requested alert). Never routine FYIs, healthy checks, progress, peer echoes, "
+    "or questions (`ask` notifies). Reuse one stable topic `key` (never SHAs, "
+    "timestamps, or run IDs). `title` must state what happened (placeholders refused)."
 )
 
 
@@ -40677,6 +40728,30 @@ async def execute_notify(
             f"refused: keys starting with `{NOTICE_PREFIX}:` are reserved for notices "
             "forwarded from other devices; nothing was posted. Use a different key.",
         )
+    from local_operator.notifications.delivery import PARK_ITEM_PREFIXES
+    from local_operator.notifications.store import SYSTEM_KEY_PREFIXES
+
+    stripped_key = params.key.strip()
+    for park_prefix in PARK_ITEM_PREFIXES:
+        if stripped_key.startswith(park_prefix):
+            # Agents must not forge parked approval/ask rows or bypass the agent
+            # unread/hourly budget (which excludes system-owned key prefixes).
+            return _error(
+                tool_call_id,
+                "notify",
+                f"refused: keys starting with `{park_prefix}` are reserved for parked gate "
+                "notices; nothing was posted. Use a different key.",
+            )
+    for sys_prefix in SYSTEM_KEY_PREFIXES:
+        if stripped_key.startswith(sys_prefix):
+            # Defense-in-depth parity with ``SYSTEM_KEY_PREFIXES``: every prefix
+            # excluded from the agent budget is also refused at the tool door.
+            return _error(
+                tool_call_id,
+                "notify",
+                f"refused: keys starting with `{sys_prefix}` are reserved for system "
+                "notices; nothing was posted. Use a different key.",
+            )
     door = getattr(context, "notify_inbox", None) if context is not None else None
     if door is None:
         return _error(

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.settings",
-  "history_sha256": "f5c0062541582822b5813a565f231aea22a8ec2744ba7bfa3f2c045d7fda2b4a",
+  "history_sha256": "c2482ec429e7482fa66e046959f02cd6664b2412f5d2aa1cd38c5c19ae8f0e7d",
   "entries": [
     {
       "locale": "ur",
@@ -7779,6 +7779,203 @@
       },
       "status": "passed",
       "note": "Round 2, PR #4569 head 5bfa50d8bf0a1db1739807b76b778163681929b7. Minor findings carry corrected strings above and in the PR comment; applying them changes target_sha256 without voiding this pass, but a changed source_sha256 does."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "34b0fca0cc479254846cf29be6d3b995d233c5316bfeba65eeb5eaa3ced1139d",
+      "target_sha256": "5d1a0b030d7715145f11f2be6911b1bb26f9a30143bad9186420890bd9dfdf1f",
+      "translator": {
+        "agent": "coder (team lopdev, PR #4290 implementer), session 8f32655fa3ef",
+        "session": "8f32655fa3ef",
+        "model": null,
+        "date": "2026-11-19"
+      },
+      "auditor": {
+        "agent": "reviewer (team lopdev, independent i18n audit of PR #4290 round 1), session 47bf41818827; independent of translator 8f32655fa3ef",
+        "session": "47bf41818827",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-11-19",
+        "result": "clean",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 1,
+          "nit": 0
+        },
+        "finding_ids": [
+          "I-ur-1"
+        ],
+        "locale_verdict": "CLEAN after auditor correction",
+        "corrections": "1 correction (2 occurrences): network_max_handshakes_per_source.help \"پتہ\" -> \"ایڈریس\" (MINOR, terminology: the neighbouring listen_address label and every network-address string in the ur catalogues use \"ایڈریس\"; \"پتہ\" reads as a postal address)."
+      },
+      "status": "passed",
+      "note": "PR #4290 (fix/relay-preauth-limits, head 547be1a81) i18n audit round 1: independent reviewer session 47bf41818827 audited the 4 new keys network_max_handshakes_per_source.{label,help} and network_first_byte_timeout_s.{label,help} against en 34b0fca0cc47 (no .context.json notes exist for these keys; meaning checked against the settings_io.py registry: per-source 1..1024 default 3, clamped below the global cap; first-byte 0..60 s default 2, inside the handshake budget, 0 disables). Mechanical, whole namespace: key set equals en; vs merge-base e5701dda2 only those 4 keys differ, every other value byte-identical (carried from the prior passed audit); no placeholders/backticks in en and none introduced; digits match en; NFC; no bidi/control chars. Meaning, 'seconds', '0 turns it off', 'counted inside not added to' the handshake limit, 'dropped at accept with no reply frame' preserved; terminology matches the neighbouring network_max_handshakes strings in this locale. 1 correction (2 occurrences): network_max_handshakes_per_source.help \"پتہ\" -> \"ایڈریس\" (MINOR, terminology: the neighbouring listen_address label and every network-address string in the ur catalogues use \"ایڈریس\"; \"پتہ\" reads as a postal address). Translator model not recorded in the PR or commits, so left null rather than inferred. Native-speaker review and rendered-frame certification not claimed.",
+      "round": "pr4290-r1",
+      "keys_audited": 4
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "437137f0e2510e64523970480ab227b1c647ae43df9e3c24caf744cb25d95bef",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "88d291632066705cdb00ef61e41dc6a9965077da6c865d4a8df9fae7ca5f0b94",
+      "round": "pr4290-merge-r1",
+      "keys_audited": 44,
+      "translator": {
+        "agent": "no new translation in this row: 4 keys by coder (team lopdev, PR #4290 implementer), session 8f32655fa3ef (commit 547be1a8186, with auditor-authored corrections in 6ce06575def); 919 keys carried byte-identical from main 08a1f504d3d1, translators as recorded in the earlier rows of this history",
+        "session": "8f32655fa3ef",
+        "session_kind": "PR #4290 implementer session as recorded in this history's pr4290-r1 row; not verified by this auditor",
+        "model": null,
+        "model_kind": "unknown — not recorded in the PR commits, the pr4290-r1 row or the audit brief",
+        "date": "2026-11-19",
+        "fallback": "unknown to the auditor"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent translation-audit task delegated by core backlog manager session d88392c59cc2; consolidated seven-locale pass; wrote, translated and edited none of the audited values)",
+        "session": "49a300cdac17",
+        "session_kind": "auditor's own lop session id",
+        "model": "anthropic/claude-fable-5-2",
+        "model_kind": "served model per the auditor session's system prompt",
+        "date": "2026-12-05",
+        "fallback": "none observed by the auditor",
+        "result": "pass",
+        "findings": 3,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 3 minor, 0 nit",
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 3,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "scope": "union delta of the merged English against both pre-merge receipt streams: 4 PR #4290 keys + 40 main-stream keys (36 added, 4 changed in English), every value read; whole-namespace mechanical parity; 879 other keys carried by byte comparison only",
+        "rows_passed": 44,
+        "rows_failed": 0,
+        "failed_keys": [],
+        "namespace_finding_detail": "minor: team_bridge_hold_release.help (M4290-ur-1) minor: web_search_claude_subscription_search.label (M4290-ur-2) minor: web_search_claude_subscription_search.help (M4290-ur-3). All four PR rows clean: 'ایڈریس', 'مہلت' (13 uses in this namespace), 'ہینڈ شیک', ۔/؛ punctuation, Latin digits, no direction controls; help reuses the sibling's 'قبول کے وقت بغیر جوابی فریم کے حذف ہوتا ہے'."
+      },
+      "delta": {
+        "pr_keys": [
+          "network_first_byte_timeout_s.help",
+          "network_first_byte_timeout_s.label",
+          "network_max_handshakes_per_source.help",
+          "network_max_handshakes_per_source.label"
+        ],
+        "main_keys_added": [
+          "composer.description",
+          "composer.title",
+          "delivery_busy_default.choice.both.description",
+          "delivery_busy_default.choice.both.label",
+          "delivery_busy_default.choice.queue.description",
+          "delivery_busy_default.choice.queue.label",
+          "delivery_busy_default.choice.steer.description",
+          "delivery_busy_default.choice.steer.label",
+          "delivery_busy_default.help",
+          "delivery_busy_default.label",
+          "mcp_result_normalization.choice.off.description",
+          "mcp_result_normalization.choice.off.label",
+          "mcp_result_normalization.choice.prose_links.description",
+          "mcp_result_normalization.choice.prose_links.label",
+          "mcp_result_normalization.choice.strip_links.description",
+          "mcp_result_normalization.choice.strip_links.label",
+          "mcp_result_normalization.help",
+          "mcp_result_normalization.label",
+          "mcp_result_text_rendering.help",
+          "mcp_result_text_rendering.label",
+          "mcp_search_snippet_chars.help",
+          "mcp_search_snippet_chars.label",
+          "mesh_move_working_set_max_bytes.help",
+          "mesh_move_working_set_max_bytes.label",
+          "mesh_move_working_set_roots.help",
+          "mesh_move_working_set_roots.label",
+          "mesh_moves.description",
+          "mesh_moves.title",
+          "providers_bedrock_auth.help",
+          "providers_bedrock_auth.label",
+          "providers_bedrock_region.help",
+          "providers_bedrock_region.label",
+          "team_bridge_hold_release.help",
+          "team_bridge_hold_release.label",
+          "web_search_claude_subscription_search.help",
+          "web_search_claude_subscription_search.label"
+        ],
+        "main_keys_changed_in_english": [
+          "speech_voice_expressiveness.choice.medium.description",
+          "tool_approval_mode.choice.ask.label",
+          "tool_approval_mode.choice.auto.description",
+          "tool_approval_mode.choice.auto.label"
+        ],
+        "prior_rows": {
+          "main_stream": {
+            "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+            "target_sha256": "c1b0dbfdeff900e3a635091de201aea504904f0512cfe45ecf956ccd586d3702",
+            "round": "r2"
+          },
+          "pr_stream": {
+            "source_sha256": "34b0fca0cc479254846cf29be6d3b995d233c5316bfeba65eeb5eaa3ced1139d",
+            "target_sha256": "5d1a0b030d7715145f11f2be6911b1bb26f9a30143bad9186420890bd9dfdf1f",
+            "round": "pr4290-r1"
+          }
+        }
+      },
+      "finding_rows": [
+        {
+          "id": "M4290-ur-1",
+          "severity": "minor",
+          "key": "wire.settings.team_bridge_hold_release.help",
+          "origin": "main-stream key (byte-identical to main 08a1f504d3d; passed there at en c515e528ce69)",
+          "current": "نئے کام کی کچھ درخواستیں روکی جاتی ہیں تاکہ آپ انہیں پہنچائیں یا مسترد کریں۔ آپ کے پہنچائے بغیر ایجنٹ تک کچھ نہیں پہنچتا۔ بند ہونے پر ان سے انکار ہوتا ہے۔",
+          "recommended": "نئے کام کی کچھ درخواستیں روکی جاتی ہیں تاکہ آپ انہیں پہنچائیں یا رد کریں۔ آپ کے پہنچائے بغیر ایجنٹ تک کچھ نہیں پہنچتا۔ بند ہونے پر ان سے انکار ہوتا ہے۔",
+          "reason": "Glossary: same sidecar rule as ru. 'مسترد' is ur's reject verb on this surface (screening_rejected_none 'مسترد نہیں ہوا'); tui.guard already says 'رد کریں' for discard. Distinct inside this row ('انکار'), so not gating; change together with cli.team_bridge_hold.discarded.title."
+        },
+        {
+          "id": "M4290-ur-2",
+          "severity": "minor",
+          "key": "wire.settings.web_search_claude_subscription_search.label",
+          "origin": "main-stream key (byte-identical to main 08a1f504d3d; passed there at en c515e528ce69)",
+          "current": "Claude سائن اِن تلاش (ادائیگی)",
+          "recommended": "Claude سائن اِن تلاش (ادا شدہ)",
+          "reason": "Carried, still unapplied: the c515e528ce69 r2 receipt already recorded that '(ادائیگی)' reads 'payment/delivery', not 'paid'. Replacement is 29/29 cells."
+        },
+        {
+          "id": "M4290-ur-3",
+          "severity": "minor",
+          "key": "wire.settings.web_search_claude_subscription_search.help",
+          "origin": "main-stream key (byte-identical to main 08a1f504d3d; passed there at en c515e528ce69)",
+          "current": "ہر تلاش کا بل Claude کے اضافی استعمال سے (API قیمت)؛ Radient کے بعد۔",
+          "recommended": "ہر تلاش Claude کے اضافی استعمال سے بل ہوتی ہے (API قیمت)؛ Radient کے بعد۔",
+          "reason": "Carried, still unapplied: the same r2 receipt recorded the help as verbless. Replacement is 73/80 cells (the r2 auditor's string, re-read and endorsed)."
+        }
+      ],
+      "status": "passed",
+      "note": "Wave 1 of the independent consolidated seven-locale audit for the convergence of PR #4290 (fix/relay-preauth-limits) onto main: worktree commit 8c1bd89e2f0f21f4095c4a430aa7b3460a483dc6 (parents bc65158b0e53 PR tip, 08a1f504d3d1 main). The merge joined two English versions of this namespace (PR en 34b0fca0cc47, 887 keys; main en c515e528ce69, 919 keys) into en 437137f0e251 (923 keys), which no earlier row of this history covers. Delta against the main-stream row (c515e528ce69, r2): the 4 PR keys network_first_byte_timeout_s.{label,help} and network_max_handshakes_per_source.{label,help}. Delta against the PR-stream row (34b0fca0cc47, pr4290-r1): 36 keys added and 4 English values changed on main. All 44 rows of the union were read in this locale against the merged English, the context sidecar, i18n/glossary.md, i18n/style-guides/ur.md and the namespace's own usage. NOT re-read: the other 879 keys. They, and the 40 main-stream delta keys, are byte-identical in English and in ur to main 08a1f504d3d1, whose ur file is the target_sha256 c1b0dbfdeff9 of the passed c515e528ce69 row; the 4 PR keys are byte-identical to the PR tip (target 5d1a0b030d77 of the passed pr4290-r1 row). That carry is a mechanical comparison, not a new linguistic audit of those rows. Mechanical, all 923 keys: key set equals en; ICU argument names equal en (none in the 44 delta rows); NFC; no bidi or zero-width controls; digits, ~ paths and Latin tokens (MCP, JSON, URL, AWS_REGION, ambient, prose-links, strip-links, node_modules, PATH) byte-identical in the delta rows. Rendered: the 4 PR keys were resolved through local_operator.i18n.text.tr_record('wire.settings') with this locale active (source_locale=ur) and the two labels put through settings_view.truncate_cells at the 29-cell _LABEL_BUDGET; widths by rich.cells.cell_len. The pr4290-r1 row of this history passed network_max_handshakes_per_source.help after that same auditor (session 47bf41818827) rewrote it in commit 6ce06575def; this is the first read of those bytes by someone who did not write them, and the row reads clean. Verdict passed: no blocker or major; minors carry recommended strings in finding_rows and were not applied by the auditor (applying them changes target_sha256 without voiding this pass; a changed source_sha256 does). Translator model for the PR keys is not recorded in the PR, its commits or the brief, so it is left null rather than inferred; same-model-family overlap with the translator can therefore be neither confirmed nor excluded. No second independent audit, native-speaker review or rendered TUI/web frame is claimed; RTL was checked in logical order only, not on a bidi-rendering surface."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "c515e528ce6932243edaf407642cd3ff581189714410d7111f9adc8b4bd63add",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "c1b0dbfdeff900e3a635091de201aea504904f0512cfe45ecf956ccd586d3702",
+      "translator": {
+        "agent": "no new translation; restored byte-for-byte to origin/main (prior passed 2026-11-25 r2 receipt, PR #4569 implementer)",
+        "model": null,
+        "date": "2026-11-25"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, conversation fa616909-b133-4d71-a3df-f7e04371851a)",
+        "model": "Gemini 4 Neon (XHigh)",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
     }
   ]
 }

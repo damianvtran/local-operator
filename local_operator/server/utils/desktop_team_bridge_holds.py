@@ -13,10 +13,9 @@ and wakes — or posts the reject. A second delivery path beside the connector's
 would have to rebuild claims, reservations and the at-least-once rules
 (DESIGN §3.1, option B, rejected).
 
-WHO CAN CALL THIS. The router is gated by the desktop bearer, which reaches the
-daemon through a descriptor, not the environment, so the chief of staff's
-``bash`` cannot present it (DESIGN §4). The bridge tool has no release op and
-there is no CLI write verb. On a ``file-only`` key host any process running as
+WHO CAN CALL THIS. The desktop bearer authenticates the transport; it is not
+a human gesture or a same-user security boundary. The bridge tool has no
+release op and there is no CLI write verb. On a ``file-only`` key host any process running as
 this user can read the key and sign; and on ANY host same-user code that writes
 the bridge store can forge an ordinary model allow without this path at all
 (security review S-9). The card discloses the first (D3).
@@ -151,6 +150,8 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
         seq: int | None = None
         conversation_id = ""
         thread_root_id: str | None = None
+        edit_of: str | None = None
+        revision: int | None = None
         prefix = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
         if stored.startswith(prefix):
             ref = parse_conversation_ref_value(stored[len(prefix) :])
@@ -161,11 +162,14 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
                 # root that is not a ``bcmsg_`` id, so a damaged tag reads as
                 # an unparsed ref here, never as a malformed root.
                 thread_root_id = ref.thread_root_id
+                edit_of, revision = ref.edit_of, ref.revision
         prior = rows.get(bare)
         if prior is not None and float(prior["created_at"]) <= float(row["created_at"]):
             prior["seq"] = prior["seq"] if prior["seq"] is not None else seq
             prior["conversation_id"] = prior["conversation_id"] or conversation_id
             prior["thread_root_id"] = prior["thread_root_id"] or thread_root_id
+            if prior["edit_of"] is None and edit_of is not None:
+                prior["edit_of"], prior["revision"] = edit_of, revision
             continue
         rows[bare] = {
             "message_id": bare,
@@ -174,6 +178,10 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
             "seq": seq if seq is not None else (prior["seq"] if prior is not None else None),
             "thread_root_id": thread_root_id
             or (prior["thread_root_id"] if prior is not None else None),
+            "edit_of": edit_of or (prior["edit_of"] if prior is not None else None),
+            "revision": (
+                revision if edit_of else (prior["revision"] if prior is not None else None)
+            ),
             "hold_code": str(row["hold_code"]),
             "created_at": float(row["created_at"]),
         }
@@ -200,6 +208,8 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
     review_on = hr.review_enabled(config_dir)
     work_scope_on = hr.enabled(config_dir)
     decisions = {str(d["message_id"]): d for d in store.work_scope_decisions(owner)}
+    # An edit replaced these subjects' reviews; the revision is listed instead.
+    superseded = store.edit_supersessions(owner)
     items: list[dict[str, Any]] = []
     # Oldest hold first, the bare id breaking ties: two holds written in the
     # same instant must not swap places between refreshes (a list that reorders
@@ -208,6 +218,8 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
         _conversation_rows(store, owner).items(),
         key=lambda kv: (kv[1]["created_at"], kv[0]),
     ):
+        if bare in superseded:
+            continue
         code = row["hold_code"]
         decision = decisions.get(bare)
         eligible = bool(
@@ -227,6 +239,19 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
         held_at = float(decision["created_at"]) if decision is not None else row["created_at"]
         deliver_until = held_at + hr.DELIVER_WINDOW_S if eligible else None
         release = store.owner_release(owner, bare)
+        if (
+            release is not None
+            and hr.is_batch_release(release)
+            and not (
+                hr.verify_row(release, hr.anchor_spki(config_dir)[0])
+                and decision is not None
+                and hr.release_matches_decision(release, decision)
+            )
+        ):
+            # No verified authority to show; the stored claim can't be overwritten.
+            release = None
+            eligible = False
+            deliver_until = None
         # EVERY eligible hold can be discarded (operator report 2026-11-24):
         # a write-once conflict's Discard settles locally in ``decide``
         # (``hold_release.LOCAL_DISCARD_HOLD_CODES``) instead of being refused.
@@ -288,6 +313,12 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
                 "actionable": bool(
                     release is None and decision_bound and (can_deliver or can_discard)
                 ),
+                # Additive read field, never an approval or a replacement for the body hash.
+                "decision_token": (
+                    hr.batch_decision_token(decision)
+                    if eligible and release is None and decision_bound and decision is not None
+                    else None
+                ),
                 # Present only where Discard is open and undecided: lets the
                 # renderer discard a hold whose body can no longer be loaded
                 # (see :func:`discard_receipt`). Never offered for Deliver.
@@ -309,6 +340,14 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
                 ),
                 "deliver_until": _iso(deliver_until),
                 "decision": _decision_view(release),
+                # Additive, on a REVISION's row only (human message edit): the
+                # original it revises and its number, so the renderer can join
+                # the original's sender and say "edited". Ids and an int only.
+                **(
+                    {"edit_of": row["edit_of"], "revision": row["revision"]}
+                    if row.get("edit_of")
+                    else {}
+                ),
             }
         )
     history = _hold_history(
@@ -376,6 +415,12 @@ def _hold_history(
         except (ValueError, TypeError, OverflowError, OSError):
             # Damaged rows have no projection, even when other history is valid.
             continue
+        file_outcome = None
+        if outcome == "admitted":
+            try:
+                file_outcome = store.file_withholding_readonly(owner, conversation_id, bare)
+            except (StoreRefused, OSError):
+                pass  # the settlement still reports admitted body
         items.append(
             {
                 "message_id": bare,
@@ -396,6 +441,17 @@ def _hold_history(
                     "word": word,
                     "decided_at": decided_at,
                     "outcome": outcome,
+                    # Structured owner-local chrome; not part of the signed row.
+                    **(
+                        {
+                            "files_not_included": {
+                                "count": file_outcome[0],
+                                "reason": file_outcome[1],
+                            }
+                        }
+                        if file_outcome
+                        else {}
+                    ),
                 },
             }
         )
@@ -452,8 +508,17 @@ def decide(
         raise HoldRefused(409, "hold_not_releasable")
     store = Store(config_dir)
     now = time.time() if now is None else float(now)
+    if store.edit_supersession(owner, message_id) is not None:
+        # Human message edit (client design §5.8): the sender changed this
+        # message, and the review moved to the new version. Nothing is signed for
+        # the old bytes — not even an idempotent replay of an earlier word.
+        raise HoldRefused(409, hr.HOLD_SUPERSEDED)
     existing = store.owner_release(owner, message_id)
     if existing is not None:
+        if hr.is_batch_release(existing) and not hr.verify_row(
+            existing, hr.anchor_spki(config_dir)[0]
+        ):
+            raise HoldRefused(409, "state_unavailable")
         if existing["word"] != word:
             raise HoldRefused(409, "already_decided")
         return _receipt(existing)
@@ -616,10 +681,13 @@ def decide(
         hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
         return _receipt(row)
     hr.log_release(f"recorded word={word}")
-    # The next connector pass picks it up: make the hold due now rather than
-    # after its doubling backoff (DESIGN §9.5).
+    # The next connector pass picks it up: unpark and make ONLY this message's
+    # hold(s) due now rather than waking every sibling hold under the same code
+    # (DESIGN §9.5; avoids waking unrelated parked review holds).
     try:
-        store.make_holds_due(owner, str(decision["hold_code"]), now=time.time())
+        store.make_message_hold_due(
+            owner, message_id, conversation_id=conversation_id, now=time.time()
+        )
     except StoreRefused:
         pass
     return _receipt(row)

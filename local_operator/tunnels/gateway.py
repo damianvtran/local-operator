@@ -677,6 +677,7 @@ def _localized(reason: str) -> tuple[str, str, str] | None:
 # whose plugins/tools may log, reflect, or export request headers.
 _REQUEST_HEADERS = {
     "accept",
+    "accept-encoding",
     "accept-language",
     "content-type",
     "range",
@@ -712,6 +713,7 @@ _RESPONSE_HEADERS = {
     "accept-ranges",
     "etag",
     "last-modified",
+    "vary",
     "x-accel-buffering",
 }
 
@@ -990,6 +992,13 @@ class Gateway:
 
     def headers(self, incoming: Any, host: str, harness: dict[str, Any]) -> dict[str, str]:
         headers = {k: v for k, v in incoming.items() if k in _REQUEST_HEADERS}
+        # httpx.AsyncClient auto-injects `Accept-Encoding: gzip, deflate` when
+        # the header is absent, while handle() streams `upstream.aiter_raw()`
+        # and forwards `content-encoding` verbatim. Pin `identity` whenever the
+        # client omitted Accept-Encoding so identity-only callers never receive
+        # unsolicited gzipped bytes.
+        if "accept-encoding" not in headers:
+            headers["accept-encoding"] = "identity"
         headers["host"] = host
         # OpenCode 1.18.5 requires this explicit request marker to issue its
         # short-lived PTY WebSocket ticket. Preserve only its defined value for

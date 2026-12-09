@@ -583,3 +583,172 @@ def test_a_strip_memo_refuses_the_other_supplements_value() -> None:
     memo = of.StripMemo(supplements=False)
     with pytest.raises(ValueError):
         of.paintable(_memo_rows(), supplements=True, memo=memo)
+
+
+def test_invocation_start_stamping_handles_wakes_hidden_shells_job_results_and_busy_steers() -> (
+    None
+):
+    """``attention_started`` stamps sparse ``invocation_start: True`` on the right
+    paintable wire row without mutating ``StripMemo`` or stamping mid-turn steers."""
+    from local_operator.server.models.desktop_sessions import HistoryEntry
+    from local_operator.session.row_clip import clip_row
+
+    def custom_msg(id_: str, ctype: str, details: dict[str, Any], *, ts: float) -> dict[str, Any]:
+        return row(
+            id_,
+            "message",
+            {"kind": "custom", "custom_type": ctype, "details": details},
+            ts=ts,
+        )
+
+    def tool_row(id_: str, call_id: str, name: str = "bash", *, ts: float) -> dict[str, Any]:
+        return row(
+            id_,
+            "message",
+            {
+                "kind": "message",
+                "role": "tool",
+                "tool_call_id": call_id,
+                "tool_name": name,
+                "content": [{"type": "text", "text": "ok"}],
+            },
+            ts=ts,
+        )
+
+    def empty_assistant(id_: str, call_id: str, *, ts: float) -> dict[str, Any]:
+        return row(
+            id_,
+            "message",
+            {
+                "kind": "message",
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": call_id, "name": "bash", "arguments": {"cmd": "ls"}}],
+            },
+            ts=ts,
+        )
+
+    rows = [
+        # 1. Ordinary user turn: attention_started is cleared by user row (no stamp).
+        custom("att-u1", "attention_started", {"token": "t-u1", "opener": "user"}),
+        message("u1", "user", ts=10.0),
+        message("a1", "assistant", stop_reason="stop", ts=11.0),
+        # 2. Scheduled wake: stamped directly on wake_prompt; mid-turn busy wake gets NO stamp.
+        custom("att-w1", "attention_started", {"token": "t-w1", "opener": "wake"}),
+        custom_msg("w1", "wake_prompt", {"text": "Check nightly jobs"}, ts=100.0),
+        empty_assistant("ac-w1", "c-w1", ts=101.0),
+        tool_row("tr-w1", "c-w1", ts=102.0),
+        custom_msg("w-busy", "wake_prompt", {"text": "Mid-turn courtesy wake"}, ts=103.0),
+        tool_row("tr-busy", "c-busy", ts=104.0),
+        # 3. Hidden wake: skips hidden wake_prompt + empty assistant shell -> stamps tr-h1.
+        custom("att-h1", "attention_started", {"token": "t-h1", "opener": "wake"}),
+        custom_msg("w-hid", "wake_prompt", {"text": "patience", "hidden": True}, ts=200.0),
+        empty_assistant("ac-h1", "c-h1", ts=201.0),
+        tool_row("tr-h1", "c-h1", ts=202.0),
+        # 4. Already-durable batched job_result opener: stamps earliest job_result (jr-1).
+        custom_msg("jr-1", "job_result", {"text": "Job 1 done"}, ts=300.0),
+        custom_msg("jr-2", "job_result", {"text": "Job 2 done"}, ts=301.0),
+        custom(
+            "att-jr",
+            "attention_started",
+            {"token": "t-jr", "opener": "job_result", "input_count": 2},
+        ),
+        empty_assistant("ac-jr", "c-jr", ts=302.0),
+        tool_row("tr-jr", "c-jr", ts=303.0),
+    ]
+
+    memo = of.StripMemo()
+    frame = of.build_frame(rows, has_more=False, memo=memo)
+    by_id = {entry["id"]: entry for entry in frame.entries}
+    stamped = {eid for eid, entry in by_id.items() if entry.get("invocation_start") is True}
+    assert stamped == {"w1", "tr-h1", "jr-1"}
+
+    # Sparse contract: non-opening rows omit ``invocation_start`` completely (0 extra bytes).
+    for eid, entry in by_id.items():
+        if eid not in stamped:
+            assert "invocation_start" not in entry
+
+    # StripMemo immutability: cached stripped rows must not have been mutated in place.
+    for raw in rows:
+        cached = memo(raw)
+        if cached is not None:
+            assert "invocation_start" not in cached
+
+    # FastAPI Pydantic HistoryEntry preserves sparse invocation_start and omits when absent.
+    dumped_stamped = HistoryEntry.model_validate(by_id["tr-h1"]).model_dump(mode="json")
+    dumped_plain = HistoryEntry.model_validate(by_id["tr-w1"]).model_dump(mode="json")
+    assert dumped_stamped["invocation_start"] is True
+    assert "invocation_start" not in dumped_plain
+
+    # Clipped envelope preserves invocation_start when withholding an oversized stamped row.
+    big_stamped = {
+        **by_id["tr-h1"],
+        "payload": {
+            **by_id["tr-h1"]["payload"],
+            "content": [{"type": "text", "text": "x" * 100_000}],
+        },
+    }
+    clipped = clip_row(
+        big_stamped, full=big_stamped, session_id="s-clip", reason="open_frame_cap", budget=1024
+    )
+    assert clipped["invocation_start"] is True
+
+    # Fallback when opener == "job_result" has no preceding job_result in the window.
+    fallback_frame = of.build_frame(
+        [
+            custom(
+                "att-jr-only",
+                "attention_started",
+                {"token": "t-jr-only", "opener": "job_result", "input_count": 1},
+            ),
+            empty_assistant("ac-fb", "c-fb", ts=400.0),
+            tool_row("tr-fb", "c-fb", ts=401.0),
+        ],
+        has_more=True,
+    )
+    fb_by_id = {entry["id"]: entry for entry in fallback_frame.entries}
+    assert fb_by_id["tr-fb"].get("invocation_start") is True
+    assert "invocation_start" not in fb_by_id["ac-fb"]
+
+    # align_page retains an attention_started marker immediately before a non-user head cut.
+    cut_rows = [
+        message("a0", "assistant", stop_reason="stop", ts=1.0),
+        custom("att-cut", "attention_started", {"token": "t-cut", "opener": "wake"}),
+        custom_msg("w-cut", "wake_prompt", {"text": "Head-cut wake"}, ts=50.0),
+        tool_row("tr-cut", "c-cut", ts=51.0),
+    ]
+    kept, _ = of.align_page(cut_rows, 2, extra_rows=0)
+    cut_frame = of.build_frame(kept, has_more=True)
+    cut_by_id = {entry["id"]: entry for entry in cut_frame.entries}
+    assert cut_by_id["w-cut"].get("invocation_start") is True
+
+    # MAJOR-3: align_page walks back across an empty tool-call-only assistant shell
+    # so a non-user head cut landing on a hidden wake's first tool keeps attention_started.
+    hidden_cut_rows = [
+        message("a0", "assistant", stop_reason="stop", ts=1.0),
+        custom("att-h", "attention_started", {"token": "t-h", "opener": "wake"}),
+        empty_assistant("ac-h", "c-h1", ts=50.0),
+        tool_row("tr-h1", "c-h1", ts=51.0),
+        tool_row("tr-h2", "c-h2", ts=52.0),
+    ]
+    kept_h, head_reached_h = of.align_page(hidden_cut_rows, 2, extra_rows=0)
+    assert head_reached_h is False
+    h_frame = of.build_frame(kept_h, has_more=True)
+    h_by_id = {entry["id"]: entry for entry in h_frame.entries}
+    assert [entry["id"] for entry in h_frame.entries] == ["ac-h", "tr-h1", "tr-h2"]
+    assert h_by_id["tr-h1"].get("invocation_start") is True
+    assert "invocation_start" not in h_by_id["ac-h"]
+
+    # Negative control: when no attention_started precedes the empty assistant shell,
+    # align_page adds zero extra rows.
+    plain_cut_rows = [
+        message("a0", "assistant", stop_reason="stop", ts=1.0),
+        empty_assistant("ac-1", "c-1", ts=10.0),
+        tool_row("tr-1", "c-1", ts=11.0),
+        empty_assistant("ac-2", "c-2", ts=20.0),
+        tool_row("tr-2", "c-2", ts=21.0),
+        tool_row("tr-3", "c-3", ts=22.0),
+    ]
+    kept_plain, head_reached_plain = of.align_page(plain_cut_rows, 2, extra_rows=0)
+    assert head_reached_plain is False
+    assert [entry["id"] for entry in kept_plain] == ["tr-2", "tr-3"]

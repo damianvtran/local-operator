@@ -1,3 +1,5 @@
 {
-  "session.remote_peek.display_too_large": "Thử `head=20` để xem các bước đầu hoặc `digest` để xem bản tóm tắt.\nPhần lịch sử mới nhất đã vượt giới hạn của trang hiển thị hoặc socket của môi trường chạy.\nGiới hạn trang hiển thị: {bytes} byte hoặc {messages} tin nhắn.\nĐể xem nguyên văn lịch sử, hãy mở cuộc trò chuyện trên thiết bị đang chạy phiên này."
+  "session.remote_peek.display_too_large": "Thử `head=20` để xem các bước đầu hoặc `digest` để xem bản tóm tắt.\nPhần lịch sử mới nhất đã vượt giới hạn của trang hiển thị hoặc socket của môi trường chạy.\nGiới hạn trang hiển thị: {bytes} byte hoặc {messages} tin nhắn.\nĐể xem nguyên văn lịch sử, hãy mở cuộc trò chuyện trên thiết bị đang chạy phiên này.",
+  "session.remote_peek.journal_fallback": "Trang hiển thị trực tiếp quá lớn để gửi đi, nên các bước này được lấy từ nhật ký trên thiết bị đang chạy phiên này. Các bước dài đã bị rút gọn; hãy mở cuộc trò chuyện trên thiết bị đó để xem trọn vẹn một bước.",
+  "session.remote_peek.window_trimmed": "Đã hiển thị {shown} trên {requested} bước được yêu cầu. Phần còn lại vượt quá giới hạn kích thước phản hồi ({limit} byte)."
 }

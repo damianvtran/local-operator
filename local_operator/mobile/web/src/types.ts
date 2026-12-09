@@ -248,6 +248,10 @@ export interface TranscriptEntry {
 	/** This notice ENDS the turn (the `:stop` notice, a live error, a session
 	    incident). An explicit flag, never inferred from severity. */
 	terminal?: boolean;
+	/** This non-user row opens a distinct agent invocation (wake, scheduled task,
+	    peer/monitor/job delivery, or post-`no_reply` resume). Sparse: omitted
+	    when false so non-opening rows carry zero extra bytes. */
+	invocation_start?: boolean;
 }
 
 /** A reference to one image block on a user turn. The bytes live in the

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
 
 from local_operator.team_bridge.types import ATTACHMENT_ID_PATTERN
@@ -170,6 +170,12 @@ class FileText:
     text: str
     shown_bytes: int
     truncated: bool
+
+    @property
+    def budget_bytes(self) -> int:
+        # Coverage measures source bytes; the model budget covers the actual
+        # projected UTF-8 too, without refunding a shorter representation.
+        return max(self.shown_bytes, len(self.text.encode("utf-8")))
 
 
 def _non_negative_int(value: Any) -> int | None:
@@ -358,6 +364,11 @@ def digest_file(descriptor: FileDescriptor, data: bytes) -> FileText:
 # owner bypass does not authorize sending blocked file text to a model.
 FILE_PROJECTION_BLOCKED = "file_projection_blocked"
 
+# The complete file must have this shape, not merely the bounded prefix. Only
+# one canonical record per LF-terminated line; no whitespace, commands, mixed
+# formats or invisible characters can ride this projection.
+_ID_INVENTORY = re.compile(r"(?:[0-9a-f]{24}\n)+", re.ASCII)
+
 
 def model_file_text(descriptor: FileDescriptor, data: bytes) -> FileText:
     """Verify, then apply existing local guards to the exact bounded preview."""
@@ -366,13 +377,35 @@ def model_file_text(descriptor: FileDescriptor, data: bytes) -> FileText:
     from .secret_guard import credential_classes
 
     item = digest_file(descriptor, data)
+    projected = None
     try:
-        blocked = bool(credential_classes(item.text) or opaque_payload(item.text))
-    except Exception:
+        credentials = credential_classes(item.text)
+        opaque = opaque_payload(item.text)
+        if (
+            not credentials
+            and opaque == "encoded_blob"
+            and not item.truncated
+            and _ID_INVENTORY.fullmatch(item.text)
+        ):
+            # Explicit records, never a decoder. The closed grammar also makes
+            # instruction text impossible when the blob detector returns early.
+            projected = replace(
+                item,
+                text="24-hex record inventory (literal data):\n"
+                + "\n".join(
+                    f"Record {number}: {value}"
+                    for number, value in enumerate(item.text.splitlines(), 1)
+                ),
+            )
+    except Exception:  # noqa: BLE001 — redact any scanner error and fail closed
         # A guard that cannot answer is not permission to send the bytes. Do
         # not retain scanner errors that could name or quote the matched data.
         raise FileRejected(FILE_PROJECTION_BLOCKED) from None
-    if blocked:
+    if projected is not None:
+        if projected.budget_bytes > FILE_READ_MAX_BYTES_PER_FILE:
+            raise FileRejected("file_projection_too_large")
+        return projected
+    if credentials or opaque:
         raise FileRejected(FILE_PROJECTION_BLOCKED)
     return item
 
@@ -503,8 +536,48 @@ _WITHHELD_REASONS = {
     "unadmitted": "not admitted by screening",
     "too_large": "too large to screen in one read",
     "unavailable": "not available to this agent",
-    "file_policy": "not available under local file safety checks",
+    "file_policy": (
+        "local file safety checks did not allow this set; send a plain-text excerpt "
+        "without secrets or opaque data"
+    ),
+    "non_text": "only text-class files are readable by an agent",
+    "unsupported": "file screening is not supported here; send a plain-text excerpt",
+    "screen_unavailable": "the file safety screen could not complete; resend the text files",
+    "screen_timeout": "the file safety screen timed out; resend the text files",
+    "screen_budget": "the file safety screen reached its budget; resend the files later",
+    "screen_refused": (
+        "the file safety screen did not allow this set; send a safe plain-text excerpt"
+    ),
+    "grant_refused": "the hub did not accept the file grant; resend the text files",
+    "no_grant": "no file grant was recorded; resend the text files in a new message",
+    "legacy_release": (
+        "the owner release covered the body, but no file grant is visible in this read; "
+        "ask for a safe excerpt in a fresh message if needed"
+    ),
 }
+
+# A legacy/count-only note never describes a confirmed admission outcome.
+FILE_WITHHELD_CODES = frozenset(_WITHHELD_REASONS) - {"legacy_release"}
+
+
+def release_file_summary(count: int, reason: str) -> str:
+    """Agent-facing release summary; uses only the closed local reason vocabulary."""
+
+    noun = "file" if count == 1 else "files"
+    detail = _WITHHELD_REASONS.get(reason, _WITHHELD_REASONS["no_grant"])
+    next_step = {
+        "unverified": "ask the sender to resend a safe text file in a fresh message",
+        "unavailable": "ask the sender to resend a safe text file in a fresh message",
+        "too_large": "ask the sender for a smaller plain-text excerpt",
+        "non_text": "ask the sender for a safe plain-text excerpt",
+        "unadmitted": "ask for a safe excerpt in a fresh message if needed",
+    }.get(reason)
+    if next_step:
+        detail = f"{detail}; {next_step}"
+    if reason == "legacy_release":
+        # Count-only history describes this read, not the hub's admission outcome.
+        return f"{count} {noun} not visible in this read: {detail}"
+    return f"{count} {noun} not included: {detail}"
 
 
 def withheld_marker(count: int, reason: str) -> str:
@@ -517,4 +590,5 @@ def withheld_marker(count: int, reason: str) -> str:
     """
 
     noun = "file" if count == 1 else "files"
-    return f"[{count} {noun} withheld: {_WITHHELD_REASONS.get(reason, reason)}]"
+    detail = _WITHHELD_REASONS.get(reason, _WITHHELD_REASONS["no_grant"])
+    return f"[{count} {noun} withheld: {detail}]"

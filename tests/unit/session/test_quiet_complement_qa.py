@@ -275,6 +275,7 @@ async def delivery_case(kind, tmp_path, monkeypatch):
             await session._prompt_messages(initial)
         await settled(session, lambda: bool(stream.requests))
         ends = [e for e in events if isinstance(e, AgentEndEvent)]
+        attention = await session.refresh_attention()
         save(
             kind,
             {
@@ -282,7 +283,7 @@ async def delivery_case(kind, tmp_path, monkeypatch):
                 "events": [serialized(e) for e in events],
                 "timeline": timeline,
                 "history": [serialized(m) for m in session.history()],
-                "attention": await session.refresh_attention(),
+                "attention": attention,
                 "seam": (
                     "scheduler delivery seam"
                     if kind.startswith("monitor")
@@ -290,9 +291,17 @@ async def delivery_case(kind, tmp_path, monkeypatch):
                 ),
             },
         )
+        # Deliberate no_reply() is accepted on monitor deliveries regardless of
+        # notify=True/False (setting notify=False and writing nothing to
+        # attention.db or notifications.db), as well as typed job results.
+        from local_operator.notifications.store import NotificationStore
+
         assert len(ends) == 1
-        assert bool(ends[0].quiet_accepted) == (kind != "monitor-required")
-        assert len(stream.requests) == (2 if kind == "monitor-required" else 1)
+        assert bool(ends[0].quiet_accepted) is True
+        assert ends[0].notify is False
+        assert len(stream.requests) == 1
+        assert attention.get("completion_token") is None
+        assert NotificationStore(session._config_dir).list_items()[0] == []
     finally:
         unsub()
         await session.dispose()

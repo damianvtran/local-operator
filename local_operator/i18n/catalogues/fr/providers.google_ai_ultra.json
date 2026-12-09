@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Se connecter avec Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Ce build de Local Operator n’est pas configuré pour la connexion à Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Cette connexion Google AI Ultra appartient à un autre client OAuth. Reconnectez-vous.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google n’a pas pu finaliser la connexion à Google AI Ultra. Réessayez.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra n’est pas disponible pour ce compte Google. Vérifiez le compte et son abonnement.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Ce compte Google a atteint son allocation Google AI Ultra pour les applications tierces. Vous pouvez continuer dans Antigravity : {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra n’a pas pu traiter la requête (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra a interrompu la réponse avant qu’elle ne soit complète.",
+  "providers.google_ai_ultra.accounts.select_help": "Sélectionner un compte Google AI Ultra stocké par ID. Trouvez les ID avec lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Supprimer uniquement le compte Google AI Ultra stocké correspondant à cet ID.",
+  "providers.google_ai_ultra.accounts.actions": "Utilisez /accounts select ID pour changer de compte Google AI Ultra, ou /accounts remove ID pour vous déconnecter d’un compte.",
+  "providers.google_ai_ultra.accounts.selected": "sélectionné",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google a signalé que ce compte avait atteint son allocation mensuelle. L’allocation actuelle et l’heure de réinitialisation sont inconnues.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google ne communique pas l’allocation restante avant qu’elle ne soit atteinte.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Allocation mensuelle"
+}

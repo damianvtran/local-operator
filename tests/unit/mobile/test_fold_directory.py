@@ -45,20 +45,22 @@ def test_fold_uses_directory_for_discovery_and_strong_proof(
     assert observed["session_id"] == directory.name
 
 
-def _legacy_fold(history, directory=None):
+def _legacy_fold(history, directory=None, *, invocation_start_message_ids=None):
     """Frozen pre-change control; only the unnecessary constructor differs."""
     from local_operator.harness.peer_cycle_display import discover_records
     from local_operator.mobile.projection import fold_messages_to_entries
     from local_operator.session.transcript import Transcript
 
+    inv_ids = frozenset() if invocation_start_message_ids is None else invocation_start_message_ids
     if directory is None:
-        return fold_messages_to_entries(history)
+        return fold_messages_to_entries(history, invocation_start_message_ids=inv_ids)
     transcript = Transcript(directory, read_only=True)
     return fold_messages_to_entries(
         history,
         session_id=directory.name,
         peer_cycle_display_records=discover_records(transcript, history[-4096:], directory.name),
         proof_transcript=transcript,
+        invocation_start_message_ids=inv_ids,
     )
 
 

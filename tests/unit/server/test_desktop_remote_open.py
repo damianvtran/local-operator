@@ -39,12 +39,13 @@ filesystem and through the real ``errors()`` ladder.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
 import json
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, MutableMapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -55,7 +56,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
-from local_operator.harness.types import Message
+from local_operator.harness.types import Message, NoticeEvent
+from local_operator.i18n.keys.session_attachment import team_definition_changed
 from local_operator.resume import ORIGIN_NAME, SessionRow
 from local_operator.server.routes import desktop_sessions
 from local_operator.server.utils.desktop_sessions import (
@@ -1095,6 +1097,123 @@ async def test_the_snapshot_route_threads_entry_ts_into_its_embedded_page(
     assert legacy_rows[shippable]["ts"] == OWNER_ENTRY_TS
     assert legacy_rows[unshippable]["ts_source"] == "served"
     assert abs(legacy_rows[unshippable]["ts"] - OWNER_ENTRY_TS) > 1_000_000
+
+
+@pytest.mark.asyncio
+async def test_team_refusal_is_live_only_on_the_authorized_sessions_sse(
+    remote_api: tuple[AsyncClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, root = remote_api
+    transport = client._transport
+    assert isinstance(transport, ASGITransport)
+    app = transport.app
+    assert isinstance(app, FastAPI)
+    pool: DesktopSessions = app.state.desktop_sessions
+    _seed_local(root, MINE)
+    _answer_rows(monkeypatch, _peer_row())
+    _remote_facade(monkeypatch, root)
+
+    @contextlib.asynccontextmanager
+    async def view(sid: str, query: str = "inline_ui=1"):
+        frames: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        disconnect = asyncio.Event()
+
+        async def receive() -> dict[str, Any]:
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                assert message["status"] == 200
+            elif message["type"] == "http.response.body":
+                for line in message.get("body", b"").splitlines():
+                    if line.startswith(b"data: "):
+                        frames.put_nowait(json.loads(line[6:]))
+
+        path = f"/v1/desktop/sessions/{sid}/events"
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": query.encode(),
+            "headers": [(b"authorization", f"Bearer {DESKTOP_TOKEN}".encode())],
+            "client": ("127.0.0.1", 0),
+            "server": ("localhost", 80),
+        }
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            yield frames
+        finally:
+            disconnect.set()
+            await asyncio.wait_for(task, timeout=10)
+
+    async def next_frame(frames: asyncio.Queue[dict[str, Any]]) -> dict[str, Any]:
+        return await asyncio.wait_for(frames.get(), timeout=10)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as anon:
+        denied = await anon.get(f"/v1/desktop/sessions/{OTHER}/events")
+        assert denied.status_code == 401
+        assert OTHER not in pool.bridges
+
+    async with view(OTHER) as first, view(OTHER) as second, view(MINE) as unrelated:
+        for frames in (first, second, unrelated):
+            assert (await next_frame(frames))["type"] == "open"
+            assert (await next_frame(frames))["type"] == "snapshot"
+
+        x, y = pool.bridges[OTHER], pool.bridges[MINE]
+        assert x.remote is not None
+        x.remote._deliver(NoticeEvent(text="before refusal"))
+        cursor = x.sequence
+        copy = team_definition_changed(team="sparrow")
+        typed = NoticeEvent(**copy.envelope(), kind="warning")
+
+        # Inject at the owner-to-facade seam. The mesh test separately exercises
+        # the real owner VIEW check, including removal while admission is paused.
+        has_view = True
+
+        def owner_notice(event: NoticeEvent) -> bool:
+            if not has_view:
+                return False
+            assert x.remote is not None
+            x.remote._deliver(event)
+            return True
+
+        assert owner_notice(typed)
+        x.remote._deliver(NoticeEvent(text="ordinary notice"))
+        assert y.remote is not None
+        y.remote._deliver(NoticeEvent(text="unrelated notice"))
+        for frames in (first, second):
+            live = [await next_frame(frames) for _ in range(3)]
+            assert all(frame["session_id"] == OTHER for frame in live)
+            assert [frame["payload"]["text"] for frame in live] == [
+                "before refusal",
+                typed.text,
+                "ordinary notice",
+            ]
+            assert live[1]["payload"]["code"] == copy.code
+        only_y = await next_frame(unrelated)
+        assert (only_y["session_id"], only_y["payload"]["text"]) == (MINE, "unrelated notice")
+
+        has_view = False
+        assert not owner_notice(typed)
+        # Local bearer is still valid, but upstream VIEW is gone. A retained
+        # ordinary notice proves the cursor really hits the same warm replay ring.
+        async with view(OTHER, f"inline_ui=1&epoch={x.epoch}&after_seq={cursor}") as later:
+            opened = await next_frame(later)
+            assert opened["type"] == "open" and opened["payload"]["gap"] is False
+            replayed = await next_frame(later)
+            assert replayed["type"] == "event" and replayed["payload"]["text"] == "ordinary notice"
+            assert (await next_frame(later))["type"] == "snapshot"
+            assert pool.bridges[OTHER] is x
+            has_view = True
+            next_copy = team_definition_changed(team="finch")
+            assert owner_notice(NoticeEvent(**next_copy.envelope(), kind="warning"))
+            fresh = await next_frame(later)
+            assert fresh["type"] == "event" and fresh["payload"]["params"] == {"team": "finch"}
 
 
 @pytest.mark.asyncio

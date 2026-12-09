@@ -29,6 +29,13 @@ WHAT THE MODEL CAN DO, AND WHAT IT CANNOT.
     1-90), or ``active`` (reopen), with an optional short note (never secrets).
     Org owners/admins may also pass ``scope="org"`` or ``scope="member"`` with
     ``account_id``. Uses write approval tier.
+  - ``advisory_history`` -- read-only audit of persisted advisory states
+    (including historical/former advisories and expired snoozes) plus the
+    append-only chronological transition trail. Any Guard member may pass
+    ``scope="me"`` (``GET /v1/guard/me/advisories/history``); org owners/admins
+    may pass ``scope="org"``, ``scope="member"`` (with optional ``account_id``),
+    or omit ``scope`` (``GET /v1/guard/insights/advisories/history``). Uses read
+    approval tier.
 * Admin actions (ONLY in the schema of an owner/admin of a Team org, and
   re-checked at call time):
   - ``open_insights`` -- mint a short-lived Console handoff link.
@@ -93,7 +100,6 @@ _ADMIN_ONLY_FIELDS = (
     "severity",
     "guardrail_id",
     "account_id",
-    "limit",
 )
 
 _DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -302,6 +308,7 @@ class GuardParams(BaseModel):
         "report_draft",
         "my_insights",
         "update_advisory",
+        "advisory_history",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -311,8 +318,8 @@ class GuardParams(BaseModel):
     ] = Field(
         description=(
             "status | report_draft (a person sends it in /guard) | my_insights | "
-            "update_advisory | open_insights | security_events | usage_adoption | "
-            "diagnostics | traces | notification_rules"
+            "update_advisory | advisory_history | open_insights | security_events | "
+            "usage_adoption | diagnostics | traces | notification_rules"
         )
     )
     kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
@@ -342,22 +349,22 @@ class GuardParams(BaseModel):
     advisory_code: AdvisoryCodeLiteral | None = Field(
         default=None,
         description=(
-            "update_advisory: closed advisory code from security_events, diagnostics, "
-            "or my_insights."
+            "update_advisory / advisory_history: closed advisory code from "
+            "security_events, diagnostics, or my_insights."
         ),
     )
     status: AdvisoryStatusLiteral | None = Field(
         default=None,
         description=(
-            "update_advisory: triage status — acknowledged, addressed, dismissed, "
-            "or active (reopen)."
+            "update_advisory / advisory_history: triage status — acknowledged, "
+            "addressed, dismissed, or active (reopen)."
         ),
     )
     scope: AdvisoryScopeLiteral | None = Field(
         default=None,
         description=(
-            "update_advisory: target scope — me (your own advisory), or (admins only) "
-            "org (org-wide advisory) or member (a specific member's advisory with account_id)."
+            "update_advisory / advisory_history: target scope — me (your own "
+            "advisories), or (admins only) org or member (filter by account_id)."
         ),
     )
     note: str | None = Field(
@@ -404,7 +411,9 @@ class GuardParams(BaseModel):
         default=None,
         ge=1,
         le=200,
-        description="Admin filter: maximum rows to return (security_events: 1-200, traces: 1-50).",
+        description=(
+            "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50)."
+        ),
     )
 
     @field_validator("from_day", "to_day")
@@ -506,6 +515,13 @@ class GuardParams(BaseModel):
             raise ValueError("snooze_days must be an integer between 1 and 90")
         return value
 
+    @field_validator("limit", mode="before")
+    @classmethod
+    def _check_limit_not_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("limit must be an integer between 1 and 200")
+        return value
+
     def resolved_advisory_scope(self) -> AdvisoryScopeLiteral:
         """Resolve effective scope for ``update_advisory`` when omitted by caller."""
 
@@ -529,6 +545,41 @@ class GuardParams(BaseModel):
         # receive an actionable validation error instead of an opaque HTTP 400.
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
+        if self.action == "advisory_history":
+            if self.note is not None or self.snooze_days is not None:
+                raise ValueError("note and snooze_days are only valid for action='update_advisory'")
+            if self.scope == "me":
+                if (
+                    self.advisory_code is not None
+                    and self.advisory_code not in _MEMBER_ADVISORY_CODE_SET
+                ):
+                    raise ValueError("scope='me' requires a member-level advisory_code")
+                if self.account_id is not None:
+                    raise ValueError("account_id is not allowed when scope='me'")
+            elif self.scope == "org":
+                if (
+                    self.advisory_code is not None
+                    and self.advisory_code not in _ORG_ADVISORY_CODE_SET
+                ):
+                    raise ValueError("scope='org' requires an org-level advisory_code")
+                if self.account_id is not None:
+                    raise ValueError("account_id is not allowed when scope='org'")
+            elif self.scope == "member":
+                if (
+                    self.advisory_code is not None
+                    and self.advisory_code not in _MEMBER_ADVISORY_CODE_SET
+                ):
+                    raise ValueError("scope='member' requires a member-level advisory_code")
+            else:  # scope omitted (all org + member states for admins)
+                if (
+                    self.account_id is not None
+                    and self.advisory_code is not None
+                    and self.advisory_code in _ORG_ADVISORY_CODE_SET
+                ):
+                    raise ValueError(
+                        "account_id cannot be combined with an org-level advisory_code"
+                    )
+            return self
         if self.action != "update_advisory":
             if any(
                 val is not None
@@ -541,8 +592,9 @@ class GuardParams(BaseModel):
                 )
             ):
                 raise ValueError(
-                    "advisory_code, status, scope, note, and snooze_days are only valid "
-                    "for action='update_advisory'"
+                    "advisory_code, status, and scope are only valid for "
+                    "action='update_advisory' or action='advisory_history'; "
+                    "note and snooze_days are only valid for action='update_advisory'"
                 )
             return self
         if self.advisory_code is None:
@@ -584,26 +636,30 @@ _DESCRIPTION = (
     "and personal advisories. update_advisory triages your own personal advisories "
     "(scope='me') to acknowledged, addressed, dismissed (optional snooze_days 1-90), "
     "or active (reopen) with an optional short note (never secrets or credentials). "
+    "advisory_history audits persisted states (including historical ones) and "
+    "chronological triage transitions (pass scope='me' for your own history). "
     "See guide://guard."
 )
 
 #: Added only for an owner/admin: exposes org-wide Q1-Q4 read-only insight queries,
-#: Console handoff links, and org/member advisory triage scopes. Hidden from regular
-#: members' tool schemas.
+#: Console handoff links, and org/member advisory triage & history scopes. Hidden
+#: from regular members' tool schemas.
 _ADMIN_CLAUSE = (
     " Admin actions (org owners/admins): security_events (Q1 credential leaks, guardrail "
     "issues, advisories), usage_adoption (Q2 models, harnesses, team adoption), "
     "diagnostics (Q3 member harness health, stale teams/skills, guardrail posture, "
     "advisories), traces (work-session latency & usage traces), notification_rules "
     "(configured security alert broadcast rules), open_insights "
-    "(mint a short-lived Console handoff link), and update_advisory with scope='org' "
-    "or scope='member' (plus account_id)."
+    "(mint a short-lived Console handoff link), and update_advisory / advisory_history "
+    "with scope='org' or scope='member' (plus optional account_id, or omitted scope on "
+    "advisory_history for all org and member states)."
 )
 
 #: Cap on an org-supplied name in model-facing text (security round 1, S-3).
 _NAME_CAP = 80
 _TEXT_CAP = 240
 _MAX_DISPLAY_ROWS = 25
+_MAX_ADVISORY_HISTORY_ROWS = 50
 
 
 def _safe_text(value: Any, *, cap: int = _TEXT_CAP) -> str:
@@ -663,19 +719,27 @@ def _schema(admin: bool) -> dict[str, Any]:
         if isinstance(action.get("enum"), list):
             action["enum"] = [a for a in action["enum"] if a not in ADMIN_ACTIONS]
         action["description"] = (
-            "status | report_draft (a person sends it in /guard) | my_insights | update_advisory"
+            "status | report_draft (a person sends it in /guard) | my_insights | "
+            "update_advisory | advisory_history"
         )
         scope_prop = props.get("scope")
         if isinstance(scope_prop, dict):
             _narrow_schema_enum(scope_prop, ["me"])
             scope_prop["description"] = (
-                "update_advisory: target scope (me — your own personal advisory)."
+                "update_advisory / advisory_history: target scope "
+                "(me — your own personal advisories)."
             )
         code_prop = props.get("advisory_code")
         if isinstance(code_prop, dict):
             _narrow_schema_enum(code_prop, list(MEMBER_ADVISORY_CODES))
             code_prop["description"] = (
-                "update_advisory: closed personal advisory code from my_insights."
+                "update_advisory / advisory_history: closed personal advisory code "
+                "from my_insights."
+            )
+        limit_prop = props.get("limit")
+        if isinstance(limit_prop, dict):
+            limit_prop["description"] = (
+                "advisory_history: maximum audit history entries to return (1-200)."
             )
         for field_name in _ADMIN_ONLY_FIELDS:
             props.pop(field_name, None)
@@ -689,6 +753,7 @@ _READ_ONLY_ACTIONS: frozenset[str] = frozenset(
         "status",
         "report_draft",
         "my_insights",
+        "advisory_history",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -1249,6 +1314,219 @@ def _format_advisory_sections(data: Mapping[str, Any], *, indent: str = "") -> l
         )
     )
     return lines
+
+
+def _format_advisory_scope_label(item: Mapping[str, Any]) -> str:
+    """Format closed scope + bounded member display/account label safely as inert data."""
+
+    scope_raw = _safe_text(item.get("scope") or "", cap=24).lower()
+    if scope_raw == "org":
+        return "org"
+    if scope_raw == "member":
+        display = _safe_text(item.get("target_member_display") or "", cap=64)
+        acct = _safe_text(item.get("target_account_id") or "", cap=128)
+        acct_disp = (
+            acct
+            if acct and _ACCOUNT_ID_RE.fullmatch(acct)
+            else (json.dumps(acct, ensure_ascii=False) if acct else "")
+        )
+        parts: list[str] = []
+        if display:
+            parts.append(json.dumps(display, ensure_ascii=False))
+        if acct_disp:
+            parts.append(acct_disp)
+        return "member: " + " / ".join(parts) if parts else "member"
+    if scope_raw == "me":
+        return "me"
+    return f"scope={json.dumps(scope_raw, ensure_ascii=False)}" if scope_raw else ""
+
+
+def _format_advisory_history(
+    org_name: str, data: Mapping[str, Any], *, personal: bool = False
+) -> str:
+    """Format persisted Guard advisory states and chronological audit transitions safely."""
+
+    title_prefix = "Personal Guard advisory history" if personal else "Guard advisory history"
+    lines = [f"{title_prefix} for {_org_label(org_name)}:"]
+    counts_line = _format_advisory_status_counts(
+        data.get("status_counts") or data.get("advisory_status_counts")
+    )
+    if counts_line:
+        lines.append(counts_line)
+
+    states = data.get("states")
+    if isinstance(states, list) and states:
+        lines.append(f"Persisted advisory states ({len(states)}, server-supplied data):")
+        for item in states[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(item, Mapping):
+                continue
+            sev_raw = _safe_text(item.get("severity") or "info", cap=16).upper()
+            sev_disp = (
+                sev_raw
+                if sev_raw in _ADVISORY_SEVERITIES
+                else json.dumps(sev_raw, ensure_ascii=False)
+            )
+            cat_raw = _safe_text(item.get("category") or "", cap=24)
+            cat_disp = (
+                cat_raw
+                if cat_raw and _SAFE_SLUG_RE.fullmatch(cat_raw) is not None
+                else (json.dumps(cat_raw, ensure_ascii=False) if cat_raw else "")
+            )
+            code_raw = _safe_text(item.get("advisory_code") or item.get("code") or "", cap=64)
+            code_disp = (
+                code_raw
+                if code_raw and _SAFE_SLUG_RE.fullmatch(code_raw) is not None
+                else (json.dumps(code_raw, ensure_ascii=False) if code_raw else "")
+            )
+            title = _safe_text(item.get("title") or code_raw or "advisory", cap=120)
+            status_raw = _safe_text(item.get("status") or "", cap=24).lower()
+            is_expired = item.get("is_expired") is True
+            expires_at = _safe_text(item.get("expires_at") or "", cap=40)
+            valid_exp = bool(expires_at and _ISO_TS_RE.fullmatch(expires_at))
+            if status_raw == "dismissed":
+                if is_expired:
+                    state_tag = (
+                        f"[DISMISSED, snooze expired {expires_at[:10]}]"
+                        if valid_exp
+                        else "[DISMISSED, snooze expired]"
+                    )
+                elif valid_exp:
+                    state_tag = f"[DISMISSED until {expires_at[:10]}]"
+                else:
+                    state_tag = "[DISMISSED]"
+            elif status_raw in _ADVISORY_STATUSES:
+                state_tag = f"[{status_raw.upper()}]"
+                if is_expired:
+                    state_tag += " [snooze expired]"
+            elif status_raw:
+                state_tag = f"[{json.dumps(status_raw, ensure_ascii=False)}]"
+            else:
+                state_tag = "[UNKNOWN]"
+            scope_lbl = _format_advisory_scope_label(item)
+            header = (
+                f"- [{sev_disp}]"
+                + (f" ({cat_disp})" if cat_disp else "")
+                + f" {state_tag}"
+                + f" {json.dumps(title, ensure_ascii=False)}"
+            )
+            if code_disp:
+                header += f" [{code_disp}]"
+            if scope_lbl:
+                header += f" ({scope_lbl})"
+            lines.append(header)
+
+            state_bits: list[str] = []
+            actor = _safe_text(
+                item.get("updated_by_display") or item.get("updated_by_name") or "", cap=64
+            )
+            if actor:
+                state_bits.append(f"by={json.dumps(actor, ensure_ascii=False)}")
+            source_raw = _safe_text(item.get("updated_by_source") or "", cap=24).lower()
+            if source_raw in _ADVISORY_SOURCES:
+                state_bits.append(f"via={source_raw}")
+            updated_at = _safe_text(item.get("updated_at") or "", cap=40)
+            if updated_at:
+                ts_disp = (
+                    updated_at
+                    if _ISO_TS_RE.fullmatch(updated_at)
+                    else json.dumps(updated_at, ensure_ascii=False)
+                )
+                state_bits.append(f"at={ts_disp}")
+            if expires_at:
+                exp_disp = expires_at if valid_exp else json.dumps(expires_at, ensure_ascii=False)
+                state_bits.append(f"expires_at={exp_disp}")
+            if is_expired:
+                state_bits.append("snooze_expired=true")
+            if state_bits:
+                lines.append("  State: " + ", ".join(state_bits))
+
+            note = _safe_text(item.get("note") or "", cap=_MAX_ADVISORY_NOTE_LEN)
+            if note:
+                lines.append(f"  Note (server-supplied): {json.dumps(note, ensure_ascii=False)}")
+        if len(states) > _MAX_DISPLAY_ROWS:
+            remaining = len(states) - _MAX_DISPLAY_ROWS
+            lines.append(
+                f"  ... (+{remaining} more persisted states; filter by scope, status, "
+                "advisory_code, or account_id)"
+            )
+    else:
+        lines.append("Persisted advisory states: none matching filters.")
+
+    history = data.get("history")
+    if isinstance(history, list) and history:
+        total_num = _finite_number(data.get("history_total"))
+        total_int = (
+            int(round(total_num))
+            if total_num is not None and total_num >= len(history)
+            else len(history)
+        )
+        shown = min(len(history), _MAX_ADVISORY_HISTORY_ROWS)
+        count_desc = f"{shown} of {total_int}" if shown < total_int else f"{total_int}"
+        lines.append(f"Audit history ({count_desc} entries, server-supplied data):")
+        for entry in history[:_MAX_ADVISORY_HISTORY_ROWS]:
+            if not isinstance(entry, Mapping):
+                continue
+            ts_raw = _safe_text(entry.get("created_at") or "", cap=40)
+            if ts_raw:
+                ts_disp = (
+                    ts_raw
+                    if _ISO_TS_RE.fullmatch(ts_raw)
+                    else json.dumps(ts_raw, ensure_ascii=False)
+                )
+            else:
+                ts_disp = "unknown"
+            prev_raw = _safe_text(entry.get("previous_status") or "", cap=24).lower()
+            prev_disp = (
+                prev_raw
+                if prev_raw in _ADVISORY_STATUSES
+                else (json.dumps(prev_raw, ensure_ascii=False) if prev_raw else "unknown")
+            )
+            status_raw = _safe_text(entry.get("status") or "", cap=24).lower()
+            status_disp = (
+                status_raw
+                if status_raw in _ADVISORY_STATUSES
+                else (json.dumps(status_raw, ensure_ascii=False) if status_raw else "unknown")
+            )
+            code_raw = _safe_text(entry.get("advisory_code") or entry.get("code") or "", cap=64)
+            code_disp = (
+                code_raw
+                if code_raw and _SAFE_SLUG_RE.fullmatch(code_raw) is not None
+                else (json.dumps(code_raw, ensure_ascii=False) if code_raw else "unknown")
+            )
+            scope_lbl = _format_advisory_scope_label(entry)
+            line = f"- [{ts_disp}] {prev_disp} -> {status_disp} [{code_disp}]"
+            if scope_lbl:
+                line += f" ({scope_lbl})"
+            actor = _safe_text(
+                entry.get("updated_by_display") or entry.get("updated_by_name") or "", cap=64
+            )
+            if actor:
+                line += f" by {json.dumps(actor, ensure_ascii=False)}"
+            meta_parens: list[str] = []
+            source_raw = _safe_text(entry.get("updated_by_source") or "", cap=24).lower()
+            if source_raw in _ADVISORY_SOURCES:
+                meta_parens.append(source_raw)
+            expires_at = _safe_text(entry.get("expires_at") or "", cap=40)
+            if expires_at:
+                if _ISO_TS_RE.fullmatch(expires_at):
+                    meta_parens.append(f"until {expires_at[:10]}")
+                else:
+                    meta_parens.append(f"expires_at={json.dumps(expires_at, ensure_ascii=False)}")
+            if meta_parens:
+                line += " (" + ", ".join(meta_parens) + ")"
+            note = _safe_text(entry.get("note") or "", cap=_MAX_ADVISORY_NOTE_LEN)
+            if note:
+                line += f": {json.dumps(note, ensure_ascii=False)}"
+            lines.append(line)
+        if len(history) > _MAX_ADVISORY_HISTORY_ROWS:
+            remaining = len(history) - _MAX_ADVISORY_HISTORY_ROWS
+            lines.append(
+                f"  ... (+{remaining} more audit entries returned; narrow with filters or limit)"
+            )
+    else:
+        lines.append("Audit history: none matching filters.")
+
+    return "\n".join(lines)
 
 
 def _format_advisory_state_update(org_name: str, data: Mapping[str, Any]) -> str:
@@ -2026,6 +2304,17 @@ def _call_insights_api(
                 details={"action": action, "tenant": tenant, "code": "guard_unsupported_server"},
             )
         if (
+            action == "advisory_history"
+            and status_code == 404
+            and not raw_code.startswith("guard_")
+        ):
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Guard advisory history is not supported by this server version yet.",
+                details={"action": action, "tenant": tenant, "code": "guard_unsupported_server"},
+            )
+        if (
             action == "security_events"
             and has_extended_security_filters
             and raw_code in {"guard_invalid_request", "guard_invalid_param"}
@@ -2247,6 +2536,62 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 workflow_class=params.workflow_class,
             ),
             formatter=_format_my_insights,
+        )
+
+    if params.action == "advisory_history":
+        if params.scope == "me":
+            candidates = [(s.tenant, s.org) for s in states]
+            if not candidates:
+                candidates = [(o.tenant_id, o.tenant_name) for o in surface._team_orgs(root)]
+            picked = _pick_tenant(params.tenant, candidates)
+            if isinstance(picked, str):
+                return _error(tool_call_id, TOOL_NAME, picked)
+            tenant, name = picked
+            return _call_insights_api(
+                tool_call_id,
+                action="advisory_history",
+                tenant=tenant,
+                org_name=name,
+                root=root,
+                caller=lambda client: client.get_guard_me_advisory_history(
+                    tenant,
+                    status=params.status,
+                    advisory_code=params.advisory_code,
+                    limit=params.limit,
+                ),
+                formatter=lambda org, data: _format_advisory_history(org, data, personal=True),
+            )
+        # scope in ("org", "member") or omitted -> admin insights route; re-check
+        # admin role at call time against cached Team memberships so a regular
+        # member cannot reach org or other-member history routes.
+        admins = surface.guard_insights_tenants(root)
+        if not admins:
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Org and member advisory history is for org owners and admins on Radient Team. "
+                "Pass scope='me' to view your own personal advisory history.",
+                details={"action": "advisory_history", "code": "guard_insights_role"},
+            )
+        picked = _pick_tenant(params.tenant, admins)
+        if isinstance(picked, str):
+            return _error(tool_call_id, TOOL_NAME, picked)
+        tenant, name = picked
+        return _call_insights_api(
+            tool_call_id,
+            action="advisory_history",
+            tenant=tenant,
+            org_name=name,
+            root=root,
+            caller=lambda client: client.get_guard_insights_advisory_history(
+                tenant,
+                scope=params.scope,
+                status=params.status,
+                advisory_code=params.advisory_code,
+                target_account_id=params.account_id,
+                limit=params.limit,
+            ),
+            formatter=_format_advisory_history,
         )
 
     if params.action == "update_advisory":

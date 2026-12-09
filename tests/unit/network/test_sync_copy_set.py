@@ -340,6 +340,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "of the public system trust store, rewritten by ``prepare_home`` for every run, "
         "so it must not travel with a session.",
     ),
+    "local_operator/providers/google_ai_ultra_credentials.py": (
+        1,
+        "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
+        "provider credential store, not a file name. None of these keys travel with sessions.",
+    ),
     "local_operator/providers/clients.py": (
         2,
         "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
@@ -1443,6 +1448,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``QUEUE_DIRNAME``: the queued move's directory under ``network/queue/`` — the "
         "relay-owned record keyed by session id (design note §5.4), deliberately "
         "outside ``sessions/`` and never copied",
+    ),
+    "local_operator/network/mailqueue.py": (
+        2,
+        "``QUEUE_DIRNAME`` ('mailqueue') and ``FLUSHER_MARKER`` ('.flusher'): the mesh "
+        "send queue's directory under ``network/`` and its relay-instance marker — "
+        "local-only derived metadata, referenced only inside mailqueue.py, outside "
+        "``sessions/``, and named by nothing in sync, the wire, mobility or the relay; "
+        "never copied",
     ),
     "local_operator/network/readiness.py": (
         1,

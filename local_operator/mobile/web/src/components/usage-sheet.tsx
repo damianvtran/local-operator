@@ -42,7 +42,7 @@ import { Spinner } from "./spinner";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import { cn } from "../lib/cn";
 import {
-	accountKey, buildUsageModel, countdown, refreshPhase, resetAttemptBusy, resetAttemptDone,
+	accountKey, buildUsageModel, countdown, nextUltraResetAt, refreshPhase, resetAttemptBusy, resetAttemptDone,
 	resetAttemptSettled, resetAttemptStart, resetFlowCancel, resetFlowConfirm,
 	resetFlowSettle, resetFlowStart, resetFlowLate, resetOutcomeKey, resetRefreshPhase, resetTarget,
 	RESET_ATTEMPTS_EMPTY, RESET_FLOW_IDLE,
@@ -368,6 +368,8 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 	onResetConfirm: (key: string, target: ResetTarget) => void;
 }) {
 	const binding = account.binding;
+	const notes = account.report.notes ?? (account.report.provider === "google-ai-ultra" && account.rows.length === 0
+		? t("relay.shell.usage.amount_unknown") : null);
 	// Reauth and unavailable rows show last-known numbers, so their fills go
 	// dim: the colour must not claim a current reading it does not have.
 	const dim = account.reauth || account.state === "unavailable";
@@ -460,9 +462,10 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 			busy={mine.kind === "busy"} onCancel={dismiss}
 			onConfirm={() => onResetConfirm(key, mine.target)} />}
 		{account.rows.map((row, index) => <LimitRow key={index} row={row} dim={dim} now={now} locale={locale} />)}
-		{(account.reauth || account.state === "unavailable" || account.continues || account.familyRestricted) && <div className="flex flex-col gap-1">
+		{(account.reauth || account.state === "unavailable" || account.continues || account.familyRestricted || notes) && <div className="flex flex-col gap-1">
 			{account.reauth && <Note glyph="↻" tone="text-warning">{t("relay.shell.usage.reauth")}</Note>}
-			{!account.reauth && account.state === "unavailable" && <Note glyph="⚠" tone="text-ink-dim">{t("relay.shell.usage.last_known")}</Note>}
+			{!account.reauth && notes && <Note glyph="ⓘ" tone="text-ink-muted">{notes}</Note>}
+			{!account.reauth && account.state === "unavailable" && !notes && <Note glyph="⚠" tone="text-ink-dim">{t("relay.shell.usage.last_known")}</Note>}
 			{account.continues && <Note glyph="→" tone="text-ink-muted">{t("relay.shell.usage.continue")}</Note>}
 			{account.familyRestricted && <Note glyph="⚠" tone="text-warning">{t("relay.shell.usage.family_caps")}</Note>}
 		</div>}
@@ -573,6 +576,7 @@ export function UsageSheet({ open, onClose }: { open: boolean; onClose: () => vo
 		getUsage().then((value) => {
 			if (generation.current !== mine) return;
 			setData(value);
+			setNow(Date.now());
 			setExhausted(new Set());
 		}).catch(() => {
 			if (generation.current !== mine) return;
@@ -599,8 +603,18 @@ export function UsageSheet({ open, onClose }: { open: boolean; onClose: () => vo
 		return () => clearInterval(id);
 	}, [open, throttled]);
 
+	const nextReset = data ? nextUltraResetAt(data.reports, now) : null;
+	// The normal minute tick brings a distant reset into range; a short local
+	// timer removes the verdict at the reset itself, without any re-fetch.
+	const imminentReset = nextReset !== null && nextReset - now <= 60_000 ? nextReset : null;
+	useEffect(() => {
+		if (!open || imminentReset === null) return;
+		const id = setTimeout(() => setNow(Date.now()), Math.max(0, imminentReset - Date.now()));
+		return () => clearTimeout(id);
+	}, [open, imminentReset]);
+
 	const collator = useMemo(() => new Intl.Collator(locale.uiLocale), [locale.uiLocale]);
-	const providers = useMemo(() => data ? buildUsageModel(data.reports, collator) : null, [data, collator]);
+	const providers = useMemo(() => data ? buildUsageModel(data.reports, collator, now) : null, [data, collator, now]);
 	// Any spend outstanding? While one is, every badge is inert so a second card
 	// cannot replace the flow that is showing the first one's outcome (U1/R2).
 	const attemptsBusy = resetAttemptBusy(attempts);

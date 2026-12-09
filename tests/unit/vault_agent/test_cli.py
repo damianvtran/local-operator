@@ -160,6 +160,25 @@ def test_connect_maps_401_to_sign_in_and_403_to_membership(config_dir, wired) ->
     assert "Ask an organization owner or admin" in text.splitlines()[-1]
 
 
+def test_connect_maps_403_team_trial_ended_to_paused_and_closes_gate(config_dir, wired) -> None:
+    rc, text, _o, _c = _connect(
+        config_dir, Transport(answers=[(403, {"code": "team_trial_ended"})])
+    )
+    assert rc == cli.EXIT_NOT_CONNECTED
+    assert text.splitlines()[-1] == (
+        "Radient Vault is paused for Acme because its free Team trial ended. "
+        "Existing vault items are kept and will unlock when an owner subscribes."
+    )
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["closed_by"] == "team_trial_ended"
+    )
+
+
 @pytest.mark.parametrize(
     ("timeout", "phrase"),
     [
@@ -210,6 +229,7 @@ def test_connect_times_out_with_a_next_step(config_dir, wired) -> None:
         ("no_endpoint", "lop team-bridge setup"),
         ("unavailable", "Agent access isn't available yet."),
         ("not_approved", "isn't approved yet"),
+        ("paused", "free Team trial ended"),
         ("frozen", "frozen"),
         ("error", "Try again"),
     ],
@@ -226,6 +246,13 @@ def test_a_closed_gate_prints_one_reason_and_touches_nothing(
     assert rc == cli.EXIT_NOT_CONNECTED
     assert phrase in text and len(text.strip().splitlines()) == 1
     assert created == [] and opened == [] and transport.calls == []
+
+
+def test_closed_reason_paused_without_org_name_uses_generic_fallback() -> None:
+    assert cli._closed_reason(Observation(state="paused")) == (
+        "Radient Vault is paused because this organization's free Team trial ended. "
+        "Existing vault items are kept and will unlock when an owner subscribes."
+    )
 
 
 def _grant(config_dir) -> None:
@@ -261,6 +288,11 @@ def test_status_shows_the_grid_and_the_grant(config_dir, wired, monkeypatch) -> 
     [
         ("unavailable", "Agent access isn't available yet."),
         ("signed_out", "Sign in to Radient first: run `lop login radient`."),
+        (
+            "paused",
+            "Radient Vault is paused for Acme because its free Team trial ended. "
+            "Existing vault items are kept and will unlock when an owner subscribes.",
+        ),
     ],
 )
 def test_status_with_a_closed_gate_never_says_connected_nor_advises_connect(
@@ -282,6 +314,7 @@ def test_status_with_a_closed_gate_never_says_connected_nor_advises_connect(
     assert "this machine still holds this key" in text and "Acme" in text
     _rc, payload, _err = _status(config_dir, as_json=True)
     assert '"connected": false' in payload and '"available": false' in payload
+    assert f'"state": "{state}"' in payload
 
 
 def test_status_json_reports_connected(config_dir, wired, monkeypatch) -> None:

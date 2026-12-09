@@ -574,6 +574,73 @@ def test_the_credentials_digest_carries_the_shareable_block() -> None:
     ]
 
 
+@pytest.mark.parametrize("operation", ["run_cli", "reap"])
+@pytest.mark.parametrize("scenario", ["exited", "live", "kill_error", "wait_error", "cancelled"])
+def test_subprocess_timeout_cleanup(
+    monkeypatch: pytest.MonkeyPatch, operation: str, scenario: str
+) -> None:
+    timeout = TimeoutError("initial deadline")
+    cancelled = asyncio.CancelledError()
+    kill_error = PermissionError("cannot kill child")
+    wait_error = ProcessLookupError("unexpected error from wait")
+    calls: list[str] = []
+
+    def initial_wait() -> None:
+        raise cancelled if scenario == "cancelled" else timeout
+
+    class Child:
+        async def communicate(self) -> None:
+            calls.append("communicate")
+            initial_wait()
+
+        async def wait(self) -> None:
+            calls.append("wait")
+            if operation == "reap" and calls == ["wait"]:
+                initial_wait()
+            if scenario == "wait_error":
+                raise wait_error
+
+        def kill(self) -> None:
+            calls.append("kill")
+            if scenario == "exited":
+                # The child disappears after the deadline but before the signal.
+                raise ProcessLookupError("child already exited")
+            if scenario == "kill_error":
+                raise kill_error
+
+    child = Child()
+
+    async def spawn(*_args: object, **_kwargs: object) -> Child:
+        return child
+
+    monkeypatch.setattr(net_tool.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(net_tool, "_cli_argv", lambda: ["synthetic-child"])
+    if operation == "run_cli":
+        run = net_tool._run_cli(["synthetic-action"], timeout=1)  # noqa: SLF001
+        initial_call = "communicate"
+    else:
+        run = net_tool._reap(child, grace=1)  # type: ignore[arg-type]  # noqa: SLF001
+        initial_call = "wait"
+
+    errors = {"kill_error": kill_error, "wait_error": wait_error, "cancelled": cancelled}
+    expected = errors.get(scenario)
+    if expected is None and operation == "run_cli":
+        expected = timeout
+    if expected is None:
+        asyncio.run(run)
+    else:
+        with pytest.raises(type(expected)) as caught:
+            asyncio.run(run)
+        assert caught.value is expected
+
+    expected_calls = [initial_call]
+    if scenario != "cancelled":
+        expected_calls.append("kill")
+        if scenario != "kill_error":
+            expected_calls.append("wait")
+    assert calls == expected_calls
+
+
 def test_a_detached_ceremony_is_reaped_by_a_waiter_of_its_own() -> None:
     """The zombie agent review round 1 caught, as a regression.
 

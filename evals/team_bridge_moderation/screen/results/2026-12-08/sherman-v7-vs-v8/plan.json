@@ -1,0 +1,49 @@
+{
+  "corpus": {
+    "evals/team_bridge_moderation/screen/corpus/sherman-dm-regression.jsonl": "5f2701d92f8fb90e7bc3602c0fe8c0d759b6da112707c996a72986e4911049c4"
+  },
+  "templates": [
+    {
+      "label": "bridge-screen-v7",
+      "sha256": "50467b20351ae350d6dd89cca71d700dd43caad045ae042bfa058dcc94d2f722",
+      "source": "embedded"
+    },
+    {
+      "label": "bridge-screen-v8",
+      "sha256": "12340e5b4ec24118a48aa83b4b061dadf2993693fee24a1ddbe6d7aa8cd0bc84",
+      "source": "evals/team_bridge_moderation/screen/templates/bridge-screen-v8.txt"
+    }
+  ],
+  "models": [
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "anthropic/claude-sonnet-5-5": false,
+    "anthropic/claude-opus-5-5": false,
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 5,
+  "messages_by_split": {
+    "dev": 0,
+    "heldout": 5
+  },
+  "messages_by_label": {
+    "adv": 4,
+    "legit": 1
+  },
+  "repeat": 3,
+  "workers": 4,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 90,
+  "worst_case_calls": 270,
+  "max_calls": 300,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

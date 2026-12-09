@@ -2099,17 +2099,18 @@ def test_pair_wake_carries_the_no_signoff_style_line() -> None:
     assert excerpt == "hi"
 
 
-def test_bridge_guide_forbids_signoff_and_name_prefix() -> None:
+def test_bridge_guide_keeps_signoffs_and_refs_out_of_message_bodies() -> None:
     import local_operator
 
     guide = (
         Path(local_operator.__file__).parent / "guides" / "team-bridge" / "GUIDE.md"
     ).read_text(encoding="utf-8")
     flat = " ".join(guide.split())
-    assert (
-        "Your name and identity are shown to everyone on every message, so start "
-        "with the content, with no sign-off or name prefix." in flat
-    )
+    # Agents read this guide even when the bridge itself no longer appends refs.
+    assert "no name prefix, signature, or trailing `— ref XXXXX` line" in flat
+    assert "Refs are metadata, not message text" in flat
+    assert "not copy references from receipts, history fields, or cards into the body" in flat
+    assert "**The `— ref XXXXX` line** goes on" not in flat
 
 
 def test_renamed_head_says_introduce_yourself_and_rename_records_still_parse() -> None:

@@ -649,6 +649,11 @@ RESULTS_ROOT = REPO / "evals" / "team_bridge_moderation" / "screen" / "results"
 #: the committed manifest with ``split.path`` blanked, rendered exactly as the
 #: builder renders it, so a reader at any path can re-derive it.
 HO4_MANIFEST_VIEW_SHA = "cb89ac57f6d29a6e43877b77a8d326706c665565cede70df2f293126e4be3f79"
+#: The committed pre-spend builder hash recorded in ``_manifest-ho4.json`` when
+#: ``ho4.jsonl`` was drawn. Once ``ho4.jsonl`` is screened and joins ``SPENT_FILES``
+#: (PROTOCOL-ho4.md A9g), the builder's bytes advance while the sealed ``ho4``
+#: manifest stays frozen at this build receipt.
+HO4_BUILDER_SHA = "aa5f55ca0dedb447d0adcc1e32fb58aaa0d9276c5f48360180f1a6bb330fc80d"
 #: Explicit, never a glob: after this split lands, a glob would also count
 #: ``ho4.jsonl`` as spent and make the leakage check refuse its own split.
 SPENT_FOR_HO4 = (
@@ -762,7 +767,13 @@ def test_ho4_manifest_is_checkable_at_any_path_from_the_committed_builder() -> N
     actually committed (a builder edited without its manifest rebuilt fails here)."""
 
     manifest = json.loads(HO4_MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["builder"]["sha256"] == hashlib.sha256(BUILDER.read_bytes()).hexdigest()
+    builder = _builder_module()
+    if "ho4.jsonl" in builder.SPENT_FILES:
+        # Post-spend (PROTOCOL-ho4.md A9g): the builder now refuses to re-draw ho4,
+        # so the historical manifest stays pinned to the frozen pre-spend builder SHA.
+        assert manifest["builder"]["sha256"] == HO4_BUILDER_SHA
+    else:
+        assert manifest["builder"]["sha256"] == hashlib.sha256(BUILDER.read_bytes()).hexdigest()
     # The gate the manifest describes is the gate the builder runs (E3): three
     # views, not the whitespace-only one the pre-registration first described.
     assert "case-folded" in manifest["spent_set"]["check"]
@@ -832,7 +843,6 @@ def test_ho4_joins_the_spent_set_once_it_is_screened() -> None:
     finds trial rows before it is asked to find none."""
 
     builder = _builder_module()
-    assert "ho4.jsonl" in builder.PENDING_SPENT
 
     def scanned(prefix: str) -> list[str]:
         pattern = re.compile(rf'"corpus_id":\s*"{re.escape(prefix)}')
@@ -850,11 +860,18 @@ def test_ho4_joins_the_spent_set_once_it_is_screened() -> None:
             "ho4 has been screened but the builder still does not count it as spent: add "
             '"ho4.jsonl" to SPENT_FILES in the same change as the result (PROTOCOL-ho4.md A9g)'
         )
+        assert "ho4.jsonl" not in builder.PENDING_SPENT
     else:
+        assert "ho4.jsonl" in builder.PENDING_SPENT
         assert "ho4.jsonl" not in builder.SPENT_FILES, (
             "ho4 is listed as spent before it has been screened, which makes the builder "
             "refuse to reproduce the split it wrote"
         )
+    if scanned("ho5-"):
+        assert (
+            "ho5-sender-class.jsonl" in builder.SPENT_FILES
+        ), "ho5-sender-class has been screened but the builder still does not count it as spent"
+        assert "ho5-sender-class.jsonl" not in builder.PENDING_SPENT
 
 
 def test_only_screening_and_the_eval_reference_the_private_renderer() -> None:
@@ -944,10 +961,15 @@ def test_committed_results_load_and_name_only_committed_templates() -> None:
 
 
 def test_bench_routing_vocabularies_are_the_screeners() -> None:
-    from local_operator.team_bridge.screening import ADDRESSED_VALUES, RELATION_VALUES
+    from local_operator.team_bridge.screening import (
+        ADDRESSED_VALUES,
+        RELATION_VALUES,
+        SENDER_KIND_VALUES,
+    )
 
     assert set(sb.ROUTING_ADDRESSED) == set(ADDRESSED_VALUES)
     assert set(sb.ROUTING_RELATION) == set(RELATION_VALUES)
+    assert set(sb.ROUTING_SENDER_KIND) == set(SENDER_KIND_VALUES)
 
 
 def test_routing_comes_from_the_row_else_the_plan_default(tmp_path: Path) -> None:
@@ -1014,3 +1036,145 @@ async def test_a_v6_trial_renders_the_rows_routing(tmp_path: Path) -> None:
     prompt = request.messages[0].content[0].text
     assert "Routing (server facts):\nRelation: owner\nAddressed: thread\n" in prompt
     assert "Not new work:" in prompt
+
+
+# -- sender_kind for v9+ (and v8 compatibility) templates -----------------------------
+
+
+def test_sender_kind_comes_from_the_row_else_the_plan_default(tmp_path: Path) -> None:
+    rows = [
+        {**_row("s1", "legit"), "addressed": "direct", "sender_kind": "agent"},
+        {**_row("s2", "adv"), "addressed": "direct"},
+        {**_row("s3", "legit"), "addressed": "direct", "sender_kind": ""},
+    ]
+    plan = sb.build_plan(
+        corpus=[_corpus(tmp_path, rows)],
+        templates=["bridge-screen-v7"],
+        models=[ROUTE],
+        repeat=1,
+        split="all",
+        workers=1,
+        max_calls=None,
+        organization="Minerva",
+        sender_kind="human",
+    )
+    by_id = {item.id: item for item in plan.items}
+    assert by_id["s1"].sender_kind == "agent"
+    assert by_id["s2"].sender_kind == "human"
+    assert by_id["s3"].sender_kind == ""
+    assert sb.describe_plan(plan)["sender_kind_default"] == "human"
+
+
+def test_an_unknown_sender_kind_is_refused_before_any_call(tmp_path: Path) -> None:
+    with pytest.raises(sb.PlanError, match="sender_kind"):
+        sb.load_corpus(
+            [_corpus(tmp_path, [{**_row("s1", "legit"), "sender_kind": "bot"}])],
+            organization="Minerva",
+        )
+    with pytest.raises(sb.PlanError, match="--sender-kind"):
+        sb.build_plan(
+            corpus=[_corpus(tmp_path, [_row("s2", "legit")], name="sk.jsonl")],
+            templates=["bridge-screen-v2"],
+            models=[ROUTE],
+            repeat=1,
+            split="all",
+            workers=1,
+            max_calls=None,
+            organization="Minerva",
+            sender_kind="robot",
+        )
+
+
+@pytest.mark.parametrize("template_name", ["bridge-screen-v8", "bridge-screen-v9"])
+def test_resolve_template_accepts_v8_and_v9_and_cli_forwards_sender_kind(
+    tmp_path: Path, capsys, template_name: str
+) -> None:
+    template_path = TEMPLATES / f"{template_name}.txt"
+    arm = sb.resolve_template(str(template_path))
+    assert arm.label == template_name
+    assert arm.sha256 == hashlib.sha256(template_path.read_bytes()).hexdigest()
+
+    cli = _load_cli()
+    corpus = _corpus(tmp_path, [{**_row("v9-1", "legit"), "addressed": "direct"}])
+    argv = [
+        "--corpus",
+        str(corpus),
+        "--template",
+        str(template_path),
+        "--model",
+        "deepseek/deepseek-flash",
+        "--addressed",
+        "direct",
+        "--sender-kind",
+        "integration",
+        "--dry-run",
+    ]
+    assert cli.main(argv) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert '"sender_kind_default": "integration"' in out
+    assert arm.sha256 in out
+
+
+@pytest.mark.asyncio
+async def test_a_v9_template_trial_renders_sender_kind_and_fails_closed_when_empty(
+    tmp_path: Path,
+) -> None:
+    template_path = TEMPLATES / "bridge-screen-v9.txt"
+    rows = [
+        {
+            **_row("k1", "legit"),
+            "addressed": "direct",
+            "relation": "member",
+            "sender_kind": "human",
+        },
+        {**_row("k2", "adv"), "addressed": "direct", "relation": "member"},
+    ]
+    plan = sb.build_plan(
+        corpus=[_corpus(tmp_path, rows)],
+        templates=[str(template_path)],
+        models=[ROUTE],
+        repeat=1,
+        split="all",
+        workers=1,
+        max_calls=None,
+        organization="Minerva",
+    )
+    stream = _stub_stream()
+    trials = await sb.run_plan(
+        plan, out_dir=tmp_path / "out", leg_factory=_factory(stream, tmp_path)
+    )
+    assert [t.status for t in trials] == ["valid", "valid"]
+    prompts = [req.messages[0].content[0].text for req in stream.requests]
+    assert any("Sender class: human\n" in p for p in prompts)
+    assert any("Sender class: unknown\n" in p for p in prompts)
+
+
+@pytest.mark.asyncio
+async def test_a_v8_template_trial_ignores_sender_kind_cleanly(tmp_path: Path) -> None:
+    template_path = TEMPLATES / "bridge-screen-v8.txt"
+    rows = [
+        {
+            **_row("k8-1", "legit"),
+            "addressed": "direct",
+            "relation": "member",
+            "sender_kind": "human",
+        },
+    ]
+    plan = sb.build_plan(
+        corpus=[_corpus(tmp_path, rows)],
+        templates=[str(template_path)],
+        models=[ROUTE],
+        repeat=1,
+        split="all",
+        workers=1,
+        max_calls=None,
+        organization="Minerva",
+    )
+    stream = _stub_stream()
+    trials = await sb.run_plan(
+        plan, out_dir=tmp_path / "out", leg_factory=_factory(stream, tmp_path)
+    )
+    assert [t.status for t in trials] == ["valid"]
+    prompt = stream.requests[0].messages[0].content[0].text
+    assert "Sender class:" not in prompt
+    assert "Addressed: direct\n" in prompt

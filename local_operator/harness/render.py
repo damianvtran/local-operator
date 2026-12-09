@@ -462,11 +462,17 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
 
                 carry_presented_body(message, rendered)
             out.append(rendered)
-        elif message.custom_type == TODO_REMINDER_MESSAGE_TYPE and index == newest_reminder:
+        elif message.custom_type == TODO_REMINDER_MESSAGE_TYPE and (
+            index == newest_reminder or bool((message.details or {}).get("wire_pinned"))
+        ):
             # The continuation guardrail's nudge (``Session._todo_continuation``)
             # reaches the model as a user turn or it does nothing at all: this
             # allow-list is the trap a new aside type falls into, and a dropped
             # reminder would make the loop re-enter with nothing to react to.
+            # ``wire_pinned`` is set only on request-local shallow copies of
+            # already-dispatched reminders for Gemini 4+ so a newer nudge never
+            # retroactively evicts an earlier dispatched reminder from the
+            # middle of ``contents`` (which collapses Vertex AI implicit caches).
             out.append(
                 Message(
                     role="user",
@@ -474,9 +480,8 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
                     id=message.id,
                 )
             )
-        elif (
-            message.custom_type == PROJECT_REMINDER_MESSAGE_TYPE
-            and index == newest_project_reminder
+        elif message.custom_type == PROJECT_REMINDER_MESSAGE_TYPE and (
+            index == newest_project_reminder or bool((message.details or {}).get("wire_pinned"))
         ):
             # The completion-time project check's nudge
             # (``Session._project_continuation``) rides the same path as the
@@ -484,7 +489,8 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             # allow-list would drop it as bookkeeping and the loop would
             # re-enter with nothing to react to. It keeps its own newest
             # (above), so a todo nudge and a project nudge in one batch both
-            # reach the model.
+            # reach the model. ``wire_pinned`` keeps already-dispatched nudges
+            # byte-stable on Gemini 4+ for prompt-cache stability.
             out.append(
                 Message(
                     role="user",

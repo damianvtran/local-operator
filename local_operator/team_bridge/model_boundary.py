@@ -34,6 +34,7 @@ import hashlib
 import inspect
 import json
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Sequence
@@ -67,25 +68,36 @@ __all__ = [
 #: Output ceiling for one screening reply. The frozen grammar is two short
 #: lines, and a bounded stream is part of the cost contract -- but on a
 #: reasoning model this ceiling ALSO bounds the thinking that precedes those
-#: lines (Anthropic counts adaptive-thinking tokens against ``max_tokens``, and
-#: the default spec seeds an effort level, so the screener thinks). 256 was
-#: sized for the two lines alone: measured 2026-10-30 on ``claude-opus-5-5`` at
-#: its seeded ``medium`` effort, 22 of 71 live screens ended ``stop=length`` at
-#: exactly 256 output tokens with no verdict line, mostly ordinary messages
-#: whose screen needed 220-350 tokens (xhigh peaked at 715). Those
-#: truncations were what opened the account breaker in issue #3195. 1024 clears
-#: the measured peak with headroom; the visible text stays bounded by
-#: ``_SCREEN_TEXT_CAP`` and the strict two-line grammar either way, and output
-#: is billed as used, not as reserved.
-_SCREEN_MAX_TOKENS = 1024
+#: lines (providers count reasoning/adaptive-thinking tokens against
+#: ``max_tokens``, and default specs seed an effort level, so the screener
+#: thinks). History of measured floors:
+#:
+#: * 2026-10-30 (``claude-opus-5-5``, seeded ``medium`` effort): 22 of 71 live
+#:   screens ended ``stop=length`` at 256 tokens with no verdict line (typical
+#:   220-350, xhigh peak 715), opening the account breaker in issue #3195;
+#:   bumped to 1024.
+#: * 2026-12-08 (``radient/auto``): at 1024, 37 of 96 screens (38.5%) in
+#:   ``repro-v7-full`` hit ``stop_reason='length'`` with ``output_tokens=1024``,
+#:   ``reasoning_tokens=1024``, ``text_chars=0`` (all holding in production as
+#:   ``reply_truncated``); live probing still hit ``stop='length'`` at 2048
+#:   (``reasoning_tokens=2048``) and completed cleanly at 4096 (``stop='stop'``,
+#:   ``output_tokens=2373``, ``reasoning_tokens=2344``, valid two-line verdict).
+#:
+#: 4096 clears the observed reasoning peak with headroom; visible text stays
+#: bounded by ``_SCREEN_TEXT_CAP`` and the strict two-line grammar either way,
+#: and output is billed as used, not as reserved.
+_SCREEN_MAX_TOKENS = 4096
 #: Bound on consumed reply text (defence against a runaway stream).
 _SCREEN_TEXT_CAP = 4096
 #: Per EXTRA message of a batch screen (``screening.screen_batch_async``): one
-#: ``ID:`` line plus the two-line verdict, whose reason is capped at 200 chars.
-#: 96 tokens / 300 chars cover that triple with headroom; the first message
-#: keeps the full single-screen allowance, which is what bounds the thinking.
-_BATCH_TOKENS_PER_EXTRA_MESSAGE = 96
-_BATCH_TEXT_PER_EXTRA_MESSAGE = 300
+#: ``ID:`` line plus the two-line verdict, whose parsed reason ceiling is 500 chars
+#: (the prompt still asks for <=200 chars, and ``store.SCREENER_REASON_MAX`` caps
+#: persisted reasons at 200). 160 tokens / 560 chars cover a full 500-char reason
+#: triple with headroom so a verbose model never trips ``over_cap`` or
+#: ``reply_truncated``; the first message keeps the full single-screen allowance,
+#: which is what bounds the thinking.
+_BATCH_TOKENS_PER_EXTRA_MESSAGE = 160
+_BATCH_TEXT_PER_EXTRA_MESSAGE = 560
 #: The screening wall deadline, per the frozen contract — NOT the ordinary
 #: session HTTP read timeout (600 s) and not max_tokens alone.
 _SCREEN_WALL_DEADLINE_S = 45.0
@@ -947,6 +959,13 @@ def _running_loop() -> bool:
         return False
 
 
+# Host-only producer authority for the detached release-file dispatch. The
+# task context follows provider setup/retries; no callback rides the envelope.
+_file_producer_guard: ContextVar[Callable[[], None] | None] = ContextVar(
+    "bridge_file_producer_guard", default=None
+)
+
+
 class _ChargingAsyncTransport:
     """An httpx transport proxy that charges EVERY physical send.
 
@@ -970,6 +989,9 @@ class _ChargingAsyncTransport:
         self.owner_token = owner_token
 
     async def handle_async_request(self, request: Any) -> Any:
+        guard = _file_producer_guard.get()
+        if guard is not None:
+            guard()
         self._charge()
         return await self._inner.handle_async_request(request)
 

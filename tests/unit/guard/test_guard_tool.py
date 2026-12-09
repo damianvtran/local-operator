@@ -145,6 +145,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "status",
         "report_draft",
         "my_insights",
+        "advisory_history",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -155,15 +156,23 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         assert tool.call_approval_tier({"action": read_action}) == "read"
 
     actions = tool.parameters["properties"]["action"]["enum"]
-    assert actions == ["status", "report_draft", "my_insights", "update_advisory"]
+    assert actions == [
+        "status",
+        "report_draft",
+        "my_insights",
+        "update_advisory",
+        "advisory_history",
+    ]
     for admin_action in guard_tool.ADMIN_ACTIONS:
         assert admin_action not in actions
         assert admin_action not in tool.description
     assert "report_draft" in tool.description and "credential" in tool.description
     assert "my_insights" in tool.description
     assert "update_advisory" in tool.description
-    # Member schema exposes only closed enums, date bounds, tenant id, and
-    # bounded advisory triage inputs (with explicit no-secrets guidance on note).
+    assert "advisory_history" in tool.description
+    # Member schema exposes only closed enums, date bounds, tenant id, bounded
+    # advisory triage/history inputs (with explicit no-secrets guidance on note),
+    # and bounded history limit (never mentioning admin actions).
     assert set(tool.parameters["properties"]) == {
         "action",
         "kind",
@@ -178,7 +187,12 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "scope",
         "note",
         "snooze_days",
+        "limit",
     }
+    limit_desc = tool.parameters["properties"]["limit"]["description"]
+    assert "advisory_history" in limit_desc
+    for admin_action in guard_tool.ADMIN_ACTIONS:
+        assert admin_action not in limit_desc
     scope_prop = tool.parameters["properties"]["scope"]
     scope_enum = (
         scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
@@ -220,6 +234,7 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
         assert admin_action in enum_actions
         assert admin_action in tool.description
     assert "update_advisory" in enum_actions
+    assert "advisory_history" in enum_actions
     scope_prop = tool.parameters["properties"]["scope"]
     scope_enum = (
         scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
@@ -658,9 +673,11 @@ def test_update_advisory_local_validation_and_role_guards(
 
 def test_guard_guide_documents_update_advisory_and_no_secrets_rule() -> None:
     guide = next(g for g in discover_guides() if g.name == "guard")
+    assert 40 <= len(guide.description) <= 180
     text = Path(guide.file_path).read_text(encoding="utf-8")
     for required in (
         "update_advisory",
+        "advisory_history",
         "acknowledged",
         "addressed",
         "dismissed",
@@ -671,6 +688,110 @@ def test_guard_guide_documents_update_advisory_and_no_secrets_rule() -> None:
         'scope="me"',
         'scope="org"',
         'scope="member"',
+        "reopen",
     ):
         assert required in text, f"missing {required!r} in guard GUIDE.md"
     assert "Never" in text and "secrets" in text.lower()
+
+
+def test_advisory_history_local_validation_and_role_guards(
+    root: Path, monkeypatch: pytest.MonkeyPatch, no_network: list[str]
+) -> None:
+    _team(monkeypatch, "member")
+    _raise_guard(root)
+
+    # Read-only approval tier verified directly.
+    assert guard_tool._guard_call_approval_tier({"action": "advisory_history"}) == "read"
+
+    # Mutating-only fields rejected locally on advisory_history.
+    assert _run({"action": "advisory_history", "scope": "me", "note": "audit"}).is_error
+    assert _run({"action": "advisory_history", "scope": "me", "snooze_days": 7}).is_error
+
+    # Unknown advisory_code, invalid status, and out-of-range / bool limit rejected locally.
+    assert _run(
+        {"action": "advisory_history", "scope": "me", "advisory_code": "made_up_code"}
+    ).is_error
+    assert _run({"action": "advisory_history", "scope": "me", "status": "resolved"}).is_error
+    for bad_limit in (0, -1, 201, True, False):
+        assert _run({"action": "advisory_history", "scope": "me", "limit": bad_limit}).is_error
+
+    # Scope / code / account_id compatibility negative controls.
+    for bad_args in (
+        {
+            "action": "advisory_history",
+            "scope": "me",
+            "advisory_code": "org_guardrails_weakened",
+        },
+        {
+            "action": "advisory_history",
+            "scope": "me",
+            "account_id": "acct_other",
+        },
+        {
+            "action": "advisory_history",
+            "scope": "org",
+            "advisory_code": "low_cache_hit_rate",
+        },
+        {
+            "action": "advisory_history",
+            "scope": "org",
+            "account_id": "acct_other",
+        },
+        {
+            "action": "advisory_history",
+            "scope": "member",
+            "advisory_code": "org_guardrails_weakened",
+        },
+        {
+            "action": "advisory_history",
+            "account_id": "acct_other",
+            "advisory_code": "org_guardrails_weakened",
+        },
+    ):
+        assert _run(bad_args).is_error, f"should reject {bad_args}"
+
+    # Valid parameter combinations parse cleanly (including member scope without account_id).
+    for ok_args in (
+        {"action": "advisory_history"},
+        {"action": "advisory_history", "scope": "me"},
+        {
+            "action": "advisory_history",
+            "scope": "me",
+            "status": "dismissed",
+            "advisory_code": "low_cache_hit_rate",
+            "limit": 25,
+        },
+        {
+            "action": "advisory_history",
+            "scope": "org",
+            "status": "addressed",
+            "advisory_code": "org_guardrails_weakened",
+            "limit": 200,
+        },
+        {"action": "advisory_history", "scope": "member"},
+        {
+            "action": "advisory_history",
+            "scope": "member",
+            "account_id": "acct_bob",
+            "advisory_code": "stale_teams_or_skills",
+            "limit": 1,
+        },
+        {"action": "advisory_history", "account_id": "acct_bob"},
+    ):
+        parsed = guard_tool.GuardParams.model_validate(ok_args)
+        assert parsed.action == "advisory_history"
+
+    # Non-admin member refused at call time when scope is omitted, "org", or "member",
+    # with clear guidance to pass scope='me' and ZERO network calls.
+    for blocked in (
+        {"action": "advisory_history"},
+        {"action": "advisory_history", "scope": "org"},
+        {"action": "advisory_history", "scope": "member"},
+        {"action": "advisory_history", "scope": "member", "account_id": "acct_other"},
+        {"action": "advisory_history", "account_id": "acct_other"},
+    ):
+        res = _run(blocked)
+        assert res.is_error
+        assert res.details["code"] == "guard_insights_role"
+        assert "scope='me'" in _text(res)
+    assert no_network == []

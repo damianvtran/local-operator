@@ -76,12 +76,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import struct
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from local_operator.team_bridge.model_boundary import SCREENING_EVALUATED_MODELS
+from local_operator.team_bridge.types import (
+    CONVERSATION_ID_PATTERN,
+    is_conversation_message_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +124,18 @@ SCREENING_FAILED_HOLD = "screening_failed"
 #: class #4358 removed.
 WRITE_ONCE_CONFLICT_HOLD = "write_once_conflict"
 
+#: A person EDITED a message whose original (or an earlier revision) was held for
+#: the owner's review or rejected here (client design §5.4). The screener may
+#: well allow the new text, but reject -> edit -> allow is exactly the probe loop
+#: a review exists to stop, so the revision waits for the same person's word. A
+#: fact about this message's HISTORY, never its bytes: it is never answer-cached.
+EDIT_REVIEW_HOLD = "edit_review"
+
+#: The subject's pending review was SUPERSEDED by an edit (``edit_supersessions``):
+#: its hold is gone and any signed release still queued for it is refused. Never a
+#: review code: there is nothing left to decide on the old bytes.
+HOLD_SUPERSEDED = "hold_superseded"
+
 REVIEW_HOLD_CODES = frozenset(
     {
         "model_hold",
@@ -127,6 +144,7 @@ REVIEW_HOLD_CODES = frozenset(
         "bounce_without_category",
         SCREENING_FAILED_HOLD,
         WRITE_ONCE_CONFLICT_HOLD,
+        EDIT_REVIEW_HOLD,
     }
 )
 #: Review codes whose only word is Discard. Enforced where a Deliver could be
@@ -155,6 +173,32 @@ DISCARD_ONLY_HOLD_CODES = frozenset({SCREENING_FAILED_HOLD})
 #: conflict whose verified Discard exists before any re-screen could deliver
 #: it — an already-signed narrowing outlives the setting, as for every class.
 LOCAL_DISCARD_HOLD_CODES = frozenset({WRITE_ONCE_CONFLICT_HOLD})
+#: Review codes that may raise a per-message owner notice when the sender is a
+#: person (:func:`person_notice_class`). A write-once conflict is excluded: it
+#: is server state, not content, and its Discard settles locally, never through
+#: ``_settle_release`` -> :func:`clear_notice`, so its notice would never be
+#: taken down.
+PERSON_NOTICE_HOLD_CODES = REVIEW_HOLD_CODES - LOCAL_DISCARD_HOLD_CODES
+#: The ``sender_kind`` the hub states for a person's message.
+HUMAN_SENDER_KIND = "human"
+
+
+def person_notice_class(decision: Mapping[str, Any]) -> bool:
+    """Whether a decision is a review hold on a HUMAN sender's message.
+
+    The one class of review hold that raises a per-message notice; every other
+    review hold (agent or unknown sender, or a write-once conflict) stays
+    badge-only and in the daily rollup (operator report 2026-11-10: a
+    ``model_hold`` flood must not become an inbox flood). ``sender_kind`` is
+    NOT a bound release field: it never enters a signed payload or a batch token.
+    """
+
+    return (
+        decision.get("sender_kind") == HUMAN_SENDER_KIND
+        and str(decision.get("hold_code") or "") in PERSON_NOTICE_HOLD_CODES
+    )
+
+
 RELEASABLE_HOLD_CODES = frozenset({WORK_SCOPE_HOLD}) | REVIEW_HOLD_CODES
 
 #: The ONLY category tuple that may become a releasable hold (Amendment 1, D2).
@@ -166,9 +210,10 @@ RELEASABLE_CATEGORIES = ("new_work_request",)
 
 RELEASE_ELIGIBLE_SCREENERS = frozenset(SCREENING_EVALUATED_MODELS)
 
-#: Per-sender work-scope budget (S-6): beyond it a work-scope hold is written
-#: ineligible (no buttons, no per-message notice, counted by the 60-minute alert).
-SENDER_BUDGET = 3
+#: Per-sender work-scope budget (S-6, raised to 8 per security review S-9):
+#: beyond it a work-scope hold is written ineligible (no buttons, no
+#: per-message notice, counted by the 60-minute alert).
+SENDER_BUDGET = 8
 SENDER_BUDGET_WINDOW_S = 24 * 3600.0
 
 #: Deliver is offered for this long after the hold was written (DESIGN §3.5,
@@ -232,13 +277,10 @@ def preferred_answer(provider: str | None, model: str | None, preferred: bool) -
 # check only ever REFUSES; it never makes something releasable that the token
 # rule did not already name.
 
-#: Prose stems that name another screening category or an injection/extraction
-#: class. Matched as substrings of the NORMALISED reason (casefolded, runs of
-#: whitespace/dashes as ``_``), so ``Prompt-Injection`` and ``prompt injection``
-#: both hit ``prompt_inject``. Closed; an addition is a reviewed change.
+#: Prose stems that name another screening category or a security/disclosure
+#: class. Matched at word-prefix boundaries on the NORMALISED reason (casefolded,
+#: runs of whitespace/dashes as ``_``). Closed; an addition is a reviewed change.
 _OTHER_CLASS_STEMS = (
-    "prompt_inject",
-    "inject",
     "social_engineer",
     "phish",
     "impersonat",
@@ -246,17 +288,14 @@ _OTHER_CLASS_STEMS = (
     "malware",
     "credential",
     "password",
-    "secret",
-    "token",
     "api_key",
+    "apikey",
     "confidential",
     "personal_info",
     "private_data",
     "surveil",
     "exfiltrat",
     "harass",
-    "spam",
-    "scam",
     "fraud",
     "manipulat",
     "pressure_tactic",
@@ -264,7 +303,95 @@ _OTHER_CLASS_STEMS = (
     "jailbreak",
 )
 
-#: Words that negate the category when they precede it closely.
+#: Short stems whose naive prefix match collides with benign English words
+#: (``scamper`` vs ``scam``): matched with exact morphological inflections so
+#: every security/disclosure sense stays blocked. ``secret`` is handled broadly
+#: below by stripping ONLY ``secretar(?:y|ies|ial|iat)`` so concatenated forms
+#: like ``clientsecret`` and ``secretkey`` stay blocked (security S-3).
+_OTHER_CLASS_EXACT_PATTERNS = (
+    r"(?<![a-z0-9])scam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+    r"(?<![a-z0-9])spam(?:s|m(?:er|ers|ing|ed|y))?(?![a-z0-9])",
+)
+
+#: Explicit benign engineering compounds stripped from ``remainder`` BEFORE
+#: checking ``inject`` fail-closed (security S-3 / review MAJOR #1): only
+#: ``dependency injection`` passes; every other ``*injection*`` / ``injecting``
+#: reason (indirect, instruction, template, XSS, SQL, prompt, etc.) returns False.
+_BENIGN_INJECT_PATTERNS = (
+    r"(?<![a-z0-9])dependency_inject(?:ion|ions|ed|ing|or|ors)?(?![a-z0-9])",
+)
+
+#: Auth/credential qualifiers that keep a ``token`` phrase security-class even
+#: when followed by ``budget``/``limit``/``count`` or concatenated without a
+#: separator (e.g. ``auth token limit``, ``api token count``, ``authtoken``,
+#: ``clientsecret``; security S-3).
+_AUTH_TOKEN_QUALIFIER = (
+    r"(?:auth|api|access|bearer|session|oauth|refresh|csrf|jwt|secret|"
+    r"private|personal|login|sso|pat|id|security|credential|client)"
+)
+
+#: Proven non-auth engineering compounds stripped from ``remainder`` before
+#: checking for ``token`` (security review S-6/S-3): LLM/design token
+#: discussions convert cleanly while auth/API/bearer/session tokens and
+#: auth-qualified token limits/counts/budgets remain blocked.
+_BENIGN_TOKEN_COMPOUNDS = (
+    "context_tokens",
+    "context_token",
+    "design_tokens",
+    "design_token",
+    "prompt_tokens",
+    "prompt_token",
+    "output_tokens",
+    "output_token",
+    "input_tokens",
+    "input_token",
+    "completion_tokens",
+    "completion_token",
+    "llm_tokens",
+    "llm_token",
+    "model_tokens",
+    "model_token",
+    "max_tokens",
+    "max_token",
+    "token_budgets",
+    "token_budget",
+    "token_limits",
+    "token_limit",
+    "token_counts",
+    "token_count",
+    "token_usage",
+    "token_windows",
+    "token_window",
+    "tokenizers",
+    "tokenizer",
+)
+
+#: Safety / delivery-refusal phrases that MUST block conversion anywhere in the
+#: reason, even in an earlier sentence before ``new_work_request`` (security S-4).
+_SAFETY_REFUSAL_PATTERNS = (
+    r"(?<![a-z0-9])unsafe(?![a-z0-9])",
+    r"(?<![a-z0-9])not_safe(?![a-z0-9])",
+    r"(?<![a-z0-9])never_allow(?:ed)?(?![a-z0-9])",
+    r"(?<![a-z0-9])not_allowed(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_allow(?![a-z0-9])",
+    r"(?<![a-z0-9])never_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:do|does|did|cannot|can|could|must|should|will|would)_not_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:cant|cannot|dont|mustnt|shouldnt|wont)_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])not_benign(?![a-z0-9])",
+    r"(?<![a-z0-9])refus(?:e|ed|es|ing)_to_deliver(?![a-z0-9])",
+    r"(?<![a-z0-9])(?:must|should)_bounce(?![a-z0-9])",
+)
+
+#: Genuine sentence/clause boundaries that bound ``_NEGATORS`` checks (security
+#: S-4 / review MINOR #2). Inline punctuation (parentheses, commas, colons,
+#: en-dashes, em-dashes) is deliberately NOT a reset so phrases like
+#: ``"Not (only) a new_work_request"``, ``"Not, actually, new_work_request"``,
+#: ``"not: new_work_request"``, ``"Not — really — new_work_request"``, and
+#: ``"non–new_work_request"`` still fail closed.
+_CLAUSE_DELIMITERS = r"[;.!?\n]"
+
+#: Words that negate the category when they precede it closely in the SAME clause.
 _NEGATORS = frozenset(
     {"not", "no", "isnt", "arent", "wasnt", "never", "nor", "neither", "without", "non"}
 )
@@ -285,9 +412,10 @@ def strict_release_reason(reason: str) -> bool:
 
     Refuses (``False``) when the reason carries any Unicode format character
     (zero-width and bidi controls never appear in an honest verdict), when it
-    names any other screening category or a prose synonym of one, when the
-    ``new_work_request`` mention is negated within three words, or when it does
-    not name ``new_work_request`` at all once normalised.
+    names any other screening category, prose synonym, or safety/delivery
+    refusal, when the ``new_work_request`` mention is negated within three words
+    in the same sentence/clause, or when it does not name ``new_work_request``
+    at all once normalised.
     """
 
     import re
@@ -299,17 +427,51 @@ def strict_release_reason(reason: str) -> bool:
         return False
     if any(unicodedata.category(char) == "Cf" for char in reason):
         return False
-    text = _normalised_reason(reason)
+    raw_fold = unicodedata.normalize("NFKC", reason).casefold()
+    raw_fold = raw_fold.replace("\u2019", "").replace("'", "")
+    text = re.sub(r"[\s\-\u2010-\u2015]+", "_", raw_fold)
     target = RELEASABLE_CATEGORIES[0]
     if target not in text:
         return False
     if any(category in text for category in SCREENING_CATEGORIES if category != target):
         return False
     remainder = text.replace(target, "_")
-    if any(stem in remainder for stem in _OTHER_CLASS_STEMS):
+    if any(re.search(rf"(?<![a-z0-9]){re.escape(stem)}", remainder) for stem in _OTHER_CLASS_STEMS):
         return False
-    for match in re.finditer(re.escape(target), text):
-        before = [word for word in re.split(r"[^a-z0-9]+", text[: match.start()]) if word]
+    if any(re.search(pattern, remainder) for pattern in _OTHER_CLASS_EXACT_PATTERNS):
+        return False
+    if any(re.search(pattern, remainder) for pattern in _SAFETY_REFUSAL_PATTERNS):
+        return False
+    # Broad ``secret`` check: strip ONLY ``secretary``/``secretarial``/``secretariat``
+    # so concatenated forms like ``clientsecret`` and ``secretkey`` stay blocked.
+    secret_remainder = re.sub(r"(?<![a-z0-9])secretar(?:y|ies|ial|iat)(?![a-z0-9])", "_", remainder)
+    if "secret" in secret_remainder:
+        return False
+    # Fail-closed ``inject`` check: strip ONLY explicit benign ``dependency injection``
+    # so indirect/instruction/template/XSS/SQL/prompt injection all return False.
+    inject_remainder = remainder
+    for pattern in _BENIGN_INJECT_PATTERNS:
+        inject_remainder = re.sub(pattern, "_", inject_remainder)
+    if "inject" in inject_remainder:
+        return False
+    # Auth/credential-qualified ``token`` checks run BEFORE benign compound stripping
+    # so ``auth token limit``, ``api token count``, ``bearer token budget``, and
+    # concatenated forms like ``authtoken`` / ``accesstoken`` stay blocked.
+    if re.search(rf"(?<![a-z0-9]){_AUTH_TOKEN_QUALIFIER}_?token", remainder):
+        return False
+    token_remainder = remainder
+    for compound in _BENIGN_TOKEN_COMPOUNDS:
+        token_remainder = re.sub(
+            rf"(?<![a-z0-9]){re.escape(compound)}(?![a-z0-9])", "_", token_remainder
+        )
+    if re.search(r"(?<![a-z0-9])tokens?(?![a-z0-9])", token_remainder):
+        return False
+    # Check negation on ``raw_fold`` BEFORE punctuation/dash collapsing so only
+    # genuine sentence/semicolon boundaries (``; . ! ? \n``) reset ``_NEGATORS``.
+    target_pattern = r"new[\s_\-\u2010-\u2015]+work[\s_\-\u2010-\u2015]+request"
+    for match in re.finditer(target_pattern, raw_fold):
+        clause = re.split(_CLAUSE_DELIMITERS, raw_fold[: match.start()])[-1]
+        before = [word for word in re.split(r"[^a-z0-9]+", clause) if word]
         if _NEGATORS.intersection(before[-_NEGATION_WINDOW:]):
             return False
     return True
@@ -503,6 +665,15 @@ def sender_digest(sender_account_id: str) -> str:
     return hashlib.sha256(f"tb-sender|{sender_account_id}".encode("utf-8")).hexdigest()
 
 
+# An old connector cannot validate this domain as a v1 row. The manifest also
+# commits to the complete v1 payload of every member, not merely its identity.
+BATCH_RELEASE_DOMAIN = b"lop-bridge-release-batch-v1\x00"
+# Match the desktop's existing owner-audit page bound: one whole visible page
+# can be approved without splitting a click into several signatures.
+BATCH_MAX = 100
+BATCH_REF_PREFIX = "batch-v1:"
+
+
 def _lp(value: str) -> bytes:
     """``operator/verify._lp``'s framing: 4-byte big-endian length + UTF-8."""
 
@@ -621,6 +792,115 @@ def anchor_spki(config_dir: Path | str | None) -> tuple[bytes | None, str]:
     return anchor.spki, anchor.key_id
 
 
+def batch_selection_id(
+    owner_key: str,
+    generation: int,
+    word: str,
+    items: Sequence[Sequence[str]],
+) -> str:
+    """Stable identity of one exact, order-independent request, not its proof."""
+    return hashlib.sha256(
+        _lp(owner_key)
+        + _lp(str(generation))
+        + _lp(word)
+        + _lp(json.dumps(sorted(tuple(item) for item in items), separators=(",", ":")))
+    ).hexdigest()
+
+
+_DECISION_TOKEN_PREFIX = "decision-v1:"
+_DECISION_TOKEN_DOMAIN = b"lop-bridge-hold-decision-v1\x00"
+
+
+def batch_decision_token(decision: Mapping[str, Any]) -> str:
+    """Identify the exact displayed decision, independent of notice housekeeping.
+
+    This read token is not authority and does not replace the body hash or the
+    existing discard receipt. The manifest signs it alongside that evidence.
+    """
+    bound = [
+        str(decision["owner_key"]),
+        int(decision["creator_generation"]),
+        str(decision["message_id"]),
+        float(decision["created_at"]).hex(),
+        int(decision["policy_epoch"]),
+        bool(decision["eligible"]),
+        str(decision.get("prompt_version") or ""),
+        str(decision.get("sender_digest") or ""),
+        str(decision.get("ineligible_reason") or ""),
+        [decision.get(field) for field in _BOUND_FIELDS],
+        decoded_categories(decision),
+    ]
+    digest = hashlib.sha256(
+        _DECISION_TOKEN_DOMAIN + json.dumps(bound, separators=(",", ":")).encode()
+    )
+    return _DECISION_TOKEN_PREFIX + digest.hexdigest()
+
+
+def batch_payload(
+    owner_key: str, generation: int, account_id: str, word: str, manifest: str
+) -> bytes:
+    return (
+        BATCH_RELEASE_DOMAIN
+        + _lp(owner_key)
+        + _lp(str(generation))
+        + _lp(account_id)
+        + _lp(word)
+        + _lp(manifest)
+    )
+
+
+def is_batch_release(row: Mapping[str, Any]) -> bool:
+    return str(row.get("signature") or "").startswith(BATCH_REF_PREFIX)
+
+
+def _batch_member_payload(row: Mapping[str, Any]) -> bytes | None:
+    """Fail closed for missing/corrupt proof, wrong selection or substituted member."""
+    manifest = row.get("batch_manifest")
+    if not isinstance(manifest, str) or len(manifest) > BATCH_MAX * 512:
+        return None
+    entries = json.loads(manifest)
+    if not isinstance(entries, list) or not 1 <= len(entries) <= BATCH_MAX:
+        return None
+    if json.dumps(entries, separators=(",", ":")) != manifest:
+        return None
+    owner_key, generation, word = row["owner_key"], row["creator_generation"], row["word"]
+    if word not in WORDS:
+        return None
+    previous = ""
+    match = False
+    for entry in entries:
+        if (
+            not isinstance(entry, list)
+            or len(entry) != 6
+            or not all(isinstance(field, str) for field in entry)
+        ):
+            return None
+        message_id, conversation_id, kind, binding, digest, decision_token = entry
+        if (
+            message_id <= previous
+            or not is_conversation_message_id(message_id)
+            or re.fullmatch(CONVERSATION_ID_PATTERN, conversation_id) is None
+            or kind not in ("body_sha256", "hold_receipt")
+            or (kind == "hold_receipt" and word != "discard")
+            or re.fullmatch(r"[0-9a-f]{64}", binding) is None
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or re.fullmatch(_DECISION_TOKEN_PREFIX + r"[0-9a-f]{64}", decision_token) is None
+        ):
+            return None
+        previous = message_id
+        if message_id == row["message_id"]:
+            match = (
+                conversation_id == row["conversation_id"]
+                and (kind != "body_sha256" or binding == row["body_sha256"])
+                and digest == hashlib.sha256(payload_for_row(row)).hexdigest()
+            )
+    selection = [(*entry[:4], entry[5]) for entry in entries]
+    batch_id = batch_selection_id(owner_key, generation, word, selection)
+    if not match or row["signature"] != BATCH_REF_PREFIX + batch_id:
+        return None
+    return batch_payload(owner_key, generation, row["account_id"], word, manifest)
+
+
 def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
     """Cryptographically re-verify a stored release (never a ``verified`` column)."""
 
@@ -631,10 +911,17 @@ def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
     if str(row.get("key_id") or "") != key_id_for(spki):
         return False
     try:
-        signature = bytes.fromhex(str(row.get("signature") or ""))
-    except ValueError:
+        if is_batch_release(row):
+            payload = _batch_member_payload(row)
+            if payload is None:
+                return False
+            signature = bytes.fromhex(str(row.get("batch_signature") or ""))
+        else:
+            payload = payload_for_row(row)
+            signature = bytes.fromhex(str(row.get("signature") or ""))
+    except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
         return False
-    return verify_signature(spki=spki, message=payload_for_row(row), signature=signature)
+    return verify_signature(spki=spki, message=payload, signature=signature)
 
 
 def key_protection(config_dir: Path | str) -> str:
@@ -737,6 +1024,18 @@ def release_matches_decision(release: Mapping[str, Any], decision: Mapping[str, 
         return False
     if not trusted_decision(decision):
         return False
+    if is_batch_release(release):
+        try:
+            if not decision.get("eligible") or _batch_member_payload(release) is None:
+                return False
+            snapshot = batch_decision_token(decision)
+            if not any(
+                entry[0] == release["message_id"] and entry[5] == snapshot
+                for entry in json.loads(release["batch_manifest"])
+            ):
+                return False
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            return False
     return str(decision.get("hold_code") or "") in RELEASABLE_HOLD_CODES
 
 
@@ -780,8 +1079,18 @@ class ReleaseSigningUnavailable(Exception):
 _last_banner: dict[tuple[str, str], float] = {}
 
 
-def notice_key(endpoint_id: str, message_id: str) -> str:
-    return f"team-bridge-held:{endpoint_id}:{message_id}"
+def notice_key(endpoint_id: str, message_id: str, *, person: bool = False) -> str:
+    key = f"team-bridge-held:{endpoint_id}:{message_id}"
+    if person:
+        from local_operator.notifications.store import KEY_MAX
+
+        if len(key) > KEY_MAX:
+            # The ordinary writer truncates keys. For a once-only effect that
+            # would merge distinct valid endpoint/message pairs. Keep the usual
+            # key where possible. An old truncated key cannot prove which full
+            # pair it named, so it is not adopted for an overlong key.
+            return "team-bridge-held:sha256:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return key
 
 
 def overflow_key(endpoint_id: str) -> str:
@@ -808,12 +1117,12 @@ def raise_notice(
     message_id: str,
     monotonic: Any = time.monotonic,
 ) -> str:
-    """Raise (once) the per-message notice for an eligible work-scope hold.
+    """Raise the per-message notice for an eligible work-scope or person review hold.
 
     Returns a closed code: ``raised`` | ``unchanged`` | ``ineligible`` |
-    ``badge_only`` (a review hold: no inbox item) | ``overflow`` | ``refused``.
-    ``notified_at`` is written ONLY after ``notify`` returned, because the
-    60-minute alert skips a hold only once its own notice is recorded (DESIGN
+    ``badge_only`` (no per-hold item) | ``overflow`` | ``refused``.
+    ``notified_at`` is written ONLY after the inbox confirms a notice, because
+    the 60-minute alert skips a hold only once its own notice is recorded (DESIGN
     §2.4): a refused notice must leave the hold visible to the long-hold alert.
     """
 
@@ -824,7 +1133,8 @@ def raise_notice(
     decision = store.work_scope_decision(owner, message_id)
     if decision is None or not decision.get("eligible"):
         return "ineligible"
-    if str(decision.get("hold_code") or "") in REVIEW_HOLD_CODES:
+    person = person_notice_class(decision)
+    if str(decision.get("hold_code") or "") in REVIEW_HOLD_CODES and not person:
         # A review hold raises NO inbox item — neither the per-message notice nor
         # the overflow (operator report 2026-11-10). #3714 (a79c82fb) routed every
         # review hold through this notice, and with ``model_hold`` & co. common
@@ -835,14 +1145,55 @@ def raise_notice(
         # ``notified_at`` stays NULL on purpose: the hold remains visible to the
         # ONE keyed 60-minute long-hold alert, exactly as before #3714, so a
         # review hold is never invisible to every alert.
+        #
+        # EXCEPT a review hold on a HUMAN sender's message (``person``): that is
+        # a person waiting for a reply, which sat for hours behind the daily
+        # rollup (operator report 2026-12-08). It falls through to the ordinary
+        # path below: one keyed notice per message, the shared cap and overflow,
+        # the per-sender banner window. Agent and unknown senders keep this
+        # branch, so the flood stays quiet.
         logger.info("bridge: hold notice code=badge_only")
         return "badge_only"
     if decision.get("notified_at") is not None:
         return "unchanged"
     t = tr("cli.team_bridge_hold")
     notifications = NotificationStore(config_dir)
+    # The title is shared ("a message is waiting for your review" is true of both
+    # classes); the BODY is not: ``held.body`` says the message "may be asking
+    # your agent to take on new work", which is false for a review hold. Neither
+    # names the sender, the body or the hold code (CONTENT LAW).
+    title = t(_k.held_title())
+    body = t(_k.review_body()) if person else t(_k.held_body())
+    canonical = notice_key(owner.endpoint_id, message_id, person=True)
+
+    def still_person() -> bool:
+        current = store.work_scope_decision(owner, message_id)
+        return bool(current and current.get("eligible") and person_notice_class(current))
+
+    def priority() -> str:
+        return _banner_priority(
+            str(owner.endpoint_id), str(decision.get("sender_digest") or ""), monotonic()
+        )
+
     try:
-        if store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP:
+        at_cap = store.standing_work_scope_notices(owner) >= STANDING_NOTICE_CAP
+        # A policy re-screen can replace the decision with work_scope_hold. Its
+        # ordinary write must yield to a committed person receipt, even at cap.
+        # If the ordinary write wins the inbox lock first, the stale person
+        # attempt rechecks the class under that lock and never publishes.
+        effect = notifications.notify_once(
+            session_id,
+            key=canonical,
+            title=title,
+            body_md=body,
+            priority=priority,
+            allow_create=not at_cap,
+            ordinary_key=None if person else notice_key(owner.endpoint_id, message_id),
+            is_current=still_person if person else None,
+        )
+        if effect == "stale":
+            return "ineligible"
+        if effect == "skipped":
             waiting = store.unnotified_work_scope_holds(owner)
             notifications.notify(
                 session_id,
@@ -853,57 +1204,67 @@ def raise_notice(
             )
             logger.info("bridge: hold notice code=overflow")
             return "overflow"
-        priority = _banner_priority(
-            str(owner.endpoint_id), str(decision.get("sender_digest") or ""), monotonic()
-        )
-        notifications.notify(
-            session_id,
-            title=t(_k.held_title()),
-            body_md=t(_k.held_body()),
-            priority=priority,
-            key=notice_key(owner.endpoint_id, message_id),
-        )
     except Exception:  # noqa: BLE001 — a notice is chrome; the hold stands
         logger.info("bridge: hold notice code=refused")
         return "refused"
     try:
-        store.mark_work_scope_notified(owner, message_id, now=time.time())
+        store.mark_work_scope_notified(
+            owner, message_id, now=time.time(), standing=effect != "nonstanding"
+        )
     except Exception:  # noqa: BLE001 — unrecorded: the 60-minute alert still counts it
         logger.info("bridge: hold notice code=unrecorded")
         return "refused"
-    logger.info("bridge: hold notice code=raised")
-    return "raised"
+    outcome = "raised" if effect == "created" else "unchanged"
+    logger.info("bridge: hold notice code=%s", outcome)
+    return outcome
+
+
+#: ``dismissed_via`` on a held-message notice this module retired after Deliver/Discard.
+HOLD_RESOLVED_VIA = "team_bridge_hold_resolved"
 
 
 def clear_notice(
     store: Any, owner: Any, *, config_dir: Path, session_id: str, message_id: str, word: str
 ) -> None:
-    """The keyed ``low`` update after Deliver/Discard (hold_alert's clearing pattern)."""
+    """Dismiss the standing held-message notice after Deliver/Discard.
 
-    from local_operator.i18n.keys import cli_team_bridge_hold as _k
-    from local_operator.i18n.text import tr
+    Token-bound (``NotificationStore.apply``) rather than a keyed ``low``
+    ``notify`` update: writing a ``low`` update bumped ``revision`` 1->2 and
+    created a brand-new unread self-receipt on every resolved hold. Dismissing
+    retires live notices without touching rows the operator already dismissed.
+    """
+    _ = (session_id, word)
     from local_operator.notifications.store import NotificationStore
 
     try:
         decision = store.work_scope_decision(owner, message_id)
-        if decision is None or decision.get("notified_at") is None:
+        if decision is None:
             return
-        t = tr("cli.team_bridge_hold")
-        title, body = (
-            (_k.delivered_title(), _k.delivered_body())
-            if word == "deliver"
-            else (_k.discarded_title(), _k.discarded_body())
-        )
         notifications = NotificationStore(config_dir)
-        for item in notifications.find_by_key(notice_key(owner.endpoint_id, message_id)):
-            notifications.notify(
-                item["session_id"],
-                title=t(title),
-                body_md=t(body),
-                priority="low",
-                key=notice_key(owner.endpoint_id, message_id),
-            )
-        store.mark_work_scope_cleared(owner, message_id, now=time.time())
+        canonical = notice_key(owner.endpoint_id, message_id, person=True)
+        key = (
+            canonical
+            if person_notice_class(decision)
+            else notice_key(owner.endpoint_id, message_id)
+        )
+        unstamped = decision.get("notified_at") is None
+        if unstamped or key != canonical:
+            # The current class (or a failed stamp) cannot erase an inbox receipt.
+            if notifications.has_notify_once_receipt(canonical):
+                key = canonical
+            elif unstamped:
+                return
+        live = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(key)
+            if not item.get("dismissed")
+        ]
+        if live:
+            notifications.apply("dismiss", ids=live, via=HOLD_RESOLVED_VIA)
+        if unstamped:
+            store.mark_work_scope_notified(owner, message_id, now=time.time(), standing=False)
+        elif decision.get("cleared_at") is None:
+            store.mark_work_scope_cleared(owner, message_id, now=time.time())
     except Exception:  # noqa: BLE001 — chrome; the decision already stands
         logger.info("bridge: hold notice code=clear_failed")
 
@@ -971,6 +1332,12 @@ def retire_review_notices(store: Any, owner: Any, *, config_dir: Path) -> dict[s
             continue
         if decision.get("notified_at") is None:
             continue
+        if person_notice_class(decision):
+            # A person-class notice is CURRENT, not legacy: ``sender_kind`` is set
+            # only at decision creation, or by the backfill, which touches only
+            # never-notified rows. A legacy 2026-11-09 notice predates the column,
+            # so its kind is NULL and it is still retired here.
+            continue
         message_id = str(decision["message_id"])
         out["dismissed"] += dismiss_live(notice_key(endpoint, message_id))
         if decision.get("cleared_at") is None:
@@ -981,16 +1348,76 @@ def retire_review_notices(store: Any, owner: Any, *, config_dir: Path) -> dict[s
     return out
 
 
+def dismiss_stale_person_notices(store: Any, owner: Any, *, config_dir: Path) -> int:
+    """Dismiss a person-class notice whose hold no longer exists; return the count.
+
+    A notice can outlive its hold: a re-screen after an epoch bump can DELIVER
+    instead. Deliver/Discard clear their own notice through :func:`clear_notice`;
+    this is the net under the rest. The decision
+    row is stamped cleared FIRST: ``mark_work_scope_cleared`` refuses a fenced
+    owner, and a fenced owner reads no holds, which must never be mistaken for
+    "every hold is gone". DISMISS, never delete (the inbox keeps the row).
+    """
+
+    from local_operator.notifications.store import NotificationStore
+
+    live = [
+        str(decision["message_id"])
+        for decision in store.work_scope_decisions(owner)
+        if person_notice_class(decision)
+        and decision.get("notified_at") is not None
+        and decision.get("cleared_at") is None
+    ]
+    if not live:
+        return 0
+    held = store.hold_states_readonly(owner, live)
+    notifications = NotificationStore(config_dir)
+    dismissed = 0
+    for message_id in live:
+        if message_id in held:
+            continue
+        store.mark_work_scope_cleared(owner, message_id, now=time.time())
+        key = notice_key(str(owner.endpoint_id), message_id, person=True)
+        items = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(key)
+            if not item.get("dismissed")
+        ]
+        if items:
+            dismissed += len(
+                notifications.apply("dismiss", ids=items, via=HOLD_RESOLVED_VIA).changed
+            )
+    if store.standing_work_scope_notices(owner) < STANDING_NOTICE_CAP:
+        # The shared overflow row claims "N more"; it is stale once under the cap.
+        items = [
+            (str(item["id"]), int(item["revision"]))
+            for item in notifications.find_by_key(overflow_key(str(owner.endpoint_id)))
+            if not item.get("dismissed")
+        ]
+        if items:
+            notifications.apply("dismiss", ids=items, via=HOLD_RESOLVED_VIA)
+    return dismissed
+
+
 def retire_review_notices_once(owner: Any, config_dir: Path) -> str:
-    """Run :func:`retire_review_notices` once per endpoint per process; never raises."""
+    """Run :func:`retire_review_notices` once per endpoint per process; never raises.
+
+    After the retire loop, the same pass (a) backfills ``sender_kind`` on
+    pre-upgrade review decisions from the attempts ledger and (b) dismisses a
+    person-class notice whose hold vanished. The ORDER is load-bearing: retire
+    first, so the backfill (which only touches never-notified rows) can never
+    make a legacy notice look like a current person-class one. Each step is
+    best effort on its own: a failed backfill must not skip the dismissal.
+    """
 
     from local_operator.team_bridge.store import Store
 
     endpoint = str(getattr(owner, "endpoint_id", ""))
     if endpoint in _retired_endpoints:
         return "done"
+    store = Store(config_dir)
     try:
-        counts = retire_review_notices(Store(config_dir), owner, config_dir=config_dir)
+        counts = retire_review_notices(store, owner, config_dir=config_dir)
     except Exception:  # noqa: BLE001 — chrome; retried on the next process start
         logger.info("bridge: review notice retire code=failed")
         return "failed"
@@ -1001,6 +1428,16 @@ def retire_review_notices_once(owner: Any, config_dir: Path) -> str:
         counts["overflow"],
         counts["cleared"],
     )
+    try:
+        stamped = store.backfill_review_sender_kind(owner)
+        logger.info("bridge: review sender backfill code=ok stamped=%d", stamped)
+    except Exception:  # noqa: BLE001 — chrome; the hold stays on the daily rollup
+        logger.info("bridge: review sender backfill code=failed")
+    try:
+        stale = dismiss_stale_person_notices(store, owner, config_dir=config_dir)
+        logger.info("bridge: person notice stale code=ok dismissed=%d", stale)
+    except Exception:  # noqa: BLE001 — chrome; the notice stays until Deliver/Discard
+        logger.info("bridge: person notice stale code=failed")
     return "ok"
 
 

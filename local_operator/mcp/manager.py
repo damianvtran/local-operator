@@ -89,6 +89,7 @@ from local_operator.mcp.config import (
 from local_operator.mcp.secret_refs import resolve_config_secrets
 from local_operator.mcp.tool_bridge import (
     SeenUrlLedger,
+    SnapshotDiffLedger,
     build_agent_tool,
     capture_producer_scope,
     clean_outbound_args,
@@ -1061,6 +1062,7 @@ def _format_with_normalization_setting(
     machine_read: bool,
     mcp_tool_name: str = "",
     seen_urls: SeenUrlLedger | None = None,
+    snapshot_diffs: SnapshotDiffLedger | None = None,
 ) -> ToolResult:
     """``format_mcp_result`` under the live ``mcp.result_normalization`` mode.
 
@@ -1092,6 +1094,7 @@ def _format_with_normalization_setting(
         mcp_tool_name=mcp_tool_name,
         search_snippet_chars=snippet_chars,
         seen_urls=None if machine_read else seen_urls,
+        snapshot_diffs=None if machine_read else snapshot_diffs,
         text_rendering=text_rendering,
     )
 
@@ -2151,9 +2154,10 @@ class McpManager:
         # rotation this process performed does not read as movement, while the
         # witness is what covers the same-chain sibling heal a stamp cannot see.
         self._auth_grant_marker: dict[str, GrantMarker | None] = {}
-        # Per-session URLs already shown to the model through MCP results
-        # (seen-URL snippet elision); see ``_seen_url_ledger``.
+        # Per-session URLs and multi-line snapshots already shown to the model
+        # through MCP results; see ``_seen_url_ledger`` and ``_snapshot_diff_ledger``.
         self._seen_urls: dict[str, SeenUrlLedger] = {}
+        self._snapshot_diffs: dict[str, SnapshotDiffLedger] = {}
         # There is deliberately NO per-server field holding "the marker for the
         # attempt in flight". A connect attempt's marker lives in the
         # :class:`_AttemptRecord` its (blocking) caller created and handed to
@@ -2898,6 +2902,7 @@ class McpManager:
         # The ledgers describe what models of this manager's sessions were
         # shown; a disposed manager serves none of them any more (review m5).
         self._seen_urls.clear()
+        self._snapshot_diffs.clear()
         for name, future in self._connect_futures.items():
             # Settle with an error (never cancel): a cancelled future would
             # surface as CancelledError in waiters; deferred executes need a
@@ -4920,6 +4925,9 @@ class McpManager:
                 machine_read=machine_read,
                 mcp_tool_name=mcp_tool_name,
                 seen_urls=None if machine_read else self._seen_url_ledger(context.session_id),
+                snapshot_diffs=(
+                    None if machine_read else self._snapshot_diff_ledger(context.session_id)
+                ),
             )
         )
 
@@ -4941,18 +4949,26 @@ class McpManager:
             return None
         return self._seen_urls.setdefault(session_id, SeenUrlLedger())
 
-    def forget_seen_urls(self, session_id: str) -> None:
-        """Drop ``session_id``'s seen-URL ledger.
+    def _snapshot_diff_ledger(self, session_id: str) -> SnapshotDiffLedger | None:
+        """The session's ``SnapshotDiffLedger``, created on first use; ``None`` with no id."""
+        if not session_id:
+            return None
+        return self._snapshot_diffs.setdefault(session_id, SnapshotDiffLedger())
 
-        Called by the session when a compaction commits (the earlier results
-        and their snippets have left the model's context, so a repeat hit must
-        carry its snippet again: review M1) and when it is disposed (review
-        m5). A result formatting concurrently keeps recording into the ledger
-        it already holds, which is then unreachable: the next result starts
-        from an empty ledger, which can only show a snippet again, never hide
-        one. Idempotent; an unknown or empty id is a no-op.
+    def forget_seen_urls(self, session_id: str) -> None:
+        """Drop ``session_id``'s seen-URL and snapshot-diff ledgers.
+
+        Called by the session when a compaction commits (the earlier results,
+        snippets, and snapshots have left the model's context, so repeat calls
+        must emit full content again: review M1) and when it is disposed
+        (review m5). A result formatting concurrently keeps recording into the
+        ledger it already holds, which is then unreachable: the next result
+        starts from an empty ledger, which can only show full content again,
+        never hide content the model has not seen. Idempotent; an unknown or
+        empty id is a no-op.
         """
         self._seen_urls.pop(session_id, None)
+        self._snapshot_diffs.pop(session_id, None)
 
     async def _race_abort(
         self, coro: Coroutine[Any, Any, _RaceT], signal: AbortSignal | None

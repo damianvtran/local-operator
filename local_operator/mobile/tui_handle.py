@@ -502,7 +502,12 @@ class TuiSessionHandle(SessionHandle):
             if callable(release_details):
                 unsubscribe_details = cast(Callable[[], None], release_details)
         try:
-            self._fold.fold_history(session.history())
+            from local_operator.mobile.durable import invocation_start_ids_for_session
+
+            self._fold.fold_history(
+                session.history(),
+                invocation_start_message_ids=invocation_start_ids_for_session(session),
+            )
         except Exception:  # noqa: BLE001
             logger.debug("mobile history fold failed", exc_info=True)
         # Seed the live flag ONCE at attach: a phone that subscribes mid-turn

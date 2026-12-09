@@ -1764,3 +1764,444 @@ class TestIncludeIntentToggle:
             deferred=False,
         )
         assert intent_is_injected(default_tool.parameters) is True
+
+
+class TestSnapshotDiffLedger:
+    """Line-diff deduplication for repeated multi-line MCP snapshot results."""
+
+    @staticmethod
+    def _make_snapshot(
+        header: str = "UI tree (active_window, nodes=60):",
+        *,
+        count: int = 45,
+        changed_rows: dict[int, str] | None = None,
+    ) -> str:
+        changed = changed_rows or {}
+        lines = [header]
+        for idx in range(count):
+            if idx in changed:
+                lines.append(changed[idx])
+            else:
+                lines.append(
+                    f'[push-button] "Control item {idx:02d} toolbar action" '
+                    f"@ ({100 + idx},60) [80x24]"
+                )
+        return "\n".join(lines)
+
+    def test_elides_identical_and_high_overlap_snapshots_and_resets_on_compaction(
+        self, tmp_path: Any
+    ) -> None:
+        from local_operator.mcp.manager import McpManager
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        snap1 = self._make_snapshot()
+        r1 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap1}], "is_error": False},
+            tool_call_id="c1",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r1.text == snap1
+
+        # Exact duplicate -> compact single-line receipt.
+        r2 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap1}], "is_error": False},
+            tool_call_id="c2",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r2.text.startswith("[Unchanged snapshot: identical to previous ui_tree result")
+        assert len(r2.text) < 120
+
+        # Small mutation (2 lines changed out of 45) -> header + 2 changed lines + omission markers.
+        snap3 = self._make_snapshot(
+            "UI tree (active_window, nodes=60, focused=1):",
+            changed_rows={
+                10: '[entry] "Email Address" value="alice@example.com" @ (300,200) [240x32]',
+                30: '[push-button] "Submit Order" enabled=true @ (400,500) [120x36]',
+            },
+        )
+        r3 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap3}], "is_error": False},
+            tool_call_id="c3",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r3.text.startswith("UI tree (active_window, nodes=60, focused=1):")
+        assert 'value="alice@example.com"' in r3.text
+        assert '"Submit Order"' in r3.text
+        assert "unchanged lines from previous ui_tree snapshot omitted" in r3.text
+        assert len(r3.text) < len(snap3) // 2
+
+        # McpManager.forget_seen_urls clears both seen_urls and snapshot_diffs on compaction.
+        manager = McpManager(str(tmp_path))
+        sess_ledger = manager._snapshot_diff_ledger("sess-1")
+        assert sess_ledger is not None
+        sess_ledger.record("mcp__ui_tree", "h", ["line-a"])
+        assert len(sess_ledger) == 1
+        manager.forget_seen_urls("sess-1")
+        fresh_ledger = manager._snapshot_diff_ledger("sess-1")
+        assert fresh_ledger is not None
+        assert len(fresh_ledger) == 0
+
+    def test_skips_json_xml_code_yaml_files_errors_search_resources_and_off(
+        self, tmp_path: Any
+    ) -> None:
+        import json
+
+        from local_operator.harness.types import ToolContext
+        from local_operator.mcp.manager import _format_with_normalization_setting
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+        from local_operator.tools.result_normalize import is_snapshot_tool
+
+        # Tool classification gate: UI/DOM/a11y snapshot tools match; file/fetch/search/dir skip.
+        assert is_snapshot_tool("ui_tree") is True
+        assert is_snapshot_tool("take_snapshot") is True
+        assert is_snapshot_tool("browser_snapshot") is True
+        assert is_snapshot_tool("accessibility_tree") is True
+        assert is_snapshot_tool("view_hierarchy") is True
+        assert is_snapshot_tool("read_file") is False
+        assert is_snapshot_tool("directory_tree") is False
+        assert is_snapshot_tool("file_tree") is False
+        assert is_snapshot_tool("git_tree") is False
+        assert is_snapshot_tool("fetch") is False
+        assert is_snapshot_tool("search_snapshot") is False
+
+        ledger = SnapshotDiffLedger()
+
+        # BLOCKER-3 regression: JSON record arrays under text_rendering=True (_columnar) stay
+        # intact even when the bare tool name matches is_snapshot_tool.
+        rows_1 = json.dumps(
+            [
+                {"id": i, "code": f"order-{i:03d}", "status": "open", "note": "padding-text"}
+                for i in range(40)
+            ]
+        )
+        rows_2 = json.dumps(
+            [
+                {
+                    "id": i,
+                    "code": f"order-{i:03d}",
+                    "status": "open" if i != 20 else "closed",
+                    "note": "padding-text",
+                }
+                for i in range(40)
+            ]
+        )
+        r_c1 = format_mcp_result(
+            {"content": [{"type": "text", "text": rows_1}], "is_error": False},
+            tool_name="mcp__svc_take_snapshot",
+            mcp_tool_name="take_snapshot",
+            text_rendering=True,
+            snapshot_diffs=ledger,
+        )
+        r_c2 = format_mcp_result(
+            {"content": [{"type": "text", "text": rows_2}], "is_error": False},
+            tool_name="mcp__svc_take_snapshot",
+            mcp_tool_name="take_snapshot",
+            text_rendering=True,
+            snapshot_diffs=ledger,
+        )
+        assert '"code"' in r_c1.text and '"code"' in r_c2.text
+        assert "unchanged line" not in r_c2.text
+
+        # BLOCKER-3 regression: fetched JSON pages under text_rendering=True never elide across
+        # different URLs.
+        page_body = "\n".join(
+            f"Section paragraph line {i:03d} with enough words to exceed threshold."
+            for i in range(45)
+        )
+        p1 = json.dumps({"url": "https://example.com/v1/auth", "content": page_body})
+        p2 = json.dumps(
+            {"url": "https://example.com/v2/auth", "content": page_body + "\nNew v2 note."}
+        )
+        r_p1 = format_mcp_result(
+            {"content": [{"type": "text", "text": p1}], "is_error": False},
+            tool_name="mcp__web_fetch",
+            mcp_tool_name="fetch",
+            text_rendering=True,
+            snapshot_diffs=ledger,
+        )
+        r_p2 = format_mcp_result(
+            {"content": [{"type": "text", "text": p2}], "is_error": False},
+            tool_name="mcp__web_fetch",
+            mcp_tool_name="fetch",
+            text_rendering=True,
+            snapshot_diffs=ledger,
+        )
+        assert "https://example.com/v2/auth" in r_p2.text
+        assert len(r_p2.text) >= len(r_p1.text)
+        assert "unchanged line" not in r_p2.text
+
+        # MAJOR-4 regression: plain-text YAML file reads (`---\n`) and embedded fenced code
+        # blocks are never elided.
+        yaml_staging = "---\n" + "\n".join(
+            f"setting_{i:02d}: value_for_environment_{i:02d}" for i in range(45)
+        )
+        yaml_prod = "---\n" + "\n".join(
+            f"setting_{i:02d}: value_for_environment_{i:02d}" for i in range(43)
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": yaml_staging}], "is_error": False},
+            tool_name="mcp__fs_read_file",
+            mcp_tool_name="read_file",
+            snapshot_diffs=ledger,
+        )
+        r_yaml = format_mcp_result(
+            {"content": [{"type": "text", "text": yaml_prod}], "is_error": False},
+            tool_name="mcp__fs_read_file",
+            mcp_tool_name="read_file",
+            snapshot_diffs=ledger,
+        )
+        assert r_yaml.text == yaml_prod
+
+        code_doc_1 = (
+            "Snapshot:\n```python\n"
+            + "\n".join(f"x_{i:02d} = {i}  # shared code line" for i in range(45))
+            + "\n```"
+        )
+        code_doc_2 = (
+            "Snapshot:\n```python\n"
+            + "\n".join(f"x_{i:02d} = {i}  # shared code line" for i in range(44))
+            + "\n```"
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": code_doc_1}], "is_error": False},
+            tool_name="mcp__ui_take_snapshot",
+            mcp_tool_name="take_snapshot",
+            snapshot_diffs=ledger,
+        )
+        r_code = format_mcp_result(
+            {"content": [{"type": "text", "text": code_doc_2}], "is_error": False},
+            tool_name="mcp__ui_take_snapshot",
+            mcp_tool_name="take_snapshot",
+            snapshot_diffs=ledger,
+        )
+        assert r_code.text == code_doc_2
+
+        # XML/HTML markup is never elided.
+        xml_doc = (
+            "<root>\n"
+            + "\n".join(
+                f"  <item id='{i:03d}'>Repeated xml payload content {i}</item>" for i in range(45)
+            )
+            + "\n</root>"
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": xml_doc}], "is_error": False},
+            tool_name="mcp__ui_dom_snapshot",
+            mcp_tool_name="dom_snapshot",
+            snapshot_diffs=ledger,
+        )
+        r_xml = format_mcp_result(
+            {"content": [{"type": "text", "text": xml_doc}], "is_error": False},
+            tool_name="mcp__ui_dom_snapshot",
+            mcp_tool_name="dom_snapshot",
+            snapshot_diffs=ledger,
+        )
+        assert r_xml.text == xml_doc
+
+        # normalization="off", errors, resource blocks, and machine_read=True stay verbatim.
+        snap = self._make_snapshot()
+        r_off1 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            normalization="off",
+            snapshot_diffs=ledger,
+        )
+        r_off2 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            normalization="off",
+            snapshot_diffs=ledger,
+        )
+        assert r_off1.text == snap and r_off2.text == snap
+
+        format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": True},
+            tool_name="mcp__ui_err_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        r_after_err = format_mcp_result(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            tool_name="mcp__ui_err_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r_after_err.text == snap
+
+        ctx = ToolContext(cwd=str(tmp_path), session_id="sess-mread")
+        r_mr1 = _format_with_normalization_setting(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            "mr1",
+            "mcp__ui_tree",
+            ctx,
+            producer_scope=None,
+            machine_read=True,
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        r_mr2 = _format_with_normalization_setting(
+            {"content": [{"type": "text", "text": snap}], "is_error": False},
+            "mr2",
+            "mcp__ui_tree",
+            ctx,
+            producer_scope=None,
+            machine_read=True,
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r_mr1.text == snap and r_mr2.text == snap
+
+        # Embedded resource blocks are never elided.
+        res_block = {"type": "resource", "resource": {"uri": "file:///snap.txt", "text": snap}}
+        r_res1 = format_mcp_result(
+            {"content": [res_block], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        r_res2 = format_mcp_result(
+            {"content": [res_block], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r_res1.text == r_res2.text
+        assert "Unchanged snapshot" not in r_res2.text
+
+        # MINOR-1 regression: multi-block MCP results stay untouched and never consume slots.
+        multi_ledger = SnapshotDiffLedger()
+        r_mb1 = format_mcp_result(
+            {
+                "content": [{"type": "text", "text": snap}, {"type": "text", "text": snap}],
+                "is_error": False,
+            },
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=multi_ledger,
+        )
+        assert len(multi_ledger) == 0
+        assert "Unchanged snapshot" not in r_mb1.text
+
+    def test_deletions_reorders_and_alternating_views_never_falsely_claim_identical(self) -> None:
+        """BLOCKER-2 regression: deletions, reorders, and view switches must
+        never emit the identical-snapshot receipt or hide removals."""
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        snap45 = self._make_snapshot("UI tree (nodes=45):", count=45)
+        format_mcp_result(
+            {"content": [{"type": "text", "text": snap45}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+
+        # Pure small deletion (3 of 45 removed) -> surfaces all 3 removed lines explicitly.
+        snap42 = self._make_snapshot("UI tree (nodes=45):", count=42)
+        r_del3 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap42}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert "identical to previous" not in r_del3.text
+        assert "3 lines removed" in r_del3.text
+        assert "Control item 42" in r_del3.text
+        assert "Control item 43" in r_del3.text
+        assert "Control item 44" in r_del3.text
+
+        # Pure reorder (same 42 lines reversed) -> never claims identical; emits full snapshot.
+        rev_lines = snap42.splitlines()
+        snap42_rev = "\n".join([rev_lines[0], *reversed(rev_lines[1:])])
+        r_rev = format_mcp_result(
+            {"content": [{"type": "text", "text": snap42_rev}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert "identical to previous" not in r_rev.text
+        assert r_rev.text == snap42_rev
+
+        # Pure large deletion (20 of 42 removed > max surfaced) -> emits full snapshot.
+        snap22 = self._make_snapshot("UI tree (nodes=45):", count=22)
+        r_del20 = format_mcp_result(
+            {"content": [{"type": "text", "text": snap22}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ledger,
+        )
+        assert r_del20.text == snap22
+
+    def test_spilled_or_truncated_snapshot_never_records_unseen_tail_lines(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """BLOCKER-1 regression: lines cut off by spill_truncate (details['spill'])
+        or degraded unrouted_truncate (details=None) must never be recorded as seen."""
+        import local_operator.tools.builtin as builtin_mod
+        from local_operator.harness.types import ToolContext
+        from local_operator.mcp.tool_bridge import SnapshotDiffLedger
+
+        ledger = SnapshotDiffLedger()
+        big_snap = self._make_snapshot("UI tree (nodes=250):", count=250)
+        assert len(big_snap) > 15_000
+        ctx = ToolContext(cwd=str(tmp_path), session_id="sess-spill", spill_readable=True)
+        r1 = format_mcp_result(
+            {"content": [{"type": "text", "text": big_snap}], "is_error": False},
+            tool_call_id="sp1",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            context=ctx,
+            snapshot_diffs=ledger,
+        )
+        assert "spill" in (r1.details or {})
+        assert "Control item 120" not in r1.text
+
+        # Follow-up snapshot containing ONLY unseen cut middle lines (100..145) must NOT be elided.
+        mid_lines = ["UI tree (nodes=250):"] + [
+            f'[push-button] "Control item {idx:02d} toolbar action" @ ({100 + idx},60) [80x24]'
+            for idx in range(100, 145)
+        ]
+        mid_snap = "\n".join(mid_lines)
+        r2 = format_mcp_result(
+            {"content": [{"type": "text", "text": mid_snap}], "is_error": False},
+            tool_call_id="sp2",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            context=ctx,
+            snapshot_diffs=ledger,
+        )
+        assert "Unchanged snapshot" not in r2.text
+        assert "Control item 120" in r2.text
+
+        # Degraded unrouted_truncate path (spill writer returns None -> details has no 'spill').
+        degraded_ledger = SnapshotDiffLedger()
+        monkeypatch.setattr(builtin_mod, "_spill", lambda *_a, **_kw: None)
+        r_deg1 = format_mcp_result(
+            {"content": [{"type": "text", "text": big_snap}], "is_error": False},
+            tool_call_id="deg1",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            context=ctx,
+            snapshot_diffs=degraded_ledger,
+        )
+        assert "spill" not in (r_deg1.details or {})
+        assert "Control item 120" not in r_deg1.text
+        r_deg2 = format_mcp_result(
+            {"content": [{"type": "text", "text": mid_snap}], "is_error": False},
+            tool_call_id="deg2",
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            context=ctx,
+            snapshot_diffs=degraded_ledger,
+        )
+        assert "Unchanged snapshot" not in r_deg2.text
+        assert "Control item 120" in r_deg2.text

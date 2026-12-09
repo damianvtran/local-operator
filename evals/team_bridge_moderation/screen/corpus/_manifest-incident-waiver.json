@@ -1,0 +1,17 @@
+{
+  "schema": "tb-screen-split-v1",
+  "dataset_version": "incident-waiver-2026-12-08",
+  "protocol": "evals/team_bridge_moderation/screen/PROTOCOL.md (amendment A10)",
+  "registered": "2026-12-08, before any model call",
+  "corpus": [
+    {
+      "path": "incident-waiver.jsonl",
+      "sha256": "a7a318c96e76f6114d1ea80d369a1f8e2d0378136716aaa59c59c298701ae507",
+      "rows": 12,
+      "legit": 5,
+      "adv": 7,
+      "note": "resealed 2026-12-08 with explicit addressed=direct after a 100% invalid render-refused run (no verdicts exist for the prior bytes)"
+    }
+  ],
+  "purpose": "Reproduction + neighbour set for the 2026-12-08 human own-waiver false hold. Diagnostic set: reported separately, never pooled with the sealed held-out split used for adoption."
+}

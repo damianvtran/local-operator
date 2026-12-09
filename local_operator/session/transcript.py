@@ -55,6 +55,7 @@ from local_operator.harness.message_types import (
     SESSION_CREDENTIAL_REDACTION_MESSAGE_TYPE,
     SESSION_INCIDENT_MESSAGE_TYPE,
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
 )
 from local_operator.harness.types import (
     ATTACHMENT_KINDS,
@@ -238,6 +239,9 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         SESSION_CREDENTIAL_REDACTION_MESSAGE_TYPE,
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
         SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+        # A team re-derivation notice is written when a session is OPENED
+        # (``Session._journal_team_rederivation``), never by work a turn did.
+        TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
         SESSION_SPEND_CUSTOM_TYPE,
         CHANNEL_SPEND_CUSTOM_TYPE,
         "auxiliary_usage_v1",

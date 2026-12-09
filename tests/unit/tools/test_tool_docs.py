@@ -509,7 +509,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # to keep rename and upstream file guidance under the 8 KiB cap. The wire
     # omits the duplicate tool heading to keep the start context cap unchanged.
     # Canonical renderer: 8,099 chars; no other ledger entry changes.
-    "bridge": 1978,
+    # 1978 -> 2002 (+24, human message edit, PR #4986 review R1-m2): an agent shown
+    # `edit_state: pending` must find what it means where it reads the row, so
+    # channel_history defines `edited`/`edited_at`/`revision`/`latest_revision`/
+    # `edit_state` and channel_thread points at them. Paid for under the 8 KiB cap
+    # by tightening channel_history's null-body prose, channel_thread's field list
+    # and shared_history's `not_shared` sentence (same facts, fewer words).
+    # Measured by this test's own print; no other ledger entry changes.
+    "bridge": 2002,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -732,7 +739,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # action, closed 25-code ``advisory_code`` enum, ``status``, ``scope``,
     # bounded ``note`` with no-secrets guidance, and ``snooze_days`` (449 -> 728;
     # deferred tool, well within the 8 KiB soft cap; no other entry moved).
-    "guard": 728,
+    # Guard advisory history (2026-12-07): adds read-only ``advisory_history``
+    # action and documents member/admin scopes on ``advisory_code``/``status``/
+    # ``scope``/``limit`` (728 -> 791; deferred tool, well within the 8 KiB soft
+    # cap; no other entry moved).
+    "guard": 791,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
@@ -817,7 +828,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # this surface on every request. Measured by this test's print, never pasted.
     # RE-MEASURED (wave 2): 260 -> 268. "metrics as a markdown table in body"
     # moved from the stripped params docstring into the description.
-    "notify": 268,
+    # RE-MEASURED (PR #4967 actionable policy): 268 -> 251 (-17 tokens). Tightened
+    # ``_NOTIFY_DESCRIPTION`` and ``NotifyParams.{key,priority}`` to the actionable
+    # inbox contract and badge-silent ``low`` semantics.
+    "notify": 251,
     "patience": 330,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now

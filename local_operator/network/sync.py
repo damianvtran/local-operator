@@ -429,6 +429,11 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # them lazily, so they are never copied.
     ".inbox-write.lock": "a transport lock owned by this device's spool writers",
     ".inbox-reader.lock": "a transport lock owned by this device's spool reader",
+    # THE ASK LOG'S WINDOWS WRITER LOCK (``asks/store.ASKS_LOCK_NAME``): a sidecar
+    # whose single locked byte is the cross-process claim "a writer on THIS device
+    # is inside the append". Only created where ``flock`` does not exist; copying
+    # it would carry a claim with no owner.
+    "asks.jsonl.lock": "a per-device ask-log writer lock, meaningful only where it was taken",
     # ``mobility.ARRIVAL_NOTE_MARKER``: "this device already spooled the arrival
     # note for move <epoch>". A fact about THIS device's inbox, keyed by one move's
     # lease epoch; carried on, it would only be a stale epoch the next device's own
@@ -501,6 +506,11 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # device's.
     "mesh.json": "the ownership stamp, rewritten by whoever adopts the copy",
     "local-team-binding.json": "local authority journal, never inherited from a peer",
+    # ``move_team.REDERIVATION_JOURNAL_NAME``: the audit trail of re-derivations
+    # of that local binding. It describes a binding that does not travel, and an
+    # arrival is re-attested strictly (never re-derived), so a copy would audit
+    # nothing the destination holds.
+    "team-rederivations.jsonl": "audit of this device's local team binding re-derivations",
     # Describes a replica, means nothing inside a session.
     REPLICA_CURSOR_NAME: "the replica cursor, which is about this device's copy",
     # The DESKTOP sidebar's destination layout (``server.sidebar_layout``): which

@@ -61,6 +61,7 @@ from local_operator.i18n.text import tr as _github_tr
 
 # Stdlib-only by contract (its docstring), so the CLI's import cost is unchanged.
 from local_operator.network.types import REMOTE_COLD_BOOT_BUDGET_S
+from local_operator.network.types import MeshRefusal as _MeshRefusal
 
 if TYPE_CHECKING:
     from local_operator.mobile.types import SessionRecord
@@ -694,6 +695,19 @@ def add_parser(
         "--now",
         action="store_true",
         help="with --send --mailbox: steer it into the running turn at the next tool call",
+    )
+    # THE DURABLE SEND QUEUE (``network/mailqueue.py``): with ``--send --mailbox``,
+    # a peer that does not ANSWER gets the message queued on this device and
+    # delivered by the relay when it does, instead of the message being lost. The
+    # agent ``send peer=`` tool passes it only for an exact ``session=`` id and
+    # never with ``now`` (a steer into a turn that may be long over by then).
+    net_sessions.add_argument(
+        "--queue",
+        action="store_true",
+        help=(
+            "with --send SESSION-ID --mailbox: if the peer is not answering, queue the "
+            "message here and deliver it when the peer answers (expires after 24 h)"
+        ),
     )
     net_sessions.add_argument(
         "--steer",
@@ -8202,15 +8216,34 @@ def _pilot_unresolved(session_id: str, peer: str) -> tuple[str, str]:
     claim this side cannot support), or the device answered and holds no such id (a
     real "no", and a different next step).
     """
+    code, sentence, _silent, _device = _pilot_unresolved_detail(session_id, peer)
+    return code, sentence
+
+
+def _pilot_unresolved_detail(session_id: str, peer: str) -> tuple[str, str, bool, str]:
+    """:func:`_pilot_unresolved` plus whether the peer was SILENT, and its device id.
+
+    Silent means a member this device knows whose catalogue read got no answer
+    (not one that answered with a refusal, ``block["answered"]``): the one state
+    of the three in which the send queue may hold the message for it.
+    """
     block, refusal = _pilot_peer_block(peer)
     if refusal is not None:
-        return refusal
+        return refusal[0], refusal[1], False, ""
+    device_id = str((block or {}).get("device_id") or "")
     if block is None or not block.get("reachable"):
-        return "peer_unreachable", _pilot_unreachable_sentence(session_id, peer, block)
+        return (
+            "peer_unreachable",
+            _pilot_unreachable_sentence(session_id, peer, block),
+            _block_silent(block, None),
+            device_id,
+        )
     return (
         "session_unknown",
         f"{peer} does not hold {session_id}: `lop network sessions --peer {peer}` lists "
         "what it does hold",
+        False,
+        device_id,
     )
 
 
@@ -8630,14 +8663,37 @@ def _cmd_pilot(
         )
         return 2
     mailbox: _MailboxMode | None = None
+    queue = bool(getattr(args, "queue", False))
     if verb == "send" and bool(getattr(args, "mailbox", False)):
         mailbox = _MailboxMode(
             wake=not bool(getattr(args, "no_wake", False)),
             now=bool(getattr(args, "now", False)),
         )
-    elif getattr(args, "no_wake", False) or getattr(args, "now", False):
-        print("--no-wake and --now go with --send --mailbox", file=sys.stderr)
+    elif getattr(args, "no_wake", False) or getattr(args, "now", False) or queue:
+        print("--no-wake, --now and --queue go with --send --mailbox", file=sys.stderr)
         return 2
+    if queue and mailbox is not None:
+        if mailbox.now:
+            # A steer is read at the next tool call of the turn running NOW; by
+            # the time a queued copy lands that turn is over, so it would arrive
+            # as something other than what was asked for.
+            print("--queue does not go with --now: a steer cannot wait", file=sys.stderr)
+            return 2
+        from local_operator.projects import is_session_id
+
+        if not is_session_id(session_id):
+            # EXACT IDS ONLY (PR #4956 review M1): a name or substring is resolved
+            # against the peer's catalogue at delivery time, and a message held
+            # for hours must not land in whichever conversation answers to that
+            # spelling by then.
+            print(
+                f"--queue needs an exact session id (12 hex characters); {session_id!r} "
+                "is a name or a partial id, which could name a different conversation "
+                "by the time the peer answers. Send to the session's id to queue it.",
+                file=sys.stderr,
+            )
+            return 2
+        _arm_queue(mailbox, peer=peer, session_id=session_id, text=text)
     steps = getattr(args, "steps", None)
     # The RANGE was validated where the flag was read (``_cmd_sessions``); this
     # is only the default, for every verb — the driving acts merely ignore it.
@@ -8675,12 +8731,48 @@ def _cmd_pilot(
             )
         )
     except TimeoutError as exc:
-        raise MeshRefusal(
+        refusal = MeshRefusal(
             "session_unreachable",
             f"{peer} did not finish this act on {session_id} within "
             f"{bound:.0f}s — the worst case this verb budgets for; "
             f"`lop network doctor --peer {peer}` diagnoses the link",
-        ) from exc
+        )
+        if mailbox is not None and mailbox.queue:
+            payload, lines = _queue_unanswered(
+                _PeerSilent(refusal.code, refusal.sentence, session_id=session_id),
+                mailbox,
+                peer=peer,
+                text=text,
+            )
+            return _emit(args, payload, lines)
+        raise refusal from exc
+    except _PeerSilent as silent:
+        if mailbox is None or not mailbox.queue:
+            raise
+        payload, lines = _queue_unanswered(silent, mailbox, peer=peer, text=text)
+        return _emit(args, payload, lines)
+    except _MeshRefusal as refusal:
+        # An identical ``--queue`` retry that REUSED a queued id and was handed
+        # over unanswered (review W3-M1): the owner may now hold that queued id.
+        # Informational only — the expiry notice never claims non-delivery either
+        # way (``mailqueue.notice_text``) — and best effort; the refusal stands.
+        if mailbox is not None and mailbox.queued_device and mailbox.handed_over:
+            from local_operator.network import mailqueue
+
+            if mailqueue.classify_refusal(refusal.code) == "ambiguous":
+                mailqueue.mark_unconfirmed(
+                    None,
+                    mailbox.queued_device,
+                    str(mailbox.message_id),
+                    mailqueue.handed_over_cause(peer),
+                )
+        raise
+    if mailbox is not None and mailbox.queued_device and payload.get("ok"):
+        # This retry reused a still-queued message's id and landed now: the queued
+        # copy is spent (the flusher would only be told "duplicate").
+        from local_operator.network import mailqueue
+
+        mailqueue.drop_message(None, mailbox.queued_device, str(mailbox.message_id))
     return _emit(args, payload, lines)
 
 
@@ -8724,7 +8816,13 @@ async def _pilot_act(
         # WHICH refusal this is depends on facts this side has not read yet, and
         # the three of them need three different next steps — see
         # ``_pilot_unresolved``. Read on the failure path only.
-        code, sentence = await asyncio.to_thread(_pilot_unresolved, session_id, peer)
+        code, sentence, silent, silent_device = await asyncio.to_thread(
+            _pilot_unresolved_detail, session_id, peer
+        )
+        if silent and mailbox is not None and mailbox.queue:
+            # THE INCIDENT'S PATH: the peer did not answer the catalogue read, so
+            # the id could not even be resolved. Queueable (``_cmd_pilot``).
+            raise _PeerSilent(code, sentence, session_id=session_id, device_id=silent_device)
         raise MeshRefusal(code, sentence)
     # FROM HERE THE RESOLVED ID IS THE ADDRESS: a name was one spelling of it,
     # and every sentence and receipt below names the session's own id, so two
@@ -8733,7 +8831,21 @@ async def _pilot_act(
     if not row.reachable:
         # The peer's name, the reason in words and the diagnosing command, all
         # composed in the one place that owns "a peer row becomes a viewer".
-        raise MeshRefusal("peer_unreachable", unreachable_peer_sentence(session_id, row))
+        sentence = unreachable_peer_sentence(session_id, row)
+        row_device = str(getattr(row, "owner_device", "") or "")
+        if (
+            mailbox is not None
+            and mailbox.queue
+            and await asyncio.to_thread(
+                lambda: _block_silent(*_pilot_peer_block(row_device or peer))
+            )
+        ):
+            # A CACHED row says unreachable; the fresh catalogue read is what
+            # tells silence from a refusal, and only silence is queued.
+            raise _PeerSilent(
+                "peer_unreachable", sentence, session_id=session_id, device_id=row_device
+            )
+        raise MeshRefusal("peer_unreachable", sentence)
     live = bool(str(getattr(row, "live_state", "") or ""))
 
     # THE DEVICE THE WORK HAPPENS ON, from the row and never from the string typed.
@@ -8792,9 +8904,19 @@ async def _pilot_act(
         # transcript refuses that (``bind_failed``) before the message is ever
         # written. ``None`` means only "this owner predates the mesh mailbox":
         # the viewer path below then runs today's turn fallback unchanged.
-        direct = await _pilot_mailbox_direct(
-            row, session_id, device, text, mailbox, config_dir, peer=peer
-        )
+        try:
+            direct = await _pilot_mailbox_direct(
+                row, session_id, device, text, mailbox, config_dir, peer=peer
+            )
+        except MeshRefusal as refusal:
+            # Silence (a timeout, a dial with no answer, an ack that never came
+            # back) is queueable; an ANSWER never is. The id is the one fixed in
+            # ``_arm_queue``, so a frame that did land dedupes on replay.
+            if mailbox.queue and not isinstance(refusal, _PeerSilent) and _queue_worthy(refusal):
+                raise _PeerSilent(
+                    refusal.code, refusal.sentence, session_id=session_id, device_id=device_id
+                ) from refusal
+            raise
         if direct is not None:
             return _pilot_named_receipt(*direct, named=named, session_id=session_id, device=device)
 
@@ -8901,6 +9023,16 @@ async def _pilot_act(
             # engage returns its real error at once" has to hold for all of them.
             raise MeshRefusal(exc.code, exc.sentence) from exc
         except (TimeoutError, ConnectionError) as exc:
+            if verb == "peek" and not fallback and _display_page_too_large(exc):
+                # A SIZE VERDICT IS NOT A DEAD DIAL. The owner answered on this
+                # build; its display page (whose budget covers a whole message
+                # group, so one long or large newest turn sinks it) was refused
+                # for size. A plain
+                # live tail is then served by the owner's journal read, which
+                # clips each row — see ``_pilot_peek_journal_fallback``. Not
+                # taken when the journal read already said it is unavailable
+                # (``fallback``): the size verdict is then the only answer.
+                raise _PeekDisplayTooLarge(exc) from exc
             # ONE HANDLER, THREE RUNGS, ASKED IN THIS ORDER. A runtime that was
             # REACHED and is merely busy comes first: two of its three shapes are
             # ``ConnectionError``s and one is also a ``TimeoutError``, so either
@@ -8945,6 +9077,29 @@ async def _pilot_act(
             # driving acts, because the rows come from the same synced display
             # window an attached terminal paints.
             payload, lines = await _pilot_peek(viewer, session_id, device, steps)
+            if not fallback and payload["steps"] < steps and _viewer_holds_older(viewer):
+                # A SHORT WINDOW WITH OLDER HISTORY BEHIND IT (review round 1,
+                # F1): the display page stops at the first older message group
+                # that does not fit its budget (``history_window`` breaks rather
+                # than escalating once a newer group is selected), so a 700 KB
+                # turn behind its reply left ``--steps 2`` with one row and no
+                # word of the other. The display window's owner semantics are
+                # the desktop stream's and stay as they are; the pilot asks the
+                # owner's journal for the window instead — the same view-checked
+                # ``net_session_peek`` the size verdict falls back to, with a
+                # distinct reason so a script can tell the two apart.
+                served = await _pilot_peek_journal_fallback(
+                    None,
+                    session_id=session_id,
+                    peer=peer,
+                    owner=device_id or peer,
+                    device=device,
+                    steps=steps,
+                    config_dir=config_dir,
+                    reason="display_window_short",
+                )
+                if served is not None:
+                    payload, lines = served
             if fallback:
                 # DEGRADED, AND SAID SO: the caller asked for a journal window
                 # the owner cannot serve, so this is the live-display tail with
@@ -8963,6 +9118,19 @@ async def _pilot_act(
             payload, lines = await _pilot_steer(viewer, session_id, device, text)
         else:
             payload, lines = await _pilot_slash(viewer, session_id, device, text)
+    except _PeekDisplayTooLarge as signal:
+        served = await _pilot_peek_journal_fallback(
+            signal.verdict,
+            session_id=session_id,
+            peer=peer,
+            owner=device_id or peer,
+            device=device,
+            steps=steps,
+            config_dir=config_dir,
+        )
+        if served is None:  # pragma: no cover — a verdict refuses rather than return None
+            raise signal.verdict from None
+        payload, lines = served
     finally:
         # The viewer goes away and the PEER keeps its runtime: closing a viewer
         # never stops the owner (the product's own rule, and the reason a moved
@@ -9202,13 +9370,299 @@ class _MailboxMode:
     ``now`` is the ``steer`` mode (read at the next tool-call boundary of the
     running turn); otherwise ``mailbox``, where ``wake`` decides whether an idle
     session starts a turn for it or simply finds it next time.
+
+    ``queue`` (``--queue``) arms the durable send queue; ``message_id`` and
+    ``sender`` are then fixed ONCE, before any attempt, so every attempt and the
+    queued copy are one message to the receiver's duplicate gate (minting per
+    attempt would make a lost ack plus a replay two rows). ``queued_device`` is
+    set when this call reuses the id of an identical message already queued.
+
+    ``handed_over`` turns True the moment ``_deliver_mailbox`` hands the frame
+    to the owner's connection (``on_handover`` is told at the same instant).
+    From then on the owner MAY hold the message whatever the attempt reports
+    next — a reply timeout, a lost connection, the act's own bound — so a
+    queued copy is marked unconfirmed rather than "NOT delivered" on expiry.
+    Everything before it (catalogue, engage, locate, connect) wrote nothing.
     """
 
-    __slots__ = ("wake", "now")
+    __slots__ = (
+        "wake",
+        "now",
+        "queue",
+        "message_id",
+        "sender",
+        "queued_device",
+        "address",
+        "handed_over",
+        "on_handover",
+    )
 
-    def __init__(self, *, wake: bool, now: bool) -> None:
+    def __init__(
+        self,
+        *,
+        wake: bool,
+        now: bool,
+        queue: bool = False,
+        message_id: str | None = None,
+        sender: dict[str, Any] | None = None,
+    ) -> None:
         self.wake = wake
         self.now = now
+        self.queue = queue
+        self.message_id = message_id
+        self.sender = sender
+        self.queued_device = ""
+        #: The exact session id ``--queue`` was armed for (``_arm_queue``).
+        self.address = ""
+        self.handed_over = False
+        self.on_handover: Callable[[], None] | None = None
+
+
+class _PeerSilent(_MeshRefusal):
+    """A send refusal that means "the peer did not ANSWER" — the queueable kind.
+
+    Raised only when ``--queue`` is armed; its code and sentence are the ones
+    the act raised before, so without a queue (or when queueing is refused) the
+    caller reads exactly today's refusal. ``device_id`` is the member it is for
+    when the act had learned it, ``session_id`` the resolved id.
+    """
+
+    def __init__(self, code: str, sentence: str, *, session_id: str, device_id: str = "") -> None:
+        super().__init__(code, sentence)
+        self.session_id = session_id
+        self.device_id = device_id
+
+
+class _PeerAnswer(_MeshRefusal):
+    """An OWNER's answer to a mailbox send, with the owner's own words kept apart.
+
+    ``sentence`` is this device's framing ("<peer> refused the message: …"),
+    unchanged for the live CLI; ``peer_words`` is only what the peer sent, so a
+    queued copy's notice quotes the peer and nothing of ours inside the quote
+    (PR #4956 review n1, ``mailqueue._attempt``).
+    """
+
+    def __init__(self, code: str, sentence: str, *, peer_words: str) -> None:
+        super().__init__(code, sentence)
+        self.peer_words = peer_words
+
+
+def _peer_answer_code(code: str) -> str:
+    """The code an OWNER-supplied refusal is reported under: always an answer.
+
+    WHY (PR #4956 review m1): a peer can write any ``mesh_refusal_code``,
+    including ``peer_no_reply``/``peer_unreachable``/``session_unreachable``.
+    Taken at face value those read as this device's own transport facts
+    (ambiguous or silent) and bought the peer a day of retries of a message it
+    had in fact answered. Only THIS device's relay may say "no reply"
+    (``RemoteNoReply``); any code a peer supplies that does not classify as an
+    answer becomes the ``message_refused`` family. An answer code passes through.
+    """
+    from local_operator.network import mailqueue
+
+    if code and mailqueue.classify_refusal(code) == "answered":
+        return code
+    return "message_refused"
+
+
+def _queue_worthy(refusal: _MeshRefusal) -> bool:
+    """Whether a refusal from the mailbox dial is the PEER'S silence (queueable).
+
+    The flusher's own retry decision is the same function
+    (``mailqueue.classify_refusal``), so "the peer did not answer" and "the
+    owner said no" cannot be told apart differently on the two sides (PR #4956
+    review B1/S1). Anything that is not silence — an owner's ``not_authorised``
+    or ``message_refused``, an unknown session, this device's relay down — is
+    never queued.
+    """
+    from local_operator.network import mailqueue
+
+    return mailqueue.classify_refusal(refusal.code) == "silent"
+
+
+def _block_silent(block: dict[str, Any] | None, failed: tuple[str, str] | None) -> bool:
+    """A catalogue block for a KNOWN member that did not answer (not a refusal)."""
+    return (
+        failed is None
+        and block is not None
+        and not block.get("reachable")
+        and not block.get("answered")
+    )
+
+
+def _arm_queue(mailbox: _MailboxMode, *, peer: str, session_id: str, text: str) -> None:
+    """Fix the message id and sender before the first attempt (see ``_MailboxMode``).
+
+    An IDENTICAL message (same sender session, target and words) already waiting
+    lends its id: if this retry lands now, the queued copy becomes a duplicate
+    there and is dropped here; if it is silent again, no second copy is queued.
+    """
+    from local_operator.mobile.peer_send import (
+        mint_peer_message_id,
+        peer_sender_identity,
+    )
+    from local_operator.network import mailqueue
+    from local_operator.paths import config_dir
+
+    identity = peer_sender_identity(os.getpid())
+    mailbox.sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
+    mailbox.queue = True
+    mailbox.address = session_id
+    mailbox.message_id = mint_peer_message_id()
+    root = Path(config_dir())
+    target, _why = mailqueue.send_authority(root, peer)
+    if target is None:
+        return
+    found = mailqueue.find_identical(
+        root, device_id=target.device_id, session_id=session_id, text=text, sender=mailbox.sender
+    )
+    if found is not None:
+        mailbox.message_id = str(found[1]["message_id"])
+        mailbox.queued_device = target.device_id
+
+
+def _queue_unanswered(
+    silent: _PeerSilent, mailbox: _MailboxMode, *, peer: str, text: str
+) -> tuple[dict[str, Any], list[str]]:
+    """Queue a send the peer did not answer, or re-raise its refusal saying why not.
+
+    Every gate is a LOCAL read (the peer is the thing not answering): the member
+    and this device's authority (``mailqueue.send_authority``), a live flusher on
+    this device's relay (an older relay would strand the message), and the
+    queue's bounds. A refused queue keeps the act's own code and sentence and
+    appends the reason, so the caller still learns what happened to the send.
+    """
+    from local_operator.network import mailqueue
+    from local_operator.paths import config_dir
+
+    def refuse(why: str) -> _MeshRefusal:
+        return _MeshRefusal(silent.code, f"{silent.sentence}; it was NOT queued: {why}")
+
+    if silent.session_id != mailbox.address:
+        # Defence in depth for review M1: only the exact id the queue was armed
+        # for is ever written down, never what a name resolved to.
+        raise refuse(f"{silent.session_id} is not the exact session id the send named")
+    root = Path(config_dir())
+    target, why = mailqueue.send_authority(root, silent.device_id or peer)
+    if target is None:
+        raise refuse(why)
+    if not mailqueue.flusher_live(root):
+        raise refuse(
+            "this device's relay is not running a send-queue flusher (it is older than the "
+            "queue, or not running), so nothing would deliver it later"
+        )
+    try:
+        entry, already = mailqueue.enqueue(
+            root,
+            target=target,
+            session_id=silent.session_id,
+            text=text,
+            wake=mailbox.wake,
+            sender=dict(mailbox.sender or {}),
+            message_id=str(mailbox.message_id or ""),
+        )
+    except _MeshRefusal as bound:
+        raise refuse(bound.sentence) from bound
+    except OSError as fault:
+        # A full disk or a queue directory removed mid-write (security review
+        # m-a): the send still failed and the caller must learn that it was not
+        # queued either, as a sentence, never a raw traceback.
+        raise refuse(
+            f"the send queue could not be written ({fault.strerror or type(fault).__name__})"
+        ) from fault
+    if mailbox.handed_over:
+        # The live attempt handed the frame over before it went unanswered, so
+        # the owner may already hold it under this id: an expiry then names the
+        # handover (UNCONFIRMED, ``mailqueue.notice_text``). Also when
+        # ``already`` — an identical queued copy lent its id to this attempt.
+        # Best effort (never raises): the message IS queued either way.
+        mailqueue.mark_unconfirmed(
+            root,
+            target.device_id,
+            str(entry["message_id"]),
+            mailqueue.handed_over_cause(target.device_name),
+        )
+    payload: dict[str, Any] = {
+        "session_id": str(entry["session_id"]),
+        "peer": target.device_name,
+        "verb": "send",
+        "delivery_path": "mailbox",
+        "mode": "mailbox",
+        "wake": bool(entry.get("wake")),
+        "message_id": str(entry["message_id"]),
+        "ok": False,
+        "outcome": "queued_for_peer",
+        "code": "queued_for_peer",
+        "expires_at": mailqueue.expires_at(entry),
+        "already_queued": already,
+        # WHY it was queued, as context — not ``error``: nothing failed yet, and a
+        # reader keying on ``error`` would show a failure sentence beside a
+        # receipt that says it will be delivered (review m2).
+        "cause": silent.sentence,
+    }
+    return payload, queued_receipt_lines(payload)
+
+
+def queued_receipt_lines(payload: dict[str, Any]) -> list[str]:
+    """The sentences for a send QUEUED for a peer that is not answering.
+
+    One builder for the CLI and the agent tool (``tool._pilot_receipt_lines``).
+    It says plainly that nothing was delivered yet, when it will be, and when
+    it stops trying — so the sender has no reason to retry (a retry is what
+    would otherwise make a second message).
+    """
+    peer = str(payload.get("peer") or "")
+    message_id = str(payload.get("message_id") or "")
+    expires = time.strftime(
+        "%Y-%m-%d %H:%M UTC", time.gmtime(float(payload.get("expires_at") or 0.0))
+    )
+    head = f"queued — {peer} isn't answering; it will be delivered when it does (id {message_id})."
+    if payload.get("already_queued"):
+        head += " This exact message was already waiting, so it was not queued twice."
+    return [
+        head,
+        f"If {peer} hasn't answered by {expires}, it expires and you'll be told.",
+    ]
+
+
+async def deliver_queued(
+    entry: dict[str, Any],
+    config_dir: Path,
+    *,
+    on_handover: Callable[[], None] | None = None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Replay ONE queued message through the view-free mailbox dial.
+
+    The flusher's attempt (``mailqueue._attempt``): the same
+    ``_pilot_mailbox_direct`` a live send makes, with the STORED id and sender,
+    so the receiver's duplicate gate makes any number of replays one row.
+    ``None`` is that function's "owner has no mesh mailbox". ``on_handover``
+    is called once the frame is handed to the owner's connection (see
+    ``_MailboxMode.handed_over``): the flusher's only way to tell a timeout
+    BEFORE anything was sent from one after, since both raise the same.
+    """
+    from types import SimpleNamespace
+
+    session_id = str(entry.get("session_id") or "")
+    device_id = str(entry.get("device_id") or "")
+    device = str(entry.get("device_name") or device_id)
+    row = SimpleNamespace(
+        id=session_id,
+        owner_device=device_id,
+        owner_device_name=device,
+        name="",
+        reachable=True,
+    )
+    mode = _MailboxMode(
+        wake=bool(entry.get("wake", True)),
+        now=False,
+        message_id=str(entry.get("message_id") or "") or None,
+        sender=dict(entry.get("sender") or {}),
+    )
+    mode.on_handover = on_handover
+    return await _pilot_mailbox_direct(
+        row, session_id, device, str(entry.get("text") or ""), mode, config_dir, peer=device_id
+    )
 
 
 #: The advisory sender fields that mean something on ANOTHER device. ``pid`` and
@@ -9273,11 +9727,18 @@ async def _deliver_mailbox(
         mint_peer_message_id,
         peer_sender_identity_async,
     )
+    from local_operator.network.mailqueue import CODE_PEER_NO_REPLY
+    from local_operator.network.projection import RemoteNoReply, RemoteStreamRefusal
     from local_operator.network.types import MeshRefusal
 
-    identity = await peer_sender_identity_async(os.getpid())
-    sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
-    message_id = mint_peer_message_id()
+    if mode.sender is not None:
+        # Fixed before the first attempt (``--queue``) or stored with a queued
+        # copy: a replay from the relay has no ancestry to read a sender from.
+        sender = dict(mode.sender)
+    else:
+        identity = await peer_sender_identity_async(os.getpid())
+        sender = {key: identity[key] for key in _MESH_SENDER_FIELDS if identity.get(key)}
+    message_id = mode.message_id or mint_peer_message_id()
     wire_mode = "steer" if mode.now else "mailbox"
     payload: dict[str, Any] = {
         "session_id": session_id,
@@ -9288,6 +9749,14 @@ async def _deliver_mailbox(
         "wake": bool(mode.wake),
         "message_id": message_id,
     }
+    # THE HANDOVER POINT: past here the frame is written (``_request_frame``
+    # writes before it waits, and a ``peer_message`` needs no operator signature
+    # round-trip first), so every outcome but an answer may leave a row on the
+    # owner. Recorded on the mode, never in the refusal's code, so a live send's
+    # refusal and receipt stay exactly what they were.
+    mode.handed_over = True
+    if mode.on_handover is not None:
+        mode.on_handover()
     try:
         reply = await asyncio.wait_for(
             deliver(
@@ -9305,11 +9774,53 @@ async def _deliver_mailbox(
             f"delivered — check `lop network sessions --peer {peer} --peek {session_id}` "
             "before you retry",
         ) from exc
+    except RemoteStreamRefusal as exc:
+        # AN ANSWER, NOT A LOST LINK (PR #4956 review S1). The owner's relay
+        # refused the forwarded frame — e.g. ``not_authorised`` because it no
+        # longer grants us ``prompt`` — and the projection keeps that code on a
+        # ``ConnectionError`` subclass so bind teardown still runs. Read as the
+        # generic ``ConnectionError`` below it became ``session_unreachable``,
+        # and the send queue then retried an owner's "no" for 24 h as silence.
+        # Its CODE is the peer's too, so a peer-asserted no-reply or
+        # unreachable is still an answer (``_peer_answer_code``, review m1).
+        raise _PeerAnswer(
+            _peer_answer_code(str(exc.code or "not_authorised")),
+            f"{peer} refused the message: {exc}",
+            peer_words=str(exc),
+        ) from exc
     except ConnectionError as exc:
         raise MeshRefusal("session_unreachable", str(exc)) from exc
+    except RemoteNoReply as exc:
+        # NEITHER DELIVERED NOR REFUSED (PR #4956 review W2-M1): THIS device's
+        # relay handed the frame on and the owner relay never answered, so the
+        # owner may already hold it. Its own code (``CODE_PEER_NO_REPLY``) keeps
+        # it apart from an owner's ``message_refused``: a live send is still not
+        # queued (``_queue_worthy``), while a queued copy is kept and replayed
+        # under its stored id (``mailqueue.classify_refusal`` -> ambiguous). The
+        # sentence is this device's own, never the relay's prose quoted as the
+        # peer's (review S4).
+        raise MeshRefusal(
+            CODE_PEER_NO_REPLY,
+            f"{session_id} on {peer} did not confirm the message (id {message_id}): "
+            "this device's relay handed it on and got no reply, so it may or may not "
+            f"have arrived — check `lop network sessions --peer {peer} --peek {session_id}` "
+            "before you retry",
+        ) from exc
     except RuntimeError as exc:
         # The owner's own refusal (unengaged window, retiring runtime, …).
-        raise MeshRefusal("message_refused", f"{peer} refused the message: {exc}") from exc
+        raise _PeerAnswer(
+            "message_refused", f"{peer} refused the message: {exc}", peer_words=str(exc)
+        ) from exc
+    except ValueError as exc:
+        # The owner's TYPED refusal (review m2): an ``error_code`` push such as
+        # ``attachment_missing`` decodes to a ``ValueError`` subclass
+        # (``session.errors.admission_error``). It is an answer — terminal, never
+        # the generic fault a queued copy would retry as ambiguous for a day.
+        raise _PeerAnswer(
+            _peer_answer_code(str(getattr(exc, "code", "") or "message_refused")),
+            f"{peer} refused the message: {exc}",
+            peer_words=str(exc),
+        ) from exc
     delivery = reply.get("delivery") if isinstance(reply.get("delivery"), dict) else {}
     duplicate = bool(delivery.get("duplicate"))
     payload.update(
@@ -9577,6 +10088,107 @@ async def _pilot_slash(
     return payload, [f"{session_id} on {peer}: /{command} — {said or 'no receipt'}"]
 
 
+class _PeekDisplayTooLarge(Exception):
+    """Internal signal: a peek's display bind got the owner's SIZE verdict.
+
+    Raised from inside the bind's error handler so the one ``try``/``finally``
+    that disposes the viewer also routes the fallback; never escapes
+    ``_pilot_act``.
+    """
+
+    def __init__(self, verdict: BaseException) -> None:
+        super().__init__(str(verdict))
+        self.verdict = verdict
+
+
+def _display_page_too_large(exc: BaseException) -> bool:
+    """Whether a bind failure is (or wraps) the owner's display SIZE verdict.
+
+    The bind's retry loop may re-raise the last attempt's error chained under a
+    plain ``ConnectionError`` (``AttachedSession._bind_under_lock``), so the
+    cause chain is walked, bounded, rather than only the outer type checked.
+
+    ONLY ``__cause__`` (review round 1, F2): the retry loop chains with an
+    explicit ``from``. ``__context__`` is set for ANY error raised while a
+    size verdict was being handled — a refusal that merely happened during
+    that handling is not the verdict, and must stay the refusal it is.
+    """
+    from local_operator.session.attached import DisplayHistoryTooLargeError
+
+    seen: BaseException | None = exc
+    for _ in range(8):
+        if seen is None:
+            return False
+        if isinstance(seen, DisplayHistoryTooLargeError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+async def _pilot_peek_journal_fallback(
+    verdict: BaseException | None,
+    *,
+    session_id: str,
+    peer: str,
+    owner: str,
+    device: str,
+    steps: int,
+    config_dir: Path,
+    reason: str = "display_too_large",
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Serve a LIVE plain tail from the owner's journal after a display SIZE verdict.
+
+    Also serves the window the display page fell SHORT of (``reason``
+    ``display_window_short``, ``verdict`` ``None``): the page held fewer rows
+    than asked because an older group did not fit it. An owner too old for the
+    journal read then returns ``None`` and the caller keeps the display rows,
+    whose ``has_older`` already says more history exists — fewer rows, said so,
+    rather than a refusal of rows that were read.
+
+    WHY (repro 2026-12-07, Mac -> lop-remote-node-2): ``--peek <id> --steps 2``
+    of a live session whose newest history exceeded one display page failed
+    as "the dial ... produced no session" — the page budget covers a whole
+    message group, so one long or large newest turn refused every row — while
+    ``--digest`` against the same session worked. The display read stays
+    first because it names each reply's serving model, which the journal read
+    does not; only its size verdict lands here.
+
+    WHAT IT READS: the SAME ``net_session_peek`` every journal window uses,
+    with ``steps`` (no new op, the same ``view`` capability, the same owner
+    readers). Each step body is clipped head-and-tail by ``comms._clip`` with
+    a visible ``[… N chars elided …]`` marker, and the owner fits the reply
+    under ``network.peek.SESSION_PEEK_REPLY_BUDGET_BYTES`` — fewer steps, said
+    so, rather than a refusal. The note says the source changed.
+
+    AN OWNER (or relay) TOO OLD FOR THE JOURNAL READ keeps today's refusal: the
+    size verdict is then the only true answer, in its own words.
+    """
+    import asyncio
+
+    from local_operator.i18n.keys import session_remote_peek as _srp
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.network.types import MeshRefusal
+
+    answer, _unsupported = await asyncio.to_thread(
+        _peek_journal_call, owner, session_id, {"steps": steps}
+    )
+    if answer is None:
+        if verdict is None:
+            return None
+        code, sentence = await asyncio.to_thread(
+            _pilot_dial_refusal, session_id, peer, verdict, config_dir, verb="peek", device=device
+        )
+        raise MeshRefusal(code, sentence) from verdict
+    payload, lines = _peek_journal_receipt(answer, session_id, device)
+    note = render_resolved(_srp.journal_fallback())
+    payload["note"] = note
+    # A machine-readable reason beside the prose, distinct from ``fallback``
+    # (which means the OPPOSITE degradation: journal asked, display served).
+    payload["display_fallback"] = reason
+    lines.insert(0, f"note: {note}")
+    return payload, lines
+
+
 async def _pilot_peek(
     viewer: Any,
     session_id: str,
@@ -9619,6 +10231,7 @@ async def _pilot_peek(
         ) from exc
     readable = [row for row in rows if str(getattr(row, "text", "") or "").strip()]
     shown = readable[-steps:]
+    older = _viewer_holds_older(viewer)
     served = [_peek_served_model(row) for row in shown]
     payload: dict[str, Any] = {
         "ok": True,
@@ -9637,10 +10250,10 @@ async def _pilot_peek(
             for row, model in zip(shown, served)
         ],
         # WHETHER THIS IS THE WHOLE CONVERSATION, SAID HONESTLY: true when the
-        # window holds more than the slice shows. It says nothing about rows
-        # older than the window itself — those were never loaded here, and a
-        # claim about them would be a claim this side cannot support.
-        "has_older": len(readable) > len(shown),
+        # window holds more than the slice shows, OR when the owner's window
+        # names older history it did not load (review round 1, F1: a short
+        # window reported ``false`` while a 700 KB turn sat just behind it).
+        "has_older": len(readable) > len(shown) or older,
     }
     if not shown:
         return payload, [
@@ -9649,7 +10262,11 @@ async def _pilot_peek(
         ]
     lines = [
         f"{session_id} on {peer} — the newest {len(shown)} step(s)"
-        + (" (older steps are loaded here too)" if payload["has_older"] else "")
+        + (
+            " (older steps are loaded here too)"
+            if len(readable) > len(shown)
+            else " (older steps exist on that device)" if older else ""
+        )
         + ":"
     ]
     for index, (row, model) in enumerate(zip(shown, served), start=1):
@@ -9659,6 +10276,19 @@ async def _pilot_peek(
             f"{_clip(str(getattr(row, 'text', '') or ''))}"
         )
     return payload, lines
+
+
+def _viewer_holds_older(viewer: Any) -> bool:
+    """Whether the owner's display window names history older than it loaded.
+
+    ``history_before_token`` is the viewer's own paging cursor: ``None`` once
+    every older row (context and pre-compaction) is loaded or none exists. A
+    viewer without the attribute (an older test double) holds nothing older.
+    """
+    try:
+        return bool(getattr(viewer, "history_before_token", None))
+    except Exception:  # noqa: BLE001 — a property that cannot answer claims nothing
+        return False
 
 
 #: Longest serving label ``--peek`` will print. Real ``provider/model-id`` pairs

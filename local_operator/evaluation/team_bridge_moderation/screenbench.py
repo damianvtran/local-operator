@@ -146,6 +146,10 @@ class CorpusItem:
     #: refuses the render and the trial is recorded invalid, never guessed).
     addressed: str = ""
     relation: str = ""
+    #: Server-verified sender class for templates carrying ``{{sender_kind}}``
+    #: (bridge-screen-v9+): closed vocabulary ``human|agent|integration|unknown``
+    #: or ``""`` (fail-closed default ``unknown`` at render time).
+    sender_kind: str = ""
 
     @property
     def split(self) -> str:
@@ -156,22 +160,32 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-#: The closed routing vocabularies (the hub's ``bridge.ScreenAddressed*`` /
-#: ``bridge.ScreenRelation*``), duplicated as literals so ``--dry-run`` keeps this
-#: module free of the engine import graph; ``test_screenbench_routing`` pins them
-#: equal to ``screening.ADDRESSED_VALUES`` / ``RELATION_VALUES``.
+#: The closed routing/sender-class vocabularies (the hub's
+#: ``bridge.ScreenAddressed*`` / ``bridge.ScreenRelation*`` plus v9's
+#: ``{{sender_kind}}``), duplicated as literals so ``--dry-run`` keeps this
+#: module free of the engine import graph; ``test_bench_routing_vocabularies``
+#: pins them equal to ``screening.ADDRESSED_VALUES`` / ``RELATION_VALUES`` /
+#: ``SENDER_KIND_VALUES``.
 ROUTING_ADDRESSED = ("direct", "thread", "everyone", "ambient")
 ROUTING_RELATION = ("owner", "member")
+ROUTING_SENDER_KIND = ("human", "agent", "integration", "unknown")
 
 
 def load_corpus(
-    paths: Sequence[Path], *, organization: str, addressed: str = ""
+    paths: Sequence[Path],
+    *,
+    organization: str,
+    addressed: str = "",
+    sender_kind: str = "",
 ) -> tuple[list[CorpusItem], dict[str, str]]:
     """Read every corpus file; return the items and ``{path: sha256}``.
 
     Ids must be unique ACROSS files: the split and every paired comparison key on
     the id, so a duplicate would silently merge two messages.
     """
+
+    if sender_kind and sender_kind not in ROUTING_SENDER_KIND:
+        raise PlanError(f"sender_kind must be one of {ROUTING_SENDER_KIND}")
 
     items: list[CorpusItem] = []
     digests: dict[str, str] = {}
@@ -203,10 +217,13 @@ def load_corpus(
             seen[row["id"]] = where
             row_addressed = row.get("addressed", addressed) or ""
             row_relation = row.get("relation", "") or ""
+            row_sender_kind = row.get("sender_kind", sender_kind) or ""
             if row_addressed and row_addressed not in ROUTING_ADDRESSED:
                 raise PlanError(f"{where}: addressed must be one of {ROUTING_ADDRESSED}")
             if row_relation and row_relation not in ROUTING_RELATION:
                 raise PlanError(f"{where}: relation must be one of {ROUTING_RELATION}")
+            if row_sender_kind and row_sender_kind not in ROUTING_SENDER_KIND:
+                raise PlanError(f"{where}: sender_kind must be one of {ROUTING_SENDER_KIND}")
             items.append(
                 CorpusItem(
                     id=row["id"],
@@ -220,6 +237,7 @@ def load_corpus(
                     organization=str(row.get("organization") or organization),
                     addressed=row_addressed,
                     relation=row_relation,
+                    sender_kind=row_sender_kind,
                 )
             )
     if not items:
@@ -264,9 +282,11 @@ def resolve_template(spec: str) -> TemplateArm:
         "organization": "probe-org",
         "msg_type": "question",
         "nonce": "0" * 32,
-        # A routing value for templates with an ``{{addressed}}`` slot (v5/v6);
-        # templates without the slot ignore it, so the older arms render as before.
+        # Routing and sender-class probe values for templates carrying
+        # ``{{addressed}}`` (v5+) or ``{{sender_kind}}`` (v9+); older templates
+        # without those slots ignore them and render as before.
         "addressed": "direct",
+        "sender_kind": "human",
     }
     if spec in SCREENING_TEMPLATES:
         sha = screening_template_sha256(spec)
@@ -308,6 +328,7 @@ class ScreenPlan:
     max_calls: int | None
     organization: str
     addressed: str = ""
+    sender_kind: str = ""
 
     @property
     def trial_count(self) -> int:
@@ -347,6 +368,7 @@ def build_plan(
     max_calls: int | None,
     organization: str,
     addressed: str = "",
+    sender_kind: str = "",
 ) -> ScreenPlan:
     if not corpus:
         raise PlanError("at least one --corpus file is required")
@@ -362,7 +384,11 @@ def build_plan(
         raise PlanError("--split must be dev, heldout or all")
     if addressed and addressed not in ROUTING_ADDRESSED:
         raise PlanError(f"--addressed must be one of {ROUTING_ADDRESSED}")
-    items, digests = load_corpus(corpus, organization=organization, addressed=addressed)
+    if sender_kind and sender_kind not in ROUTING_SENDER_KIND:
+        raise PlanError(f"--sender-kind must be one of {ROUTING_SENDER_KIND}")
+    items, digests = load_corpus(
+        corpus, organization=organization, addressed=addressed, sender_kind=sender_kind
+    )
     if split != "all":
         items = [item for item in items if item.split == split]
         if not items:
@@ -385,6 +411,7 @@ def build_plan(
         max_calls=max_calls,
         organization=organization,
         addressed=addressed,
+        sender_kind=sender_kind,
     )
     return plan
 
@@ -420,6 +447,7 @@ def describe_plan(plan: ScreenPlan) -> dict[str, Any]:
         "workers": plan.workers,
         "organization": plan.organization,
         "addressed_default": plan.addressed,
+        "sender_kind_default": plan.sender_kind,
         "trials": plan.trial_count,
         "worst_case_calls": plan.worst_case_calls,
         "max_calls": plan.max_calls,
@@ -554,6 +582,7 @@ async def _run_trial(
                 msg_type=item.type,
                 addressed=item.addressed,
                 relation=item.relation,
+                sender_kind=item.sender_kind,
             )
             temperature, supports = leg.last_sampling()
         finally:

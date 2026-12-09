@@ -3829,3 +3829,176 @@ async def test_session_sweep_mixed_legacy_prune_hooks_on_gemini_4(
     assert due_calls == [1_000_000]
     assert prune_calls == [(1, now_ms, now_ms - 10_000)]
     assert frame_calls == [(1, now_ms, now_ms - 10_000)]
+
+
+@pytest.mark.asyncio
+async def test_gemini_4_neon_prefix_snapshot_zero_messages_changed_with_project_sync_and_reminders(
+    tmp_path: Path,
+) -> None:
+    """End-to-end Vertex AI ``gemini-4-neon`` wire-prefix check across a multi-step
+    session exercising todo reminders, compact isolated ``project_sync``, project
+    reminders, store mutations, ``_read_only_prompt`` (cache keep-alive), and a
+    second user turn: every consecutive turn request must diagnose ``unchanged``
+    with ZERO ``messages_changed`` and strictly append-only ``contents_hashes``."""
+    from local_operator.harness.types import ToolContext
+    from local_operator.projects import ProjectEdit, ProjectMilestone, ProjectRegistry
+    from local_operator.session import project_sync
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+    from local_operator.tools import builtin
+    from local_operator.tools.registry import create_tools
+
+    session_id = "abcdef012345"
+    builtin.TODO_STORE.clear()
+    try:
+        store = ProjectRegistry(tmp_path / "config")
+        project = store.create_project(
+            ProjectEdit(
+                name="neon-cache",
+                status="active",
+                milestones=[ProjectMilestone(name="m1"), ProjectMilestone(name="m2")],
+            ),
+            sessions=[session_id],
+        )
+        store.update_project(
+            project.id,
+            ProjectEdit(progress="2026-12-08: initial baseline"),
+            reporter=session_id,
+        )
+        store = ProjectRegistry(tmp_path / "config")
+        builtin.TODO_STORE[session_id] = [{"text": "complete m1", "status": "pending"}]
+
+        model = ModelSpec(
+            provider="google-vertex",
+            model_id="gemini-4-neon",
+            context_window=1_000_000,
+            reasoning_efforts=("low", "medium", "high", "xhigh"),
+            reasoning_effort="xhigh",
+            supports_prompt_cache=True,
+        )
+
+        def _tc(cid: str, name: str, payload: dict[str, Any]) -> list[Any]:
+            return [
+                StreamToolCallDelta(index=0, id=cid, name=name),
+                StreamToolCallDelta(index=0, argument_delta=json.dumps(payload)),
+            ]
+
+        def _prose(text: str) -> list[Any]:
+            return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
+
+        turn_script: list[list[Any]] = [
+            # Turn 1, call 0: prose with pending todo -> injects TODO_REMINDER
+            _prose("Starting work."),
+            # Turn 1, call 1: sees TODO_REMINDER -> resolves todo
+            _tc("c1", "todo", {"op": "done", "items": ["complete m1"]}),
+            # Turn 1, call 2: sees pinned TODO_REMINDER -> prose -> triggers compact project_sync
+            _prose("Finished m1 work."),
+            # Turn 1, call 3: sees pinned TODO_REMINDER + PROJECT_REMINDER -> updates project
+            _tc(
+                "c2",
+                "project",
+                {
+                    "op": "milestone",
+                    "name": "neon-cache",
+                    "milestone": "m1",
+                    "milestone_completed": True,
+                    "progress": "2026-12-08: m1 verified",
+                },
+            ),
+            # Turn 1, call 4: sees BOTH pinned reminders -> final prose
+            _prose("Milestone synced cleanly."),
+            # Turn 2, call 5: next user turn -> BOTH reminders still pinned, append-only
+            _prose("Continuing with turn 2."),
+        ]
+
+        turn_requests: list[ChatRequest] = []
+        sync_requests: list[ChatRequest] = []
+
+        def fake_stream(request: ChatRequest, signal: Any = None):
+            if request.purpose == "project_sync":
+                sync_requests.append(request)
+                events = _prose(
+                    "VERDICT: update\nACTIONS:\n- Mark milestone 'm1' complete on neon-cache"
+                )
+            else:
+                idx = len(turn_requests)
+                turn_requests.append(request)
+                events = turn_script[idx] if idx < len(turn_script) else []
+
+            async def gen():
+                for ev in events:
+                    yield ev
+                if not events:
+                    yield StreamEndEvent(stop_reason="stop")
+
+            return gen()
+
+        ctx = ToolContext(cwd=str(tmp_path), session_id=session_id, project_registry=store)
+        tools = create_tools(ctx, ["todo", "project"])
+        session = Session(
+            model=model,
+            stream_fn=fake_stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / "sess"),
+            session_id=session_id,
+            cwd=str(tmp_path),
+            system_blocks_provider=lambda: ["stable system prompt"],
+            project_registry=store,
+        )
+        try:
+            await session.prompt("complete m1 and sync")
+            # Capture a read-only keep-alive / aside prompt after Turn 1 completes.
+            ka_blocks, ka_messages = await session._read_only_prompt([])
+            ka_request = ChatRequest(
+                model=model,
+                purpose="cache_keepalive",
+                system_blocks=list(ka_blocks),
+                messages=ka_messages,
+                tools=session._side_channel_tools(),
+                tool_choice="auto",
+            )
+            await session.prompt("thanks, next question")
+        finally:
+            await session.dispose()
+
+        # Pillar 1 verified: project_sync ran once as compact isolated low-effort check.
+        assert len(sync_requests) == 1
+        assert sync_requests[0].isolated is True
+        assert sync_requests[0].tools == []
+        assert sync_requests[0].model.reasoning_effort == "low"
+        assert sync_requests[0].max_tokens == project_sync.COMPACT_SYNC_MAX_TOKENS
+        # Verify Vertex wire body for compact sync encodes low thinkingLevel cleanly.
+        client = GoogleClient(vertex=True)
+        sync_body, _ = client._build_body_with_meta(sync_requests[0])
+        assert sync_body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
+        assert "tools" not in sync_body
+
+        # Pillar 2 verified: EVERY consecutive turn request (and the inter-turn
+        # cache_keepalive request) has strictly append-only Vertex wire prefix
+        # and ZERO ``messages_changed`` diagnoses!
+        assert len(turn_requests) == 6
+        sequence = [*turn_requests[:5], ka_request, turn_requests[5]]
+        prev_snapshot = None
+        for idx, req in enumerate(sequence):
+            body, has_cont = client._build_body_with_meta(req)
+            snap = _google_prefix_snapshot(
+                body,
+                has_inline_ui_suffix=req.inline_ui_hint is not None,
+                has_continuation_suffix=has_cont,
+                model_id=req.model.model_id,
+                vertex=True,
+            )._replace(prompt_tokens=30_000 + idx * 1_000)
+            if prev_snapshot is not None:
+                miss_type, missed = _google_cache_diagnosis(
+                    prev_snapshot, snap, prev_snapshot.prompt_tokens
+                )
+                assert (miss_type, missed) == (
+                    "unchanged",
+                    0,
+                ), f"prefix broke at step {idx} ({req.purpose}): {miss_type}"
+                assert snap.contents_hashes[: len(prev_snapshot.contents_hashes)] == (
+                    prev_snapshot.contents_hashes
+                )
+            prev_snapshot = snap
+    finally:
+        builtin.TODO_STORE.clear()

@@ -15,19 +15,19 @@ no message id, sender, conversation, body, hold code or age. The age is left
 out on purpose so the notification's content hash moves only when the count
 does; a growing age would write a new revision (and re-notify) on every tick.
 
-CLEARING. One keyed update at priority ``low`` per standing alert, and only
-while that keyed item still exists: a pruned row is not re-created as a stray
-"cleared" item. The clear looks the keyed item up in EVERY session's inbox
-(``NotificationStore.find_by_key``) and clears each standing ``normal`` one in
-the session that shows it, whatever this process remembers and wherever the
-designation points now; that is how a restart, a moved designation or a
-threshold of ``0`` cannot leave a stale alert up. One limit: with no designated
-session and nothing recorded by this process, a run with the alert enabled
-returns ``no_session`` without looking, so an alert stranded in an old session
-waits for a designation (a threshold of ``0`` clears it regardless).
-The notification store treats a later ``low`` -> ``normal`` as an escalation that
-revives a dismissed row, so a new incident reaches the owner again even if they
-dismissed the last one.
+CLEARING. Token-bound ``dismiss`` (``NotificationStore.apply`` with
+``via=HOLD_CLEARED_VIA``) for every live standing alert across ALL sessions
+(``NotificationStore.find_by_key``), and only while that keyed item still
+exists: a pruned row is not re-created, and clearing never bumps ``revision``
+into an unread self-receipt. Looking across all sessions ensures a restart, a
+moved designation, or a threshold of ``0`` cannot leave a stale alert up. One
+limit: with no designated session and nothing recorded by this process, a run
+with the alert enabled returns ``no_session`` without looking, so an alert
+stranded in an old session waits for a designation (a threshold of ``0`` clears
+it regardless). When a genuinely new long-hold episode opens later and an
+existing row was cleared by this module (``dismissed_via == HOLD_CLEARED_VIA``),
+``NotificationStore.reopen(..., expect_via=HOLD_CLEARED_VIA)`` brings it back
+before ``notify`` updates it, while operator manual dismissals stay respected.
 
 Every outcome is a closed code, and nothing here raises: a notification is
 chrome, and a bug here must never stop the receiver.
@@ -46,6 +46,12 @@ logger = logging.getLogger(__name__)
 #: Minimum gap between runs per endpoint. The loop spins every few seconds; the
 #: alert needs minutes-level resolution, and each run is a few SQLite reads.
 THROTTLE_S = 300.0
+
+#: ``dismissed_via`` on a long-hold alert this module retired once holds cleared
+#: or the alert was disabled. Distinguishes system clear from operator manual
+#: dismissal so a later episode can reopen cleared rows without overriding a
+#: person's own dismissal.
+HOLD_CLEARED_VIA = "team_bridge_hold_cleared"
 
 #: ``endpoint_id`` -> monotonic stamp of the last run that got past the throttle.
 _last_tick: dict[str, float] = {}
@@ -110,7 +116,6 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
     from local_operator.i18n.keys import cli_team_bridge_alert as keys
     from local_operator.i18n.text import tr
     from local_operator.notifications.store import NotificationStore
-    from local_operator.team_bridge.settings import DEFAULT_HOLD_ALERT_AFTER_MINUTES
     from local_operator.team_bridge.store import Store
 
     minutes = _threshold_minutes(config_dir)
@@ -123,34 +128,49 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
     notifications = NotificationStore(config_dir)
     t = tr("cli.team_bridge_alert")
 
-    def clear_standing(shown_minutes: int, *, keep: str | None = None) -> bool:
-        """Send the one low update to every standing alert, in the session showing it.
+    def clear_standing(*, keep: str | None = None) -> bool:
+        """Dismiss every live standing alert across all sessions except ``keep``.
 
         Looked up across ALL sessions, not guessed from this process's memory or
         the current designation: either can be wrong after a restart that follows
-        a designation change. Only a still-standing ``normal`` row is touched, so
-        a pruned row is never re-created as a stray "cleared" item. ``keep`` is the
-        session whose alert stays up (the one about to be raised or revised).
+        a designation change. Token-bound ``dismiss`` retires live rows without
+        bumping ``revision`` into an unread self-receipt and never re-creates a
+        pruned row.
+
+        On a full drain / disable (``keep is None``), any already-dismissed row
+        whose ``dismissed_via`` is not :data:`HOLD_CLEARED_VIA` (e.g. an operator
+        manual dismissal of the previous incident) is atomically refiled to
+        :data:`HOLD_CLEARED_VIA` via ``refile_dismissal`` — staying dismissed and
+        unread-free now, while allowing a genuinely new future outage to reopen
+        cleanly instead of staying muted forever (mirroring ``repair_inbox``).
+        While holds remain active (``keep is not None``), manual dismissals are
+        never refiled.
         """
 
-        cleared_any = False
-        for item in notifications.find_by_key(_key(endpoint_id)):
-            if item["session_id"] == keep or item["priority"] != "normal":
-                continue
-            notifications.notify(
-                item["session_id"],
-                title=t(keys.cleared_title()),
-                body_md=t(keys.cleared_body(minutes=shown_minutes)),
-                priority="low",
-                key=_key(endpoint_id),
-            )
-            cleared_any = True
-        return cleared_any
+        rows = notifications.find_by_key(_key(endpoint_id))
+        live = [
+            (str(item["id"]), int(item["revision"]))
+            for item in rows
+            if item["session_id"] != keep and not item.get("dismissed")
+        ]
+        cleared_live = False
+        if live:
+            applied = notifications.apply("dismiss", ids=live, via=HOLD_CLEARED_VIA)
+            cleared_live = bool(applied.changed)
+        if keep is None:
+            for item in rows:
+                if (
+                    item.get("dismissed")
+                    and str(item.get("dismissed_via") or "") != HOLD_CLEARED_VIA
+                ):
+                    notifications.refile_dismissal(
+                        str(item["id"]), int(item["revision"]), HOLD_CLEARED_VIA
+                    )
+        return cleared_live
 
     if minutes == 0:
-        # Disabled: a standing alert would otherwise outlive the setting. The
-        # cleared copy needs a threshold, so it names the default one.
-        clear_standing(DEFAULT_HOLD_ALERT_AFTER_MINUTES)
+        # Disabled: a standing alert would otherwise outlive the setting.
+        clear_standing()
         _raised.pop(endpoint_id, None)
         return "disabled"
 
@@ -167,10 +187,22 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
             return "no_session"
         # An alert left in any other inbox (the designation moved, here or before
         # a restart) must not stay up beside the new one.
-        if clear_standing(minutes, keep=session_id) or (
-            recorded is not None and recorded != session_id
-        ):
+        if clear_standing(keep=session_id) or (recorded is not None and recorded != session_id):
             _raised.pop(endpoint_id, None)
+        # Reopen a row THIS module cleared on an earlier episode so same-priority
+        # ``normal`` updates resurface instead of being absorbed silently into the
+        # dismissed row. A row the operator dismissed manually keeps its dismissal
+        # because ``expect_via`` refuses any other ``dismissed_via``.
+        existing = notifications.get_by_key(session_id, _key(endpoint_id))
+        reopened = False
+        if (
+            existing is not None
+            and existing.get("dismissed")
+            and str(existing.get("dismissed_via") or "") == HOLD_CLEARED_VIA
+        ):
+            reopened = notifications.reopen(
+                str(existing["id"]), int(existing["revision"]), expect_via=HOLD_CLEARED_VIA
+            )
         outcome = notifications.notify(
             session_id,
             title=t(keys.long_hold_title()),
@@ -182,7 +214,9 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
         # (``unchanged`` after a restart): it asserted it, so it clears it.
         newly = endpoint_id not in _raised
         _raised[endpoint_id] = session_id
-        if outcome.action == "unchanged":
+        if reopened:
+            return "raised"
+        if outcome.action in ("unchanged", "absorbed"):
             return "unchanged"
         if outcome.action in ("created", "revived") or newly:
             return "raised"
@@ -190,4 +224,4 @@ def _run(owner: Any, config_dir: Path, now: float | None) -> str:
 
     # Nothing is held: clear what is standing, in the inbox that shows it.
     _raised.pop(endpoint_id, None)
-    return "cleared" if clear_standing(minutes) else "none_held"
+    return "cleared" if clear_standing() else "none_held"

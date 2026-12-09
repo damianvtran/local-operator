@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_preauth.first_byte_timeout_s.help": "نیا کنکشن بند ہونے سے پہلے کتنے سیکنڈ تک خاموش رہ سکتا ہے۔ یہ ہینڈ شیک کے وقت کی حد کے اندر شمار ہوتا ہے، اس میں الگ سے شامل نہیں ہوتا۔ 0 اس ٹائم آؤٹ کو بند کر دیتا ہے۔",
+  "wire.settings.network_preauth.first_byte_timeout_s.label": "پہلے بائٹ کا ٹائم آؤٹ",
+  "wire.settings.network_preauth.max_handshakes_per_source.help": "غیر تصدیق شدہ کنکشنز جو ایک ایڈریس بیک وقت رکھ سکتا ہے۔ اسے ہم وقت ہینڈ شیکس کی حد سے کم رکھا جاتا ہے تاکہ کوئی ایک ایڈریس پوری حد نہ بھر سکے؛ فی ماخذ حد سے زیادہ کنکشن قبول کے وقت بغیر جوابی فریم کے حذف ہوتا ہے۔",
+  "wire.settings.network_preauth.max_handshakes_per_source.label": "فی ماخذ ہینڈ شیکس"
+}

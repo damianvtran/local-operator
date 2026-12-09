@@ -70,6 +70,13 @@ from local_operator.network.types import (
     peer_whole_int,
     row_needs_claim,
 )
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KIND,
+    NoticeClaim,
+    is_team_not_attached_item_key,
+    is_team_not_attached_key,
+    team_not_attached,
+)
 from local_operator.session.owner import SessionSeed
 from local_operator.session.placement import (
     SessionPlacement,
@@ -249,14 +256,11 @@ def _attention_block(value: Any) -> tuple[str, str] | None:
 NOTICES_MAX = 8
 
 
-def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | None:
-    """``notices: [{key, revision, priority, title, at}, ...]`` as tuples, else no claim.
+def _notices_block(value: Any) -> tuple[NoticeClaim, ...] | None:
+    """The bounded ``notices`` list, retaining ordinary titles and closed claims."""
 
-    Each entry follows :func:`_notice_block`'s refusal rule; a malformed entry is
-    dropped on its own, so one bad item cannot hide the others beside it. An
-    empty result is no claim (``None``), the same reading as an older owner's
-    row that has no key at all.
-    """
+    # Drop a malformed entry on its own; an empty result is the same as the
+    # missing key of an older owner.
     if not isinstance(value, list):
         return None
     parsed = tuple(
@@ -265,8 +269,8 @@ def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | N
     return parsed or None
 
 
-def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
-    """One ``{key, revision, priority, title, at}`` notice as a tuple, else no claim.
+def _notice_block(value: Any) -> NoticeClaim | None:
+    """One legacy titled notice or a closed typed claim, else no claim.
 
     Same refusal rule as :func:`_attention_block`; the revision must be a real
     positive integer (a bool is not one) because it is the episode identity the
@@ -277,13 +281,31 @@ def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
     """
     if not isinstance(value, dict):
         return None
-    key, title, revision = value.get("key"), value.get("title"), value.get("revision")
-    if not isinstance(key, str) or not key or not isinstance(title, str) or not title:
+    key, revision = value.get("key"), value.get("revision")
+    if not isinstance(key, str) or not key:
         return None
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+    if type(revision) is not int or revision < 1:
         return None
-    priority = value.get("priority")
-    at = value.get("at")
+    priority, at = value.get("priority"), value.get("at")
+    if {"kind", "code", "team_id"}.intersection(value):
+        # Do not downgrade an unknown kind, a partial typed entry, or a
+        # typed entry that tries to carry a title/body beside its closed data.
+        if (
+            value.keys() != {"key", "revision", "priority", "at", "kind", "code", "team_id"}
+            or value["kind"] != TEAM_NOT_ATTACHED_KIND
+            or not is_team_not_attached_item_key(key)
+            or not 1 <= revision <= 2**63 - 1  # SQLite int64
+            or not isinstance(priority, str)
+            or priority not in ("high", "normal", "low")
+            or type(at) is not int
+            or not 1 <= at <= 2**63 - 1
+        ):
+            return None
+        claim = team_not_attached(value["code"], value["team_id"])
+        return (key, revision, priority, claim, at) if claim is not None else None
+    title = value.get("title")
+    if is_team_not_attached_key(key) or not isinstance(title, str) or not title:
+        return None
     at_ms = at if isinstance(at, int) and not isinstance(at, bool) and at > 0 else 0
     return (
         key[:256],
@@ -385,7 +407,7 @@ class PeerRow:
     #: The origin-only completion/notice facts (``notifications/remote_attention``),
     #: parsed by :func:`_attention_block`/:func:`_notices_block`. ``None`` is no claim.
     attention: tuple[str, str] | None = None
-    notices: tuple[tuple[str, int, str, str, int], ...] | None = None
+    notices: tuple[NoticeClaim, ...] | None = None
     #: ``attention_unknown: true`` — the owner's completion read failed, so a
     #: missing ``attention`` says nothing (R2-m2). Only a real ``True`` counts.
     attention_unknown: bool = False
@@ -1272,10 +1294,18 @@ class RemoteOwner:
                 "relay: `/network doctor` diagnoses it.",
             )
         if not detail.get("engaged"):
-            raise ProjectionRefusal(
-                CODE_PEER_REFUSED,
-                str(detail.get("detail") or detail.get("message") or "the peer refused"),
-            )
+            sentence = str(detail.get("detail") or detail.get("message") or "the peer refused")
+            if isinstance(detail, _RelayRefusal) and detail.no_reply:
+                # NO ANSWER IS NOT A REFUSAL. THIS device's relay had no link ("so
+                # it was not asked") or sent and heard nothing back ("stopped
+                # answering before it replied"). Folding that into
+                # ``session.peer_refused`` made an overloaded peer read as one that
+                # said no, and the mesh send queue dropped a message it should have
+                # kept (PR #4956 review B1). ONLY the relay's own typed marker counts:
+                # a PEER that returns ``peer_unreachable`` itself has answered, and
+                # stays ``session.peer_refused`` (review W2-m2).
+                raise ProjectionRefusal(CODE_PEER_UNREACHABLE, sentence)
+            raise ProjectionRefusal(CODE_PEER_REFUSED, sentence)
 
     def make_client(self, on_projection: Any, on_disconnected: Any, **kwargs: Any) -> Any:
         return RemoteSessionClient(on_projection, on_disconnected, facts=self._facts, **kwargs)
@@ -1366,6 +1396,18 @@ class RemoteStreamRefusal(ConnectionError):
         self.code = code
 
 
+class RemoteNoReply(RuntimeError):
+    """THIS device's relay handed a frame on and the owner relay never answered.
+
+    Neither a refusal nor "never sent": the owner may already have acted on it
+    (PR #4956 review W2-M1). Raised ONLY for the local relay's positive
+    ``mesh_no_reply`` marker (``relay._forward_stream_frame``), which the relay
+    strips from every peer push, so an owner cannot claim it. A ``RuntimeError``
+    subclass so every existing reader keeps today's behaviour; the mailbox send
+    reads it as its own, ambiguous outcome (``cli._deliver_mailbox``).
+    """
+
+
 # #4057 mobile readers and #4060 pilot reporting must recognize ONE refusal:
 # retaining the reviewed pilot spelling as an alias preserves both callers'
 # isinstance checks, including errors raised by mobile's reply-error hook.
@@ -1416,6 +1458,8 @@ class RemoteSessionClient(AttachClient):
         code = reply.get("mesh_refusal_code")
         if reply.get("op") == "error" and isinstance(code, str) and code:
             raise RemoteStreamRefusal(code, str(reply.get("message") or "mesh refusal"))
+        if reply.get("op") == "error" and reply.get("mesh_no_reply") is True:
+            raise RemoteNoReply(str(reply.get("message") or "no reply"))
         super()._raise_for_reply_error(reply)
 
     async def connect(self, record: SessionRecord, session_id: str) -> None:
@@ -1829,6 +1873,18 @@ def peer_source_availability(root: Path | None, *, device_id: str, session_id: s
     return "ready" if reply.get("source_available") is True else "unavailable"
 
 
+class _RelayRefusal(dict):  # type: ignore[type-arg]
+    """``_relay_call``'s shape for this device's relay answering ``error``.
+
+    A plain dict to every existing reader. ``no_reply`` is the relay's own
+    ``mesh_no_reply`` marker (set only for its ``_PeerNoReply``/``_PeerNotAsked``:
+    no authoritative peer reply), kept OFF the dict so nothing a peer writes into
+    an ack's detail can claim it (PR #4956 review W2-m2).
+    """
+
+    no_reply: bool = False
+
+
 def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | None:
     """Run one local op on this device's relay, or ``None`` when there is none.
 
@@ -1845,6 +1901,16 @@ def _relay_call(root: Path | None, op: str, **fields: Any) -> dict[str, Any] | N
     if reply is None:
         return None
     if reply.get("op") == "error":
-        return {"refused": True, "detail": str(reply.get("message") or "the relay refused")}
+        # The CODE rides along (additive: readers that only branch on ``refused``
+        # are unchanged). Whether THIS device's relay heard no authoritative peer
+        # answer rides on the TYPE (``_RelayRefusal.no_reply``), never on a key: an
+        # ack's ``detail`` below is the peer's own dict and could carry any key.
+        refusal = _RelayRefusal(
+            refused=True,
+            detail=str(reply.get("message") or "the relay refused"),
+            code=str(reply.get("code") or ""),
+        )
+        refusal.no_reply = reply.get("mesh_no_reply") is True
+        return refusal
     detail = reply.get("detail")
     return detail if isinstance(detail, dict) else {"value": detail}

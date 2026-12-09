@@ -1794,3 +1794,117 @@ def test_m3_minor_sync_prefix_save_joins_in_flight_deferred_thread(
         assert order == ["deferred_start", "deferred_end", "sync_start", "sync_end"]
     finally:
         tr.close()
+
+
+def test_splice_appended_snapshot_entries_fails_closed_on_pending_and_straddling_job_results(
+    tmp_path: Path,
+) -> None:
+    """Snapshot splice fails closed when a trailing ``attention_started`` stays
+    unconsumed or a batched ``job_result`` straddles cached and appended rows."""
+    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+    from local_operator.session.transcript import TranscriptEntry
+
+    bridge = DesktopSessionBridge(root=tmp_path, session_id="s-splice-inv", cwd=str(tmp_path))
+
+    base_history: dict[str, Any] = {
+        "entries": [
+            {
+                "id": "u-0",
+                "ts": 1.0,
+                "ts_source": "entry",
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "watch"}]},
+            },
+            {
+                "id": "jr-1",
+                "ts": 2.0,
+                "ts_source": "entry",
+                "type": "message",
+                "payload": {
+                    "kind": "custom",
+                    "custom_type": "job_result",
+                    "details": {"text": "Job 1 done"},
+                },
+            },
+        ],
+        "has_more": False,
+        "cursor_missing": False,
+    }
+
+    att_solo = TranscriptEntry(
+        id="att-solo",
+        ts=10.0,
+        type="custom",
+        payload={"custom_type": "attention_started", "details": {"token": "t1", "opener": "wake"}},
+    )
+    ac_only = TranscriptEntry(
+        id="ac-only",
+        ts=11.0,
+        type="message",
+        payload={
+            "role": "assistant",
+            "content": [],
+            "tool_calls": [{"id": "c-1", "name": "bash", "arguments": {"cmd": "ls"}}],
+        },
+    )
+
+    splice_kwargs = dict(
+        open_frame=True,
+        condensed=False,
+        hide_cross_session=False,
+        supplements=False,
+        diff_bindings=False,
+        inline_ui=False,
+    )
+
+    # (2a) Solo trailing attention_started fails closed (None) so cut offset cannot advance past it.
+    assert (
+        bridge._splice_appended_snapshot_entries(base_history, [att_solo], **splice_kwargs) is None
+    )
+    # (2a) attention_started + empty tool-call-only assistant shell leaves pending armed -> None.
+    assert (
+        bridge._splice_appended_snapshot_entries(base_history, [att_solo, ac_only], **splice_kwargs)
+        is None
+    )
+
+    # (2b) Batched job_result (input_count=2) straddling cached jr-1 and appended jr-2 fails closed!
+    jr_2 = TranscriptEntry(
+        id="jr-2",
+        ts=12.0,
+        type="message",
+        payload={
+            "kind": "custom",
+            "custom_type": "job_result",
+            "details": {"text": "Job 2 done"},
+        },
+    )
+    att_jr_batch = TranscriptEntry(
+        id="att-jr-batch",
+        ts=12.5,
+        type="custom",
+        payload={
+            "custom_type": "attention_started",
+            "details": {"token": "t-jr", "opener": "job_result", "input_count": 2},
+        },
+    )
+    assert (
+        bridge._splice_appended_snapshot_entries(
+            base_history, [jr_2, att_jr_batch], **splice_kwargs
+        )
+        is None
+    )
+
+    # Non-contiguous control: intervening assistant between jr-1 and jr-2 stays self-contained.
+    a_between = TranscriptEntry(
+        id="a-between",
+        ts=11.5,
+        type="message",
+        payload={"role": "assistant", "content": [{"type": "text", "text": "between"}]},
+    )
+    spliced_non_contig = bridge._splice_appended_snapshot_entries(
+        base_history, [a_between, jr_2, att_jr_batch], **splice_kwargs
+    )
+    assert spliced_non_contig is not None
+    by_id = {row["id"]: row for row in spliced_non_contig["entries"]}
+    assert by_id["jr-2"].get("invocation_start") is True
+    assert "invocation_start" not in by_id["jr-1"]

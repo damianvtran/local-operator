@@ -36,7 +36,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from local_operator.team_bridge.settings import (
     DEFAULT_TEAM_BRIDGE_SCREENING_AMBIENT_BUDGET_PER_HOUR,
@@ -451,6 +451,8 @@ CREATE TABLE IF NOT EXISTS screening_answer_holds (
     -- cut reply) must invalidate the artefact it produced, and no republish is
     -- involved in that kind of fix.
     engine_version TEXT NOT NULL DEFAULT '',
+    rendered_template_sha256 TEXT NOT NULL DEFAULT '',
+    prompt_sender_kind TEXT NOT NULL DEFAULT '',
     -- The closed failure class the receiver status shows for this hold
     -- (``stream_refused`` for an answered refusal). Without it a replay would
     -- have to re-derive a class from a failure it no longer has.
@@ -626,11 +628,67 @@ _SCREENING_HOLD_ADDED = (
     "model TEXT NOT NULL, admission_revision TEXT NOT NULL, envelope_digest TEXT NOT NULL, "
     "hold_code TEXT NOT NULL, prompt_version TEXT NOT NULL, failure_class TEXT, "
     "engine_version TEXT NOT NULL DEFAULT '', "
+    "rendered_template_sha256 TEXT NOT NULL DEFAULT '', "
+    "prompt_sender_kind TEXT NOT NULL DEFAULT '', "
     "policy_epoch INTEGER NOT NULL, "
     "creator_generation INTEGER NOT NULL, created_at REAL NOT NULL, "
     "PRIMARY KEY (owner_key, body_sha256, template_sha256, model, "
     "admission_revision, envelope_digest))",
 )
+
+
+def _rendered_template_matches(
+    row_rendered: Any,
+    *,
+    expected_rendered_sha256: str | Collection[str] | None,
+) -> bool:
+    """Whether a stored receipt/hold's rendered prompt hash matches what this screen expects.
+
+    S-20iv cache isolation: addressed-aware templates (v5/v6/v7), attachment templates
+    (v3/v4), and the batch templates share the policy template hash (v2) on
+    ``template_sha256``. Requiring exact non-empty membership in
+    ``expected_rendered_sha256`` (never matching NULL/empty legacy rows, S-7) ensures
+    switching prompts (v6 <-> v7 <-> v2) never replays another prompt's verdict or hold.
+
+    * ``expected_rendered_sha256 is None``: caller did not ask to filter by rendered template.
+    * ``str``: exact non-empty match (single-message screening).
+    * ``Collection[str]``: exact non-empty match against any allowed hash (batch screening
+      accepts BOTH the active batch template hash and the active single-message template hash
+      so solo ``reject`` receipts and ``screening_answer_holds`` are honored inside batches
+      without cross-hitting older prompt versions, S-1).
+    """
+
+    if expected_rendered_sha256 is None:
+        return True
+    actual = row_rendered if isinstance(row_rendered, str) else ""
+    if not actual:
+        return False
+    if isinstance(expected_rendered_sha256, str):
+        return actual == expected_rendered_sha256
+    return actual in expected_rendered_sha256
+
+
+def _prompt_sender_kind_matches(
+    row_sender_kind: Any,
+    *,
+    expected_sender_kind: str | None,
+) -> bool:
+    """Whether a stored receipt/hold's v9 sender class matches what this screen expects.
+
+    S-20iv cache isolation for ``bridge-screen-v9``: two byte-identical messages with
+    the same ``envelope_digest`` (e.g., a member's human account and their agent sharing
+    ``account_id`` and display name, or an integration vs unknown sender) can receive
+    opposite verdicts under v9's ``Sender class`` rule while ``envelope_digest`` must
+    stay byte-identical to v8/v7 for existing signed ``owner_releases``.
+
+    * ``expected_sender_kind is None``: non-v9 screen (or caller did not filter).
+    * ``str``: exact non-empty match; NULL/'' rows fail closed (cache miss).
+    """
+
+    if expected_sender_kind is None:
+        return True
+    actual = row_sender_kind if isinstance(row_sender_kind, str) else ""
+    return bool(actual) and actual == expected_sender_kind
 
 
 def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
@@ -653,9 +711,10 @@ def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
     migration.
 
     A table created by an earlier build of this table gets the engine-version
-    column added in place: rows written before it carry ``''``, which can never
-    equal the running engine version, so they are replaced (never served) by the
-    next answered hold for that key.
+    and rendered-template-hash columns added in place: rows written before them
+    carry ``''``, which can never equal the running engine version or a pinned
+    rendered template hash, so they are replaced (never served) by the next
+    answered hold for that key.
     """
 
     for statement in _SCREENING_HOLD_ADDED:
@@ -665,6 +724,16 @@ def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE screening_answer_holds "
             "ADD COLUMN engine_version TEXT NOT NULL DEFAULT ''"
+        )
+    if "rendered_template_sha256" not in columns:
+        conn.execute(
+            "ALTER TABLE screening_answer_holds "
+            "ADD COLUMN rendered_template_sha256 TEXT NOT NULL DEFAULT ''"
+        )
+    if "prompt_sender_kind" not in columns:
+        conn.execute(
+            "ALTER TABLE screening_answer_holds "
+            "ADD COLUMN prompt_sender_kind TEXT NOT NULL DEFAULT ''"
         )
 
 
@@ -684,6 +753,7 @@ _RECEIPT_HISTORY_COPIED = (
     "created_at",
     "rendered_template_sha256",
     "screener_preferred",
+    "prompt_sender_kind",
 )
 
 #: The closed set of reasons a receipt head may move (write-once fix, PR-2).
@@ -750,6 +820,7 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
                 "REAL NOT NULL",
                 "TEXT",
                 "INTEGER",
+                "TEXT",
             ),
         )
     )
@@ -763,6 +834,16 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
         "new_admission_revision TEXT NOT NULL, new_policy_epoch INTEGER NOT NULL, "
         "superseded_at REAL NOT NULL)"
     )
+    # Pre-upgrade stores may already have ``screening_receipt_history`` without
+    # ``prompt_sender_kind`` (added with bridge-screen-v9 S-20iv); migrate
+    # additively so ``INSERT ... SELECT`` keeps copying every receipt column
+    # verbatim.
+    history_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(screening_receipt_history)").fetchall()
+    }
+    if "prompt_sender_kind" not in history_cols:
+        conn.execute("ALTER TABLE screening_receipt_history ADD COLUMN prompt_sender_kind TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_screening_receipt_history_message "
         "ON screening_receipt_history (owner_key, message_id)"
@@ -826,9 +907,13 @@ def _supersede_receipt(
         "UPDATE screening_receipts SET body_sha256 = ?, template_sha256 = ?, "
         "prompt_version = ?, model = ?, verdict = ?, categories = ?, envelope_digest = ?, "
         "admission_revision = ?, policy_epoch = ?, creator_generation = ?, created_at = ?, "
-        "rendered_template_sha256 = ?, screener_preferred = ? "
+        "rendered_template_sha256 = ?, screener_preferred = ?, prompt_sender_kind = ? "
         "WHERE owner_key = ? AND message_id = ?",
-        (*(head[name] for name in _RECEIPT_HISTORY_COPIED), key, message_id),
+        (
+            *(head[name] for name in _RECEIPT_HISTORY_COPIED),
+            key,
+            message_id,
+        ),
     )
     logger.info(
         "team bridge receipt superseded: row_ref=%s reason=%s",
@@ -1456,6 +1541,45 @@ def _owner_release_sha256() -> str:
     return OWNER_RELEASE_SHA256
 
 
+class SignedAdmissionIntent(NamedTuple):
+    phase: str
+    files_hash: str | None = None
+    template_sha256: str | None = None
+    file_count: int | None = None
+    file_reason: str | None = None
+
+
+def valid_signed_admission_intent(intent: SignedAdmissionIntent) -> bool:
+    """One closed phase/payload check for stored and dispatched signed intents."""
+    from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+    from .client import screening_file_grant_template_hashes
+
+    phase, files_hash, template, count, reason = intent
+    if phase == "new":
+        return intent == SignedAdmissionIntent("new")
+    if phase not in ("staged", "fallback", "accepted", "refused"):
+        return False
+    if files_hash is not None:
+        return (
+            phase != "fallback"
+            and isinstance(files_hash, str)
+            and re.fullmatch(r"[0-9a-f]{64}", files_hash) is not None
+            and template in screening_file_grant_template_hashes()
+            and count is None
+            and reason is None
+        )
+    return template is None and (
+        (count is None and reason is None)
+        or (
+            type(count) is int
+            and 0 < count <= FILES_MAX
+            and isinstance(reason, str)
+            and reason in FILE_WITHHELD_CODES
+            and (phase != "fallback" or reason == "grant_refused")
+        )
+    )
+
+
 #: OWNER-PRINCIPAL provenance (operator report 2026-11-09). The receiver's own
 #: owner, posting as a HUMAN under the SAME account this endpoint is enrolled
 #: for, is the principal the screener protects — not a stranger to screen. The
@@ -1799,6 +1923,9 @@ _DELIVERY_HOLD_CODES = frozenset(
         "files_unbound",
         "body_invalid",
         "body_unavailable",
+        # a revision's body read did not name the original/revision its feed
+        # ref named (human message edit, client design §5.1)
+        "edit_binding_mismatch",
         "bounce_receipt_missing",
         "bridge_meta_invalid",
         "conversation_failed",
@@ -1980,6 +2107,9 @@ _HOLD_CLASS_SCREENING_UNAVAILABLE = frozenset(
         "body_unavailable",
         "body_hash_mismatch",
         "mismatched_id",
+        # a revision's body read named another original/revision than its ref
+        # (human message edit): the same retryable read failure as above
+        "edit_binding_mismatch",
         "sender_malformed",
         "attachments_malformed",
         "envelope_missing",
@@ -2558,6 +2688,12 @@ BODY_TERMINAL_CODES = (
     # a WOKEN row nobody consumed — a missed delivery; this one was never meant
     # to wake anyone, so counting it as missed would be a false alarm.
     "ambient_not_shown",
+    # The designated session read this exact message's SCREENED body through
+    # ``channel_history`` / ``channel_thread`` after its card landed (a card that
+    # reaches a busy session is read by that turn, which then reads and answers
+    # the message). Serving the body again in a later turn would re-bill it and
+    # risk a second reply. Distinct from ``completed``: no body frame was injected.
+    "read_in_session",
 )
 
 
@@ -3902,7 +4038,9 @@ class Store:
             # already visible as a Deliver/Discard item in a desktop holds list,
             # but no such list ships (the owner-audit view has no holds tab), and
             # a review hold gets no per-message notice either
-            # (``hold_release`` notices only the work-scope class). Excluded
+            # (``hold_release`` then noticed only the work-scope class; a
+            # person's review hold now gets one, an agent's stays badge-only,
+            # and the count here is the net under both). Excluded
             # here, nine review holds sat for up to 18 days invisible to every
             # alert. The re-banner concern that drove the exclusion is bounded by
             # this rollup's own contract: it moves only when the COUNT of holds
@@ -3935,6 +4073,34 @@ class Store:
             except sqlite3.OperationalError:
                 noticed = set()  # a store that predates B4b has no such notice
                 reviewed = set()
+            # PERSON-CLASS review holds (``hold_release.person_notice_class``: a
+            # human sender's review hold) are the one review class with a
+            # per-message notice of its own, so they follow the work-scope
+            # contract above: a RECORDED notice leaves this count, and a hold
+            # whose notice was refused, unrecorded, over the cap or overflowed
+            # keeps ``notified_at`` NULL and counts at the owner's NORMAL
+            # threshold, not the daily rollup. Its own ``try``: a store that has
+            # not written since the upgrade has no ``sender_kind`` column (the
+            # ALTER runs only on write paths), and folding this into the query
+            # above would empty ``reviewed`` too and drop EVERY review hold to
+            # the normal threshold in one burst. On error every row is non-person.
+            person: set[str] = set()
+            person_noticed: set[str] = set()
+            try:
+                person_codes = sorted(_hr.PERSON_NOTICE_HOLD_CODES)
+                for r in conn.execute(
+                    "SELECT message_id, notified_at FROM work_scope_decisions "
+                    "WHERE owner_key = ? AND sender_kind = 'human' "
+                    "AND hold_code IN ({})".format(",".join("?" * len(person_codes))),
+                    (_owner_key(owner), *person_codes),
+                ).fetchall():
+                    person.add(str(r["message_id"]))
+                    if r["notified_at"] is not None:
+                        person_noticed.add(str(r["message_id"]))
+            except sqlite3.OperationalError:
+                person = set()
+                person_noticed = set()
+            noticed |= person_noticed
             # #4371 QA Q1: a hold whose owner release is SETTLED LOCALLY
             # (``OWNER_RELEASE_LOCAL_TERMINAL``) is something the person already
             # answered and nothing else will move, so alerting "long-held" for
@@ -3948,10 +4114,10 @@ class Store:
                 settled = {
                     str(r["message_id"])
                     for r in conn.execute(
-                        "SELECT message_id FROM owner_releases WHERE owner_key = ? "
-                        "AND outcome = ?",
+                        "SELECT * FROM owner_releases WHERE owner_key = ? " "AND outcome = ?",
                         (_owner_key(owner), OWNER_RELEASE_LOCAL_TERMINAL),
                     ).fetchall()
+                    if self._release_counts_as_settled(conn, dict(r), owner.enrollment_generation)
                 }
             except sqlite3.OperationalError:
                 settled = set()
@@ -3968,7 +4134,11 @@ class Store:
             created = _status_timestamp(row["created_at"])
             if created is None:
                 continue
-            if bare in reviewed and row["hold_code"] in _hr.REVIEW_HOLD_CODES:
+            if (
+                bare in reviewed
+                and bare not in person
+                and row["hold_code"] in _hr.REVIEW_HOLD_CODES
+            ):
                 # Only a review hold WITH its decision row is delayed: with
                 # ``review_held: false`` none is written, the hold has no exit
                 # at all, and it keeps the ordinary threshold.
@@ -4337,14 +4507,34 @@ class Store:
                 if self._has_routed_session_column(conn)
                 else "NULL AS routed_session"
             )
-            rows = conn.execute(
+            select = (
                 "SELECT conversation_id, message_id, account_id, tenant_id, endpoint_id, "
                 "credential_id, canonical_base_url, enrollment_generation, "
                 f"designated_session, consent_version, state, {routed_column} "
                 "FROM body_reservations "
-                "WHERE owner_key = ? AND message_id = ? LIMIT 2",
-                (_owner_key(owner), in_reply_to_message_id),
-            ).fetchall()
+                "WHERE owner_key = ? AND message_id = ? LIMIT 2"
+            )
+            rows = conn.execute(select, (_owner_key(owner), in_reply_to_message_id)).fetchall()
+            if not rows:
+                # HUMAN MESSAGE EDIT (client design §5.6): a revision id is never a
+                # hub reply target, so the card tells the agent to answer the
+                # ORIGINAL. That original may never have been admitted here (it was
+                # held, then edited), so its NEWEST admitted revision's reservation
+                # is the proof instead — under exactly the same bindings below.
+                try:
+                    revisions = conn.execute(
+                        "SELECT message_id FROM edit_revisions WHERE owner_key = ? "
+                        "AND edit_of = ? AND creator_generation = ? ORDER BY revision DESC",
+                        (_owner_key(owner), in_reply_to_message_id, owner.enrollment_generation),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    revisions = []  # the additive table was never created: no edits
+                for revision_row in revisions:
+                    rows = conn.execute(
+                        select, (_owner_key(owner), str(revision_row["message_id"]))
+                    ).fetchall()
+                    if rows:
+                        break
             if len(rows) != 1:
                 return None
             row = rows[0]
@@ -4382,7 +4572,9 @@ class Store:
             # a passive reply before deferral existed.
             if row["state"] not in ("pending", "claimed", "completed", "deferred"):
                 return None
-            return {"conversation_id": row["conversation_id"], "message_id": row["message_id"]}
+            # The id ANSWERED is the one asked about: a revision's reservation
+            # proves the original, and the reply must stay bound to the original.
+            return {"conversation_id": row["conversation_id"], "message_id": in_reply_to_message_id}
 
     def previous_delivery_seq(
         self,
@@ -4592,6 +4784,13 @@ class Store:
         # provenance only: the hub tuple is unchanged.
         if "screener_preferred" not in columns:
             conn.execute("ALTER TABLE screening_receipts ADD COLUMN screener_preferred INTEGER")
+        # ``prompt_sender_kind`` (bridge-screen-v9 S-20iv): the closed sender
+        # class rendered into the v9 prompt (``human|agent|integration|unknown``),
+        # NULL for pre-v9 prompts. Same additive, nullable, no-stamp rule; lets
+        # v9 cache lookups isolate sender classes without changing
+        # ``envelope_digest`` (preserving signed ``owner_releases``).
+        if "prompt_sender_kind" not in columns:
+            conn.execute("ALTER TABLE screening_receipts ADD COLUMN prompt_sender_kind TEXT")
 
     @staticmethod
     def _ensure_policy_serving_column(conn: sqlite3.Connection) -> None:
@@ -4758,6 +4957,153 @@ class Store:
         # :meth:`persist_hold`. Added the same additive, nullable way.
         if "no_batch" not in columns:
             conn.execute("ALTER TABLE screening_holds ADD COLUMN no_batch INTEGER")
+
+    @staticmethod
+    def _ensure_hold_parked_column(conn: sqlite3.Connection) -> None:
+        """Add ``parked`` to a ``screening_holds`` table that predates it.
+
+        WHY: locally terminal discards (``OWNER_RELEASE_LOCAL_TERMINAL``),
+        permanent ``refused:body_hash_mismatch`` releases, expired hold-origin
+        budget holds, and idle undecided owner-review holds should remain
+        visible in the holds store/UI without being re-driven hourly against the
+        hub. ``parked = 1`` excludes the row from :meth:`due_screening_holds`
+        while keeping the row intact for history, list projection, and targeted
+        unparking (:meth:`make_message_hold_due`). Additive with default ``0``,
+        so no schema version bump is required.
+        """
+
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_holds)")}
+        if "parked" not in columns:
+            conn.execute("ALTER TABLE screening_holds ADD COLUMN parked INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def _matching_hold_keys(conn: sqlite3.Connection, owner_key: str, message_id: str) -> list[str]:
+        """Every stored ``screening_holds.message_id`` key naming the same message.
+
+        Matches the exact key, the extracted bare id, and (for conversation
+        messages) every composite feed-ref row whose parsed bare message id
+        equals that bare id. Read-only on the caller's connection.
+        """
+
+        from local_operator.team_bridge.types import (
+            CONVERSATION_FEED_KIND,
+            CONVERSATION_FEED_TYPE,
+            is_conversation_message_id,
+        )
+
+        bare = screening_hold_message_id(message_id)
+        try:
+            exact = _contentless_delivery_key(message_id)
+        except StoreRefused:
+            exact = message_id
+        exact_candidates = tuple(dict.fromkeys((exact, message_id, bare)))
+        found: list[str] = []
+        seen: set[str] = set()
+        for candidate in exact_candidates:
+            row = conn.execute(
+                "SELECT message_id FROM screening_holds WHERE owner_key = ? AND message_id = ?",
+                (owner_key, candidate),
+            ).fetchone()
+            if row is not None:
+                stored = str(row["message_id"])
+                if stored not in seen:
+                    seen.add(stored)
+                    found.append(stored)
+        if is_conversation_message_id(bare):
+            prefix = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
+            for row in conn.execute(
+                "SELECT message_id FROM screening_holds "
+                "WHERE owner_key = ? AND substr(message_id, 1, ?) = ? "
+                "AND instr(message_id, ?) > 0 ORDER BY created_at, message_id",
+                (owner_key, len(prefix), prefix, f"/{bare}/"),
+            ).fetchall():
+                stored = str(row["message_id"])
+                if stored not in seen and screening_hold_message_id(stored) == bare:
+                    seen.add(stored)
+                    found.append(stored)
+        return found
+
+    def _park_holds_for_message_in_tx(
+        self, conn: sqlite3.Connection, owner_key: str, bare_message_id: str
+    ) -> int:
+        """Park every bare and composite hold row for ``bare_message_id`` inside an open write."""
+
+        self._ensure_hold_parked_column(conn)
+        keys = self._matching_hold_keys(conn, owner_key, bare_message_id)
+        parked = 0
+        for stored in keys:
+            cur = conn.execute(
+                "UPDATE screening_holds SET parked = 1 WHERE owner_key = ? AND message_id = ?",
+                (owner_key, stored),
+            )
+            parked += int(cur.rowcount or 0)
+        return parked
+
+    def _unpark_review_holds_on_epoch_advance(
+        self, conn: sqlite3.Connection, owner: OwnerSnapshot, key: str, *, now: float
+    ) -> None:
+        """Unpark undecided review holds when policy_epoch advances so they re-screen.
+
+        S-5: verifies ``owner_releases`` cryptographically (and corroborates
+        ``owner_release_local_terminals`` for ``OWNER_RELEASE_LOCAL_TERMINAL``)
+        so an unsigned/forged SQLite row cannot suppress unparking on epoch advance.
+        """
+
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(screening_holds)")}
+        if "parked" not in columns:
+            return
+        from local_operator.team_bridge.hold_release import REVIEW_HOLD_CODES
+
+        codes = sorted(REVIEW_HOLD_CODES)
+        placeholders = ",".join("?" * len(codes))
+        rows = conn.execute(
+            f"SELECT message_id FROM screening_holds WHERE owner_key = ? "
+            f"AND COALESCE(parked, 0) = 1 AND hold_code IN ({placeholders})",
+            (key, *codes),
+        ).fetchall()
+        if not rows:
+            return
+        has_terminals = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'owner_release_local_terminals'"
+            ).fetchone()
+            is not None
+        )
+        for held in rows:
+            stored = str(held["message_id"])
+            bare = screening_hold_message_id(stored)
+            rel = self._verified_release(conn, key, bare)
+            if (
+                rel is not None
+                and rel.get("verified") is True
+                and int(rel.get("creator_generation") or -1) == int(owner.enrollment_generation)
+            ):
+                outcome = str(rel.get("outcome") or "")
+                if outcome == "refused:body_hash_mismatch":
+                    continue
+                if (
+                    outcome == OWNER_RELEASE_LOCAL_TERMINAL
+                    and rel.get("word") == "discard"
+                    and has_terminals
+                ):
+                    audit = conn.execute(
+                        "SELECT outcome, creator_generation FROM owner_release_local_terminals "
+                        "WHERE owner_key = ? AND message_id = ?",
+                        (key, bare),
+                    ).fetchone()
+                    if (
+                        audit is not None
+                        and str(audit["outcome"] or "") == OWNER_RELEASE_LOCAL_TERMINAL
+                        and int(audit["creator_generation"] or -1)
+                        == int(owner.enrollment_generation)
+                    ):
+                        continue
+            conn.execute(
+                "UPDATE screening_holds SET parked = 0, retry_at = ? "
+                "WHERE owner_key = ? AND message_id = ?",
+                (float(now), key, stored),
+            )
 
     @staticmethod
     def _breaker_has_class_column(conn: sqlite3.Connection) -> bool:
@@ -5592,6 +5938,136 @@ class Store:
                 ),
             )
             return cursor.rowcount == 1
+
+    def settle_read_body_reservations(
+        self,
+        owner: OwnerSnapshot,
+        session_id: str,
+        *,
+        conversation_id: str,
+        read_bodies: Mapping[str, str],
+        now: float,
+    ) -> list[str]:
+        """Retire reservations whose screened body ``session_id`` just read itself.
+
+        INVARIANT: a session that already holds the screened body must not be
+        handed it again in a second turn (that re-bills it and risks a double
+        reply). ``read_bodies`` maps ``message_id`` -> sha256 of the body a read
+        tool actually returned NON-NULL (the hub serves a body only for a message
+        this endpoint admitted). Settled with ``read_in_session``, never silently
+        and never as ``completed`` (no body frame was injected).
+
+        WHAT THIS CAN NEVER DO, each by a predicate on the UPDATE itself:
+
+        * it settles the EXACT ``(owner, conversation_id, message_id)`` rows named,
+          for the live generation and credential, and only rows ``session_id``
+          itself serves (routed session, else designated) — never another
+          session's, never "everything up to seq N";
+        * the returned body must hash to the reservation's own ``body_sha256``:
+          the text the session read is the text screening admitted;
+        * only after the card was handed off (``card_posted_at``): this never
+          changes WHEN a card posts, it only stops a presented one being re-served;
+        * only an unclaimed row (``pending``, or a claim whose lease EXPIRED — the
+          reader's own eligibility). A live body turn's claim is untouched; it
+          completes normally and this call is a no-op, and if this wins first the
+          turn's claim finds nothing pending. ``deferred`` rows stay the digest's.
+
+        Returns the message ids settled (usually none). Read-only probe first, so
+        the common history read with no reservation takes no write lock.
+        """
+
+        wanted = {mid: digest for mid, digest in read_bodies.items() if mid and digest}
+        if not wanted:
+            return []
+        moment = float(now)
+
+        def serving_predicate(conn: sqlite3.Connection) -> str:
+            # An old-shape table (no routed column) is designated-only, exactly
+            # like the eligibility reader.
+            if self._has_routed_session_column(conn):
+                return "COALESCE(routed_session, designated_session) = ? "
+            return "designated_session = ? "
+
+        def expired_arm(conn: sqlite3.Connection) -> str:
+            return (
+                "(state = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at < ?"
+                + (" AND wake_class IS NULL" if self._has_wake_class_column(conn) else "")
+                + ")"
+            )
+
+        def has_card_column(conn: sqlite3.Connection) -> bool:
+            return any(
+                row[1] == "card_posted_at"
+                for row in conn.execute("PRAGMA table_info(body_reservations)")
+            )
+
+        select = (
+            "SELECT 1 FROM body_reservations WHERE owner_key = ? AND credential_id = ? "
+            "AND enrollment_generation = ? AND conversation_id = ? AND message_id = ? "
+            "AND body_sha256 = ? AND card_posted_at IS NOT NULL AND {serving}"
+            "AND (state = 'pending' OR {expired}) LIMIT 1"
+        )
+        with self._connect_readonly() as probe:
+            if probe is None or not has_card_column(probe):
+                return []
+            if self._live_generation(probe, owner) != owner.enrollment_generation:
+                return []
+            probe_sql = select.format(serving=serving_predicate(probe), expired=expired_arm(probe))
+            if not any(
+                probe.execute(
+                    probe_sql,
+                    (
+                        _owner_key(owner),
+                        owner.credential_id,
+                        owner.enrollment_generation,
+                        conversation_id,
+                        message_id,
+                        digest,
+                        session_id,
+                        moment,
+                    ),
+                ).fetchone()
+                for message_id, digest in wanted.items()
+            ):
+                return []
+
+        settled: list[str] = []
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            if not has_card_column(conn):
+                return []
+            update = (
+                "UPDATE body_reservations SET state = 'retired', "
+                "terminal_code = 'read_in_session', claim_token = NULL, "
+                "turn_token = NULL, claim_expires_at = NULL, updated_at = ? "
+                "WHERE owner_key = ? AND credential_id = ? AND enrollment_generation = ? "
+                "AND conversation_id = ? AND message_id = ? AND body_sha256 = ? "
+                "AND card_posted_at IS NOT NULL AND "
+                + serving_predicate(conn)
+                + "AND (state = 'pending' OR "
+                + expired_arm(conn)
+                + ")"
+            )
+            for message_id, digest in wanted.items():
+                cursor = conn.execute(
+                    update,
+                    (
+                        moment,
+                        _owner_key(owner),
+                        owner.credential_id,
+                        owner.enrollment_generation,
+                        conversation_id,
+                        message_id,
+                        digest,
+                        session_id,
+                        moment,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    settled.append(message_id)
+        return settled
 
     def per_call_admission_state(
         self,
@@ -7238,6 +7714,7 @@ class Store:
             )
             if unchanged:
                 return int(row["epoch"])
+            now_epoch = time.time()
             conn.execute(
                 "UPDATE screening_policy SET version = ?, template_sha256 = ?, "
                 "default_model = ?, revision = ?, epoch = ?, accepted_at = ?, "
@@ -7248,12 +7725,13 @@ class Store:
                     default_model,
                     revision,
                     int(row["epoch"]) + 1,
-                    time.time(),
+                    now_epoch,
                     serving,
                     int(privacy_generation),
                     key,
                 ),
             )
+            self._unpark_review_holds_on_epoch_advance(conn, owner, key, now=now_epoch)
             return int(row["epoch"]) + 1
 
     def current_screening_policy(self, owner: OwnerSnapshot) -> dict[str, Any] | None:
@@ -7289,6 +7767,8 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
+        rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any]:
         """Record a reuse-cache verdict as THIS message's own receipt.
 
@@ -7354,6 +7834,18 @@ class Store:
             ).fetchone()
             if policy is None or source is None:
                 raise StoreRefused("policy_stale", "the cached verdict is gone")
+            if not _rendered_template_matches(
+                source["rendered_template_sha256"],
+                expected_rendered_sha256=rendered_template_sha256,
+            ):
+                raise StoreRefused(
+                    "policy_stale", "the cached verdict is for another rendered template"
+                )
+            if not _prompt_sender_kind_matches(
+                source["prompt_sender_kind"],
+                expected_sender_kind=prompt_sender_kind,
+            ):
+                raise StoreRefused("policy_stale", "the cached verdict is for another sender class")
             decoded, damage, note = receipt_authority(owner, dict(policy), dict(source))
             if damage == RECEIPT_CORRUPT:
                 raise StoreRefused("proof_corrupt", note or "the cached receipt failed its checks")
@@ -7391,8 +7883,9 @@ class Store:
                     "INSERT INTO screening_receipts (owner_key, message_id, body_sha256, "
                     "template_sha256, prompt_version, model, verdict, categories, "
                     "envelope_digest, admission_revision, policy_epoch, creator_generation, "
-                    "created_at, rendered_template_sha256, screener_preferred) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "created_at, rendered_template_sha256, screener_preferred, "
+                    "prompt_sender_kind) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         key,
                         str(message_id),
@@ -7414,6 +7907,7 @@ class Store:
                         # as the verdict it copies (the consumer only ever
                         # hands a preferred one here).
                         source["screener_preferred"],
+                        source["prompt_sender_kind"],
                     ),
                 )
             conn.execute(
@@ -7436,24 +7930,38 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
+        rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any] | None:
         """Reuse cache, keyed by the EXACT full admission fingerprint.
 
-        A changed body, template, model, revision OR envelope digest misses
-        (never replays a stale allow/reject); the cache holds no body, reason
-        or reply text — only the closed receipt fields and the hashes.
+        A changed body, template, rendered template, model, revision OR envelope
+        digest misses (never replays a stale allow/reject); the cache holds no
+        body, reason or reply text — only the closed receipt fields and hashes.
         """
 
         try:
             with self._connect() as conn:
                 self._init(conn)
-                row = conn.execute(
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(screening_receipts)")}
+                has_rendered = "rendered_template_sha256" in columns
+                rendered_col = (
+                    "rendered_template_sha256"
+                    if has_rendered
+                    else "NULL AS rendered_template_sha256"
+                )
+                sender_kind_col = (
+                    "prompt_sender_kind"
+                    if "prompt_sender_kind" in columns
+                    else "NULL AS prompt_sender_kind"
+                )
+                rows = conn.execute(
                     "SELECT verdict, model, prompt_version, template_sha256, body_sha256, "
                     "categories, envelope_digest, admission_revision, policy_epoch, "
-                    "creator_generation "
+                    f"creator_generation, {rendered_col}, {sender_kind_col} "
                     "FROM screening_receipts WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
-                    "AND envelope_digest = ?",
+                    "AND envelope_digest = ? ORDER BY created_at, message_id",
                     (
                         _owner_key(owner),
                         body_sha256,
@@ -7462,21 +7970,33 @@ class Store:
                         admission_revision,
                         envelope_digest,
                     ),
-                ).fetchone()
-                if row is None:
-                    return None
-                return {
-                    "verdict": row["verdict"],
-                    "model": row["model"],
-                    "policy_epoch": row["policy_epoch"],
-                    "creator_generation": row["creator_generation"],
-                    "prompt_version": row["prompt_version"],
-                    "template_sha256": row["template_sha256"],
-                    "body_sha256": row["body_sha256"],
-                    "categories": json.loads(row["categories"]),
-                    "envelope_digest": row["envelope_digest"],
-                    "admission_revision": row["admission_revision"],
-                }
+                ).fetchall()
+                for row in rows:
+                    if not _rendered_template_matches(
+                        row["rendered_template_sha256"],
+                        expected_rendered_sha256=rendered_template_sha256,
+                    ):
+                        continue
+                    if not _prompt_sender_kind_matches(
+                        row["prompt_sender_kind"],
+                        expected_sender_kind=prompt_sender_kind,
+                    ):
+                        continue
+                    return {
+                        "verdict": row["verdict"],
+                        "model": row["model"],
+                        "policy_epoch": row["policy_epoch"],
+                        "creator_generation": row["creator_generation"],
+                        "prompt_version": row["prompt_version"],
+                        "template_sha256": row["template_sha256"],
+                        "rendered_template_sha256": row["rendered_template_sha256"],
+                        "prompt_sender_kind": row["prompt_sender_kind"],
+                        "body_sha256": row["body_sha256"],
+                        "categories": json.loads(row["categories"]),
+                        "envelope_digest": row["envelope_digest"],
+                        "admission_revision": row["admission_revision"],
+                    }
+                return None
         except (sqlite3.Error, json.JSONDecodeError):
             # An unreadable cache row is a MISS (fresh screening may re-bill
             # under normal accounting); it can never silently certify.
@@ -7680,6 +8200,9 @@ class Store:
                         if "rendered_template_sha256" in row.keys()
                         else None
                     ),
+                    "prompt_sender_kind": (
+                        row["prompt_sender_kind"] if "prompt_sender_kind" in row.keys() else None
+                    ),
                     "verdict": row["verdict"],
                     "model": row["model"],
                     "policy_epoch": row["policy_epoch"],
@@ -7699,6 +8222,120 @@ class Store:
                 }
         except (sqlite3.Error, json.JSONDecodeError):
             return None
+
+    def record_file_withholding(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        count: int,
+        reason: str,
+    ) -> None:
+        """A write-once local diagnostic, not a grant or part of any signed receipt."""
+        from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+
+        if not 0 < count <= FILES_MAX or reason not in FILE_WITHHELD_CODES:
+            raise ValueError("invalid file withholding outcome")
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_file_withholding ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+                "file_count INTEGER NOT NULL, reason TEXT NOT NULL, "
+                "PRIMARY KEY (owner_key, generation, conversation_id, message_id))"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO conversation_file_withholding VALUES (?,?,?,?,?,?)",
+                (
+                    _owner_key(owner),
+                    owner.enrollment_generation,
+                    conversation_id,
+                    message_id,
+                    count,
+                    reason,
+                ),
+            )
+
+    def file_withholding_readonly(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        *,
+        history_count: int = 0,
+        body_sha256: str = "",
+    ) -> tuple[int, str] | None:
+        """Read only exact receiver-local metadata. Historical cause is never guessed."""
+        from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
+
+        try:
+            with self._connect_readonly() as conn:
+                if conn is None:
+                    return None
+                self._require_live(conn, owner)
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='conversation_file_withholding'"
+                    ).fetchone()
+                    is not None
+                ):
+                    row = conn.execute(
+                        "SELECT file_count, reason FROM conversation_file_withholding "
+                        "WHERE owner_key=? AND generation=? AND conversation_id=? AND message_id=?",
+                        (
+                            _owner_key(owner),
+                            owner.enrollment_generation,
+                            conversation_id,
+                            message_id,
+                        ),
+                    ).fetchone()
+                    if (
+                        row is not None
+                        and type(row["file_count"]) is int
+                        and 0 < row["file_count"] <= FILES_MAX
+                        and (not history_count or history_count == row["file_count"])
+                        and row["reason"] in FILE_WITHHELD_CODES
+                    ):
+                        return row["file_count"], row["reason"]
+                if not 0 < history_count <= FILES_MAX or not body_sha256:
+                    return None
+                # The hub already returned the exact readable body and a count but
+                # not a grant. Only a trusted, matching owner-release receipt can
+                # distinguish an old body release from other missing grants.
+                row = conn.execute(
+                    "SELECT envelope_digest FROM screening_receipts WHERE owner_key=? "
+                    "AND message_id=? "
+                    "AND creator_generation=? AND body_sha256=? AND verdict='allow' "
+                    "AND template_sha256=? AND prompt_version='owner-release-v1' "
+                    "AND model='owner-release'",
+                    (
+                        _owner_key(owner),
+                        message_id,
+                        owner.enrollment_generation,
+                        body_sha256,
+                        _owner_release_sha256(),
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                release = self._verified_release(conn, _owner_key(owner), message_id)
+                if (
+                    release is not None
+                    and release.get("verified") is True
+                    and release.get("creator_generation") == owner.enrollment_generation
+                    and release.get("conversation_id") == conversation_id
+                    and release.get("word") == "deliver"
+                    and release.get("body_sha256") == body_sha256
+                    and release.get("envelope_digest") == row["envelope_digest"]
+                ):
+                    return history_count, "legacy_release"
+                return None
+        except sqlite3.Error as failure:
+            raise StoreRefused("file_diagnostic_unavailable", "read file withholding") from failure
 
     def reattest_receipt_epoch(self, owner: OwnerSnapshot, message_id: str) -> bool:
         """Carry a RECORDED allow forward to the live epoch of an IDENTICAL policy.
@@ -8905,12 +9542,16 @@ class Store:
         model: str,
         admission_revision: str,
         envelope_digest: str,
+        rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any] | None:
         """ONE native consumption point for a cached verdict (A2/A3).
 
         In a single transaction: the live committed owner must still be the
         caller's exact generation; the receipt must match the full
-        fingerprint; the PUBLISHED policy must still equal the receipt's own
+        fingerprint (including ``rendered_template_sha256`` when supplied so
+        addressed/attachment/batch prompts cannot cross-hit, S-20iv); the
+        PUBLISHED policy must still equal the receipt's own
         template/model/revision AND the receipt's epoch and creator
         generation must still be current. Anything else returns ``None`` —
         the cache can never outlive the authority that minted it.
@@ -8950,7 +9591,8 @@ class Store:
                 rows = conn.execute(
                     "SELECT message_id, verdict, model, prompt_version, template_sha256, "
                     "body_sha256, categories, envelope_digest, admission_revision, "
-                    "policy_epoch, creator_generation, screener_preferred "
+                    "policy_epoch, creator_generation, screener_preferred, "
+                    "rendered_template_sha256, prompt_sender_kind "
                     "FROM screening_receipts "
                     "WHERE owner_key = ? AND body_sha256 = ? AND template_sha256 = ? "
                     "AND model = ? AND admission_revision = ? AND envelope_digest = ? "
@@ -8959,6 +9601,16 @@ class Store:
                 ).fetchall()
                 hit: dict[str, Any] | None = None
                 for row in rows:
+                    if not _rendered_template_matches(
+                        row["rendered_template_sha256"],
+                        expected_rendered_sha256=rendered_template_sha256,
+                    ):
+                        continue
+                    if not _prompt_sender_kind_matches(
+                        row["prompt_sender_kind"],
+                        expected_sender_kind=prompt_sender_kind,
+                    ):
+                        continue
                     # The checks themselves live in ONE pure function (S-RSA-3),
                     # shared with the read slice's proof snapshot: this call site
                     # supplies the two rules that are about BEHAVIOUR here — a stale
@@ -8997,6 +9649,7 @@ class Store:
                             decoded,
                             source_message_id=row["message_id"],
                             screener_preferred=preferred,
+                            rendered_template_sha256=row["rendered_template_sha256"],
                         )
                 return hit
         except sqlite3.Error as error:
@@ -9018,6 +9671,8 @@ class Store:
         admission_revision: str,
         envelope_digest: str,
         engine_version: str,
+        rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> tuple[str, str | None] | None:
         """The model ANSWER already cached for this screening tuple, or None.
 
@@ -9026,18 +9681,12 @@ class Store:
         than re-deriving one from a provider failure that no longer exists.
 
         Keyed exactly as ``consume_screening_receipt`` keys a verdict (body +
-        template + model + admission revision + envelope digest), so a re-screen
-        of an identical body under the same template/model/revision re-reads the
-        answer it already paid for instead of drawing a new one. The key carries
-        the template AND the revision, which is what makes a republish re-draw by
-        construction: a new template hash or revision simply does not match.
-
-        Authority is re-verified in the same linearized transaction a cached
-        verdict gets — live committed generation, the published policy row, and
-        the row's own epoch/generation/engine version — and any mismatch is a
-        MISS, never a stale answer replayed under someone else's authority. The
-        writer replaces exactly the rows this read would refuse to serve, so a
-        miss here is always a row that the next answered hold can overwrite.
+        template + rendered template + model + admission revision + envelope
+        digest), so a re-screen of an identical body under the same
+        template/model/revision re-reads the answer it already paid for instead
+        of drawing a new one. The key carries the policy template, rendered
+        template, and revision, so switching addressed versions (v6 <-> v7)
+        never replays another prompt's hold (S-20iv).
         """
 
         try:
@@ -9055,7 +9704,7 @@ class Store:
                     return None
                 row = conn.execute(
                     "SELECT hold_code, failure_class, policy_epoch, creator_generation, "
-                    "engine_version "
+                    "engine_version, rendered_template_sha256, prompt_sender_kind "
                     "FROM screening_answer_holds WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
                     "AND envelope_digest = ?",
@@ -9082,6 +9731,16 @@ class Store:
                             envelope_digest,
                         ),
                     )
+                    return None
+                if not _rendered_template_matches(
+                    row["rendered_template_sha256"],
+                    expected_rendered_sha256=rendered_template_sha256,
+                ):
+                    return None
+                if not _prompt_sender_kind_matches(
+                    row["prompt_sender_kind"],
+                    expected_sender_kind=prompt_sender_kind,
+                ):
                     return None
                 if (
                     policy["template_sha256"] != template_sha256
@@ -9121,18 +9780,21 @@ class Store:
         engine_version: str,
         expected_epoch: int,
         failure_class: str | None = None,
+        rendered_template_sha256: str = "",
+        prompt_sender_kind: str = "",
     ) -> None:
         """Cache ONE model-answer hold under the verdict cache's own key.
 
         REPLACEABLE, not write-once: a row is overwritten exactly when a read
         would refuse to serve it — a different policy epoch, a different creator
-        generation, or a different screening engine version. Write-once was the
+        generation, a different screening engine version, or a different
+        rendered template hash. Write-once was the
         first shape and it silently disabled the cache: a policy rollback, an
         epoch bump caused only by an approved-serving-model edit, or a
         re-enrollment left an UNSERVABLE row occupying the key, so every later
         pass re-drew the body and this table made no difference at all. Within
-        one (epoch, generation, engine) the first answer still wins, which is
-        what keeps the outcome from depending on draw order.
+        one (epoch, generation, engine, rendered template) the first answer
+        still wins, which is what keeps the outcome from depending on draw order.
 
         The same statement prunes every other row for this body whose epoch or
         generation is stale, so a republished policy does not leave unreadable
@@ -9171,20 +9833,27 @@ class Store:
                 conn.execute(
                     "INSERT INTO screening_answer_holds (owner_key, body_sha256, template_sha256, "
                     "model, admission_revision, envelope_digest, hold_code, prompt_version, "
-                    "failure_class, engine_version, policy_epoch, creator_generation, created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "failure_class, engine_version, rendered_template_sha256, prompt_sender_kind, "
+                    "policy_epoch, creator_generation, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT (owner_key, body_sha256, template_sha256, model, "
                     "admission_revision, envelope_digest) DO UPDATE SET "
                     "hold_code = excluded.hold_code, "
                     "prompt_version = excluded.prompt_version, "
                     "failure_class = excluded.failure_class, "
                     "engine_version = excluded.engine_version, "
+                    "rendered_template_sha256 = excluded.rendered_template_sha256, "
+                    "prompt_sender_kind = excluded.prompt_sender_kind, "
                     "policy_epoch = excluded.policy_epoch, "
                     "creator_generation = excluded.creator_generation, "
                     "created_at = excluded.created_at "
                     "WHERE screening_answer_holds.policy_epoch <> excluded.policy_epoch "
                     "OR screening_answer_holds.creator_generation <> excluded.creator_generation "
-                    "OR screening_answer_holds.engine_version <> excluded.engine_version",
+                    "OR screening_answer_holds.engine_version <> excluded.engine_version "
+                    "OR screening_answer_holds.rendered_template_sha256 <> "
+                    "excluded.rendered_template_sha256 "
+                    "OR screening_answer_holds.prompt_sender_kind <> "
+                    "excluded.prompt_sender_kind",
                     (
                         key,
                         body_sha256,
@@ -9196,6 +9865,8 @@ class Store:
                         prompt_version,
                         _closed_failure_class(failure_class),
                         engine_version,
+                        str(rendered_template_sha256 or ""),
+                        str(prompt_sender_kind or ""),
                         expected_epoch,
                         owner.enrollment_generation,
                         time.time(),
@@ -9327,6 +9998,7 @@ class Store:
         turn: str | None = None,
         failure_class: str | None = None,
         rendered_template_sha256: str | None = None,
+        prompt_sender_kind: str | None = None,
         privacy_decision_id: str | None = None,
     ) -> None:
         """Commit ONE logical outcome, fenced on every binding that matters.
@@ -9560,6 +10232,11 @@ class Store:
                     and _HEX64.fullmatch(rendered_template_sha256)
                     else None
                 )
+                fresh_sender_kind = (
+                    prompt_sender_kind
+                    if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                    else None
+                )
                 if existing is not None:
                     same = (
                         existing["verdict"] == receipt.verdict
@@ -9607,6 +10284,7 @@ class Store:
                                 "created_at": time.time(),
                                 "rendered_template_sha256": fresh_rendered,
                                 "screener_preferred": 1,
+                                "prompt_sender_kind": fresh_sender_kind,
                             },
                         )
                     elif not same and transition != "replay":
@@ -9626,8 +10304,8 @@ class Store:
                         "template_sha256, prompt_version, model, verdict, categories, "
                         "envelope_digest, admission_revision, policy_epoch, "
                         "creator_generation, created_at, rendered_template_sha256, "
-                        "screener_preferred) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "screener_preferred, prompt_sender_kind) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             key,
                             message_id,
@@ -9650,6 +10328,7 @@ class Store:
                             time.time(),
                             fresh_rendered,
                             1 if receipt.screener_preferred is True else 0,
+                            fresh_sender_kind,
                         ),
                     )
                 conn.execute(
@@ -10233,50 +10912,272 @@ class Store:
         )
         return False
 
+    def drop_stale_undecided_review_decision(
+        self,
+        owner: OwnerSnapshot,
+        message_id: str,
+        *,
+        current_epoch: int,
+        current_template_sha256: str,
+    ) -> bool:
+        """Atomically drop a stale-epoch/template undecided ``REVIEW_HOLD_CODES`` row.
+
+        Review MAJOR #2: when ``publish_screening_policy`` advances ``policy_epoch``
+        (e.g., ``v6 -> v7``), parked review holds unpark and re-screen. If the new
+        epoch holds again, the write-once ``work_scope_decisions`` row from the prior
+        epoch would otherwise stay pinned at the old epoch/hold_code — preventing
+        re-parking and hiding Deliver/Discard buttons when the hold code shifts.
+
+        Preserves the same atomic ``BEGIN IMMEDIATE`` + ``NOT EXISTS (owner_releases)``
+        invariant as :meth:`drop_undecided_review_decision`: a decided row is NEVER
+        deleted, ``owner_releases`` is never touched, and ``WRITE_ONCE_CONFLICT_HOLD``
+        keeps its own dedicated narrowing rules.
+        """
+
+        from local_operator.team_bridge.hold_release import (
+            REVIEW_HOLD_CODES,
+            WRITE_ONCE_CONFLICT_HOLD,
+        )
+
+        codes = sorted(REVIEW_HOLD_CODES - {WRITE_ONCE_CONFLICT_HOLD})
+        if not codes:
+            return False
+        key = _owner_key(owner)
+        placeholders = ",".join("?" * len(codes))
+        sql = (
+            "DELETE FROM work_scope_decisions WHERE owner_key = ? AND message_id = ? "
+            f"AND hold_code IN ({placeholders}) "
+            "AND (policy_epoch <> ? OR template_sha256 <> ?) "
+            "AND NOT EXISTS (SELECT 1 FROM owner_releases r "
+            "WHERE r.owner_key = ? AND r.message_id = ?)"
+        )
+        params: list[Any] = [
+            key,
+            message_id,
+            *codes,
+            int(current_epoch),
+            current_template_sha256,
+            key,
+            message_id,
+        ]
+        for _attempt in range(self._UNDECIDED_DROP_ATTEMPTS):
+            try:
+                with self._connect() as conn:
+                    self._init(conn)
+                    self._begin_write(conn)
+                    self._require_live(conn, owner)
+                    self._ensure_work_scope_tables(conn)
+                    return conn.execute(sql, params).rowcount > 0
+            except StoreRefused as refused:
+                if refused.code != "busy":
+                    return False
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error) and "busy" not in str(error):
+                    return False
+            except sqlite3.Error:
+                return False
+        logger.warning(
+            "bridge: stale review drop refused code=busy attempts=%d",
+            self._UNDECIDED_DROP_ATTEMPTS,
+        )
+        return False
+
     def retire_due_bare_conversation_holds(self, owner: OwnerSnapshot, *, now: float) -> list[str]:
-        """Delete every DUE bare ``bcmsg_`` hold row; return the ids deleted.
+        """Collapse duplicate bare ``bcmsg_`` hold rows and retire due unparked ones.
 
         WHY (pre-existing on 7f93aad, #3400 QA round 1). Every held
         conversation message has TWO rows: the screening core's hold under the
         bare ``bcmsg_`` id it screened, and the connector's under the encoded
-        feed ref, which is the only one that can re-drive the conversation. The
-        retry pass retires the bare row on sight, but it used to do so inside
-        its bounded slots (``RETRY_BATCH_LIMIT``): a pass took bare rows and ref
-        rows alike, so it re-drove about half as many messages as it could, and
-        a refilled backlog drained at half rate. Retiring them here, before the
-        bounded read, gives every slot to a message that can move.
+        feed ref, which is the only one that can re-drive the conversation.
+        Retiring them before the bounded read gives every slot to a message
+        that can move.
 
-        Only DUE rows (``retry_at`` NULL or past), the timing the pass already
-        applied to them, so nothing about when a duplicate disappears from a
-        status read changes beyond its no longer waiting for a free slot. A
-        bare row never re-drives anything, so deleting it admits nothing: the
-        ref row keeps the message held until a verdict. Live-owner fenced.
+        HOLD-KEY DEDUPE. Whenever a sibling composite encoded-ref row exists
+        for the same bare ``bcmsg_`` id, the bare duplicate is collapsed into
+        the composite row(s) — preserving earliest ``created_at``, highest
+        ``tier``, sticky ``no_batch = MAX(...)``, and ``parked = MAX(...)`` —
+        and deleted regardless of ``retry_at``. A bare row with no sibling
+        composite row is retired only when unparked and due (preserving parked
+        bare-only holds for list projection). Live-owner fenced.
         """
+
+        from local_operator.team_bridge.types import is_conversation_message_id
 
         with self._connect() as conn:
             self._init(conn)
             self._begin_write(conn)
             self._require_live(conn, owner)
-            # The prefix narrows the scan; the shared id grammar decides, so a
-            # pair id or an encoded ref is never touched.
+            self._ensure_hold_tier_column(conn)
+            self._ensure_hold_parked_column(conn)
+            key = _owner_key(owner)
             rows = conn.execute(
-                "SELECT message_id FROM screening_holds WHERE owner_key = ? "
-                "AND message_id LIKE 'bcmsg\\_%' ESCAPE '\\' "
-                "AND (retry_at IS NULL OR retry_at <= ?)",
-                (_owner_key(owner), float(now)),
+                "SELECT message_id, retry_at, created_at, tier, no_batch, parked "
+                "FROM screening_holds WHERE owner_key = ? "
+                "AND message_id LIKE 'bcmsg\\_%' ESCAPE '\\'",
+                (key,),
             ).fetchall()
-            from local_operator.team_bridge.types import is_conversation_message_id
-
-            retired = [
-                str(row["message_id"])
-                for row in rows
-                if is_conversation_message_id(str(row["message_id"]))
-            ]
+            retired: list[str] = []
+            for row in rows:
+                bare = str(row["message_id"])
+                if not is_conversation_message_id(bare):
+                    continue
+                siblings = [k for k in self._matching_hold_keys(conn, key, bare) if k != bare]
+                if siblings:
+                    bare_created = float(row["created_at"])
+                    bare_tier = row["tier"]
+                    bare_no_batch = 1 if row["no_batch"] else 0
+                    bare_parked = 1 if row["parked"] else 0
+                    for sibling in siblings:
+                        conn.execute(
+                            "UPDATE screening_holds SET "
+                            "created_at = MIN(created_at, ?), "
+                            "tier = CASE "
+                            "WHEN tier IS NULL THEN ? "
+                            "WHEN ? IS NULL THEN tier "
+                            "ELSE MAX(tier, ?) END, "
+                            "no_batch = MAX(COALESCE(no_batch, 0), ?), "
+                            "parked = MAX(COALESCE(parked, 0), ?) "
+                            "WHERE owner_key = ? AND message_id = ?",
+                            (
+                                bare_created,
+                                bare_tier,
+                                bare_tier,
+                                bare_tier,
+                                bare_no_batch,
+                                bare_parked,
+                                key,
+                                sibling,
+                            ),
+                        )
+                    retired.append(bare)
+                elif not row["parked"] and (
+                    row["retry_at"] is None or float(row["retry_at"]) <= float(now)
+                ):
+                    retired.append(bare)
             conn.executemany(
                 "DELETE FROM screening_holds WHERE owner_key = ? AND message_id = ?",
-                [(_owner_key(owner), message_id) for message_id in retired],
+                [(key, message_id) for message_id in retired],
             )
             return retired
+
+    def park_hold(self, owner: OwnerSnapshot, message_id: str) -> bool:
+        """Mark ONE exact hold row parked so :meth:`due_screening_holds` skips it."""
+
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_hold_parked_column(conn)
+            cur = conn.execute(
+                "UPDATE screening_holds SET parked = 1 WHERE owner_key = ? AND message_id = ?",
+                (_owner_key(owner), _contentless_delivery_key(message_id)),
+            )
+            return bool(cur.rowcount)
+
+    def park_holds_for_message(self, owner: OwnerSnapshot, bare_message_id: str) -> int:
+        """Park every bare and composite hold row naming ``bare_message_id``."""
+
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            return self._park_holds_for_message_in_tx(conn, _owner_key(owner), bare_message_id)
+
+    def parked_screening_holds(self, owner: OwnerSnapshot) -> list[dict[str, Any]]:
+        """Every currently parked hold row for the LIVE owner (read-only)."""
+
+        try:
+            with self._connect_readonly() as conn:
+                if conn is None:
+                    return []
+                if self._live_generation(conn, owner) != owner.enrollment_generation:
+                    return []
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(screening_holds)")}
+                if "parked" not in columns:
+                    return []
+                rows = conn.execute(
+                    "SELECT message_id, hold_code, retry_at, created_at FROM screening_holds "
+                    "WHERE owner_key = ? AND COALESCE(parked, 0) = 1 "
+                    "ORDER BY created_at, message_id",
+                    (_owner_key(owner),),
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except sqlite3.Error:
+            return []
+
+    def make_message_hold_due(
+        self,
+        owner: OwnerSnapshot,
+        message_id: str,
+        *,
+        conversation_id: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Unpark and bring due ONLY the bare & composite hold rows for ``message_id``.
+
+        Called when the owner decides ONE hold (Deliver/Discard) or when one
+        parked review hold must wake, instead of waking every other hold sharing
+        the same ``hold_code``. Live-owner fenced.
+        """
+
+        from local_operator.team_bridge.types import (
+            CONVERSATION_FEED_KIND,
+            CONVERSATION_FEED_TYPE,
+            parse_conversation_ref_value,
+        )
+
+        when = time.time() if now is None else float(now)
+        prefix = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_hold_parked_column(conn)
+            key = _owner_key(owner)
+            keys = self._matching_hold_keys(conn, key, message_id)
+            updated = 0
+            for stored in keys:
+                if conversation_id and stored.startswith(prefix):
+                    ref = parse_conversation_ref_value(stored[len(prefix) :])
+                    if ref is not None and ref.conversation_id != conversation_id:
+                        continue
+                cur = conn.execute(
+                    "UPDATE screening_holds SET parked = 0, retry_at = ? "
+                    "WHERE owner_key = ? AND message_id = ?",
+                    (when, key, stored),
+                )
+                updated += int(cur.rowcount or 0)
+            return updated
+
+    def delete_holds_for_message(self, owner: OwnerSnapshot, message_id: str) -> int:
+        """Terminal clear: delete hold rows for ``message_id`` (bare + composite).
+
+        For a pre-upgrade ``legacy_alias`` row, deletes only that exact alias
+        key and any bare ``bcmsg_`` duplicate so canonical or sibling legacy
+        alias rows are preserved.
+        """
+
+        exact = _contentless_delivery_key(message_id)
+        bare = screening_hold_message_id(exact)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            key = _owner_key(owner)
+            if "/legacy_alias=" in exact:
+                keys = list(dict.fromkeys([exact, bare]))
+            else:
+                keys = self._matching_hold_keys(conn, key, exact)
+            deleted = 0
+            for stored in keys:
+                cur = conn.execute(
+                    "DELETE FROM screening_holds WHERE owner_key = ? AND message_id = ?",
+                    (key, stored),
+                )
+                deleted += int(cur.rowcount or 0)
+            for counted in {message_id, exact, bare, *keys}:
+                self._clear_unusable_passes(conn, key, counted)
+            return deleted
 
     def due_screening_holds(
         self,
@@ -10293,10 +11194,11 @@ class Store:
         retry with backoff" — needs a consumer; this is the timing read for
         the smallest one. Local metadata only (never a server poll): a NULL
         ``retry_at`` (a hold written before any schedule existed) counts as
-        due so it cannot be stranded. Read under the live-owner fence; a
-        fenced or missing owner reads empty. The retry pass retires the bare
-        ``bcmsg_`` duplicates first (:meth:`retire_due_bare_conversation_holds`),
-        so the bounded read is spent on rows that can move.
+        due so it cannot be stranded. Parked rows (``parked = 1``) are excluded
+        until explicitly unparked. Read under the live-owner fence; a fenced or
+        missing owner reads empty. The retry pass retires the bare ``bcmsg_``
+        duplicates first (:meth:`retire_due_bare_conversation_holds`), so the
+        bounded read is spent on rows that can move.
 
         ``only_codes``/``skip_codes`` partition the schedule IN SQL, before the
         bound: the connector runs one pass for fresh work first and one for
@@ -10326,6 +11228,7 @@ class Store:
                 # or duplicate row.
                 tier = "COALESCE(tier, -1) DESC, " if "tier" in columns else ""
                 no_batch = "COALESCE(no_batch, 0)" if "no_batch" in columns else "0"
+                parked_clause = "AND COALESCE(parked, 0) = 0 " if "parked" in columns else ""
                 # A partition is applied HERE, not by the caller: the bound sits
                 # on the result, so filtering afterwards would spend the pass on
                 # rows the caller did not ask for.
@@ -10345,6 +11248,7 @@ class Store:
                     f"SELECT message_id, hold_code, retry_at, created_at, {no_batch} AS no_batch "
                     "FROM screening_holds "
                     "WHERE owner_key = ? AND (retry_at IS NULL OR retry_at <= ?) "
+                    f"{parked_clause}"
                     # A quarantined feed ref has no message the retry could
                     # re-drive (its key is a digest, by design): it waits for
                     # the owner, never for the backoff.
@@ -11037,6 +11941,18 @@ class Store:
     #
     # ``owner_releases``: the signed, write-once Deliver/Discard record.
 
+    # Only new signed conversation allows get a row. A missing row on a
+    # legacy receipt is UNKNOWN, not evidence that no POST was attempted.
+    _OWNER_RELEASE_ADMISSIONS_DDL = (
+        "CREATE TABLE IF NOT EXISTS owner_release_admissions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+        "credential_id INTEGER NOT NULL, conversation_id TEXT NOT NULL, "
+        "body_hash TEXT NOT NULL, envelope_digest TEXT NOT NULL, "
+        "phase TEXT NOT NULL DEFAULT 'new' CHECK (phase IN "
+        "('new','staged','fallback','accepted','refused')), files_hash TEXT, template_sha256 TEXT, "
+        "file_count INTEGER, file_reason TEXT, PRIMARY KEY (owner_key, message_id, generation))"
+    )
+
     _WORK_SCOPE_DDL = (
         "CREATE TABLE IF NOT EXISTS work_scope_decisions ("
         "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
@@ -11060,6 +11976,12 @@ class Store:
         "key_id TEXT NOT NULL, signature TEXT NOT NULL, surface TEXT NOT NULL, "
         "creator_generation INTEGER NOT NULL, outcome TEXT NOT NULL, outcome_at REAL, "
         "PRIMARY KEY (owner_key, message_id))",
+        # One proof for the entire frozen selection. Per-item rows contain only
+        # a tagged reference; a v1 verifier cannot mistake it for a signature.
+        "CREATE TABLE IF NOT EXISTS owner_release_batches ("
+        "owner_key TEXT NOT NULL, creator_generation INTEGER NOT NULL, batch_id TEXT NOT NULL, "
+        "batch_manifest TEXT NOT NULL, batch_signature TEXT NOT NULL, "
+        "PRIMARY KEY (owner_key, creator_generation, batch_id))",
         # The audit receipt of a LOCAL-ONLY terminal Discard
         # (:meth:`record_owner_release_local_terminal`), the ``credential_heals``
         # shape: one row per settled message saying which signed record was
@@ -11067,6 +11989,31 @@ class Store:
         # made it eligible, and when. Ids, closed words and times only. Kept
         # beside ``owner_releases`` rather than as columns on it so the signed
         # row, its payload and ``release_matches_decision`` stay byte-identical.
+        # HUMAN MESSAGE EDIT (client design §5.2). Each revision is its own
+        # subject (the hub mints a ``bcmsg_`` revision id), so every receipt,
+        # hold and release table above works per revision unchanged. These two
+        # rows are the only edit-specific state, additive like the rest:
+        #
+        # ``edit_revisions``: which original a revision subject edits, written
+        # when the connector first handles that revision. It is the ONLY way to
+        # find an earlier revision of a message later (a rejected revision
+        # leaves no hold row naming its original), so rev 3 can see that rev 2
+        # was refused and keep the review the probe loop needs.
+        #
+        # ``edit_supersessions``: write-once — this subject's pending review (or
+        # its local reject) was replaced by revision ``superseded_by``. The
+        # subject's receipt, decision and release rows are NEVER modified; they
+        # stay valid evidence for their own ``body_sha256``.
+        "CREATE TABLE IF NOT EXISTS edit_revisions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, edit_of TEXT NOT NULL, "
+        "revision INTEGER NOT NULL, conversation_id TEXT NOT NULL, "
+        "creator_generation INTEGER NOT NULL, at REAL NOT NULL, "
+        "PRIMARY KEY (owner_key, message_id))",
+        "CREATE TABLE IF NOT EXISTS edit_supersessions ("
+        "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, superseded_by TEXT NOT NULL, "
+        "revision INTEGER NOT NULL, prior_hold_code TEXT NOT NULL, "
+        "creator_generation INTEGER NOT NULL, at REAL NOT NULL, "
+        "PRIMARY KEY (owner_key, message_id))",
         "CREATE TABLE IF NOT EXISTS owner_release_local_terminals ("
         "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
         "conversation_id TEXT NOT NULL, creator_generation INTEGER NOT NULL, "
@@ -11092,6 +12039,15 @@ class Store:
         # never logged, never put in a prompt, never published to the hub, and
         # it is NOT part of the signed release payload (``hold_release``).
         ("work_scope_decisions", "screener_reason", "TEXT"),
+        # The hub-stated sender CLASS (``human`` | ``agent``) the envelope carried
+        # when the decision was written; NULL on a legacy row and on an unknown
+        # kind. It decides ONE thing: whether a review hold on a person's message
+        # raises an owner notice (``hold_release.person_notice_class``). It is
+        # deliberately NOT in ``hold_release._BOUND_FIELDS`` or
+        # ``batch_decision_token``, so signed releases and batch manifests stay
+        # byte-identical. Written at insert (and by the one-shot backfill, which
+        # touches only never-notified rows); never updated afterwards.
+        ("work_scope_decisions", "sender_kind", "TEXT"),
         ("owner_releases", "screener_verdict", "TEXT NOT NULL DEFAULT ''"),
         ("owner_releases", "screener_hop", "INTEGER NOT NULL DEFAULT -1"),
         ("owner_releases", "screener_preferred", "INTEGER NOT NULL DEFAULT 0"),
@@ -11127,8 +12083,12 @@ class Store:
         screener_preferred: bool = False,
         hold_code: str = "",
         screener_reason: str | None = None,
+        sender_kind: str = "",
     ) -> dict[str, Any]:
         """Write the decision row ONCE; a re-drive keeps the first (eligibility is fixed).
+
+        ``sender_kind`` is the envelope's hub-stated class (``human`` | ``agent``);
+        anything else is stored NULL. See the ``sender_kind`` column note.
 
         ``screener_reason`` is the model's private reason, stored capped at
         :data:`SCREENER_REASON_MAX` characters for the owner's audit only (see
@@ -11193,8 +12153,9 @@ class Store:
                 "envelope_digest, hold_code, screener_provider, screener_model, "
                 "template_sha256, prompt_version, categories, policy_epoch, "
                 "creator_generation, sender_digest, eligible, ineligible_reason, created_at, "
-                "screener_verdict, screener_hop, screener_preferred, screener_reason) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "screener_verdict, screener_hop, screener_preferred, screener_reason, "
+                "sender_kind) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     message_id,
@@ -11217,6 +12178,7 @@ class Store:
                     int(screener_hop),
                     1 if screener_preferred else 0,
                     capped_screener_reason(screener_reason),
+                    sender_kind if sender_kind in ("human", "agent") else None,
                 ),
             )
             row = conn.execute(
@@ -11225,16 +12187,22 @@ class Store:
             ).fetchone()
             return dict(row)
 
-    def _work_scope_rows(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    def _work_scope_rows(
+        self, sql: str, params: tuple[Any, ...], *, release_proof: bool = False
+    ) -> list[dict[str, Any]]:
         """Read-only over an EXISTING store; an absent table reads empty."""
 
         with self._connect_readonly() as conn:
             if conn is None:
                 return []
             try:
-                return [dict(row) for row in conn.execute(sql, params).fetchall()]
+                rows = [dict(row) for row in conn.execute(sql, params).fetchall()]
             except sqlite3.OperationalError:
                 return []
+            if release_proof:
+                for row in rows:
+                    self._attach_release_proof(conn, row)
+            return rows
 
     def work_scope_decision(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
         rows = self._work_scope_rows(
@@ -11245,15 +12213,41 @@ class Store:
         return rows[0] if rows else None
 
     def work_scope_decision_for_content(
-        self, owner: OwnerSnapshot, *, body_sha256: str, envelope_digest: str
+        self,
+        owner: OwnerSnapshot,
+        *,
+        body_sha256: str,
+        envelope_digest: str,
+        hold_code: str | None = None,
+        policy_epoch: int | None = None,
+        template_sha256: str | None = None,
     ) -> dict[str, Any] | None:
-        """The OLDEST decision for this exact body + envelope under the live generation.
+        """The source decision for this exact body + envelope under the live generation.
 
-        The source an identical re-send copies its own row from (code review
-        #3443 M2): the oldest, so a chain of copies always describes the screener
-        that actually answered, never another copy.
+        Prefers the oldest row matching the current ``(hold_code, policy_epoch,
+        template_sha256)`` when supplied (so an epoch-2 answer-cache hit copies
+        the epoch-2 decision rather than a stale epoch-1 row, review MAJOR #2),
+        falling back to the oldest matching row under the live generation.
         """
 
+        if hold_code is not None and policy_epoch is not None and template_sha256 is not None:
+            current = self._work_scope_rows(
+                "SELECT * FROM work_scope_decisions WHERE owner_key = ? "
+                "AND creator_generation = ? AND body_sha256 = ? AND envelope_digest = ? "
+                "AND hold_code = ? AND policy_epoch = ? AND template_sha256 = ? "
+                "ORDER BY created_at LIMIT 1",
+                (
+                    _owner_key(owner),
+                    owner.enrollment_generation,
+                    body_sha256,
+                    envelope_digest,
+                    hold_code,
+                    int(policy_epoch),
+                    template_sha256,
+                ),
+            )
+            if current:
+                return current[0]
         rows = self._work_scope_rows(
             "SELECT * FROM work_scope_decisions WHERE owner_key = ? AND creator_generation = ? "
             "AND body_sha256 = ? AND envelope_digest = ? ORDER BY created_at LIMIT 1",
@@ -11268,23 +12262,36 @@ class Store:
             (_owner_key(owner), owner.enrollment_generation),
         )
 
-    def _mark_work_scope(self, owner: OwnerSnapshot, message_id: str, column: str, now: float):
+    def _mark_work_scope(
+        self, owner: OwnerSnapshot, message_id: str, assignments: str, stamps: tuple[float, ...]
+    ) -> None:
         with self._connect() as conn:
             self._init(conn)
             self._begin_write(conn)
             self._require_live(conn, owner)
             self._ensure_work_scope_tables(conn)
             conn.execute(
-                f"UPDATE work_scope_decisions SET {column} = ? WHERE owner_key = ? "
+                f"UPDATE work_scope_decisions SET {assignments} WHERE owner_key = ? "
                 "AND message_id = ?",
-                (float(now), _owner_key(owner), message_id),
+                (*stamps, _owner_key(owner), message_id),
             )
 
-    def mark_work_scope_notified(self, owner: OwnerSnapshot, message_id: str, *, now: float):
-        self._mark_work_scope(owner, message_id, "notified_at", now)
+    def mark_work_scope_notified(
+        self, owner: OwnerSnapshot, message_id: str, *, now: float, standing: bool = True
+    ) -> None:
+        # A past notice suppresses the long-hold alert, but if it is gone or
+        # dismissed it cannot use a standing slot. Commit both stamps together
+        # without changing the hold or reopening an already cleared notice.
+        stamp = float(now)
+        assignments = "notified_at = COALESCE(notified_at, ?)"
+        stamps = (stamp,)
+        if not standing:
+            assignments += ", cleared_at = COALESCE(cleared_at, ?)"
+            stamps = (stamp, stamp)
+        self._mark_work_scope(owner, message_id, assignments, stamps)
 
-    def mark_work_scope_cleared(self, owner: OwnerSnapshot, message_id: str, *, now: float):
-        self._mark_work_scope(owner, message_id, "cleared_at", now)
+    def mark_work_scope_cleared(self, owner: OwnerSnapshot, message_id: str, *, now: float) -> None:
+        self._mark_work_scope(owner, message_id, "cleared_at = ?", (float(now),))
 
     def standing_work_scope_notices(self, owner: OwnerSnapshot) -> int:
         rows = self._work_scope_rows(
@@ -11295,19 +12302,99 @@ class Store:
         return int(rows[0]["n"]) if rows else 0
 
     def unnotified_work_scope_holds(self, owner: OwnerSnapshot) -> int:
-        from local_operator.team_bridge.hold_release import WORK_SCOPE_HOLD
+        from local_operator.team_bridge.hold_release import (
+            PERSON_NOTICE_HOLD_CODES,
+            WORK_SCOPE_HOLD,
+        )
 
+        # Only a work-scope hold or a PERSON-CLASS review hold can be waiting for
+        # a per-message notice. Any other review hold is badge-only and never
+        # notified (operator report 2026-11-10), so counting it would inflate
+        # the overflow's "N more" forever.
+        person_codes = sorted(PERSON_NOTICE_HOLD_CODES)
         rows = self._work_scope_rows(
             "SELECT COUNT(*) AS n FROM work_scope_decisions WHERE owner_key = ? "
             "AND eligible = 1 AND notified_at IS NULL AND cleared_at IS NULL "
-            # Only work-scope holds can be waiting for a per-message notice: a
-            # review hold is badge-only and never notified (operator report
-            # 2026-11-10), so counting it would inflate the overflow's "N more"
-            # forever.
-            "AND hold_code = ?",
-            (_owner_key(owner), WORK_SCOPE_HOLD),
+            "AND (hold_code = ? OR (sender_kind = 'human' AND hold_code IN ({})))".format(
+                ",".join("?" * len(person_codes))
+            ),
+            (_owner_key(owner), WORK_SCOPE_HOLD, *person_codes),
         )
+        if not rows:
+            # No ``sender_kind`` column yet (a store that has not written since
+            # the upgrade): the work-scope count alone, as before.
+            rows = self._work_scope_rows(
+                "SELECT COUNT(*) AS n FROM work_scope_decisions WHERE owner_key = ? "
+                "AND eligible = 1 AND notified_at IS NULL AND cleared_at IS NULL "
+                "AND hold_code = ?",
+                (_owner_key(owner), WORK_SCOPE_HOLD),
+            )
         return int(rows[0]["n"]) if rows else 0
+
+    def backfill_review_sender_kind(self, owner: OwnerSnapshot) -> int:
+        """Stamp ``sender_kind = 'human'`` on pre-upgrade review decisions with evidence.
+
+        A review decision written before the column existed reads NULL, so the
+        owner notice and the 60-minute alert would treat a person's existing
+        hold as an unknown sender for ever. The only persisted copy of the class
+        is the budget ledger's ``screening_attempts.sender_kind``, written when
+        the message was screened. For each never-notified, uncleared, NULL-kind
+        person-class candidate the NEWEST attempt row for its (bare) message id
+        decides: ``human`` stamps it, anything else (or no row) leaves NULL.
+
+        It touches ONLY ``notified_at IS NULL`` rows, which is what keeps
+        ``hold_release.retire_review_notices``' invariant true (a review row with
+        a recorded notice and ``human`` is always a new-class notice). The
+        backfill itself raises no per-message notice: backfilling notices for
+        old holds would recreate the 2026-11-10 burst, so these holds enter the
+        keyed 60-minute alert. A later retry/re-screen pass may still raise one
+        for a stamped hold, under the shared ``STANDING_NOTICE_CAP``. Best effort
+        and idempotent; returns the rows stamped.
+        """
+
+        from local_operator.team_bridge.hold_release import PERSON_NOTICE_HOLD_CODES
+
+        candidates = [
+            str(row["message_id"])
+            for row in self.work_scope_decisions(owner)
+            if row["hold_code"] in PERSON_NOTICE_HOLD_CODES
+            and not row.get("sender_kind")
+            and row.get("notified_at") is None
+            and row.get("cleared_at") is None
+        ]
+        if not candidates:
+            return 0
+        human: list[str] = []
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                for message_id in candidates:
+                    newest = conn.execute(
+                        "SELECT sender_kind FROM screening_attempts WHERE owner_key = ? "
+                        "AND message_id = ? ORDER BY at DESC LIMIT 1",
+                        (_owner_key(owner), message_id),
+                    ).fetchone()
+                    if newest is not None and newest["sender_kind"] == "human":
+                        human.append(message_id)
+            except sqlite3.OperationalError:
+                return 0  # an attempts ledger without the column: no evidence
+        if not human:
+            return 0
+        stamped = 0
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_work_scope_tables(conn)
+            for message_id in human:
+                stamped += conn.execute(
+                    "UPDATE work_scope_decisions SET sender_kind = 'human' "
+                    "WHERE owner_key = ? AND message_id = ? AND creator_generation = ? "
+                    "AND sender_kind IS NULL AND notified_at IS NULL AND cleared_at IS NULL",
+                    (_owner_key(owner), message_id, owner.enrollment_generation),
+                ).rowcount
+        return stamped
 
     def screening_hold_rows(self, owner: OwnerSnapshot) -> list[dict[str, Any]]:
         """Every hold row for the LIVE owner, read-only (the B4b holds list).
@@ -11330,6 +12417,47 @@ class Store:
                 ).fetchall()
             ]
 
+    @staticmethod
+    def _read_release_batch(
+        conn: sqlite3.Connection, key: str, generation: int, batch_id: str
+    ) -> dict[str, Any] | None:
+        try:
+            proof = conn.execute(
+                "SELECT batch_manifest, batch_signature FROM owner_release_batches "
+                "WHERE owner_key = ? AND creator_generation = ? AND batch_id = ?",
+                (key, generation, batch_id),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None  # older stores have no table; marked rows still fail verification
+        return dict(proof) if proof is not None else None
+
+    @classmethod
+    def _attach_release_proof(cls, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+        from local_operator.team_bridge import hold_release as hr
+
+        if hr.is_batch_release(row):
+            row.update(
+                cls._read_release_batch(
+                    conn,
+                    row["owner_key"],
+                    row["creator_generation"],
+                    row["signature"][len(hr.BATCH_REF_PREFIX) :],
+                )
+                or {}
+            )
+
+    def _release_counts_as_settled(
+        self, conn: sqlite3.Connection, row: dict[str, Any], generation: int
+    ) -> bool:
+        from local_operator.team_bridge import hold_release as hr
+
+        if not hr.is_batch_release(row):
+            return True  # preserve v1 projection; batch claims must prove exact membership
+        self._attach_release_proof(conn, row)
+        return row["creator_generation"] == generation and hr.verify_row(
+            row, hr.anchor_spki(self.config_dir)[0]
+        )
+
     def _verified_release(
         self, conn: sqlite3.Connection, key: str, message_id: str
     ) -> dict[str, Any] | None:
@@ -11347,6 +12475,7 @@ class Store:
         if row is None:
             return None
         release = dict(row)
+        self._attach_release_proof(conn, release)
         spki, _key_id = hr.anchor_spki(self.config_dir)
         release["verified"] = hr.verify_row(release, spki)
         return release
@@ -11358,12 +12487,215 @@ class Store:
             "SELECT * FROM owner_releases WHERE owner_key = ? AND message_id = ? "
             "AND creator_generation = ?",
             (_owner_key(owner), message_id, owner.enrollment_generation),
+            release_proof=True,
         )
         if not rows:
             return None
         row = rows[0]
         row["owner_key"] = _owner_key(owner)
         return row
+
+    # -- human message edit (client design §5.2; tables in ``_WORK_SCOPE_DDL``) --
+
+    def supersede_for_edit(
+        self,
+        owner: OwnerSnapshot,
+        original_id: str,
+        revision_id: str,
+        revision: int,
+        *,
+        conversation_id: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Bind revision ``revision_id`` to ``original_id`` and supersede pending reviews.
+
+        ONE write transaction. Starting from the original and every EARLIER
+        revision this owner knows, a subject that sits in a review-class hold
+        (``work_scope_hold`` or ``hold_release.REVIEW_HOLD_CODES``) or carries a
+        local ``reject`` receipt gets a write-once ``edit_supersessions`` row; its
+        hold rows (bare and composite) go, and any signed release still unconsumed
+        for it reads ``refused:hold_superseded``. Its receipt, decision and
+        release rows are never modified. A transient hold (screening could not
+        run, delivery pending) is left alone: no person was deciding (the
+        connector retires that original unscreened once this binding exists). A
+        review the person already settled (a terminal ``owner_releases``
+        outcome, e.g. a parked local Discard) keeps its rows and outcome and
+        writes no supersession, but still forces the revision's review.
+
+        Returns ``{"stale", "force_review", "superseded"}``. ``force_review`` is
+        True when any subject in the chain is (or already was) superseded, so a
+        re-drive of the revision keeps its forced review. ``stale`` is True for a
+        revision a NEWER revision (or a supersession) already replaced: it must
+        never be screened or delivered. The caller clears each superseded
+        subject's owner notice after this commits (a different store).
+        """
+
+        from local_operator.team_bridge import hold_release as hr
+
+        stamp = time.time() if now is None else float(now)
+        key = _owner_key(owner)
+        generation = int(owner.enrollment_generation)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_work_scope_tables(conn)
+            bound = conn.execute(
+                "SELECT edit_of, revision FROM edit_revisions WHERE owner_key = ? "
+                "AND message_id = ?",
+                (key, revision_id),
+            ).fetchone()
+            if bound is None:
+                conn.execute(
+                    "INSERT INTO edit_revisions (owner_key, message_id, edit_of, revision, "
+                    "conversation_id, creator_generation, at) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        key,
+                        revision_id,
+                        original_id,
+                        int(revision),
+                        conversation_id,
+                        generation,
+                        stamp,
+                    ),
+                )
+            elif str(bound["edit_of"]) != original_id or int(bound["revision"]) != int(revision):
+                # A revision id is never reused (hub §5): one naming another
+                # original or number is damage, never a rebinding.
+                raise StoreRefused("edit_binding_mismatch", "revision bound to another original")
+            replaced = (
+                conn.execute(
+                    "SELECT 1 FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                    "AND revision > ? AND creator_generation = ? LIMIT 1",
+                    (key, original_id, int(revision), generation),
+                ).fetchone()
+                or conn.execute(
+                    "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+                    "AND creator_generation = ?",
+                    (key, revision_id, generation),
+                ).fetchone()
+            )
+            if replaced is not None:
+                return {"stale": True, "force_review": False, "superseded": ()}
+            subjects = [original_id] + [
+                str(row["message_id"])
+                for row in conn.execute(
+                    "SELECT message_id FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                    "AND revision < ? AND creator_generation = ? ORDER BY revision",
+                    (key, original_id, int(revision), generation),
+                ).fetchall()
+            ]
+            force_review = False
+            superseded: list[str] = []
+            for subject in subjects:
+                if conn.execute(
+                    "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+                    "AND creator_generation = ?",
+                    (key, subject, generation),
+                ).fetchone():
+                    force_review = True
+                    continue
+                hold_keys = self._matching_hold_keys(conn, key, subject)
+                prior_code: str | None = None
+                for stored in hold_keys:
+                    held = conn.execute(
+                        "SELECT hold_code FROM screening_holds WHERE owner_key = ? "
+                        "AND message_id = ?",
+                        (key, stored),
+                    ).fetchone()
+                    code = str(held["hold_code"]) if held is not None else ""
+                    if code == hr.WORK_SCOPE_HOLD or code in hr.REVIEW_HOLD_CODES:
+                        prior_code = code
+                        break
+                if prior_code is not None:
+                    decided = conn.execute(
+                        "SELECT 1 FROM owner_releases WHERE owner_key = ? AND message_id = ? "
+                        "AND creator_generation = ? AND outcome != 'pending' "
+                        "AND outcome NOT LIKE 'refused:%' LIMIT 1",
+                        (key, subject, generation),
+                    ).fetchone()
+                    if decided is not None:
+                        # The person already settled this review (a local Discard
+                        # parks its hold rows and keeps them for the list and
+                        # history views). Nothing is pending to supersede, so its
+                        # rows and outcome stand; the edit still follows a message
+                        # a person reviewed, so it keeps its forced review.
+                        force_review = True
+                        continue
+                if prior_code is None:
+                    receipt = conn.execute(
+                        "SELECT verdict FROM screening_receipts WHERE owner_key = ? "
+                        "AND message_id = ? AND creator_generation = ?",
+                        (key, subject, generation),
+                    ).fetchone()
+                    if receipt is not None and receipt["verdict"] == "reject":
+                        prior_code = "rejected"
+                if prior_code is None:
+                    continue
+                conn.execute(
+                    "INSERT INTO edit_supersessions (owner_key, message_id, superseded_by, "
+                    "revision, prior_hold_code, creator_generation, at) VALUES (?,?,?,?,?,?,?)",
+                    (key, subject, revision_id, int(revision), prior_code, generation, stamp),
+                )
+                for stored in hold_keys:
+                    conn.execute(
+                        "DELETE FROM screening_holds WHERE owner_key = ? AND message_id = ?",
+                        (key, stored),
+                    )
+                for counted in {subject, *hold_keys}:
+                    self._clear_unusable_passes(conn, key, counted)
+                # The same "unconsumed" rule as ``set_owner_release_outcome``: a
+                # terminal outcome (and the local terminal Discard) stands.
+                conn.execute(
+                    "UPDATE owner_releases SET outcome = ?, outcome_at = ? WHERE owner_key = ? "
+                    "AND message_id = ? AND (outcome = 'pending' OR outcome LIKE 'refused:%')",
+                    (f"refused:{hr.HOLD_SUPERSEDED}", stamp, key, subject),
+                )
+                superseded.append(subject)
+                force_review = True
+            return {"stale": False, "force_review": force_review, "superseded": tuple(superseded)}
+
+    def edit_supersession(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
+        """The write-once supersession of ``message_id`` under the live generation."""
+
+        rows = self._work_scope_rows(
+            "SELECT * FROM edit_supersessions WHERE owner_key = ? AND message_id = ? "
+            "AND creator_generation = ?",
+            (_owner_key(owner), message_id, owner.enrollment_generation),
+        )
+        return rows[0] if rows else None
+
+    def edit_supersessions(self, owner: OwnerSnapshot) -> dict[str, dict[str, Any]]:
+        """Every superseded subject under the live generation, by message id."""
+
+        return {
+            str(row["message_id"]): row
+            for row in self._work_scope_rows(
+                "SELECT * FROM edit_supersessions WHERE owner_key = ? AND creator_generation = ?",
+                (_owner_key(owner), owner.enrollment_generation),
+            )
+        }
+
+    def has_edit_revision_of(self, owner: OwnerSnapshot, original_id: str) -> bool:
+        """True when any revision of ``original_id`` is on record under the live generation."""
+
+        return bool(
+            self._work_scope_rows(
+                "SELECT 1 FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                "AND creator_generation = ? LIMIT 1",
+                (_owner_key(owner), original_id, owner.enrollment_generation),
+            )
+        )
+
+    def edit_revision(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
+        """``{edit_of, revision, …}`` when ``message_id`` is a known revision subject."""
+
+        rows = self._work_scope_rows(
+            "SELECT * FROM edit_revisions WHERE owner_key = ? AND message_id = ? "
+            "AND creator_generation = ?",
+            (_owner_key(owner), message_id, owner.enrollment_generation),
+        )
+        return rows[0] if rows else None
 
     def owner_release_history(
         self, owner: OwnerSnapshot, *, limit: int, live_decision_ids: tuple[str, ...]
@@ -11396,6 +12728,7 @@ class Store:
                 owner.endpoint_id,
                 limit,
             ),
+            release_proof=True,
         )
 
     def record_owner_release(self, owner: OwnerSnapshot, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -11461,6 +12794,7 @@ class Store:
         both spellings of the hold key (bare id and composite feed ref).
         """
 
+        Store._ensure_hold_parked_column(conn)
         rows = conn.execute(
             "SELECT message_id FROM screening_holds WHERE owner_key = ? AND hold_code = ?",
             (key, "write_once_conflict"),
@@ -11474,7 +12808,7 @@ class Store:
                 bare = stored
             if message_id in (stored, bare):
                 conn.execute(
-                    "UPDATE screening_holds SET retry_at = ? WHERE owner_key = ? "
+                    "UPDATE screening_holds SET retry_at = ?, parked = 0 WHERE owner_key = ? "
                     "AND message_id = ? AND hold_code = ?",
                     (now, key, stored, "write_once_conflict"),
                 )
@@ -11544,6 +12878,10 @@ class Store:
             # #4570 security S-1: checked last so a duplicate audit row keeps
             # its own typed refusal; raising here still rolls back both rows.
             self._require_release_matches_decision(conn, owner, row)
+            # Park matching bare & composite hold rows atomically so the
+            # connector stops re-driving a locally terminal discard while
+            # keeping the hold & release rows intact for list/history views.
+            self._park_holds_for_message_in_tx(conn, _owner_key(owner), str(row["message_id"]))
             return written
 
     def _insert_local_terminal_audit(
@@ -11786,6 +13124,67 @@ class Store:
         except (sqlite3.Error, StoreRefused):
             return False
 
+    def owner_release_admission(
+        self,
+        owner: OwnerSnapshot,
+        conversation_id: str,
+        message_id: str,
+        body_hash: str,
+        *,
+        before: SignedAdmissionIntent | None = None,
+        after: SignedAdmissionIntent | None = None,
+    ) -> SignedAdmissionIntent | None:
+        """Read or compare-and-set the content-free signed-Deliver POST journal."""
+        with self._connect() as conn:
+            self._init(conn)
+            if after is not None:
+                self._begin_write(conn)
+            self._require_live(conn, owner)
+            key = (_owner_key(owner), message_id, owner.enrollment_generation)
+            # File authority comes from the detached screen under the same policy
+            # epoch as the body commit. Do not replay a positive file grant after
+            # that epoch moves; exact accepted bodies never need this journal.
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='owner_release_admissions' AND type='table'"
+            ).fetchone()
+            row = (
+                conn.execute(
+                    "SELECT a.phase, a.files_hash, a.template_sha256, a.file_count, a.file_reason "
+                    "FROM owner_release_admissions a "
+                    "JOIN screening_receipts r USING (owner_key, message_id) "
+                    "LEFT JOIN screening_policy p ON p.owner_key=a.owner_key "
+                    "WHERE a.owner_key=? AND a.message_id=? AND a.generation=? "
+                    "AND a.credential_id=? AND a.conversation_id=? AND a.body_hash=? "
+                    "AND a.envelope_digest=r.envelope_digest "
+                    "AND a.generation=r.creator_generation AND a.body_hash=r.body_sha256 "
+                    "AND r.verdict='allow' AND r.template_sha256=? "
+                    "AND (a.files_hash IS NULL OR r.policy_epoch=p.epoch)",
+                    (
+                        *key,
+                        owner.credential_id,
+                        conversation_id,
+                        body_hash,
+                        _owner_release_sha256(),
+                    ),
+                ).fetchone()
+                if exists is not None
+                else None
+            )
+            actual = SignedAdmissionIntent(*row) if row is not None else None
+            if actual is not None and not valid_signed_admission_intent(actual):
+                actual = None  # malformed is unknown, never a never-dispatched marker
+            if after is None:
+                return actual
+            if actual is None or actual != before or not valid_signed_admission_intent(after):
+                raise StoreRefused("admission_unverified", "signed admission intent changed")
+            conn.execute(
+                "UPDATE owner_release_admissions SET phase=?, files_hash=?, template_sha256=?, "
+                "file_count=?, file_reason=? "
+                "WHERE owner_key=? AND message_id=? AND generation=?",
+                (*after, *key),
+            )
+            return after
+
     def commit_owner_release(
         self,
         owner: OwnerSnapshot,
@@ -11865,6 +13264,7 @@ class Store:
                             # no prompt was rendered and no model answered.
                             "rendered_template_sha256": None,
                             "screener_preferred": None,
+                            "prompt_sender_kind": None,
                         },
                     )
             else:
@@ -11887,6 +13287,32 @@ class Store:
                         int(expected_epoch),
                         owner.enrollment_generation,
                         time.time(),
+                    ),
+                )
+            if (
+                receipt.verdict == "allow"
+                and receipt.template_sha256 == _owner_release_sha256()
+                and (existing is None or existing["template_sha256"] != receipt.template_sha256)
+            ):
+                # Atomic with the receipt, including supersession: the connector
+                # can stop before there is any wire intent (e.g. during file screening).
+                conn.execute(self._OWNER_RELEASE_ADMISSIONS_DDL)
+                conn.execute(
+                    "INSERT INTO owner_release_admissions "
+                    "(owner_key, message_id, generation, credential_id, conversation_id, "
+                    "body_hash, envelope_digest) "
+                    "SELECT owner_key, message_id, creator_generation, ?, conversation_id, "
+                    "body_sha256, envelope_digest FROM owner_releases "
+                    "WHERE owner_key=? AND message_id=? AND creator_generation=? "
+                    "AND word='deliver' AND conversation_id<>'' "
+                    "AND body_sha256=? AND envelope_digest=?",
+                    (
+                        owner.credential_id,
+                        key,
+                        message_id,
+                        owner.enrollment_generation,
+                        receipt.body_sha256,
+                        envelope_digest,
                     ),
                 )
             conn.execute(

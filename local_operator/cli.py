@@ -391,6 +391,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
             "kimi",
             "alibaba",
             "google",
+            "google-ai-ultra",
             "google-vertex",
             "mistral",
             "openrouter",
@@ -2773,6 +2774,14 @@ def build_cli_parser() -> LocalizedArgumentParser:
         default=None,
         help=_li.provider().envelope(locale=help_locale)["text"],
     )
+    from local_operator.i18n.keys import providers_google_ai_ultra as ultra_keys
+
+    login_parser.add_argument(
+        "--account",
+        type=int,
+        metavar="ID",
+        help=ultra_keys.accounts_select_help().envelope(locale=help_locale)["text"],
+    )
     logout_parser = subparsers.add_parser(
         "logout",
         help=_lo.logout().envelope(locale=help_locale)["text"],
@@ -2782,6 +2791,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "provider",
         type=str,
         help=_lo.provider().envelope(locale=help_locale)["text"],
+    )
+    logout_parser.add_argument(
+        "--account",
+        type=int,
+        metavar="ID",
+        help=ultra_keys.accounts_remove_help().envelope(locale=help_locale)["text"],
     )
     subparsers.add_parser(
         "login-status",
@@ -17756,7 +17771,13 @@ def login_command(args: argparse.Namespace) -> int:
         return 1
     auth_store, config_dir_path = _build_auth_stack(config_dir())
     try:
-        return run_login(getattr(args, "provider", None), config_dir_path, auth_store)
+        provider = getattr(args, "provider", None)
+        account = getattr(args, "account", None)
+        if account is not None:
+            from local_operator.providers.auth_cli import change_google_ai_ultra_account
+
+            return change_google_ai_ultra_account(auth_store, provider, account, remove=False)
+        return run_login(provider, config_dir_path, auth_store)
     finally:
         auth_store.close()
 
@@ -17770,6 +17791,11 @@ def logout_command(args: argparse.Namespace) -> int:
         return 1
     auth_store, _config_dir = _build_auth_stack(config_dir())
     try:
+        account = getattr(args, "account", None)
+        if account is not None:
+            from local_operator.providers.auth_cli import change_google_ai_ultra_account
+
+            return change_google_ai_ultra_account(auth_store, args.provider, account, remove=True)
         return run_logout(args.provider, auth_store)
     finally:
         auth_store.close()

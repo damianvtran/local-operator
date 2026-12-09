@@ -27,6 +27,8 @@ the ``mcp.result_text_rendering`` row and the
 The ``vpn`` section and its four rows (``vpn.enabled``, ``vpn.profiles``,
 ``vpn.defer_while_active_s``, ``vpn.prevent_idle_sleep``) add nineteen slots
 the same way, copied byte-for-byte from ``wire.vpn``; no existing slot changes.
+The two new relay controls pin their four slots in a separate child golden, so
+``wire_settings_en_golden.json`` can stay byte-identical to the parent baseline.
 
 The second test pins the resolution PATH: the registry's strings must come
 through the `wire.settings` catalogue (not from leftovers), and an unknown
@@ -42,7 +44,9 @@ from pathlib import Path
 from local_operator import settings_io
 from local_operator.i18n import catalogues, messages
 
-FIXTURE = Path(__file__).parent / "fixtures" / "wire_settings_en_golden.json"
+FIXTURES = Path(__file__).parent / "fixtures"
+PREAUTH = "wire.settings.network_preauth"
+PREAUTH_FIELDS = {"first_byte_timeout_s", "max_handshakes_per_source"}
 
 
 def _snake(text: object) -> str:
@@ -59,8 +63,19 @@ def _live_slots() -> dict[str, str]:
             slots[key] = value
 
     for setting in settings_io.SETTINGS:
-        record(f"wire.settings.{_snake(setting.key)}.label", setting.label)
-        record(f"wire.settings.{_snake(setting.key)}.help", setting.help)
+        parent, _, field = setting.key.rpartition(".")
+        if parent == "network" and field in PREAUTH_FIELDS:
+            # These additions are pinned under their own catalogue IDs so the
+            # established parent golden needs no change. Check the attached
+            # message as well as the text: equal English alone can hide a pin.
+            for kind, value in (("label", setting.label), ("help", setting.help)):
+                slot = f"{PREAUTH}.{field}.{kind}"
+                message = getattr(value, "message", None)
+                assert message is not None and message.code == slot
+                record(slot, value)
+        else:
+            record(f"wire.settings.{_snake(setting.key)}.label", setting.label)
+            record(f"wire.settings.{_snake(setting.key)}.help", setting.help)
         if setting.warning:
             record(f"wire.settings.{_snake(setting.key)}.warning", setting.warning)
         if setting.placeholder:
@@ -84,7 +99,12 @@ def _live_slots() -> dict[str, str]:
 
 
 def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None:
-    golden = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    golden = json.loads((FIXTURES / "wire_settings_en_golden.json").read_text(encoding="utf-8"))
+    child = json.loads(
+        (FIXTURES / "wire_settings_network_preauth_en_golden.json").read_text(encoding="utf-8")
+    )
+    assert not (golden.keys() & child.keys())
+    golden.update(child)
     current = _live_slots()
     missing = sorted(set(golden) - set(current))
     added = sorted(set(current) - set(golden))

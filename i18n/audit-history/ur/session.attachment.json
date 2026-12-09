@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "session.attachment",
-  "history_sha256": "b8a5fc81dd51af180c359b01c9d8cc1d125d56ebfdaecb3c601062e3922021aa",
+  "history_sha256": "c0131c43ae8980db45026f2dc4d3b6ea3a6fcdf7c09acb2c3d3166613e629aef",
   "entries": [
     {
       "locale": "ur",
@@ -60,6 +60,106 @@
         "session.attachment.reason_unavailable",
         "session.attachment.agent_unrestored",
         "session.attachment.refusal"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "5c80848bbcc5f7c40e493e6053cda60adfc00a12c0812ec4326ce712bab0f7b9",
+      "target_sha256": "28e3e4cffbdbcca6e8a2ca9f10376744cb382312e25cdb53004e7e4fd6f28a33",
+      "context_sha256": "8e1cab7e7a2c74e3230eff9b9f8ac9ece259623faf6656ecbf1a6dc8a90ffb0d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 4388109f30e9)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "Wave 1: 3 new keys. MAJOR team_definition_missing: مطابقت پذیری denotes compatibility, not sync; use سنک ہونے. Literal command, ICU and bidi storage checked; rendered QA pending. No fallback reported.",
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed",
+        "session.attachment.team_definition_missing",
+        "session.attachment.team_authority_missing"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "5c80848bbcc5f7c40e493e6053cda60adfc00a12c0812ec4326ce712bab0f7b9",
+      "target_sha256": "753b26f6b1d6c4477503ebed42443801120abe6a8bf2832f280afe65b91691c4",
+      "context_sha256": "8e1cab7e7a2c74e3230eff9b9f8ac9ece259623faf6656ecbf1a6dc8a90ffb0d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 6c0d60ddf9f5)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Wave 2: rechecked only team_definition_missing; سنک ہونے fixes sync meaning. Two unchanged Wave 1 keys and five older keys carry prior review; not re-audited. Rendered RTL not tested.",
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed",
+        "session.attachment.team_definition_missing",
+        "session.attachment.team_authority_missing"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "375f403524f78a16db94e8c35c86e6353a736698eaff91413c4f5f083cdedf8c",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session dd74b02d3cc1)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "First audit found that base NoticeBlock can visually reorder /team to team/ in Urdu. The same renderer reorders the existing Urdu team-unavailable notice; raw catalogue and command bytes are intact.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "964f1148015b85f1b23e7b4c857f7bd8218bd0d43419991c4bc5e1cbb56dfd34",
+      "target_sha256": "375f403524f78a16db94e8c35c86e6353a736698eaff91413c4f5f083cdedf8c",
+      "context_sha256": "36b361edd8719fde349aeb339afab73e65c62b9bd292ee2b0d72b9735eecaaa9",
+      "translator": {
+        "agent": "i18n-translator (session 2744076f0b5d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent session 6e4f3f28c70e)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent second audit confirmed the exact locale wording, operator-only recovery, no asserted missing/changed/send, and literal /team; no copy blockers or majors. First audit found that base NoticeBlock can visually reorder /team to team/ in Urdu. The same renderer reorders the existing Urdu team-unavailable notice; raw catalogue and command bytes are intact. Manager excluded the shared renderer issue from round 4; no paint fix is claimed.",
+      "keys_reviewed": [
+        "session.attachment.team_restore_unverified"
       ]
     }
   ]

@@ -1079,6 +1079,27 @@ async def test_local_founder_cold_restore_after_team_contraction(tmp_path: Path,
             await fork.dispose()
 
 
+#: Unproved prose-only/narrowing edits that a local restore now re-derives
+#: (move_team "Local re-derivation"); every other refusing case still widens
+#: something (model/hosting, pins, delegation, slots, id) or is not a local
+#: choice (scoped shadow, non-explicit, replica marker).
+_REDERIVED_LOCAL_CHANGES = frozenset(
+    {
+        "pending",
+        "autonomous",
+        "unapproved",
+        "missing-transaction",
+        "incomplete-transaction",
+        "wrong-actor",
+        "wrong-before",
+        "current-mismatch",
+        "multi-edge",
+        "narrowed-before-proposal",
+        "other-role-narrowed-before-proposal",
+    }
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
@@ -1270,6 +1291,31 @@ async def test_resumed_local_team_uses_approved_manager_instructions(
     assert binding.read_bytes() == before_preview, "the cold observer must never rebind"
     live_agents = scope_agent_registry(AgentRegistry(root), directory)
     live_team = TeamRegistry(root).get_team(team.id)
+    if change in _REDERIVED_LOCAL_CHANGES:
+        # Prose-only or narrowing drift of a LOCALLY chosen binding whose
+        # receipts do not prove the edge (none, pending, agent-applied, forged,
+        # wrong edge, multi-edge...). Before move_team's "Local re-derivation"
+        # these refused and the session could not be opened. Nothing widened,
+        # so the restore now adopts the current definition, re-journals the
+        # binding and records the re-derivation once.
+        authority = move_team.bind_runtime_authority(
+            directory, live_team, TeamRegistry(root), live_agents, restoring=True
+        )
+        assert authority.rederived is not None
+        prior = json.loads(before_preview)[move_team.KEY]
+        rebound = json.loads(binding.read_bytes())[move_team.KEY]
+        assert authority.rederived["team_old_digest"] == prior["digest"]
+        assert authority.rederived["team_new_digest"] == rebound["digest"]
+        assert rebound["explicit_local"] is True and rebound != prior
+        rows = (directory / move_team.REDERIVATION_JOURNAL_NAME).read_text().splitlines()
+        assert len(rows) == 1 and json.loads(rows[0])["team"] == team.name
+        # Adopted record is now exact: the next restore re-derives nothing.
+        again = move_team.bind_runtime_authority(
+            directory, live_team, TeamRegistry(root), live_agents, restoring=True
+        )
+        assert again.rederived is None
+        assert len((directory / move_team.REDERIVATION_JOURNAL_NAME).read_text().splitlines()) == 1
+        return
     if change not in {"desktop", "conversation", "edit-then-accept", "recorded-effort-and-tier"}:
         with pytest.raises(move_team.TeamIdentityRefused):
             move_team.bind_runtime_authority(
@@ -1385,6 +1431,14 @@ async def test_live_owner_retries_local_team_after_receipt_publication(
     # Stop exactly at the production publish boundary, not after staging an
     # imitation: both the new role and the completed journal are already real.
     monkeypatch.setattr(profile_proposals, "_durable_json", pause)
+    # This pins the RECEIPT wait, which still matters where a local
+    # re-derivation refuses (e.g. a changed role whose class is proactive):
+    # make the re-derivation refuse so the receipt is what restores the owner.
+    monkeypatch.setattr(
+        move_team,
+        "_rederivation_widening",
+        lambda *_args, **_kwargs: ("re-derivation refused by this fixture", []),
+    )
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     actor = f"agent:{sid}" if case == "autonomous" else "desktop"
     accepting = asyncio.create_task(

@@ -585,6 +585,9 @@ _AMBIENT_VARS = (
     "GOOGLE_VERTEX_TOKEN_URI",
     "GOOGLE_VERTEX_OAUTH_TOKEN_URI",
     "GOOGLE_VERTEX_ALLOW_CUSTOM_TOKEN_URI",
+    # Connect with Gemini uses a distinct Desktop registration and binding.
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_ID",
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_SECRET",
     "XAI_API_KEY",
     # Amazon Bedrock (``providers/bedrock``). The bearer token is a live
     # credential; ``LOP_BEDROCK_AUTH`` is an ESCAPE HATCH that forces the auth
@@ -2885,6 +2888,54 @@ def _capability_api() -> (
     )
 
     return mint_operator_cap, remember_operator_cap, reset_operator_caps_for_tests
+
+
+@pytest.fixture(autouse=True)
+def _close_shared_auth_stores_after_test() -> Iterator[None]:
+    """Close process-wide shared AuthStores after each test so fds do not pile up.
+
+    ``shared_auth_store()`` caches up to ``_SHARED_STORES_MAX`` open SQLite
+    connections (each holding ``auth.db`` plus WAL/SHM descriptors) until
+    ``atexit``. Because ``isolate_environment`` gives every test a fresh config
+    root, a single xdist worker accumulates up to 32-48 descriptors across tests
+    that never reopen the same root again.
+
+    Checks ``sys.modules`` lazily and suspends ``ci_test_cache`` recording for
+    ambient hits so unrelated tests never pick up a dependency on ``auth_store``.
+    """
+    yield
+    auth_store: Any = sys.modules.get("local_operator.providers.auth_store")
+    if auth_store is not None and getattr(auth_store, "_SHARED_STORES", None):
+        with _suspend_test_cache_recording("local_operator.providers.auth_store"):
+            auth_store.close_shared_auth_stores()
+
+
+@pytest.fixture(autouse=True)
+def _reset_library_indexer_after_test() -> Iterator[None]:
+    """Stop lazily started LibraryIndexers and release idle library store keepers.
+
+    ``library.service.list_assets()`` lazily starts the process-global
+    ``LibraryIndexer`` (two daemon threads, an ``indexer.lock`` fd, and WAL
+    keeper connections on ``library.sqlite3``). ``tests/unit/library/conftest.py``
+    resets it inside that package, but tests outside it (e.g. librarian or
+    server tests) reach ``service.list_assets()`` too and otherwise leak the
+    lock fd, keeper connections, and daemon threads for the rest of the worker.
+
+    Checks ``sys.modules`` lazily and suspends ``ci_test_cache`` recording so
+    tests that never touched the library subsystem pay nothing and record no
+    spurious dependency.
+    """
+    yield
+    indexer: Any = sys.modules.get("local_operator.library.indexer")
+    if indexer is not None and (
+        getattr(indexer, "_INSTANCES", None) or getattr(indexer, "_LIVE", None)
+    ):
+        with _suspend_test_cache_recording("local_operator.library.indexer"):
+            indexer.reset_for_tests()
+    library_store: Any = sys.modules.get("local_operator.library.store")
+    if library_store is not None and getattr(library_store, "_KEEPERS", None):
+        with _suspend_test_cache_recording("local_operator.library.store"):
+            library_store.release_keepers()
 
 
 @pytest.fixture(autouse=True)

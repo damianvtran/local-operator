@@ -3,29 +3,31 @@
 The ledger answers "which of my sessions posted this message?" for the routing
 and the authorship labels. These tests pin its SHAPE (additive, no body column,
 pruned, fail open) and its two call sites (``dm``, ``channel_post``), driven
-through the real ``execute_bridge`` with the recording clients the neighbouring
-files use.
+through the real ``execute_bridge`` with synthetic hub responses.
 """
 
 from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
+from local_operator.team_bridge import client as client_mod
 from local_operator.team_bridge import host as host_mod
 from local_operator.team_bridge import reply_guard
 from local_operator.team_bridge.client import BridgeUnreachable, TeamBridgeClient
 from local_operator.team_bridge.store import OwnerReceipt, Store
 from local_operator.team_bridge.tool import BridgeRuntime, execute_bridge
-from tests.unit.team_bridge.ref_text import without_ref
 from tests.unit.team_bridge.test_bridge_honest_refusals import AWS_KEY_ID, AWS_SECRET
 from tests.unit.team_bridge.test_channel_tool import RecordingClient
+from tests.unit.team_bridge.test_client import FakeRow, FakeStore, _make_client, _ok
 from tests.unit.team_bridge.test_dm_addressing_and_refusals import (
     DM_ID,
     PEER_ENDPOINT,
@@ -36,7 +38,6 @@ from tests.unit.team_bridge.test_dm_addressing_and_refusals import (
 
 ENDPOINT = "bep_1"
 CONV = "bcv_aaaaaaaa"
-REF_LINE = re.compile(r"\n— ref ([0-9A-HJKMNP-TV-Z]{5})\Z")
 
 
 @pytest.fixture(autouse=True)
@@ -186,28 +187,45 @@ def test_a_ref_that_cannot_be_made_unique_is_dropped_not_an_error(
     # Every draw spells the first ref again: the attempts run out and the row is
     # written WITHOUT a ref (a ref is never worth a failed send).
     stuck = _record(tmp_path, client_ref="stuck")
-    assert stuck is not None and stuck.ref is None and stuck.suffix == ""
+    assert stuck is not None and stuck.ref is None
 
 
 @pytest.mark.asyncio
-async def test_a_dm_ask_gets_a_ref_line_the_ledger_and_the_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("body", ["ping", "quoted example:\n— ref 51YPD"])
+async def test_a_dm_ask_tracks_a_ref_without_changing_the_body(
+    tmp_path: Path, body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _ok({"id": "bcmsg_1", "seq": 4})
+
+    monkeypatch.setattr(client_mod, "org_oauth_destination_allowed", lambda base: True)
+    credentials = FakeStore([FakeRow(1, data={"access": "token-1", "account_id": "acc_owner"})])
+    wire = _make_client(handler, store=credentials, config_dir=tmp_path)
     client = DmClient([_member()])
+    monkeypatch.setattr(client, "conversation_send", wire.conversation_send)
     out = await execute_bridge(
-        _runtime(client, tmp_path), {"op": "dm", "endpoint_id": PEER_ENDPOINT, "body": "ping"}
+        _runtime(client, tmp_path), {"op": "dm", "endpoint_id": PEER_ENDPOINT, "body": body}
     )
     assert out["ok"] is True, out
-    sent = [c["text"] for c in client.calls if c["method"] == "conversation_send"][0]
-    match = REF_LINE.search(sent)
-    assert match and without_ref(sent) == "ping"
-    assert out["ref"] == match.group(1) and f"ref {match.group(1)}" in out["content"]
+    [post] = requests
+    assert post.method == "POST"
+    assert post.url.path == f"/v1/messaging/conversations/{DM_ID}/messages"
+    sent = json.loads(post.content)
+    assert sent["body"] == body and "ref" not in sent
+    assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{5}", out["ref"])
+    assert f"ref {out['ref']}" in out["content"]
     [row] = _rows(tmp_path)
-    assert row["ref"] == match.group(1)
+    assert row["ref"] == out["ref"] and row["client_ref"] == sent["client_ref"]
     assert row["kind"] == "dm" and row["conversation_id"] == DM_ID and row["session_id"] == "sess_1"
-    assert row["message_id"] == "bcmsg_1"  # filled after the send, from the hub's answer
+    assert row["message_id"] == out["message_id"] == "bcmsg_1"
+    assert row["seq"] == out["seq"] == 4
 
 
 @pytest.mark.asyncio
-async def test_a_channel_post_ask_gets_a_ref_line_and_a_reply_does_not(tmp_path: Path) -> None:
+async def test_a_channel_ask_tracks_a_ref_but_a_bound_reply_does_not(tmp_path: Path) -> None:
     owner = _owner()
     (tmp_path / "config.yml").write_text("values:\n  team_bridge:\n    enabled: true\n")
     store = Store(tmp_path)
@@ -231,6 +249,7 @@ async def test_a_channel_post_ask_gets_a_ref_line_and_a_reply_does_not(tmp_path:
     runtime = _runtime(client, tmp_path)
 
     ask = await execute_bridge(runtime, {"op": "channel_post", "channel_id": CONV, "body": "q?"})
+    client.sent_result = {"id": "bcmsg_post0002", "seq": 5}
     answer = await execute_bridge(
         runtime,
         {
@@ -238,14 +257,20 @@ async def test_a_channel_post_ask_gets_a_ref_line_and_a_reply_does_not(tmp_path:
             "channel_id": CONV,
             "body": "an answer",
             "in_reply_to_message_id": "bcmsg_aaaaaaaa",
+            "thread_root_id": "bcmsg_aaaaaaaa",
         },
     )
     assert ask["ok"] and answer["ok"], (ask, answer)
-    texts = [c["text"] for c in client.calls]
-    assert REF_LINE.search(texts[0]) and without_ref(texts[0]) == "q?"
-    assert texts[1] == "an answer" and "ref" not in answer
+    assert [c["text"] for c in client.calls] == ["q?", "an answer"]
+    assert client.calls[1]["thread_root_id"] == "bcmsg_aaaaaaaa"
+    assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{5}", ask["ref"])
+    assert "ref" not in answer
     asked, answered = _rows(tmp_path)
-    assert asked["ref"] and answered["ref"] is None
+    assert asked["ref"] == ask["ref"] and answered["ref"] is None
+    assert asked["message_id"] == ask["message_id"] == "bcmsg_post0001"
+    assert asked["seq"] == ask["seq"] == 4
+    assert answered["message_id"] == answer["message_id"] == "bcmsg_post0002"
+    assert answered["thread_root_id"] == "bcmsg_aaaaaaaa"
     assert asked["kind"] == answered["kind"] == "channel_post"
 
 
@@ -269,7 +294,7 @@ def test_empty_text_gets_no_ref(tmp_path: Path) -> None:
     from local_operator.team_bridge import tool as tool_mod
 
     runtime = _runtime(DmClient([]), tmp_path)
-    record, outgoing = tool_mod._begin_outbound(
+    record = tool_mod._begin_outbound(
         runtime,
         ENDPOINT,
         CONV,
@@ -279,13 +304,12 @@ def test_empty_text_gets_no_ref(tmp_path: Path) -> None:
         thread_root_id="",
         in_reply_to="",
     )
-    assert record is not None and record.ref is None and outgoing == "  "
+    assert record is not None and record.ref is None
 
 
 @pytest.mark.asyncio
-async def test_a_ref_does_not_change_the_duplicate_hash(tmp_path: Path) -> None:
-    """The same body twice within the window is still skipped: the guard hashes
-    the caller's text, and the ref (different each time) is appended after."""
+async def test_a_duplicate_ask_does_not_send_or_leave_a_second_ref(tmp_path: Path) -> None:
+    """Deduplication still uses the caller's body, independently of ask metadata."""
 
     client = DmClient([_member()])
     runtime = _runtime(client, tmp_path)
@@ -293,7 +317,9 @@ async def test_a_ref_does_not_change_the_duplicate_hash(tmp_path: Path) -> None:
     first = await execute_bridge(runtime, call)
     second = await execute_bridge(runtime, call)
     assert first["ok"] and second.get("skipped") is True
-    assert len(_rows(tmp_path)) == 1
+    assert [c["text"] for c in client.calls if c["method"] == "conversation_send"] == ["same words"]
+    [row] = _rows(tmp_path)
+    assert row["ref"] == first["ref"]
 
 
 # -- failure handling -----------------------------------------------------------

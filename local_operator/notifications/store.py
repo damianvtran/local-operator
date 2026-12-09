@@ -50,10 +50,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 # THE CONTENTION SET IS SHARED, NOT RESTATED: ``session/attention.py`` records
 # the drift two hand-written lists produced (review round 1, MINOR-1 there).
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KEY_PREFIX,
+    TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+)
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 logger = logging.getLogger(__name__)
@@ -121,10 +125,39 @@ LINK_URL_MAX = 500
 KEY_MAX = 120
 EXCERPT_MAX = 160
 
-#: New rows per session per rolling hour. Keyed updates do not count. Over the
-#: cap the write is REFUSED (never dropped) so the model learns to pass a key.
+#: New rows per session per rolling hour for system/internal writers
+#: (``agent_budget=False``). Keyed updates do not count. Over the cap the write
+#: is REFUSED (never dropped) so a runaway writer cannot flood the store.
 NEW_ITEMS_PER_HOUR = 30
+#: Tighter per-session budgets enforced ONLY for agent ``notify`` tool calls
+#: (``agent_budget=True``) on brand-new row creation; keyed in-place updates
+#: remain unlimited. ``priority="high"`` gets :data:`AGENT_HIGH_PRIORITY_HEADROOM`
+#: extra emergency slots above the base unread and hourly caps so an urgent
+#: blocker can still break through even when normal slots are full.
+AGENT_UNREAD_CAP = 5
+AGENT_HIGH_PRIORITY_HEADROOM = 3
+AGENT_NEW_ITEMS_PER_HOUR = 5
+#: Key prefixes owned by system/internal writers on real sessions (parked
+#: gates, remote parks, Team Bridge holds/notices, forwarded remote rows).
+#: Excluded from agent ``notify`` tool budgets and refusal key hints so
+#: system rows never starve an agent's own ``notify`` quota or get suggested
+#: as updatable keys (and reserved in ``execute_notify`` so agents cannot
+#: forge them or bypass the budget). Mirrors ``remote_attention.NOT_FORWARDED_PREFIXES``
+#: while keeping this module stdlib-only.
+SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
+    "gate:",
+    "remote-gate:",
+    "team-bridge-",  # Also reserves TEAM_NOT_ATTACHED_STORAGE_PREFIX on older builds.
+    "remote-ask:",
+    "remote-notice:",
+    "remote-done:",
+    "remote:",
+    TEAM_NOT_ATTACHED_KEY_PREFIX,
+)
 _HOUR_MS = 3600 * 1000
+_TEAM_RESTORE_CREATE = "team-restore-create:"
+_TEAM_RESTORE_REFUSAL = "team-restore-refusal:"
+_TEAM_RESTORE_CURRENT_ITEM = "team-restore-current-item:"
 
 #: Earlier versions kept per item for the "Earlier updates" trail.
 HISTORY_CAP = 20
@@ -412,6 +445,8 @@ class NotifyOutcome:
     read: bool
     priority: str
     seq: int
+    #: Undismissed unread rows (all priorities) open in this session after the write.
+    session_unread_count: int = 0
 
 
 def _visible_for_row(
@@ -456,6 +491,9 @@ CLEANUP_KEY_PREFIXES: tuple[str, ...] = ("remote-done:", "remote-notice:")
 _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("read_surface", "ALTER TABLE items ADD COLUMN read_surface TEXT"),
     ("delivered_at", "ALTER TABLE items ADD COLUMN delivered_at INTEGER"),
+    # Ordinary or pre-upgrade rows (even with the reserved key) have no claim.
+    ("team_restore_code", "ALTER TABLE items ADD COLUMN team_restore_code TEXT"),
+    ("team_restore_team_id", "ALTER TABLE items ADD COLUMN team_restore_team_id TEXT"),
 )
 
 _SCHEMA = (
@@ -486,7 +524,9 @@ _SCHEMA = (
       dismissed_via TEXT,
       delivered_rev INTEGER NOT NULL DEFAULT 0,
       delivered_by  TEXT,
-      delivered_at  INTEGER
+      delivered_at  INTEGER,
+      team_restore_code TEXT,
+      team_restore_team_id TEXT
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS items_key ON items(session_id, key) WHERE key <> ''",
@@ -668,8 +708,10 @@ class NotificationStore:
                 moved = target
         return moved
 
-    def _connect_once(self) -> sqlite3.Connection:
+    def _connect_once(self, *, busy_timeout_ms: int | None = None) -> sqlite3.Connection:
         """One connection attempt: create, migrate, adopt WAL."""
+        connect_s = _CONNECT_TIMEOUT_S if busy_timeout_ms is None else busy_timeout_ms / 1000
+        busy_ms = _BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
         self.path.parent.mkdir(parents=True, exist_ok=True)
         key, non_empty = _inode_key(self.path)
         if key is None:
@@ -681,10 +723,10 @@ class NotificationStore:
             # In-place truncation (``fh.truncate(0)``) preserves the inode while
             # wiping all pages; drop any stale memo so schema creation runs.
             _memo_discard(key)
-        conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_S)
+        conn = sqlite3.connect(self.path, timeout=connect_s)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={busy_ms}")
             if key is not None and non_empty:
                 cached_version = _memo_get(_VERIFIED_WRITE_INODES, key)
                 if cached_version is not None:
@@ -732,7 +774,7 @@ class NotificationStore:
             # The column LIST is the contract; the version is not.
             self._ensure_columns(conn)
             self._cleanup_remote_backfill(conn)
-            wal_ok = self._adopt_wal(conn)
+            wal_ok = self._adopt_wal(conn, busy_timeout_ms=busy_ms)
             schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             verified_key, verified_non_empty = _inode_key(self.path)
             if verified_key is not None and verified_non_empty and schema_version > 0:
@@ -942,9 +984,9 @@ class NotificationStore:
         return self._write(body, "undo_remote_backfill_cleanup")
 
     @staticmethod
-    def _adopt_wal(conn: sqlite3.Connection) -> bool:
+    def _adopt_wal(conn: sqlite3.Connection, *, busy_timeout_ms: int) -> bool:
         """Best-effort WAL; a store that cannot convert keeps working as is."""
-        conn.execute(f"PRAGMA busy_timeout={_WAL_BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout={min(_WAL_BUSY_TIMEOUT_MS, busy_timeout_ms)}")
         try:
             row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
             return row is not None and str(row[0]).lower() == "wal"
@@ -952,9 +994,11 @@ class NotificationStore:
             logger.debug("notifications: WAL conversion deferred: %s", error)
             return False
         finally:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
-    def _connect_read_only(self) -> sqlite3.Connection | None:
+    def _connect_read_only(
+        self, *, busy_timeout_ms: int | None = None
+    ) -> sqlite3.Connection | None:
         """A ``mode=ro`` connection, or ``None`` when the store does not exist.
 
         Readers never create the file: an absent store is the ordinary state of
@@ -969,12 +1013,14 @@ class NotificationStore:
             # evict any stale memo and answer empty without creating tables.
             _memo_discard(key)
             return None
-        conn = sqlite3.connect(
-            f"{self.path.as_uri()}?mode=ro", uri=True, timeout=_CONNECT_TIMEOUT_S
+        timeout_ms = _BUSY_TIMEOUT_MS if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+        connect_timeout_s = (
+            _CONNECT_TIMEOUT_S if busy_timeout_ms is None else max(0.05, timeout_ms / 1000.0)
         )
+        conn = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=connect_timeout_s)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
             cached_version = _memo_get(_VERIFIED_READ_INODES, key)
             if cached_version is not None:
                 current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
@@ -1055,10 +1101,22 @@ class NotificationStore:
 
         return self._retry(run, what)
 
-    def _read(self, body: Callable[[sqlite3.Connection], _T], empty: _T, what: str) -> _T:
+    def _read(
+        self,
+        body: Callable[[sqlite3.Connection], _T],
+        empty: _T,
+        what: str,
+        *,
+        busy_timeout_ms: int | None = None,
+        retry: bool = True,
+    ) -> _T:
         def run() -> _T:
             for attempt in range(2):
-                conn = self._connect_read_only()
+                conn = (
+                    self._connect_read_only()
+                    if busy_timeout_ms is None
+                    else self._connect_read_only(busy_timeout_ms=busy_timeout_ms)
+                )
                 if conn is None:
                     return empty
                 with closing(conn):
@@ -1077,6 +1135,15 @@ class NotificationStore:
                         raise
             return empty
 
+        if not retry:
+            try:
+                return run()
+            except sqlite3.OperationalError as error:
+                if _is_contention(error):
+                    raise NotificationStoreBusy(
+                        f"notifications store busy ({what}): {error}", error=error
+                    ) from error
+                raise
         return self._retry(run, what)
 
     @staticmethod
@@ -1138,6 +1205,275 @@ class NotificationStore:
 
     # -- the notify write -------------------------------------------------
 
+    @staticmethod
+    def _exclude_system_keys_sql() -> tuple[str, list[Any]]:
+        """SQL predicate and bind params excluding :data:`SYSTEM_KEY_PREFIXES`."""
+        sql = " AND ".join("substr(key, 1, ?) != ?" for _ in SYSTEM_KEY_PREFIXES)
+        params: list[Any] = []
+        for prefix in SYSTEM_KEY_PREFIXES:
+            params.extend((len(prefix), prefix))
+        return sql, params
+
+    @classmethod
+    def _session_unread_count(cls, conn: sqlite3.Connection, session_id: str) -> int:
+        """Undismissed unread agent-owned rows (all priorities) open in ``session_id``.
+
+        Excludes :data:`SYSTEM_KEY_PREFIXES` so system rows (parked gates,
+        Team Bridge holds, forwarded notices) never count toward the agent
+        unread cap or unread-count tool hint.
+        """
+        sys_sql, sys_params = cls._exclude_system_keys_sql()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM items "
+            f"WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision AND {sys_sql}",
+            [session_id, *sys_params],
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    @classmethod
+    def _format_session_unread_keys(cls, conn: sqlite3.Connection, session_id: str) -> str:
+        """Up to 5 current unread agent-owned ``(key, title)`` pairs for refusal hints.
+
+        Excludes :data:`SYSTEM_KEY_PREFIXES` so a refusal never suggests a
+        reserved system key that ``execute_notify`` forbids the model from writing.
+        """
+        sys_sql, sys_params = cls._exclude_system_keys_sql()
+        rows = conn.execute(
+            "SELECT key, title FROM items "
+            f"WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision AND {sys_sql} "
+            "ORDER BY updated_at DESC, id DESC LIMIT 5",
+            [session_id, *sys_params],
+        ).fetchall()
+        if not rows:
+            return ""
+        parts: list[str] = []
+        for row in rows:
+            row_key = str(row["key"] or "").strip()
+            row_title = excerpt(str(row["title"] or ""), 60)
+            if row_key:
+                parts.append(f"`{row_key}` ({row_title!r})")
+            else:
+                parts.append(f"(no key: {row_title!r})")
+        return f" (existing keys: {', '.join(parts)})"
+
+    @staticmethod
+    def _once_receipt_key(key: str) -> str:
+        if not key or key != key.strip() or len(key) > KEY_MAX:
+            raise ValueError("notify_once requires a canonical item key")
+        return "notify_once:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _has_once_receipt(conn: sqlite3.Connection, receipt: str) -> bool:
+        return conn.execute("SELECT 1 FROM meta WHERE k=?", (receipt,)).fetchone() is not None
+
+    def has_notify_once_receipt(self, key: str) -> bool:
+        """Whether this exact effect was recorded, independent of item retention."""
+        receipt = self._once_receipt_key(key)
+        return self._read(
+            lambda conn: self._has_once_receipt(conn, receipt), False, "notify_once_receipt"
+        )
+
+    def notify_once(
+        self,
+        session_id: str,
+        *,
+        key: str,
+        title: str,
+        body_md: str,
+        priority: Callable[[], str],
+        allow_create: bool,
+        ordinary_key: str | None = None,
+        is_current: Callable[[], bool] | None = None,
+    ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
+        """Publish a system notice once per inbox, even if its session moves.
+
+        A receipt outlives a pruned/deleted item. An extant pre-upgrade item
+        (even dismissed) can prove publication too. Report whether any such
+        item is standing, even when the caller is capped and cannot publish.
+
+        ``ordinary_key`` opts out of creating/adopting a receipt: fall back to
+        a normal session-keyed write ONLY when no receipt exists. Check and
+        write in one transaction so this cannot race a once-only publication.
+        ``is_current`` can reject a stale caller after this write lock is acquired.
+        """
+        receipt = self._once_receipt_key(key)
+
+        def body(
+            conn: sqlite3.Connection,
+        ) -> Literal["created", "standing", "nonstanding", "skipped", "stale"]:
+            if is_current is not None and not is_current():
+                return "stale"
+            recorded = self._has_once_receipt(conn, receipt)
+            if recorded or ordinary_key is None:
+                # Prefer a live item; inspect legacy proof before pruning could remove it.
+                item = conn.execute(
+                    "SELECT dismissed_at FROM items WHERE key<>'' AND key=? "
+                    "ORDER BY dismissed_at LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if recorded:
+                    return "standing" if item is not None and item[0] is None else "nonstanding"
+            else:
+                item = None
+            if item is None:
+                if not allow_create:
+                    return "skipped"
+                self._prepare_notify(
+                    session_id,
+                    title=title,
+                    body_md=body_md,
+                    priority=priority(),
+                    key=key if ordinary_key is None else ordinary_key,
+                )(conn)
+            if ordinary_key is None:
+                conn.execute("INSERT INTO meta(k, v) VALUES (?, '1')", (receipt,))
+            if item is None:
+                return "created"
+            return "standing" if item[0] is None else "nonstanding"
+
+        return self._write(body, "notify_once")
+
+    def record_team_restore_create(self, session_id: str, owner_device: str) -> None:
+        """The origin relay's local receipt for a scoped, fresh operator create ACK."""
+
+        def body(conn: sqlite3.Connection) -> None:
+            # A second owner cannot replace the first binding for this exact ID.
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
+                (_TEAM_RESTORE_CREATE + session_id, owner_device),
+            )
+
+        # A contending inbox writer must not lose the only chance to save the
+        # authenticated ACK. Use the store's normal bounded write retry.
+        self._write(body, "record_team_restore_create")
+
+    def team_restore_create_owner(self, session_id: str) -> str:
+        """Read local evidence only; a catalogue row cannot establish it."""
+
+        def read(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT v FROM meta WHERE k=?", (_TEAM_RESTORE_CREATE + session_id,)
+            ).fetchone()
+            return row[0] if row is not None and isinstance(row[0], str) else ""
+
+        return self._read(read, "", "team_restore_create", busy_timeout_ms=0, retry=False)
+
+    def record_team_restore_refusal(
+        self,
+        session_id: str,
+        *,
+        cause: str,
+        code: Literal["changed", "unverified"],
+        team_id: str,
+        title: str,
+        body_md: str,
+        session_title: str = "",
+        after_reattach: bool = False,
+    ) -> NotifyOutcome | None:
+        """Persist the current refusal and its system-owned inbox item together.
+
+        Reading, dismissal or retention must not re-arm the same episode.
+        Only a different observed cause or a successful reattach does. A
+        refused write records neither the receipt nor the item.
+        """
+        receipt = _TEAM_RESTORE_REFUSAL + session_id
+
+        def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
+            prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
+            if not after_reattach and prior is not None and prior[0] == cause:
+                return None
+            key = TEAM_NOT_ATTACHED_STORAGE_PREFIX + new_item_id()
+            if conn.execute(
+                "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
+            ).fetchone():
+                # As with an item-id collision, retry on the next opening;
+                # never certify an old ordinary writer's colliding row.
+                raise NotifyRefused("key_collision", "team restore notice key collision")
+            result = self._prepare_notify(
+                session_id,
+                key=key,
+                title=title,
+                body_md=body_md,
+                session_title=session_title,
+            )(conn)
+            if team_id:
+                conn.execute(
+                    "UPDATE items SET team_restore_code=?, team_restore_team_id=? WHERE id=?",
+                    (code, team_id, result.item_id),
+                )
+            # Link the receipt to the one current item without repurposing the
+            # cause fingerprint (dedup survives read/dismissal or item retention).
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+                ((receipt, cause), (_TEAM_RESTORE_CURRENT_ITEM + session_id, result.item_id)),
+            )
+            return result
+
+        return self._write(write, "team_restore_refusal")
+
+    def clear_team_restore_refusal(self, session_id: str) -> None:
+        """Re-arm only after a real attachment; don't create/open a writer for a miss."""
+        receipt = _TEAM_RESTORE_REFUSAL + session_id
+        if self._read(
+            lambda conn: self._has_once_receipt(conn, receipt), False, "team_restore_refusal"
+        ):
+            self._write(
+                lambda conn: conn.execute(
+                    "DELETE FROM meta WHERE k IN (?, ?)",
+                    (receipt, _TEAM_RESTORE_CURRENT_ITEM + session_id),
+                ),
+                "team_restore_reattached",
+            )
+
+    def mirror_team_restore_notice(
+        self,
+        session_id: str,
+        *,
+        key: str,
+        revision: int,
+        title: str,
+        body_md: str,
+        priority: str,
+        session_title: str,
+        at_ms: int,
+    ) -> NotifyOutcome | None:
+        """A scoped owner revision is admitted once, even after local retention.
+
+        The check and receipt are in the write transaction: two watchers can
+        race, and the localized text/name is not the owner's episode identity.
+        """
+        if len(key) > KEY_MAX:
+            return None  # Never let an owner key collide through truncation.
+        receipt = "team-restore-mirror:" + hashlib.sha256(key.encode()).hexdigest()
+
+        def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
+            prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
+            if prior is not None and int(prior[0]) >= revision:
+                return None
+            if (
+                prior is None
+                and conn.execute(
+                    "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
+                ).fetchone()
+            ):
+                return None  # Never adopt an older ordinary writer's colliding row.
+            result = self._prepare_notify(
+                session_id,
+                key=key,
+                title=title,
+                body_md=body_md,
+                priority=priority,
+                session_title=session_title,
+                anchor_id=f"rev:{revision}",
+                episode=f"rev:{revision}",
+                # A future remote date must not drive this store's pruning or quota.
+                now=min(at_ms, now_ms()),
+            )(conn)
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (receipt, revision))
+            return result
+
+        return self._write(write, "mirror_team_restore_notice")
+
     def notify(
         self,
         session_id: str,
@@ -1153,6 +1489,8 @@ class NotificationStore:
         team_id: str = "",
         now: int | None = None,
         episode: str = "",
+        suppress_banner: bool = False,
+        agent_budget: bool = False,
     ) -> NotifyOutcome:
         """Create or update one item (collapse table: contract §1.3).
 
@@ -1168,12 +1506,61 @@ class NotificationStore:
         stays ``unchanged``. Empty (every other caller) leaves the digest
         byte-identical to before, so no existing row's collapse changes.
 
+        ``suppress_banner`` keeps the delivery watermark in step with the new
+        revision (``delivered_rev = revision``) inside the same transaction so
+        an update raised inside a producer's banner cooldown (e.g. a flapping
+        credential reopened with ``rearm_banner=False``) stays live and unread
+        in the inbox without leaking into :meth:`undelivered` or firing a
+        delayed banner after the cooldown expires.
+
+        ``agent_budget`` applies the tighter per-session unread and hourly
+        new-row caps enforced ONLY on agent-callable ``notify`` tool writes
+        (keyed in-place updates remain unlimited; ``high`` receives emergency
+        headroom). System writers (gates, repair, VPN, remote parks, holds)
+        keep ``agent_budget=False`` under :data:`NEW_ITEMS_PER_HOUR`.
+
         Every changed revision starts unread: session presence cannot prove
         the new callout rendered. Only a subsequent per-item receipt or an
         explicit operator read gesture may acknowledge it.
-        Raises :class:`NotifyRefused` over the hourly new-item cap, and
-        :class:`NotificationStoreBusy` when contention outlasts the budget.
+        Raises :class:`NotifyRefused` over the unread or hourly new-item cap,
+        and :class:`NotificationStoreBusy` when contention outlasts the budget.
         """
+        body = self._prepare_notify(
+            session_id,
+            title=title,
+            body_md=body_md,
+            priority=priority,
+            key=key,
+            links=links,
+            anchor_id=anchor_id,
+            session_title=session_title,
+            agent_id=agent_id,
+            team_id=team_id,
+            now=now,
+            episode=episode,
+            suppress_banner=suppress_banner,
+            agent_budget=agent_budget,
+        )
+        return self._write(body, "notify")
+
+    def _prepare_notify(
+        self,
+        session_id: str,
+        *,
+        title: str,
+        body_md: str = "",
+        priority: str = "normal",
+        key: str = "",
+        links: Iterable[Mapping[str, Any]] | None = None,
+        anchor_id: str = "",
+        session_title: str = "",
+        agent_id: str = "",
+        team_id: str = "",
+        now: int | None = None,
+        episode: str = "",
+        suppress_banner: bool = False,
+        agent_budget: bool = False,
+    ) -> Callable[[sqlite3.Connection], NotifyOutcome]:
         if priority not in _PRIORITY_RANK:
             raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
         title = " ".join(str(title or "").split())[:TITLE_MAX]
@@ -1196,25 +1583,58 @@ class NotificationStore:
                     (session_id, key),
                 ).fetchone()
             if existing is None:
-                recent = conn.execute(
-                    "SELECT COUNT(*) FROM items WHERE session_id=? AND created_at>?",
-                    (session_id, stamp - _HOUR_MS),
-                ).fetchone()[0]
-                if int(recent) >= NEW_ITEMS_PER_HOUR:
-                    raise NotifyRefused(
-                        "rate_limited",
-                        f"refused: this conversation already raised {NEW_ITEMS_PER_HOUR} new "
-                        "items in the last hour. Pass a `key` so repeats update one item "
-                        "instead of adding another.",
+                if agent_budget:
+                    headroom = AGENT_HIGH_PRIORITY_HEADROOM if priority == "high" else 0
+                    unread_cap = AGENT_UNREAD_CAP + headroom
+                    active_unread = self._session_unread_count(conn, session_id)
+                    if active_unread >= unread_cap:
+                        existing_hint = self._format_session_unread_keys(conn, session_id)
+                        raise NotifyRefused(
+                            "unread_cap",
+                            f"refused: this session already has {active_unread} unread inbox "
+                            f"items{existing_hint}. Update an existing key in place (do not "
+                            "embed SHAs/timestamps/run IDs), wait for the operator to clear "
+                            "them, or keep routine updates in chat.",
+                        )
+                    hourly_cap = AGENT_NEW_ITEMS_PER_HOUR + headroom
+                    sys_sql, sys_params = self._exclude_system_keys_sql()
+                    recent = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM items "
+                            f"WHERE session_id=? AND created_at>? AND {sys_sql}",
+                            [session_id, stamp - _HOUR_MS, *sys_params],
+                        ).fetchone()[0]
                     )
+                    if recent >= hourly_cap:
+                        existing_hint = self._format_session_unread_keys(conn, session_id)
+                        raise NotifyRefused(
+                            "rate_limited",
+                            f"refused: this session already raised {recent} new inbox items "
+                            f"in the last hour{existing_hint}. Update an existing key in place "
+                            "(do not embed SHAs/timestamps/run IDs), wait for the hourly window "
+                            "to roll over, or keep routine updates in chat.",
+                        )
+                else:
+                    recent = conn.execute(
+                        "SELECT COUNT(*) FROM items WHERE session_id=? AND created_at>?",
+                        (session_id, stamp - _HOUR_MS),
+                    ).fetchone()[0]
+                    if int(recent) >= NEW_ITEMS_PER_HOUR:
+                        raise NotifyRefused(
+                            "rate_limited",
+                            f"refused: this conversation already raised {NEW_ITEMS_PER_HOUR} new "
+                            "items in the last hour. Pass a `key` so repeats update one item "
+                            "instead of adding another.",
+                        )
                 item_id = new_item_id()
                 seq = self._next_seq(conn)
                 read = False
                 conn.execute(
                     "INSERT INTO items (id, seq, session_id, session_title, agent_id, team_id, "
                     "priority, title, body_md, links_json, key, content_hash, revision, "
-                    "repeat_count, anchor_id, created_at, updated_at, read_rev, read_at, read_via) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?)",
+                    "repeat_count, anchor_id, created_at, updated_at, read_rev, read_at, "
+                    "read_via, delivered_rev, delivered_by, delivered_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         item_id,
                         seq,
@@ -1234,14 +1654,19 @@ class NotificationStore:
                         1 if read else 0,
                         stamp if read else None,
                         None,
+                        1 if suppress_banner else 0,
+                        "cooldown" if suppress_banner else None,
+                        stamp if suppress_banner else None,
                     ),
                 )
-                return NotifyOutcome("created", item_id, 1, 1, read, priority, seq)
+                session_unread = self._session_unread_count(conn, session_id)
+                return NotifyOutcome("created", item_id, 1, 1, read, priority, seq, session_unread)
 
             current = _row_dict(existing)
             item_id = str(current["id"])
             dismissed = current["dismissed"]
             if current["content_hash"] == digest:
+                session_unread = self._session_unread_count(conn, session_id)
                 return NotifyOutcome(
                     "absorbed" if dismissed else "unchanged",
                     item_id,
@@ -1250,6 +1675,7 @@ class NotificationStore:
                     bool(current["read"]),
                     str(current["priority"]),
                     int(current["seq"]),
+                    session_unread,
                 )
             revision = int(current["revision"]) + 1
             repeat = int(current["repeat_count"]) + 1
@@ -1274,10 +1700,22 @@ class NotificationStore:
             )
             seq = self._next_seq(conn)
             read = False
+            delivered_rev = revision if suppress_banner else int(current["delivered_rev"])
+            delivered_by = (
+                (str(current["delivered_by"] or "") or "cooldown")
+                if suppress_banner
+                else current["delivered_by"]
+            )
+            delivered_at = (
+                (current["delivered_at"] if current["delivered_at"] is not None else stamp)
+                if suppress_banner
+                else current["delivered_at"]
+            )
             conn.execute(
                 "UPDATE items SET seq=?, priority=?, title=?, body_md=?, links_json=?, "
                 "content_hash=?, revision=?, repeat_count=?, anchor_id=?, updated_at=?, "
-                "read_rev=?, read_at=?, read_via=?, dismissed_at=?, dismissed_via=? WHERE id=?",
+                "read_rev=?, read_at=?, read_via=?, dismissed_at=?, dismissed_via=?, "
+                "delivered_rev=?, delivered_by=?, delivered_at=? WHERE id=?",
                 (
                     seq,
                     priority,
@@ -1294,15 +1732,70 @@ class NotificationStore:
                     current["read_via"],
                     current["dismissed_at"] if stays_dismissed else None,
                     current["dismissed_via"] if stays_dismissed else None,
+                    delivered_rev,
+                    delivered_by,
+                    delivered_at,
                     item_id,
                 ),
             )
             action = "absorbed" if stays_dismissed else ("revived" if revive else "updated")
-            return NotifyOutcome(action, item_id, revision, repeat, read, priority, seq)
+            session_unread = self._session_unread_count(conn, session_id)
+            return NotifyOutcome(
+                action, item_id, revision, repeat, read, priority, seq, session_unread
+            )
 
-        return self._write(body, "notify")
+        return body
 
     # -- reads --------------------------------------------------------------
+
+    def remote_notice_candidates(
+        self, session_id: str, limit: int, *, include_team_restore: bool
+    ) -> list[dict[str, Any]]:
+        """The current unread typed episode (if enabled), then the ordinary page."""
+
+        def read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            if include_team_restore:
+                # One snapshot of the receipt and item. Even an unread older
+                # episode is history once superseded or cleared by reattachment.
+                current = conn.execute(
+                    "SELECT id, key, revision, priority, updated_at, team_restore_team_id, "
+                    "team_restore_code FROM items WHERE session_id=? AND dismissed_at IS NULL "
+                    "AND read_rev < revision AND revision=1 "
+                    "AND EXISTS (SELECT 1 FROM meta WHERE k=?) "
+                    "AND id=(SELECT v FROM meta WHERE k=?) AND substr(key, 1, ?)=?",
+                    (
+                        session_id,
+                        _TEAM_RESTORE_REFUSAL + session_id,
+                        _TEAM_RESTORE_CURRENT_ITEM + session_id,
+                        len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
+                        TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+                    ),
+                ).fetchone()
+                if current is not None:
+                    rows.append(dict(current))
+            # Local history and a pre-existing ordinary row in the reserved
+            # wire namespace must not take any slots in the ordinary scan.
+            rows.extend(
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, key, revision, priority, title, updated_at FROM items "
+                    "WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision "
+                    "AND substr(key, 1, ?) != ? AND substr(key, 1, ?) != ? "
+                    "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    (
+                        session_id,
+                        len(TEAM_NOT_ATTACHED_KEY_PREFIX),
+                        TEAM_NOT_ATTACHED_KEY_PREFIX,
+                        len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
+                        TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+                        limit,
+                    ),
+                )
+            )
+            return rows
+
+        return self._read(read, [], "remote_notice_candidates")
 
     def list_items(
         self,
@@ -1515,42 +2008,110 @@ class NotificationStore:
 
         return self._read(body, [], "history")
 
+    def recent_session_titles(
+        self,
+        session_id: str,
+        *,
+        since_ms: int,
+        limit: int = 3,
+        busy_timeout_ms: int = 250,
+    ) -> list[str]:
+        """Titles of recent undismissed items raised by ``session_id``.
+
+        Uses ``items_session(session_id, updated_at DESC)`` over a read-only
+        connection with a short bounded busy window and no retry so a peer
+        message provenance hint can never stall delivery on lock contention.
+        Returns ``[]`` without creating anything when the store does not exist.
+        """
+        if not session_id or limit <= 0:
+            return []
+
+        def body(conn: sqlite3.Connection) -> list[str]:
+            rows = conn.execute(
+                "SELECT title FROM items "
+                "WHERE session_id=? AND dismissed_at IS NULL AND updated_at>? "
+                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (session_id, int(since_ms), int(limit)),
+            ).fetchall()
+            return [str(row[0]) for row in rows if row[0]]
+
+        return self._read(
+            body, [], "recent_session_titles", busy_timeout_ms=busy_timeout_ms, retry=False
+        )
+
     def counts(self) -> tuple[int, int]:
         """``(unread_count, high_water)`` from two indexed reads.
+
+        ``priority='low'`` rows are badge-silent and excluded from
+        ``unread_count``; use :meth:`counts_with_low` to read both the badge
+        count and the silent ``low_unread_count`` in one snapshot.
 
         ``high_water`` is the last ``seq`` stamped (rows and ref marks share the
         counter), so it moves on every write including reads and dismisses —
         which is what a client bounding "mark all read" by it needs.
         """
+        unread, _low_unread, high_water = self.counts_with_low()
+        return unread, high_water
 
-        def body(conn: sqlite3.Connection) -> tuple[int, int]:
-            unread = conn.execute(
-                "SELECT COUNT(*) FROM items WHERE dismissed_at IS NULL AND read_rev < revision"
-            ).fetchone()[0]
-            row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
-            return int(unread), (int(row[0]) - 1 if row is not None else 0)
+    def counts_with_low(self) -> tuple[int, int, int]:
+        """``(unread_count, low_unread_count, high_water)`` in one snapshot.
 
-        return self._read(body, (0, 0), "counts")
+        ``unread_count`` counts badge-visible unread rows (``priority != 'low'``);
+        ``low_unread_count`` counts badge-silent ``priority = 'low'`` unread rows.
+        """
+
+        def body(conn: sqlite3.Connection) -> tuple[int, int, int]:
+            row = conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN priority != 'low' THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN priority = 'low' THEN 1 ELSE 0 END), 0) "
+                "FROM items WHERE dismissed_at IS NULL AND read_rev < revision"
+            ).fetchone()
+            meta = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+            return (
+                int(row[0]) if row is not None else 0,
+                int(row[1]) if row is not None else 0,
+                (int(meta[0]) - 1 if meta is not None else 0),
+            )
+
+        return self._read(body, (0, 0, 0), "counts")
 
     def counts_and_ref_states(
         self, refs: Sequence[str]
     ) -> tuple[int, int, dict[str, dict[str, Any]]]:
         """Read ``(unread_count, high_water, ref_states)`` in ONE read-only SQLite snapshot.
 
-        Combines :meth:`counts` and :meth:`ref_states` into a single explicit
-        read transaction on one connection so ``/notifications/count`` never
-        opens ``notifications.db`` twice and both halves observe one consistent
-        WAL snapshot. Returns ``(0, 0, {})`` without creating anything when the
-        database file does not exist.
+        ``priority='low'`` rows are badge-silent and excluded from
+        ``unread_count``. Returns ``(0, 0, {})`` without creating anything when
+        the database file does not exist.
+        """
+        unread, _low_unread, high_water, out = self.counts_with_low_and_ref_states(refs)
+        return unread, high_water, out
+
+    def counts_with_low_and_ref_states(
+        self, refs: Sequence[str]
+    ) -> tuple[int, int, int, dict[str, dict[str, Any]]]:
+        """Read ``(unread_count, low_unread_count, high_water, ref_states)`` in ONE snapshot.
+
+        Combines :meth:`counts_with_low` and :meth:`ref_states` into a single
+        explicit read transaction on one connection so ``/notifications/count``
+        never opens ``notifications.db`` twice and both halves observe one
+        consistent WAL snapshot. Returns ``(0, 0, 0, {})`` without creating
+        anything when the database file does not exist.
         """
         wanted = [ref for ref in refs if isinstance(ref, str)]
 
-        def body(conn: sqlite3.Connection) -> tuple[int, int, dict[str, dict[str, Any]]]:
+        def body(conn: sqlite3.Connection) -> tuple[int, int, int, dict[str, dict[str, Any]]]:
             conn.execute("BEGIN")
             try:
-                unread = conn.execute(
-                    "SELECT COUNT(*) FROM items WHERE dismissed_at IS NULL AND read_rev < revision"
-                ).fetchone()[0]
+                counts_row = conn.execute(
+                    "SELECT "
+                    "COALESCE(SUM(CASE WHEN priority != 'low' THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN priority = 'low' THEN 1 ELSE 0 END), 0) "
+                    "FROM items WHERE dismissed_at IS NULL AND read_rev < revision"
+                ).fetchone()
+                unread = int(counts_row[0]) if counts_row is not None else 0
+                low_unread = int(counts_row[1]) if counts_row is not None else 0
                 row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
                 high_water = int(row[0]) - 1 if row is not None else 0
                 out: dict[str, dict[str, Any]] = {}
@@ -1562,14 +2123,14 @@ class NotificationStore:
                         f"SELECT ref, read_at, seq FROM ref_state WHERE ref IN ({marks})", chunk
                     ):
                         out[str(ref_row["ref"])] = dict(ref_row)
-                return int(unread), high_water, out
+                return unread, low_unread, high_water, out
             finally:
                 conn.rollback()
 
-        return self._read(body, (0, 0, {}), "counts_and_ref_states")
+        return self._read(body, (0, 0, 0, {}), "counts_and_ref_states")
 
     def session_counts(self, *, through_seq: int | None = None) -> dict[str, dict[str, int]]:
-        """Per session: undismissed notify rows and their unread subset, ONE query.
+        """Per session: undismissed notify rows and their badge-unread subset, ONE query.
 
         WHY: the app's "Dismiss all from this conversation" header and confirm
         need, per conversation, the number of rows that gesture would clear. It
@@ -1579,13 +2140,17 @@ class NotificationStore:
         page's state/priority filters, bounded by ``through_seq`` so the figure
         is taken at the same snapshot as the list response's ``high_water``
         (rows re-stamped after it are outside what the response authorizes).
+        ``undismissed`` counts all undismissed rows (including ``low``) so
+        dismiss-all totals stay accurate; ``unread`` counts only badge-visible
+        unread rows (``priority != 'low'``).
         A session appears only when it has at least one undismissed row. Open
         asks are not rows here and are never counted: the reel never dismisses
         one (§2.3).
         """
         sql = (
             "SELECT session_id, COUNT(*), "
-            "COALESCE(SUM(CASE WHEN read_rev < revision THEN 1 ELSE 0 END), 0) "
+            "COALESCE(SUM(CASE WHEN read_rev < revision AND priority != 'low' "
+            "THEN 1 ELSE 0 END), 0) "
             "FROM items WHERE dismissed_at IS NULL"
         )
         params: list[Any] = []
@@ -1969,27 +2534,35 @@ class NotificationStore:
 
         return self._write(body, "release")
 
-    def reopen(self, item_id: str, revision: int, *, expect_via: str) -> bool:
-        """Bring a dismissed row back as a NEW EPISODE: live, unread AND unbannered.
+    def reopen(
+        self,
+        item_id: str,
+        revision: int,
+        *,
+        expect_via: str,
+        rearm_banner: bool = True,
+    ) -> bool:
+        """Bring a dismissed row back as a NEW EPISODE: live, unread, and optionally unbannered.
 
-        For a producer that closed a keyed row itself (the credential repair
-        inbox's ``mesh_repair``) and later finds the same key broken again under
-        the same key — the collapse rule answers ``absorbed`` for an unchanged
-        text, so the producer has to revive the row by hand.
+        For a producer that closed a keyed row itself (e.g. the credential repair
+        inbox's ``mesh_repair`` or team bridge's ``team_bridge_hold_cleared``) and
+        later finds the same condition open again under the same key — the collapse
+        rule answers ``absorbed`` for an unchanged text, so the producer has to
+        revive the row by hand.
 
         ONE TRANSACTION (#3522 follow-up, review m1 = QA Q4). It used to be an
         ``undismiss`` then an ``unread``, two commits; a reader between them saw
         a live row in a state no producer intended.
 
-        THE DELIVERY WATERMARK IS RELEASED (#3522 follow-up, QA Q3). The row
-        keeps its revision (the text did not change), and that revision was
-        bannered for the PREVIOUS episode, so ``undelivered`` skipped it and
-        ``claim_delivery`` refused it: an item and a badge, no banner, for a
-        login that died again. ``delivered_at`` goes too, as in
-        :meth:`release_delivery` — the cooldown suppresses repeat updates of ONE
-        episode, and the operator was told this one was over. The ladder's rules
-        are otherwise untouched: the reopened revision banners once, through the
-        same ``claim_delivery`` every other item uses.
+        THE DELIVERY WATERMARK IS RELEASED ONLY WHEN ``rearm_banner`` IS TRUE.
+        When ``rearm_banner=True`` (default), ``delivered_rev``, ``delivered_by``,
+        and ``delivered_at`` are cleared so the reopened episode banners once
+        through ``claim_delivery``. When ``rearm_banner=False`` (e.g. a flapping
+        credential re-breaking inside ``BANNER_COOLDOWN_MS``), ``delivered_rev``
+        is pinned to ``revision``, ``delivered_by`` keeps its claimant (or
+        ``'cooldown'`` when previously unclaimed), and ``delivered_at`` is pinned
+        to at least ``dismissed_at`` so the reopened row never leaks into
+        :meth:`undelivered` or fires a delayed banner after the cooldown expires.
 
         Token-bound on ``(id, revision)`` like :meth:`apply`; True when it wrote.
         A live row is left alone (``False``): reopening is for a settled row, and
@@ -2004,18 +2577,32 @@ class NotificationStore:
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
-                "SELECT revision, dismissed_at, dismissed_via FROM items WHERE id=?", (item_id,)
+                "SELECT revision, dismissed_at, dismissed_via, delivered_by, delivered_at "
+                "FROM items WHERE id=?",
+                (item_id,),
             ).fetchone()
             if row is None or int(row["revision"]) != int(revision):
                 return False
             if row["dismissed_at"] is None or str(row["dismissed_via"] or "") != expect_via:
                 return False
-            conn.execute(
-                "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
-                "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, delivered_rev=0, "
-                "delivered_by='', delivered_at=NULL WHERE id=?",
-                (self._next_seq(conn), item_id),
-            )
+            if rearm_banner:
+                conn.execute(
+                    "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
+                    "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, delivered_rev=0, "
+                    "delivered_by='', delivered_at=NULL WHERE id=?",
+                    (self._next_seq(conn), item_id),
+                )
+            else:
+                dismissed_at = int(row["dismissed_at"])
+                prev_delivered = int(row["delivered_at"]) if row["delivered_at"] is not None else 0
+                cooldown_anchor = max(prev_delivered, dismissed_at)
+                delivered_by = str(row["delivered_by"] or "") or "cooldown"
+                conn.execute(
+                    "UPDATE items SET seq=?, read_rev=0, read_at=NULL, read_via=NULL, "
+                    "read_surface=NULL, dismissed_at=NULL, dismissed_via=NULL, "
+                    "delivered_rev=revision, delivered_by=?, delivered_at=? WHERE id=?",
+                    (self._next_seq(conn), delivered_by, cooldown_anchor, item_id),
+                )
             return True
 
         return self._write(body, "reopen")

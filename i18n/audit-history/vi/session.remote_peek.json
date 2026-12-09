@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "session.remote_peek",
-  "history_sha256": "317c8a75cf4337fa440ed1fd521bd26607178d4e04c163b00e84f4079788a567",
+  "history_sha256": "daac96a98cf4c4e2f5233a8313fff677fa31a830be5f2a65822655ffda2c98b7",
   "entries": [
     {
       "locale": "vi",
@@ -22,6 +22,25 @@
       },
       "status": "passed",
       "note": "PR #4478 at fddaf6021c, one of one keys. Lane: radient/auto. English author: coder (peek: head/query/digest for peers; fc728feacd6c), openai/gpt-6.2-sol fallback after anthropic/claude-opus-5-5 quota failure. Translator: coder (#4478 i18n translate; 6052aeaa5e38) on a translation-only brief, openai/gpt-6.2-sol fallback after anthropic/claude-opus-5-5 HTTP 402 quota failure. Independent auditor: translation-auditor (2c42b87648f0), openai/gpt-6.2-sol fallback after anthropic/claude-opus-5-5 quota failure. Direct, informal-neutral Thử/hãy; lịch sử/cuộc trò chuyện; invariant byte/tin nhắn. Nonblocking MINOR: catalogue uses môi trường chạy vs house runtime; prefer socket của runtime. Commands and placeholders are byte-exact; remedies first, owning device last. Actual width 90/110 cells via Rich (524,288 bytes, 120 messages). No second audit required: narrow exceptional overflow guidance, not a primary surface or safety copy."
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.remote_peek",
+      "source_sha256": "3652d6c5a6327871c4121ddf1b32f891a1879711c26fed0e1c23791323edfd94",
+      "translator": {
+        "agent": "coder",
+        "model": "not disclosed in the audit brief (commit 30b4e9cab carries no model trailer)",
+        "date": "2026-12-07"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-07",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #4952 round 1 at 30b4e9cab (scope 0a1a565a0..30b4e9cab): two new keys journal_fallback and window_trimmed audited against en + context sidecar, i18n/glossary.md and i18n/style-guides/vi.md; display_too_large value byte-identical to base 0a1a565a0 (previously passed). Translator: coder subagent (commit 30b4e9cab; served model not disclosed in the audit brief, commit carries no model trailer). Independent auditor: reviewer session 5eab0eb65bc1 (pr1-w1-i18n-audit), anthropic/claude-opus-5-5, no fallback; not the translator. Mechanical: check.py ok; placeholders shown/requested/limit in en order, journal_fallback argument-free; NFC; no Cf/Cc or manual bidi controls; rendered through i18n.messages.render at shown=1/requested=2 and production shown=5/requested=50/limit=2,097,152. Count-neutral label phrasing, so no plural agreement with {shown}/{requested}/{limit}. No maxCells declared; both lines wrap in the 110-cell lane as en does. No repeated bạn (hãy mở); bước/phiên/thiết bị đang chạy phiên này consistent with display_too_large; nhật ký matches cli.team_bridge; byte invariant. Widths: note 215, footer 109."
     }
   ]
 }

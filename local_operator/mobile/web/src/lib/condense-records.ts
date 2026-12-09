@@ -88,6 +88,12 @@ type Base = {
 	 * optional and the model's time readers answer null when it is absent.
 	 */
 	ts?: number;
+	/**
+	 * True when this non-user row opens a distinct agent invocation (wake,
+	 * scheduled task, peer/monitor/job delivery, or post-`no_reply` resume).
+	 * Sparse: omitted when false.
+	 */
+	invocationStart?: boolean;
 	/** Existing admitted media stays owned by its wire row, never a receipt count. */
 	images?: readonly unknown[];
 	videos?: readonly unknown[];
@@ -185,6 +191,15 @@ function phaseOf(entry: TranscriptEntry): "composing" | "queued" | "running" | "
  * a rendering decision this module deliberately does not make.
  */
 export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
+	const mapped = mapCondenseRecord(entry);
+	if (mapped === null) return null;
+	if (entry.invocation_start === true && mapped.kind !== "user") {
+		return { ...mapped, invocationStart: true };
+	}
+	return mapped;
+}
+
+function mapCondenseRecord(entry: TranscriptEntry): CondenseRecord | null {
 	const id = rowKey(entry);
 	/*
 	 * NO PER-ROW TIME ON THIS WIRE (gap G1): `ts` stays absent, so every model
@@ -490,9 +505,31 @@ function senderOf(value: unknown): CondenseSender {
 /** Every wire row the model takes, in wire order. */
 export function toCondenseRecords(entries: readonly TranscriptEntry[]): CondenseRecord[] {
 	const records: CondenseRecord[] = [];
+	/*
+	 * Forward a wire `invocation_start: true` across any entry that maps to no
+	 * paintable row (blank/bookkeeping notices, `music_job_v1`, or transient
+	 * `reasoning` rows) onto the first subsequent paintable non-user row so an
+	 * invocation boundary is never dropped. A `user` row clears any pending
+	 * carry because it already opens a new run on its own.
+	 */
+	let carryInvocationStart = false;
 	for (const entry of entries) {
-		const record = toCondenseRecord(entry);
-		if (record !== null) records.push(record);
+		if (entry.invocation_start === true) carryInvocationStart = true;
+		let record = toCondenseRecord(entry);
+		if (record === null) continue;
+		if (record.kind === "user") {
+			carryInvocationStart = false;
+		} else if (carryInvocationStart) {
+			const isBlankAssistant =
+				record.kind === "assistant" && record.text.trim() === "";
+			if (!isBlankAssistant) {
+				if (record.invocationStart !== true) {
+					record = { ...record, invocationStart: true };
+				}
+				carryInvocationStart = false;
+			}
+		}
+		records.push(record);
 	}
 	return records;
 }

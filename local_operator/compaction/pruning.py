@@ -354,14 +354,15 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
 
 #: Minimum stale image count before the economic breakeven flush check
 #: evaluates whether blanking stale images repays rewriting the uncached
-#: conversation history. Set to 64 so normal visual/inspection sessions stay
+#: conversation history. Set to 48 so short/medium visual runs stay
 #: prefix-stable without visual amnesia or repeated full-history rewrites,
-#: while extreme 70+ frame GUI sessions can still shed dead screenshots once.
-STALE_FLUSH_ECONOMIC_MIN_FRAMES = 64
+#: while long GUI and mixed screenshot+image-read sessions can shed dead
+#: images once payback holds over full-history rewrite pricing.
+STALE_FLUSH_ECONOMIC_MIN_FRAMES = 48
 
 #: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
 #: before an economic stale-image flush may fire.
-STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
+STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 55_000
 
 #: Maximum payback horizon (in turns) for an economic stale-image flush:
 #: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) / freed_image_tokens``.
@@ -372,15 +373,17 @@ STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
 STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 10.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
-#: excess tool-read image reclamation activates, bounding extreme visual
-#: inspection loops that read many distinct image paths without ``captured_frame``
-#: annotations while keeping typical multi-image tasks intact. User-role images
-#: are never reclaimed.
-STALE_TOOL_READ_IMAGES_TRIGGER = 48
+#: excess tool-read image reclamation activates. Setting this to 16 (keeping
+#: newest 6) keeps normal multi-image reference sessions untouched while
+#: preventing 16-47 dead ``read`` images from inflating surviving rewrite tokens
+#: and blocking ``stale_frames_economic`` in mixed screenshot+read loops.
+#: Excess reads alone do not trigger a flush until a batch ceiling fires.
+#: User-role images are never reclaimed.
+STALE_TOOL_READ_IMAGES_TRIGGER = 16
 
 #: Number of newest unpruned, unstamped ``read`` image messages retained when
 #: :data:`STALE_TOOL_READ_IMAGES_TRIGGER` is reached.
-STALE_TOOL_READ_IMAGES_KEEP = 8
+STALE_TOOL_READ_IMAGES_KEEP = 6
 
 
 def _is_openai_provider(model: Any | None) -> bool:

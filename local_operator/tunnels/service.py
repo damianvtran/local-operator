@@ -1055,7 +1055,13 @@ async def run() -> int:
         # Proxy configuration and environment credentials are not forwarded to
         # either Radient or loopback harnesses. Both use explicit destinations.
         async with httpx.AsyncClient(
-            trust_env=False, timeout=httpx.Timeout(15, read=None)
+            trust_env=False,
+            timeout=httpx.Timeout(15, read=None),
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=32,
+                keepalive_expiry=60.0,
+            ),
         ) as client:
             api = RadientTunnels(int(value["credential_id"]), client)
             try:

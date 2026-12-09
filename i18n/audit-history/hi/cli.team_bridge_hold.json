@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.team_bridge_hold",
-  "history_sha256": "f26f5927f267939acab55f81eea64b192b998ed16c80f8ca3cabfb689de77a8c",
+  "history_sha256": "c9f3bfd15048c8664b7e7a8f4cb7e29e76ac2a213e2810792de7c194947eb737",
   "entries": [
     {
       "locale": "hi",
@@ -24,6 +24,69 @@
       },
       "status": "passed",
       "note": "Independent audit (not the translator) of cli.team_bridge_hold at source hash acc428129160: 8/8 keys present in en order, ICU placeholder/plural structure parity with en ({count} only), required CLDR arms for the locale rendered at counts 1/2/5/21/22 with the repo formatter, NFC, no stray/bidi/zero-width controls, no ASCII apostrophe. Safety meaning checked against the en .context.json: held.* says the message was HELD (not delivered/approved/safe) and names no sender/place/body; delivered.body says only that the agent may READ it (no 'approved'/'accepted'); discarded.body says discarded and the sender was told it was NOT delivered (no 'deleted'/'blocked'); 'Agent messages' product name, 'held' term and the address register match cli.team_bridge_alert / cli.team_bridge in this locale. Pronoun आप; 'एजेंट संदेश', 'रोका गया' and 'पहुँचाना' (deliver) match the alert/receiver precedent; nukta spellings (इंतज़ार) correct per hi.md; खारिज (Discard) is the catalogue's existing dismiss word (relay.asks) and is unambiguous, unlike छोड़ें ('leave'). Verb number and the oblique agree in both arms ('रोका गया 1 और संदेश … रहा है' / 'रोके गए 2 और संदेश … रहे हैं'). one/other present. Dispositions: 0 blocker / 0 major unresolved. Single independent audit pass; no cross-model second audit; no native-speaker or rendered-frame certification."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.team_bridge_hold",
+      "source_sha256": "d3510a4a9e6a19d948b2a22e83cfee4b980f0d09c1e8a2bc5f12fdbf0a38c54d",
+      "translator": {
+        "agent": "i18n-translator (coder, lopdev team)",
+        "session": "bc7f2a870c02",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team task subagent)",
+        "session": "0d4676cae58f",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent consolidated audit (not the translator) of the whole namespace at d3510a4a9e6a: 9/9 keys, NFC, ICU parity (check.py --catalogues-only 0 problems), CLDR arms of more.body rendered at 0/1/2/5/21/22/101 (+1e6 fr/es). review.body: held for review + open Agent messages to deliver/discard; no sender/reason/body/hold code; no work-scope meaning; 2nd sentence byte-identical to held.body. 0 blocker/0 major. Single independent pass; no cross-model second audit. Three optional wording nits the auditor suggested (es 'dirigido a tu agente', zh-CN '待你审阅', vi 'để xem xét') were applied by the translator after the pass; wording-only, so the audit stands."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.team_bridge_hold",
+      "source_sha256": "d3510a4a9e6a19d948b2a22e83cfee4b980f0d09c1e8a2bc5f12fdbf0a38c54d",
+      "translator": {
+        "agent": "i18n-translator (coder, lopdev team)",
+        "session": "bc7f2a870c02",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor 2 (lopdev team task subagent, second independent audit)",
+        "session": "3601c89505bd",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Second independent audit (neither the translator nor the first auditor) of the whole namespace at source hash d3510a4a9e6a. It covers the final catalogue bytes at e05ed0b66, including the es/zh-CN/vi review.body wording changed after audit 1. 9/9 keys, NFC, check.py --catalogues-only 0 problems. more.body CLDR arms rendered at 0/1/2/3/5/11/21/22/25/101/1e6/1.5e6. review.body: held for review, open Agent messages to deliver or discard; no sender, reason, body or hold code; no work-scope meaning; 2nd sentence byte-identical to held.body. 0 blocker / 0 major. Same model as audit 1 (not cross-model). No native-speaker or rendered-frame certification."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.team_bridge_hold",
+      "source_sha256": "9b4eef1d47205bee20f38adbd1d9598bb245d9048bfa77646493b2eccb916583",
+      "translator": {
+        "agent": "i18n-translator (coder, lopdev team; hub job 40971cb4a449)",
+        "session": "40971cb4a449",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team task subagent)",
+        "session": "8af59531e54f",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent consolidated audit (not the translator) of the whole namespace at source hash 9b4eef1d4720: 10/10 keys, NFC, no bidi/zero-width controls, no placeholders (check.py --catalogues-only 0 problems). The 9 pre-existing keys are byte-identical to the twice-audited d3510a4a9e6a rows; the only new key is superseded.body (409 hold_superseded refusal on Deliver/Discard of a held message the sender edited). Rendered through cli_team_bridge_hold.superseded_body().envelope(locale=...). hi: 'इस संदेश में बदलाव किया जा चुका है। इसके बजाय नए संस्करण की समीक्षा करें।' Passed: 'समीक्षा' matches the namespace's review term, 'बदलाव' and 'संस्करण' are the catalogue's dominant terms (79 and 46 uses), 'इसके बजाय' carries 'instead', '।' as neighbours. 0 findings. Translator and auditor are the same model (anthropic/claude-opus-5-5), so this is not cross-model; single independent pass, no second audit. No native-speaker or rendered-frame certification."
     }
   ]
 }

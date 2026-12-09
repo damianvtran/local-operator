@@ -771,10 +771,11 @@ class DesktopFeed:
         self._notifications_fingerprint: tuple[tuple[int, int, int] | None, ...] | None = None
         self._asks_token: int | None = None
         self._asks_probed_at = 0.0
-        #: The last ``(revision, unread_count, waiting_count)`` published, so a
-        #: doorbell that moved without changing the counts or the high-water
-        #: mark (a WAL checkpoint, a no-op connect) publishes nothing.
-        self._notifications_seen: tuple[int, int, int, int] | None = None
+        #: The last ``(revision, unread_count, low_unread_count, waiting_count,
+        #: waiting_unread_count)`` published, so a doorbell that moved without
+        #: changing the counts or the high-water mark (a WAL checkpoint, a no-op
+        #: connect) publishes nothing.
+        self._notifications_seen: tuple[int, int, int, int, int] | None = None
         # Approval records are atomically replaced in two flat directories.
         # Their directory stats are the cheap cross-process doorbell; expiry
         # also owes a read even when no file moves. No network/peer is dialled.
@@ -2725,12 +2726,13 @@ class DesktopFeed:
             return
         self._asks_pending = False
         self._notifications_seen = state
-        revision, unread, waiting, waiting_unread = state
+        revision, unread, low_unread, waiting, waiting_unread = state
         self._publish(
             "notifications",
             {
                 "revision": revision,
                 "unread_count": unread,
+                "low_unread_count": low_unread,
                 "waiting_count": waiting,
                 "waiting_unread_count": waiting_unread,
             },
@@ -2813,7 +2815,7 @@ class DesktopFeed:
         self._approvals_pair_request = pair_request
         self._approvals_pairing = pairing
 
-    def _notifications_state_or_none(self) -> tuple[int, int, int, int] | None:
+    def _notifications_state_or_none(self) -> tuple[int, int, int, int, int] | None:
         """The inbox counts, or ``None`` when the store cannot be read (CD1).
 
         AN OPTIONAL STORE MUST NOT KILL THE FEED. ``_take_baseline`` runs inside
@@ -2841,7 +2843,7 @@ class DesktopFeed:
                 )
             return None
 
-    def _notifications_state(self) -> tuple[int, int, int, int]:
+    def _notifications_state(self) -> tuple[int, int, int, int, int]:
         """Total pending and unread pending asks stay distinct on the wire."""
         from local_operator.notifications.items import counts
 
@@ -2849,6 +2851,7 @@ class DesktopFeed:
         return (
             state["high_water"],
             state["unread_count"],
+            state["low_unread_count"],
             state["waiting_count"],
             state["waiting_unread_count"],
         )
@@ -3625,8 +3628,9 @@ class DesktopFeed:
             {
                 "revision": inbox[0],
                 "unread_count": inbox[1],
-                "waiting_count": inbox[2],
-                "waiting_unread_count": inbox[3],
+                "low_unread_count": inbox[2],
+                "waiting_count": inbox[3],
+                "waiting_unread_count": inbox[4],
             }
             if inbox is not None
             else None

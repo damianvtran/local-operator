@@ -1074,11 +1074,12 @@ class NotificationsView(Vertical):
                 # from `hint_read`+`filter_all` to avoid invalidating seven
                 # audited rows for two words; the copy round owns the real one).
                 snapshot = self.snapshot
-                if (
-                    snapshot is not None
-                    and (snapshot.unread_count + snapshot.waiting_unread_count) > 0
-                ):
-                    labels.append(("A", _t(_k.hint_mark_all())))
+                if snapshot is not None:
+                    visible_unread = snapshot.unread_count + snapshot.waiting_unread_count
+                    if self.filters.priority == "any":
+                        visible_unread += snapshot.low_unread_count
+                    if visible_unread > 0:
+                        labels.append(("A", _t(_k.hint_mark_all())))
                 labels.append(("u", read_label))
                 labels.extend(self._open_hint(row))
                 labels.append(("f", _t(_k.hint_filter())))

@@ -23,6 +23,8 @@ receipt (it needs a Session fixture, not a fixture shape substitution).
 from __future__ import annotations
 
 import sqlite3
+import sys
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -214,11 +216,32 @@ class _FakeStore:
 
 
 @pytest.fixture(autouse=True)
-def _boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The two boundaries the hook consults, substituted at their modules."""
+def _boundaries(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The two boundaries the hook consults, substituted at their modules.
 
+    Sweeps ``sys.modules`` on teardown so any ``local_operator.*`` or sibling
+    ``tests.*`` module lazily imported while ``bridge_store.Store`` is faked
+    cannot keep a stale reference to ``_FakeStore`` across subsequent tests.
+    """
+    real_store = bridge_store.Store
     monkeypatch.setattr(fence_mod, "authority_fence", lambda runtime: None)
     monkeypatch.setattr(bridge_store, "Store", _FakeStore)
+    try:
+        yield
+    finally:
+        for name, mod in list(sys.modules.items()):
+            if (
+                name == __name__
+                or not name.startswith(("local_operator.", "tests."))
+                or mod is None
+            ):
+                continue
+            mod_dict = getattr(mod, "__dict__", None)
+            if not isinstance(mod_dict, dict):
+                continue
+            for attr, val in list(mod_dict.items()):
+                if val is _FakeStore:
+                    setattr(mod, attr, real_store)
 
 
 def _recorder(monkeypatch: pytest.MonkeyPatch, calls: list[Any]) -> None:

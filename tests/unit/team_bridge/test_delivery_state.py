@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -111,6 +112,7 @@ _SCREENING_UNAVAILABLE = {
     "body_unavailable",
     "body_hash_mismatch",
     "mismatched_id",
+    "edit_binding_mismatch",
     "sender_malformed",
     "attachments_malformed",
     "envelope_missing",
@@ -175,6 +177,10 @@ _AWAITING_REVIEW = {
     "reply_truncated",
     "bounce_without_category",
     "work_scope_hold",
+    # human message edit: a revision of a held/rejected message waits for the
+    # owner, and a subject an edit replaced is terminal (never re-screened)
+    "edit_review",
+    "hold_superseded",
     # content this build can never screen
     "size_exceeded",
     "invalid_content",
@@ -484,7 +490,10 @@ def _rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **wire: Any):
     published: list[dict[str, Any]] = []
     admit_kwargs: list[dict[str, Any]] = []
 
-    async def put_delivery_state(self: FakeWire, cid: str, mid: str, **kwargs: Any):
+    async def put_delivery_state(
+        self: FakeWire, cid: str, mid: str, *, pre_http_guard: Callable[[], None], **kwargs: Any
+    ):
+        pre_http_guard()  # host-only, exactly as the real client dispatches the PUT
         published.append({"conversation_id": cid, "message_id": mid, **kwargs})
         if wire.get("put_raises"):
             raise wire["put_raises"]

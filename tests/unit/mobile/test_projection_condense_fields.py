@@ -440,3 +440,279 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
     live = {row.id for row in projection.transcript}
     assert "c-binding" not in live
     assert "m-bridge" in live, "the neighbouring delivery must still paint"
+
+
+def test_mobile_invocation_start_sparse_wire_durable_and_live_projection(tmp_path: Any) -> None:
+    """Mobile wire, durable rebuild/tail, ``no_reply`` fold, and live ``ProjectionFold``
+    all stamp sparse ``invocation_start`` identically without leaking onto plain rows."""
+    import asyncio
+    import time
+
+    from local_operator.harness.types import (
+        AgentEndEvent,
+        AgentStartEvent,
+        CustomMessage,
+        Message,
+        TextContent,
+        ToolCall,
+        ToolExecutionEndEvent,
+        ToolExecutionStartEvent,
+        ToolResult,
+    )
+    from local_operator.mobile.durable import DurableFoldCache
+    from local_operator.mobile.projection import (
+        ProjectionFold,
+        cap_projection_frame,
+        fold_messages_to_entries,
+    )
+    from local_operator.mobile.types import SessionProjection, TranscriptEntry
+    from local_operator.session.transcript import Transcript
+
+    # 1. Sparse serialization on TranscriptEntry and capped frames.
+    plain_entry = TranscriptEntry(id="e1", kind="tool", tool_name="bash", tool_state="done")
+    marked_entry = TranscriptEntry(
+        id="e2", kind="tool", tool_name="bash", tool_state="done", invocation_start=True
+    )
+    assert "invocation_start" not in plain_entry.to_json()
+    assert marked_entry.to_json()["invocation_start"] is True
+
+    proj = SessionProjection(session_id="s-sparse", pid=1, transcript=[plain_entry, marked_entry])
+    frame, _ = cap_projection_frame(proj)
+    assert "invocation_start" not in frame["transcript"][0]
+    assert frame["transcript"][1]["invocation_start"] is True
+    rebuilt = _projection_from_json(proj.to_json(), session_record())
+    assert rebuilt.transcript[0].invocation_start is False
+    assert rebuilt.transcript[1].invocation_start is True
+
+    # 2. fold_messages_to_entries: settled no_reply sets invocation_start on next wake/tool;
+    #    errored no_reply does NOT split; invocation_start_message_ids forwards onto first tool.
+    def tool_pair(aid: str, cid: str, name: str, *, is_error: bool = False) -> list[Message]:
+        a_msg = Message.assistant()
+        a_msg.id = aid
+        a_msg.tool_calls = [ToolCall(id=cid, name=name, arguments={"cmd": "x"})]
+        r_msg = Message.tool_result(
+            ToolResult(
+                tool_call_id=cid,
+                tool_name=name,
+                content=[TextContent(text="err" if is_error else "ok")],
+                is_error=is_error,
+            )
+        )
+        r_msg.id = f"r-{cid}"
+        return [a_msg, r_msg]
+
+    hist: list[Any] = [
+        *tool_pair("a1", "c1", "bash"),
+        *tool_pair("a-nr-ok", "c-nr-ok", "no_reply", is_error=False),
+        *tool_pair("a2", "c2", "read"),
+        *tool_pair("a-nr-err", "c-nr-err", "no_reply", is_error=True),
+        *tool_pair("a3", "c3", "grep"),
+        *tool_pair("a4", "c4", "edit"),
+    ]
+    entries = fold_messages_to_entries(hist, invocation_start_message_ids={"a4"})
+    by_call = {e.tool_call_id: e for e in entries if e.kind == "tool"}
+    assert "c-nr-ok" not in by_call  # settled non-error no_reply is stripped
+    assert by_call["c1"].invocation_start is False
+    assert by_call["c2"].invocation_start is True  # follows stripped settled no_reply
+    assert by_call["c3"].invocation_start is False  # errored no_reply must NOT split
+    assert by_call["c4"].invocation_start is True  # invocation_start_message_ids on assistant
+
+    # 3. DurableFoldCache: attention_started (wake, hidden wake, opener == "job_result",
+    #    and mid-turn busy=true control) produces identical stamps on rebuild AND _apply_tail.
+    sdir = tmp_path / "sess-durable-inv"
+    sdir.mkdir()
+    transcript = Transcript(sdir)
+
+    async def write_part1() -> None:
+        u1 = Message.user("Start monitoring")
+        u1.id = "u-1"
+        await transcript.append_custom("attention_started", {"token": "tok-u", "opener": "user"})
+        await transcript.append_message(u1)
+        a_ans = Message.assistant()
+        a_ans.id = "a-ans"
+        a_ans.content = [TextContent(text="Ready.")]
+        await transcript.append_message(a_ans)
+
+        # Wake 1 (visible wake + tool + busy mid-turn wake with no attention_started)
+        await transcript.append_custom("attention_started", {"token": "tok-w1", "opener": "wake"})
+        w1 = CustomMessage(
+            id="w-1", custom_type="wake_prompt", attribution="system", details={"text": "Wake 1"}
+        )
+        await transcript.append_message(w1)
+        for m in tool_pair("a-w1", "c-w1", "bash"):
+            await transcript.append_message(m)
+        w_busy = CustomMessage(
+            id="w-busy",
+            custom_type="wake_prompt",
+            attribution="system",
+            details={"text": "Mid-turn busy wake"},
+        )
+        await transcript.append_message(w_busy)
+        for m in tool_pair("a-busy", "c-busy", "read"):
+            await transcript.append_message(m)
+
+    asyncio.run(write_part1())
+
+    # Load into cache before appending hidden wake + job_result to exercise incremental _apply_tail!
+    cache = DurableFoldCache()
+    initial = cache.load(sdir)
+    assert initial is not None
+
+    async def write_part2() -> None:
+        # Append hidden wake (skips hidden wake_prompt, stamps first tool)
+        await transcript.append_custom("attention_started", {"token": "tok-h2", "opener": "wake"})
+        w_hid = CustomMessage(
+            id="w-hid",
+            custom_type="wake_prompt",
+            attribution="system",
+            details={"text": "patience", "hidden": True},
+        )
+        await transcript.append_message(w_hid)
+        for m in tool_pair("a-h2", "c-h2", "grep"):
+            await transcript.append_message(m)
+
+        # Append already-durable job_result BEFORE attention_started(opener="job_result")
+        jr = CustomMessage(
+            id="jr-3",
+            custom_type="job_result",
+            attribution="system",
+            details={"text": "Nightly build passed"},
+        )
+        await transcript.append_message(jr)
+
+    asyncio.run(write_part2())
+    # Prime incremental tail right between job_result and attention_started(opener="job_result")!
+    mid_tail = cache.load(sdir)
+    assert mid_tail is not None
+
+    async def write_part3() -> None:
+        await transcript.append_custom(
+            "attention_started",
+            {"token": "tok-jr", "opener": "job_result", "input_count": 1},
+        )
+        for m in tool_pair("a-jr3", "c-jr3", "edit"):
+            await transcript.append_message(m)
+
+    asyncio.run(write_part3())
+
+    tail_state = cache.load(sdir)
+    fresh_state = DurableFoldCache().load(sdir)
+    assert tail_state is not None and fresh_state is not None
+
+    def stamped_keys(entries_list: list[TranscriptEntry]) -> set[str]:
+        return {
+            (f"call:{e.tool_call_id}" if e.kind == "tool" else e.id)
+            for e in entries_list
+            if e.invocation_start
+        }
+
+    expected_stamps = {"w-1", "call:c-h2", "jr-3"}
+    assert stamped_keys(tail_state.render) == expected_stamps
+    assert stamped_keys(fresh_state.render) == expected_stamps
+
+    # 4. Live ProjectionFold: wake receipt before AgentStartEvent stays ONE invocation,
+    #    second wake splits cleanly, mid-turn delivery does not stamp, and activity clock resets.
+    live_proj = SessionProjection(session_id="s-live-inv", pid=1)
+    live_fold = ProjectionFold(live_proj)
+    live_fold.fold_event(AgentStartEvent())
+    t_start_1 = live_fold._activity_started_at
+    assert t_start_1 is not None
+    live_fold.fold_event(ToolExecutionStartEvent(tool_call_id="lc1", tool_name="bash", args={}))
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="lc1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="lc1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+            is_error=False,
+        )
+    )
+    # Mid-turn busy=true wake delivery while still streaming must NOT stamp invocation_start.
+    live_fold.note_nonpeer_delivery(
+        "Mid-turn busy wake", message_id="m-busy", custom_type="wake_prompt"
+    )
+    live_fold.fold_event(AgentEndEvent())
+    assert live_fold._activity_started_at is None
+    assert live_proj.activity_started_s is None
+
+    # Idle wake arrives BEFORE AgentStartEvent -> stamped once, next tool does NOT double-stamp.
+    live_fold.note_nonpeer_delivery("Wake 2", message_id="m-w2", custom_type="wake_prompt")
+    time.sleep(0.01)
+    live_fold.fold_event(AgentStartEvent())
+    assert live_fold._activity_started_at is not None
+    assert live_fold._activity_started_at > t_start_1
+    live_fold.fold_event(ToolExecutionStartEvent(tool_call_id="lc2", tool_name="read", args={}))
+    live_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="lc2",
+            tool_name="read",
+            result=ToolResult(
+                tool_call_id="lc2", tool_name="read", content=[TextContent(text="ok")]
+            ),
+            is_error=False,
+        )
+    )
+    live_fold.fold_event(AgentEndEvent())
+
+    # Hidden wake: AgentStartEvent with no preceding receipt -> stamps first tool lc3!
+    live_fold.fold_event(AgentStartEvent())
+    live_fold.fold_event(ToolExecutionStartEvent(tool_call_id="lc3", tool_name="grep", args={}))
+    live_by_id = {e.id: e for e in live_proj.transcript}
+    assert live_by_id["tc-lc1"].invocation_start is True
+    assert live_by_id["m-busy"].invocation_start is False
+    assert live_by_id["m-w2"].invocation_start is True
+    assert live_by_id["tc-lc2"].invocation_start is False
+    assert live_by_id["tc-lc3"].invocation_start is True
+
+    # 5. Live attach parity (MAJOR-1): live attach reading session.history() +
+    #    invocation_start_ids_for_session(session) matches cold DurableFoldCache
+    #    on non-no_reply wakes, hidden wakes, and job_result invocations.
+    from types import SimpleNamespace
+
+    from local_operator.mobile.durable import invocation_start_ids_for_session
+
+    live_attach_session = SimpleNamespace(
+        transcript=transcript,
+        history=lambda: list(fresh_state.history),
+    )
+    attach_proj = SessionProjection(session_id="sess-durable-inv", pid=1)
+    attach_fold = ProjectionFold(attach_proj)
+    attach_fold.fold_history(
+        live_attach_session.history(),
+        invocation_start_message_ids=invocation_start_ids_for_session(live_attach_session),
+    )
+    assert stamped_keys(attach_proj.transcript) == expected_stamps
+
+    # In-memory double without on-disk directory falls back to transcript.entries().
+    mem_entries = list(transcript.entries())
+    mem_session = SimpleNamespace(
+        transcript=SimpleNamespace(directory=None, entries=lambda: mem_entries),
+        history=lambda: list(fresh_state.history),
+    )
+    assert invocation_start_ids_for_session(mem_session) == fresh_state.invocation_start_ids
+
+    # 6. User-turn sparsity (MINOR-3): note_user_message -> AgentStartEvent does NOT
+    #    stamp invocation_start on the user turn's first tool, while a subsequent
+    #    idle wake still stamps cleanly.
+    user_proj = SessionProjection(session_id="s-user-sparse", pid=1)
+    user_fold = ProjectionFold(user_proj)
+    user_fold.note_user_message("Check tests", message_id="u-prompt")
+    user_fold.fold_event(AgentStartEvent())
+    user_fold.fold_event(ToolExecutionStartEvent(tool_call_id="uc1", tool_name="bash", args={}))
+    user_fold.fold_event(
+        ToolExecutionEndEvent(
+            tool_call_id="uc1",
+            tool_name="bash",
+            result=ToolResult(
+                tool_call_id="uc1", tool_name="bash", content=[TextContent(text="ok")]
+            ),
+            is_error=False,
+        )
+    )
+    user_fold.fold_event(AgentEndEvent())
+    user_fold.fold_event(AgentStartEvent())
+    user_fold.fold_event(ToolExecutionStartEvent(tool_call_id="uw2", tool_name="read", args={}))
+    user_by_id = {e.id: e for e in user_proj.transcript}
+    assert user_by_id["tc-uc1"].invocation_start is False
+    assert user_by_id["tc-uw2"].invocation_start is True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 import venv
@@ -1495,9 +1496,24 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
         text=True,
     )
     assert proc_pin_ok.returncode == 0, proc_pin_ok.stderr
-    assert pin_out_ok.read_text(encoding="utf-8").strip() == (
-        'keys=["test-cache-v1-linux-py3.13-0123456789abcdef-100-1",'
+    pin_ok_kv = dict(
+        line.split("=", 1)
+        for line in pin_out_ok.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert pin_ok_kv["keys"] == (
+        '["test-cache-v1-linux-py3.13-0123456789abcdef-100-1",'
         '"test-cache-v1-linux-py3.13-fedcba9876543210-99-2"]'
+    )
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", pin_ok_kv["uv_exclude_newer"])
+    assert "uv_exclude_newer" in jobs["precondition"]["outputs"]
+    install_step = step_by_name["Install dependencies"]
+    assert "UV_EXCLUDE_NEWER" not in install_step["env"]
+    assert install_step["env"]["PIN_UV_EXCLUDE_NEWER"] == (
+        "${{ needs.precondition.outputs.uv_exclude_newer || '' }}"
+    )
+    assert '${PIN_UV_EXCLUDE_NEWER:+--exclude-newer "$PIN_UV_EXCLUDE_NEWER"}' in str(
+        install_step["run"]
     )
 
     curl_fail_dir = tmp_path / "curl_fail"
@@ -1520,7 +1536,13 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
         text=True,
     )
     assert proc_pin_fail.returncode == 0, proc_pin_fail.stderr
-    assert pin_out_fail.read_text(encoding="utf-8").strip() == "keys=[]"
+    pin_fail_kv = dict(
+        line.split("=", 1)
+        for line in pin_out_fail.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert pin_fail_kv["keys"] == "[]"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", pin_fail_kv["uv_exclude_newer"])
 
     # Live `Prepare cross-branch test cache` test against a real 2-commit git repo
     # so `HEAD^1` extraction of all 4 scripts is exercised end-to-end.
@@ -3210,3 +3232,1367 @@ def test_ci_test_cache_hooks_ignore_patched_os_path_and_stat(tmp_path: Path) -> 
     assert tc.filter_targets(repo, cache_path, ["tests/unit/test_patched_os_path.py"]).misses == (
         "tests/unit/test_patched_os_path.py",
     )
+
+
+def test_memoized_tarjan_closure_nfkc_pep562_and_incremental_gates_equivalence(
+    tmp_path: Path,
+) -> None:
+    """Memoized SCC closures, NFKC PEP 562 filter, and incremental gates match exact semantics."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "tests" / "unit" / "conftest.py").write_text(
+        "from local_operator import cyc_a\n", encoding="utf-8"
+    )
+
+    # 1. Mutual eager cycle + diamond + non-ASCII file (without __getattr__) + NFKC __getattr__.
+    (repo / "local_operator" / "cyc_leaf.py").write_text(
+        "# em-dash — ok\nL = 1\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "cyc_a.py").write_text(
+        "from local_operator import cyc_b\nfrom local_operator.cyc_leaf import L\nA = L\n",
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "cyc_b.py").write_text(
+        "from local_operator import cyc_a\nB = 2\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_shared.py").write_text("S = 3\n", encoding="utf-8")
+    (repo / "local_operator" / "dia_l.py").write_text(
+        "from local_operator.dia_shared import S\nDL = S\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_r.py").write_text(
+        "from local_operator.dia_shared import S\nDR = S\n", encoding="utf-8"
+    )
+    (repo / "local_operator" / "dia_top.py").write_text(
+        "from local_operator.dia_l import DL\nfrom local_operator.dia_r import DR\n",
+        encoding="utf-8",
+    )
+
+    # Mutual PEP 562 cycle between two lazy packages (pep_a <-> pep_b) + leaf + unmapped sibling.
+    pep_a = repo / "local_operator" / "pep_a"
+    pep_b = repo / "local_operator" / "pep_b"
+    pep_a.mkdir(parents=True)
+    pep_b.mkdir(parents=True)
+    (pep_a / "leaf_a.py").write_text("LA = 1\n", encoding="utf-8")
+    (pep_a / "extra_a.py").write_text("EA = 2\n", encoding="utf-8")
+    (pep_a / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {\n"
+        "    'LA': ('.leaf_a', 'LA'),\n"
+        "    'FROM_B': ('local_operator.pep_b', 'LB'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    if name == 'EXTRA':\n"
+        "        return importlib.import_module('.extra_a', __name__).EA\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+    (pep_b / "leaf_b.py").write_text("LB = 10\n", encoding="utf-8")
+    (pep_b / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {\n"
+        "    'LB': ('.leaf_b', 'LB'),\n"
+        "    'BACK_TO_A': ('local_operator.pep_a', 'LA'),\n"
+        "}\n"
+        "def __getattr__(name):\n"
+        "    if name in _EXPORTS:\n"
+        "        m, a = _EXPORTS[name]\n"
+        "        return getattr(importlib.import_module(m, __name__), a)\n"
+        "    raise AttributeError(name)\n",
+        encoding="utf-8",
+    )
+
+    # NFKC-normalized `__getattr__` (italic `g` U+1D454) must NOT bypass the fast filter.
+    nfkc_pkg = repo / "local_operator" / "nfkc_pkg"
+    nfkc_pkg.mkdir(parents=True)
+    (nfkc_pkg / "hidden.py").write_text("H = 7\n", encoding="utf-8")
+    (nfkc_pkg / "__init__.py").write_text(
+        "import importlib\n"
+        "_EXPORTS = {'H': ('.hidden', 'H')}\n"
+        "def __\U0001d454etattr__(name):\n"
+        "    m, a = _EXPORTS[name]\n"
+        "    return getattr(importlib.import_module(m, __name__), a)\n",
+        encoding="utf-8",
+    )
+
+    def _ref_expand_closure(
+        res: tc._TopLevelImportResolver,
+        seed_py_files: list[str],
+        *,
+        pep562_roots: list[str] | None = None,
+        pep562_attrs: list[tuple[str, str]] = [],
+    ) -> set[str]:
+        """Unmemoized reference BFS matching the exact pre-Tarjan contract."""
+        if pep562_roots is None:
+            seen: set[str] = set()
+            stack: list[str] = []
+            for f in seed_py_files:
+                if f not in seen:
+                    seen.add(f)
+                    if f not in tc._GLOBAL_CONFTEST_FILES:
+                        stack.append(f)
+                for init_rel in res._ancestor_pkg_inits(f):
+                    if init_rel not in seen:
+                        seen.add(init_rel)
+                        if init_rel not in tc._GLOBAL_CONFTEST_FILES:
+                            stack.append(init_rel)
+            while stack:
+                cur = stack.pop()
+                for dep in res.direct_top_level_imports(cur):
+                    if dep not in seen:
+                        seen.add(dep)
+                        stack.append(dep)
+            return seen
+        seen = set()
+        eager_stack: list[str] = []
+        pep_expanded: set[str] = set()
+        pep_stack: list[str] = []
+        attr_seen: set[tuple[str, str]] = set()
+        attr_stack: list[tuple[str, str]] = []
+
+        def enq_e(r: str) -> None:
+            if r not in seen:
+                seen.add(r)
+                if r not in tc._GLOBAL_CONFTEST_FILES:
+                    eager_stack.append(r)
+            for init_rel in res._ancestor_pkg_inits(r):
+                if init_rel not in seen:
+                    seen.add(init_rel)
+                    if init_rel not in tc._GLOBAL_CONFTEST_FILES:
+                        eager_stack.append(init_rel)
+
+        def enq_p(r: str) -> None:
+            enq_e(r)
+            if r not in pep_expanded and r not in tc._GLOBAL_CONFTEST_FILES:
+                pep_expanded.add(r)
+                pep_stack.append(r)
+
+        def enq_a(pair: tuple[str, str]) -> None:
+            if pair not in attr_seen and pair[0] not in tc._GLOBAL_CONFTEST_FILES:
+                attr_seen.add(pair)
+                enq_e(pair[0])
+                attr_stack.append(pair)
+
+        for f in seed_py_files:
+            enq_e(f)
+        for r in pep562_roots:
+            enq_p(r)
+        for p in pep562_attrs:
+            enq_a(p)
+        while eager_stack or pep_stack or attr_stack:
+            while eager_stack:
+                cur = eager_stack.pop()
+                ed, pr, pa = res._eager_top_level_imports(cur)
+                for d in ed:
+                    enq_e(d)
+                for r in pr:
+                    enq_p(r)
+                for p in pa:
+                    enq_a(p)
+            while pep_stack:
+                cur = pep_stack.pop()
+                has_ga, _, _, all_t, _ = res._pep562_info(cur)
+                if has_ga:
+                    anc = res._ancestor_pkg_inits(cur)
+                    for d in all_t:
+                        enq_e(d) if d in anc else enq_p(d)
+            while attr_stack:
+                mr, at = attr_stack.pop()
+                has_ga, en, sm, _, _ = res._pep562_info(mr)
+                if not has_ga or (at in en and at not in sm):
+                    continue
+                mapped = sm.get(at)
+                if mapped:
+                    for d in mapped:
+                        enq_p(d) if res._pep562_info(d)[0] else enq_e(d)
+                else:
+                    enq_p(mr)
+        return seen
+
+    resolver = tc._TopLevelImportResolver(repo)
+    assert not hasattr(resolver, "_ast_cache"), "parsed AST trees must not be retained in memory"
+
+    cases: list[tuple[list[str], list[str] | None, list[tuple[str, str]]]] = [
+        (["local_operator/cyc_a.py"], None, []),
+        (["local_operator/cyc_b.py"], None, []),
+        (["local_operator/dia_top.py"], [], []),
+        (["local_operator/cyc_a.py"], [], []),
+        (["local_operator/cyc_b.py"], [], []),
+        (["local_operator/pep_a/__init__.py"], [], [("local_operator/pep_a/__init__.py", "LA")]),
+        (
+            ["local_operator/pep_a/__init__.py"],
+            [],
+            [("local_operator/pep_a/__init__.py", "FROM_B")],
+        ),
+        (["local_operator/pep_b/__init__.py"], ["local_operator/pep_b/__init__.py"], []),
+        (
+            ["local_operator/nfkc_pkg/__init__.py"],
+            [],
+            [("local_operator/nfkc_pkg/__init__.py", "H")],
+        ),
+        # Global conftest edge cases across eager, root, and attr channels.
+        (["tests/unit/conftest.py"], [], []),
+        ([], ["tests/unit/conftest.py"], []),
+        ([], [], [("tests/unit/conftest.py", "cyc_a")]),
+    ]
+    # Run forward and reverse orders so warm SCC cache hits are exercised across different roots.
+    for seeds, roots, attrs in cases + list(reversed(cases)):
+        got = resolver.expand_closure(seeds, pep562_roots=roots, pep562_attrs=attrs)
+        want = _ref_expand_closure(resolver, seeds, pep562_roots=roots, pep562_attrs=attrs)
+        assert got == want, (seeds, roots, attrs, got ^ want)
+
+    # Confirm NFKC __getattr__ actually reached hidden.py.
+    assert "local_operator/nfkc_pkg/hidden.py" in resolver.expand_closure(
+        ["local_operator/nfkc_pkg/__init__.py"],
+        pep562_roots=[],
+        pep562_attrs=[("local_operator/nfkc_pkg/__init__.py", "H")],
+    )
+
+    # 2. Incremental conditional-gate expansion: 2-hop chain AND precise->legacy downgrade!
+    (repo / "local_operator" / "gate1.py").write_text("G1 = 1\n", encoding="utf-8")
+    (repo / "local_operator" / "gate2.py").write_text("G2 = 2\n", encoding="utf-8")
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 3\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_inc_gates.py").write_text(
+        "from local_operator import gate1\ndef test_g():\n    assert gate1.G1 == 1\n",
+        encoding="utf-8",
+    )
+    frags_dir = tmp_path / "inc_frags"
+    frags_dir.mkdir()
+    (frags_dir / "fragment-gw0-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "is_controller": False,
+                "collected_counts": {"tests/unit/test_inc_gates.py": 1},
+                "conditional_deps": {
+                    # Gate 1 (precise) introduces gate2 + pep_a eager.
+                    "local_operator/gate1.py": {
+                        "py_files": ["local_operator/gate2.py", "local_operator/pep_a/__init__.py"],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "data_files": [],
+                        "dir_deps": [],
+                    },
+                    # Gate 2 (legacy / non-precise: missing pep562_roots) forces full legacy
+                    # expansion so pep_a's lazy targets (extra_a.py) MUST be pulled in!
+                    "local_operator/gate2.py": {
+                        "py_files": ["local_operator/gate2_leaf.py"],
+                        "data_files": [],
+                        "dir_deps": [],
+                    },
+                },
+                "files": {
+                    "tests/unit/test_inc_gates.py": {
+                        "py_files": ["tests/unit/test_inc_gates.py", "local_operator/gate1.py"],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "conditional_gates": [
+                            "local_operator/gate1.py",
+                            "local_operator/gate2.py",
+                        ],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "tainted": False,
+                        "passed_nodes": ["tests/unit/test_inc_gates.py::test_g"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.02,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    inc_cache = tmp_path / "inc_cache.json"
+    st = tc.merge_fragments(repo, inc_cache, frags_dir)
+    assert st.cached == 1
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).hits == (
+        "tests/unit/test_inc_gates.py",
+    )
+    # Editing gate2_leaf.py (reached via 2-hop gate1->gate2) invalidates!
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).misses == (
+        "tests/unit/test_inc_gates.py",
+    )
+    (repo / "local_operator" / "gate2_leaf.py").write_text("GL = 3\n", encoding="utf-8")
+    # Editing pep_a/extra_a.py (only reached because gate2 downgraded precise->legacy!) invalidates!
+    (pep_a / "extra_a.py").write_text("EA = 99\n", encoding="utf-8")
+    assert tc.filter_targets(repo, inc_cache, ["tests/unit/test_inc_gates.py"]).misses == (
+        "tests/unit/test_inc_gates.py",
+    )
+
+    # 3. _touched_pkg_data_trees cache parity.
+    (pep_a / "data.json").write_text("{}", encoding="utf-8")
+    cache_map: dict[str, bool] = {}
+    deps = ["local_operator/pep_a/leaf_a.py", "local_operator/pep_b/leaf_b.py"]
+    assert tc._touched_pkg_data_trees(repo, deps, has_data_cache=cache_map) == [
+        "local_operator/pep_a"
+    ]
+    assert cache_map == {"local_operator/pep_a": True, "local_operator/pep_b": False}
+    assert tc._touched_pkg_data_trees(repo, deps, has_data_cache=cache_map) == (
+        tc._touched_pkg_data_trees(repo, deps)
+    )
+
+
+def test_env_key_ignores_non_harness_dist_bump_while_per_file_dists_invalidate_selectively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bumping a non-harness PyPI package must NOT wipe env_key, yet MUST miss tests using it."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "jedi_helper.py").write_text(
+        "import jedi\ndef helper_ok():\n    return hasattr(jedi, 'Script')\n",
+        encoding="utf-8",
+    )
+    t_direct = "tests/unit/test_uses_jedi.py"
+    t_warm = "tests/unit/test_uses_jedi_warm.py"
+    t_pure = "tests/unit/test_pure_stdlib.py"
+    (repo / t_direct).write_text(
+        "from local_operator import jedi_helper\n"
+        "def test_direct():\n    assert jedi_helper.helper_ok()\n",
+        encoding="utf-8",
+    )
+    (repo / t_warm).write_text(
+        "from local_operator import jedi_helper\n"
+        "def test_warm():\n    assert jedi_helper.helper_ok()\n",
+        encoding="utf-8",
+    )
+    (repo / t_pure).write_text(
+        "import json\ndef test_pure():\n    assert json.loads('{\"a\": 1}') == {'a': 1}\n",
+        encoding="utf-8",
+    )
+
+    cache_path = tmp_path / "cache.json.gz"
+    rc, stats = _run_pytest_record(repo, [t_direct, t_warm, t_pure], cache_path)
+    assert rc == 0 and stats.cached == 3
+
+    base_snap = tc._collect_dist_snapshot()
+    assert "jedi" in base_snap["versions"] and "parso" in base_snap["versions"]
+    assert "jedi" not in base_snap["harness_dists"]
+    assert "parso" not in base_snap["harness_dists"]
+    base_env = tc.compute_env_key(repo, _dist_snapshot=base_snap)
+
+    # Confirm cache records `jedi` + transitive `parso` on the jedi tests, NOT on pure stdlib.
+    store = tc.load_store(cache_path)
+    dists_table = store["dists"]
+    files_map = store["envs"][base_env]["files"]
+    direct_dists = {dists_table[i] for i in files_map[t_direct][0]["x"]}
+    warm_dists = {dists_table[i] for i in files_map[t_warm][0]["x"]}
+    pure_dists = {dists_table[i] for i in files_map[t_pure][0]["x"]}
+    assert {"jedi", "parso"} <= direct_dists
+    assert {"jedi", "parso"} <= warm_dists
+    assert "jedi" not in pure_dists and "parso" not in pure_dists
+
+    def _bumped_snap(overrides: dict[str, str]) -> dict[str, object]:
+        versions = {**base_snap["versions"], **overrides}
+        harness = list(base_snap["harness_dists"])
+        return {
+            **base_snap,
+            "versions": versions,
+            "all_dists_hash": tc._sha256_bytes(
+                json.dumps(sorted(versions.items()), separators=(",", ":")).encode("utf-8")
+            ),
+            "harness_dists_hash": tc._sha256_bytes(
+                json.dumps(
+                    [(d, versions[d]) for d in harness if d in versions],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ),
+        }
+
+    # 1. Direct non-harness dist bump (`jedi`) preserves env_key and misses ONLY jedi tests.
+    jedi_snap = _bumped_snap({"jedi": "999.0.0"})
+    monkeypatch.setattr(tc, "_collect_dist_snapshot", lambda _py=None: jedi_snap)
+    assert tc.compute_env_key(repo) == base_env
+    res_jedi = tc.filter_targets(repo, cache_path, [t_direct, t_warm, t_pure])
+    assert res_jedi.hits == (t_pure,)
+    assert set(res_jedi.misses) == {t_direct, t_warm}
+
+    # 2. Transitive `Requires-Dist` bump (`parso`) preserves env_key and misses ONLY jedi tests.
+    parso_snap = _bumped_snap({"parso": "999.0.0"})
+    monkeypatch.setattr(tc, "_collect_dist_snapshot", lambda _py=None: parso_snap)
+    assert tc.compute_env_key(repo) == base_env
+    res_parso = tc.filter_targets(repo, cache_path, [t_direct, t_warm, t_pure])
+    assert res_parso.hits == (t_pure,)
+    assert set(res_parso.misses) == {t_direct, t_warm}
+
+    # 3. Global pytest harness dist bump (`pytest`) DOES invalidate global env_key.
+    pytest_snap = _bumped_snap({"pytest": "999.0.0"})
+    monkeypatch.setattr(tc, "_collect_dist_snapshot", lambda _py=None: pytest_snap)
+    assert tc.compute_env_key(repo) != base_env
+    res_pytest = tc.filter_targets(repo, cache_path, [t_direct, t_warm, t_pure])
+    assert res_pytest.hits == ()
+    assert set(res_pytest.misses) == {t_direct, t_warm, t_pure}
+
+
+def test_per_file_dist_fail_closed_on_metadata_missing_pkg_bare_merge_and_worker_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify importlib.metadata (global vs targeted vs unused), absent pkg, bare merge, skew."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "meta_global.py").write_text(
+        "import importlib.metadata as im\n"
+        "def probe():\n"
+        "    return any(True for _ in im.distributions())\n",
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "meta_targeted.py").write_text(
+        "from importlib.metadata import version\n"
+        "def probe_jedi():\n"
+        "    return bool(version('jedi'))\n",
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "meta_unused.py").write_text(
+        "from importlib.metadata import version  # noqa: F401\n"
+        "def constant():\n"
+        "    return 42\n",
+        encoding="utf-8",
+    )
+    t_meta_all = "tests/unit/test_indirect_meta_all.py"
+    t_meta_one = "tests/unit/test_indirect_meta_one.py"
+    t_meta_unused = "tests/unit/test_indirect_meta_unused.py"
+    t_opt = "tests/unit/test_optional_missing.py"
+    (repo / t_meta_all).write_text(
+        "from local_operator import meta_global\ndef test_m():\n    assert meta_global.probe()\n",
+        encoding="utf-8",
+    )
+    (repo / t_meta_one).write_text(
+        "from local_operator import meta_targeted\n"
+        "def test_m1():\n"
+        "    assert meta_targeted.probe_jedi()\n",
+        encoding="utf-8",
+    )
+    (repo / t_meta_unused).write_text(
+        "from local_operator import meta_unused\n"
+        "def test_mu():\n"
+        "    assert meta_unused.constant() == 42\n",
+        encoding="utf-8",
+    )
+    (repo / t_opt).write_text(
+        "def test_opt():\n"
+        "    try:\n"
+        "        import nonexistent_opt_pkg_xyz_999  # noqa: F401\n"
+        "        present = True\n"
+        "    except ImportError:\n"
+        "        present = False\n"
+        "    assert not present\n",
+        encoding="utf-8",
+    )
+
+    real_snap = tc._collect_dist_snapshot()
+    real_env = tc.compute_env_key(repo, _dist_snapshot=real_snap)
+    # Record fragments without merging yet so we can prove bare-system-python merge works!
+    frags = tmp_path / "bare_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frags)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    env["PYTHONPATH"] = str(repo)
+    all_targets = [t_meta_all, t_meta_one, t_meta_unused, t_opt]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            *all_targets,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Merge while pretending the merge process has ZERO project dists installed
+    # (mirroring `update-test-cache` on bare `ubuntu-latest` `python3`).
+    bare_snap = {
+        "versions": {},
+        "harness_dists": [],
+        "pkg_to_dists": {},
+        "requires": {},
+        "all_dists_hash": tc._sha256_bytes(b"[]"),
+        "harness_dists_hash": tc._sha256_bytes(b"[]"),
+    }
+    cache_path = tmp_path / "bare_merged.json.gz"
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: bare_snap)
+        stats = tc.merge_fragments(repo, cache_path, frags, env_key=real_env)
+    assert stats.cached == 4
+
+    # Filtering with the real interpreter hits all 4!
+    assert set(tc.filter_targets(repo, cache_path, all_targets).hits) == set(all_targets)
+
+    # 1. Bumping `jedi` misses BOTH global `distributions()` (`t_meta_all`, wildcard `*`)
+    #    AND targeted `version('jedi')` (`t_meta_one`), while unused import (`t_meta_unused`)
+    #    and `t_opt` still HIT!
+    jedi_versions = {**real_snap["versions"], "jedi": "888.0.0"}
+    jedi_snap = {
+        **real_snap,
+        "versions": jedi_versions,
+        "all_dists_hash": tc._sha256_bytes(
+            json.dumps(sorted(jedi_versions.items()), separators=(",", ":")).encode("utf-8")
+        ),
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: jedi_snap)
+        res = tc.filter_targets(repo, cache_path, all_targets)
+        assert set(res.hits) == {t_meta_unused, t_opt}
+        assert set(res.misses) == {t_meta_all, t_meta_one}
+
+    # 2. Bumping an UNRELATED dist (not `jedi`, not `parso`, not in harness) misses ONLY
+    #    global `distributions()` (`t_meta_all`), NOT targeted `version('jedi')` (`t_meta_one`)!
+    other_dist = next(
+        d
+        for d in sorted(real_snap["versions"])
+        if d not in real_snap["harness_dists"] and d not in ("jedi", "parso")
+    )
+    other_versions = {**real_snap["versions"], other_dist: "777.0.0"}
+    other_snap = {
+        **real_snap,
+        "versions": other_versions,
+        "all_dists_hash": tc._sha256_bytes(
+            json.dumps(sorted(other_versions.items()), separators=(",", ":")).encode("utf-8")
+        ),
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: other_snap)
+        res_other = tc.filter_targets(repo, cache_path, all_targets)
+        assert set(res_other.hits) == {t_meta_one, t_meta_unused, t_opt}
+        assert res_other.misses == (t_meta_all,)
+
+    # 3. Installing the previously missing optional package invalidates ONLY `t_opt`!
+    installed_opt_snap = {
+        **real_snap,
+        "pkg_to_dists": {
+            **real_snap["pkg_to_dists"],
+            "nonexistent_opt_pkg_xyz_999": ["nonexistent-opt-pkg-xyz"],
+        },
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: installed_opt_snap)
+        res_opt = tc.filter_targets(repo, cache_path, all_targets)
+        assert set(res_opt.hits) == {t_meta_all, t_meta_one, t_meta_unused}
+        assert res_opt.misses == (t_opt,)
+
+    # Cross-worker dist disagreement on the SAME test file fails closed (`skipped_incomplete`).
+    t_skew = "tests/unit/test_worker_skew.py"
+    (repo / t_skew).write_text("def test_a(): pass\ndef test_b(): pass\n", encoding="utf-8")
+    skew_dir = tmp_path / "skew_frags"
+    skew_dir.mkdir()
+    for wid, jver, node in (("gw0", "0.20.1", "test_a"), ("gw1", "0.20.2", "test_b")):
+        (skew_dir / f"fragment-{wid}-1.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "pid": 1,
+                    "worker_id": wid,
+                    "is_controller": False,
+                    "exitstatus": 0,
+                    "global_taint_reason": None,
+                    "collected_counts": {t_skew: 2},
+                    "deselected_files": [],
+                    "partial_files": [],
+                    "installed_dists": {"jedi": jver},
+                    "pkg_to_dists": {"jedi": ["jedi"]},
+                    "dist_requires": {},
+                    "all_dists_hash": tc._sha256_bytes(jver.encode("utf-8")),
+                    "session_dists": [],
+                    "module_import_dists": {},
+                    "conditional_deps": {},
+                    "files": {
+                        t_skew: {
+                            "py_files": [t_skew],
+                            "pep562_roots": [],
+                            "pep562_attrs": [],
+                            "conditional_gates": [],
+                            "data_files": [],
+                            "dir_deps": [],
+                            "third_party_dists": ["jedi"],
+                            "tainted": False,
+                            "passed_nodes": [f"{t_skew}::{node}"],
+                            "skipped_nodes": [],
+                            "failed_nodes": [],
+                            "duration_s": 0.01,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    skew_stats = tc.merge_fragments(repo, tmp_path / "skew.json", skew_dir, env_key=real_env)
+    assert skew_stats.cached == 0 and skew_stats.skipped_incomplete == 1
+
+
+def test_static_exclusion_ignores_comments_and_docstrings_but_blocks_executable_code(
+    tmp_path: Path,
+) -> None:
+    """Comments/docstrings naming subprocess/rglob/pyproject must not exclude pure unit tests."""
+    repo = _make_mini_repo(tmp_path)
+    doc_only = "tests/unit/test_doc_only_mentions.py"
+    (repo / doc_only).write_text(
+        '"""Mentions subprocess.run, Popen, .rglob(, pyproject.toml, importlib.metadata."""\n'
+        "# Also in a comment: os.system('rm -rf') and @pytest.mark.slow and Makefile\n"
+        "def test_ok():\n"
+        '    """Does not spawn any subprocess or call .rglob(."""\n'
+        "    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, doc_only) is None
+
+    # Executable mentions (including string args passed to runtime code) stay fail-closed!
+    exec_spawn = "tests/unit/test_exec_spawn.py"
+    (repo / exec_spawn).write_text(
+        "import subprocess\ndef test_s():\n    assert subprocess.CompletedProcess\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, exec_spawn) == "subprocess_or_spawn"
+
+    exec_str_walk = "tests/unit/test_exec_walk.py"
+    (repo / exec_str_walk).write_text(
+        'def test_w(tmp_path):\n    assert "pyproject.toml" in str(tmp_path / "pyproject.toml")\n',
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, exec_str_walk) == "repo_walk_or_manifest"
+
+    exec_meta = "tests/unit/test_exec_meta.py"
+    (repo / exec_meta).write_text(
+        "import importlib.metadata\ndef test_m():\n    assert importlib.metadata\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, exec_meta) == "artifact_or_metadata"
+
+    # Syntax errors fail closed instead of silently clearing exclusions.
+    bad_syntax = "tests/unit/test_bad_syntax.py"
+    (repo / bad_syntax).write_text("# subprocess\ndef broken(:\n", encoding="utf-8")
+    assert tc.static_exclusion_reason(repo, bad_syntax) == "subprocess_or_spawn"
+
+    # Non-\n separators (\x0c, \u2028) and UTF-8 multi-byte identifiers before
+    # same-line docstrings must NEVER shift offsets into blanking executable code.
+    form_feed = "tests/unit/test_form_feed_spawn.py"
+    (repo / form_feed).write_text(
+        "\x0c# comment\nimport subprocess\ndef test_ff():\n    assert subprocess\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, form_feed) == "subprocess_or_spawn"
+
+    unicode_sep = "tests/unit/test_unicode_sep_spawn.py"
+    (repo / unicode_sep).write_text(
+        'x = "\u2028"\n# a comment\nimport subprocess\ndef test_u():\n    assert subprocess\n',
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, unicode_sep) == "subprocess_or_spawn"
+
+    utf8_col = "tests/unit/test_utf8_col_spawn.py"
+    (repo / utf8_col).write_text(
+        'def f_ééééééééé(): "x"; y = "subprocess"; return y\n'
+        "def test_utf8():\n    assert f_ééééééééé()\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, utf8_col) == "subprocess_or_spawn"
+
+    bare_cr = "tests/unit/test_bare_cr.py"
+    (repo / bare_cr).write_bytes(b"# comment\rimport subprocess\rdef test_cr():\r    assert True\r")
+    assert tc.static_exclusion_reason(repo, bare_cr) == "subprocess_or_spawn"
+    assert tc._strip_comments_and_docstrings("# subprocess\rdef f(): pass\r") == (
+        "# subprocess\rdef f(): pass\r"
+    )
+
+    # Real high-duration repo tests mentioning `subprocess` only in docstrings are now cacheable.
+    assert tc.static_exclusion_reason(REPO_ROOT, "tests/unit/tui/test_app_pilot.py") is None
+    assert tc.static_exclusion_reason(REPO_ROOT, "tests/unit/tui/test_session_sidebar.py") is None
+
+
+def test_per_file_dist_wave1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions: find_spec poisoning, subdir conftest, namespace pkgs, PathDistribution."""
+    repo = _make_mini_repo(tmp_path)
+    # 1. External PYTHONPATH module probed via `find_spec` before import must NOT
+    #    poison `_mod_dist_cache` with `()`; both tests fail closed to `*`.
+    ext_dir = tmp_path / "ext_vendor"
+    ext_dir.mkdir()
+    (ext_dir / "vendor_secret_pkg.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+    # 2. Subdir `conftest.py` loaded after `capture_session_dists()` latches on
+    #    an earlier test dir must still record dynamic helper dists for its dir.
+    (repo / "local_operator" / "lazy_jedi_loader.py").write_text(
+        "def load_jedi():\n    import jedi\n    return jedi.__name__\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "aaa").mkdir(parents=True)
+    (repo / "tests" / "unit" / "aaa" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "unit" / "zzz").mkdir(parents=True)
+    (repo / "tests" / "unit" / "zzz" / "__init__.py").write_text("", encoding="utf-8")
+    t_aaa = "tests/unit/aaa/test_aaa.py"
+    (repo / t_aaa).write_text(
+        "import importlib.util\n"
+        "def test_probe_vendor():\n"
+        "    assert importlib.util.find_spec('vendor_secret_pkg') is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "zzz" / "conftest.py").write_text(
+        "from local_operator import lazy_jedi_loader\n" "_LOADED = lazy_jedi_loader.load_jedi()\n",
+        encoding="utf-8",
+    )
+    t_zzz = "tests/unit/zzz/test_zzz.py"
+    (repo / t_zzz).write_text("def test_z():\n    assert True\n", encoding="utf-8")
+    t_vendor = "tests/unit/zzz/test_vendor_import.py"
+    (repo / t_vendor).write_text(
+        "import vendor_secret_pkg\ndef test_v():\n    assert vendor_secret_pkg.VALUE == 7\n",
+        encoding="utf-8",
+    )
+
+    # 3. Failed PEP 420 namespace subpackage imports (`import opentelemetry.sdk`
+    #    and `from opentelemetry import sdk`) must invalidate if a sibling dist
+    #    is later installed into the `opentelemetry` namespace.
+    t_ns_direct = "tests/unit/test_ns_direct.py"
+    (repo / t_ns_direct).write_text(
+        "def test_ns_direct():\n"
+        "    try:\n"
+        "        import opentelemetry.nonexistent_sdk_999  # noqa: F401\n"
+        "        ok = False\n"
+        "    except ImportError:\n"
+        "        ok = True\n"
+        "    assert ok\n",
+        encoding="utf-8",
+    )
+    t_ns_from = "tests/unit/test_ns_from.py"
+    (repo / t_ns_from).write_text(
+        "def test_ns_from():\n"
+        "    try:\n"
+        "        from opentelemetry import nonexistent_sdk_999  # noqa: F401\n"
+        "        ok = False\n"
+        "    except ImportError:\n"
+        "        ok = True\n"
+        "    assert ok\n",
+        encoding="utf-8",
+    )
+
+    # 4. Direct `PathDistribution(path)` on an external path must fail closed to `*`.
+    fake_dist = tmp_path / "external_dist-1.0.dist-info"
+    fake_dist.mkdir()
+    (fake_dist / "METADATA").write_text("Name: external-dist\nVersion: 1.0\n", encoding="utf-8")
+    (repo / "local_operator" / "pdist_helper.py").write_text(
+        "from importlib.metadata import PathDistribution\n"
+        "from pathlib import Path\n"
+        f"def read_ver():\n    return PathDistribution(Path({str(fake_dist)!r})).version\n",
+        encoding="utf-8",
+    )
+    t_pdist = "tests/unit/test_path_dist.py"
+    (repo / t_pdist).write_text(
+        "from local_operator import pdist_helper\n"
+        "def test_pd():\n    assert pdist_helper.read_ver() == '1.0'\n",
+        encoding="utf-8",
+    )
+
+    # 5. Non-Python repo dir `packaging/` must NOT suppress third-party `packaging` AST tracking.
+    (repo / "packaging").mkdir()
+    (repo / "packaging" / "README.txt").write_text("non-python\n", encoding="utf-8")
+    hasher = tc._RepoHasher(repo)
+    resolver = tc._TopLevelImportResolver(repo, hasher=hasher)
+    (repo / "local_operator" / "uses_packaging.py").write_text(
+        "import packaging.version\n", encoding="utf-8"
+    )
+    assert "packaging" in resolver.external_top_level_imports("local_operator/uses_packaging.py")
+
+    frags = tmp_path / "wave1_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frags)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    env["PYTHONPATH"] = f"{repo}{os.pathsep}{ext_dir}"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            "tests/unit",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    cache_path = tmp_path / "wave1_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frags)
+    all_targets = [t_aaa, t_zzz, t_vendor, t_ns_direct, t_ns_from, t_pdist]
+    assert stats.cached == len(all_targets), stats
+
+    real_snap = tc._collect_dist_snapshot()
+    env_key = tc.compute_env_key(repo, _dist_snapshot=real_snap)
+    store = tc.load_store(cache_path)
+    dists_table = store["dists"]
+    files_map = store["envs"][env_key]["files"]
+
+    def _entry_dists(rel: str) -> set[str]:
+        return {dists_table[i] for i in files_map[rel][0]["x"]}
+
+    # find_spec + import of external PYTHONPATH module both fail closed to `*`.
+    assert "*" in _entry_dists(t_aaa)
+    assert "*" in _entry_dists(t_vendor)
+    # Direct PathDistribution(external_path) fails closed to `*`.
+    assert "*" in _entry_dists(t_pdist)
+    # Subdir conftest.py dynamic jedi import pinned on zzz/test_zzz.py (NOT on ns tests).
+    assert {"jedi", "parso"} <= _entry_dists(t_zzz)
+    assert "jedi" not in _entry_dists(t_ns_direct)
+    assert "!pkg:opentelemetry" in _entry_dists(t_ns_direct)
+    assert "!pkg:opentelemetry" in _entry_dists(t_ns_from)
+
+    # Installing a sibling namespace dist (`opentelemetry-sdk`) while keeping
+    # `opentelemetry-api` version unchanged MUST invalidate both namespace tests!
+    otel_providers = list(real_snap["pkg_to_dists"].get("opentelemetry", []))
+    sdk_snap = {
+        **real_snap,
+        "pkg_to_dists": {
+            **real_snap["pkg_to_dists"],
+            "opentelemetry": sorted({*otel_providers, "opentelemetry-sdk"}),
+        },
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: sdk_snap)
+        res_sdk = tc.filter_targets(repo, cache_path, [t_zzz, t_ns_direct, t_ns_from])
+        assert res_sdk.hits == (t_zzz,)
+        assert set(res_sdk.misses) == {t_ns_direct, t_ns_from}
+
+    # Corrupt `session_dists` / non-string `third_party_dists` fail closed to `["*"]`.
+    t_corrupt = "tests/unit/test_corrupt_dists.py"
+    (repo / t_corrupt).write_text("def test_c(): pass\n", encoding="utf-8")
+    c_frags = tmp_path / "corrupt_frags"
+    c_frags.mkdir()
+    (c_frags / "fragment-gw0-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "pid": 1,
+                "worker_id": "gw0",
+                "is_controller": False,
+                "exitstatus": 0,
+                "global_taint_reason": None,
+                "collected_counts": {t_corrupt: 1},
+                "deselected_files": [],
+                "partial_files": [],
+                "installed_dists": real_snap["versions"],
+                "pkg_to_dists": real_snap["pkg_to_dists"],
+                "dist_requires": real_snap["requires"],
+                "all_dists_hash": real_snap["all_dists_hash"],
+                "session_dists": "corrupt-not-a-list",
+                "module_import_dists": {},
+                "conditional_deps": {},
+                "files": {
+                    t_corrupt: {
+                        "py_files": [t_corrupt],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "conditional_gates": [],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "third_party_dists": [123],
+                        "tainted": False,
+                        "taint_reasons": [],
+                        "passed_nodes": [f"{t_corrupt}::test_c"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.01,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_cache = tmp_path / "corrupt_cache.json.gz"
+    c_stats = tc.merge_fragments(repo, c_cache, c_frags, env_key=env_key)
+    assert c_stats.cached == 1
+    c_store = tc.load_store(c_cache)
+    c_dists = [c_store["dists"][i] for i in c_store["envs"][env_key]["files"][t_corrupt][0]["x"]]
+    assert c_dists == ["*"]
+
+
+def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
+    tmp_path: Path,
+) -> None:
+    """`os.open(..., dir_fd=...)` resolves via `dir_fd`, not CWD, keeping `supports_dir_fd`."""
+    from tests import ci_test_cache
+
+    supports_dir_fd = getattr(os, "supports_dir_fd", None)
+    if not (isinstance(supports_dir_fd, set) and os.open in supports_dir_fd):
+        pytest.skip("Platform does not support dir_fd on os.open")
+
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "secret.txt").write_text("v1", encoding="utf-8")
+
+    # 1. Clean test using dir_fd-scoped atomic writes inside tmp_path (str, bytes, Path,
+    #    and __index__ dir_fd wrapper) must NOT falsely taint as `repo_write:open` and must
+    #    preserve exact 1-for-1 `os.supports_dir_fd` membership (no duplicate `"open"`).
+    t_tmp_ok = "tests/unit/test_dirfd_tmp_ok.py"
+    (repo / t_tmp_ok).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "class _FdBox:\n"
+        "    def __init__(self, fd: int) -> None:\n"
+        "        self._fd = fd\n"
+        "    def __index__(self) -> int:\n"
+        "        return self._fd\n"
+        "\n"
+        "def test_tmp_dirfd_writes(tmp_path):\n"
+        "    assert os.open in os.supports_dir_fd\n"
+        "    assert sum(1 for fn in os.supports_dir_fd if fn.__name__ == 'open') == 1\n"
+        "    assert 'open' not in {fn.__name__ for fn in (os.supports_dir_fd - {os.open})}\n"
+        "    dfd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    try:\n"
+        "        for name in ('cwd.json.deadbeef.tmp', b'.guard-sealed', Path('.lock')):\n"
+        "            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)\n"
+        "            os.write(fd, b'ok')\n"
+        "            os.close(fd)\n"
+        "        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL\n"
+        "        fd = os.open('indexed.tmp', flags, 0o600, dir_fd=_FdBox(dfd))\n"
+        "        os.write(fd, b'ok')\n"
+        "        os.close(fd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 2. Reading a repo file via dir_fd while chdir'd to tmp_path MUST record the repo dep.
+    t_repo_read = "tests/unit/test_dirfd_repo_read.py"
+    (repo / t_repo_read).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_repo_read_under_chdir(tmp_path, monkeypatch):\n"
+        "    fx = Path(__file__).resolve().parents[2] / 'fixtures'\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    dfd = os.open(fx, os.O_RDONLY)\n"
+        "    try:\n"
+        "        fd = os.open('secret.txt', os.O_RDONLY, dir_fd=dfd)\n"
+        "        try:\n"
+        "            assert os.read(fd, 64) == b'v1'\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 3. Writing inside repo via dir_fd (including `__index__` dir_fd) while chdir'd to
+    #    tmp_path MUST taint via `repo_write:open`.
+    t_repo_write = "tests/unit/test_dirfd_repo_write.py"
+    (repo / t_repo_write).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "class _FdBox:\n"
+        "    def __init__(self, fd: int) -> None:\n"
+        "        self._fd = fd\n"
+        "    def __index__(self) -> int:\n"
+        "        return self._fd\n"
+        "\n"
+        "def test_repo_write_under_chdir(tmp_path, monkeypatch):\n"
+        "    fx = Path(__file__).resolve().parents[2] / 'fixtures'\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    dfd = os.open(fx, os.O_RDONLY)\n"
+        "    try:\n"
+        "        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL\n"
+        "        fd = os.open('dirty.tmp', flags, 0o600, dir_fd=dfd)\n"
+        "        os.close(fd)\n"
+        "        os.unlink('dirty.tmp', dir_fd=dfd)\n"
+        "        fd2 = os.open('idx_dirty.tmp', flags, 0o600, dir_fd=_FdBox(dfd))\n"
+        "        os.close(fd2)\n"
+        "        os.unlink('idx_dirty.tmp', dir_fd=dfd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 4. Unresolvable dir_fd (closed fd -> EBADF) MUST fail closed on both read and write opens.
+    t_bad_fd = "tests/unit/test_dirfd_unresolved.py"
+    (repo / t_bad_fd).write_text(
+        "import os\n"
+        "import pytest\n"
+        "\n"
+        "def test_bad_dirfd_fails_closed(tmp_path):\n"
+        "    dfd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    os.close(dfd)\n"
+        "    with pytest.raises(OSError):\n"
+        "        os.open('nope.txt', os.O_RDONLY, dir_fd=dfd)\n"
+        "    with pytest.raises(OSError):\n"
+        "        os.open('nope.tmp', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=dfd)\n",
+        encoding="utf-8",
+    )
+
+    frag_dir = tmp_path / "dirfd_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frag_dir)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    all_targets = [t_tmp_ok, t_repo_read, t_repo_write, t_bad_fd]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            *all_targets,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Verify exact per-file taint reasons directly from the recorded worker fragment.
+    frag_files = sorted(frag_dir.glob("fragment-*.json"))
+    assert len(frag_files) == 1
+    frag_data = json.loads(frag_files[0].read_text(encoding="utf-8"))["files"]
+    assert frag_data[t_tmp_ok]["tainted"] is False
+    assert frag_data[t_repo_read]["tainted"] is False
+    assert "repo_write:open:fixtures/dirty.tmp" in frag_data[t_repo_write]["taint_reasons"]
+    assert "repo_write:open:fixtures/idx_dirty.tmp" in frag_data[t_repo_write]["taint_reasons"]
+    assert "audit_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
+    assert "repo_write_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
+
+    cache_path = tmp_path / "dirfd_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frag_dir)
+    assert stats.cached == 2, stats
+    assert stats.skipped_tainted == 2, stats
+
+    res_warm = tc.filter_targets(repo, cache_path, all_targets)
+    assert set(res_warm.hits) == {t_tmp_ok, t_repo_read}
+    assert set(res_warm.misses) == {t_repo_write, t_bad_fd}
+
+    # Editing fixtures/secret.txt invalidates the dir_fd repo-read test while tmp_ok stays warm.
+    (fx / "secret.txt").write_text("v2", encoding="utf-8")
+    res_after = tc.filter_targets(repo, cache_path, [t_tmp_ok, t_repo_read])
+    assert res_after.hits == (t_tmp_ok,)
+    assert res_after.misses == (t_repo_read,)
+
+    # Direct recorder install/uninstall must swap os.open 1-for-1 in os.supports_dir_fd.
+    orig_open = os.open
+    orig_supports = set(supports_dir_fd)
+    rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir", "main")
+    rec.install()
+    try:
+        assert os.open is not orig_open
+        assert os.open in supports_dir_fd
+        assert orig_open not in supports_dir_fd
+        assert sum(1 for fn in supports_dir_fd if fn.__name__ == "open") == 1
+        assert "open" not in {fn.__name__ for fn in (supports_dir_fd - {os.open})}
+    finally:
+        rec.uninstall()
+    assert os.open is orig_open
+    assert supports_dir_fd == orig_supports
+
+
+def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_path: Path) -> None:
+    """`os.forkpty` and `_posixsubprocess.fork_exec` taint files even when hidden in helpers."""
+    if os.name != "posix":
+        pytest.skip("POSIX-only forkpty / _posixsubprocess test")
+
+    import _posixsubprocess
+
+    from tests import ci_test_cache
+
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "spawn_helpers.py").write_text(
+        "import multiprocessing\n"
+        "import os\n"
+        "import pty\n"
+        "\n"
+        "def noop_child() -> None:\n"
+        "    return None\n"
+        "\n"
+        "def do_forkpty() -> None:\n"
+        "    pid, fd = pty.fork()\n"
+        "    if pid == 0:\n"
+        "        os._exit(0)\n"
+        "    os.close(fd)\n"
+        "    os.waitpid(pid, 0)\n"
+        "\n"
+        "def do_mp_spawn() -> None:\n"
+        "    ctx = multiprocessing.get_context('spawn')\n"
+        "    proc = ctx.Process(target=noop_child)\n"
+        "    proc.start()\n"
+        "    proc.join(timeout=15)\n"
+        "    assert proc.exitcode == 0\n"
+        "\n"
+        "def do_mp_forkserver() -> None:\n"
+        "    ctx = multiprocessing.get_context('forkserver')\n"
+        "    proc = ctx.Process(target=noop_child)\n"
+        "    proc.start()\n"
+        "    proc.join(timeout=15)\n"
+        "    assert proc.exitcode == 0\n",
+        encoding="utf-8",
+    )
+    # None of these test files mention pty.fork or multiprocessing (so _SPAWN_RE does NOT
+    # trigger); runtime audit/wrapper hooks MUST catch forkpty, spawn, AND repeated
+    # forkserver spawns across separate files in the same worker!
+    t_pty = "tests/unit/test_indirect_forkpty.py"
+    (repo / t_pty).write_text(
+        "from local_operator.spawn_helpers import do_forkpty\n"
+        "def test_pty():\n"
+        "    do_forkpty()\n",
+        encoding="utf-8",
+    )
+    t_mp = "tests/unit/test_indirect_mp_spawn.py"
+    (repo / t_mp).write_text(
+        "from local_operator.spawn_helpers import do_mp_spawn\n"
+        "def test_mp():\n"
+        "    do_mp_spawn()\n",
+        encoding="utf-8",
+    )
+    t_fs1 = "tests/unit/test_indirect_forkserver_1.py"
+    (repo / t_fs1).write_text(
+        "from local_operator.spawn_helpers import do_mp_forkserver\n"
+        "def test_fs1():\n"
+        "    do_mp_forkserver()\n",
+        encoding="utf-8",
+    )
+    t_fs2 = "tests/unit/test_indirect_forkserver_2.py"
+    (repo / t_fs2).write_text(
+        "from local_operator.spawn_helpers import do_mp_forkserver\n"
+        "def test_fs2():\n"
+        "    do_mp_forkserver()\n",
+        encoding="utf-8",
+    )
+    spawn_targets = [t_pty, t_mp, t_fs1, t_fs2]
+    for target in spawn_targets:
+        assert tc.static_exclusion_reason(repo, target) is None
+
+    frag_dir = tmp_path / "spawn_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frag_dir)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            *spawn_targets,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    frag_files = sorted(frag_dir.glob("fragment-*.json"))
+    assert len(frag_files) == 1
+    frag_data = json.loads(frag_files[0].read_text(encoding="utf-8"))["files"]
+    assert "audit:os.forkpty" in frag_data[t_pty]["taint_reasons"]
+    assert "audit:_posixsubprocess.fork_exec" in frag_data[t_mp]["taint_reasons"]
+    assert "audit:multiprocessing.forkserver" in frag_data[t_fs1]["taint_reasons"]
+    assert "audit:multiprocessing.forkserver" in frag_data[t_fs2]["taint_reasons"]
+
+    cache_path = tmp_path / "spawn_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frag_dir)
+    assert stats.cached == 0, stats
+    assert stats.skipped_tainted == len(spawn_targets), stats
+    assert set(tc.filter_targets(repo, cache_path, spawn_targets).misses) == set(spawn_targets)
+
+    # Direct recorder install/uninstall must restore fork_exec & ForkServer.connect_to_new_process.
+    import multiprocessing.forkserver as mp_forkserver
+
+    orig_fork_exec = _posixsubprocess.fork_exec
+    orig_fs_connect = mp_forkserver.ForkServer.connect_to_new_process
+    orig_fs_mod_connect = mp_forkserver.connect_to_new_process
+    rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir_spawn", "main")
+    rec.install()
+    try:
+        assert _posixsubprocess.fork_exec is not orig_fork_exec
+        assert mp_forkserver.ForkServer.connect_to_new_process is not orig_fs_connect
+        assert mp_forkserver.connect_to_new_process != orig_fs_mod_connect
+    finally:
+        rec.uninstall()
+    assert _posixsubprocess.fork_exec is orig_fork_exec
+    assert mp_forkserver.ForkServer.connect_to_new_process is orig_fs_connect
+    assert mp_forkserver.connect_to_new_process == orig_fs_mod_connect
+
+
+def test_rglob_and_os_walk_cache_soundly_with_dir_hash_kind_and_symlink_tracking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`.rglob(` / `os.walk(` cache via `dir_deps`, covering missing roots & symlink kind flips."""
+    repo = _make_mini_repo(tmp_path)
+    tree = repo / "fixtures" / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
+    (tree / "sibling.txt").write_text("sib1", encoding="utf-8")
+    other = repo / "fixtures" / "other"
+    other.mkdir(parents=True)
+    (other / "target").write_text("hello", encoding="utf-8")
+    if os.name == "posix":
+        (tree / "ext_link").symlink_to("../other/target")
+
+    # 1. Pure tmp_path .rglob( and os.walk( tests are cacheable and unaffected by repo tree edits.
+    t_tmp_walk = "tests/unit/test_tmp_walk.py"
+    (repo / t_tmp_walk).write_text(
+        "import os\n"
+        "def test_tmp_walks(tmp_path):\n"
+        "    (tmp_path / 'x.txt').write_text('x', encoding='utf-8')\n"
+        "    assert len(list(tmp_path.rglob('*.txt'))) == 1\n"
+        "    assert sum(len(fs) for _, _, fs in os.walk(tmp_path)) == 1\n",
+        encoding="utf-8",
+    )
+
+    # 2. Repo-walking .rglob( test records every traversed repo dir in dir_deps.
+    t_repo_walk = "tests/unit/test_repo_rglob.py"
+    (repo / t_repo_walk).write_text(
+        "from pathlib import Path\n"
+        "def test_repo_rglob():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'tree'\n"
+        "    names = sorted(\n"
+        "        p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()\n"
+        "    )\n"
+        "    assert 'sub/a.txt' in names\n",
+        encoding="utf-8",
+    )
+
+    # 3. Missing-root rglob and os.walk tests MUST bind absent dirs via `<missing>` sentinels
+    #    so creating the missing directory invalidates the cache immediately.
+    t_missing_rglob = "tests/unit/test_missing_rglob.py"
+    (repo / t_missing_rglob).write_text(
+        "from pathlib import Path\n"
+        "def test_missing_rglob():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'absent_rglob'\n"
+        "    assert list(root.rglob('*.py')) == []\n",
+        encoding="utf-8",
+    )
+    t_missing_walk = "tests/unit/test_missing_walk.py"
+    (repo / t_missing_walk).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def test_missing_walk():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'absent_walk'\n"
+        "    assert list(os.walk(root)) == []\n",
+        encoding="utf-8",
+    )
+
+    # 4. Manifest/package walks remain statically excluded.
+    t_manifest = "tests/unit/test_manifest_walk.py"
+    (repo / t_manifest).write_text(
+        "def test_m():\n    assert 'walk_packages' != ''\n",
+        encoding="utf-8",
+    )
+
+    walk_targets = [t_tmp_walk, t_repo_walk, t_missing_rglob, t_missing_walk]
+    for target in walk_targets:
+        assert tc.static_exclusion_reason(repo, target) is None
+    assert tc.static_exclusion_reason(repo, t_manifest) == "repo_walk_or_manifest"
+
+    cache_path = tmp_path / "walk_cache.json.gz"
+    rc, stats = _run_pytest_record(repo, walk_targets, cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == len(walk_targets), stats
+    assert set(tc.filter_targets(repo, cache_path, walk_targets).hits) == set(walk_targets)
+
+    # Creating a previously missing walked directory MUST invalidate only that test.
+    absent_rglob = repo / "fixtures" / "absent_rglob"
+    absent_rglob.mkdir()
+    (absent_rglob / "new.py").write_text("X = 1\n", encoding="utf-8")
+    res_mr = tc.filter_targets(repo, cache_path, [t_missing_rglob, t_missing_walk])
+    assert res_mr.misses == (t_missing_rglob,)
+    assert res_mr.hits == (t_missing_walk,)
+    (absent_rglob / "new.py").unlink()
+    absent_rglob.rmdir()
+
+    absent_walk = repo / "fixtures" / "absent_walk"
+    absent_walk.mkdir()
+    res_mw = tc.filter_targets(repo, cache_path, [t_missing_rglob, t_missing_walk])
+    assert res_mw.hits == (t_missing_rglob,)
+    assert res_mw.misses == (t_missing_walk,)
+    absent_walk.rmdir()
+
+    # Creating a regular file where a missing walked dir stood also invalidates (`<not_dir>`).
+    absent_walk.write_text("not a dir", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, [t_missing_walk]).misses == (t_missing_walk,)
+    absent_walk.unlink()
+    assert tc.filter_targets(repo, cache_path, [t_missing_walk]).hits == (t_missing_walk,)
+
+    # Editing an unopened sibling file's content does NOT spuriously invalidate dir_hash.
+    (tree / "sibling.txt").write_text("sib2", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk]).hits) == {
+        t_tmp_walk,
+        t_repo_walk,
+    }
+
+    # Adding a new file under a nested traversed subdir invalidates repo_walk only.
+    added = tree / "sub" / "b.txt"
+    added.write_text("beta", encoding="utf-8")
+    res_add = tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk])
+    assert res_add.hits == (t_tmp_walk,)
+    assert res_add.misses == (t_repo_walk,)
+    added.unlink()
+
+    # Back to clean state -> hit again.
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
+
+    # Swapping a regular file for a directory of the exact same name invalidates dir_hash!
+    sib = tree / "sibling.txt"
+    sib.unlink()
+    sib.mkdir()
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+    sib.rmdir()
+    sib.write_text("sib2", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
+
+    # Symlink target kind flips (file <-> dir <-> dangling) AND target string changes invalidate!
+    if os.name == "posix":
+        # Flipping fixtures/other/target from file -> directory keeps `readlink()` identical
+        # (`../other/target`), yet MUST invalidate `t_repo_walk`!
+        target_path = other / "target"
+        h_file = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        target_path.unlink()
+        target_path.mkdir()
+        h_dir = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_file != h_dir
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+        target_path.rmdir()
+        h_dangling = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_dangling != h_dir
+        assert h_dangling != h_file
+        target_path.write_text("hello", encoding="utf-8")
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
+
+        # Swapping a regular file for a symlink and changing target string both alter dir_hash.
+        sib.unlink()
+        sib.symlink_to("sub/a.txt")
+        h_link1 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+        sib.unlink()
+        sib.symlink_to("sub/other.txt")
+        h_link2 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_link1 != h_link2
+
+        # Unreadable symlink (`os.readlink` raises OSError) MUST fail closed (`dir_hash -> None`).
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "readlink", lambda _p: (_ for _ in ()).throw(OSError("denied")))
+            assert tc._RepoHasher(repo).dir_hash("fixtures/tree") is None

@@ -731,6 +731,149 @@ def _approved_instruction_preimages(
             yield instructions
 
 
+#: ``decided_by`` values that are a HUMAN OPERATOR deciding on an operator
+#: surface. ``agent:<sid>`` is an autonomous acceptance and ``conversation:<sid>``
+#: an approval routed through a conversation's card; :func:`apply` already
+#: refuses both for provider-authority fields (routing suggestions), and team
+#: authority (roster, slots) is the same class, so neither counts here.
+OPERATOR_SURFACE_ACTORS: frozenset[str] = frozenset({"desktop"})
+
+
+def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
+    """Every ACCEPTED, actually-applied update of team ``team_id``, oldest first.
+
+    Evidence for a local team binding that follows an operator-approved roster
+    change (``network/move_team.py``, "Operator-approved roster changes"),
+    never permission to write. The same proof ``_approved_instruction_preimages``
+    uses: the proposal names both images and the actor, its commitments match
+    the images, and the completed transaction journal ties both commitments to
+    that very decision on this device. Raw records only (``get``/
+    ``list_proposals`` can import legacy rows). Each edge is
+    ``{"id", "before", "after", "decided_by", "decided_at"}``; the caller
+    judges ``decided_by`` (see :data:`OPERATOR_SURFACE_ACTORS`).
+    """
+    transactions = root / "profile-transactions"
+    edges = []
+    for row in _iter_raw(root):
+        proposal_id, actor = row.get("id"), row.get("decided_by")
+        before, after, applied = row.get("before"), row.get("after"), row.get("applied")
+        if (
+            row.get("kind") != "team"
+            or row.get("operation") != "update"
+            or row.get("state") != STATE_ACCEPTED
+            or row.get("target_id") != team_id
+            or not isinstance(proposal_id, str)
+            or not isinstance(actor, str)
+            or not isinstance(before, dict)
+            or not isinstance(after, dict)
+            or not isinstance(applied, dict)
+            or applied.get("rebased") is not False
+        ):
+            continue
+        before_token, after_token = commitment(before), commitment(after)
+        if (
+            row.get("base_commitment") != before_token
+            or applied.get("after_commitment") != after_token
+        ):
+            continue
+        try:
+            _path(root, proposal_id)  # Validate the id before composing a journal path.
+        except ProposalError:
+            continue
+        journal = transactions / f"{_transaction_id(proposal_id, after_token)}.json"
+        if journal.is_symlink() or not journal.is_file():
+            continue
+        completed = _read(journal)
+        if (
+            completed is None
+            or completed.get("state") != "complete"
+            or completed.get("before") != before_token
+            or completed.get("after") != after_token
+            or completed.get("binding") != {"proposal_id": proposal_id, "actor": actor}
+        ):
+            continue
+        decided_at = row.get("decided_at")
+        edges.append(
+            {
+                "id": proposal_id,
+                "before": before,
+                "after": after,
+                "decided_by": actor,
+                "decided_at": decided_at if isinstance(decided_at, (int, float)) else 0.0,
+            }
+        )
+    edges.sort(key=lambda edge: (edge["decided_at"], edge["id"]))
+    return edges
+
+
+def definition_changes_since(root: Path, target_id: str, since: float) -> list[str]:
+    """Recorded changes to definition ``target_id`` made AFTER ``since``.
+
+    Evidence that a role an operator-approved team change added
+    (``network/move_team.py``, "Operator-approved roster changes") is no longer
+    the definition the operator saw. Returns the ids of:
+
+    - every proposal for ``target_id`` (any kind) decided after ``since`` that
+      took effect (``accepted`` or carrying an ``applied`` block), whoever
+      decided it -- an agent's autonomous acceptance included;
+    - every ``profile-transactions`` journal written after ``since`` (mtime or
+      ctime) that names ``target_id`` -- directly (receipt/revert ``target_id``,
+      an edit's ``before_image``) or through the proposal it is bound to. A
+      newer journal that cannot be read is named too: unreadable is not proof
+      of "unrelated".
+
+    Fail-closed by construction: an over-match only refuses a re-derivation
+    (the operator re-attaches with ``/team``); it never grants anything.
+    """
+    found: list[str] = []
+    targets: dict[str, Any] = {}
+    for row in _iter_raw(root):
+        proposal_id = row.get("id")
+        if not isinstance(proposal_id, str):
+            continue
+        targets[proposal_id] = row.get("target_id")
+        decided_at = row.get("decided_at")
+        if (
+            row.get("target_id") == target_id
+            and isinstance(decided_at, (int, float))
+            and decided_at > since
+            and (row.get("state") == STATE_ACCEPTED or isinstance(row.get("applied"), dict))
+        ):
+            found.append(proposal_id)
+    transactions = root / "profile-transactions"
+    try:
+        journals = sorted(transactions.iterdir()) if transactions.is_dir() else []
+    except OSError:
+        return [*found, "profile-transactions (unreadable)"]
+    # A journal of a proposal already named adds nothing for the reader
+    # (review round 3, S3-3): cite the proposal id only.
+    named = set(found)
+    for path in journals:
+        if path.suffix != ".json" or path.stem.rpartition("-")[0] in named:
+            continue
+        try:
+            info = path.lstat()
+            if max(info.st_mtime, info.st_ctime) <= since:
+                continue
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            found.append(path.stem)
+            continue
+        if target_id in text:
+            found.append(path.stem)
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            found.append(path.stem)
+            continue
+        binding = data.get("binding") if isinstance(data, dict) else None
+        bound = binding.get("proposal_id") if isinstance(binding, dict) else None
+        if isinstance(bound, str) and targets.get(bound) == target_id:
+            found.append(path.stem)
+    return list(dict.fromkeys(found))
+
+
 def _fold(root: Path, record: dict[str, Any], now: float) -> dict[str, Any]:
     """Presentation fold: expiry by clock, ``stale`` by the live image."""
     folded = dict(record)

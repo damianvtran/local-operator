@@ -5,6 +5,8 @@ Never certify a message by its wording: an arbitrary RuntimeError may contain
 socket addresses, credentials or another conversation's identity.
 """
 
+from typing import TYPE_CHECKING
+
 # The two departure phrases, imported rather than retyped, so the sentence this
 # module picks and the phrase the runtime publishes cannot drift apart: the
 # table below is keyed on them, and a reworded phrase must fail at import time
@@ -16,11 +18,23 @@ from local_operator.session.runtime.types import (
     LEAVING_ON_SIGNAL,
 )
 
+if TYPE_CHECKING:
+    from local_operator.i18n.messages import Msg
+
+
+# The catalogue ids emitted for a placed team's prompt refusal. Match the typed
+# notice, never its translated prose or a capability claimed by the viewer.
+TEAM_RESTORE_NOTICE_CODES = (
+    "session.attachment.team_authority_missing",
+    "session.attachment.team_definition_changed",
+    "session.attachment.team_definition_missing",
+)
+
 
 class AttachmentUnavailable(ValueError):
     code = "unresolved_attachment"
 
-    def __init__(self) -> None:
+    def __init__(self, detail: str = "", *, team_restore_copy: "Msg | None" = None) -> None:
         # Keyed (``session.attachment.refusal``) and rebuilt from ``code`` on
         # the viewer (:func:`admission_error`), so the peer and the owner read
         # the same remedy. It names the explicit re-attach (``/team <name>``)
@@ -30,7 +44,47 @@ class AttachmentUnavailable(ValueError):
         from local_operator.i18n.keys import session_attachment
         from local_operator.i18n.messages import render_resolved
 
-        super().__init__(render_resolved(session_attachment.refusal()))
+        # ``detail``: WHY a stored team was refused, when that is a widening
+        # of a local re-derivation (``Session.attachment_refusal_detail``,
+        # e.g. "role 'reviewer' gained tool pins: browser; run /team qa ...").
+        # The generic sentence cannot name the role or the one-step repair,
+        # and exec/the desktop/a viewer show nothing else (review round 1, R1
+        # on #4983). It crosses as its own bounded field (``error_detail``)
+        # and is sanitised again by :func:`admission_error`, the same carriage
+        # ``error_name``/``error_report`` use; absent, the sentence is bare.
+        self.detail = detail
+        # The localized notice is only for other held-team refusals. Widening
+        # already has its own typed detail and must not start a second notice.
+        self.team_restore_copy = team_restore_copy if not detail else None
+        sentence = render_resolved(self.team_restore_copy or session_attachment.refusal())
+        # i18n: ignore technical diagnostic appended verbatim (local definition names)
+        super().__init__(f"{sentence} ({detail})" if detail else sentence)
+
+
+#: Cap on :attr:`AttachmentUnavailable.detail` on the wire (sender and decoder).
+ATTACHMENT_DETAIL_LIMIT = 600
+#: Where a widening reason's one-step repair starts (``move_team`` builds
+#: "<reasons>; run /team <name> in this session to accept ...").
+_DETAIL_REPAIR_MARKER = "; run /team "
+
+
+def cap_attachment_detail(text: str, limit: int = ATTACHMENT_DETAIL_LIMIT) -> str:
+    """``text`` within ``limit`` characters, keeping its trailing repair intact.
+
+    The repair (``/team <name>``) is the actionable part and sits at the END,
+    so a plain head cut dropped it for a team with many widened roles (review
+    round 2, R2-3 on #4983). Elide the MIDDLE of the reason list instead; a
+    text without the marker (or whose repair alone would not fit) keeps the
+    old head cut.
+    """
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(_DETAIL_REPAIR_MARKER)
+    repair = text[cut:] if cut > 0 else ""
+    room = limit - len(repair) - 1  # one character for the ellipsis
+    if not repair or room < 40:
+        return text[:limit]
+    return text[:room].rstrip() + "…" + repair
 
 
 class AttachmentMissing(ValueError):
@@ -1084,6 +1138,7 @@ def admission_error(
     child_code: str | None = None,
     resumable: bool | None = None,
     job_id: str | None = None,
+    detail: str | None = None,
 ) -> ValueError | None:
     """Decode only an enumerated category, never owner-supplied message text.
 
@@ -1150,7 +1205,13 @@ def admission_error(
             format_unsupported=format_unsupported is True,
         )
     if code == AttachmentUnavailable.code:
-        return AttachmentUnavailable()
+        # The widening reason rides ``error_detail`` like ``error_name``:
+        # sanitised and capped here, and absent on an older owner's frame.
+        # Sanitised at a looser bound first so the middle elision (not a tail
+        # cut) decides what is dropped: the repair at the end survives.
+        return AttachmentUnavailable(
+            detail=cap_attachment_detail(_wire_text(detail, limit=4 * ATTACHMENT_DETAIL_LIMIT))
+        )
     if code == DocumentCarriageUnsupported.code:
         return DocumentCarriageUnsupported()
     if code == AttachmentMissing.code:

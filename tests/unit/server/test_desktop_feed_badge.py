@@ -27,7 +27,7 @@ def test_badge_seed_reuses_primed_status_without_rederiving_catalogue(
         "not-in-authority": ("complete", "Done", (None, None, None, 0)),
     }
     feed._status_revision = {"synthetic": 7}
-    feed._notifications_seen = (8, 2, 1, 0)
+    feed._notifications_seen = (8, 2, 3, 1, 0)
     attention, catalogue, authoring, statuses, inbox = feed._badge_open_snapshot()
     assert attention is states
     assert (catalogue, authoring) == (4, 5)
@@ -35,6 +35,7 @@ def test_badge_seed_reuses_primed_status_without_rederiving_catalogue(
     assert inbox == {
         "revision": 8,
         "unread_count": 2,
+        "low_unread_count": 3,
         "waiting_count": 1,
         "waiting_unread_count": 0,
     }

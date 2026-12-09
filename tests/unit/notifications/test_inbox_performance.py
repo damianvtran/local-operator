@@ -362,8 +362,11 @@ def test_session_counts_match_the_app_walk_and_ignore_page_filters(client, tmp_p
             "limit": 1,
         },
     ).json()["result"]
+    # SID's unread row is ``priority="low"`` (badge-silent), so ``undismissed``
+    # still reports 2 for "Dismiss all from this conversation" while badge
+    # ``unread`` reports 0.
     expected = {
-        SID: {"undismissed": 2, "unread": 1},
+        SID: {"undismissed": 2, "unread": 0},
         OTHER: {"undismissed": 3, "unread": 3},
         PSEUDO: {"undismissed": 1, "unread": 1},
     }

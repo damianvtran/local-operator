@@ -182,11 +182,16 @@ async def test_a_parked_approval_raises_an_inbox_item(
     assert item["session"]["id"] == session.session_id
     assert item["read"] is False and item["dismissed"] is False, item
 
-    # Answering the card settles the CARD; the item stays until the operator
-    # reads or dismisses it, exactly like every other row in the store.
+    # Answering the card settles BOTH the card and its inbox row: leaving a
+    # settled gate live and unread floods the inbox with already-answered waits.
     await handle.approval_answer(pending.request_id, True, False)
     assert await parked is True
-    assert len(_items(config_root)) == 1
+    assert _items(config_root) == []
+    assert _all_items(config_root) == []
+    [dismissed] = _dismissed_items(config_root)
+    assert dismissed["id"] == item["id"]
+    row = NotificationStore(config_root).get(item["id"])
+    assert row is not None and row["dismissed_via"] == "gate_settled"
 
     await handle.dispose()
 
@@ -737,4 +742,97 @@ async def test_an_unreadable_inbox_costs_the_row_and_not_the_park(
 
     await handle.approval_answer(pending.request_id, True, False)
     await asyncio.gather(parked, return_exceptions=True)
+    await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_settling_an_ask_auto_dismisses_its_gate_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Answering (or cancelling) an ask auto-dismisses its ``gate:ask:*`` row."""
+    config_root = _inbox_root(tmp_path, monkeypatch)
+    session = make_session(tmp_path / "top", RecordingStream())
+    handle = _handle(tmp_path, session)
+
+    question = AskQuestion(
+        id="q0",
+        question="Ship the release?",
+        options=[AskOption(label="Ship it"), AskOption(label="Wait")],
+    )
+    answering = asyncio.ensure_future(handle._ask_gate([question]))
+    await asyncio.sleep(0)
+    pending = handle._fold.projection.pending
+    assert pending is not None
+
+    items = await _settle_items(config_root)
+    assert len(items) == 1
+    item_id = items[0]["id"]
+
+    await handle.ask_answer(pending.request_id, "Ship it")
+    assert await answering == {"q0": ["Ship it"]}
+    assert _items(config_root) == []
+    row = NotificationStore(config_root).get(item_id)
+    assert row is not None and row["dismissed"] is True and row["dismissed_via"] == "gate_settled"
+
+    await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_exit_teardown_dismisses_active_gate_rows_and_preserves_manual_dismissals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runtime exit/dispose dismisses still-open gate rows without overwriting manual dismissals."""
+    config_root = _inbox_root(tmp_path, monkeypatch)
+    parent = make_session(tmp_path / "parent", RecordingStream())
+    child = make_session(
+        tmp_path / "child", RecordingStream(), job_id="job-9", parent_session=parent
+    )
+    handle = _handle(tmp_path, child)
+
+    first = asyncio.ensure_future(handle._approval_gate("write", "a.txt"))
+    second = asyncio.ensure_future(handle._approval_gate("write", "b.txt"))
+    await asyncio.sleep(0)
+    assert await _until(lambda: len(_items(config_root)) == 2)
+    rows = _items(config_root)
+    manual = rows[0]
+    auto = rows[1]
+
+    # Operator manually dismissed one before teardown; the other stays live.
+    NotificationStore(config_root).apply(
+        "dismiss", ids=[(manual["id"], manual["revision"])], via="explicit"
+    )
+    assert handle.refuse_gates_for_exit() == 2
+    assert await first is False
+    assert await second is False
+    await handle.dispose()
+
+    assert _items(config_root) == []
+    store = NotificationStore(config_root)
+    manual_row = store.get(manual["id"])
+    auto_row = store.get(auto["id"])
+    assert manual_row is not None and manual_row["dismissed_via"] == "explicit"
+    assert auto_row is not None and auto_row["dismissed_via"] == "gate_settled"
+
+
+@pytest.mark.asyncio
+async def test_clear_gate_item_swallows_store_errors_on_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store failure during settle dismissal never breaks the gate return value."""
+    config_root = _inbox_root(tmp_path, monkeypatch)
+    session = make_session(tmp_path / "top", RecordingStream())
+    handle = _handle(tmp_path, session)
+
+    parked = asyncio.ensure_future(handle._approval_gate("write", "notes.txt"))
+    await asyncio.sleep(0)
+    pending = handle._fold.projection.pending
+    assert pending is not None
+    assert len(await _settle_items(config_root)) == 1
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(NotificationStore, "apply", _boom)
+    await handle.approval_answer(pending.request_id, True, False)
+    assert await parked is True
     await handle.dispose()

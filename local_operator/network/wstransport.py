@@ -309,6 +309,27 @@ class WebSocketPeerSocket:
             self._pending = message[bufsize:]
         return message[:bufsize]
 
+    def peek_first_byte(self, deadline: float) -> bytes:
+        """Wait for one stream byte without consuming it or extending the deadline."""
+        with self._buffer_lock:
+            if self._pending:
+                return self._pending[:1]
+        # The adapter cannot use TCP's MSG_PEEK: websocket framing owns those
+        # bytes. Keep the first message in the same buffer recv() already drains.
+        # Empty messages don't count as a byte and share the original deadline.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            self.settimeout(remaining)
+            message = self._recv_message()
+            if message is None:
+                return b""
+            if message:
+                with self._buffer_lock:
+                    self._pending = message
+                return message[:1]
+
     def _recv_message(self) -> bytes | None:
         # ONE READER THREAD is an assumption ``wire`` already makes (a
         # ``FrameReader`` is not shared), so no read lock is taken across the

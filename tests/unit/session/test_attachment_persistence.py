@@ -39,6 +39,8 @@ import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
 from local_operator.harness.types import Message, StreamEndEvent, StreamTextDelta
+from local_operator.i18n.keys import session_attachment as attachment_keys
+from local_operator.i18n.messages import render_resolved
 from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     read_session_attachment,
@@ -98,14 +100,18 @@ def registries(tmp_path: Path) -> tuple[AgentRegistry, TeamRegistry]:
 
 
 def _session(
-    tmp_path: Path, registries: tuple[AgentRegistry, TeamRegistry], *, directory: Path | None = None
+    tmp_path: Path,
+    registries: tuple[AgentRegistry, TeamRegistry],
+    *,
+    directory: Path | None = None,
+    stream: ScriptedStream | None = None,
 ) -> Session:
     """A session over ``tmp_path/sess`` — reopening one RESUMES it, which is
     exactly the shape both ``--resume <id>`` and the ``/resume`` picker build."""
     agents, teams = registries
     return Session(
         model=MODEL,
-        stream_fn=ScriptedStream([[]]),
+        stream_fn=stream if stream is not None else ScriptedStream([[]]),
         tools=[],
         transcript=Transcript(directory or tmp_path / "sess"),
         cwd=str(tmp_path),
@@ -396,9 +402,10 @@ class TestTheStaleName:
         assert resumed.active_team_name == ""
         assert resumed._goal_state.team_brief == ""
         assert "lopdev" in resumed.attachment_restore_notice
-        # Names the recovery step, the way every sibling miss-notice does.
-        assert "/team" in resumed.attachment_restore_notice
-        assert "re-attach" in resumed.attachment_restore_notice
+        # A completed lookup establishes absence here, not deletion or drift.
+        assert resumed.attachment_restore_notice == (
+            "Team lopdev isn’t available here yet — wait for definitions to sync, then try again."
+        )
 
     def test_a_deleted_agent_degrades_the_same_way(self, tmp_path, registries):
         first = _session(tmp_path, registries)
@@ -427,8 +434,13 @@ class TestTheStaleName:
         resumed = _session(tmp_path, registries)
         assert resumed.attachment_restore_notice == ""
 
-    def test_the_cause_is_only_claimed_when_it_has_been_established(self, tmp_path, registries):
-        """A missing or unloaded definition must not be reported as deleted."""
+    @pytest.mark.parametrize("locale", ["en", "fr", "ur"])
+    def test_the_cause_is_only_claimed_when_it_has_been_established(
+        self, tmp_path, registries, locale, monkeypatch
+    ):
+        """An inconclusive lookup must use the neutral notice in the resolved locale."""
+        from local_operator.i18n import catalogues
+
         _, teams = registries
         agents, _ = registries
         first = _session(tmp_path, registries)
@@ -450,16 +462,26 @@ class TestTheStaleName:
             def get_team_by_name(self, name: str, *, require_loaded=False) -> Any:
                 raise RuntimeError("registry down")
 
-        for registry in (TeamRegistry(tmp_path / "elsewhere"), None, Raises()):
+        english = (
+            "This session’s team isn’t active here because its attachment couldn’t be verified. "
+            "Only the operator can re-attach it with /team."
+        )
+        expected = english
+        if locale != "en":
+            expected = catalogues.load_catalogue(locale, "session.attachment")[
+                "session.attachment.team_restore_unverified"
+            ]
+            assert expected != english
+        monkeypatch.setattr("local_operator.i18n.resolve.resolve_language", lambda: locale)
+        for registry in (None, Raises()):
             session = resumed_with(registry)
             assert session.active_team is None
-            assert session.attachment_restore_notice == (
-                "lopdev: team definition is unavailable; re-attach via /team"
-            )
+            assert session._unresolved_team_restore_copy is None
+            assert session.attachment_restore_notice == expected
+            assert "registry down" not in session.attachment_restore_notice
 
-    def test_the_notice_fits_one_line_on_a_standard_terminal(self, tmp_path, registries):
-        """It wrapped to two lines at 100 columns, which is where it is read."""
-        agents, _ = registries
+    def test_name_only_legacy_pair_gets_one_safe_notice(self, tmp_path):
+        """Only the held team is reported; the unbound profile grants nothing."""
         # The legacy pair is not an authority record for either of its slots.
         _store_sidecar(tmp_path, team="lopdev", agent="auditor")
 
@@ -473,10 +495,11 @@ class TestTheStaleName:
             agent_registry=AgentRegistry(tmp_path / "elsewhere"),
             team_registry=TeamRegistry(tmp_path / "elsewhere"),
         )
-        assert "lopdev" in resumed.attachment_restore_notice
-        assert "re-attach via /team" in resumed.attachment_restore_notice
+        assert resumed.attachment_restore_notice == (
+            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
+            "run /team lopdev to attach it explicitly."
+        )
         assert resumed.active_agent == ""
-        assert len(resumed.attachment_restore_notice) <= 96, resumed.attachment_restore_notice
 
     def test_a_partial_restore_does_not_erase_the_name_it_could_not_resolve(
         self, tmp_path, registries
@@ -852,10 +875,14 @@ def test_moved_team_reopen_refuses_unverified_authority(tmp_path, registries, da
     else:
         agents, _ = registries
         agents.create_agent(_role_fields(name="manager", tags=["role", "tools:edit"]))
-        reason = "lopdev: would grant tool pins: edit"
+        # A pin mismatch proves neither that the definition is missing nor that
+        # it changed in a way this notice can diagnose.
+        reason = render_resolved(attachment_keys.team_restore_unverified())
 
-    with pytest.raises(TeamIdentityRefused, match=reason):
+    with pytest.raises(TeamIdentityRefused) as refusal:
         _session(tmp_path, registries, directory=directory)
+    assert str(refusal.value) == reason
+    assert "tool pins" not in str(refusal.value)
 
 
 def test_local_restore_does_not_reauthorize_manager_pins(tmp_path, registries):
@@ -868,7 +895,10 @@ def test_local_restore_does_not_reauthorize_manager_pins(tmp_path, registries):
     resumed = _session(tmp_path, registries)
     assert resumed.active_team is None
     assert "edit" not in resumed._deferral_pins
-    assert "would grant tool pins: edit" in resumed.attachment_restore_notice
+    assert resumed.attachment_restore_notice == render_resolved(
+        attachment_keys.team_restore_unverified()
+    )
+    assert "tool pins" not in resumed.attachment_restore_notice
 
 
 def _legacy_session_dir(tmp_path: Path, *, team: str = "lopdev", sid: str = "000000000001") -> Path:
@@ -911,7 +941,7 @@ def _assert_refused(tmp_path, registries, directory: Path) -> None:
     assert _cold_team(tmp_path, directory) == ""
     reopened = _session(tmp_path, registries, directory=directory)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
     assert reopened.goal == "keep"
     after = (
         (directory / LOCAL_BINDING_NAME).read_bytes()
@@ -989,6 +1019,53 @@ def test_reauthorize_binding_blocks_grandfathering(tmp_path, registries):
     _assert_refused(tmp_path, registries, directory)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", ["lopdev", "../private\nline", "clear"])
+async def test_cold_unbound_team_refuses_with_vetted_copy(tmp_path, registries, team):
+    import asyncio
+
+    from local_operator.network.move_team import (
+        LOCAL_BINDING_NAME,
+        require_replica_reauthorization,
+    )
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    directory = _legacy_session_dir(tmp_path, team=team)
+    require_replica_reauthorization(directory)
+    journal = directory / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
+    stream = ScriptedStream([[]])
+    resumed = _session(tmp_path, registries, directory=directory, stream=stream)
+    handle = ServingSessionHandle(
+        resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+    )
+    try:
+        typed = (
+            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
+            "run /team lopdev to attach it explicitly."
+        )
+        assert resumed.active_team is None
+        assert resumed.attachment_restore_notice == (
+            typed
+            if team == "lopdev"
+            else "This session’s team isn’t active here because its attachment "
+            "couldn’t be verified. Only the operator can re-attach it with /team."
+        )
+        children = handle.subagent_counts()
+        entries = resumed.transcript.entries()
+        with pytest.raises(AttachmentUnavailable) as refusal:
+            await handle.prompt("not admitted", owner_typed=True)
+        assert refusal.value.code == "unresolved_attachment"
+        assert str(refusal.value) == (typed if team == "lopdev" else str(AttachmentUnavailable()))
+        assert not stream.requests
+        assert resumed.transcript.entries() == entries
+        assert handle.subagent_counts() == children
+        assert journal.read_bytes() == before
+    finally:
+        await handle.dispose()
+
+
 def test_held_replica_id_blocks_grandfathering(tmp_path, registries):
     from local_operator.network.sync import replica_dir
 
@@ -1037,7 +1114,7 @@ def test_legacy_grandfather_write_failure_authorizes_nothing(tmp_path, registrie
     monkeypatch.setattr(move_team, "_write_local_binding", fail)
     reopened = _session(tmp_path, registries, directory=directory)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
     assert not (directory / move_team.LOCAL_BINDING_NAME).exists()
 
 
@@ -1070,7 +1147,7 @@ def test_fork_of_unresolvable_legacy_parent_stays_refused(tmp_path, registries):
     child = parent.parent / fork_session(tmp_path, parent.name)
     reopened = _session(tmp_path, registries, directory=child)
     assert reopened.active_team is None
-    assert "recorded authority is unavailable" in reopened.attachment_restore_notice
+    assert "because its attachment couldn’t be verified" in reopened.attachment_restore_notice
 
 
 def _write_origin(directory: Path, **payload: Any) -> None:
@@ -1531,3 +1608,407 @@ def test_attachment_unavailable_names_the_reattach_remedy_and_keeps_its_code() -
     assert "Choose an available profile" not in text
     decoded = admission_error(raised.code)
     assert isinstance(decoded, AttachmentUnavailable) and str(decoded) == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("contraction", "team_definition_changed"),
+        ("absent-definition", "team_definition_missing"),
+        ("absent-authority", "team_authority_missing"),
+        ("corrupt-authority", "team_authority_missing"),
+        ("corrupt-ceiling", "team_authority_missing"),
+        ("replacement", "team_authority_missing"),
+        ("registry-error", None),
+        ("intact-move", None),
+        ("changed-after-move", "team_definition_changed"),
+    ],
+)
+async def test_bound_team_restore_reason(tmp_path, registries, monkeypatch, case, reason):
+    from shutil import copyfile
+
+    from local_operator.network.move_team import (
+        KEY,
+        LOCAL_BINDING_NAME,
+        TeamIdentityRefused,
+        check_arrival,
+        restore_bound,
+        source_offer,
+    )
+    from local_operator.session.placement import MeshStamp, write_stamp_into
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    team = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    stream = ScriptedStream([[]])
+    source = _session(tmp_path, registries, stream=stream)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    directory = tmp_path / "sess"
+    journal = directory / LOCAL_BINDING_NAME
+
+    try:
+        if case in {"intact-move", "changed-after-move"}:
+            offer = source_offer(tmp_path, directory, supported=True)
+            arrival = tmp_path / "arrived"
+            arrival.mkdir()
+            copyfile(directory / ATTACHMENT_SIDECAR_NAME, arrival / ATTACHMENT_SIDECAR_NAME)
+            binding = check_arrival(tmp_path, arrival, offer)
+            assert binding is not None
+            write_stamp_into(arrival, MeshStamp(session_id="000000000000", origin={KEY: binding}))
+            if case == "changed-after-move":
+                teams.save_team(team.model_copy(update={"members": []}))
+                with pytest.raises(TeamIdentityRefused) as refused:
+                    _session(tmp_path, registries, directory=arrival)
+                assert refused.value.restore_reason == reason
+                assert str(refused.value) == (
+                    "Team lopdev changed and isn’t active here — review it, "
+                    "then run /team lopdev to re-attach."
+                )
+                assert not (arrival / LOCAL_BINDING_NAME).exists()
+            else:
+                resumed = _session(tmp_path, registries, directory=arrival)
+                try:
+                    assert resumed.active_team_name == "lopdev"
+                    assert resumed.attachment_restore_notice == ""
+                finally:
+                    await resumed.dispose()
+            return
+        if case == "contraction":
+            teams.save_team(team.model_copy(update={"members": []}))
+        elif case in {"absent-definition", "replacement"}:
+            teams.delete_team(team.id)
+            if case == "replacement":
+                teams.save_team(team.model_copy(update={"id": "t-replacement"}))
+        elif case == "absent-authority":
+            journal.unlink()
+        elif case == "corrupt-authority":
+            journal.write_text("{", encoding="utf-8")
+        elif case == "corrupt-ceiling":
+            binding = json.loads(journal.read_text(encoding="utf-8"))
+            binding[KEY]["delegation"]["roles"]["auditor"]["digest"] = "invalid"
+            journal.write_text(json.dumps(binding), encoding="utf-8")
+            teams.save_team(team.model_copy(update={"members": []}))
+        elif case == "registry-error":
+
+            def unavailable(*_args, **_kwargs):
+                raise RuntimeError("private/registry-detail")
+
+            monkeypatch.setattr(teams, "get_team_by_name", unavailable)
+
+        before = journal.read_bytes() if journal.exists() else None
+        with pytest.raises(TeamIdentityRefused) as raised:
+            resolved = restore_bound(directory, "lopdev", teams)
+            source.attach_team(resolved, _verified_bound=True)
+        assert raised.value.restore_reason == reason
+        assert (journal.read_bytes() if journal.exists() else None) == before
+        assert not stream.requests
+        assert source.active_team_name == "lopdev", "a refusal did not invent a warm detach"
+    finally:
+        await source.dispose()
+
+
+@pytest.mark.asyncio
+async def test_changed_team_owner_refusal_does_not_dispatch(tmp_path, registries):
+    import asyncio
+
+    from local_operator.network.move_team import LOCAL_BINDING_NAME
+    from local_operator.session.errors import AttachmentUnavailable, admission_error
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    original = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    source = _session(tmp_path, registries)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    await source.dispose()
+    teams.save_team(original.model_copy(update={"members": []}))
+
+    stream = ScriptedStream([[]])
+    resumed = _session(tmp_path, registries, stream=stream)
+    journal = tmp_path / "sess" / LOCAL_BINDING_NAME
+    before = journal.read_bytes()
+    handle = ServingSessionHandle(
+        resumed, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+    )
+    try:
+        expected = (
+            "Team lopdev changed and isn’t active here — review it, "
+            "then run /team lopdev to re-attach."
+        )
+        children = handle.subagent_counts()
+        entries = resumed.transcript.entries()
+        assert resumed.attachment_restore_notice == expected
+        assert resumed.active_team is None
+        assert "Only the operator can re-attach" in resumed._attachment_state_notice()
+        with pytest.raises(AttachmentUnavailable) as refusal:
+            await handle.prompt("not admitted", owner_typed=True)
+        assert str(refusal.value) == expected
+        assert refusal.value.code == "unresolved_attachment"
+        assert str(admission_error(refusal.value.code)) == str(AttachmentUnavailable())
+        assert not stream.requests
+        assert resumed.transcript.entries() == entries
+        assert handle.subagent_counts() == children
+        assert journal.read_bytes() == before
+    finally:
+        await handle.dispose()
+
+
+def _notice_reply() -> list[Any]:
+    return [StreamTextDelta(delta="notice test reply"), StreamEndEvent(stop_reason="stop")]
+
+
+async def _bound_notice_fork(tmp_path, registries):
+    from local_operator.fork import fork_session
+    from local_operator.teams import TeamMember
+
+    teams = registries[1]
+    team = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    parent = tmp_path / "sessions" / "aabbccddeeff"
+    source = _session(
+        tmp_path, registries, directory=parent, stream=ScriptedStream([_notice_reply()])
+    )
+    try:
+        source.attach_team(teams.get_team(team.id))
+        await source.prompt("establish fork history")
+    finally:
+        await source.dispose()
+    return parent.parent / fork_session(tmp_path, parent.name), team
+
+
+async def _drive_notice_opening(session: Session, stream: ScriptedStream, trigger: str) -> None:
+    from local_operator.harness.wake import DueWake, WakeSchedule
+    from local_operator.monitors.delivery import MonitorDelivery
+
+    from .test_session import wait_for
+
+    if trigger == "interactive":
+        await session.prompt("direct operator prompt")
+    elif trigger == "peer":
+        await session.receive_peer_message("peer opening", wake=True)
+    elif trigger == "monitor":
+        await session._deliver_monitor(
+            MonitorDelivery(
+                monitor_id="m1",
+                name="watch",
+                tool="bash",
+                changes=1,
+                checks=2,
+                skipped=0,
+                delta_text="monitor opening",
+                at_ms=1_756_000_000_000,
+            )
+        )
+    else:
+        wake = WakeSchedule(id="w1", message="wake opening", next_due_at=0, created_at=0)
+        await session._deliver_wake(
+            DueWake(schedule=wake, occurrence=1, planned_total=1, final=True)
+        )
+    # Exercise the real opening and provider request, not just the notice hook.
+    await wait_for(lambda: bool(stream.requests) and not session._turn_lock.locked())
+    assert len(stream.requests) == 1
+    assert session._transcript_has_assistant_message()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "trigger", "count"),
+    [
+        ("held", "wake", 1),
+        ("held", "monitor", 1),
+        ("held", "peer", 1),
+        ("held", "interactive", 0),
+        ("intact", "wake", 0),
+        ("subagent", "wake", 0),
+        ("agent-started-peer", "wake", 1),
+        ("pre-authority", "wake", 1),
+    ],
+)
+async def test_unattended_team_restore_inbox(
+    tmp_path, registries, monkeypatch, case, trigger, count
+):
+    from local_operator.network.identity import load_or_mint
+    from local_operator.notifications.remote_attention import stamp_rows_for_viewer
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session.placement import (
+        MeshStamp,
+        SessionPlacement,
+        write_stamp,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    peer_stamp: MeshStamp | None = None
+    if case == "pre-authority":
+        directory = _legacy_session_dir(tmp_path, team=team.name, sid="1234567890ab")
+    elif case != "intact":
+        registries[1].save_team(team.model_copy(update={"members": []}))
+    if case in {"agent-started-peer", "pre-authority"}:
+        owner_id = load_or_mint(tmp_path).device_id
+        origin = {
+            "kind": "agent" if case == "agent-started-peer" else "user",
+            "source_device": "d_origin",
+            "source_session_id": "",
+        }
+        origin["started_by"] = "agent" if case == "agent-started-peer" else "operator"
+        placement = SessionPlacement(mode="peer", home_device=owner_id)
+        peer_stamp = MeshStamp(
+            directory.name, home_device=owner_id, placement=placement, origin=origin
+        )
+        write_stamp(tmp_path, peer_stamp)
+    if case == "subagent":
+        mark_session_origin(directory, ORIGIN_SUBAGENT, parent="111111111111")
+
+    stream = ScriptedStream([_notice_reply()])
+    resumed = _session(tmp_path, registries, directory=directory, stream=stream)
+    try:
+        assert bool(resumed.active_team) == (case == "intact")
+        await _drive_notice_opening(resumed, stream, trigger)
+        assert bool(resumed.active_team) == (case == "intact")  # No auto-attach.
+    finally:
+        await resumed.dispose()
+    store = NotificationStore(tmp_path)
+    items, _ = store.list_items(session_id=directory.name)
+    assert len(items) == count
+    if count:
+        item = items[0]
+        assert item["team_id"] == ""  # Transport identity isn't display data.
+        message = (
+            attachment_keys.team_restore_unverified()
+            if case == "pre-authority"
+            else attachment_keys.team_definition_changed(team=team.name)
+        )
+        assert render_resolved(message) == (item["body_md"] or item["title"])
+    if peer_stamp is not None:
+        row = {
+            "session_id": directory.name,
+            "origin": peer_stamp.origin,
+            "placement": peer_stamp.placement.to_json(),
+        }
+        stamp_rows_for_viewer(
+            tmp_path,
+            [row],
+            "d_origin",
+            self_device_id=peer_stamp.home_device,
+            team_restore_viewer=True,
+        )
+        assert "notices" not in row  # Agent origin or no provable stable ID.
+
+
+@pytest.mark.asyncio
+async def test_unattended_team_notice_tracks_current_cause_and_true_reattach(
+    tmp_path, registries, monkeypatch
+):
+    from threading import Event
+
+    from local_operator.network.identity import load_or_mint
+    from local_operator.notifications import team_restore
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.session.placement import (
+        MeshStamp,
+        SessionPlacement,
+        write_stamp,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    owner = load_or_mint(tmp_path).device_id
+    # Exact comparison on a peer placement: an explicitly attached local
+    # fork would otherwise adopt the compatible contraction on cold reopen.
+    placement = SessionPlacement(mode="peer", home_device=owner)
+    write_stamp(tmp_path, MeshStamp(directory.name, home_device=owner, placement=placement))
+    teams = registries[1]
+    changed = team.model_copy(update={"members": []})
+    store = NotificationStore(tmp_path)
+    entered, released = Event(), Event()
+    owner_write = team_restore.write_owner_notice
+
+    def held_write(*args, **kwargs):
+        entered.set()
+        if not released.wait(timeout=5):
+            raise AssertionError("never released the notice writer")
+        return owner_write(*args, **kwargs)
+
+    async def wake_and_close(*, reattach: bool = False) -> list[dict[str, Any]]:
+        stream = ScriptedStream([_notice_reply()])
+        resumed = _session(tmp_path, registries, directory=directory, stream=stream)
+        try:
+            assert resumed.active_team is None
+            await _drive_notice_opening(resumed, stream, "wake")
+            if reattach:
+                # Provider finished while SQLite work is held; a successful
+                # attach then detach can't borrow the worker's mutable slot.
+                assert await asyncio.to_thread(entered.wait, 5)
+                teams.save_team(team)
+                resumed.attach_team(teams.get_team(team.id))
+                assert resumed.active_team_name == team.name
+                resumed.attach_team(None)
+                assert resumed.active_team is None
+        finally:
+            if reattach:
+                released.set()
+            await resumed.dispose()
+        items, _ = store.list_items(state="all", session_id=directory.name)
+        return items
+
+    teams.save_team(changed)
+    [first] = await wake_and_close()
+    store.apply("read", ids=[(first["id"], first["revision"])], via="explicit")
+    [repeat] = await wake_and_close()
+    assert repeat["id"] == first["id"] and repeat["read"]
+    teams.delete_team(team.id)
+    assert len(await wake_and_close()) == 2
+    teams.save_team(changed)
+    monkeypatch.setattr(team_restore, "write_owner_notice", held_write)
+    assert len(await wake_and_close(reattach=True)) == 3
+    # Restore the held hint as a cold reader would see it if the compatible
+    # binding were subsequently lost. The same changed cause is now a new episode.
+    write_session_attachment(directory, team=team.name, agent="", goal="")
+    teams.save_team(changed)
+    assert len(await wake_and_close()) == 4
+
+
+@pytest.mark.asyncio
+async def test_unattended_team_notice_ignores_peer_steering(tmp_path, registries, monkeypatch):
+    from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
+    from local_operator.notifications.store import NotificationStore
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    registries[1].save_team(team.model_copy(update={"members": []}))
+    dispatched, release = asyncio.Event(), asyncio.Event()
+
+    class HeldReply(ScriptedStream):
+        def __call__(self, request, signal):
+            events = super().__call__(request, signal)
+
+            async def stream():
+                dispatched.set()
+                await release.wait()
+                async for event in events:
+                    yield event
+
+            return stream()
+
+    resumed = _session(
+        tmp_path, registries, directory=directory, stream=HeldReply([_notice_reply()] * 2)
+    )
+    user_turn = asyncio.create_task(resumed.prompt("interactive opening"))
+    try:
+        assert resumed.active_team is None
+        await asyncio.wait_for(dispatched.wait(), timeout=5)
+        await resumed.receive_peer_message("peer steer", mode="steer")
+        release.set()
+        await user_turn
+        assert PEER_MESSAGE_MESSAGE_TYPE in resumed._run_input_types
+    finally:
+        release.set()
+        await resumed.dispose()
+    assert NotificationStore(tmp_path).list_items(session_id=directory.name)[0] == []

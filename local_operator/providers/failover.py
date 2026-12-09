@@ -3237,7 +3237,11 @@ def expand_fallback_targets(
         is_speech_only,
     )
 
-    _, _, bare_id = selector.partition("/")
+    primary_provider, _, bare_id = selector.partition("/")
+    # A subscription choice is explicit. Neither an unrelated fallback into
+    # Ultra nor silently leaving its pooled allowance is consent to that spend.
+    if primary_provider == "google-ai-ultra":
+        return []
     targets: list[FallbackTarget] = []
     for entry in chain:
         target = _fallback_target(entry)
@@ -3245,7 +3249,8 @@ def expand_fallback_targets(
             continue
         entry_provider = parse_selector(target.selector)[0]
         if (
-            is_decision_only(entry_provider)
+            entry_provider == "google-ai-ultra"
+            or is_decision_only(entry_provider)
             or is_speech_only(entry_provider)
             or is_media_only(entry_provider)
         ):
@@ -4976,6 +4981,13 @@ async def _stream_with_failover_events(
     primary_selector = _selector_for_request(request)
     primary_target = FallbackTarget(primary_selector, request.model.reasoning_effort)
 
+    if request.model.provider == "google-ai-ultra":
+        # Unlike metered provider pools, this grant pays from one chosen
+        # account's allowance. A failed resolve must not trigger any rotation,
+        # downgrade, or an earlier request's pinned fallback.
+        retry = dataclasses.replace(retry, enabled=False)
+        route_state = None
+
     if request.isolated:
         # DECORATION: at most one attempt on the model it named — with one
         # sanctioned exception, the single auth re-resolve latched below — and
@@ -5555,6 +5567,21 @@ async def _stream_with_failover_events(
             if access is not None:
                 last_access = access
             key = access.access_token if access is not None else None
+            if provider == "google-ai-ultra" and access is not None:
+                from local_operator.providers.google_ai_ultra_client import (
+                    allowance_error,
+                )
+                from local_operator.providers.usage import google_ai_ultra_observation
+
+                observation = google_ai_ultra_observation(access.raw or {})
+                if observation is not None and observation[1] is not None:
+                    remaining_ms = observation[1] - int(time.time() * 1000)
+                    if remaining_ms > 0:
+                        raise _attribute_failure(
+                            allowance_error(remaining_ms, request_sent=False),
+                            target,
+                            primary_selector,
+                        )
             if current_request.model.auth_route_default:
                 from local_operator.model.configure import auth_route_spec
 
@@ -5655,6 +5682,12 @@ async def _stream_with_failover_events(
                         failed_terminal = failed_terminal or not successful_terminal
                         if not successful_terminal and event.stop_reason != "aborted":
                             error_terminal = True
+                    if (
+                        provider == "google-ai-ultra"
+                        and successful_terminal
+                        and isinstance(event, StreamEndEvent)
+                    ):
+                        await _retain_ultra_outcome(auth, access, sent_at_ms)
                     if spec.provider == "meta-muse" and isinstance(event, StreamEndEvent):
                         # Muse's quota arrives passively on the serving stream.
                         # Keep it on this store/account, never a default-home
@@ -5774,6 +5807,8 @@ async def _stream_with_failover_events(
                 # further along. Stamping here rather than at each `raise` is
                 # what keeps the next exit someone adds from inheriting it.
                 exc = _attribute_failure(exc, target, primary_selector)
+                if provider == "google-ai-ultra" and exc.request_sent:
+                    await _retain_ultra_outcome(auth, access, sent_at_ms, error=exc)
                 if not request.isolated:
                     _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                 if exc.fail_closed:
@@ -6444,6 +6479,39 @@ async def _stream_with_failover_events(
             )
         raise reported
     raise ProviderError(None, f"Failover exhausted for '{primary_selector}'", retryable=False)
+
+
+async def _retain_ultra_outcome(
+    auth: FailoverAuthStore,
+    access: "OAuthAccess | None",
+    sent_at_ms: int,
+    *,
+    error: ProviderError | None = None,
+) -> None:
+    from local_operator.providers.google_ai_ultra_client import ALLOWANCE_EXHAUSTED
+
+    record = getattr(auth, "record_google_ai_ultra_outcome", None)
+    if access is None or not callable(record):
+        return
+    if error is None:
+        outcome = "served"
+    elif error.error_code == ALLOWANCE_EXHAUSTED:
+        outcome = "exhausted"
+    elif error.status == 401:
+        outcome = "unauthorized"
+    else:
+        return
+    try:
+        await asyncio.to_thread(
+            record,
+            access,
+            outcome,
+            sent_at_ms=sent_at_ms,
+            retry_after_ms=error.retry_after_ms if error is not None else None,
+        )
+    except Exception:
+        # An observation write must not replay a served turn or expose SQL.
+        logger.warning("Google AI Ultra account observation could not be retained")
 
 
 def _rotate_sibling(
@@ -7162,6 +7230,35 @@ def _no_credential_error(
             rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
         except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
             rows = []
+    if provider == "google-ai-ultra":
+        from local_operator.i18n.keys import providers_google_ai_ultra, wire_errors_auth
+        from local_operator.i18n.messages import render_resolved
+        from local_operator.providers.auth_store import AuthStore
+        from local_operator.providers.oauth.callback_server import ConfigurationError
+        from local_operator.providers.oauth.google_ai_ultra import DesktopClient
+
+        selected = AuthStore.google_ai_ultra_account(rows)
+        if selected is None:
+            return _mark_prewire_refusal(
+                ProviderError(
+                    None,
+                    render_resolved(wire_errors_auth.credentials_missing()),
+                    request_sent=False,
+                )
+            )
+        try:
+            configured = DesktopClient.configured().client_id
+        except ConfigurationError as exc:
+            return _mark_prewire_refusal(ProviderError(None, str(exc), request_sent=False))
+        if selected.data.get("client_id") != configured:
+            return _mark_prewire_refusal(
+                ProviderError(
+                    None,
+                    render_resolved(providers_google_ai_ultra.oauth_client_changed()),
+                    request_sent=False,
+                )
+            )
+        rows = [selected]
     if not rows:
         return _mark_prewire_refusal(
             ProviderError(None, f"No API key configured for provider '{provider}'", retryable=False)
@@ -7375,6 +7472,11 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
         return False, None
     try:
         rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        if provider == "google-ai-ultra":
+            from local_operator.providers.auth_store import AuthStore
+
+            selected = AuthStore.google_ai_ultra_account(rows)
+            rows = [selected] if selected is not None else []
         if not rows or not all(row.credential_type == "oauth" and is_dead(row.id) for row in rows):
             return False, None
         reason_of = getattr(auth, "grant_dead_reason", None)

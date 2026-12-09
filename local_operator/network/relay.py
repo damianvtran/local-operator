@@ -59,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -78,7 +79,7 @@ import uuid
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence, cast
@@ -230,7 +231,273 @@ DEFAULT_MAX_HANDSHAKES = 8
 #: resource the cap itself exists to defend. One record per window names the cap; the
 #: repetition and the subject address describe the volume.
 HANDSHAKE_CAP_NOTICE_S = 60.0
+
+#: Pre-auth handshakes ONE SOURCE may hold in flight at once (roaming stage 4).
+#:
+#: ``DEFAULT_MAX_HANDSHAKES`` bounds the relay, not a stranger: before this cap one
+#: address could open eight connections, send nothing, and hold every global slot
+#: for ``handshake_timeout_s`` each — so a real member's inbound dial from anywhere
+#: else was dropped at the global cap. Strictly BELOW the global cap so no single
+#: source can ever fill the pool: with 3 of 8, five slots always stay outside any
+#: ONE source's reach (an occupancy cap — see "WHAT THIS IS NOT" below for what
+#: several sources together can still do). Not lower than 3 because a legitimate
+#: source can hold more than one at once — a pairing holds a slot until the code
+#: is typed while the same device's member dial or listing probe runs beside it.
+#:
+#: "Source" is the IP alone (port is free to vary), IPv4-mapped IPv6 folded to IPv4,
+#: and an IPv6 address folded to its /64 because one host is routinely handed a
+#: whole /64 and can rotate through it at will. Loopback is NOT exempt.
+#:
+#: THE ACCEPTED TRADE-OFF: a member behind the SAME address as a flooder (a shared
+#: NAT, or the same host) shares the flooder's budget and can still be delayed —
+#: the relay cannot tell them apart before authentication, which is the point. An
+#: established link is never subject to this: it is counted only pre-auth.
+#:
+#: WHAT THIS IS NOT: a guarantee that a member finds a slot. It caps the share of
+#: the global pool ONE source can OCCUPY; it does not reserve anything for members.
+#: N distinct sources at 3 each still fill the global 8 (three sources suffice), and
+#: then every inbound dial is dropped at the global cap exactly as before. Sizing
+#: the global cap against a multi-source flood is a separate decision (PR #4290,
+#: deferred S1), not something this per-source share can buy.
+#:
+#: The EFFECTIVE cap is clamped to ``max(1, max_handshakes - 1)`` at start
+#: (:func:`resolve_preauth_limits`): a configured per-source value at or above the
+#: global cap would let one source fill the pool again, which is the one thing
+#: this setting exists to prevent.
+DEFAULT_MAX_HANDSHAKES_PER_SOURCE = 3
+#: The registry's ceiling for ``network.max_handshakes_per_source``, matching
+#: ``network.max_handshakes``' own maximum (a per-source share above the global
+#: ceiling is meaningless and clamped anyway).
+MAX_HANDSHAKES_PER_SOURCE_LIMIT = 1024
+
+#: The per-source ATTEMPT rate: a token bucket of ``PREAUTH_RATE_BURST`` new
+#: connections, refilled at ``PREAUTH_RATE_PER_S``.
+#:
+#: The in-flight cap above cannot see churn: a connect-then-close loop never holds
+#: a slot for long, yet it keeps the accept thread and the slot semaphore busy with
+#: one source's traffic. Legitimate inbound handshakes from one address are rare
+#: and bursty — a reconnect after a drop (on ``RECONNECT_MAX_S`` backoff), a listing
+#: probe, a pairing — so a burst of 20 covers a whole mesh's worth of devices
+#: reconnecting from behind one NAT at once, and 2/s sustained (120 a minute) is far
+#: above any reconnect backoff while still capping a churn loop at a trickle. A
+#: refused attempt costs NO token: a flooder past its rate is refused until it slows
+#: down, and gets exactly the refill rate back, never a growing debt.
+PREAUTH_RATE_BURST = 20.0
+PREAUTH_RATE_PER_S = 2.0
+
+#: How many sources the rate map remembers. Bounded (LRU) so a spray of distinct
+#: addresses cannot grow memory without limit. Eviction forgets a bucket, which is
+#: the same as "that source has been idle long enough to refill" — so an attacker
+#: who can evict by spraying 1024 sources already HAS 1024 sources, and the global
+#: cap is what bounds that case.
+PREAUTH_SOURCE_MAP_MAX = 1024
+
+#: How long a fresh connection may stay SILENT before its first byte arrives.
+#:
+#: A real dialer writes its hello the moment ``connect`` returns (the dialer half of
+#: the handshake builds it before any read), so the gap between accept and first
+#: byte is one RTT plus a few milliseconds of hello construction (measured on
+#: loopback 2026-11-19, 128 real inbound handshakes across test_relay_e2e,
+#: test_membership_convergence and test_relay_resilience: median 0.1 ms, max
+#: 3.6 ms accept-to-first-byte; a WAN path adds its RTT). A connection that
+#: sends nothing for 2 s is a port scan, a half-open probe or a slot-holder, and
+#: holding it for the full ``handshake_timeout_s`` (10 s) is exactly the window a
+#: slot-starving flood exploits. 2 s leaves an order of magnitude over a slow
+#: intercontinental RTT. After the first byte the ordinary handshake budget
+#: applies unchanged — a join that waits on a typed code is not cut by this.
+#:
+#: The first-byte wait runs INSIDE the handshake budget, not before it: the
+#: handshake deadline is taken at the start of the handshake thread, and the
+#: first-byte wait is ``min(first_byte_timeout_s, time left on that deadline)``, so
+#: the worst-case slot hold stays ``handshake_timeout_s`` (PR #4290 S2; before it,
+#: a byte at 1.99 s bought a fresh 10 s, a 12 s hold). ``0`` disables the wait.
+DEFAULT_FIRST_BYTE_TIMEOUT_S = 2.0
+#: The registry's ceiling for ``network.first_byte_timeout_s``. Anything above the
+#: handshake budget is already capped by it at run time; 60 s bounds the knob so a
+#: typo cannot read as "no first-byte deadline" while appearing to set one.
+FIRST_BYTE_TIMEOUT_MAX_S = 60.0
 DEFAULT_AUTOSTART = True
+
+
+def resolve_preauth_limits(settings: NetworkSettings) -> tuple[int, float, list[str]]:
+    """The EFFECTIVE per-source cap and first-byte wait, plus one line per bad value.
+
+    Run once when the relay is constructed, before ``bind``/``listen``, so a value
+    that would break the pre-auth bounds is caught before any stranger can connect.
+
+    WHY AN INVALID VALUE FALLS BACK TO THE DEFAULT rather than refusing to start:
+    these are tuning knobs on the device's only inbound path. A relay that will not
+    start over a hand-edited ``first_byte_timeout_s: -1`` takes the whole mesh off
+    this device, which is a far worse outcome than running with the shipped bound;
+    and it is the existing posture of the neighbouring pre-auth knob, where
+    ``max_handshakes`` below 1 is clamped (``max(1, ...)``) rather than raised and
+    ``handshake_timeout_s`` is not validated at all. ``lop config edit`` and
+    ``/settings`` already reject out-of-range values through the registry's
+    ``minimum``/``maximum``; this path only sees what bypassed them (a hand edit).
+    The returned lines are the bounded diagnostic: at most one per key, logged
+    once by the caller at construction — never per connection.
+
+    ``first_byte_timeout_s == 0`` is an explicit DISABLE and is preserved (only the
+    handshake budget then applies). Negative, NaN, infinite or above
+    :data:`FIRST_BYTE_TIMEOUT_MAX_S` is invalid. A per-source cap that is not an
+    integer in ``1..MAX_HANDSHAKES_PER_SOURCE_LIMIT`` is invalid; a valid one is
+    then clamped to ``max(1, max_handshakes - 1)`` (not a diagnostic: the setting is
+    legal, just bounded by its sibling).
+    """
+    problems: list[str] = []
+    raw_cap: Any = settings.max_handshakes_per_source
+    if (
+        isinstance(raw_cap, bool)
+        or not isinstance(raw_cap, int)
+        or not 1 <= raw_cap <= MAX_HANDSHAKES_PER_SOURCE_LIMIT
+    ):
+        problems.append(
+            f"network.max_handshakes_per_source={raw_cap!r} is not an integer in "
+            f"1..{MAX_HANDSHAKES_PER_SOURCE_LIMIT}; using {DEFAULT_MAX_HANDSHAKES_PER_SOURCE}"
+        )
+        raw_cap = DEFAULT_MAX_HANDSHAKES_PER_SOURCE
+    global_cap = max(1, int(settings.max_handshakes))
+    per_source = min(int(raw_cap), max(1, global_cap - 1))
+    raw_wait: Any = settings.first_byte_timeout_s
+    if (
+        isinstance(raw_wait, bool)
+        or not isinstance(raw_wait, (int, float))
+        or not math.isfinite(raw_wait)
+        or not 0.0 <= raw_wait <= FIRST_BYTE_TIMEOUT_MAX_S
+    ):
+        problems.append(
+            f"network.first_byte_timeout_s={raw_wait!r} is not 0 (disabled) or a finite "
+            f"number of seconds in 0..{FIRST_BYTE_TIMEOUT_MAX_S:g}; using "
+            f"{DEFAULT_FIRST_BYTE_TIMEOUT_S:g}"
+        )
+        raw_wait = DEFAULT_FIRST_BYTE_TIMEOUT_S
+    return per_source, float(raw_wait), problems
+
+
+def _coerce_or_raw(kind: Callable[[Any], Any], value: Any) -> Any:
+    """``kind(value)``, or ``value`` untouched when it will not coerce (see caller)."""
+    if isinstance(value, bool):
+        return value
+    if kind is int and isinstance(value, float):
+        # ``int(2.5)`` would silently truncate; keep it so validation names it.
+        return int(value) if value.is_integer() else value
+    try:
+        return kind(value)
+    except (TypeError, ValueError, OverflowError):
+        return value
+
+
+def preauth_source_key(addr: Any) -> str:
+    """The address a pre-auth limit is charged to: one IP, or one IPv6 /64.
+
+    The port is dropped (a client picks it freely). ``::ffff:a.b.c.d`` is folded to
+    ``a.b.c.d`` so a dual-stack listener does not give one IPv4 host two budgets,
+    and any other IPv6 address to its /64 because one host is routinely delegated a
+    whole /64 and could otherwise mint a fresh budget per connection. Anything that
+    does not parse (a test double, a Unix path) is charged to its own text.
+    """
+    host = addr[0] if isinstance(addr, tuple) and addr else addr
+    text = str(host)
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return text
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+class PreauthLimiter:
+    """Per-source pre-auth accounting: in-flight count plus an attempt token bucket.
+
+    Lives beside the global ``_handshake_slots`` semaphore and is consulted BEFORE
+    it, so one source is refused on its own budget before it can touch the shared
+    pool. An in-flight unit lasts until the inbound handshake worker exits, or until
+    a verified invite redemption is covered by its own ceremony slot. Established
+    links (and outbound dials, which never pass the accept loop) are never charged.
+
+    Thread-safe: ``admit`` runs on the carrier's accept thread, ``release`` on each
+    handshake thread. ``_inflight`` holds only sources with a live pre-auth unit
+    (including each carrier's reservation before it tries the global permit);
+    an entry is dropped at zero. ``_buckets`` is an LRU of ``map_max`` sources.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_source: int,
+        burst: float = PREAUTH_RATE_BURST,
+        rate_per_s: float = PREAUTH_RATE_PER_S,
+        map_max: int = PREAUTH_SOURCE_MAP_MAX,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self.per_source = max(1, int(per_source))
+        self.burst = max(1.0, float(burst))
+        self.rate_per_s = max(0.0, float(rate_per_s))
+        self.map_max = max(1, int(map_max))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._inflight: dict[str, int] = {}
+        #: source -> (tokens, last refill time). OrderedDict as an LRU: touched
+        #: entries move to the end, the oldest is evicted past ``map_max``.
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+
+    def admit(self, source: str) -> str:
+        """Charge one new connection to ``source``; ``""`` admits, else the cause.
+
+        The in-flight cap is checked FIRST and costs no token, so a source sitting
+        at its cap is not also drained of rate; a rate refusal likewise costs
+        nothing. On admit the caller owns one in-flight unit and MUST ``release``.
+        """
+        with self._lock:
+            if self._inflight.get(source, 0) >= self.per_source:
+                return "handshake_source_cap"
+            now = self._clock()
+            tokens, last = self._buckets.pop(source, (self.burst, now))
+            tokens = min(self.burst, tokens + max(0.0, now - last) * self.rate_per_s)
+            if tokens < 1.0:
+                self._remember(source, tokens, now)
+                return "handshake_source_rate"
+            self._remember(source, tokens - 1.0, now)
+            self._inflight[source] = self._inflight.get(source, 0) + 1
+            return ""
+
+    def release(self, source: str, *, refund: bool = False) -> None:
+        """Give back one in-flight unit; ``refund=True`` also returns its token.
+
+        The refund is for an admission that never became a connection attempt the
+        relay did any work for — the GLOBAL cap refused it straight after. Without
+        it, global exhaustion caused by OTHER sources would drain this source's
+        rate budget, so a member retrying into a saturated relay would come out
+        of the flood rate-limited for its own patience (PR #4290 R1-M1). Capped at
+        ``burst`` and a no-op for a bucket already evicted (evicted == full).
+        """
+        with self._lock:
+            count = self._inflight.get(source, 0) - 1
+            if count > 0:
+                self._inflight[source] = count
+            else:
+                self._inflight.pop(source, None)
+            if refund and source in self._buckets:
+                tokens, last = self._buckets[source]
+                self._buckets[source] = (min(self.burst, tokens + 1.0), last)
+
+    def inflight(self, source: str) -> int:
+        with self._lock:
+            return self._inflight.get(source, 0)
+
+    def tracked_sources(self) -> int:
+        """How many sources either map holds — the memory bound tests pin."""
+        with self._lock:
+            return len(self._buckets) + len(self._inflight)
+
+    def _remember(self, source: str, tokens: float, now: float) -> None:
+        self._buckets[source] = (tokens, now)
+        while len(self._buckets) > self.map_max:
+            self._buckets.popitem(last=False)
+
 
 #: Reconcile grants: at most this many per device per network per hour. "I keep
 #: presenting an old epoch" is also what a replayed credential looks like.
@@ -625,6 +892,8 @@ SLICE_MODULES: tuple[str, ...] = (
     "local_operator.network.peek",
     # The operator binding: one inline peer op plus a link-up presenter.
     "local_operator.network.operator_binding",
+    # The durable mesh send queue: no ops; one flusher thread plus a link-up signal.
+    "local_operator.network.mailqueue",
 )
 
 #: Which link, if any, THIS thread is currently serving a request for.
@@ -716,6 +985,8 @@ class NetworkSettings:
     max_inflight: int = wire.MAX_INFLIGHT
     max_links: int = DEFAULT_MAX_LINKS
     max_handshakes: int = DEFAULT_MAX_HANDSHAKES
+    max_handshakes_per_source: int = DEFAULT_MAX_HANDSHAKES_PER_SOURCE
+    first_byte_timeout_s: float = DEFAULT_FIRST_BYTE_TIMEOUT_S
     autostart: bool = DEFAULT_AUTOSTART
     #: WHICH STORE THESE VALUES CAME FROM, when a reader knows. ``from_config``
     #: always sets it (the argument, or the ambient config dir); a hand-built
@@ -765,6 +1036,17 @@ class NetworkSettings:
             max_inflight=int(read(("network", "max_inflight"), wire.MAX_INFLIGHT)),
             max_links=int(read(("network", "max_links"), DEFAULT_MAX_LINKS)),
             max_handshakes=int(read(("network", "max_handshakes"), DEFAULT_MAX_HANDSHAKES)),
+            # Coerced leniently: a value that will not coerce is carried as-is so
+            # ``resolve_preauth_limits`` names it and falls back to the default,
+            # instead of a hand-edited string taking the relay down in this reader.
+            max_handshakes_per_source=_coerce_or_raw(
+                int,
+                read(("network", "max_handshakes_per_source"), DEFAULT_MAX_HANDSHAKES_PER_SOURCE),
+            ),
+            first_byte_timeout_s=_coerce_or_raw(
+                float,
+                read(("network", "first_byte_timeout_s"), DEFAULT_FIRST_BYTE_TIMEOUT_S),
+            ),
             autostart=bool(read(("network", "autostart"), DEFAULT_AUTOSTART)),
         )
 
@@ -6314,6 +6596,18 @@ class _PeerNoReply(MeshRefusal):
     """
 
 
+class _PeerNotAsked(MeshRefusal):
+    """A peer op this relay could not hand over at all: no link to the peer.
+
+    Same ``peer_unreachable`` code and sentence as before; its own type only so
+    the control dispatcher can mark it as THIS relay's no-answer
+    (``mesh_no_reply``) beside :class:`_PeerNoReply` — and never a peer's own
+    returned ``peer_unreachable``, which stays an unmarked answer (PR #4956
+    review W2-m2). Deliberately NOT a ``_PeerNoReply``: a create that was never
+    sent must not run the lost-create settlement.
+    """
+
+
 #: Guards every relay's single-flight dial table (:meth:`RelayServer._ensure_link_with_probe`).
 #: Module-level, not per instance, because the table itself is created lazily: test
 #: rigs build a relay with ``object.__new__`` and never run ``__init__``. Held only
@@ -6508,12 +6802,13 @@ class RelayServer:
         #: Serialises invite claim + mark, so two concurrent redemptions of one
         #: token cannot both pass the `minted` check.
         self._invite_lock = threading.Lock()
-        #: The pre-auth bound (see DEFAULT_MAX_HANDSHAKES): acquired BEFORE a
-        #: handshake thread exists and released by that thread on every exit path,
-        #: so the cap counts connections that have not authenticated. Bounded, not
-        #: plain: a release without an acquire is a bug this turns into a loud
-        #: ValueError rather than a cap that silently grows.
+        #: The aggregate worker bound (see DEFAULT_MAX_HANDSHAKES): acquired before
+        #: a handshake thread exists and held until it exits, even during pairing.
+        #: Bounded so an unmatched release is loud rather than growing the cap.
         self._handshake_slots = threading.BoundedSemaphore(max(1, self.settings.max_handshakes))
+        #: The source reservation belongs to this worker, not to the socket or its
+        #: claimed identity. Keep the carrier and worker entry points unchanged.
+        self._inbound_source_slot = threading.local()
         # ACTIVE handshakes, counted at the real acquire/release bracket so a
         # reload blocker can name "a handshake is mid-flight" honestly. A free
         # semaphore slot is NOT that fact (the bound can be idle with a peer
@@ -6527,6 +6822,23 @@ class RelayServer:
         #: from being published twice (see that module's docstring; assuming it was
         #: "the relay's own and already thread-safe" is exactly how the duplicate hid).
         self._cap_notice_at = 0.0
+        #: The PER-SOURCE pre-auth bound (``DEFAULT_MAX_HANDSHAKES_PER_SOURCE``),
+        #: checked before the global slot so one address can never fill the pool.
+        #: Validated and clamped HERE, before ``bind``/``listen`` (see
+        #: :func:`resolve_preauth_limits` for why a bad value falls back rather
+        #: than refusing to start); the effective values are what every
+        #: connection uses, so a later ``settings`` read cannot disagree with them.
+        per_source, first_byte_s, problems = resolve_preauth_limits(self.settings)
+        for problem in problems:
+            logger.warning("mesh relay: %s", problem)
+        self._preauth = PreauthLimiter(per_source=per_source)
+        self._first_byte_timeout_s = first_byte_s
+        #: Per-cause notice windows for the per-source and first-byte refusals.
+        #: Separate from ``_cap_notice_at`` so a flood of one cause cannot silence
+        #: the global cap's own row, and locked because the first-byte notice is
+        #: written from handshake threads, not only the accept thread.
+        self._preauth_notice_at: dict[str, float] = {}
+        self._preauth_notice_lock = threading.Lock()
         self._reconcile_grants: dict[tuple[str, str], list[float]] = {}
         self._handlers: dict[str, Callable[[PeerLink, dict[str, Any]], dict[str, Any] | None]] = {
             "ping": self._op_ping,
@@ -8209,7 +8521,20 @@ class RelayServer:
         # socket is closed with no reply, exactly as a refused handshake is: an
         # error frame here would be a probe oracle for a stranger who never
         # authenticated.
+        #
+        # Reserve the source first so one address cannot take the entire global
+        # pool in pre-auth. Both carriers use the same source accounting; established
+        # links have already left the handshake worker and do not hold either slot.
+        source = preauth_source_key(addr)
+        refusal = self._preauth.admit(source)
+        if refusal:
+            # Close before auditing: the audit lock must not hold a dead socket open.
+            _close_quietly(sock)
+            self._note_preauth_refusal(addr, refusal)
+            return True
         if not self._handshake_slots.acquire(blocking=False):
+            # The global cap, not this source, refused the attempt (R1-M1).
+            self._preauth.release(source, refund=True)
             self._note_handshake_cap(addr)
             _close_quietly(sock)
             return True
@@ -8226,7 +8551,9 @@ class RelayServer:
         except BaseException:
             # A thread that never started must not leave its slot or its
             # active-handshake count held: either would stall a handoff that
-            # waits on reload_blocker() becoming empty.
+            # waits on reload_blocker() becoming empty. Release the source first,
+            # for the same reason as in _handshake_inbound.
+            self._preauth.release(source)
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
@@ -8277,20 +8604,133 @@ class RelayServer:
             )
         )
 
-    def _handshake_inbound(self, sock: socket.socket, addr: Any) -> None:
-        """One accepted connection: take a pre-auth slot, give it back on EVERY exit.
+    def _note_preauth_refusal(self, addr: Any, cause: str, *, stage: str = "accept") -> None:
+        """Name a per-source or first-byte refusal in the LOCAL audit, once per window.
 
-        The slot is released in a ``finally`` rather than at the end of the work
-        because the handshake below returns from a dozen places — three refusals,
-        a pair phase, a failed welcome write, an admitted link — and a cap that
-        leaked a slot on any of them would be a slower version of no cap at all.
+        Same contract and the same stable field set as :meth:`_note_handshake_cap`
+        (the peer is told nothing; a flood must not churn the log), with one window
+        PER CAUSE so a per-source flood cannot hide the global cap's row, and a
+        ``stage`` naming where the connection was refused.
         """
+        now = time.time()
+        with self._preauth_notice_lock:
+            last = self._preauth_notice_at.get(cause, 0.0)
+            if last and now - last < HANDSHAKE_CAP_NOTICE_S:
+                return
+            self._preauth_notice_at[cause] = now
+        their_addr = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) else str(addr)
+        self.audit.record(
+            AuditEvent(
+                event="handshake_refused",
+                actor="unknown",
+                subject=their_addr,
+                outcome="refused",
+                cause=cause,
+                detail={
+                    "cause": cause,
+                    "mode": "unauthenticated",
+                    "stage": stage,
+                    "their_device": "",
+                    "their_addr": their_addr,
+                    "source": preauth_source_key(addr),
+                    "unidentified": (
+                        "the connection was dropped before any frame was read, so only "
+                        "the address it arrived from is known"
+                    ),
+                },
+            )
+        )
+
+    def _handshake_inbound(self, sock: socket.socket, addr: Any) -> None:
+        """Run one accepted connection and return its worker permit on every exit."""
         try:
-            self._run_inbound_handshake(sock, addr)
+            with ExitStack() as source_slot:
+                # The worker and a verified ceremony can close this same lease;
+                # ExitStack drains its callback once, without refunding the attempt.
+                source_slot.callback(self._preauth.release, preauth_source_key(addr))
+                self._inbound_source_slot.held = source_slot
+                try:
+                    self._run_inbound_handshake(sock, addr)
+                finally:
+                    del self._inbound_source_slot.held
         finally:
+            # ORDER MATTERS (PR #4290 S60334-1): the source lease is already
+            # closed before another worker can take this global permit. Reload
+            # still waits for the whole worker, including a parked ceremony.
             with self._handshakes_lock:
                 self._handshakes_active -= 1
             self._handshake_slots.release()
+
+    def _await_first_byte(
+        self, sock: socket.socket | ws.WebSocketPeerSocket, addr: Any, deadline: float
+    ) -> bool:
+        """Wait for the hello's first byte inside the handshake budget; peek, not read.
+
+        ``True`` means a byte is buffered and the handshake may proceed. The wait is
+        ``min(first_byte_timeout_s, time left on deadline)``: ``deadline`` is the
+        handshake deadline the caller took BEFORE this wait, so a late first byte
+        spends the handshake budget rather than starting a fresh one (S2).
+
+        On a silent deadline the socket is CLOSED FIRST and only then is the
+        refusal named (once per window) in the local audit (stage ``first_byte``):
+        the audit write takes a lock and may touch disk, and a slot-starving flood
+        is exactly when the relay cannot afford to hold a dead descriptor while it
+        waits on that. An immediate EOF or a peer reset is closed without a row,
+        exactly as an empty connect that reached the hello read was before (scans
+        must not flood the log). A failure of the socket SETUP itself (settimeout
+        or the peek raising anything else) is closed too and logged through a
+        throttled diagnostic, since that is the relay's fault, not the peer's.
+        """
+        configured = self._first_byte_timeout_s
+        if configured <= 0:
+            # Disabled by configuration: the handshake budget alone applies.
+            return True
+        now = time.monotonic()
+        try:
+            if isinstance(sock, ws.WebSocketPeerSocket):
+                first = sock.peek_first_byte(min(now + configured, deadline))
+            else:
+                timeout = min(configured, max(0.0, deadline - now))
+                sock.settimeout(max(timeout, 0.001))
+                first = sock.recv(1, socket.MSG_PEEK)
+        except TimeoutError:
+            _close_quietly(sock)
+            self._note_preauth_refusal(addr, "first_byte_timeout", stage="first_byte")
+            return False
+        except ConnectionError:
+            _close_quietly(sock)
+            return False
+        except Exception as exc:  # noqa: BLE001 — any setup failure must close the socket
+            _close_quietly(sock)
+            self._note_preauth_setup_failure(addr, exc)
+            return False
+        if not first:
+            _close_quietly(sock)
+            return False
+        return True
+
+    def _note_preauth_setup_failure(self, addr: Any, exc: BaseException) -> None:
+        """One developer-log line per window for a socket that failed pre-auth setup.
+
+        Throttled on the same per-cause window as the audit notices so a fault that
+        repeats per connection (a broken socket option, an exhausted kernel) writes
+        one line a minute, not one per accept. Developer log, not the audit: the
+        audit's cause enum names what a PEER did, and this is the relay's own fault.
+        """
+        now = time.time()
+        with self._preauth_notice_lock:
+            last = self._preauth_notice_at.get("setup_error", 0.0)
+            if last and now - last < HANDSHAKE_CAP_NOTICE_S:
+                return
+            self._preauth_notice_at["setup_error"] = now
+        logger.warning(
+            "mesh relay: pre-auth socket setup failed for %s (%s: %s); closed. "
+            "Further failures are suppressed for %ds.",
+            preauth_source_key(addr),
+            type(exc).__name__,
+            exc,
+            int(HANDSHAKE_CAP_NOTICE_S),
+        )
 
     def _run_inbound_handshake(self, sock: socket.socket, addr: Any) -> None:
         """Complete a listener-side handshake, or close silently and audit.
@@ -8298,7 +8738,19 @@ class RelayServer:
         NO REPLY on any failure: an open port that answers wrong keys with errors is
         an oracle, and the reason is written to the LOCAL audit record instead.
         """
+        # THE HANDSHAKE DEADLINE IS TAKEN FIRST, then the first-byte wait runs
+        # inside it (PR #4290 S2): the worst-case slot hold stays
+        # ``handshake_timeout_s``. Taking it after the wait let a byte at the last
+        # moment of the first-byte window buy a whole fresh budget (2 s + 10 s).
         deadline = wire.deadline_in(self.settings.handshake_timeout_s)
+        # THE FIRST-BYTE DEADLINE (``DEFAULT_FIRST_BYTE_TIMEOUT_S``): a connection
+        # that has sent nothing within it is closed before it can hold its slot
+        # for the whole handshake budget. A peek leaves the hello in the carrier's
+        # buffer for ``wire.FrameReader`` to read unchanged. A real dialer's first
+        # byte lands within milliseconds (see the constant), so the shared budget
+        # costs a slow-but-real peer nothing measurable.
+        if not self._await_first_byte(sock, addr, deadline):
+            return
         mode = "member"
         network_id = ""
         peer_addr = f"{addr[0]}:{addr[1]}" if isinstance(addr, tuple) else str(addr)
@@ -8313,6 +8765,7 @@ class RelayServer:
         #: handshake object to ask and the row must say so rather than crash the
         #: accept loop.
         handshake: Handshake | None = None
+        redeemed_source_slot: ExitStack | None = None
         try:
             ws.tune_tcp(sock)
             reader = wire.FrameReader(sock)
@@ -8423,6 +8876,11 @@ class RelayServer:
                         raise
                     mark_redeemed(joined, invite_id, device_id=handshake.peer_device_id)
                     store.save(joined, self.root)
+                if handshake.auth_verified:
+                    # Do not offer the lease to pairing until verification and the
+                    # durable redemption both succeeded. Standalone handshakes
+                    # that did not enter through the worker have no lease.
+                    redeemed_source_slot = getattr(self._inbound_source_slot, "held", None)
             stage = "establish"
             result = handshake.establish()
         except MeshRefusal as refusal:
@@ -8543,7 +9001,9 @@ class RelayServer:
             _close_quietly(sock)
             return
         if result.phase == "pair":
-            self._run_pair_listener(sock, handshake, result, peer_addr)
+            self._run_pair_listener(
+                sock, handshake, result, peer_addr, redeemed_source_slot=redeemed_source_slot
+            )
             return
         self.register_link(sock, handshake, result, peer_addr, reader=reader)
 
@@ -10354,6 +10814,7 @@ class RelayServer:
                 str(link.device_id or ""),
                 operator_viewer=is_operator_link(self.root, link),
                 self_device_id=str(self.identity.device_id or ""),
+                team_restore_viewer=wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities,
             )
         return rows
 
@@ -12250,6 +12711,7 @@ class RelayServer:
             return reply
 
         from local_operator.harness.rows import visible_transcript_rows
+        from local_operator.session.open_frame import stamp_invocation_starts
 
         try:
             page = self._stored_page_read(directory, before_id=before_id, limit=limit)
@@ -12265,7 +12727,9 @@ class RelayServer:
                 **({"journal_order_state": "unsupported"} if journal_order else {}),
             }
         detail = {
-            "entries": visible_transcript_rows([json.loads(row.to_json()) for row in page.entries]),
+            "entries": stamp_invocation_starts(
+                visible_transcript_rows([json.loads(row.to_json()) for row in page.entries])
+            ),
             "has_more": page.has_more,
             "cursor_missing": page.reconciled,
             "has_newer": page.has_newer,
@@ -13917,6 +14381,8 @@ class RelayServer:
 
     def _stream_pump(self, stream: _Stream) -> None:
         """Push the owner's frames to the opening relay until either end goes."""
+        from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
+
         dialect = stream.dial
         assert dialect is not None
         while not stream.closed and not self._stop.is_set():
@@ -13925,7 +14391,28 @@ class RelayServer:
                 if dialect.eof:
                     break
                 continue
-            if stream.link is None or not stream.link.send(
+            link = stream.link
+            if link is None:
+                break
+            data = frame.get("data")
+            if (
+                frame.get("op") == "event"
+                and isinstance(data, dict)
+                and data.get("type") == "notice"
+                and data.get("code") in TEAM_RESTORE_NOTICE_CODES
+            ):
+                # The attach grant was captured at open. Use the current grant
+                # and owner scope, just as a fresh transcript read does. This
+                # isn't atomic with the send/transport queue and doesn't fence
+                # other stream frames (including the generic prompt reply).
+                try:
+                    self.authorizer.check(
+                        link.context,
+                        {"op": "net_session_history", "session_id": stream.session_id},
+                    )
+                except Refusal:
+                    continue
+            if not link.send(
                 {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
             ):
                 break
@@ -14323,6 +14810,14 @@ class RelayServer:
                         if reply is not None and reply.get("op") == "error"
                         else {}
                     ),
+                    # NO REPLY IS NOT A REFUSAL (PR #4956 review W2-M1). The frame
+                    # went out on a live link and the owner relay never answered,
+                    # so the owner may or may not have acted on it. Without a typed
+                    # marker this read exactly like an owner runtime's own uncoded
+                    # error push, and the mesh send queue dropped an accepted
+                    # message as "refused". Positive and set ONLY here, by this
+                    # relay; ``route_stream_push`` strips it from peer pushes.
+                    **({"mesh_no_reply": True} if reply is None else {}),
                 }
             )
             self._close_stream(stream.stream_id, cause="peer-stopped-answering")
@@ -14360,6 +14855,12 @@ class RelayServer:
             return False
         payload = frame.get("frame")
         if isinstance(payload, dict):
+            # ``mesh_no_reply`` is THIS relay's own transport fact (see
+            # ``_forward_stream_frame``). A peer's push must never carry it, or an
+            # owner could turn its own refusal into "no answer" and be retried for
+            # a day: a shallow copy without the reserved key, before any write.
+            if "mesh_no_reply" in payload:
+                payload = {k: v for k, v in payload.items() if k != "mesh_no_reply"}
             stream.write_to_viewer(payload)
         return True
 
@@ -14732,7 +15233,13 @@ class RelayServer:
         return answer in ("y", "yes")
 
     def _run_pair_listener(
-        self, sock: socket.socket, handshake: Handshake, result: Any, peer_addr: str
+        self,
+        sock: socket.socket,
+        handshake: Handshake,
+        result: Any,
+        peer_addr: str,
+        *,
+        redeemed_source_slot: ExitStack | None = None,
     ) -> None:
         """The inviter's half of the human step, then admission.
 
@@ -14801,6 +15308,10 @@ class RelayServer:
                     "the inviting device is already handling as many pairings as it allows "
                     "at once; nothing was spent — try again in a minute with the same token",
                 )
+            if redeemed_source_slot is not None:
+                # Reclassify only source occupancy now that both proofs are in
+                # hand. The aggregate permit and reload blocker stay with the worker.
+                redeemed_source_slot.close()
             # THE SHARE LIST IS THE FIRST SEALED RECORD (§2.3): sent before anything
             # waits on a human, so both ends can show the same list before either
             # person commits. Inside this try on purpose — a socket that dies sending
@@ -15209,8 +15720,11 @@ class RelayServer:
             # (S-R1-3): the refusal handler above may already have released the invite,
             # so a new ceremony can have parked the same key by the time this runs.
             if holds_slot:
-                self._clear_ceremony(result.network_id, invite_id, ceremony)
-                self._free_pair_slot()
+                try:
+                    self._clear_ceremony(result.network_id, invite_id, ceremony)
+                finally:
+                    # A store failure must not leak a parked-ceremony slot.
+                    self._free_pair_slot()
 
     def _take_pair_slot(self) -> bool:
         """Reserve one parked-ceremony slot; ``False`` when the cap is reached."""
@@ -16187,12 +16701,21 @@ class RelayServer:
             # THE CODE CROSSES THIS BOUNDARY TOO. A --json consumer branches on it
             # and the sentence is for the person; the same two-parts discipline
             # MeshRefusal states, kept all the way out to the CLI.
-            return {
+            failure: dict[str, Any] = {
                 "op": "error",
                 "req": req,
                 "code": refusal.code,
                 "message": refusal.sentence,
             }
+            # NO AUTHORITATIVE PEER REPLY (PR #4956 review W2-m2): THIS relay had
+            # no link, or sent and heard nothing back. It does NOT prove the
+            # request was sent — only that the peer did not answer it. Decided by
+            # TYPE at this one serialization point, never by code: a peer's own
+            # returned ``peer_unreachable`` is a plain MeshRefusal and stays
+            # unmarked, so the send queue reads it as an answer, not silence.
+            if isinstance(refusal, (_PeerNoReply, _PeerNotAsked)):
+                failure["mesh_no_reply"] = True
+            return failure
 
     def _control_handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
@@ -17305,15 +17828,17 @@ class RelayServer:
         report a slow stop, it reports NOTHING — and the guide reads that answer as
         "the stop did not act".
         """
-        link = self._ensure_link(self._resolve_peer(peer))
+        resolved_peer = self._resolve_peer(peer)
+        link = self._ensure_link(resolved_peer)
         if link is None:
-            raise MeshRefusal(
+            raise _PeerNotAsked(
                 "peer_unreachable",
                 f"{self._peer_label(peer)} cannot be reached from this device right now, "
                 "so it was not asked",
             )
+        request = {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields}
         reply = link.request(
-            {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields},
+            request,
             timeout=(engage_hop_bound_s(self.settings.op_wait_s) if timeout is None else timeout),
         )
         if reply is None:
@@ -17332,7 +17857,80 @@ class RelayServer:
                 str(reply.get("message") or "that device refused"),
             )
         detail = reply.get("detail")
+        if (
+            op == "net_session_create"
+            and request.get("origin") == "user"
+            and request.get(STARTED_BY_FIELD) == OPERATOR_STARTED
+            and reply.get("op") == "ack"
+            and type(reply.get("req")) is int
+            and reply["req"] == request["req"]
+            and isinstance(detail, dict)
+        ):
+            # This is the one place that has both the request and its ACK on
+            # the same authenticated link. Never re-resolve a name afterwards
+            # or give a lookup after a lost reply the same provenance.
+            self._remember_team_restore_create(
+                resolved_peer, link, detail, prompted=bool(request.get("prompt"))
+            )
         return detail if isinstance(detail, dict) else {"value": detail}
+
+    def _remember_team_restore_create(
+        self, peer: str, link: PeerLink, detail: dict[str, Any], *, prompted: bool
+    ) -> None:
+        """Best-effort local receipt; not a condition for returning a create ACK."""
+        try:
+            from local_operator.notifications.remote_attention import (
+                team_restore_origin_matches,
+            )
+            from local_operator.session.placement import SessionPlacement
+
+            session_id, record = detail.get("session_id"), detail.get("record")
+            if (
+                peer != link.device_id
+                or re.fullmatch(r"d_[a-f0-9]{32}", peer) is None
+                or not isinstance(session_id, str)
+                or re.fullmatch(r"[a-f0-9]{12}", session_id) is None
+                or detail.get("replayed", False) is not False
+                or detail.get("create_unconfirmed", False) is not False
+                or detail.get("duplicate") is not False
+                or not isinstance(record, dict)
+                or record.get("session_id") != session_id
+                or not team_restore_origin_matches(
+                    record.get("origin"),
+                    SessionPlacement.from_json(record.get("placement")),
+                    source_device=self.identity.device_id,
+                    owner_device=peer,
+                )
+            ):
+                return
+            if prompted:
+                turn = detail.get("turn")
+                # A failed turn was still admitted; its outcome cannot undo the birth.
+                if (
+                    detail.get("admitted") is not True
+                    or not isinstance(turn, dict)
+                    or turn.get("state") not in ("running", "settled", "failed")
+                ):
+                    return
+            elif detail.get("admitted") is not False or detail.get("detail") != "":
+                # A promptless create ACKs the durable birth before warming;
+                # no live runtime or admitted turn is required.
+                return
+        except Exception:  # noqa: BLE001 — unavailable evidence must not fail the create
+            logger.debug("peer create: team restore receipt could not be validated", exc_info=True)
+            return
+
+        try:
+            from local_operator.notifications.store import NotificationStore
+
+            NotificationStore(self.root).record_team_restore_create(session_id, peer)
+        except Exception:  # noqa: BLE001 — preserve the ACK even when receipt persistence fails
+            logger.warning(
+                "peer create: team restore receipt could not be saved for session %s on device %s",
+                session_id,
+                peer,
+                exc_info=True,
+            )
 
     def _settle_lost_create(self, peer: str, create_key: str) -> dict[str, Any]:
         """A create's request went out and its reply never came back: find out.
@@ -18036,6 +18634,78 @@ class RelayServer:
             "record": row,
         }
 
+    def _filter_team_restore_claims(self, link: PeerLink, rows: Sequence[dict[str, Any]]) -> None:
+        """A read-only issuer can't turn catalogue data into an inbox write."""
+        from local_operator.notification_claims import (
+            TEAM_NOT_ATTACHED_KIND,
+            is_team_not_attached_key,
+        )
+
+        def team_restore(claim: Any) -> bool:
+            return isinstance(claim, dict) and (
+                claim.get("kind") == TEAM_NOT_ATTACHED_KIND
+                or (isinstance(key := claim.get("key"), str) and is_team_not_attached_key(key))
+            )
+
+        candidates = [
+            (row, notices)
+            for row in rows
+            if isinstance(notices := row.get("notices"), list) and any(map(team_restore, notices))
+        ]
+        if not candidates:
+            return
+        from local_operator.network.types import OP_CAPABILITY
+        from local_operator.notifications.remote_attention import (
+            team_restore_origin_matches,
+        )
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.session.placement import SessionPlacement
+
+        try:
+            may_issue = (
+                wire.REMOTE_ATTENTION_V1 in link.capabilities
+                and wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities
+                # The RECEIVER's current member grant, never the issuer's
+                # advertised role. Reuse the peer-create capability boundary.
+                and OP_CAPABILITY["net_session_create"] in link.role_capabilities()
+            )
+            # Snapshot local ownership once per reply, not per notice/row.
+            # Ordinary catalogue replies pay neither read.
+            local_ids = self.store_view.local_session_ids() if may_issue else set()
+            tombstones = self.store_view.session_tombstones() if may_issue else {}
+        except Exception:  # noqa: BLE001 — unreadable ownership evidence grants nothing
+            may_issue = False
+            local_ids, tombstones = set(), {}
+        receipts = NotificationStore(self.root) if may_issue else None
+        for row, notices in candidates:
+            session_id = row.get("session_id")
+            try:
+                if (
+                    receipts is not None
+                    and isinstance(session_id, str)
+                    and re.fullmatch(r"[a-f0-9]{12}", session_id) is not None
+                    and session_id not in local_ids
+                    and session_id not in tombstones
+                    and team_restore_origin_matches(
+                        row.get("origin"),
+                        SessionPlacement.from_json(row.get("placement")),
+                        source_device=self.identity.device_id,
+                        owner_device=link.device_id,
+                    )
+                    and self.store_view.replica_owner(session_id) in ("", link.device_id)
+                    # The catalogue describes placement but cannot prove this
+                    # device actually asked that owner to create this session.
+                    and receipts.team_restore_create_owner(session_id) == link.device_id
+                ):
+                    continue
+            except Exception:  # noqa: BLE001 — unreadable local evidence grants nothing
+                pass
+            ordinary = [claim for claim in notices if not team_restore(claim)]
+            if ordinary:
+                row["notices"] = ordinary
+            else:
+                row.pop("notices", None)
+
     def _peer_catalog_rows_for(self, device_id: str, session_id: str) -> list[dict[str, Any]]:
         """``device_id``'s catalogue rows for ``session_id`` alone (0 or 1).
 
@@ -18107,6 +18777,7 @@ class RelayServer:
                 item["locality"] = "remote"
                 item["peer"] = block
                 rows.append(item)
+            self._filter_team_restore_claims(link, rows)
             return rows
         return []
 
@@ -18249,6 +18920,8 @@ class RelayServer:
                     # reporting "it did not answer" while holding a reason is how a
                     # listing withholds the one fact the operator needs (QA round 1).
                     block["reachable"] = False
+                    # It ANSWERED: the send queue must not call it silent.
+                    block["answered"] = True
                     block["reason"] = str(reply.get("message") or "the peer refused the listing")[
                         :200
                     ]
@@ -18272,13 +18945,16 @@ class RelayServer:
                     search = detail.get("search")
                     if search in ("names", "content"):
                         block["search"] = search
+                reply_rows = []
                 for row in detail.get("sessions") or ():
                     if not isinstance(row, dict):
                         continue
                     item = dict(row)
                     item["locality"] = "remote"
                     item["peer"] = block
-                    sessions.append(item)
+                    reply_rows.append(item)
+                self._filter_team_restore_claims(link, reply_rows)
+                sessions.extend(reply_rows)
         return peers, sessions
 
     def _ctl_peer_session_rows(self, frame: dict[str, Any]) -> dict[str, Any]:
@@ -19123,7 +19799,7 @@ def _not_implemented(op: str, owner: str) -> Any:
     )
 
 
-def _close_quietly(sock: socket.socket) -> None:
+def _close_quietly(sock: socket.socket | ws.WebSocketPeerSocket) -> None:
     try:
         sock.close()
     except OSError:

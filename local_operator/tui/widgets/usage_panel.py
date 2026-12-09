@@ -34,7 +34,7 @@ from __future__ import annotations
 import bisect
 import uuid
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.style import Style
@@ -43,6 +43,7 @@ from textual.dom import NoScreen
 from textual.message import Message
 from textual.widgets import Static
 
+from local_operator.i18n.keys import providers_google_ai_ultra as _ultra
 from local_operator.i18n.keys import tui_usage as _x
 from local_operator.i18n.keys import tui_usage_refusal as _xr
 from local_operator.i18n.text import tr
@@ -50,12 +51,16 @@ from local_operator.tui import theme as theme_mod
 from local_operator.tui.widgets import overlay
 from local_operator.tui.widgets.tool_card import truncate_cells
 
+if TYPE_CHECKING:
+    from local_operator.providers.usage import UsageLimit, UsageReport
+
 # The refusal receipt lives in its own namespace: it ships audited in all seven
 # locales, but as a namespace of its own it keeps `tui.usage`'s audited ledger
 # row out of the wave (the i18n gate audits one namespace per wave). `tr`
 # resolves one namespace per resolver, so it needs its own regardless.
 _t = tr("tui.usage")
 _tx = tr("tui.usage_refusal")
+_tu = tr("providers.google_ai_ultra")
 
 #: Bar geometry. The bar is the only element here that can be made narrower
 #: without losing information — a percentage is exact and a countdown is words —
@@ -1097,6 +1102,27 @@ class UsageBody:
         )
 
 
+def _ultra_reset_epoch(limit: UsageLimit) -> int | None:
+    return limit.resets_at_ms if limit.id == "google-ai-ultra:monthly" else None
+
+
+def _current_ultra_report(report: UsageReport, now_ms: float) -> UsageReport:
+    if report.provider != "google-ai-ultra":
+        return report
+    limits = [
+        limit
+        for limit in report.limits
+        if (reset := _ultra_reset_epoch(limit)) is None or reset > now_ms
+    ]
+    if len(limits) == len(report.limits):
+        return report
+    # A known reset ends the verdict, not just the countdown. Match the daemon's
+    # unknown reading without mutating the shared snapshot the panel was given.
+    if limits:
+        return replace(report, limits=limits)
+    return replace(report, limits=[], fetched_at=0, notes=_tu(_ultra.usage_allowance_unknown()))
+
+
 def build_usage_body(  # noqa: ANN001
     reports,
     width: int,
@@ -1152,7 +1178,7 @@ def build_usage_body(  # noqa: ANN001
                 for limit in report.limits
             ):
                 report = replace(report, limits=[], notes=META_MUSE_STALE_NOTE)
-        visible_reports.append(report)
+        visible_reports.append(_current_ultra_report(report, now_ms))
     reports = visible_reports
     columns = _measure_columns(reports, width, now_ms)
 
@@ -1382,7 +1408,9 @@ class UsagePanel(Static):
         # receiving `UsageDismissed`.
         self._request_generation = 0
         self._clock: float = 0.0
-        self._muse_clock_signature: tuple[tuple[int, int, bool, bool], ...] | None = None
+        self._passive_clock_signature: (
+            tuple[tuple[tuple[int, int, bool, bool], ...], tuple[int, ...]] | None
+        ) = None
         # Screen size plus the live bottom-dock ceiling used for the last
         # paint. The dock can grow without resizing this overlay, so Textual
         # emits no resize event for the panel itself.
@@ -2616,8 +2644,10 @@ class UsagePanel(Static):
         literally older, would leave an unconfirmed block unmarked.
         """
         stale = expired = 0
-        for report in self._reports:
-            if not _account_status_note(report, self._now(), self._fetched_ms):
+        now = self._now()
+        for snapshot in self._reports:
+            report = _current_ultra_report(snapshot, now)
+            if not _account_status_note(report, now, self._fetched_ms):
                 continue
             if getattr(report, "credential_invalid", False):
                 expired += 1
@@ -2711,7 +2741,8 @@ class UsagePanel(Static):
         dim = Style(color=theme_mod.semantic_color("dim"))
         faint = Style(color=theme_mod.semantic_color("faint"))
         width = self._content_width()
-        stats = collect_stats(self._reports).describe() if self._reports else ""
+        now = self._now()
+        stats = collect_stats(_current_ultra_report(row, now) for row in self._reports).describe()
         # Offered only when pressing it could do something: a footer advertising
         # a key that opens nothing is the dead receipt this row's shed order
         # exists to avoid. "Something" includes the card having the rows to show
@@ -3243,14 +3274,14 @@ class UsagePanel(Static):
             out.append_text(row)
         self.update(out)
 
-    def _refresh_muse_clock(self) -> None:
-        """Repaint on a Muse age step/expiry, without fetching or repaint churn."""
+    def _refresh_passive_clock(self) -> None:
+        """Repaint passive usage on a minute step or expiry, without fetching."""
         if not self.display:
             return
         from local_operator.providers.usage import META_MUSE_OBSERVATION_TTL_MS
 
         now = self._now()
-        signature = tuple(
+        muse = tuple(
             (
                 report.fetched_at,
                 int(max(0, now - report.fetched_at) // 60_000),
@@ -3263,14 +3294,21 @@ class UsagePanel(Static):
             for report in self._reports
             if report.provider == "meta-muse"
         )
-        if signature and signature != self._muse_clock_signature:
-            self._muse_clock_signature = signature
+        ultra = tuple(
+            max(1, int((reset - now) // 60_000)) if reset > now else 0
+            for report in self._reports
+            if report.provider == "google-ai-ultra"
+            for limit in report.limits
+            if (reset := _ultra_reset_epoch(limit)) is not None
+        )
+        signature = (muse, ultra)
+        if (muse or ultra) and signature != self._passive_clock_signature:
+            self._passive_clock_signature = signature
             self._repaint()
 
     def on_mount(self) -> None:
         # The wall clock advancing emits no resize/scroll event. Poll only a
-        # cheap signature; actual paint happens on minute steps or TTL/reset
-        # crossings, and hidden/non-Muse panels do no work or network I/O.
-        self.set_interval(1, self._refresh_muse_clock)
+        # cheap signature; paint on minute steps or TTL/reset crossings only.
+        self.set_interval(1, self._refresh_passive_clock)
         if self.display:
             self._repaint()

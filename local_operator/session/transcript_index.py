@@ -146,7 +146,10 @@ from local_operator.session.condensed_projection import (
     RawRunRow,
     durable_record_from_entry,
     extend_uncollapsed_mega_run,
+    find_preceding_job_result_raw_index,
     is_image_gen_tool,
+    is_invocation_start_candidate,
+    is_invocation_user_clear,
     is_quiet_turn_close,
     is_statement_row,
     is_terminal_marker,
@@ -235,7 +238,12 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: collapsed tool groups so inline ask cards split long tool runs at the ask
 #: site. Discards v13 caches on rebuild while preserving ``naming`` via
 #: ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 14
+#: 15: stamps sparse ``invocation_start`` boundaries from ``attention_started``
+#: (including the ``opener == "job_result"`` preceding-entry rule) and splits
+#: consecutive wake/scheduled-task invocations inside ``condensed_projection``.
+#: Discards v14 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 15
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -2658,6 +2666,10 @@ class _Row:
     kind: str  # user | assistant | tool | inject | start | marker | compaction | other
     text: str = ""
     token: str = ""
+    #: ``attention_started`` details (``opener`` and ``input_count``) for
+    #: invocation-boundary stamping during condensed projection.
+    opener: str = ""
+    input_count: int = 1
     marker_kind: str | None = None
     eligible: bool = True
     #: A tool row's ``tool_call_id`` / ``tool_name``, for the client's own key
@@ -3304,8 +3316,18 @@ def _classify(
         if custom_type == _ATTENTION_STARTED:
             details = payload.get("details")
             token = ""
+            opener = ""
+            input_count = 1
             if isinstance(details, dict):
                 token = str(details.get("token", ""))
+                opener = str(details.get("opener") or "")
+                raw_count = details.get("input_count")
+                if (
+                    isinstance(raw_count, int)
+                    and not isinstance(raw_count, bool)
+                    and raw_count >= 1
+                ):
+                    input_count = raw_count
             return make_row(
                 ordinal=ordinal,
                 offset=line_start,
@@ -3314,6 +3336,8 @@ def _classify(
                 ts=ts,
                 kind="start",
                 token=token,
+                opener=opener,
+                input_count=input_count,
                 condense_record=cond_rec,
                 tail_fact_kind=tf_kind,
                 has_valid_usage=valid_usage,
@@ -3843,6 +3867,7 @@ class _Derivation:
         self._cond_saw_work = False
         self._cond_last_work_seq = -1
         self._cond_complete = True
+        self._cond_pending_invocation_start = False
         self.users: list[_Row] = []
         self.user_ords: list[int] = []
         self.messages: list[MessageDoc] = []
@@ -3901,15 +3926,37 @@ class _Derivation:
         self._cond_saw_work = False
         self._cond_last_work_seq = -1
         self._cond_complete = True
+        self._cond_pending_invocation_start = False
 
     def seed_condensed_row(self, row: _Row) -> None:
         """Feed one pre-window row from a straddling run into the condensed accumulator."""
         self._track_condensed_run(row)
 
     def _track_condensed_run(self, row: _Row) -> None:
+        if row.kind == "start":
+            if row.opener == "job_result":
+                target = find_preceding_job_result_raw_index(
+                    self._cond_rows, max_back=row.input_count
+                )
+                if target is not None:
+                    prev_item = self._cond_rows[target]
+                    assert prev_item.record is not None
+                    self._cond_rows[target] = replace(
+                        prev_item, record=replace(prev_item.record, invocation_start=True)
+                    )
+                    self._cond_pending_invocation_start = False
+                    return
+            self._cond_pending_invocation_start = True
+            return
         rec = row.condense_record
         if rec is None:
             return
+        if self._cond_pending_invocation_start:
+            if is_invocation_user_clear(rec):
+                self._cond_pending_invocation_start = False
+            elif is_invocation_start_candidate(rec):
+                rec = replace(rec, invocation_start=True)
+                self._cond_pending_invocation_start = False
         if row.declared_call_ops:
             self._cond_call_ops.update(row.declared_call_ops)
         if row.declared_call_intents:

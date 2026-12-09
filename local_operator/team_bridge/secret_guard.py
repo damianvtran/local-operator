@@ -50,6 +50,12 @@ result; a refusal that over-fires blocks a message the agent meant to send:
   label ``Secret access key: …`` (measured), and a bare 40-character
   value is indistinguishable from a SHA-1 or a git commit, so the label is the
   evidence: a 40-character value with no such label beside it passes.
+* ONE Luhn-validated 13–19 digit payment-card PAN rule (RFC v2 §3.5, §5 T9,
+  §6.1) matching continuous or single space/hyphen-grouped ASCII digit runs on
+  non-word/non-hyphen boundaries, gated by known card-issuer IIN ranges,
+  non-repeated digits, and Luhn checksum so timestamps, UUIDs, order IDs, phone
+  numbers, commit SHAs, and masked ``•••• 4242`` last4 strings pass while
+  accidental PAN pastes are refused without ever logging or echoing digits.
 
 A bare WORD passes: "my password manager", "reset your password", ``AKIA``
 alone, a commit SHA. What is refused is a value standing where a credential
@@ -105,6 +111,12 @@ _AWS_SECRET_UNDER_LABEL = re.compile(
     r"(?P<value>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])"
 )
 _AWS_SECRET_LABEL = "aws-secret-access-key"
+
+#: Candidate 13–19 ASCII digit payment-card spans (bare or single space/hyphen
+#: grouped) on non-word/non-hyphen boundaries (RFC v2 §3.5, §5 T9). Every match
+#: is gated by issuer IIN range, non-repeated digits, and Luhn checksum below.
+_PAN_CANDIDATE = re.compile(r"(?<![A-Za-z0-9_-])[0-9](?:[ -]?[0-9]){12,18}(?![A-Za-z0-9_-])")
+_PAYMENT_CARD_LABEL = "payment-card-number"
 
 #: The sentence that says HOW a credential may travel — the WHOLE availability
 #: claim lives here (review S-4), so no clause elsewhere states the handoff as
@@ -165,6 +177,51 @@ def _below_floor(label: str, value: str, match: Match[str]) -> bool:
     return _AWS_KEY_ID.fullmatch(value.replace("'", "").replace('"', "")) is None
 
 
+def _card_issuer_range(digits: str) -> bool:
+    """Known payment-card IIN prefix and valid PAN length (matches ``memory.py``)."""
+
+    n = len(digits)
+    if not 13 <= n <= 19:
+        return False
+    two = int(digits[:2])
+    three = int(digits[:3])
+    four = int(digits[:4])
+    return (
+        (digits[0] == "4" and n in (13, 16, 19))
+        or (n == 16 and (51 <= two <= 55 or 2221 <= four <= 2720))
+        or (n == 15 and two in (34, 37))
+        or (16 <= n <= 19 and (four == 6011 or two in (65, 35, 62) or digits[0] == "6"))
+        or (14 <= n <= 19 and (two in (36, 38, 39) or 300 <= three <= 305))
+        or (13 <= n <= 19 and two in (50, 56, 57, 58))
+    )
+
+
+def _passes_luhn(digits: str) -> bool:
+    """Luhn checksum for 13–19 ASCII digits, rejecting trivial repeated-digit runs."""
+
+    if not (13 <= len(digits) <= 19) or not (digits.isascii() and digits.isdigit()):
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        n = ord(ch) - 48
+        if idx % 2 == 1:
+            n = n * 2 - 9 if n > 4 else n * 2
+        total += n
+    return total % 10 == 0
+
+
+def _contains_payment_card_pan(text: str) -> bool:
+    """True when ``text`` contains a Luhn-valid 13–19 digit payment-card PAN."""
+
+    for match in _PAN_CANDIDATE.finditer(text):
+        digits = match.group(0).replace(" ", "").replace("-", "")
+        if _card_issuer_range(digits) and _passes_luhn(digits):
+            return True
+    return False
+
+
 def credential_classes(text: str) -> list[str]:
     """The credential CLASSES present in ``text``, de-duplicated, in order.
 
@@ -185,6 +242,8 @@ def credential_classes(text: str) -> list[str]:
         if found.group("value") not in already:
             seen.setdefault(_AWS_SECRET_LABEL, None)
             break
+    if _contains_payment_card_pan(text):
+        seen.setdefault(_PAYMENT_CARD_LABEL, None)
     return list(seen)
 
 

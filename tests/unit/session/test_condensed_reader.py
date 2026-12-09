@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 15
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 14
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 15
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 14
+    assert ti.TRANSCRIPT_INDEX_VERSION == 15
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +909,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 14
+    assert ti.TRANSCRIPT_INDEX_VERSION == 15
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1265,7 +1265,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1429,7 +1429,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 14
+    assert ti.TRANSCRIPT_INDEX_VERSION == 15
 
     with monkeypatch.context() as v12:
         v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
@@ -1469,7 +1469,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
     # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 14
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -4362,3 +4362,426 @@ def test_mixed_parallel_tool_batch_with_ask_keeps_entries_and_segments_disjoint(
     for seg in idx_ar.collapsed_segments:
         for eid, seq in ar_entry_seqs.items():
             assert not (seg["first_seq"] <= seq <= seg["last_seq"]), (eid, seq, seg)
+
+
+def test_v15_separates_consecutive_wake_and_job_invocations_and_upgrades_from_v14(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streaming, indexed v15, and ``read_history_span`` keep consecutive wake and
+    job invocations separated with isolated intents/durations, and a stale v14
+    cache degrades cleanly and rebuilds to v15 while preserving ``naming``."""
+    sid = "sess-v15-wake-invocations"
+    t0 = 1_700_000_000.0
+    t_later = t0 + 4 * 3600.0  # 4 hours later
+    lines = [
+        _entry_line(
+            "u-0",
+            t0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Monitor builds"}]},
+        ),
+        _entry_line(
+            "ans-0",
+            t0 + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Watching."}],
+                "stop_reason": "stop",
+            },
+        ),
+        # Wake 1 (hidden wake): attention_started -> empty assistant -> tool (duration 2.0s)
+        _entry_line(
+            "att-1",
+            t0 + 10.0,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-1", "opener": "wake"}},
+        ),
+        _entry_line(
+            "ac-1",
+            t0 + 11.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-w1",
+                        "name": "bash",
+                        "arguments": {"cmd": "check-1", "i": "Checking morning queue"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-1",
+            t0 + 13.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-w1",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "morning ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        ),
+        # Wake 2 (4h later, opener == "job_result" AFTER already-durable job_result) -> answers!
+        _entry_line(
+            "jr-2",
+            t_later,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "job_result",
+                "details": {"text": "Nightly job finished"},
+            },
+        ),
+        _entry_line(
+            "att-2",
+            t_later + 0.2,
+            "custom",
+            {
+                "custom_type": "attention_started",
+                "details": {"token": "tok-2", "opener": "job_result", "input_count": 1},
+            },
+        ),
+        _entry_line(
+            "ac-2",
+            t_later + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-w2",
+                        "name": "read",
+                        "arguments": {"path": "report.txt", "i": "Reading nightly report"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-2",
+            t_later + 4.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-w2",
+                "tool_name": "read",
+                "content": [{"type": "text", "text": "report body"}],
+                "provider_payload": {"duration_s": 3.0},
+            },
+        ),
+        _entry_line(
+            "ans-2",
+            t_later + 5.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Nightly report looks clean."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "ca-2",
+            t_later + 5.5,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"token": "tok-2", "kind": "closed"},
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    # 1. Streaming condensed read separates the two invocations cleanly.
+    stream_page = condensed_reader.read_condensed_tail_streaming(sdir, limit_turns=12)
+    assert len(stream_page.collapsed_segments) == 2
+    s_wake1, s_wake2 = stream_page.collapsed_segments
+    assert s_wake1["intents"] == ["Checking morning queue"]
+    assert s_wake1["worked_seconds"] == pytest.approx(2.0)
+    assert s_wake2["intents"] == ["Reading nightly report"]
+    assert s_wake2["worked_seconds"] == pytest.approx(3.0)
+    assert s_wake2["label_kind"] == {"kind": "job"}
+
+    # 2. v14 cache degrades to streaming, requests refresh, rebuilds to v15 preserving naming.
+    with monkeypatch.context() as v14:
+        v14.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 14)
+        _build_index_and_companion(tmp_path, sid)
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 14
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-0": {"title": "Preserved V14 Title", "state": "ready", "fingerprint": "fp-v14"}
+        },
+    }
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+    assert len(degraded.collapsed_segments) == 2
+
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V14 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
+
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert indexed.needs_index_refresh is False
+    assert [
+        (s["intents"], s["worked_seconds"], s["label_kind"]) for s in indexed.collapsed_segments
+    ] == [
+        (["Checking morning queue"], pytest.approx(2.0), None),
+        (["Reading nightly report"], pytest.approx(3.0), {"kind": "job"}),
+    ]
+
+    # 3. read_history_span stamps sparse invocation_start on tr-1 and jr-2 when hydrating.
+    span_res = condensed_reader.read_history_span(
+        sdir,
+        from_id="att-1",
+        to_id="tr-2",
+        session_id=sid,
+    )
+    span_by_id = {row["id"]: row for row in span_res.entries}
+    assert span_by_id["tr-1"].get("invocation_start") is True
+    assert span_by_id["jr-2"].get("invocation_start") is True
+    assert "invocation_start" not in span_by_id["ac-1"]
+    assert "invocation_start" not in span_by_id["tr-2"]
+
+
+def test_read_history_span_pagination_preserves_invocation_start_across_page_seams(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-4: paginating ``read_history_span`` via ``next_after_id`` preserves
+    ``invocation_start`` both on direct ``would_exceed`` cuts and across
+    hidden-wake / assistant-to-tool rollbacks, without double-stamping consumed
+    ``opener == 'job_result'`` markers."""
+    sid = "sess-span-pagination-inv"
+    t0 = 1_700_000_000.0
+    lines = [
+        _entry_line(
+            "sw-1",
+            t0,
+            "message",
+            {"kind": "custom", "custom_type": "wake_prompt", "details": {"text": "Wake 1"}},
+        ),
+        _entry_line(
+            "sac-1",
+            t0 + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "sc-1", "name": "bash", "arguments": {"cmd": "echo 1"}}],
+            },
+        ),
+        _entry_line(
+            "str-1",
+            t0 + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "sc-1",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "1"}],
+            },
+        ),
+        # Boundary 1: direct limit=3 cut right after att-2 before sw-2
+        _entry_line(
+            "att-2",
+            t0 + 10.0,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-2", "opener": "wake"}},
+        ),
+        _entry_line(
+            "sw-2",
+            t0 + 11.0,
+            "message",
+            {"kind": "custom", "custom_type": "wake_prompt", "details": {"text": "Wake 2"}},
+        ),
+        _entry_line(
+            "sac-2",
+            t0 + 12.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "sc-2", "name": "read", "arguments": {"path": "a.py"}}],
+            },
+        ),
+        _entry_line(
+            "str-2",
+            t0 + 13.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "sc-2",
+                "tool_name": "read",
+                "content": [{"type": "text", "text": "a"}],
+            },
+        ),
+        # Boundary 2: hidden wake + empty assistant rolled back across att-3 + w-hid
+        _entry_line(
+            "att-3",
+            t0 + 20.0,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-3", "opener": "wake"}},
+        ),
+        _entry_line(
+            "w-hid",
+            t0 + 20.5,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "wake_prompt",
+                "details": {"text": "patience", "hidden": True},
+            },
+        ),
+        _entry_line(
+            "sac-3",
+            t0 + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "sc-3", "name": "grep", "arguments": {"pattern": "x"}}],
+            },
+        ),
+        _entry_line(
+            "str-3",
+            t0 + 22.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "sc-3",
+                "tool_name": "grep",
+                "content": [{"type": "text", "text": "match"}],
+            },
+        ),
+        # Boundary 3: opener == "job_result" consumed on page 1 must NOT double-stamp page 2
+        _entry_line(
+            "sjr-4",
+            t0 + 30.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "job_result",
+                "details": {"text": "Build ok"},
+            },
+        ),
+        _entry_line(
+            "att-4",
+            t0 + 30.2,
+            "custom",
+            {
+                "custom_type": "attention_started",
+                "details": {"token": "tok-4", "opener": "job_result", "input_count": 1},
+            },
+        ),
+        _entry_line(
+            "sac-4",
+            t0 + 31.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "sc-4", "name": "edit", "arguments": {"path": "b.py"}}],
+            },
+        ),
+        _entry_line(
+            "str-4",
+            t0 + 32.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "sc-4",
+                "tool_name": "edit",
+                "content": [{"type": "text", "text": "edited"}],
+            },
+        ),
+        # Boundary 4: non-tool-call "skip" row (empty assistant without tool_calls)
+        # followed by assistant text hitting ``would_exceed`` must roll back before att-5.
+        _entry_line(
+            "att-5",
+            t0 + 40.0,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-5", "opener": "wake"}},
+        ),
+        _entry_line(
+            "empty-5",
+            t0 + 41.0,
+            "message",
+            {"role": "assistant", "content": []},
+        ),
+        _entry_line(
+            "ans-5",
+            t0 + 42.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Wake 5 reply"}]},
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    # Case A: direct limit=3 cut across att-2 -> sw-2 keeps invocation_start on page 2.
+    p1 = condensed_reader.read_history_span(
+        sdir, from_id="sw-1", to_id="str-2", limit=3, session_id=sid
+    )
+    assert [e["id"] for e in p1.entries] == ["sw-1", "sac-1", "str-1"]
+    assert p1.has_more_in_span is True
+    assert p1.next_after_id == "str-1"
+    p2 = condensed_reader.read_history_span(
+        sdir, from_id="sw-1", to_id="str-2", after_id=p1.next_after_id, limit=3, session_id=sid
+    )
+    assert [e["id"] for e in p2.entries] == ["sw-2", "sac-2", "str-2"]
+    assert p2.entries[0].get("invocation_start") is True
+
+    # Case B: assistant-to-tool rollback across att-3 + hidden w-hid -> str-3 gets invocation_start.
+    rb1 = condensed_reader.read_history_span(
+        sdir, from_id="sw-2", to_id="str-3", limit=4, session_id=sid
+    )
+    # sw-2, sac-2, str-2 fit; sac-3 fits as 4th, then str-3 overflows and rolls back sac-3 to str-2!
+    assert [e["id"] for e in rb1.entries] == ["sw-2", "sac-2", "str-2"]
+    assert rb1.has_more_in_span is True
+    assert rb1.next_after_id == "str-2"
+    rb2 = condensed_reader.read_history_span(
+        sdir, from_id="sw-2", to_id="str-3", after_id=rb1.next_after_id, limit=4, session_id=sid
+    )
+    assert [e["id"] for e in rb2.entries] == ["sac-3", "str-3"]
+    assert "invocation_start" not in rb2.entries[0]
+    assert rb2.entries[1].get("invocation_start") is True
+
+    # Case C: consumed opener == "job_result" stamps sjr-4 on page 1 and does NOT stamp str-4 on p2.
+    jr1 = condensed_reader.read_history_span(
+        sdir, from_id="sac-3", to_id="str-4", limit=3, session_id=sid
+    )
+    assert [e["id"] for e in jr1.entries] == ["sac-3", "str-3", "sjr-4"]
+    assert jr1.entries[2].get("invocation_start") is True
+    assert jr1.next_after_id == "att-4"
+    jr2 = condensed_reader.read_history_span(
+        sdir, from_id="sac-3", to_id="str-4", after_id=jr1.next_after_id, limit=3, session_id=sid
+    )
+    assert [e["id"] for e in jr2.entries] == ["sac-4", "str-4"]
+    assert "invocation_start" not in jr2.entries[0]
+    assert "invocation_start" not in jr2.entries[1]
+
+    # Case D: non-tool-call "skip" row emitted after att-5 rolls back when ans-5 overflows.
+    sk1 = condensed_reader.read_history_span(
+        sdir, from_id="sac-4", to_id="ans-5", limit=3, session_id=sid
+    )
+    assert [e["id"] for e in sk1.entries] == ["sac-4", "str-4"]
+    assert sk1.has_more_in_span is True
+    assert sk1.next_after_id == "str-4"
+    sk2 = condensed_reader.read_history_span(
+        sdir, from_id="sac-4", to_id="ans-5", after_id=sk1.next_after_id, limit=3, session_id=sid
+    )
+    assert [e["id"] for e in sk2.entries] == ["empty-5", "ans-5"]
+    assert "invocation_start" not in sk2.entries[0]
+    assert sk2.entries[1].get("invocation_start") is True

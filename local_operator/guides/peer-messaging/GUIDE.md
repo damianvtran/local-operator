@@ -114,7 +114,8 @@ text comes back to the sender only on a mesh send (`peer=…`), whose receipt
 carries the turn's last assistant text; on the same-machine path only the
 delivery detail returns, so a bare acknowledgement reaches nobody. When the
 user must decide something, use `ask`: it is the only route that actively
-reaches them. An FYI result belongs in `notify`, never beside an ask.
+reaches them. Reserve `notify` for operator-actionable escalations, never
+beside an ask and never re-notifying what the sending peer already notified.
 
 ### Worked examples
 

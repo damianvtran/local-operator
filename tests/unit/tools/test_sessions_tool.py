@@ -5616,3 +5616,55 @@ async def test_loop_interrupts_readonly_sessions_op_but_not_mutating_op() -> Non
     assert mut_completed is True
     assert mut_steered is True
     assert mut_text == "finished:stop"
+
+
+@pytest.mark.asyncio
+async def test_a_mesh_peek_served_from_the_journal_after_a_display_size_verdict_says_so(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CLI's note (live tail read from the owner's journal because the
+    display page was too large) leads the tool's text, as the tail's note does,
+    and the machine reason rides in details."""
+    note = "The live display page was too large to send, so these steps come from the journal."
+
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {
+            "ok": True,
+            "verb": "peek",
+            "source": "journal",
+            "session_id": "cccc11112222",
+            "peer": "node-2",
+            "mode": "tail",
+            "name": "remote one",
+            "request": {"steps": 2},
+            "window": {
+                "steps": [
+                    {"index": 1, "kind": "user", "heading": "user", "body": "row 5"},
+                    {
+                        "index": 2,
+                        "kind": "tool",
+                        "heading": "bash result",
+                        "body": "BEGIN\n[… 1572288 chars elided …]\nEND",
+                    },
+                ],
+                "has_older": True,
+                "before_cursor": "5" * 32,
+            },
+            "note": note,
+            "display_fallback": "display_too_large",
+        }
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+    result = await execute_sessions(
+        "t",
+        {"op": "peek", "peer": "node-2", "session": "cccc11112222", "steps": 2},
+        None,
+        None,
+        _context(root),
+    )
+    assert not result.is_error, result.text
+    assert result.text.startswith(f"note: {note}\n"), result.text
+    assert "2 step(s) from the tail" in result.text and "chars elided" in result.text
+    details = result.details or {}
+    assert details["display_fallback"] == "display_too_large"
+    assert details["steps_shown"] == 2 and details["mode"] == "tail"

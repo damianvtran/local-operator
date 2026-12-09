@@ -47,11 +47,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import os
 import stat
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -811,6 +813,84 @@ def agent_index(config_root: Path) -> dict[str, AgentIdentity]:
     return index
 
 
+_ATTACHMENT_AGENT_CACHE_MAX = 512
+_attachment_agent_lock = threading.Lock()
+# Bounded LRU keyed by ``str(path)`` -> ``(st_ino, st_mtime_ns, st_size, agent_name)``.
+_attachment_agent_cache: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
+
+_AIDA_STATE_CACHE_MAX = 64
+_aida_state_lock = threading.Lock()
+# Bounded LRU keyed by ``str(path)`` -> ``(st_ino, st_mtime_ns, st_size, session_id)``.
+_aida_state_cache: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
+
+
+def _read_attachment_agent(config_root: Path, session_id: str) -> str:
+    """Stat-cached agent binding from ``sessions/<id>/attachment.json``.
+
+    Avoids copying full ``SessionAttachment`` records (including skill
+    manifests) on every listing row while still validating ``(ino, mtime_ns,
+    size)`` before serving a cached binding.
+    """
+    path = config_root / "sessions" / session_id / "attachment.json"
+    key = str(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _attachment_agent_lock:
+            _attachment_agent_cache.pop(key, None)
+        return ""
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _attachment_agent_lock:
+        cached = _attachment_agent_cache.get(key)
+        if cached is not None and cached[:3] == sig:
+            _attachment_agent_cache.move_to_end(key)
+            return cached[3]
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return ""
+    agent = payload.get("agent") if isinstance(payload, dict) else None
+    value = agent.strip() if isinstance(agent, str) else ""
+    with _attachment_agent_lock:
+        _attachment_agent_cache[key] = (*sig, value)
+        _attachment_agent_cache.move_to_end(key)
+        while len(_attachment_agent_cache) > _ATTACHMENT_AGENT_CACHE_MAX:
+            _attachment_agent_cache.popitem(last=False)
+    return value
+
+
+def _aida_session_id(config_root: Path) -> str:
+    """Stat-cached ``session_id`` from ``<config>/aida/state.json``."""
+    path = config_root / "aida" / "state.json"
+    key = str(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _aida_state_lock:
+            _aida_state_cache.pop(key, None)
+        return ""
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _aida_state_lock:
+        cached = _aida_state_cache.get(key)
+        if cached is not None and cached[:3] == sig:
+            _aida_state_cache.move_to_end(key)
+            return cached[3]
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return ""
+    sid = payload.get("session_id") if isinstance(payload, dict) else None
+    value = sid if isinstance(sid, str) else ""
+    with _aida_state_lock:
+        _aida_state_cache[key] = (*sig, value)
+        _aida_state_cache.move_to_end(key)
+        while len(_aida_state_cache) > _AIDA_STATE_CACHE_MAX:
+            _aida_state_cache.popitem(last=False)
+    return value
+
+
 def _chief_of_staff_agent(config_root: Path, session_id: str) -> Optional[str]:
     """The agent name of a chief-of-staff session that carries no attachment.
 
@@ -821,6 +901,8 @@ def _chief_of_staff_agent(config_root: Path, session_id: str) -> Optional[str]:
     module that owns it, and any OTHER proactive/chief-of-staff agent is bound
     through its own attachment like every agent session.
     """
+    if not session_id or _aida_session_id(config_root) != session_id:
+        return None
     try:
         from local_operator.aida.bootstrap import ROLE_NAME
         from local_operator.aida.state import is_aida_session
@@ -843,17 +925,15 @@ def session_agent_identity(
     glyph fallback.
     """
     try:
+        root = Path(config_root)
         name = agent_name
         if name is None:
-            from local_operator.resume import read_session_attachment
-
-            stored = read_session_attachment(Path(config_root) / "sessions" / session_id)
-            name = stored.agent if stored else ""
+            name = _read_attachment_agent(root, session_id)
         if not name:
-            name = _chief_of_staff_agent(Path(config_root), session_id) or ""
+            name = _chief_of_staff_agent(root, session_id) or ""
         if not name:
             return None
-        return agent_index(Path(config_root)).get(name)
+        return agent_index(root).get(name)
     except Exception:  # noqa: BLE001 — see docstring
         logger.debug("agent identity unresolved for session %s", session_id, exc_info=True)
         return None
