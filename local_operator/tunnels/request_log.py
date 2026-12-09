@@ -34,6 +34,7 @@ import graph does not grow.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import logging.handlers
@@ -198,38 +199,53 @@ class RequestLog:
                 return
             written = False
 
-            def write(status: int | None) -> None:
+            def claim(status: int | None) -> dict[str, Any] | None:
                 nonlocal written
                 if written:
-                    return
+                    return None
                 written = True
                 reason = scope.get(REASON_KEY)
-                self.record(
-                    {
-                        "at": round(time.time(), 3),
-                        "id": identifier,
-                        "method": "WS" if kind == "websocket" else str(scope.get("method", "")),
-                        "path": _template(scope),
-                        "status": status,
-                        "reason": reason if isinstance(reason, str) else "",
-                        "ms": round((time.monotonic() - started) * 1000, 1),
-                    }
-                )
+                return {
+                    "at": round(time.time(), 3),
+                    "id": identifier,
+                    "method": "WS" if kind == "websocket" else str(scope.get("method", "")),
+                    "path": _template(scope),
+                    "status": status,
+                    "reason": reason if isinstance(reason, str) else "",
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                }
+
+            async def persist(entry: dict[str, Any] | None) -> None:
+                if entry is None:
+                    return
+                if (
+                    self._handler is None
+                    and "record" not in self.__dict__
+                    and type(self).record is RequestLog.record
+                ):
+                    return
+                # Offload blocking disk write + 512 KiB rollover off the event
+                # loop while still completing deterministically before the HTTP
+                # response finishes (no in-memory ring, immediate visibility).
+                await asyncio.to_thread(self.record, entry)
 
             async def logged_send(message: MutableMapping[str, Any]) -> None:
                 kind_ = message.get("type")
+                entry: dict[str, Any] | None = None
                 if kind_ == "http.response.start":
                     headers = list(message.get("headers") or [])
                     if not any(name.lower() == REQUEST_ID_HEADER for name, _ in headers):
                         headers.append((REQUEST_ID_HEADER, identifier.encode("ascii")))
                         message["headers"] = headers
-                    write(int(message.get("status", 0)))
+                    entry = claim(int(message.get("status", 0)))
                 elif kind_ == "websocket.accept":
-                    write(101)
+                    entry = claim(101)
                 elif kind_ == "websocket.close" and not written:
                     # Closed before accepting: the handshake was refused.
-                    write(403)
+                    entry = claim(403)
                 await send(message)
+                if entry is not None:
+                    await persist(entry)
 
             try:
                 await app(scope, receive, logged_send)
@@ -237,10 +253,18 @@ class RequestLog:
                 # The app raised before answering: the server will turn this
                 # into a 500. A CANCELLATION (the client went away) is not one,
                 # and falls through to `finally` as "no response".
-                write(500 if kind == "http" else None)
+                await persist(claim(500 if kind == "http" else None))
                 raise
             finally:
-                write(None)
+                trailing = claim(None)
+                if trailing is not None:
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        # Already cancelling: record synchronously so an aborted
+                        # request is never dropped by a nested CancelledError.
+                        self.record(trailing)
+                    else:
+                        await persist(trailing)
 
         return wrapped
 

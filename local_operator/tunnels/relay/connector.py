@@ -40,6 +40,7 @@ import contextlib
 import datetime
 import json
 import random
+import socket
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -292,6 +293,10 @@ async def pipe_to_gateway(
             on_reset(f"gateway dial failed: {_cause(failure)}")
         await stream.reset()
         return
+    sock = writer.get_extra_info("socket")
+    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     async def relay_to_gateway() -> None:
         while chunk := await stream.read():
@@ -301,7 +306,7 @@ async def pipe_to_gateway(
             writer.write_eof()
 
     async def gateway_to_relay() -> None:
-        while chunk := await reader.read(yamux.MAX_DATA_FRAME):
+        while chunk := await reader.read(yamux.WRITE_DATA_CHUNK):
             await stream.write(chunk)
         await stream.close()
 
