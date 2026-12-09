@@ -5845,7 +5845,9 @@ def test_a_peer_in_two_networks_is_asked_once_and_contributes_one_row_per_sessio
     )
     peer = "d_" + "b" * 32
     # TWO networks, the SAME member in both: the shape QA built with two real joins.
-    _admit_a_member_that_cannot_answer(server, name="qa-laptop-b", endpoints=["127.0.0.1:1"])
+    record = _admit_a_member_that_cannot_answer(
+        server, name="qa-laptop-b", endpoints=["127.0.0.1:1"]
+    )
     _admit_a_member_that_cannot_answer(server, name="qa-laptop-b", endpoints=["127.0.0.1:1"])
 
     dials: list[str] = []
@@ -5855,12 +5857,19 @@ def test_a_peer_in_two_networks_is_asked_once_and_contributes_one_row_per_sessio
     ]
 
     class _Link:
+        capabilities: frozenset[str] = frozenset()
+
+        def __init__(self, device_id: str, network_id: str) -> None:
+            self.device_id = device_id
+            self.network_id = network_id
+
         def request(self, frame: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
             return {"op": "ack", "detail": {"sessions": [dict(row) for row in rows]}}
 
     def _ensure(device_id: str, probe_timeout_s: float | None = None) -> tuple[Any, str]:
         dials.append(device_id)
-        return _Link(), ""
+        # A warm link carries its own handshake network, regardless of traversal order.
+        return _Link(device_id, record.network_id), ""
 
     monkeypatch.setattr(server, "_ensure_link_with_reason", _ensure)
     peers, sessions = server._fan_out_catalog()
