@@ -753,6 +753,7 @@ _RECEIPT_HISTORY_COPIED = (
     "created_at",
     "rendered_template_sha256",
     "screener_preferred",
+    "prompt_sender_kind",
 )
 
 #: The closed set of reasons a receipt head may move (write-once fix, PR-2).
@@ -819,6 +820,7 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
                 "REAL NOT NULL",
                 "TEXT",
                 "INTEGER",
+                "TEXT",
             ),
         )
     )
@@ -832,6 +834,16 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
         "new_admission_revision TEXT NOT NULL, new_policy_epoch INTEGER NOT NULL, "
         "superseded_at REAL NOT NULL)"
     )
+    # Pre-upgrade stores may already have ``screening_receipt_history`` without
+    # ``prompt_sender_kind`` (added with bridge-screen-v9 S-20iv); migrate
+    # additively so ``INSERT ... SELECT`` keeps copying every receipt column
+    # verbatim.
+    history_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(screening_receipt_history)").fetchall()
+    }
+    if "prompt_sender_kind" not in history_cols:
+        conn.execute("ALTER TABLE screening_receipt_history ADD COLUMN prompt_sender_kind TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_screening_receipt_history_message "
         "ON screening_receipt_history (owner_key, message_id)"
@@ -899,7 +911,6 @@ def _supersede_receipt(
         "WHERE owner_key = ? AND message_id = ?",
         (
             *(head[name] for name in _RECEIPT_HISTORY_COPIED),
-            head.get("prompt_sender_kind"),
             key,
             message_id,
         ),
@@ -12998,6 +13009,7 @@ class Store:
                             # no prompt was rendered and no model answered.
                             "rendered_template_sha256": None,
                             "screener_preferred": None,
+                            "prompt_sender_kind": None,
                         },
                     )
             else:
