@@ -2176,6 +2176,7 @@ if ":" in marker:
 with open(os.environ["FAKE_LOP_LOG"], "a") as log:
     record = {{"argv": argv, "lease_fd_open": fd_open}}
     record["pythonpath"] = os.environ.get("PYTHONPATH")
+    record["no_notifications"] = os.environ.get("LOCAL_OPERATOR_NO_NOTIFICATIONS")
     log.write(json.dumps(record) + "\\n")
 if argv[:3] == ["services", "heavy", "run"] and "--help" in argv:
     sys.exit(int(os.environ.get("FAKE_LOP_HELP_RC", "0")))
@@ -2517,6 +2518,9 @@ def test_cli_runs_under_a_fake_lop_on_path_with_the_inherited_fd(tmp_path: Path)
     env[affected_tests.PROC_ROOT_ENV] = str(_proc_with_real_fds(tmp_path / "p", "/app.slice/x"))
     # The worktree convention (PYTHONPATH=<tree>): kept from `lop`, handed on.
     env["PYTHONPATH"] = str(root)
+    # A caller WITHOUT the notification gate: `lop` must get it from the
+    # script, not by inheriting this suite's armed environment.
+    env.pop(affected_tests.NO_NOTIFICATIONS_ENV, None)
     lock = os.open(tmp_path / "slot-0.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         env[affected_tests.HEAVY_LEASE_ENV] = f"0:{lock}"
@@ -2543,6 +2547,8 @@ def test_cli_runs_under_a_fake_lop_on_path_with_the_inherited_fd(tmp_path: Path)
     assert calls[1]["lease_fd_open"] is True
     # Neither the probe nor the run's `lop` saw the worktree's PYTHONPATH.
     assert [c["pythonpath"] for c in calls] == [None, None]
+    # ...and both ran with notifications gated off (the probe and the launch).
+    assert [c["no_notifications"] for c in calls] == ["1", "1"]
     # ...yet the payload's pytest loaded the progress plugin through it.
     assert "- completed: 1 of 1 collected" in result.stdout
     assert "sharing heavy-job slot 0 the caller already holds" in result.stdout
@@ -2621,7 +2627,11 @@ def test_find_lop_skips_relative_path_entries(
 def test_lop_never_inherits_interpreter_injection_but_the_payload_does() -> None:
     """m2, as a unit: what `lop` runs with, and what the payload gets back."""
     env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": "/wt", "PYTHONHOME": "/h", "KEEP": "1"}
-    assert affected_tests.lop_env(env) == {"PATH": "/usr/bin:/bin", "KEEP": "1"}
+    assert affected_tests.lop_env(env) == {
+        "PATH": "/usr/bin:/bin",
+        "KEEP": "1",
+        affected_tests.NO_NOTIFICATIONS_ENV: affected_tests.NO_NOTIFICATIONS_VALUE,
+    }
     wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop", "services", "heavy", "run", "--"))
     prefix, launch_env = affected_tests.launch_argv(wrapped, env)
     assert prefix[:5] == list(wrapped.prefix) and Path(prefix[5]).name == "env"
@@ -2632,6 +2642,41 @@ def test_lop_never_inherits_interpreter_injection_but_the_payload_does() -> None
     # Not wrapped: the payload is the direct child and keeps everything.
     plain = affected_tests.HeavyPlan(line="x")
     assert affected_tests.launch_argv(plain, env) == ([], env)
+
+
+def test_lop_env_always_gates_notifications_with_the_products_switch() -> None:
+    """`lop` (the heavy-run launch and its --help probe) is a local-operator
+    process: a test runner must never let it notify the operator. Forced, not
+    defaulted: an empty inherited value would read as "notifications on"."""
+    from local_operator.tui.notify import ENV_DISABLE, ENV_DISABLE_VALUE
+
+    # The script is stdlib-only, so it spells the switch as a literal: pin it.
+    assert (affected_tests.NO_NOTIFICATIONS_ENV, affected_tests.NO_NOTIFICATIONS_VALUE) == (
+        ENV_DISABLE,
+        ENV_DISABLE_VALUE,
+    )
+    for inherited in ({}, {ENV_DISABLE: ""}, {ENV_DISABLE: "1"}):
+        built = affected_tests.lop_env({"PATH": "/bin", **inherited})
+        assert built[ENV_DISABLE] == ENV_DISABLE_VALUE, inherited
+    wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop", "services", "heavy", "run", "--"))
+    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"})[1][ENV_DISABLE] == "1"
+
+
+def test_the_heavy_cli_probe_runs_gated_and_without_the_callers_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe `plan_heavy_run` really calls gets the gated `lop` env."""
+    monkeypatch.setattr(affected_tests, "PROC_ROOT", tmp_path / "noproc")
+    monkeypatch.setenv(affected_tests.HEAVY_LOP_ENV, str(_fake_lop(tmp_path / "bin")))
+    log = tmp_path / "log"
+    dropped = (affected_tests.NO_NOTIFICATIONS_ENV, affected_tests.HEAVY_LEASE_ENV)
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
+    env.update(PYTHONPATH=str(tmp_path), FAKE_LOP_LOG=str(log))
+    plan = affected_tests.plan_heavy_run(env, tmp_path, opt_out=False)
+    assert plan.wrapped, plan.line
+    calls = _fake_lop_calls(log)
+    assert [c["argv"] for c in calls] == [["services", "heavy", "run", "--help"]]
+    assert calls[0]["no_notifications"] == "1" and calls[0]["pythonpath"] is None
 
 
 def test_the_heavy_cli_probe_runs_without_the_callers_pythonpath(

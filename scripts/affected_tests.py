@@ -1094,10 +1094,28 @@ def find_lop(env: Mapping[str, str], root: Path) -> tuple[str | None, str]:
 #: `--`, where heavy_scope never looks (it only reads run_bounded's argv).
 LOP_SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHONUSERBASE")
 
+#: The product's notification kill switch (`local_operator.tui.notify.ENV_DISABLE`
+#: / `ENV_DISABLE_VALUE`), spelled as a literal because this script stays
+#: stdlib-only (see `memory_budget_refusal`); a unit test pins the pair. WHY:
+#: `lop` is a local-operator process launched with an environment built here,
+#: and a test runner must never put a mock session's reply on the operator's
+#: lock screen. Relying on the caller's ambient environment to carry it is
+#: luck, not a property (tests/unit/test_notification_isolation.py).
+NO_NOTIFICATIONS_ENV = "LOCAL_OPERATOR_NO_NOTIFICATIONS"
+NO_NOTIFICATIONS_VALUE = "1"
+
 
 def lop_env(env: Mapping[str, str]) -> dict[str, str]:
-    """`env` without LOP_SCRUBBED_ENV: what the installed `lop` runs with."""
-    return {k: v for k, v in env.items() if k not in LOP_SCRUBBED_ENV}
+    """What the installed `lop` runs with: the `heavy run` launch AND its
+    `--help` probe. `env` without LOP_SCRUBBED_ENV, with notifications off.
+
+    The gate is forced, not defaulted: a caller's empty value would read as
+    "notifications on". The payload inherits it through heavy run, which is
+    harmless — tests/conftest.py arms the same switch in every pytest session.
+    """
+    built = {k: v for k, v in env.items() if k not in LOP_SCRUBBED_ENV}
+    built[NO_NOTIFICATIONS_ENV] = NO_NOTIFICATIONS_VALUE
+    return built
 
 
 def launch_argv(plan: HeavyPlan, env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
