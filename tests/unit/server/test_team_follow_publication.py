@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from local_operator import definition_transaction, teams
 from local_operator.config import ConfigManager
-from local_operator.network import definitions, identity, store
+from local_operator.network import definitions, identity, store, sync
 from local_operator.network.team_follow_publisher import (
     OUTBOX_FILE,
     OwnerSaveEvidence,
@@ -227,6 +227,44 @@ async def test_ordinary_http_save_publishes_exact_successors(api, managed, monke
     before = path.read_bytes()
     noop = await client.patch(PATH, json=request(project="Second project.\n"))
     assert noop.status_code == 200 and path.read_bytes() == before, noop.text
+
+
+@pytest.mark.asyncio
+async def test_owner_publication_stays_out_of_legacy_transfers(api, managed, monkeypatch):
+    client, root = api
+    device, proof, path = managed
+    install_lookup(monkeypatch, lambda wanted: proof if wanted == TEAM_ID else None)
+    session_id = "b7d1c0ffee42"
+    directory = sync.session_dir(root, session_id)
+    directory.mkdir(parents=True)
+    transcript = b'{"id":"e1","type":"message","content":"Disposable transcript"}\n'
+    (directory / sync.TRANSCRIPT_NAME).write_bytes(transcript)
+    before = {
+        whole: sync.build_manifest(root, session_id, whole_transcript=whole)
+        for whole in (False, True)
+    }
+    seed = path.read_bytes()
+    assert not PublicationOutbox.model_validate_json(seed).publications
+
+    response = await client.patch(PATH, json=request(description="After"))
+    assert response.status_code == 200, response.text
+    assert path == root / "teams" / TEAM_ID / OUTBOX_FILE
+    assert set(root.rglob(OUTBOX_FILE)) == {path}
+    committed = path.read_bytes()
+    assert committed != seed
+    (entry,) = PublicationOutbox.model_validate_json(committed).publications
+    assert entry.after.team["description"] == "After"
+    key = Ed25519PublicKey.from_public_bytes(device.public_key_bytes)
+    key.verify(unb64u(entry.signature), entry.publication.signing_bytes())
+
+    # A real nonempty session still has the exact same copy and move plans;
+    # normal definition sync sends the edited team, not its publication proof.
+    for whole, expected in before.items():
+        plan = sync.build_manifest(root, session_id, whole_transcript=whole)
+        assert plan["transcript"]["digest"] == sha256(transcript).hexdigest()
+        assert plan == expected
+        assert OUTBOX_FILE not in definitions.canonical(plan)
+    assert_legacy_bundle(root, device.device_id)
 
 
 @pytest.mark.parametrize(
