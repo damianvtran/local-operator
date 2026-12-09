@@ -17953,6 +17953,7 @@ def _mesh_send_argv(
     mailbox: bool = False,
     wake: bool = True,
     now: bool = False,
+    queue: bool = False,
 ) -> list[str]:
     """The one spelling of a mesh send (design §3A): ``--json`` BEFORE the act —
     a trailing one would be delivered to the peer as payload — and the text
@@ -17960,7 +17961,10 @@ def _mesh_send_argv(
 
     ``mailbox`` is the ``send peer=`` spelling (a ``peer_message``, local-send
     parity); without it ``--send`` drives a turn, which ``sessions resume peer=
-    prompt=`` still wants."""
+    prompt=`` still wants.
+
+    ``queue`` asks the CLI to hold the message for a peer that is not answering
+    (``network/mailqueue.py``); it is never combined with ``now``."""
     flags: list[str] = []
     if mailbox:
         flags.append("--mailbox")
@@ -17968,6 +17972,8 @@ def _mesh_send_argv(
             flags.append("--now")
         elif not wake:
             flags.append("--no-wake")
+        if queue and not now:
+            flags.append("--queue")
     return [
         "network",
         "sessions",
@@ -18045,8 +18051,23 @@ async def _execute_send_peer(
         )
 
     timeout = _mesh_pilot_timeout_s()
+    # THE SEND QUEUE ONLY FOR AN EXACT ``session=`` ID, never for ``target=``
+    # (an id-or-name, possibly a substring) and never with ``now``: a message
+    # held for later must not resolve to a different conversation once the peer
+    # answers, and a steer is about the turn running now. ``target`` and
+    # ``session`` are merged into ``address`` above, so the decision is made here.
+    # ``session`` must also BE an exact id (the 12-hex contract): a name passed
+    # there is sent live as before, just never held for later (review M1).
+    from local_operator.projects import is_session_id
+
     argv = _mesh_send_argv(
-        peer, address, params.message, mailbox=True, wake=bool(params.wake), now=bool(params.now)
+        peer,
+        address,
+        params.message,
+        mailbox=True,
+        wake=bool(params.wake),
+        now=bool(params.now),
+        queue=bool(session) and is_session_id(session) and not params.now,
     )
     try:
         code, payload, stderr = await _mesh_cli_json(argv, timeout, context)
@@ -18140,7 +18161,11 @@ def _mesh_send_failed(payload: Mapping[str, Any]) -> bool:
     """
     if payload.get("ok") is not False:
         return False
-    return str(payload.get("outcome") or "") != "running"
+    # ``queued_for_peer`` is not delivered yet (``ok`` stays False for scripts),
+    # but it is NOT a failure for the agent: the message is held durably and the
+    # sender is told if it expires. Flagging it would invite a retry, and a retry
+    # is how a second copy gets made.
+    return str(payload.get("outcome") or "") not in ("running", "queued_for_peer")
 
 
 # A pathological attention turn must not retain every unique payload forever.
@@ -21823,6 +21848,12 @@ def _sessions_peek_mesh_journal(
                 anchor=str(request.get("before_id") or request.get("around_id") or ""),
                 query=str(request.get("query") or "").strip(),
             )
+    if payload.get("display_fallback"):
+        details["display_fallback"] = payload["display_fallback"]
+    if payload.get("note"):
+        # The CLI's note (a live tail served from the journal because the
+        # display page was too large) leads the text, as the tail's does.
+        text = f"note: {payload['note']}\n{text}"
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)

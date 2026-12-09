@@ -892,6 +892,8 @@ SLICE_MODULES: tuple[str, ...] = (
     "local_operator.network.peek",
     # The operator binding: one inline peer op plus a link-up presenter.
     "local_operator.network.operator_binding",
+    # The durable mesh send queue: no ops; one flusher thread plus a link-up signal.
+    "local_operator.network.mailqueue",
 )
 
 #: Which link, if any, THIS thread is currently serving a request for.
@@ -6591,6 +6593,18 @@ class _PeerNoReply(MeshRefusal):
     Same ``peer_unreachable`` code as before for every existing reader; its own
     type so a caller whose op may have ACTED on the far side (a create) can tell
     "no answer" from "never asked".
+    """
+
+
+class _PeerNotAsked(MeshRefusal):
+    """A peer op this relay could not hand over at all: no link to the peer.
+
+    Same ``peer_unreachable`` code and sentence as before; its own type only so
+    the control dispatcher can mark it as THIS relay's no-answer
+    (``mesh_no_reply``) beside :class:`_PeerNoReply` — and never a peer's own
+    returned ``peer_unreachable``, which stays an unmarked answer (PR #4956
+    review W2-m2). Deliberately NOT a ``_PeerNoReply``: a create that was never
+    sent must not run the lost-create settlement.
     """
 
 
@@ -14795,6 +14809,14 @@ class RelayServer:
                         if reply is not None and reply.get("op") == "error"
                         else {}
                     ),
+                    # NO REPLY IS NOT A REFUSAL (PR #4956 review W2-M1). The frame
+                    # went out on a live link and the owner relay never answered,
+                    # so the owner may or may not have acted on it. Without a typed
+                    # marker this read exactly like an owner runtime's own uncoded
+                    # error push, and the mesh send queue dropped an accepted
+                    # message as "refused". Positive and set ONLY here, by this
+                    # relay; ``route_stream_push`` strips it from peer pushes.
+                    **({"mesh_no_reply": True} if reply is None else {}),
                 }
             )
             self._close_stream(stream.stream_id, cause="peer-stopped-answering")
@@ -14832,6 +14854,12 @@ class RelayServer:
             return False
         payload = frame.get("frame")
         if isinstance(payload, dict):
+            # ``mesh_no_reply`` is THIS relay's own transport fact (see
+            # ``_forward_stream_frame``). A peer's push must never carry it, or an
+            # owner could turn its own refusal into "no answer" and be retried for
+            # a day: a shallow copy without the reserved key, before any write.
+            if "mesh_no_reply" in payload:
+                payload = {k: v for k, v in payload.items() if k != "mesh_no_reply"}
             stream.write_to_viewer(payload)
         return True
 
@@ -16672,12 +16700,21 @@ class RelayServer:
             # THE CODE CROSSES THIS BOUNDARY TOO. A --json consumer branches on it
             # and the sentence is for the person; the same two-parts discipline
             # MeshRefusal states, kept all the way out to the CLI.
-            return {
+            failure: dict[str, Any] = {
                 "op": "error",
                 "req": req,
                 "code": refusal.code,
                 "message": refusal.sentence,
             }
+            # NO AUTHORITATIVE PEER REPLY (PR #4956 review W2-m2): THIS relay had
+            # no link, or sent and heard nothing back. It does NOT prove the
+            # request was sent — only that the peer did not answer it. Decided by
+            # TYPE at this one serialization point, never by code: a peer's own
+            # returned ``peer_unreachable`` is a plain MeshRefusal and stays
+            # unmarked, so the send queue reads it as an answer, not silence.
+            if isinstance(refusal, (_PeerNoReply, _PeerNotAsked)):
+                failure["mesh_no_reply"] = True
+            return failure
 
     def _control_handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
@@ -17792,7 +17829,7 @@ class RelayServer:
         """
         link = self._ensure_link(self._resolve_peer(peer))
         if link is None:
-            raise MeshRefusal(
+            raise _PeerNotAsked(
                 "peer_unreachable",
                 f"{self._peer_label(peer)} cannot be reached from this device right now, "
                 "so it was not asked",
@@ -18734,6 +18771,8 @@ class RelayServer:
                     # reporting "it did not answer" while holding a reason is how a
                     # listing withholds the one fact the operator needs (QA round 1).
                     block["reachable"] = False
+                    # It ANSWERED: the send queue must not call it silent.
+                    block["answered"] = True
                     block["reason"] = str(reply.get("message") or "the peer refused the listing")[
                         :200
                     ]

@@ -106,8 +106,21 @@ PEER_REGEX_BUDGET_S = 4.0
 
 #: Encoded ceiling for one full peek ACK before compression and framing.
 #: Steps are clipped (``comms.PEEK_STEP_CHARS``) and capped (``PEEK_MAX_STEPS``).
-#: The bound makes a pathological window a refusal, rather than letting the
-#: larger link record ceiling fail in ``wire.LinkCrypto.seal`` and close the link.
+#:
+#: THE REAL LIMITS IT STAYS UNDER: the link's record plaintext ceiling
+#: (``wire.MAX_RECORD_BYTES``, 8 MiB — exceeding it fails ``LinkCrypto.seal``
+#: and closes the link) and the relay's loopback control-socket line bound
+#: that carries the answer on to the CLI (``dial.MAX_SESSION_FRAME_BYTES``,
+#: 8 MiB). 2 MiB is a 4x margin under both: it absorbs the relay's own
+#: envelope fields around the detail and any re-encoding on the way home, and a
+#: test pins the ordering so the budget cannot be raised past them silently.
+#:
+#: A window over it is NOT refused while a smaller window fits: ``serve``
+#: re-reads fewer steps (spent from the window's anchor end — newest-first
+#: for a tail) and says "Steps shown: K of N requested". With today's per-step
+#: clip the cap is unreachable for real rows (50 steps of ~1.2 k chars), so
+#: that path is defence in depth; only an envelope that alone exceeds the
+#: budget is still refused.
 SESSION_PEEK_REPLY_BUDGET_BYTES = 2 * 1024 * 1024
 
 #: The refusal codes from THIS device's relay that mean "this relay predates the
@@ -239,29 +252,37 @@ def serve(root: Path, frame: dict[str, Any], *, own_label: str) -> dict[str, Any
         raise MeshRefusal("invalid_request", request)
     record = _owner_record(session_id)
     live_state = _owner_live_state(record) if request.digest else ""
-    try:
-        answer = peek.serve_peek(
-            directory,
-            request,
-            request.given,
-            live_state=live_state,
-            regex_budget_s=_regex_budget_s(),
-        )
-    except peek.PeerRegexTimeout as exc:
-        raise MeshRefusal(
-            "regex_timeout",
-            f"the `regex` query ran out of time on {own_label} (its {exc.budget_s:.1f} s "
-            "budget there) before the search finished; simplify it, or search "
-            "literally without `regex`.",
-        ) from None
-    except FileNotFoundError:
-        raise MeshRefusal(
-            "no_transcript",
-            f"session {session_id!r} on {own_label} has no transcript to peek at — it "
-            "may not have written a first turn yet.",
-        ) from None
-    if "refusal" in answer:
-        raise MeshRefusal("invalid_request", str(answer["refusal"]))
+
+    def read(need_cap: int | None = None) -> dict[str, Any]:
+        # ONE read path for the first window and any smaller re-read, so a
+        # re-read refuses (regex budget, vanished transcript) in the same words.
+        try:
+            answer = peek.serve_peek(
+                directory,
+                request,
+                request.given,
+                live_state=live_state,
+                regex_budget_s=_regex_budget_s(),
+                need_cap=need_cap,
+            )
+        except peek.PeerRegexTimeout as exc:
+            raise MeshRefusal(
+                "regex_timeout",
+                f"the `regex` query ran out of time on {own_label} (its {exc.budget_s:.1f} s "
+                "budget there) before the search finished; simplify it, or search "
+                "literally without `regex`.",
+            ) from None
+        except FileNotFoundError:
+            raise MeshRefusal(
+                "no_transcript",
+                f"session {session_id!r} on {own_label} has no transcript to peek at — it "
+                "may not have written a first turn yet.",
+            ) from None
+        if "refusal" in answer:
+            raise MeshRefusal("invalid_request", str(answer["refusal"]))
+        return answer
+
+    answer = read()
     from local_operator.resume import session_name
 
     answer["session_id"] = session_id
@@ -286,8 +307,17 @@ def serve(root: Path, frame: dict[str, Any], *, own_label: str) -> dict[str, Any
     # Like LinkCrypto's separate record ceiling, this is on uncompressed JSON,
     # not the compressed/encrypted record: a peer's codec must not change which
     # windows fit. The shared envelope keeps measurement and send in lockstep.
-    ack_bytes = len(wire.encode_peer_payload(wire.peer_ack(frame.get("req"), answer)))
+    ack_bytes = _ack_bytes(frame, answer)
     if ack_bytes > SESSION_PEEK_REPLY_BUDGET_BYTES:
+        fitted = _fit_window(
+            frame,
+            answer,
+            ack_bytes,
+            requested=peek.peek_need(request),
+            reread=read,
+        )
+        if fitted is not None:
+            return fitted
         raise MeshRefusal(
             "reply_too_large",
             f"This uncompressed peek ACK is {ack_bytes:,} bytes; the peek ACK limit is "
@@ -295,6 +325,98 @@ def serve(root: Path, frame: dict[str, Any], *, own_label: str) -> dict[str, Any
             "`digest` (compact fold), or fewer `steps` for this window.",
         )
     return answer
+
+
+def _ack_bytes(frame: dict[str, Any], answer: dict[str, Any]) -> int:
+    """The uncompressed size of the ACK the relay will send for ``answer``."""
+    return len(wire.encode_peer_payload(wire.peer_ack(frame.get("req"), answer)))
+
+
+def _fit_window(
+    frame: dict[str, Any],
+    answer: dict[str, Any],
+    ack_bytes: int,
+    *,
+    requested: int,
+    reread: Any,
+) -> dict[str, Any] | None:
+    """Re-read a window that overran the reply budget as the most steps that fit.
+
+    WHY (operator, 2026-12-07): a coordinator asking for N steps must get the
+    window, not a refusal, because some rows are large. Fewer steps with an
+    honest "Steps shown: K of N requested" footer is an answer; a refusal
+    blinds it. ``None`` only when not even one step fits (or the read is not a
+    window, e.g. a digest) — the caller then refuses as before.
+
+    THE BUDGET IS SPENT FROM THE WINDOW'S ANCHOR END: newest-first for a tail
+    or a ``before_id`` page (the end the caller is reading from), oldest-first
+    for ``head``. A centred window (``around_id``/search) re-centres on its
+    anchor when re-read, so its estimate charges the LARGEST steps first —
+    conservative for any subset the re-read picks. The estimate is only a
+    starting point: every candidate is re-read by the SAME reader (so cursors
+    name the shown rows) and measured as the full ACK before it is returned.
+
+    Clipping is not done here: the readers already clip each step
+    (``comms._clip``) from rows the journal stored after write-time credential
+    masking, so a smaller window can only show less of already-masked text.
+    """
+    from local_operator.i18n.keys import session_remote_peek as _srp
+    from local_operator.i18n.messages import render_resolved
+
+    window = answer.get("window")
+    steps = window.get("steps") if isinstance(window, dict) else None
+    if not isinstance(steps, list) or len(steps) < 2:
+        return None
+    budget = SESSION_PEEK_REPLY_BUDGET_BYTES
+    # "K of N requested" counts rows that EXIST to be shown (review round 1,
+    # I2): ``steps=50`` of a 12-step session that had to trim cut at most 12
+    # rows, and saying 50 would overstate what the budget withheld. The first
+    # read returned every row the request could reach, so it is the ceiling.
+    requested = min(requested, len(steps))
+    # +1 per step for the separating comma in the encoded list.
+    sizes = [len(wire.encode_peer_payload(step)) + 1 for step in steps]
+    limit = f"{budget:,}"
+
+    def trimmed_note(shown: int) -> str:
+        return render_resolved(
+            _srp.window_trimmed(shown=str(shown), requested=str(requested), limit=limit)
+        )
+
+    envelope = ack_bytes - sum(sizes) + len(trimmed_note(requested).encode("utf-8")) + 2
+    mode = str(answer.get("mode") or "")
+    if mode in ("tail", "before"):
+        order = list(reversed(sizes))
+    elif mode == "head":
+        order = sizes
+    else:
+        order = sorted(sizes, reverse=True)
+    spent, fit = envelope, 0
+    for size in order:
+        if spent + size > budget:
+            break
+        spent += size
+        fit += 1
+    # The estimate charges whole encoded steps against a conservative
+    # envelope, so it can say 0 when one step would still fit (review round 1,
+    # F4): always measure at least one real re-read before refusing.
+    fit = max(1, min(fit, len(steps) - 1))
+    while fit >= 1:
+        again = reread(fit)
+        shrunk = again.get("window")
+        if not isinstance(shrunk, dict):
+            return None
+        # The decoration is the first read's: same session, same caller request.
+        for key in ("session_id", "request", "name"):
+            again[key] = answer.get(key)
+        shown = len(shrunk.get("steps") or [])
+        shrunk["note"] = "; ".join(
+            filter(None, (str(shrunk.get("note") or ""), trimmed_note(shown)))
+        )
+        if _ack_bytes(frame, again) <= budget:
+            return again
+        # Rows can change between reads (a live tail grows); always shrink.
+        fit = min(fit, shown) - 1
+    return None
 
 
 def make_handler(server: "RelayServer") -> Any:
