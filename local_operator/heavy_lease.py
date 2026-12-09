@@ -1443,7 +1443,8 @@ class Lease:
 
         ``extra`` adds fields to the ``release`` row (``heavy run``'s scope
         evidence: unit, result, memory peak or sampled maximum with its
-        ``peak_source``, linger, containment, whether teardown was proven —
+        ``peak_source`` (``none`` when no figure exists, so the dropped-None
+        row still says so), linger, containment, whether teardown was proven —
         see :mod:`local_operator.heavy_scope`). They are
         appended as new top-level keys so existing readers, which look up the
         fields they know and render the rest generically

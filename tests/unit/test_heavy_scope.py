@@ -110,11 +110,17 @@ def _events(event: str) -> list[dict[str, Any]]:
     return [row for row in rows if row.get("event") == event]
 
 
-#: Every ``peak_source`` a real scope may record (heavy_scope.PEAK_*), plus
-#: None for "no source". Which one a host produces depends on its systemd and
-#: kernel: this host's systemd 252 never yields ``systemd``, hosted CI's
-#: (>= 255) can, so a real-scope cell must accept all of them.
-_PEAK_SOURCES = (heavy_scope.PEAK_KERNEL, heavy_scope.PEAK_SYSTEMD, heavy_scope.PEAK_SAMPLED, None)
+#: Every ``peak_source`` a real scope may record (heavy_scope.PEAK_*), with
+#: ``none`` for "no figure". Which one a host produces depends on its systemd
+#: and kernel: this host's systemd 252 never yields ``systemd``, hosted CI's
+#: (>= 255) can, so a real-scope cell must accept all of them. None is NOT a
+#: source: an absent peak is recorded explicitly, never as a missing key.
+_PEAK_SOURCES = (
+    heavy_scope.PEAK_KERNEL,
+    heavy_scope.PEAK_SYSTEMD,
+    heavy_scope.PEAK_SAMPLED,
+    heavy_scope.PEAK_NONE,
+)
 
 
 def _assert_peak_evidence(
@@ -129,18 +135,20 @@ def _assert_peak_evidence(
     ``kernel``/``systemd`` are true peaks: ``memory_peak_bytes`` is set and
     above ``peak_floor``. ``sampled`` is a polled lower bound: it sits only
     under ``memory_sampled_max_bytes`` and is held to no floor (hosted CI once
-    recorded 3.2 MiB for a 64 MiB OOM). No source means neither figure.
+    recorded 3.2 MiB for a 64 MiB OOM). ``none`` means neither figure.
     ``ceiling`` bounds whichever figure exists.
 
     ``nulls_dropped``: an audit-log row omits None fields, so "unset" is an
     absent key there; ``Outcome.audit`` always carries every key, so "unset"
-    is a present None. Each shape is held to its own form. Returns the source.
+    is a present None. Each shape is held to its own form, but ``peak_source``
+    is PRESENT and enumerated in both: a missing key fails. Returns the source.
     """
 
     def unset(key: str) -> bool:
         return key not in row if nulls_dropped else key in row and row[key] is None
 
-    source = row.get("peak_source") if nulls_dropped else row["peak_source"]
+    assert "peak_source" in row, row
+    source = row["peak_source"]
     assert source in _PEAK_SOURCES, row
     if source in (heavy_scope.PEAK_KERNEL, heavy_scope.PEAK_SYSTEMD):
         figure = row.get("memory_peak_bytes")
@@ -152,7 +160,6 @@ def _assert_peak_evidence(
         assert unset("memory_peak_bytes"), row
     else:
         figure = None
-        assert unset("peak_source"), row
         assert unset("memory_peak_bytes") and unset("memory_sampled_max_bytes"), row
     if figure is not None and ceiling is not None:
         assert figure <= ceiling, row
@@ -169,12 +176,12 @@ _MIB = 1024 * 1024
         ("kernel", 60 * _MIB, None),
         ("systemd", 60 * _MIB, None),
         ("sampled", None, 3 * _MIB),
-        (None, None, None),
+        ("none", None, None),
     ],
-    ids=["kernel", "systemd", "sampled", "absent"],
+    ids=["kernel", "systemd", "sampled", "none"],
 )
 def test_peak_evidence_helper_accepts_each_documented_source(
-    source: str | None, peak: int | None, sampled: int | None, nulls_dropped: bool
+    source: str, peak: int | None, sampled: int | None, nulls_dropped: bool
 ) -> None:
     # Fake rows, so the systemd branch (systemd >= 255, hosted CI only) is
     # exercised on every host. The sampled row is far below the floor: a
@@ -198,8 +205,13 @@ def test_peak_evidence_helper_accepts_each_documented_source(
         {"peak_source": "systemd", "memory_peak_bytes": 60 * _MIB, "memory_sampled_max_bytes": 1},
         {"peak_source": "sampled", "memory_peak_bytes": 60 * _MIB},
         {"peak_source": "sampled", "memory_sampled_max_bytes": 0},
-        # No source means no figure; an undocumented source is refused.
+        # peak_source is always present: a missing key fails, figure or not
+        # (the second is the pre-`none` shape of an absent peak).
         {"memory_peak_bytes": 60 * _MIB},
+        {},
+        # `none` means no figure; an undocumented source is refused.
+        {"peak_source": "none", "memory_peak_bytes": 60 * _MIB},
+        {"peak_source": "none", "memory_sampled_max_bytes": 1},
         {"peak_source": "estimated", "memory_peak_bytes": 60 * _MIB},
         # An audit-log row drops None fields: a stored null is a shape error.
         {
@@ -220,8 +232,14 @@ def test_peak_evidence_helper_requires_every_key_on_an_outcome_audit() -> None:
         _assert_peak_evidence(
             {"peak_source": "systemd", "memory_peak_bytes": 1}, nulls_dropped=False
         )
-    with pytest.raises(KeyError):
+    with pytest.raises(AssertionError):
         _assert_peak_evidence({"memory_peak_bytes": None}, nulls_dropped=False)
+    # An absent peak is `none`, never a None source (the shape before `none`).
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(
+            {"peak_source": None, "memory_peak_bytes": None, "memory_sampled_max_bytes": None},
+            nulls_dropped=False,
+        )
 
 
 def _run(argv: list[str], **kw: Any) -> tuple[heavy_scope.Outcome, float, str]:
@@ -633,14 +651,62 @@ def test_a_populated_cgroup_only_ever_yields_a_sampled_maximum(
     assert outcome.audit["oom_kills"] is None
 
 
+def _status(env: dict[str, str]) -> str:
+    """A real ``lop services heavy status`` on the isolated config: its stdout+stderr."""
+    proc = subprocess.run(
+        heavy_outer_scope.lop_argv("services", "heavy", "status"),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("epoll", [True, False], ids=["epoll", "no-epoll"])
 def test_a_cgroup_without_memory_peak_records_no_peak_at_all(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, epoll: bool
 ) -> None:
+    if not epoll:
+        # The seam test_counter_descriptors_… uses: no watch, sampling only.
+        def no_epoll() -> Any:
+            raise OSError(24, "Too many open files")
+
+        monkeypatch.setattr(heavy_scope.select, "epoll", no_epoll)
     files = {"cgroup.events": "populated 0\n"}  # kernel < 5.19: no memory.peak
     outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
-    assert outcome.audit["peak_source"] is None
+    # Absent is stated, not implied: `none`, never None (which the audit log
+    # would drop) and never a zero figure.
+    assert outcome.audit["peak_source"] == heavy_scope.PEAK_NONE == "none"
     assert outcome.audit["memory_peak_bytes"] is None
     assert outcome.audit["memory_sampled_max_bytes"] is None
+    # Through the real lease's release row and a real `heavy status`.
+    lease = heavy_lease.try_acquire(heavy_lease.lease_dir(), 1, command="pytest")
+    assert lease is not None
+    lease.release(exit_code=outcome.returncode, extra=outcome.audit)
+    (row,) = _events("release")
+    assert _assert_peak_evidence(row, nulls_dropped=True) == "none"
+    assert "memory_peak_bytes" not in row and "memory_sampled_max_bytes" not in row
+    assert "peak_source=none" in heavy_audit.describe(row)
+    assert "peak_source=none" in _status(env)
+
+
+def test_a_real_heavy_run_with_no_peak_figure_says_peak_source_none(env: dict[str, str]) -> None:
+    # The process-group fallback has no cgroup, so no figure of any kind: the
+    # release row and `heavy status` must still name the source, as `none`.
+    proc = _lop({**env, heavy_scope.SCOPE_ENV: "off"}, "--", "true")
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0, err
+    (row,) = _events("release")
+    assert row["contained"] == "uncontained" and row["uncontained_reason"] == "off-by-env"
+    assert _assert_peak_evidence(row, nulls_dropped=True) == "none"
+    (line,) = [ln for ln in _status(env).splitlines() if " release " in f" {ln} "]
+    assert "peak_source=none" in line, line
+    assert "memory_peak_bytes" not in line and "memory_sampled_max_bytes" not in line
 
 
 @pytest.mark.parametrize(

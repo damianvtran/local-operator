@@ -179,10 +179,15 @@ SAMPLE_EVERY_S = POLL_S
 #: property (systemd >= 255), read while the failed unit is still loaded,
 #: before ``reset-failed``. ``sampled``: neither was available, so only the
 #: highest polled value exists; it is recorded as ``memory_sampled_max_bytes``
-#: and never as ``memory_peak_bytes``.
+#: and never as ``memory_peak_bytes``. ``none``: no figure at all (the
+#: process-group fallback, or a kernel < 5.19 with no ``memory.peak``); neither
+#: figure is set. It is an explicit value, never a missing key or a zero: the
+#: audit log drops None fields, so a None source would vanish from the row and
+#: ``heavy status``, and an absent peak must read as absent, not as unrecorded.
 PEAK_KERNEL = "kernel"
 PEAK_SYSTEMD = "systemd"
 PEAK_SAMPLED = "sampled"
+PEAK_NONE = "none"
 
 #: systemd's "no value" for a uint64 property (``[not set]`` is the text form).
 _UINT64_UNSET = 2**64 - 1
@@ -653,12 +658,12 @@ class _ScopeTracker:
         if peak is not None:
             self.sampled_max = max(self.sampled_max or 0, peak)
 
-    def memory_peak(self) -> tuple[int | None, str | None]:
+    def memory_peak(self) -> tuple[int | None, str]:
         """``(bytes, peak_source)``; the source says whether it is a peak at all.
 
         Only ``kernel`` and ``systemd`` values are peaks. ``sampled`` is the
         highest value polled while the run was live, a lower bound (see
-        :data:`SAMPLE_EVERY_S`).
+        :data:`SAMPLE_EVERY_S`). ``none`` (bytes None): nothing was readable.
         """
         if self.final_peak is not None:
             return self.final_peak, PEAK_KERNEL
@@ -666,7 +671,7 @@ class _ScopeTracker:
             return self.unit_peak, PEAK_SYSTEMD
         if self.sampled_max is not None:
             return self.sampled_max, PEAK_SAMPLED
-        return None, None
+        return None, PEAK_NONE
 
     def signal(self, signum: int) -> None:
         # Every process in the scope, not only the leader's group: a setsid'd
@@ -771,8 +776,9 @@ class _GroupTracker:
         """Nothing to wake on: the hold loop sleeps instead."""
         return False
 
-    def memory_peak(self) -> tuple[int | None, str | None]:
-        return None, None
+    def memory_peak(self) -> tuple[int | None, str]:
+        """No cgroup, so no figure of any kind: ``(None, "none")``."""
+        return None, PEAK_NONE
 
     def signal(self, signum: int) -> None:
         if not hasattr(os, "killpg"):
@@ -1265,8 +1271,10 @@ def _hold(
         "leader_exit": leader_code if overridden else None,
         "contained": tracker.contained,
         # A polled maximum is a lower bound, so it never sits under the
-        # peak's name: exactly one of these two is set, and peak_source says
-        # where the figure came from (see SAMPLE_EVERY_S).
+        # peak's name: at most one of these two is set, and peak_source says
+        # where the figure came from (see SAMPLE_EVERY_S). peak_source is
+        # always a string, ``none`` when neither is set, so the audit row
+        # (which drops None fields) still states that the peak is absent.
         "memory_peak_bytes": None if sampled else peak,
         "memory_sampled_max_bytes": peak if sampled else None,
         "peak_source": peak_source,
