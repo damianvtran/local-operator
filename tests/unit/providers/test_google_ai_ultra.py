@@ -32,6 +32,7 @@ from local_operator.model.configure import build_model_spec
 from local_operator.model.defaults import default_model_for
 from local_operator.model.discovery import available_models
 from local_operator.model.google_ai_ultra import DEFAULT_MODEL, MODELS
+from local_operator.model.naming import ModelLabel, model_label
 from local_operator.network.credentials.types import is_device_bound_provider
 from local_operator.providers import failover
 from local_operator.providers.auth_store import AuthStore
@@ -835,6 +836,18 @@ async def test_fixed_catalogue_including_effort_and_no_credential_reads(store):
         assert not spec.supports_images and not spec.supports_audio_input
         assert spec.reasoning_efforts == MODELS[row.id].thinking_levels
         assert spec.reasoning_effort == MODELS[row.id].default_thinking
+
+
+def test_display_labels_stay_distinct_from_ai_studio_and_vertex() -> None:
+    ultra = model_label(PROVIDER, "gemini-4-neon")
+    studio = model_label("google", "gemini-4-neon")
+    vertex = model_label("google-vertex", "gemini-4-neon")
+
+    assert ultra == ModelLabel(full="Ultra 4 Neon", compact="Ultra 4 Neon")
+    assert studio == ModelLabel(full="Gemini 4 Neon", compact="Gemini 4 Neon")
+    assert vertex == ModelLabel(full="Vertex Gemini 4 Neon", compact="gemini-4-neon")
+    assert len({ultra.full, studio.full, vertex.full}) == 3
+    assert len({ultra.compact, studio.compact, vertex.compact}) == 3
 
 
 @pytest.mark.asyncio
