@@ -489,6 +489,10 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
         session, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
     )
     handle.follow_config(watcher)
+    secret_closed: list[bool] = []
+    handle._secret_registration = SimpleNamespace(  # type: ignore[assignment]
+        close=lambda: secret_closed.append(True)
+    )
     handle_ref = weakref.ref(handle)
 
     assert len(effective._listeners) == len(before_access) + 1
@@ -498,9 +502,27 @@ async def test_disposing_session_directly_unsubscribes_handle_listeners(
 
     assert effective._listeners == before_access
     assert len(watcher._listeners) == 0
+    assert secret_closed == [True]
+    assert handle._secret_registration is None
 
     # Dropping local references must now allow the handle to be collected.
     del handle
     del session
     gc.collect()
     assert handle_ref() is None
+
+
+@pytest.mark.asyncio
+async def test_failing_config_watch_unsubscribe_does_not_abort_handle_dispose(
+    tmp_path: Path, mesh: Any
+) -> None:
+    """``_close_config_watch`` swallows unsubscribe errors so ``handle.dispose`` finishes."""
+    session, handle = await _host(tmp_path)
+
+    def _boom() -> None:
+        raise RuntimeError("broken watcher")
+
+    handle._unsubscribe_config_watch = _boom
+    await handle.dispose()
+    assert handle._unsubscribe_config_watch is None
+    assert session.prompt_release.is_set()

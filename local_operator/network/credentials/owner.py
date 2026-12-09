@@ -415,6 +415,7 @@ class MeshCredentialBroker:
         self._server = server
         self._auth_store = auth_store
         self._owns_auth_store = False
+        self._auth_store_closed = False
         self._auth_store_lock = threading.Lock()
         self._client = client
         #: The github adapter's minter seam (a test injects a fake transport here)
@@ -3538,6 +3539,8 @@ class MeshCredentialBroker:
         if self._auth_store is None:
             with self._auth_store_lock:
                 if self._auth_store is None:
+                    if self._auth_store_closed:
+                        raise _BrokerLoopClosed("the credential broker is closed")
                     from local_operator.providers.auth_store import AuthStore
 
                     store = AuthStore(config_dir=self.root)
@@ -3838,18 +3841,20 @@ class MeshCredentialBroker:
         # Only close a self-created AuthStore once the broker's event-loop
         # thread has actually stopped: closing SQLite under a wedged survivor
         # thread would turn its hang into a ProgrammingError mid-statement, and
-        # caller-injected stores belong to the caller. Leaving the closed store
-        # in ``self._auth_store`` prevents a late call from opening a fresh fd.
-        if self._loop.is_stopped():
-            with self._auth_store_lock:
-                store = self._auth_store if self._owns_auth_store else None
-                if store is not None:
-                    self._owns_auth_store = False
+        # caller-injected stores belong to the caller. Latching
+        # ``_auth_store_closed`` prevents an uninitialised closed broker from
+        # opening a fresh leaking AuthStore on a late request.
+        loop_stopped = self._loop.is_stopped()
+        with self._auth_store_lock:
+            self._auth_store_closed = True
+            store = self._auth_store if (self._owns_auth_store and loop_stopped) else None
             if store is not None:
-                try:
-                    store.close()
-                except Exception:  # noqa: BLE001 — teardown must not raise on a broken store
-                    logger.debug("mesh broker: auth store close failed", exc_info=True)
+                self._owns_auth_store = False
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001 — teardown must not raise on a broken store
+                logger.debug("mesh broker: auth store close failed", exc_info=True)
 
 
 #: The private attribute a relay server carries its one broker under.

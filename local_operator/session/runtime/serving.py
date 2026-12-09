@@ -1901,6 +1901,7 @@ class ServingSessionHandle(SessionHandle):
         add_dispose_hook = getattr(self._session, "add_dispose_hook", None)
         if callable(add_dispose_hook):
             add_dispose_hook(self.close_access_listener)
+            add_dispose_hook(self.close_secret_registration)
             add_dispose_hook(self._supplements.cancel)
         # Last, so a handle that could not be fully built never leaves a live
         # registration behind (see :meth:`_register_secret_session`). The call
@@ -2421,7 +2422,10 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe = self._unsubscribe_config_watch
         self._unsubscribe_config_watch = None
         if unsubscribe is not None:
-            unsubscribe()
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001 — teardown must not fail on an unsubscribe
+                logger.debug("config watcher unsubscribe failed", exc_info=True)
 
     def _on_config_change(self, change: Any) -> None:
         """Move the gate to the mode on disk; the next DECISION sees it.

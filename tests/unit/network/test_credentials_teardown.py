@@ -493,3 +493,43 @@ def test_broker_close_closes_owned_auth_store_and_preserves_injected_store(
         wedged_broker.close(timeout=5.0)
     assert wedged_broker._loop.is_stopped()
     assert wedged_store.closed
+
+    # 4. Closing an uninitialised broker refuses late store construction.
+    from local_operator.network.credentials import placement as placement_mod
+
+    uninit_root = tmp_path / "uninit"
+    uninit_root.mkdir()
+    uninit_owner = "d_" + "4" * 32
+    uninit_borrower = "d_" + "5" * 32
+    with placement_mod.mutate("net-uninit", self_device=uninit_owner, root=uninit_root) as doc:
+        doc.declare(
+            "openai",
+            owner_device=uninit_owner,
+            owner_device_name="uninit-owner",
+            provider="openai",
+            identity_label="owner@example.test",
+            by=uninit_owner,
+        )
+        doc.grant("openai", uninit_borrower, by=uninit_owner, scope="device")
+    uninit_broker = owner_mod.MeshCredentialBroker(
+        root=uninit_root,
+        self_device=uninit_owner,
+        network_id="net-uninit",
+    )
+    uninit_broker.close()
+    assert uninit_broker._auth_store is None
+    with pytest.raises(owner_mod._BrokerLoopClosed):
+        uninit_broker._auth_store_instance()
+    assert uninit_broker._auth_store is None
+    # A late grant carrying exclude_credential_ids must still refuse cleanly as
+    # unavailable without opening a fresh AuthStore.
+    response = uninit_broker.grant(
+        SimpleNamespace(device_id=uninit_borrower, network_id="net-uninit", epoch=1),
+        {
+            "key": "openai",
+            "for_session": "sess-1",
+            "exclude_credential_ids": [1],
+        },
+    )
+    assert response["code"] == "unavailable"
+    assert uninit_broker._auth_store is None
