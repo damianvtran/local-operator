@@ -23,6 +23,7 @@ import sys
 import sysconfig
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -761,12 +762,99 @@ def test_an_inherited_positive_budget_is_never_raised(
         None, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"}
     )
     assert (budget.ceiling_mb, budget.flag) == (3000, None)
-    # An explicit value above the inherited one is passed through untouched,
-    # for run_bounded to refuse (its rule, test_run_bounded pins it).
+    # An explicit value at or under the inherited one is passed through.
     budget = affected_tests.resolve_memory_budget(
-        9000, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"}
+        2000, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"}
     )
-    assert budget.flag == 9000
+    assert budget.flag == 2000
+    # Above it, run_bounded refuses: so does the plan (review round 1, MINOR 4).
+    with pytest.raises(ValueError, match="cannot disable or widen inherited 3000 MiB"):
+        affected_tests.resolve_memory_budget(9000, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"})
+
+
+def _run_bounded_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """This tree's run_bounded, loaded without running it (it bootstraps
+    `local_operator` from its own tree; the path change is undone at teardown)."""
+    import importlib.util
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    spec = importlib.util.spec_from_file_location(
+        "bounded_for_parity", REPO_ROOT / "scripts" / "run_bounded.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_budget_refusals_match_run_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`memory_budget_refusal` mirrors run_bounded's `_memory_budget` refusals
+    (it cannot import them: this script is stdlib-only). Pins parity over a
+    grid, so a rule changed on one side alone fails here."""
+    bounded = _run_bounded_module(monkeypatch)
+    assert bounded.memory_guard.RESOLVED_MEMORY_MB_ENV == affected_tests.RESOLVED_MEMORY_MB_ENV
+    # The auto branch probes the host; any enabled budget stands in for it.
+    monkeypatch.setattr(
+        bounded.memory_guard,
+        "compute_budget",
+        lambda override_mb=None, **_: SimpleNamespace(ceiling_mb=override_mb, source="auto"),
+    )
+    raws = [None, "", "0", "3000", "abc", "-5", " 100", "1.5", "\u00b2"]
+    explicits = [None, 0, 1, 2999, 3000, 3001, 9000, -1]
+    checked = 0
+    for raw in raws:
+        for explicit in explicits:
+            if raw is None:
+                monkeypatch.delenv(affected_tests.RESOLVED_MEMORY_MB_ENV, raising=False)
+            else:
+                monkeypatch.setenv(affected_tests.RESOLVED_MEMORY_MB_ENV, raw)
+            try:
+                bounded._memory_budget(explicit)
+                theirs = False
+            except ValueError:
+                theirs = True
+            ours = affected_tests.memory_budget_refusal(explicit, raw) is not None
+            assert ours == theirs, (raw, explicit, ours, theirs)
+            checked += 1
+    assert checked == len(raws) * len(explicits)
+
+
+@pytest.mark.parametrize(
+    ("inherited", "extra"),
+    [
+        ("3000", ("--memory-mb", "9000")),  # widens a positive inherited budget
+        ("3000", ("--memory-mb", "0")),  # disables it
+        ("lots", ()),  # unparsable inherited value
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_refused_budget_exits_before_the_record_is_touched(
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    inherited: str,
+    extra: tuple[str, ...],
+    dry_run: bool,
+) -> None:
+    path = _seed_record(tree, "c" * 40, KILLED)
+    before = path.read_bytes()
+    flags = (*extra, *(("--dry-run",) if dry_run else ()))
+    launched, out, err = _main_run(tree, monkeypatch, capsys, *flags, rc=2, inherited=inherited)
+    assert launched == []
+    assert path.read_bytes() == before  # a fresh run would have truncated it
+    assert "affected_tests: refusing: " in err
+    # No plan for a budget that cannot run: no width, record line or command.
+    assert "workers:" not in err and "record:" not in err and "dry run" not in err
+    assert out == ""
+
+
+def test_a_negative_memory_mb_is_an_argument_error(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        _main_run(tree, monkeypatch, capsys, "--memory-mb", "-1")
+    assert stopped.value.code == 2
+    assert "--memory-mb: must be >= 0, got -1" in capsys.readouterr().err
 
 
 # --- the per-test record and --resume ---------------------------------------
@@ -836,9 +924,12 @@ def test_a_resumed_verdict_answers_for_the_union(
         "plugin_lines",
         [{"kind": "collected", "ids": ALL[3:]}, {"kind": "done", "nodeid": ALL[3]}],
     )
-    _, out, _ = _main_run(tree, monkeypatch, capsys, "--resume", rc=1)
+    _, out, err = _main_run(tree, monkeypatch, capsys, "--resume", rc=1)
     # This attempt's pytest said 0; the earlier failure and the unrun t5 win.
     assert "**FAIL (rc=1)** — 1 failed, 3 passed" in out
+    # The earlier failure is deselected, so no pytest output names it: we do.
+    named = f"failed in earlier attempts (not re-run): `{ALL[2]}`"
+    assert f"- {named}\n" in out and f"record {named}\n" in err
     assert "- completed: 4 of 5 collected (3 from earlier attempts + 1 this attempt)" in out
     assert "**INCOMPLETE**: 1 not run; resume with --resume" in out
 
@@ -851,6 +942,66 @@ def test_a_complete_record_launches_nothing(
     launched, out, err = _main_run(tree, monkeypatch, capsys, "--resume")
     assert launched == []
     assert "nothing left to run" in err and "**PASS** — 5 passed" in out
+    # This attempt ran nothing: its share is 0, never the earlier totals again
+    # (review round 1, MAJOR 1: "64 from earlier + 43 this attempt", a WARNING).
+    assert "- completed: 5 of 5 collected (5 from earlier attempts + 0 this attempt)" in out
+    assert "WARNING" not in out and "WARNING" not in err
+    assert "running the remainder" not in err
+    assert "resume: 5 done of 5 collected in 1 earlier attempt(s); nothing left to run" in err
+
+
+def test_a_crash_in_an_earlier_attempt_stays_on_the_record_after_its_rerun(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crashed = [*KILLED, {"kind": "crashed", "nodeid": ALL[3]}]
+    _seed_record(tree, "c" * 40, crashed)
+    monkeypatch.setattr(
+        _FakePopen,
+        "plugin_lines",
+        [
+            {"kind": "collected", "ids": ALL[3:]},
+            *({"kind": "done", "nodeid": i, "outcome": "passed"} for i in ALL[3:]),
+        ],
+    )
+    _, out, err = _main_run(tree, monkeypatch, capsys, "--resume")
+    # The re-run's pass decides the verdict; the crash is still disclosed.
+    assert "**PASS** — 5 passed" in out
+    assert "- crashed in an earlier attempt: 1 (re-run: passed)\n" in out
+    assert "record crashed in an earlier attempt: 1 (re-run: passed)\n" in err
+    assert "worker crashes (not done" not in out
+
+    # Mixed re-run outcomes are tallied; a crash with no re-run stays "not done".
+    record = affected_tests.Record(collected=set(ALL))
+    record.recovered = {ALL[0]: "passed", ALL[1]: "failed"}
+    record.crashed = {ALL[2]}
+    lines = affected_tests.record_lines(record, None)
+    assert "- crashed in an earlier attempt: 2 (re-run: 1 failed, 1 passed)" in lines
+    assert "- worker crashes (not done, re-run on resume): 1" in lines
+
+
+def test_a_resumed_fail_names_earlier_failures_capped(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ids = _ids(*(f"t{n:02d}" for n in range(26)))
+    _seed_record(
+        tree,
+        "c" * 40,
+        [
+            {"kind": "collected", "ids": ids},
+            *({"kind": "done", "nodeid": i, "outcome": "failed"} for i in ids[:25]),
+        ],
+    )
+    monkeypatch.setattr(
+        _FakePopen,
+        "plugin_lines",
+        [{"kind": "collected", "ids": ids[25:]}, {"kind": "done", "nodeid": ids[25]}],
+    )
+    _, out, _ = _main_run(tree, monkeypatch, capsys, "--resume", rc=1)
+    line = next(x for x in out.splitlines() if x.startswith("- failed in earlier attempts"))
+    assert line.count("`") == 2 * affected_tests.FAILED_SHOWN == 40
+    assert f"`{ids[19]}`" in line and f"`{ids[20]}`" not in line
+    assert line.endswith(" +5 more")
+    assert ids[25] not in line  # this attempt's pass is not an earlier failure
 
 
 @pytest.mark.parametrize(
@@ -900,6 +1051,46 @@ def test_a_fresh_run_records_and_names_its_record(
     assert env[affected_tests.RECORD_ENV] == str(path)
     assert affected_tests.PLUGIN in env["PYTEST_PLUGINS"].split(",")
     assert env["PYTHONPATH"].split(os.pathsep)[0] == str(affected_tests.PLUGIN_DIR)
+
+
+def _make_n(*cmdline: str, env_extra: dict[str, str] | None = None) -> tuple[int, str]:
+    """`make -n test-affected` in this tree: the recipe as make expands it."""
+    # MAKEFLAGS carries a parent make's command-line variables into a sub-make
+    # as "command line" ones: a suite launched by `make ... RESUME=1` must not
+    # leak that into the case under test.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("RESUME", "MEMORY_MB", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")
+    }
+    env.update(env_extra or {})
+    done = subprocess.run(
+        ["make", "-s", "-n", "-C", str(REPO_ROOT), "test-affected", *cmdline],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return done.returncode, done.stdout + done.stderr
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="needs GNU make")
+def test_make_takes_resume_and_memory_mb_from_the_command_line_only() -> None:
+    """Review round 1, MINOR 5: an exported RESUME (any non-0 value) used to
+    turn resume on, and an exported MEMORY_MB to move the ceiling."""
+    rc, recipe = _make_n(env_extra={"RESUME": "1", "MEMORY_MB": "1200"})
+    assert rc == 0 and "--evidence" in recipe
+    assert "--resume" not in recipe and "--memory-mb" not in recipe
+
+    rc, recipe = _make_n("RESUME=1", "MEMORY_MB=1200")
+    assert rc == 0 and "--resume" in recipe and '--memory-mb "1200"' in recipe
+
+    rc, recipe = _make_n("RESUME=0")
+    assert rc == 0 and "--resume" not in recipe and "RESUME must be" not in recipe
+    # Anything but 1 or 0 is refused (the recipe's first line exits 2), never "on".
+    rc, recipe = _make_n("RESUME=yes")
+    assert "RESUME must be 1 or 0 (got 'yes')\" >&2; exit 2" in recipe
+    assert "--resume" not in recipe
 
 
 # The progress plugin on the real path: a real pytest child, SIGKILLed
@@ -1030,6 +1221,17 @@ def test_cli_a_killed_evidence_run_resumes_by_union(tmp_path: Path) -> None:
     assert "INCOMPLETE" not in second.stdout and "WARNING" not in second.stdout
     # pytest itself ran only the remainder: the done id was deselected.
     assert "3 passed, 1 deselected" in second.stderr
+
+    # Resuming the now-complete record launches nothing and counts nothing
+    # twice: "+ 0 this attempt", no union WARNING (review round 1, MAJOR 1).
+    third = run("--resume")
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert "- completed: 4 of 4 collected (4 from earlier attempts + 0 this attempt)" in (
+        third.stdout
+    )
+    assert "**PASS** — 4 passed" in third.stdout
+    assert "WARNING" not in third.stdout + third.stderr
+    assert "running the remainder" not in third.stderr and "nothing left to run" in third.stderr
     # The record lives in the git dir: the head it is keyed by stays clean.
     status = subprocess.run(
         ["git", "status", "--porcelain"], cwd=root, env=env, capture_output=True, text=True

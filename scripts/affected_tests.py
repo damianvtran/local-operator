@@ -74,7 +74,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -751,29 +751,56 @@ def detected_budget() -> tuple[int, str, bool]:
     return FALLBACK_BUDGET_MB, "fallback constant: no cgroup limit or MemAvailable", False
 
 
+def memory_budget_refusal(explicit_mb: int | None, raw: str | None) -> str | None:
+    """Why run_bounded would refuse this budget, or None when it accepts it.
+
+    A MIRROR of `scripts/run_bounded.py::_memory_budget`'s refusals, not an
+    import of it: that module loads `local_operator` (memory_guard and its
+    imports), and this script must stay stdlib-only so its interpreter refusal
+    can print from a bare `python3`. Refusing here, before the record is
+    truncated or a plan is printed, keeps `--dry-run` from sizing a width for a
+    budget the real run can never get. `test_budget_refusals_match_run_bounded`
+    pins the two rule sets together over a grid of inputs.
+
+    `raw` is the inherited $LOCAL_OPERATOR_RESOLVED_MEMORY_MB (None: unset).
+    """
+    if raw is not None and re.fullmatch(r"[0-9]+", raw) is None:
+        return f"{RESOLVED_MEMORY_MB_ENV} must be nonnegative integer MiB, got {raw!r}"
+    if explicit_mb is not None and explicit_mb < 0:
+        return "--memory-mb must be nonnegative integer MiB"
+    inherited = int(raw) if raw is not None else 0
+    if inherited > 0 and explicit_mb is not None and (explicit_mb == 0 or explicit_mb > inherited):
+        return (
+            f"--memory-mb {explicit_mb} cannot disable or widen inherited {inherited} MiB; "
+            f"choose a positive value no higher than {inherited}, or raise the granting "
+            "caller's ceiling (memory_mb on the outer bash tool call)"
+        )
+    return None
+
+
 def resolve_memory_budget(
     explicit_mb: int | None, env: Mapping[str, str] | None = None
 ) -> MemoryBudget:
     """Which ceiling the run's guard gets, without overriding anyone's choice.
 
-    1. `--memory-mb N` (any N, 0 included): passed through as given.
-       run_bounded still refuses one that widens a positive inherited budget.
+    0. A budget run_bounded would refuse (`memory_budget_refusal`) raises
+       ValueError: an unparsable inherited value, or an explicit value that
+       disables or widens a positive inherited budget.
+    1. `--memory-mb N` (any accepted N, 0 included): passed through as given.
     2. A positive inherited budget: kept, and only TIGHTENED, to the cgroup's
        default when that is lower (the scope will kill before the guard
        otherwise). MemAvailable never tightens: it is a moment's snapshot.
     3. Missing or 0 inherited: the detected default, passed as --memory-mb.
-    An unparsable inherited value is left for run_bounded to refuse.
     """
     env = os.environ if env is None else env
     raw = env.get(RESOLVED_MEMORY_MB_ENV)
+    refusal = memory_budget_refusal(explicit_mb, raw)
+    if refusal is not None:
+        raise ValueError(refusal)
     if explicit_mb is not None:
         sizing = explicit_mb if explicit_mb > 0 else detected_budget()[0]
         return MemoryBudget(explicit_mb, sizing, "explicit --memory-mb", explicit_mb)
     detected, source, from_cgroup = detected_budget()
-    if raw is not None and not raw.isdigit():
-        return MemoryBudget(
-            detected, detected, f"${RESOLVED_MEMORY_MB_ENV}={raw!r} is invalid", None
-        )
     inherited = int(raw) if raw is not None else None
     if inherited:
         if from_cgroup and detected < inherited:
@@ -1020,6 +1047,10 @@ class Record:
     collected: set[str] = field(default_factory=set)
     done: dict[str, str] = field(default_factory=dict)
     crashed: set[str] = field(default_factory=set)
+    #: Ids that crashed and were later re-run to an outcome (id -> outcome).
+    #: Kept apart from `crashed` (which is "not done"): the re-run decides the
+    #: verdict, but the evidence still owes the reader the crash.
+    recovered: dict[str, str] = field(default_factory=dict)
     internalerror: bool = False
     #: (collected, done) of the LAST attempt alone.
     last: tuple[int, int] = (0, 0)
@@ -1074,11 +1105,15 @@ def read_record(path: Path, head: str, selection: str) -> Record | None:
             record.collected.update(ids)
             last_collected += len(ids)
         elif kind == "done" and isinstance(entry.get("nodeid"), str):
-            record.done[entry["nodeid"]] = str(entry.get("outcome", "passed"))
-            record.crashed.discard(entry["nodeid"])
+            outcome = str(entry.get("outcome", "passed"))
+            record.done[entry["nodeid"]] = outcome
+            if entry["nodeid"] in record.crashed:
+                record.crashed.discard(entry["nodeid"])
+                record.recovered[entry["nodeid"]] = outcome
             last_done += 1
         elif kind == "crashed" and isinstance(entry.get("nodeid"), str):
             record.crashed.add(entry["nodeid"])
+            record.recovered.pop(entry["nodeid"], None)
         elif kind == "internalerror":
             record.internalerror = True
     if record.attempts == 0:
@@ -1124,8 +1159,25 @@ def record_env(env: dict[str, str], path: Path, done_file: Path | None) -> None:
         env[DONE_ENV] = str(done_file)
 
 
+#: How many earlier-attempt failures a resumed FAIL names before "+N more".
+FAILED_SHOWN = 20
+
+
+def _tally(outcomes: Iterable[str]) -> str:
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome] = counts.get(outcome, 0) + 1
+    if len(counts) == 1:
+        return next(iter(counts))
+    return ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+
+
 def record_lines(record: Record, earlier: Record | None) -> list[str]:
-    """The evidence's honest totals: earlier attempts + this one vs collected."""
+    """The evidence's honest totals: earlier attempts + this one vs collected.
+
+    `record.last` must be THIS attempt's own (collected, done); a resume that
+    launched nothing passes a view with (0, 0), never the earlier record's.
+    """
     total, done = len(record.collected), len(record.done)
     prior = len(earlier.done) if earlier is not None else 0
     lines = [
@@ -1149,8 +1201,26 @@ def record_lines(record: Record, earlier: Record | None) -> list[str]:
         )
     if not record.collected:
         lines.append("- **INCOMPLETE**: the record has no collection (the run ended first)")
+    if earlier is not None:
+        # Done ids are deselected on resume, so an earlier failure is never
+        # re-run here: this attempt's pytest output cannot show it. Name it.
+        failing = sorted(i for i, o in earlier.done.items() if o in _FAILING)
+        if failing:
+            shown = ", ".join(f"`{i}`" for i in failing[:FAILED_SHOWN])
+            more = len(failing) - FAILED_SHOWN
+            lines.append(
+                f"- failed in earlier attempts (not re-run): {shown}"
+                + (f" +{more} more" if more > 0 else "")
+            )
     if record.crashed:
         lines.append(f"- worker crashes (not done, re-run on resume): {len(record.crashed)}")
+    if record.recovered:
+        # The re-run's outcome is the verdict (a pass may PASS), but a crash
+        # is a fact about this head a reader may need (a flaky OOM, a leak).
+        lines.append(
+            f"- crashed in an earlier attempt: {len(record.recovered)} "
+            f"(re-run: {_tally(record.recovered.values())})"
+        )
     if record.internalerror:
         lines.append("- pytest INTERNALERROR recorded")
     return lines
@@ -1668,6 +1738,18 @@ def stop_child(proc: subprocess.Popen[str], signum: int, grace: float = CHILD_ST
         _restore_signals(ignored)
 
 
+def _nonnegative_int(text: str) -> int:
+    """argparse type for MiB: a negative ceiling has no meaning, and run_bounded
+    refuses one, so it is an argument error here rather than a planned run."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
     parser.add_argument("paths", nargs="*", help="explicit repo-relative paths (skips git)")
@@ -1716,12 +1798,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--memory-mb",
-        type=int,
+        type=_nonnegative_int,
         default=None,
         metavar="MIB",
         help=(
-            "run_bounded guard ceiling for --run/--evidence (0 = guard off), passed "
-            f"through as given; default: a positive ${RESOLVED_MEMORY_MB_ENV} (only "
+            "run_bounded guard ceiling for --run/--evidence (0 = guard off); refused, "
+            "as run_bounded refuses it, when it disables or widens a positive "
+            f"${RESOLVED_MEMORY_MB_ENV}; default: that inherited budget (only "
             f"tightened to the cgroup's), else {CGROUP_SHARE:.0%}% of the cgroup "
             f"memory.max, else {AVAILABLE_SHARE:.0%}% of MemAvailable, else "
             f"{FALLBACK_BUDGET_MB}. Also sizes the default width"
@@ -1825,7 +1908,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     print(f"interpreter: {chosen.describe()}", file=stream)
 
-    memory = resolve_memory_budget(args.memory_mb, env)
+    try:
+        memory = resolve_memory_budget(args.memory_mb, env)
+    except ValueError as exc:
+        # Before the record is touched and before any plan is printed: a
+        # budget run_bounded refuses has no width, record or command to show.
+        print(f"affected_tests: refusing: {exc}", file=sys.stderr)
+        return 2
     print(f"memory budget: {memory.describe()}", file=stream)
     # A chunk is one target, so the default resolves to `-n0` per chunk; an
     # explicit --workers / env value still applies to each chunk as given.
@@ -1857,9 +1946,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             earlier = found
+            then = "nothing left to run" if found.complete else "running the remainder"
             print(
                 f"resume: {len(found.done)} done of {len(found.collected)} collected in "
-                f"{found.attempts} earlier attempt(s); running the remainder",
+                f"{found.attempts} earlier attempt(s); {then}",
                 file=stream,
             )
     print(
@@ -1918,9 +2008,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if earlier is not None and earlier.complete:
         # Everything collected is already done: there is nothing to launch,
         # and the verdict is the record's alone.
-        print("resume: nothing left to run; verdict from the record", file=stream)
+        print("resume: nothing launched; verdict from the record", file=stream)
         command = pytest_command(selection.targets, shown_python, workers[0])
         rc = union_rc(0, earlier)
+        # This attempt ran nothing: its own view is (0, 0). Passing `earlier`
+        # as both sides would count its totals twice and trip the union check.
+        summary = record_lines(replace(earlier, last=(0, 0)), earlier)
+        for line in summary:
+            print(f"record {line[2:]}", file=stream)
         if args.evidence:
             print(
                 evidence_markdown(
@@ -1934,7 +2029,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workers=workers,
                     interpreter=chosen,
                     memory=memory,
-                    record=(path, record_lines(earlier, earlier)),
+                    record=(path, summary),
                 )
             )
         return rc

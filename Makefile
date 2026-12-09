@@ -158,7 +158,15 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # selection only; the record path is printed at start). MEMORY_MB=N sets the
 # run_bounded guard ceiling explicitly (0 = off); without it a missing or zero
 # inherited budget defaults to the cgroup's memory.max (see the script).
+#
+# Both are honoured ONLY from the make command line ($(origin) "command line"):
+# a RESUME or MEMORY_MB exported by a shell profile, CI job or wrapper must not
+# silently reuse an old record's results or move the guard ceiling. RESUME takes
+# exactly 1 (on) or 0 (off); anything else is refused, never read as "on".
+AFFECTED_RESUME = $(if $(filter command line,$(origin RESUME)),$(RESUME))
+AFFECTED_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(MEMORY_MB))
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
+	$(if $(filter-out 0 1,$(AFFECTED_RESUME)),@echo "test-affected: RESUME must be 1 or 0 (got '$(AFFECTED_RESUME)')" >&2; exit 2)
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	launcher=python3; \
 	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
@@ -167,8 +175,8 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 		fi; \
 	done; \
 	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence \
-		$(if $(filter-out 0,$(RESUME)),--resume) \
-		$(if $(MEMORY_MB),--memory-mb "$(MEMORY_MB)")
+		$(if $(filter 1,$(AFFECTED_RESUME)),--resume) \
+		$(if $(AFFECTED_MEMORY_MB),--memory-mb "$(AFFECTED_MEMORY_MB)")
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test
