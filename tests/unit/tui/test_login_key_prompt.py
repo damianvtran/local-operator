@@ -21,6 +21,8 @@ So the tests here are split by what they can each see:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -191,18 +193,26 @@ async def _boot(pilot, app: OperatorApp) -> None:
             return
 
 
-_OPEN_CONTROLLERS: list[Any] = []
+_ACTIVE_CLEANUP_STACK: contextlib.ExitStack | None = None
+
+
+@contextlib.contextmanager
+def _track_controllers() -> Iterator[None]:
+    """Close every ``_controller()`` created within this block, even if one close raises."""
+    global _ACTIVE_CLEANUP_STACK
+    with contextlib.ExitStack() as stack:
+        previous = _ACTIVE_CLEANUP_STACK
+        _ACTIVE_CLEANUP_STACK = stack
+        try:
+            yield
+        finally:
+            _ACTIVE_CLEANUP_STACK = previous
 
 
 @pytest.fixture(autouse=True)
 def _close_open_controllers() -> Any:
-    yield
-    while _OPEN_CONTROLLERS:
-        controller = _OPEN_CONTROLLERS.pop()
-        try:
-            controller.close()
-        finally:
-            controller.auth_store.close()
+    with _track_controllers():
+        yield
 
 
 def _controller(tmp_path: Path):
@@ -215,8 +225,17 @@ def _controller(tmp_path: Path):
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    controller = ProviderController(AuthStore(tmp_path / "auth.db"))
-    _OPEN_CONTROLLERS.append(controller)
+    auth_store = AuthStore(tmp_path / "auth.db")
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(auth_store.close)
+    try:
+        controller = ProviderController(auth_store)
+    except Exception:
+        if _ACTIVE_CLEANUP_STACK is None:
+            auth_store.close()
+        raise
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(controller.close)
     return controller
 
 

@@ -34,7 +34,14 @@ from tests.unit.tui.test_login_key_prompt import (
     _LoginSession,
     _notices,
     _run_login,
+    _track_controllers,
 )
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    with _track_controllers():
+        yield
 
 
 async def _awaited(value: Any) -> Any:
