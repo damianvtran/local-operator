@@ -1937,7 +1937,11 @@ async def test_unattended_team_restore_inbox(
 )
 async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path, monkeypatch, case):
     from local_operator.network import definitions
-    from local_operator.network.move_team import KEY, LOCAL_BINDING_NAME, MEMBER_TIERS_KEY
+    from local_operator.network.move_team import (
+        KEY,
+        LOCAL_BINDING_NAME,
+        MEMBER_TIERS_KEY,
+    )
     from local_operator.notification_claims import TeamNotAttached
     from local_operator.notifications.store import TITLE_MAX, NotificationStore
     from local_operator.notifications.team_restore import render_notice
@@ -2011,7 +2015,12 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
             original.id, TeamEditFields(members=[TeamMember(role="auditor", count=2, saver=True)])
         )
     elif case in {
-        "stale-row", "stale-time", "wrong-id", "missing-row", "legacy-no-at", "invalid-at"
+        "stale-row",
+        "stale-time",
+        "wrong-id",
+        "missing-row",
+        "legacy-no-at",
+        "invalid-at",
     }:
         if case == "stale-row":
             row["digest"] = old_index["teams"][original.name]["digest"]

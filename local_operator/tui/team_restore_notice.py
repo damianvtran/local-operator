@@ -10,7 +10,12 @@ from local_operator.i18n.display import TechnicalSpan
 from local_operator.i18n.keys import session_attachment as copy
 from local_operator.i18n.messages import RenderedMessage, render_record
 from local_operator.notification_claims import TEAM_NOT_ATTACHED_STORAGE_PREFIX
-from local_operator.notifications.store import EXCERPT_MAX, TITLE_MAX, excerpt, is_item_id
+from local_operator.notifications.store import (
+    EXCERPT_MAX,
+    TITLE_MAX,
+    excerpt,
+    is_item_id,
+)
 from local_operator.teams import validate_team_name
 from local_operator.tui.i18n_status import localized_display, technical_literal_spans
 from local_operator.tui.widgets.tool_card import truncate_cells
@@ -53,7 +58,7 @@ class RestoreNoticeDisplay:
             if span.start < len(head) < span.end:
                 # Neither the stored title cap nor the available column should
                 # advertise only part of a command/date. The body still has it.
-                head = head[:span.start].rstrip()
+                head = head[: span.start].rstrip()
                 break
         return head, "…"
 

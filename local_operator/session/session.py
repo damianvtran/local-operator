@@ -427,7 +427,10 @@ if TYPE_CHECKING:
         TeamIdentityRefused,
         TeamRestoreRevision,
     )
-    from local_operator.notifications.team_restore import TeamRestoreCause, TeamRestoreRefusal
+    from local_operator.notifications.team_restore import (
+        TeamRestoreCause,
+        TeamRestoreRefusal,
+    )
 
     # Type-only: the contract itself is built by the host that installs it
     # (``exec_startup`` / ``sdk._build_session``), and the session holds the

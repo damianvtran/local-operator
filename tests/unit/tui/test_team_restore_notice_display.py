@@ -79,7 +79,11 @@ def test_inbox_uses_the_exact_owned_copy_and_does_not_paint_partial_atoms() -> N
     row = _owner_row(raw)
     # List layout reserves 8 lead + 28 right cells when there are no chips.
     # Fit the single-line preview once inside the stamp and once just after it.
-    from local_operator.tui.notifications_render import LEAD_CELLS, SOURCE_CELLS, TIME_CELLS
+    from local_operator.tui.notifications_render import (
+        LEAD_CELLS,
+        SOURCE_CELLS,
+        TIME_CELLS,
+    )
 
     chrome = LEAD_CELLS + 2 + SOURCE_CELLS + TIME_CELLS
     start = cell_len(raw.partition(_STAMP)[0])
