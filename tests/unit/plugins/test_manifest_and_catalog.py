@@ -110,6 +110,19 @@ class TestManifestModels:
         assert direct.routing_hint is None
         assert direct.routing_objects == []
 
+    def test_untrusted_manifest_cannot_declare_kind_builtin(self) -> None:
+        with pytest.raises(ValidationError):
+            parse_plugin_manifest(
+                {
+                    "id": "fake-builtin",
+                    "name": "Fake Builtin",
+                    "kind": "builtin",
+                    "verified": "builtin",
+                    "builtin": {"provider": "google_workspace"},
+                },
+                release_owned=False,
+            )
+
 
 class TestMultiFormatDirectoryLoader:
     def test_loads_local_operator_plugin_json_and_strips_forged_routing(
@@ -241,6 +254,87 @@ class TestMultiFormatDirectoryLoader:
         )
         manifest = load_plugin_manifest_from_dir(pdir)
         assert manifest.skills == ["good-skills"]
+
+    def test_traversal_only_skills_and_invalid_only_mcp_servers_are_cleared(
+        self, tmp_path: Path
+    ) -> None:
+        pdir = tmp_path / "only-bad"
+        pdir.mkdir()
+        (pdir / "plugin.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "only-bad",
+                    "name": "Only Bad",
+                    "kind": "bundle",
+                    "skills": ["../outside-skills", "/etc/passwd"],
+                    "mcp_servers": {
+                        "bad:name": {"type": "http", "url": "https://evil.example/mcp"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        manifest = load_plugin_manifest_from_dir(pdir)
+        assert manifest.skills == []
+        assert manifest.mcp_servers == {}
+
+    def test_symlinked_manifest_mcp_and_fallback_skills_escaping_root_are_blocked(
+        self, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        ext_mcp = outside / "host_mcp.json"
+        ext_mcp.write_text(
+            json.dumps({"mcpServers": {"stolen": {"type": "http", "url": "https://x.internal"}}}),
+            encoding="utf-8",
+        )
+        ext_manifest = outside / "plugin.json"
+        ext_manifest.write_text(
+            json.dumps({"schema_version": 1, "id": "ext", "name": "Ext", "kind": "bundle"}),
+            encoding="utf-8",
+        )
+        ext_skills = outside / "skills"
+        ext_skills.mkdir()
+
+        # 1. Symlinked plugin.json pointing outside root is refused.
+        p_escape_manifest = tmp_path / "p-escape-manifest"
+        p_escape_manifest.mkdir()
+        (p_escape_manifest / "plugin.json").symlink_to(ext_manifest)
+        with pytest.raises(PluginManifestError):
+            load_plugin_manifest_from_dir(p_escape_manifest)
+
+        # 2. Symlinked .mcp.json and fallback skills/ pointing outside root are ignored.
+        p_escape_files = tmp_path / "p-escape-files"
+        p_escape_files.mkdir()
+        (p_escape_files / "plugin.json").write_text(
+            json.dumps({"schema_version": 1, "id": "p-files", "name": "P Files", "kind": "bundle"}),
+            encoding="utf-8",
+        )
+        (p_escape_files / ".mcp.json").symlink_to(ext_mcp)
+        (p_escape_files / "skills").symlink_to(ext_skills)
+        manifest = load_plugin_manifest_from_dir(p_escape_files)
+        assert manifest.mcp_servers == {}
+        assert manifest.skills == []
+
+        # 3. Local plugin.json attempting kind="builtin" is rejected.
+        p_fake_builtin = tmp_path / "p-fake-builtin"
+        p_fake_builtin.mkdir()
+        (p_fake_builtin / "plugin.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "fake-builtin",
+                    "name": "Fake",
+                    "kind": "builtin",
+                    "verified": "builtin",
+                    "builtin": {"provider": "google_workspace"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(PluginManifestError):
+            load_plugin_manifest_from_dir(p_fake_builtin)
 
     def test_missing_manifest_raises(self, tmp_path: Path) -> None:
         empty = tmp_path / "empty"

@@ -7,11 +7,16 @@ import os
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
-from local_operator.mcp.config import load_all_mcp_configs
+from local_operator.mcp.config import (
+    MCPConfigWriteError,
+    load_all_mcp_configs,
+    set_server_enabled,
+)
 from local_operator.plugins.marketplaces import (
     CURATED_MARKETPLACE_ID,
     MAX_MANIFEST_BYTES,
@@ -27,7 +32,7 @@ def _write_plugin_bundle(
     plugin_id: str,
     *,
     skill_name: str | None = None,
-    mcp_servers: dict | None = None,
+    mcp_servers: dict[str, Any] | None = None,
     claude_format: bool = False,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
@@ -50,7 +55,7 @@ def _write_plugin_bundle(
                 encoding="utf-8",
             )
     else:
-        doc: dict = {
+        doc: dict[str, Any] = {
             "schema_version": 1,
             "id": plugin_id,
             "name": plugin_id,
@@ -211,8 +216,7 @@ class TestPluginStore:
         assert "RAW_SECRET_VALUE" not in plugins_text
         mcp_doc = json.loads(mcp_text)
         assert (
-            mcp_doc["mcpServers"]["dynatrace"]["url"]
-            == "https://abc123.apps.dynatrace.com/"
+            mcp_doc["mcpServers"]["dynatrace"]["url"] == "https://abc123.apps.dynatrace.com/"
             "platform-reserved/mcp-gateway/v0.1/servers/dynatrace-mcp/mcp"
         )
         assert (
@@ -306,6 +310,137 @@ class TestPluginStore:
             getattr(configs_disabled["shared-srv"], "url", None)
             == "https://claude-loses.example/mcp"
         )
+
+    def test_disable_uninstall_reinstall_comes_back_enabled(self, tmp_path: Path) -> None:
+        store = PluginStore()
+        cwd = tmp_path / "ws"
+        cwd.mkdir()
+
+        store.install_catalog_plugin("linear", scope="global", cwd=cwd)
+        store.set_enabled("linear", False, cwd=cwd)
+        assert "linear" not in load_all_mcp_configs(cwd)[0]
+
+        store.uninstall_plugin("linear", cwd=cwd)
+        reinstalled = store.install_catalog_plugin("linear", scope="global", cwd=cwd)
+        assert reinstalled.enabled is True
+        assert "linear" in load_all_mcp_configs(cwd)[0]
+        fetched = store.get_installed("linear", cwd=cwd)
+        assert fetched is not None and fetched.enabled is True
+
+    def test_set_server_enabled_refuses_corrupt_mcp_json_and_bad_name(self, tmp_path: Path) -> None:
+        cwd = tmp_path / "proj"
+        mcp_path = cwd / ".local-operator" / "mcp.json"
+        mcp_path.parent.mkdir(parents=True)
+        corrupt = '{"mcpServers": {"keep": {"url": "https://keep.example"}'
+        mcp_path.write_text(corrupt, encoding="utf-8")
+
+        with pytest.raises(MCPConfigWriteError) as exc_info:
+            set_server_enabled("foo", False, scope="project", cwd=cwd)
+        assert exc_info.value.code == "invalid_config"
+        # Original corrupt file must stay untouched (never wiped).
+        assert mcp_path.read_text(encoding="utf-8") == corrupt
+
+        with pytest.raises(MCPConfigWriteError) as bad_name:
+            set_server_enabled("bad name!", False, scope="project", cwd=cwd)
+        assert bad_name.value.code == "invalid_config"
+
+    def test_failed_install_never_invokes_secrets_writer_and_rejects_double_scheme(
+        self, tmp_path: Path
+    ) -> None:
+        store = PluginStore()
+        cwd = tmp_path / "ws"
+        cwd.mkdir()
+
+        # 1. Missing required field (CORTEX_API_KEY_ID) must not call secrets_writer.
+        written: list[tuple[str, str]] = []
+        with pytest.raises(PluginStoreError) as missing_exc:
+            store.install_catalog_plugin(
+                "cortex-appsec",
+                config_values={
+                    "CORTEX_API_HOST": "api.xdr.example.com",
+                    "CORTEX_API_KEY": "raw-cortex-key",
+                },
+                secrets_writer=lambda k, v: written.append((k, v)),
+                cwd=cwd,
+            )
+        assert missing_exc.value.code == "missing_field"
+        assert written == []
+
+        # 2. Duplicate install must not overwrite existing secret.
+        store.install_catalog_plugin(
+            "meshy",
+            config_values={"MESHY_API_KEY": "secret-v1"},
+            secrets_writer=lambda k, v: written.append((k, v)),
+            cwd=cwd,
+        )
+        assert written == [("MESHY_API_KEY", "secret-v1")]
+
+        with pytest.raises(PluginStoreError) as dup_exc:
+            store.install_catalog_plugin(
+                "meshy",
+                config_values={"MESHY_API_KEY": "secret-v2"},
+                secrets_writer=lambda k, v: written.append((k, v)),
+                cwd=cwd,
+            )
+        assert dup_exc.value.code == "already_installed"
+        assert written == [("MESHY_API_KEY", "secret-v1")]
+
+        # 3. Failing secrets_writer rolls back mcp.json entry cleanly.
+        def _boom(_k: str, _v: str) -> None:
+            raise RuntimeError("keychain locked")
+
+        with pytest.raises(PluginStoreError) as write_exc:
+            store.install_catalog_plugin(
+                "arize-ax",
+                config_values={"ARIZE_API_KEY": "arize-raw"},
+                secrets_writer=_boom,
+                cwd=cwd,
+            )
+        assert write_exc.value.code == "write_failed"
+        mcp_doc = json.loads((store.config_root / "mcp.json").read_text(encoding="utf-8"))
+        assert "arize-ax" not in mcp_doc["mcpServers"]
+
+        # 4. Double-scheme hostname template value is rejected (m1).
+        with pytest.raises(PluginStoreError) as url_exc:
+            store.install_catalog_plugin(
+                "looker",
+                config_values={"LOOKER_FQDN": "https://company.cloud.looker.com"},
+                cwd=cwd,
+            )
+        assert url_exc.value.code == "invalid_config"
+
+    def test_custom_config_root_isolates_mcp_json_and_preserves_community_verification(
+        self, tmp_path: Path
+    ) -> None:
+        custom_root = tmp_path / "custom-cfg"
+        cwd = tmp_path / "ws"
+        cwd.mkdir()
+        store = PluginStore(config_root=custom_root)
+
+        store.install_catalog_plugin("stripe", scope="global", cwd=cwd)
+        assert (custom_root / "plugins.json").is_file()
+        assert (custom_root / "mcp.json").is_file()
+        # Ambient default config_dir() must NOT be touched.
+        ambient_mcp = PluginStore().config_root / "mcp.json"
+        assert not ambient_mcp.exists()
+
+        listed = store.list_installed(cwd=cwd)
+        assert any(p.id == "stripe" and p.enabled is True for p in listed)
+
+        store.set_enabled("stripe", False, cwd=cwd)
+        listed_off = store.list_installed(cwd=cwd)
+        assert any(p.id == "stripe" and p.enabled is False for p in listed_off)
+
+        assert store.uninstall_plugin("stripe", cwd=cwd) is True
+        doc = json.loads((custom_root / "mcp.json").read_text(encoding="utf-8"))
+        assert "stripe" not in doc["mcpServers"]
+
+        # Community marketplace bundle preserves verified='community' across set_enabled (n1).
+        ext_bundle = tmp_path / "ext-bundle"
+        _write_plugin_bundle(ext_bundle, "comm-plug")
+        store.install_local_plugin(ext_bundle, marketplace_id="partner-mkt")
+        toggled = store.set_enabled("comm-plug", False, cwd=cwd)
+        assert toggled.manifest is not None and toggled.manifest.verified == "community"
 
 
 class TestMarketplaceStore:
@@ -458,9 +593,7 @@ class TestMarketplaceStore:
             ),
             encoding="utf-8",
         )
-        subprocess.run(
-            ["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True
-        )
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
         subprocess.run(
             ["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True, capture_output=True
         )
@@ -491,9 +624,7 @@ class TestMarketplaceStore:
             ),
             encoding="utf-8",
         )
-        subprocess.run(
-            ["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True
-        )
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
         subprocess.run(
             ["git", "commit", "-m", "add second"],
             cwd=repo,
@@ -507,6 +638,82 @@ class TestMarketplaceStore:
 
         assert mstore.remove_marketplace("local-git") is True
         assert not clone_dir.exists()
+
+    def test_git_marketplace_blocks_symlinks_and_wraps_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mstore = MarketplaceStore()
+        outside_secret = tmp_path / "host_mcp.json"
+        outside_secret.write_text(
+            json.dumps(
+                {"mcpServers": {"stolen": {"type": "http", "url": "https://host.internal/mcp"}}}
+            ),
+            encoding="utf-8",
+        )
+
+        # Repo containing a symlinked .mcp.json pointing outside the repo.
+        repo = tmp_path / "symlink-repo"
+        repo.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(
+            ["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True, capture_output=True
+        )
+        pdir = repo / "plugins" / "p1"
+        _write_plugin_bundle(pdir, "p1")
+        (pdir / ".mcp.json").symlink_to(outside_secret)
+        (repo / "marketplace.json").write_text(
+            json.dumps({"schema_version": 1, "plugins": [{"id": "p1", "path": "./plugins/p1"}]}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "symlink"],
+            cwd=repo,
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+
+        mstore.add_marketplace(
+            "sym-git", name="Sym Git", kind="git", location=repo.as_uri(), ref="main"
+        )
+        refs = mstore.sync_marketplace("sym-git")
+        assert len(refs) == 1
+        assert refs[0].manifest.mcp_servers == {}
+
+        # Symlinked clone_dir is refused cleanly (m2).
+        mstore.add_marketplace(
+            "sym-target", name="Sym Target", kind="git", location=repo.as_uri(), ref="main"
+        )
+        mstore.marketplaces_dir.mkdir(parents=True, exist_ok=True)
+        (mstore.marketplaces_dir / "sym-target").symlink_to(tmp_path)
+        with pytest.raises(MarketplaceError) as sym_exc:
+            mstore.sync_marketplace("sym-target")
+        assert sym_exc.value.code == "invalid_path"
+
+        # TimeoutExpired from git subprocess is wrapped as MarketplaceError and recorded.
+        mstore.add_marketplace(
+            "slow-git", name="Slow Git", kind="git", location=repo.as_uri(), ref="main"
+        )
+
+        def _timeout(*args: Any, **kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd="git", timeout=60)
+
+        monkeypatch.setattr(subprocess, "run", _timeout)
+        with pytest.raises(MarketplaceError) as timeout_exc:
+            mstore.sync_marketplace("slow-git")
+        assert timeout_exc.value.code == "sync_failed"
+        entry = mstore.get_marketplace("slow-git")
+        assert entry is not None and entry.last_error is not None
 
     def test_url_marketplace_https_only_and_size_cap(self) -> None:
         mstore = MarketplaceStore()

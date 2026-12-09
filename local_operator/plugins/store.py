@@ -42,6 +42,7 @@ from local_operator.mcp.config import (
 from local_operator.paths import config_dir
 from local_operator.plugins.catalog import get_curated_plugin
 from local_operator.plugins.manifest import (
+    _SAFE_MCP_NAME_RE,
     PluginKind,
     PluginManifest,
     PluginManifestError,
@@ -147,16 +148,53 @@ def _is_within_root(candidate: Path, root: Path) -> bool:
     return resolved_candidate == resolved_root or resolved_candidate.is_relative_to(resolved_root)
 
 
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
 def _validate_remote_url(url: str) -> None:
-    parsed = urlsplit(url)
-    if parsed.scheme == "https" and parsed.hostname:
-        return
-    if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
-        return
-    raise PluginStoreError(
-        f"MCP URL must use https:// (or loopback http://): {url!r}",
-        code="invalid_config",
-    )
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise PluginStoreError(
+            f"MCP URL contains invalid whitespace: {url!r}", code="invalid_config"
+        )
+    # Reject double-scheme URLs such as ``https://https://host/mcp`` or embedded userinfo.
+    if cleaned.count("://") != 1:
+        raise PluginStoreError(
+            f"MCP URL must contain a single scheme: {url!r}", code="invalid_config"
+        )
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port  # Validates numeric port range when present.
+    except ValueError as exc:
+        raise PluginStoreError(f"invalid MCP URL {url!r}: {exc}", code="invalid_config") from exc
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise PluginStoreError(
+            f"MCP URL must not embed credentials: {url!r}", code="invalid_config"
+        )
+    host = (parsed.hostname or "").strip().lower()
+    if not host or "://" in parsed.path or "://" in parsed.netloc:
+        raise PluginStoreError(f"MCP URL has an invalid host: {url!r}", code="invalid_config")
+    if parsed.scheme == "http":
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return
+        raise PluginStoreError(
+            f"MCP URL must use https:// (or loopback http://): {url!r}",
+            code="invalid_config",
+        )
+    if parsed.scheme != "https":
+        raise PluginStoreError(
+            f"MCP URL must use https:// (or loopback http://): {url!r}",
+            code="invalid_config",
+        )
+    # Reject bare scheme tokens (e.g. host == "https") and malformed labels on non-IP hosts.
+    if host in ("http", "https"):
+        raise PluginStoreError(f"MCP URL has an invalid hostname: {url!r}", code="invalid_config")
+    if ":" not in host:
+        labels = host.split(".")
+        if any(not _HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
+            raise PluginStoreError(
+                f"MCP URL has an invalid hostname: {url!r}", code="invalid_config"
+            )
 
 
 def _secret_key_for_field(server_name: str, field_key: str) -> str:
@@ -376,14 +414,14 @@ class PluginStore:
 
         # 2. Catalog/marketplace MCP servers tracked via provenance
         effective_configs: dict[str, MCPServerConfig] = {}
-        if cwd is not None or self.config_root == config_dir().expanduser():
-            try:
-                effective_configs, _ = load_all_mcp_configs(
-                    cwd if cwd is not None else ".",
-                    boundary=boundary,
-                )
-            except Exception:  # noqa: BLE001
-                effective_configs = {}
+        try:
+            effective_configs, _ = load_all_mcp_configs(
+                cwd if cwd is not None else ".",
+                boundary=boundary,
+                config_root=self._config_root,
+            )
+        except Exception:  # noqa: BLE001
+            effective_configs = {}
 
         for server_name, prov in sorted(state.mcp_provenance.items()):
             manifest = get_curated_plugin(prov.plugin_id)
@@ -460,6 +498,11 @@ class PluginStore:
             raise PluginStoreError(f"unknown plugin {plugin_id!r}", code="not_found")
 
         if target.kind == "builtin":
+            if target.verified != "builtin":
+                raise PluginStoreError(
+                    f"untrusted manifest {target.id!r} cannot be installed as a built-in plugin",
+                    code="invalid_manifest",
+                )
             state = self.load_state()
             bstate = state.builtins.get(target.id) or BuiltinPluginState()
             bstate.enabled = True
@@ -493,8 +536,10 @@ class PluginStore:
         resolved_env = dict(spec.env)
         resolved_args = list(spec.args)
         recorded_values: dict[str, str] = {}
+        pending_secrets: list[tuple[str, str]] = []
 
-        # Resolve and validate declared config_fields.
+        # Resolve and validate ALL declared config_fields before writing any
+        # secret or mutating mcp.json so failed installs leave zero side effects.
         field_values: dict[str, str] = {}
         for field in spec.config_fields:
             raw_val = supplied.get(field.key, "")
@@ -522,7 +567,7 @@ class PluginStore:
                     ref_token = raw_val
                 elif secrets_writer is not None:
                     secret_key = _secret_key_for_field(target_server, field.key)
-                    secrets_writer(secret_key, raw_val)
+                    pending_secrets.append((secret_key, raw_val))
                     ref_token = f"${{{secret_key}}}"
                 else:
                     raise PluginStoreError(
@@ -576,6 +621,9 @@ class PluginStore:
         resolved_env = {k: _subst(v) for k, v in resolved_env.items()}
         resolved_args = [_subst(a) for a in resolved_args]
 
+        # Write mcp.json (carrying only ${VAR} refs, never raw secrets) BEFORE
+        # sealing secrets so duplicate/scope/config refusals never overwrite an
+        # existing secret. Roll back the mcp.json entry if secrets_writer fails.
         try:
             if spec.transport == "stdio":
                 add_server(
@@ -585,6 +633,7 @@ class PluginStore:
                     env=resolved_env or None,
                     scope=scope,
                     cwd=cwd,
+                    config_root=self._config_root,
                 )
             else:
                 add_server(
@@ -595,10 +644,29 @@ class PluginStore:
                     transport=spec.transport,
                     scope=scope,
                     cwd=cwd,
+                    config_root=self._config_root,
                 )
         except MCPConfigWriteError as exc:
             code = "already_installed" if exc.code == "exists" else exc.code
             raise PluginStoreError(str(exc), code=code) from exc
+
+        if pending_secrets and secrets_writer is not None:
+            try:
+                for secret_key, raw_secret in pending_secrets:
+                    secrets_writer(secret_key, raw_secret)
+            except Exception as exc:
+                try:
+                    remove_server(
+                        target_server,
+                        scope=scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                    )
+                except MCPConfigWriteError:
+                    pass
+                raise PluginStoreError(
+                    f"failed to seal secret for {target.id!r}: {exc}", code="write_failed"
+                ) from exc
 
         state = self.load_state()
         prov = McpServerProvenance(
@@ -696,7 +764,12 @@ class PluginStore:
             changed = True
             if remove_mcp_server:
                 try:
-                    remove_server(srv, scope=prov.scope, cwd=cwd)
+                    remove_server(
+                        srv,
+                        scope=prov.scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                    )
                 except MCPConfigWriteError as exc:
                     if exc.code != "unknown_server":
                         raise PluginStoreError(str(exc), code=exc.code) from exc
@@ -776,7 +849,9 @@ class PluginStore:
                     manifest = load_plugin_manifest_from_dir(
                         resolved,
                         release_owned=False,
-                        untrusted_verification="local",
+                        untrusted_verification=(
+                            "local" if bstate.marketplace_id is None else "community"
+                        ),
                     )
                 except PluginManifestError:
                     manifest = None
@@ -796,7 +871,13 @@ class PluginStore:
         for srv, prov in state.mcp_provenance.items():
             if prov.plugin_id.lower() == key or srv.lower() == key:
                 try:
-                    set_server_enabled(srv, enabled, scope=prov.scope, cwd=cwd)
+                    set_server_enabled(
+                        srv,
+                        enabled,
+                        scope=prov.scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                    )
                 except MCPConfigWriteError as exc:
                     raise PluginStoreError(str(exc), code=exc.code) from exc
                 manifest = get_curated_plugin(prov.plugin_id)
@@ -904,7 +985,7 @@ class PluginStore:
                 continue
             source_tag = f"plugin:{manifest.id}"
             for srv_name, raw_cfg in manifest.mcp_servers.items():
-                if srv_name in configs:
+                if not _SAFE_MCP_NAME_RE.fullmatch(srv_name) or srv_name in configs:
                     continue
                 cfg = _coerce_server_config(raw_cfg)
                 if cfg is None:

@@ -43,9 +43,7 @@ class VirtualMcpToolDescriptor:
 
     raw_name: str
     description: str = ""
-    parameters: dict[str, Any] = field(
-        default_factory=lambda: {"type": "object", "properties": {}}
-    )
+    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
     approval_tier: Literal["read", "write", "exec"] = "read"
     mcp_annotations: dict[str, Any] | None = None
 
@@ -67,6 +65,7 @@ class VirtualMcpServerConfig(BaseModel):
     disabled_tools: list[str] = Field(default_factory=list, alias="disabledTools")
     preload_tools: bool = Field(default=False, alias="preloadTools")
     own_turn_only: bool = Field(default=False, alias="ownTurnOnly")
+    timeout: float | None = None
     url: str = ""
     command: str = ""
 

@@ -352,9 +352,7 @@ def _string_list(value: JsonValue) -> list[str]:
     return [item for item in value if isinstance(item, str)]
 
 
-def server_suppressed(
-    name: str, cfg: Any, *, disabled: set[str], enabled: set[str]
-) -> bool:
+def server_suppressed(name: str, cfg: Any, *, disabled: set[str], enabled: set[str]) -> bool:
     """Does the enable/disable resolution turn this declaration off?
 
     THE ONE PREDICATE: ``disabledServers`` beats ``enabledServers``, which beats
@@ -501,10 +499,16 @@ def server_own_turn_only(cfg: Any) -> bool:
     return bool(getattr(cfg, "own_turn_only", False))
 
 
+def _effective_config_dir(config_root: Path | None = None) -> Path:
+    """Resolve explicit ``config_root`` when provided, else process ``config_dir()``."""
+    return config_root.expanduser() if config_root is not None else config_dir()
+
+
 def _plugin_bundle_servers(
     root: Path,
     *,
     boundary: Path | None,
+    config_root: Path | None = None,
 ) -> list[tuple[str, MCPServerConfig, str]]:
     """Collect enabled local/Git plugin bundle ``mcpServers`` lazily.
 
@@ -512,7 +516,7 @@ def _plugin_bundle_servers(
     local ``plugins/`` folder exists, keeping startup and default configs free
     of plugin module overhead.
     """
-    user_root = config_dir()
+    user_root = _effective_config_dir(config_root)
     has_state = (user_root / "plugins.json").is_file()
     has_user_dir = (user_root / "plugins").is_dir()
     has_project_dir = (root / ".local-operator" / "plugins").is_dir()
@@ -521,7 +525,7 @@ def _plugin_bundle_servers(
     try:
         from local_operator.plugins.store import PluginStore
 
-        store = PluginStore()
+        store = PluginStore(config_root=config_root)
         plugin_configs, plugin_sources = store.enabled_plugin_mcp_servers(
             cwd=root,
             boundary=boundary,
@@ -529,16 +533,14 @@ def _plugin_bundle_servers(
     except Exception:  # noqa: BLE001 — plugin discovery must never break MCP config loading
         logger.debug("Failed to load MCP servers from enabled plugin bundles", exc_info=True)
         return []
-    return [
-        (name, cfg, plugin_sources[name])
-        for name, cfg in plugin_configs.items()
-    ]
+    return [(name, cfg, plugin_sources[name]) for name, cfg in plugin_configs.items()]
 
 
 def load_mcp_server_filters(
     cwd: str | os.PathLike[str],
     *,
     boundary: Path | None = None,
+    config_root: Path | None = None,
 ) -> tuple[set[str], set[str], dict[str, dict[str, Any]]]:
     """Read ``disabledServers``, ``enabledServers``, and ``virtualServers`` overrides.
 
@@ -559,7 +561,7 @@ def load_mcp_server_filters(
 
     project_path = root / ".local-operator" / "mcp.json"
     project_dot_path = root / ".mcp.json"
-    user_path = config_dir() / "mcp.json"
+    user_path = _effective_config_dir(config_root) / "mcp.json"
     paths = [project_path, project_dot_path, user_path]
 
     if world is not None:
@@ -598,6 +600,7 @@ def load_all_mcp_configs(
     cwd: str | os.PathLike[str],
     *,
     boundary: Path | None = None,
+    config_root: Path | None = None,
 ) -> tuple[dict[str, MCPServerConfig], dict[str, str]]:
     """Load every MCP server config visible from ``cwd``.
 
@@ -655,7 +658,7 @@ def load_all_mcp_configs(
     project_dot_path = root / ".mcp.json"
     # Same resolver as the writer, or a sandboxed write is invisible to the
     # read that follows it.
-    user_path = config_dir() / "mcp.json"
+    user_path = _effective_config_dir(config_root) / "mcp.json"
 
     disabled: set[str] = set()
     enabled: set[str] = set()
@@ -733,11 +736,15 @@ def load_all_mcp_configs(
         # passive foreign imports.
         if path == user_path and not plugin_merged:
             plugin_merged = True
-            for pname, pcfg, psource in _plugin_bundle_servers(root, boundary=boundary):
+            for pname, pcfg, psource in _plugin_bundle_servers(
+                root, boundary=boundary, config_root=config_root
+            ):
                 per_name.setdefault(pname, []).append((pcfg, psource))
 
     if not plugin_merged:
-        for pname, pcfg, psource in _plugin_bundle_servers(root, boundary=boundary):
+        for pname, pcfg, psource in _plugin_bundle_servers(
+            root, boundary=boundary, config_root=config_root
+        ):
             per_name.setdefault(pname, []).append((pcfg, psource))
 
     # Resolution: denylist beats allowlist beats ``enabled: false``. An owned
@@ -856,7 +863,12 @@ def write_scope_document(path: Path, doc: dict[str, Any]) -> None:
     _write_json_atomic(path, doc)
 
 
-def _scope_path(cwd: str | os.PathLike[str] | None, scope: str) -> Path:
+def _scope_path(
+    cwd: str | os.PathLike[str] | None,
+    scope: str,
+    *,
+    config_root: Path | None = None,
+) -> Path:
     """Resolve the mcp.json path a CLI write targets.
 
     The user scope goes through ``config_dir()``, NOT a bare ``Path.home()``:
@@ -872,10 +884,14 @@ def _scope_path(cwd: str | os.PathLike[str] | None, scope: str) -> Path:
     if scope == "project":
         root = Path(cwd if cwd is not None else ".").expanduser()
         return root / ".local-operator" / "mcp.json"
-    return config_dir() / "mcp.json"
+    return _effective_config_dir(config_root) / "mcp.json"
 
 
-def project_scope_available(cwd: str | os.PathLike[str] | None) -> bool:
+def project_scope_available(
+    cwd: str | os.PathLike[str] | None,
+    *,
+    config_root: Path | None = None,
+) -> bool:
     """Whether ``cwd`` has a project scope DISTINCT from the global one.
 
     False when ``<cwd>/.local-operator/mcp.json`` is the very file
@@ -891,8 +907,8 @@ def project_scope_available(cwd: str | os.PathLike[str] | None) -> bool:
     file the user did not mean.
     """
     try:
-        project = _scope_path(cwd, "project").expanduser().resolve()
-        return project != _scope_path(cwd, "global").expanduser().resolve()
+        project = _scope_path(cwd, "project", config_root=config_root).expanduser().resolve()
+        return project != _scope_path(cwd, "global", config_root=config_root).expanduser().resolve()
     except OSError:
         return False
 
@@ -962,14 +978,19 @@ def owned_scope_for_source(
     return None
 
 
-def _refuse_collapsed_project_scope(scope: str, cwd: str | os.PathLike[str] | None) -> None:
+def _refuse_collapsed_project_scope(
+    scope: str,
+    cwd: str | os.PathLike[str] | None,
+    *,
+    config_root: Path | None = None,
+) -> None:
     """Refuse a PROJECT write where the project file is the global file.
 
     Silently writing the global file under a "project" label is how a user
     who chose "only this folder" got a server in every conversation. The
     refusal names the fact; the caller decides whether to offer global.
     """
-    if scope == "project" and not project_scope_available(cwd):
+    if scope == "project" and not project_scope_available(cwd, config_root=config_root):
         raise MCPConfigWriteError(
             [
                 f"{cwd} has no separate project scope: its project mcp.json is the "
@@ -977,6 +998,17 @@ def _refuse_collapsed_project_scope(scope: str, cwd: str | os.PathLike[str] | No
             ],
             "project_scope_unavailable",
         )
+
+
+def _drop_from_disabled_servers(doc: dict[str, Any], name: str) -> None:
+    """Remove ``name`` from ``disabledServers`` so reinstalls are not shadowed."""
+    if "disabledServers" not in doc:
+        return
+    remaining = [item for item in _string_list(doc.get("disabledServers")) if item != name]
+    if remaining:
+        doc["disabledServers"] = remaining
+    else:
+        doc.pop("disabledServers", None)
 
 
 def add_server(
@@ -991,6 +1023,7 @@ def add_server(
     transport: Literal["http", "sse"] | None = None,
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
+    config_root: Path | None = None,
 ) -> Path:
     """Add one server to the scoped mcp.json (``mcp add``).
 
@@ -1032,9 +1065,9 @@ def add_server(
     errors = validate_server_config(name, cfg)
     if errors:
         raise MCPConfigWriteError(errors, "invalid_config")
-    _refuse_collapsed_project_scope(scope, cwd)
+    _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
 
-    path = _scope_path(cwd, scope)
+    path = _scope_path(cwd, scope, config_root=config_root)
     doc = _read_json(path) or {}
     servers = doc.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
@@ -1043,6 +1076,8 @@ def add_server(
     if name in servers:
         raise MCPConfigWriteError([f"server {name!r} already exists in {path}"], "exists")
     servers[name] = raw
+    # Re-adding a server that was previously disabled must come back enabled.
+    _drop_from_disabled_servers(doc, name)
     try:
         _write_json_atomic(path, doc)
     except OSError as exc:
@@ -1266,6 +1301,7 @@ def remove_server(
     *,
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
+    config_root: Path | None = None,
 ) -> Path:
     """Remove one server from the scoped mcp.json (``mcp remove``).
 
@@ -1274,13 +1310,14 @@ def remove_server(
     define the same name). Raises :class:`MCPConfigWriteError` when the name is
     not present in that scope, or when the write fails.
     """
-    _refuse_collapsed_project_scope(scope, cwd)
-    path = _scope_path(cwd, scope)
+    _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
+    path = _scope_path(cwd, scope, config_root=config_root)
     doc = _read_json(path)
     servers = doc.get("mcpServers") if doc is not None else None
     if doc is None or not isinstance(servers, dict) or name not in servers:
         raise MCPConfigWriteError([f"server {name!r} not found in {path}"], "unknown_server")
     del servers[name]
+    _drop_from_disabled_servers(doc, name)
     try:
         _write_json_atomic(path, doc)
     except OSError as exc:
@@ -1294,16 +1331,26 @@ def set_server_enabled(
     *,
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
+    config_root: Path | None = None,
 ) -> Path:
     """Enable or disable one server in the scoped ``mcp.json`` atomically.
 
     Updates the server's ``enabled`` flag when present in ``mcpServers``, and
     reconciles ``disabledServers`` so toggling an installed server on/off
-    immediately takes effect under :func:`load_all_mcp_configs`.
+    immediately takes effect under :func:`load_all_mcp_configs`. Refuses to
+    overwrite an existing corrupt/unparseable JSON file.
     """
-    _refuse_collapsed_project_scope(scope, cwd)
-    path = _scope_path(cwd, scope)
-    doc = _read_json(path) or {}
+    if not SERVER_NAME_RE.fullmatch(name):
+        raise MCPConfigWriteError([f"invalid server name {name!r}"], "invalid_config")
+    _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
+    path = _scope_path(cwd, scope, config_root=config_root)
+    if path.exists():
+        loaded = _read_json(path)
+        if loaded is None:
+            raise MCPConfigWriteError([f"{path} is not valid JSON"], "invalid_config")
+        doc = loaded
+    else:
+        doc = {}
     servers = doc.get("mcpServers")
     if isinstance(servers, dict) and name in servers and isinstance(servers[name], dict):
         if enabled:

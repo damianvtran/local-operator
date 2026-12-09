@@ -2538,21 +2538,39 @@ class McpManager:
         server: VirtualMcpServer,
         override: dict[str, Any] | None,
     ) -> VirtualMcpServerConfig:
-        """Merge a virtual server's own config defaults with ``mcp.json`` overrides."""
+        """Merge a virtual server's own config defaults with ``mcp.json`` overrides.
+
+        Preserves ``server.config`` defaults (e.g. ``own_turn_only=True``) if an
+        ``mcp.json`` override is malformed, and strips transport-identity fields
+        (``type``, ``url``, ``command``) so overrides cannot spoof transport prose.
+        """
         raw_base = getattr(server, "config", None)
         if isinstance(raw_base, VirtualMcpServerConfig):
-            data = raw_base.model_dump(by_alias=True)
+            base_cfg = raw_base
+            base_data = raw_base.model_dump(by_alias=True)
         elif isinstance(raw_base, dict):
-            data = dict(raw_base)
+            base_data = {k: v for k, v in raw_base.items() if k not in ("type", "url", "command")}
+            base_data["type"] = "virtual"
+            try:
+                base_cfg = VirtualMcpServerConfig.model_validate(base_data)
+            except Exception:  # noqa: BLE001 — fall back to safe defaults on malformed base
+                base_cfg = VirtualMcpServerConfig()
+                base_data = base_cfg.model_dump(by_alias=True)
         else:
-            data = {}
-        if override:
-            data.update(override)
-        data["type"] = "virtual"
+            base_cfg = VirtualMcpServerConfig()
+            base_data = base_cfg.model_dump(by_alias=True)
+
+        if not override:
+            return base_cfg
+
+        sanitized_override = {
+            k: v for k, v in override.items() if k not in ("type", "url", "command")
+        }
+        merged = {**base_data, **sanitized_override, "type": "virtual"}
         try:
-            return VirtualMcpServerConfig.model_validate(data)
-        except Exception:  # noqa: BLE001 — fall back to safe defaults on malformed override
-            return VirtualMcpServerConfig()
+            return VirtualMcpServerConfig.model_validate(merged)
+        except Exception:  # noqa: BLE001 — preserve server defaults on malformed override
+            return base_cfg
 
     def _wrap_virtual_tool(
         self,
@@ -3710,10 +3728,10 @@ class McpManager:
                     timeout=timeout,
                     auth=auth,
                 )
-                # Mirror Streamable HTTP: observe response status directly so a
-                # 401/403 challenge on the SSE handshake or message POST is
-                # classified as ``McpAuthChallengeError`` instead of an opaque
-                # transport failure.
+                # Mirror Streamable HTTP: observe response status directly on the
+                # configured SSE endpoint so a 401/403 challenge on the SSE
+                # handshake is classified as ``McpAuthChallengeError`` instead of
+                # an opaque transport failure.
                 if challenge_watcher is not None:
                     conn.auth_challenge = challenge_watcher
                     http_client.event_hooks["request"].append(challenge_watcher.begin)

@@ -288,8 +288,11 @@ class PluginManifest(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_kind_and_trust_invariants(self) -> PluginManifest:
-        if self.kind == "builtin" and self.builtin is None:
-            raise ValueError("kind='builtin' requires a 'builtin' spec")
+        if self.kind == "builtin":
+            if self.verified != "builtin":
+                raise ValueError("kind='builtin' is restricted to release-owned builtin manifests")
+            if self.builtin is None:
+                raise ValueError("kind='builtin' requires a 'builtin' spec")
         if self.kind == "mcp" and self.mcp is None:
             raise ValueError("kind='mcp' requires an 'mcp' spec")
         # Trust boundary: non-release-owned verification tiers may never carry
@@ -348,6 +351,36 @@ def parse_plugin_manifest(
     )
 
 
+def _is_contained_path(path: Path, root: Path) -> bool:
+    """True when ``path`` resolves strictly inside ``root`` (symlink-safe)."""
+    try:
+        resolved_root = root.expanduser().resolve()
+        resolved_path = path.expanduser().resolve()
+    except OSError:
+        return False
+    return resolved_path == resolved_root or resolved_path.is_relative_to(resolved_root)
+
+
+def _contained_file(path: Path, root: Path) -> bool:
+    """True when ``path`` exists as a regular file strictly inside ``root``."""
+    if not _is_contained_path(path, root):
+        return False
+    try:
+        return path.resolve().is_file()
+    except OSError:
+        return False
+
+
+def _contained_dir(path: Path, root: Path) -> bool:
+    """True when ``path`` exists as a directory strictly inside ``root``."""
+    if not _is_contained_path(path, root):
+        return False
+    try:
+        return path.resolve().is_dir()
+    except OSError:
+        return False
+
+
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -387,9 +420,8 @@ def _safe_contained_relative_paths(plugin_dir: Path, raw_paths: Any) -> list[str
 def _substitute_plugin_root(value: Any, plugin_root: str) -> Any:
     """Replace ``${CLAUDE_PLUGIN_ROOT}`` / ``${PLUGIN_ROOT}`` in strings/lists/dicts."""
     if isinstance(value, str):
-        return (
-            value.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root)
-            .replace("${PLUGIN_ROOT}", plugin_root)
+        return value.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root).replace(
+            "${PLUGIN_ROOT}", plugin_root
         )
     if isinstance(value, list):
         return [_substitute_plugin_root(item, plugin_root) for item in value]
@@ -511,27 +543,25 @@ def load_plugin_manifest_from_dir(
     claude_manifest = root / ".claude-plugin" / "plugin.json"
     codex_manifest = root / ".codex-plugin" / "plugin.json"
 
-    if lo_manifest.is_file():
-        return _load_local_or_antigravity_dir(
-            root,
-            lo_manifest,
-            release_owned=release_owned,
-            untrusted_verification=untrusted_verification,
-        )
-    if claude_manifest.is_file():
-        return _load_claude_plugin_dir(
-            root,
-            claude_manifest,
-            release_owned=release_owned,
-            untrusted_verification=untrusted_verification,
-        )
-    if codex_manifest.is_file():
-        return _load_codex_plugin_dir(
-            root,
-            codex_manifest,
-            release_owned=release_owned,
-            untrusted_verification=untrusted_verification,
-        )
+    for candidate, loader in (
+        (lo_manifest, _load_local_or_antigravity_dir),
+        (claude_manifest, _load_claude_plugin_dir),
+        (codex_manifest, _load_codex_plugin_dir),
+    ):
+        if candidate.is_symlink() and not _is_contained_path(candidate, root):
+            raise PluginManifestError(f"plugin manifest escapes plugin root: {candidate}")
+        if _contained_file(candidate, root):
+            try:
+                return loader(
+                    root,
+                    candidate,
+                    release_owned=release_owned,
+                    untrusted_verification=untrusted_verification,
+                )
+            except PluginManifestError:
+                raise
+            except ValueError as exc:
+                raise PluginManifestError(f"invalid manifest in {candidate}: {exc}") from exc
 
     raise PluginManifestError(
         f"no supported plugin manifest found in {root} "
@@ -552,41 +582,33 @@ def _load_local_or_antigravity_dir(
 
     mcp_config_path = root / "mcp_config.json"
     dot_mcp_path = root / ".mcp.json"
+    has_mcp_config = _contained_file(mcp_config_path, root)
+    has_dot_mcp = _contained_file(dot_mcp_path, root)
     is_antigravity = (
-        mcp_config_path.is_file()
-        or "displayName" in doc
-        or "schemaVersion" in doc
+        has_mcp_config or "displayName" in doc or "schemaVersion" in doc
     ) and "schema_version" not in doc
 
     plugin_root = str(root)
     mcp_servers: dict[str, dict[str, Any]] = {}
     if isinstance(doc.get("mcp_servers"), Mapping):
         mcp_servers.update(
-            _extract_mcp_servers_doc(
-                {"mcpServers": doc["mcp_servers"]}, plugin_root=plugin_root
-            )
+            _extract_mcp_servers_doc({"mcpServers": doc["mcp_servers"]}, plugin_root=plugin_root)
         )
     if isinstance(doc.get("mcpServers"), Mapping):
         mcp_servers.update(
-            _extract_mcp_servers_doc(
-                {"mcpServers": doc["mcpServers"]}, plugin_root=plugin_root
-            )
+            _extract_mcp_servers_doc({"mcpServers": doc["mcpServers"]}, plugin_root=plugin_root)
         )
-    if mcp_config_path.is_file():
+    if has_mcp_config:
         mcp_servers.update(
-            _extract_mcp_servers_doc(
-                _read_json_object(mcp_config_path), plugin_root=plugin_root
-            )
+            _extract_mcp_servers_doc(_read_json_object(mcp_config_path), plugin_root=plugin_root)
         )
-    if dot_mcp_path.is_file():
+    if has_dot_mcp:
         mcp_servers.update(
-            _extract_mcp_servers_doc(
-                _read_json_object(dot_mcp_path), plugin_root=plugin_root
-            )
+            _extract_mcp_servers_doc(_read_json_object(dot_mcp_path), plugin_root=plugin_root)
         )
 
     skills = _safe_contained_relative_paths(root, doc.get("skills"))
-    if not skills and (root / "skills").is_dir():
+    if doc.get("skills") is None and _contained_dir(root / "skills", root):
         skills = ["skills"]
 
     if is_antigravity:
@@ -624,18 +646,19 @@ def _load_local_or_antigravity_dir(
             untrusted_verification=untrusted_verification,
         )
 
-    # Native Local Operator plugin.json
+    # Native Local Operator plugin.json: ALWAYS overwrite ``mcp_servers`` and
+    # ``skills`` unconditionally so invalid server names or out-of-bounds
+    # traversal entries never leak through from ``doc``.
     normalized = dict(doc)
+    normalized.pop("mcpServers", None)
     if "id" not in normalized:
         normalized["id"] = normalize_plugin_id(str(normalized.get("name") or root.name))
     if "name" not in normalized:
         normalized["name"] = str(normalized["id"])
     if "category" in normalized:
         normalized["category"] = normalize_category(normalized["category"])
-    if mcp_servers:
-        normalized["mcp_servers"] = mcp_servers
-    if skills:
-        normalized["skills"] = skills
+    normalized["mcp_servers"] = mcp_servers
+    normalized["skills"] = skills
     if "kind" not in normalized:
         if normalized.get("builtin"):
             normalized["kind"] = "builtin"
@@ -683,24 +706,24 @@ def _load_claude_plugin_dir(
         # Claude Code allows mcpServers to reference a relative file path.
         rel_paths = _safe_contained_relative_paths(root, [inline_mcp])
         for rel in rel_paths:
-            mcp_servers.update(
-                _extract_mcp_servers_doc(
-                    _read_json_object(root / rel), plugin_root=plugin_root
+            rel_target = root / rel
+            if _contained_file(rel_target, root):
+                mcp_servers.update(
+                    _extract_mcp_servers_doc(_read_json_object(rel_target), plugin_root=plugin_root)
                 )
-            )
     elif isinstance(inline_mcp, Mapping):
         mcp_servers.update(
             _extract_mcp_servers_doc({"mcpServers": inline_mcp}, plugin_root=plugin_root)
         )
 
     dot_mcp = root / ".mcp.json"
-    if dot_mcp.is_file():
+    if _contained_file(dot_mcp, root):
         mcp_servers.update(
             _extract_mcp_servers_doc(_read_json_object(dot_mcp), plugin_root=plugin_root)
         )
 
     skills = _safe_contained_relative_paths(root, doc.get("skills"))
-    if not skills and (root / "skills").is_dir():
+    if doc.get("skills") is None and _contained_dir(root / "skills", root):
         skills = ["skills"]
 
     raw_name = str(doc.get("name") or root.name).strip()
@@ -747,13 +770,13 @@ def _load_codex_plugin_dir(
     plugin_root = str(root)
     mcp_servers: dict[str, dict[str, Any]] = {}
     dot_mcp = root / ".mcp.json"
-    if dot_mcp.is_file():
+    if _contained_file(dot_mcp, root):
         mcp_servers.update(
             _extract_mcp_servers_doc(_read_json_object(dot_mcp), plugin_root=plugin_root)
         )
 
     skills = _safe_contained_relative_paths(root, doc.get("skills"))
-    if not skills and (root / "skills").is_dir():
+    if doc.get("skills") is None and _contained_dir(root / "skills", root):
         skills = ["skills"]
 
     raw_interface = doc.get("interface")

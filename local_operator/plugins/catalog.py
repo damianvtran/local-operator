@@ -46,10 +46,7 @@ def _read_catalog_json() -> list[dict[str, object]]:
 def load_curated_catalog() -> tuple[PluginManifest, ...]:
     """Return all curated plugins parsed from the packaged ``catalog_data.json``."""
     entries = _read_catalog_json()
-    return tuple(
-        parse_plugin_manifest(entry, release_owned=True)
-        for entry in entries
-    )
+    return tuple(parse_plugin_manifest(entry, release_owned=True) for entry in entries)
 
 
 @lru_cache(maxsize=1)

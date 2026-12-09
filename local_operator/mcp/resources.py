@@ -310,6 +310,11 @@ def _server_description(manager: McpResourceManager, name: str) -> str:
     if cfg is None:
         return "Configured MCP server."
 
+    # Virtual built-in servers always use the release-owned description, never
+    # any override-supplied transport fields.
+    if getattr(cfg, "type", None) == "virtual":
+        return "Built-in in-process plugin server."
+
     # Never trust arbitrary extra fields here: project MCP files are executable
     # configuration from the working tree, and this text enters a system block.
     # Transport identity is enough to disambiguate servers without promoting a
@@ -323,8 +328,6 @@ def _server_description(manager: McpResourceManager, name: str) -> str:
     command = str(getattr(cfg, "command", "") or "")
     if command:
         return _compact(f"Local MCP server provided by {command}.", MAX_PROMPT_DESCRIPTION_CHARS)
-    if getattr(cfg, "type", None) == "virtual":
-        return "Built-in in-process plugin server."
     return "Configured MCP server."
 
 

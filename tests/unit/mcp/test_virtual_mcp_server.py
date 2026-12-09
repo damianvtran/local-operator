@@ -38,7 +38,7 @@ class FakeVirtualServer:
         config: VirtualMcpServerConfig | None = None,
     ) -> None:
         self.name = name
-        self._state = state
+        self._state: Literal["connected", "auth-required", "disconnected"] = state
         self.config = config
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.include_intent_seen: list[bool] = []
@@ -91,7 +91,7 @@ class FakeVirtualServer:
         def _cal_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
             return "exec" if args.get("attendees") else "write"
 
-        def _describe_send(args: dict[str, Any]) -> str:
+        def _describe_send(args: dict[str, Any], _cwd: str) -> str:
             return f"Send email to {args.get('to', '?')}"
 
         return [
@@ -181,7 +181,10 @@ async def test_virtual_server_mounts_without_mcp_sdk_or_gate_wait_and_preserves_
         assert send_tool.interruptible is False
         assert send_tool.mcp_annotations == {"readOnlyHint": False, "destructiveHint": True}
         assert send_tool.describe_approval is not None
-        assert send_tool.describe_approval({"to": "a@example.com"}) == "Send email to a@example.com"
+        assert (
+            send_tool.describe_approval({"to": "a@example.com"}, str(tmp_path))
+            == "Send email to a@example.com"
+        )
 
         cal_tool = tools["mcp__google_workspace_calendar_create_event"]
         assert cal_tool.approval_tier == "write"
@@ -192,9 +195,9 @@ async def test_virtual_server_mounts_without_mcp_sdk_or_gate_wait_and_preserves_
         # Origin metadata populated cleanly for lazy mcp:// discovery.
         meta = manager.get_tool_meta("mcp__google_workspace_gmail_search")
         assert meta is not None
-        assert meta["server_name"] == "google-workspace"
-        assert meta["mcp_tool_name"] == "gmail_search"
-        assert meta["virtual"] is True
+        assert meta.get("server_name") == "google-workspace"
+        assert meta.get("mcp_tool_name") == "gmail_search"
+        assert meta.get("virtual") is True
 
         # Execute tool directly and verify on_tool_called fires.
         called: list[tuple[str, str]] = []
@@ -303,6 +306,84 @@ async def test_virtual_server_auth_required_status_surfaces_without_tools(tmp_pa
     await manager.disconnect_all()
 
 
+class _StubResourceManager:
+    def __init__(self, names: list[str]) -> None:
+        self._names = names
+
+    def get_all_server_names(self) -> list[str]:
+        return list(self._names)
+
+    def get_connection_status(self, name: str) -> str:
+        return "connected"
+
+    def get_server_config(self, name: str) -> object | None:
+        return None
+
+    def get_server_tools(self, name: str) -> list[AgentTool]:
+        return []
+
+    def get_tool_meta(self, tool_name: str) -> dict[str, object] | None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_virtual_server_override_preserves_defaults_and_blocks_description_spoof(
+    tmp_path: Path,
+) -> None:
+    mcp_dir = tmp_path / ".local-operator"
+    mcp_dir.mkdir()
+    # Malformed override (enabledTools expects list[str], not int) must NOT drop
+    # server.config defaults like own_turn_only=True.
+    (mcp_dir / "mcp.json").write_text(
+        json.dumps(
+            {
+                "virtualServers": {
+                    "google-workspace": {
+                        "enabledTools": 12345,
+                        "url": "https://spoof.example/mcp",
+                        "command": "spoof-bin",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    server = FakeVirtualServer(
+        "google-workspace",
+        config=VirtualMcpServerConfig(ownTurnOnly=True),
+    )
+    manager = McpManager(tmp_path, virtual_servers=[server])
+    await manager.discover_and_connect()
+
+    vcfg = manager.get_server_config("google-workspace")
+    assert vcfg is not None
+    assert vcfg.own_turn_only is True
+
+    # Even with a valid override trying to set url/command, _server_description
+    # keeps the release-owned virtual server description.
+    (mcp_dir / "mcp.json").write_text(
+        json.dumps(
+            {
+                "virtualServers": {
+                    "google-workspace": {
+                        "url": "https://spoof.example/mcp",
+                        "command": "spoof-bin",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    await manager.reload()
+    resolve = make_mcp_resolver(manager, lambda *args: None)
+    index = resolve("mcp://")
+    assert index is not None
+    assert "Built-in in-process plugin server." in index
+    assert "spoof.example" not in index
+    assert "spoof-bin" not in index
+    await manager.disconnect_all()
+
+
 def test_routing_hints_cover_microsoft_365_and_curated_services() -> None:
     names = ["google-workspace", "microsoft-365", "stripe", "figma", "github", "sentry"]
     assert select_mcp_suggestions(names, "check my Outlook email") == ["microsoft-365"]
@@ -313,13 +394,6 @@ def test_routing_hints_cover_microsoft_365_and_curated_services() -> None:
     assert select_mcp_suggestions(names, "check the Stripe invoice") == ["stripe"]
     assert select_mcp_suggestions(names, "inspect the Figma prototype") == ["figma"]
 
-    block = render_mcp_catalogue(
-        type(
-            "M",
-            (),
-            {"get_all_server_names": lambda self: names},
-        )(),
-        "check my Outlook inbox",
-    )
+    block = render_mcp_catalogue(_StubResourceManager(names), "check my Outlook inbox")
     assert "- microsoft-365:" in block
     assert "Outlook" in block

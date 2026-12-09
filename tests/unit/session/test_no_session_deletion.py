@@ -5419,16 +5419,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cloned_marketplace_dir",
         "shutil.rmtree",
-        "Deletes only a cloned Git marketplace subdirectory directly under <config_root>/marketplaces/<id>/ "
-        "after MARKETPLACE_ID_RE slug validation, parent == marketplaces_dir check, non-symlink check, "
-        "and resolved containment inside marketplaces_dir; never touches sessions/.",
+        "Deletes only a cloned Git marketplace subdir directly under <config_root>/marketplaces/ "
+        "after MARKETPLACE_ID_RE slug validation, parent == marketplaces_dir check, non-symlink "
+        "check, and resolved containment inside marketplaces_dir; never touches sessions/.",
     ),
     (
         "local_operator/plugins/marketplaces.py::MarketplaceStore._remove_cached_marketplace_json",
         "<path>.unlink",
-        "Unlinks only the cached manifest JSON file <config_root>/marketplaces/<id>.json after "
-        "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() checks; "
-        "never deletes directories or touches sessions/.",
+        "Unlinks only the cached manifest JSON <config_root>/marketplaces/<id>.json after "
+        "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
+        "checks; never deletes directories or touches sessions/.",
     ),
 )
 

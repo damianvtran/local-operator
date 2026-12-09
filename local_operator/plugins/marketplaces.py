@@ -621,35 +621,71 @@ class MarketplaceStore:
     def _sync_git_marketplace(self, entry: MarketplaceEntry) -> Path:
         _validate_git_source(entry.location, ref=entry.ref)
         clone_dir = self._git_clone_dir(entry.id)
+        if clone_dir.is_symlink():
+            raise MarketplaceError(
+                f"marketplace clone path must not be a symlink: {clone_dir}",
+                code="invalid_path",
+            )
         clone_dir.parent.mkdir(parents=True, exist_ok=True)
         env = _git_env()
 
         if (clone_dir / ".git").exists():
-            fetch_cmd = ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin"]
+            fetch_cmd = [
+                "git",
+                "-c",
+                "core.symlinks=false",
+                "-c",
+                "protocol.ext.allow=never",
+                "-C",
+                str(clone_dir),
+                "fetch",
+                "--depth",
+                "1",
+                "origin",
+            ]
             if entry.ref:
                 fetch_cmd.append(entry.ref)
-            proc = subprocess.run(
-                fetch_cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    fetch_cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise MarketplaceError(
+                    f"git fetch failed for {entry.id!r}: {exc}", code="sync_failed"
+                ) from exc
             if proc.returncode != 0:
                 detail = proc.stderr.strip() or proc.stdout.strip()
                 raise MarketplaceError(
                     f"git fetch failed for {entry.id!r}: {detail}",
                     code="sync_failed",
                 )
-            reset_proc = subprocess.run(
-                ["git", "-C", str(clone_dir), "reset", "--hard", "FETCH_HEAD"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            try:
+                reset_proc = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.symlinks=false",
+                        "-C",
+                        str(clone_dir),
+                        "reset",
+                        "--hard",
+                        "FETCH_HEAD",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise MarketplaceError(
+                    f"git reset failed for {entry.id!r}: {exc}", code="sync_failed"
+                ) from exc
             if reset_proc.returncode != 0:
                 raise MarketplaceError(
                     f"git reset failed for {entry.id!r}: {reset_proc.stderr.strip()}",
@@ -657,18 +693,33 @@ class MarketplaceStore:
                 )
             return clone_dir
 
-        clone_cmd = ["git", "clone", "--depth", "1", "--single-branch"]
+        clone_cmd = [
+            "git",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+        ]
         if entry.ref:
             clone_cmd.extend(["--branch", entry.ref])
         clone_cmd.extend(["--", entry.location, str(clone_dir)])
-        proc = subprocess.run(
-            clone_cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                clone_cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise MarketplaceError(
+                f"git clone failed for {entry.id!r}: {exc}", code="sync_failed"
+            ) from exc
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip()
             raise MarketplaceError(

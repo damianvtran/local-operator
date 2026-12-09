@@ -12,12 +12,8 @@ from typing import Any
 import httpx2
 import pytest
 import uvicorn
-from mcp.shared.auth import (
-    OAuthClientInformationFull,
-    OAuthClientMetadata,
-    OAuthMetadata,
-    OAuthToken,
-)
+from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
+from pydantic import AnyHttpUrl, AnyUrl
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -35,7 +31,11 @@ from local_operator.mcp.config import (
     MCPSseServerConfig,
     MCPStdioServerConfig,
 )
-from local_operator.mcp.manager import McpManager, McpServerStderr, _AuthChallengeWatcher
+from local_operator.mcp.manager import (
+    McpManager,
+    McpServerStderr,
+    _AuthChallengeWatcher,
+)
 from local_operator.providers.auth_store import AuthStore
 
 
@@ -139,9 +139,7 @@ async def test_sse_transport_wires_oauth_provider_and_challenge_watcher_factory(
             force_brokered=True,
         )
 
-    assert build_calls == [
-        {"url": url, "cfg": cfg, "interactive": True, "force_brokered": True}
-    ]
+    assert build_calls == [{"url": url, "cfg": cfg, "interactive": True, "force_brokered": True}]
     assert captured["url"] == url
     assert captured["headers"] == {"X-Custom": "1"}
     assert captured["auth"] is sentinel_auth
@@ -172,10 +170,7 @@ async def test_ensure_mcp_oauth_fresh_refreshes_expired_sse_grant_and_skips_stdi
             OAuthClientInformationFull(
                 client_id="cid-sse",
                 client_secret="csec-sse",
-                redirect_uris=["http://127.0.0.1:42424/callback"],
-                metadata=OAuthClientMetadata(
-                    redirect_uris=["http://127.0.0.1:42424/callback"]
-                ),
+                redirect_uris=[AnyUrl("http://127.0.0.1:42424/callback")],
             )
         )
         await storage.set_tokens(
@@ -195,9 +190,9 @@ async def test_ensure_mcp_oauth_fresh_refreshes_expired_sse_grant_and_skips_stdi
 
         endpoints = DiscoveredOAuthEndpoints(
             oauth_metadata=OAuthMetadata(
-                issuer="https://auth.paypal.example",
-                authorization_endpoint="https://auth.paypal.example/authorize",
-                token_endpoint="https://auth.paypal.example/token",
+                issuer=AnyHttpUrl("https://auth.paypal.example"),
+                authorization_endpoint=AnyHttpUrl("https://auth.paypal.example/authorize"),
+                token_endpoint=AnyHttpUrl("https://auth.paypal.example/token"),
             ),
         )
 
@@ -339,6 +334,7 @@ async def test_real_sse_server_oauth_challenge_and_authenticated_tools_list(
         manager_unauth = McpManager(tmp_path)
         manager_authed = McpManager(tmp_path)
         try:
+
             async def _no_discovery(*args: Any, **kwargs: Any) -> None:
                 return None
 
