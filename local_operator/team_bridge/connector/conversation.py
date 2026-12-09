@@ -83,10 +83,12 @@ from ..client import (
     SCREENING_TEMPLATE_V6_PIN,
     SCREENING_TEMPLATE_V7_PIN,
     SCREENING_TEMPLATE_V8_PIN,
+    SCREENING_TEMPLATE_V9_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
     SCREENING_VERSION_V8,
+    SCREENING_VERSION_V9,
     BridgeRefusal,
     agent_file_reads_capability,
     screening_file_grant_template_hashes,
@@ -290,7 +292,8 @@ def delayed_delivery_line(held_for_s: int) -> str | None:
     out, an agent reading "Ok can you send that…" with no context would treat a
     days-old request as fresh. The SENT time is already the hub's own: the card
     carries no timestamp and ``channel_history`` rows are the hub's rows
-    unchanged (only ``body_hash``/``sender_delivery_summary`` are dropped), so
+    unchanged (``body_hash`` is dropped and file descriptors are projected
+    separately, while ``sender_delivery_summary`` is preserved), so
     the original time is what the agent reads there. This line only says the
     delivery itself was late and why, in closed words: no hold code, no
     screener detail. ``None`` below :data:`DELAYED_DELIVERY_MIN_S`.
@@ -745,12 +748,21 @@ def screening_routing(ref: Any, display: Mapping[str, Any] | None) -> dict[str, 
     ``member`` (the hub's documented default), applied at render time.
     """
 
+    from ..types import INTEGRATION_SENDER_KIND
+
     routing: dict[str, Any] = {"addressed": screening_addressed(ref, display)}
     if isinstance(getattr(ref, "addressed", None), str) and ref.addressed:
         routing["routing_stated"] = True
         relation = getattr(ref, "sender_relation", None)
         if isinstance(relation, str) and relation:
             routing["relation"] = relation
+    # Propagate ONLY ``integration`` (never ``human`` or arbitrary strings) so
+    # ``_allocation_sender`` keeps clamping ``kind = ""`` for store allocation /
+    # ``is_owner_principal``, while v9 can distinguish server-stated integration
+    # posts from ``unknown`` senders.
+    raw_kind = (display or {}).get("sender_kind")
+    if raw_kind == INTEGRATION_SENDER_KIND:
+        routing["sender_class"] = INTEGRATION_SENDER_KIND
     return routing
 
 
@@ -765,6 +777,7 @@ def _screening_item(
     addressed: str = "",
     relation: str = "",
     routing_stated: bool = False,
+    sender_class: str = "",
 ) -> dict[str, Any]:
     """The H3 envelope for a conversation message.
 
@@ -801,10 +814,11 @@ def _screening_item(
         },
         "thread": {"id": conversation_id, "tenant_id": owner.tenant_id},
         # Closed values from :func:`screening_routing`; rendered only into a
-        # template that carries the routing slots (prompt v5).
+        # template that carries the routing slots (prompt v5+).
         **({"addressed": addressed} if addressed else {}),
         **({"relation": relation} if relation else {}),
         **({"routing_stated": True} if routing_stated else {}),
+        **({"sender_class": "integration"} if sender_class == "integration" else {}),
     }
 
 
@@ -2890,7 +2904,7 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5/v6/v7/v8
+    slot's template. A screen that actually rendered bridge-screen-v5/v6/v7/v8/v9
     must say so, because the hub validates a named template's vocabulary on a
     text-only admit and accepts its pinned hash beside the older text templates
     (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
@@ -2899,6 +2913,8 @@ def _text_admit_template(result: Any) -> str | None:
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V9 and rendered == SCREENING_TEMPLATE_V9_PIN:
+        return SCREENING_TEMPLATE_V9_PIN
     if rendered_version == SCREENING_VERSION_V8 and rendered == SCREENING_TEMPLATE_V8_PIN:
         return SCREENING_TEMPLATE_V8_PIN
     if rendered_version == SCREENING_VERSION_V7 and rendered == SCREENING_TEMPLATE_V7_PIN:

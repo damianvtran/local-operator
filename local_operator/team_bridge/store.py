@@ -452,6 +452,7 @@ CREATE TABLE IF NOT EXISTS screening_answer_holds (
     -- involved in that kind of fix.
     engine_version TEXT NOT NULL DEFAULT '',
     rendered_template_sha256 TEXT NOT NULL DEFAULT '',
+    prompt_sender_kind TEXT NOT NULL DEFAULT '',
     -- The closed failure class the receiver status shows for this hold
     -- (``stream_refused`` for an answered refusal). Without it a replay would
     -- have to re-derive a class from a failure it no longer has.
@@ -628,6 +629,7 @@ _SCREENING_HOLD_ADDED = (
     "hold_code TEXT NOT NULL, prompt_version TEXT NOT NULL, failure_class TEXT, "
     "engine_version TEXT NOT NULL DEFAULT '', "
     "rendered_template_sha256 TEXT NOT NULL DEFAULT '', "
+    "prompt_sender_kind TEXT NOT NULL DEFAULT '', "
     "policy_epoch INTEGER NOT NULL, "
     "creator_generation INTEGER NOT NULL, created_at REAL NOT NULL, "
     "PRIMARY KEY (owner_key, body_sha256, template_sha256, model, "
@@ -664,6 +666,29 @@ def _rendered_template_matches(
     if isinstance(expected_rendered_sha256, str):
         return actual == expected_rendered_sha256
     return actual in expected_rendered_sha256
+
+
+def _prompt_sender_kind_matches(
+    row_sender_kind: Any,
+    *,
+    expected_sender_kind: str | None,
+) -> bool:
+    """Whether a stored receipt/hold's v9 sender class matches what this screen expects.
+
+    S-20iv cache isolation for ``bridge-screen-v9``: two byte-identical messages with
+    the same ``envelope_digest`` (e.g., a member's human account and their agent sharing
+    ``account_id`` and display name, or an integration vs unknown sender) can receive
+    opposite verdicts under v9's ``Sender class`` rule while ``envelope_digest`` must
+    stay byte-identical to v8/v7 for existing signed ``owner_releases``.
+
+    * ``expected_sender_kind is None``: non-v9 screen (or caller did not filter).
+    * ``str``: exact non-empty match; NULL/'' rows fail closed (cache miss).
+    """
+
+    if expected_sender_kind is None:
+        return True
+    actual = row_sender_kind if isinstance(row_sender_kind, str) else ""
+    return bool(actual) and actual == expected_sender_kind
 
 
 def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
@@ -705,6 +730,11 @@ def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
             "ALTER TABLE screening_answer_holds "
             "ADD COLUMN rendered_template_sha256 TEXT NOT NULL DEFAULT ''"
         )
+    if "prompt_sender_kind" not in columns:
+        conn.execute(
+            "ALTER TABLE screening_answer_holds "
+            "ADD COLUMN prompt_sender_kind TEXT NOT NULL DEFAULT ''"
+        )
 
 
 #: The ``screening_receipts`` columns a history row copies VERBATIM, in one
@@ -723,6 +753,7 @@ _RECEIPT_HISTORY_COPIED = (
     "created_at",
     "rendered_template_sha256",
     "screener_preferred",
+    "prompt_sender_kind",
 )
 
 #: The closed set of reasons a receipt head may move (write-once fix, PR-2).
@@ -789,6 +820,7 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
                 "REAL NOT NULL",
                 "TEXT",
                 "INTEGER",
+                "TEXT",
             ),
         )
     )
@@ -802,6 +834,16 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
         "new_admission_revision TEXT NOT NULL, new_policy_epoch INTEGER NOT NULL, "
         "superseded_at REAL NOT NULL)"
     )
+    # Pre-upgrade stores may already have ``screening_receipt_history`` without
+    # ``prompt_sender_kind`` (added with bridge-screen-v9 S-20iv); migrate
+    # additively so ``INSERT ... SELECT`` keeps copying every receipt column
+    # verbatim.
+    history_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(screening_receipt_history)").fetchall()
+    }
+    if "prompt_sender_kind" not in history_cols:
+        conn.execute("ALTER TABLE screening_receipt_history ADD COLUMN prompt_sender_kind TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_screening_receipt_history_message "
         "ON screening_receipt_history (owner_key, message_id)"
@@ -865,9 +907,13 @@ def _supersede_receipt(
         "UPDATE screening_receipts SET body_sha256 = ?, template_sha256 = ?, "
         "prompt_version = ?, model = ?, verdict = ?, categories = ?, envelope_digest = ?, "
         "admission_revision = ?, policy_epoch = ?, creator_generation = ?, created_at = ?, "
-        "rendered_template_sha256 = ?, screener_preferred = ? "
+        "rendered_template_sha256 = ?, screener_preferred = ?, prompt_sender_kind = ? "
         "WHERE owner_key = ? AND message_id = ?",
-        (*(head[name] for name in _RECEIPT_HISTORY_COPIED), key, message_id),
+        (
+            *(head[name] for name in _RECEIPT_HISTORY_COPIED),
+            key,
+            message_id,
+        ),
     )
     logger.info(
         "team bridge receipt superseded: row_ref=%s reason=%s",
@@ -4710,6 +4756,13 @@ class Store:
         # provenance only: the hub tuple is unchanged.
         if "screener_preferred" not in columns:
             conn.execute("ALTER TABLE screening_receipts ADD COLUMN screener_preferred INTEGER")
+        # ``prompt_sender_kind`` (bridge-screen-v9 S-20iv): the closed sender
+        # class rendered into the v9 prompt (``human|agent|integration|unknown``),
+        # NULL for pre-v9 prompts. Same additive, nullable, no-stamp rule; lets
+        # v9 cache lookups isolate sender classes without changing
+        # ``envelope_digest`` (preserving signed ``owner_releases``).
+        if "prompt_sender_kind" not in columns:
+            conn.execute("ALTER TABLE screening_receipts ADD COLUMN prompt_sender_kind TEXT")
 
     @staticmethod
     def _ensure_policy_serving_column(conn: sqlite3.Connection) -> None:
@@ -7687,6 +7740,7 @@ class Store:
         admission_revision: str,
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any]:
         """Record a reuse-cache verdict as THIS message's own receipt.
 
@@ -7759,6 +7813,11 @@ class Store:
                 raise StoreRefused(
                     "policy_stale", "the cached verdict is for another rendered template"
                 )
+            if not _prompt_sender_kind_matches(
+                source["prompt_sender_kind"],
+                expected_sender_kind=prompt_sender_kind,
+            ):
+                raise StoreRefused("policy_stale", "the cached verdict is for another sender class")
             decoded, damage, note = receipt_authority(owner, dict(policy), dict(source))
             if damage == RECEIPT_CORRUPT:
                 raise StoreRefused("proof_corrupt", note or "the cached receipt failed its checks")
@@ -7796,8 +7855,9 @@ class Store:
                     "INSERT INTO screening_receipts (owner_key, message_id, body_sha256, "
                     "template_sha256, prompt_version, model, verdict, categories, "
                     "envelope_digest, admission_revision, policy_epoch, creator_generation, "
-                    "created_at, rendered_template_sha256, screener_preferred) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "created_at, rendered_template_sha256, screener_preferred, "
+                    "prompt_sender_kind) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         key,
                         str(message_id),
@@ -7819,6 +7879,7 @@ class Store:
                         # as the verdict it copies (the consumer only ever
                         # hands a preferred one here).
                         source["screener_preferred"],
+                        source["prompt_sender_kind"],
                     ),
                 )
             conn.execute(
@@ -7842,6 +7903,7 @@ class Store:
         admission_revision: str,
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any] | None:
         """Reuse cache, keyed by the EXACT full admission fingerprint.
 
@@ -7860,10 +7922,15 @@ class Store:
                     if has_rendered
                     else "NULL AS rendered_template_sha256"
                 )
+                sender_kind_col = (
+                    "prompt_sender_kind"
+                    if "prompt_sender_kind" in columns
+                    else "NULL AS prompt_sender_kind"
+                )
                 rows = conn.execute(
                     "SELECT verdict, model, prompt_version, template_sha256, body_sha256, "
                     "categories, envelope_digest, admission_revision, policy_epoch, "
-                    f"creator_generation, {rendered_col} "
+                    f"creator_generation, {rendered_col}, {sender_kind_col} "
                     "FROM screening_receipts WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
                     "AND envelope_digest = ? ORDER BY created_at, message_id",
@@ -7882,6 +7949,11 @@ class Store:
                         expected_rendered_sha256=rendered_template_sha256,
                     ):
                         continue
+                    if not _prompt_sender_kind_matches(
+                        row["prompt_sender_kind"],
+                        expected_sender_kind=prompt_sender_kind,
+                    ):
+                        continue
                     return {
                         "verdict": row["verdict"],
                         "model": row["model"],
@@ -7890,6 +7962,7 @@ class Store:
                         "prompt_version": row["prompt_version"],
                         "template_sha256": row["template_sha256"],
                         "rendered_template_sha256": row["rendered_template_sha256"],
+                        "prompt_sender_kind": row["prompt_sender_kind"],
                         "body_sha256": row["body_sha256"],
                         "categories": json.loads(row["categories"]),
                         "envelope_digest": row["envelope_digest"],
@@ -8098,6 +8171,9 @@ class Store:
                         row["rendered_template_sha256"]
                         if "rendered_template_sha256" in row.keys()
                         else None
+                    ),
+                    "prompt_sender_kind": (
+                        row["prompt_sender_kind"] if "prompt_sender_kind" in row.keys() else None
                     ),
                     "verdict": row["verdict"],
                     "model": row["model"],
@@ -9439,6 +9515,7 @@ class Store:
         admission_revision: str,
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> dict[str, Any] | None:
         """ONE native consumption point for a cached verdict (A2/A3).
 
@@ -9487,7 +9564,7 @@ class Store:
                     "SELECT message_id, verdict, model, prompt_version, template_sha256, "
                     "body_sha256, categories, envelope_digest, admission_revision, "
                     "policy_epoch, creator_generation, screener_preferred, "
-                    "rendered_template_sha256 "
+                    "rendered_template_sha256, prompt_sender_kind "
                     "FROM screening_receipts "
                     "WHERE owner_key = ? AND body_sha256 = ? AND template_sha256 = ? "
                     "AND model = ? AND admission_revision = ? AND envelope_digest = ? "
@@ -9499,6 +9576,11 @@ class Store:
                     if not _rendered_template_matches(
                         row["rendered_template_sha256"],
                         expected_rendered_sha256=rendered_template_sha256,
+                    ):
+                        continue
+                    if not _prompt_sender_kind_matches(
+                        row["prompt_sender_kind"],
+                        expected_sender_kind=prompt_sender_kind,
                     ):
                         continue
                     # The checks themselves live in ONE pure function (S-RSA-3),
@@ -9562,6 +9644,7 @@ class Store:
         envelope_digest: str,
         engine_version: str,
         rendered_template_sha256: str | Collection[str] | None = None,
+        prompt_sender_kind: str | None = None,
     ) -> tuple[str, str | None] | None:
         """The model ANSWER already cached for this screening tuple, or None.
 
@@ -9593,7 +9676,7 @@ class Store:
                     return None
                 row = conn.execute(
                     "SELECT hold_code, failure_class, policy_epoch, creator_generation, "
-                    "engine_version, rendered_template_sha256 "
+                    "engine_version, rendered_template_sha256, prompt_sender_kind "
                     "FROM screening_answer_holds WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
                     "AND envelope_digest = ?",
@@ -9624,6 +9707,11 @@ class Store:
                 if not _rendered_template_matches(
                     row["rendered_template_sha256"],
                     expected_rendered_sha256=rendered_template_sha256,
+                ):
+                    return None
+                if not _prompt_sender_kind_matches(
+                    row["prompt_sender_kind"],
+                    expected_sender_kind=prompt_sender_kind,
                 ):
                     return None
                 if (
@@ -9665,6 +9753,7 @@ class Store:
         expected_epoch: int,
         failure_class: str | None = None,
         rendered_template_sha256: str = "",
+        prompt_sender_kind: str = "",
     ) -> None:
         """Cache ONE model-answer hold under the verdict cache's own key.
 
@@ -9716,9 +9805,9 @@ class Store:
                 conn.execute(
                     "INSERT INTO screening_answer_holds (owner_key, body_sha256, template_sha256, "
                     "model, admission_revision, envelope_digest, hold_code, prompt_version, "
-                    "failure_class, engine_version, rendered_template_sha256, policy_epoch, "
-                    "creator_generation, created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "failure_class, engine_version, rendered_template_sha256, prompt_sender_kind, "
+                    "policy_epoch, creator_generation, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT (owner_key, body_sha256, template_sha256, model, "
                     "admission_revision, envelope_digest) DO UPDATE SET "
                     "hold_code = excluded.hold_code, "
@@ -9726,6 +9815,7 @@ class Store:
                     "failure_class = excluded.failure_class, "
                     "engine_version = excluded.engine_version, "
                     "rendered_template_sha256 = excluded.rendered_template_sha256, "
+                    "prompt_sender_kind = excluded.prompt_sender_kind, "
                     "policy_epoch = excluded.policy_epoch, "
                     "creator_generation = excluded.creator_generation, "
                     "created_at = excluded.created_at "
@@ -9733,7 +9823,9 @@ class Store:
                     "OR screening_answer_holds.creator_generation <> excluded.creator_generation "
                     "OR screening_answer_holds.engine_version <> excluded.engine_version "
                     "OR screening_answer_holds.rendered_template_sha256 <> "
-                    "excluded.rendered_template_sha256",
+                    "excluded.rendered_template_sha256 "
+                    "OR screening_answer_holds.prompt_sender_kind <> "
+                    "excluded.prompt_sender_kind",
                     (
                         key,
                         body_sha256,
@@ -9746,6 +9838,7 @@ class Store:
                         _closed_failure_class(failure_class),
                         engine_version,
                         str(rendered_template_sha256 or ""),
+                        str(prompt_sender_kind or ""),
                         expected_epoch,
                         owner.enrollment_generation,
                         time.time(),
@@ -9877,6 +9970,7 @@ class Store:
         turn: str | None = None,
         failure_class: str | None = None,
         rendered_template_sha256: str | None = None,
+        prompt_sender_kind: str | None = None,
         privacy_decision_id: str | None = None,
     ) -> None:
         """Commit ONE logical outcome, fenced on every binding that matters.
@@ -10110,6 +10204,11 @@ class Store:
                     and _HEX64.fullmatch(rendered_template_sha256)
                     else None
                 )
+                fresh_sender_kind = (
+                    prompt_sender_kind
+                    if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                    else None
+                )
                 if existing is not None:
                     same = (
                         existing["verdict"] == receipt.verdict
@@ -10157,6 +10256,7 @@ class Store:
                                 "created_at": time.time(),
                                 "rendered_template_sha256": fresh_rendered,
                                 "screener_preferred": 1,
+                                "prompt_sender_kind": fresh_sender_kind,
                             },
                         )
                     elif not same and transition != "replay":
@@ -10176,8 +10276,8 @@ class Store:
                         "template_sha256, prompt_version, model, verdict, categories, "
                         "envelope_digest, admission_revision, policy_epoch, "
                         "creator_generation, created_at, rendered_template_sha256, "
-                        "screener_preferred) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "screener_preferred, prompt_sender_kind) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             key,
                             message_id,
@@ -10200,6 +10300,7 @@ class Store:
                             time.time(),
                             fresh_rendered,
                             1 if receipt.screener_preferred is True else 0,
+                            fresh_sender_kind,
                         ),
                     )
                 conn.execute(
@@ -12908,6 +13009,7 @@ class Store:
                             # no prompt was rendered and no model answered.
                             "rendered_template_sha256": None,
                             "screener_preferred": None,
+                            "prompt_sender_kind": None,
                         },
                     )
             else:

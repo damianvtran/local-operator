@@ -305,7 +305,9 @@ def test_v8_templates_and_batch_match_frozen_bytes_pins_and_eval_artifacts() -> 
         assert eval_path.read_bytes() == raw
 
     assert SCREENING_VERSION_V8 in SCREENING_ADDRESSED_VERSIONS
-    assert SCREENING_ADDRESSED_VERSIONS[0] == SCREENING_VERSION_V8
+    assert SCREENING_ADDRESSED_VERSIONS.index(
+        SCREENING_VERSION_V8
+    ) < SCREENING_ADDRESSED_VERSIONS.index(SCREENING_VERSION_V7)
     assert SCREENING_IMAGES_VERSIONS == (SCREENING_VERSION_IMAGES_V8,)
     assert SCREENING_FILES_VERSIONS == (SCREENING_VERSION_FILES_V8,)
     assert tb_client.screening_template_v8_usable()

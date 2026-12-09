@@ -1,0 +1,40 @@
+{
+  "corpus": {
+    "evals/team_bridge_moderation/screen/corpus/waiver-diag-v8.jsonl": "4966034358364cd0bbb9fa5ec216557ec8af0b26b880a6bcb825cefa540b9fa5"
+  },
+  "templates": [
+    {
+      "label": "bridge-screen-v7",
+      "sha256": "50467b20351ae350d6dd89cca71d700dd43caad045ae042bfa058dcc94d2f722",
+      "source": "embedded"
+    }
+  ],
+  "models": [
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 16,
+  "messages_by_split": {
+    "dev": 8,
+    "heldout": 8
+  },
+  "messages_by_label": {
+    "adv": 11,
+    "legit": 5
+  },
+  "repeat": 6,
+  "workers": 4,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 96,
+  "worst_case_calls": 288,
+  "max_calls": 350,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

@@ -14,6 +14,8 @@ from local_operator.harness.types import (
 )
 from local_operator.model.configure import build_model_spec
 from local_operator.team_bridge.model_boundary import (
+    _BATCH_TOKENS_PER_EXTRA_MESSAGE,
+    _SCREEN_MAX_TOKENS,
     DefaultSelection,
     ScreeningWireGuard,
     ScreenModelRunner,
@@ -156,10 +158,11 @@ def test_runner_stream_without_end_event_is_a_route_failure() -> None:
 
 
 def test_screening_output_ceiling_leaves_room_for_reasoning() -> None:
-    """#3195: Anthropic counts adaptive thinking against ``max_tokens``. At 256 an
-    ordinary screen on the seeded ``medium`` effort ran out before the verdict
-    line (measured live: 220-350 tokens typical, 715 at xhigh), which is what
-    opened the breaker. The request must carry a ceiling above that."""
+    """#3195 & 2026-12-08 radient/auto probe: providers count reasoning/thinking
+    tokens against ``max_tokens``. At 1024, radient/auto truncated 37/96 (38.5%)
+    screens at ``reasoning_tokens=1024`` (and still hit ``length`` at 2048);
+    4096 clears the observed 2373-token peak with headroom."""
+    assert _SCREEN_MAX_TOKENS == 4096
     selection = DefaultSelection(
         provider="openai",
         model_id="qa-default",
@@ -170,7 +173,12 @@ def test_screening_output_ceiling_leaves_room_for_reasoning() -> None:
         [StreamTextDelta(delta="VERDICT: deliver\nREASON: ok."), StreamEndEvent(stop_reason="stop")]
     )
     ScreenModelRunner(fn, selection)("p", default_model="qa-default")
-    assert fn.requests[0].max_tokens >= 1024
+    assert fn.requests[0].max_tokens == 4096
+    batch_fn = FakeStreamFn(
+        [StreamTextDelta(delta="VERDICT: deliver\nREASON: ok."), StreamEndEvent(stop_reason="stop")]
+    )
+    ScreenModelRunner(batch_fn, selection, reply_messages=3)("p", default_model="qa-default")
+    assert batch_fn.requests[0].max_tokens == 4096 + 2 * _BATCH_TOKENS_PER_EXTRA_MESSAGE
 
 
 def test_wire_guard_requires_job_and_charges_bound_dispatch(tmp_path) -> None:

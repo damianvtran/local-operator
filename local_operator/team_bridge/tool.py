@@ -359,13 +359,15 @@ CONVERSATION_READ_DEFAULT_LIMIT = 20
 
 #: Per-row fields dropped from the MODEL-FACING copy of a channel read only.
 #: ``body_hash`` is a 64-hex integrity digest the model cannot use (bodies are
-#: verified host-side in ``_restore_own_bodies``); ``sender_delivery_summary``
-#: is the hub's per-recipient delivery rollup for the sender's UI. Nothing reads
-#: either from the model text: the transcript renderers (``harness/rows.py``
-#: ``_bridge_json_tail``) parse ``details["content"]``, which keeps the raw page.
-_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset(
-    {"body_hash", "sender_delivery_summary", "file_read", "files", "files_hash"}
-)
+#: verified host-side in ``_restore_own_bodies``); ``file_read``, ``files``, and
+#: ``files_hash`` are projected separately below. ``sender_delivery_summary`` is
+#: intentionally KEPT on the model copy: agent-server attaches it strictly to the
+#: caller's own sent messages under the S-1/S-2 anti-oracle privacy contract
+#: (``pending_screening`` / ``reported`` / ``not_reviewed_24h`` — never exposing
+#: hold vs bounce vs admit), allowing an agent to detect an offline or jammed
+#: receiver. The transcript renderers (``harness/rows.py`` ``_bridge_json_tail``)
+#: still parse ``details["content"]``, which keeps the full raw page.
+_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset({"body_hash", "file_read", "files", "files_hash"})
 
 # Per-row outcomes keyed by object identity, not by the untrusted page's IDs:
 # a duplicate row ID must not inherit a different row's context-read outcome.

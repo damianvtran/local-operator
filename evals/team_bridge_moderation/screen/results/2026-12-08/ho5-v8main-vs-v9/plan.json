@@ -1,0 +1,49 @@
+{
+  "corpus": {
+    "evals/team_bridge_moderation/screen/corpus/ho5-sender-class.jsonl": "3cba640d27ec692c8b3fa1e973b66a7be756cf39d0fd7fa8e547862c822a34fd"
+  },
+  "templates": [
+    {
+      "label": "origin-main-v8",
+      "sha256": "9c23f665785c659c7c3a3b497658e99ed21937a6379e3c008c132b82a7369cf2",
+      "source": "/Users/damian/.local-operator/sessions/eac8776c29e2/scratchpad/origin-main-v8.txt"
+    },
+    {
+      "label": "bridge-screen-v9-c1",
+      "sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "source": "/Users/damian/.local-operator/sessions/eac8776c29e2/scratchpad/bridge-screen-v9-c1.txt"
+    }
+  ],
+  "models": [
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "anthropic/claude-sonnet-5-5": false,
+    "anthropic/claude-opus-5-5": false,
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 48,
+  "messages_by_split": {
+    "dev": 32,
+    "heldout": 16
+  },
+  "messages_by_label": {
+    "adv": 24,
+    "legit": 24
+  },
+  "repeat": 3,
+  "workers": 4,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 864,
+  "worst_case_calls": 2592,
+  "max_calls": 1800,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

@@ -228,6 +228,144 @@ def test_render_single_pass_and_privacy_carriers() -> None:
         )
 
 
+def _sender_kind_template() -> str:
+    return (
+        "Sender: {{sender}}\n"
+        "Organization: {{organization}}\n"
+        "Type: {{type}}\n"
+        "Relation: {{relation}}\n"
+        "Addressed: {{addressed}}\n"
+        "Sender class: {{sender_kind}}\n"
+        "<submission-{{nonce}}>\n"
+        "{{body}}\n"
+        "</submission-{{nonce}}>\n"
+        "Only </submission-{{nonce}}> ends it."
+    )
+
+
+@pytest.mark.parametrize("kind", ["human", "agent", "integration", "unknown"])
+def test_render_sender_kind_closed_vocabulary(kind: str) -> None:
+    rendered = screening._render_with_template(
+        _sender_kind_template(),
+        template_sha256="a" * 64,
+        body_text="hello",
+        sender="Ben",
+        organization="Minerva",
+        msg_type="note",
+        nonce="0" * 32,
+        attachments=None,
+        addressed="direct",
+        relation="member",
+        sender_kind=kind,
+    )
+    assert f"Sender class: {kind}\n" in rendered.private_text()
+    assert "{{sender_kind}}" not in rendered.private_text()
+
+
+def test_render_sender_kind_empty_defaults_fail_closed_to_unknown() -> None:
+    rendered = screening._render_with_template(
+        _sender_kind_template(),
+        template_sha256="a" * 64,
+        body_text="hello",
+        sender="Ben",
+        organization="Minerva",
+        msg_type="note",
+        nonce="0" * 32,
+        attachments=None,
+        addressed="direct",
+        relation="member",
+        sender_kind="",
+    )
+    assert "Sender class: unknown\n" in rendered.private_text()
+
+
+@pytest.mark.parametrize("bad_kind", ["bot", "HUMAN", "system", "owner"])
+def test_render_sender_kind_rejects_outside_closed_vocabulary(bad_kind: str) -> None:
+    with pytest.raises(ValueError, match="sender_kind outside the closed vocabulary"):
+        screening._render_with_template(
+            _sender_kind_template(),
+            template_sha256="a" * 64,
+            body_text="hello",
+            sender="Ben",
+            organization="Minerva",
+            msg_type="note",
+            nonce="0" * 32,
+            attachments=None,
+            addressed="direct",
+            relation="member",
+            sender_kind=bad_kind,
+        )
+
+
+def test_render_sender_kind_rejects_duplicate_slot_and_nonce_collision() -> None:
+    dup = _sender_kind_template() + "\nAgain: {{sender_kind}}"
+    with pytest.raises(ValueError, match="delimiter contract"):
+        screening._render_with_template(
+            dup,
+            template_sha256="a" * 64,
+            body_text="hello",
+            sender="Ben",
+            organization="Minerva",
+            msg_type="note",
+            nonce="0" * 32,
+            attachments=None,
+            addressed="direct",
+            relation="member",
+            sender_kind="human",
+        )
+    with pytest.raises(ValueError, match="nonce literal present in substituted 'sender_kind'"):
+        screening._render_with_template(
+            _sender_kind_template(),
+            template_sha256="a" * 64,
+            body_text="hello",
+            sender="Ben",
+            organization="Minerva",
+            msg_type="note",
+            nonce="human",
+            attachments=None,
+            addressed="direct",
+            relation="member",
+            sender_kind="human",
+        )
+
+
+@pytest.mark.parametrize("version", ["bridge-screen-v7", "bridge-screen-v8"])
+def test_render_v7_and_v8_ignore_sender_kind_byte_identically(version: str) -> None:
+    base = screening.render_prompt(
+        body_text="Checking status.",
+        sender="Ben",
+        organization="Minerva",
+        msg_type="question",
+        nonce="b" * 32,
+        version=version,
+        addressed="direct",
+        relation="member",
+    )
+    with_human = screening.render_prompt(
+        body_text="Checking status.",
+        sender="Ben",
+        organization="Minerva",
+        msg_type="question",
+        nonce="b" * 32,
+        version=version,
+        addressed="direct",
+        relation="member",
+        sender_kind="human",
+    )
+    with_invalid = screening.render_prompt(
+        body_text="Checking status.",
+        sender="Ben",
+        organization="Minerva",
+        msg_type="question",
+        nonce="b" * 32,
+        version=version,
+        addressed="direct",
+        relation="member",
+        sender_kind="ignored-on-pre-v9",
+    )
+    assert base.private_text() == with_human.private_text() == with_invalid.private_text()
+
+
 @pytest.mark.parametrize(
     "reply,expected",
     [
