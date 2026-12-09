@@ -191,6 +191,20 @@ async def _boot(pilot, app: OperatorApp) -> None:
             return
 
 
+_OPEN_CONTROLLERS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    yield
+    while _OPEN_CONTROLLERS:
+        controller = _OPEN_CONTROLLERS.pop()
+        try:
+            controller.close()
+        finally:
+            controller.auth_store.close()
+
+
 def _controller(tmp_path: Path):
     """The REAL ProviderController over a throwaway store.
 
@@ -201,7 +215,9 @@ def _controller(tmp_path: Path):
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    return ProviderController(AuthStore(tmp_path / "auth.db"))
+    controller = ProviderController(AuthStore(tmp_path / "auth.db"))
+    _OPEN_CONTROLLERS.append(controller)
+    return controller
 
 
 async def _run_login(pilot, app: OperatorApp, provider: str) -> None:

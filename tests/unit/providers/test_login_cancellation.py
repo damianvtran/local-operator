@@ -233,11 +233,27 @@ async def test_no_signal_means_the_flow_behaves_exactly_as_before() -> None:
 # -- the seam that was missing: ProviderController.login ---------------------
 
 
+_OPEN_CONTROLLERS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    yield
+    while _OPEN_CONTROLLERS:
+        controller = _OPEN_CONTROLLERS.pop()
+        try:
+            controller.close()
+        finally:
+            controller.auth_store.close()
+
+
 def _controller(tmp_path: Any) -> Any:
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    return ProviderController(AuthStore(tmp_path / "auth.db"))
+    controller = ProviderController(AuthStore(tmp_path / "auth.db"))
+    _OPEN_CONTROLLERS.append(controller)
+    return controller
 
 
 async def test_the_controller_forwards_its_signal_to_the_provider(

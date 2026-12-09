@@ -44,11 +44,27 @@ from tests.unit.tui.test_app_pilot import FakeSession, _factory
 pytestmark = pytest.mark.asyncio
 
 
+_OPEN_CONTROLLERS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    yield
+    while _OPEN_CONTROLLERS:
+        controller = _OPEN_CONTROLLERS.pop()
+        try:
+            controller.close()
+        finally:
+            controller.auth_store.close()
+
+
 def _controller(tmp_path: Path) -> Any:
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    return ProviderController(AuthStore(tmp_path / "auth.db"))
+    controller = ProviderController(AuthStore(tmp_path / "auth.db"))
+    _OPEN_CONTROLLERS.append(controller)
+    return controller
 
 
 def _notices(app: OperatorApp) -> list[str]:
