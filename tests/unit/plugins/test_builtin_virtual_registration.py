@@ -170,3 +170,48 @@ async def test_connected_accounts_mount_into_mcp_manager_with_lazy_discovery_and
     result2 = await manager2.discover_and_connect()
     assert result2.connected_servers == ["microsoft-365"]
     assert "google-workspace" not in manager2.get_all_server_names()
+
+
+@pytest.mark.asyncio
+async def test_needs_reauth_account_remains_mounted_as_auth_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account whose grant died must keep the built-in server visible as auth-required."""
+    cfg_root = tmp_path / "cfg"
+    cfg_root.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_root))
+    monkeypatch.setattr(mcp_manager_mod, "_sdk_available", lambda: False)
+
+    store = AuthStore(cfg_root / "auth.db", config_dir=cfg_root)
+    try:
+        upsert_plugin_account(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "account_id": "sub-dead-grant",
+                "email": "revoked@acme.com",
+                "account_type": "workspace",
+                "bundles": ["gmail_read_draft"],
+                "scopes": ["openid", "email"],
+                "access": "tok-dead",
+                "refresh": "rt-dead",
+                "expires": int(time.time() * 1000) - 60_000,
+                "client_mode": "broker",
+            },
+            label="Work",
+            config_root=cfg_root,
+            auth_store=store,
+        )
+        # Simulate AuthStore tombstoning the grant after an IdP invalid_grant refusal.
+        row = store.list_credentials(GOOGLE_WORKSPACE_AUTH_PROVIDER)[0]
+        assert (
+            store._mark_grant_dead(row.id, rejected_refresh_token="rt-dead", reason="invalid_grant")
+            is True
+        )
+    finally:
+        store.close()
+
+    manager = McpManager(tmp_path)
+    result = await manager.discover_and_connect()
+    assert manager.get_all_server_names() == ["google-workspace"]
+    assert manager.get_connection_status("google-workspace") == "auth-required"
+    assert result.connected_servers == []

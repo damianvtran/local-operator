@@ -12,12 +12,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -40,14 +41,20 @@ from local_operator.plugins._native_runtime import (
     enforce_send_safety_policy,
     format_byte_size,
     normalize_recipients,
+    normalize_string_list,
     request_with_auth_retry,
     resolve_account_tag_best_effort,
     resolve_attachment_files,
     resolve_upload_source,
+    sanitize_approval_line,
     strip_html_basic,
     tool_err,
     tool_ok,
     truncate_preview,
+    validate_header_value,
+    validate_mime_type,
+    validate_path_segment,
+    validate_recipients,
 )
 from local_operator.plugins.accounts import (
     GOOGLE_WORKSPACE_AUTH_PROVIDER,
@@ -116,8 +123,81 @@ _SCOPES_DRIVE_WRITE = (
 )
 
 
-def _q(segment: str) -> str:
-    return quote(str(segment).strip(), safe="")
+_DRIVE_RAW_QUERY_RE = re.compile(
+    r"(?:"
+    r"\b(?:name|fullText|mimeType|trashed|starred|sharedWithMe|modifiedTime|"
+    r"createdTime|viewedByMeTime|visibility|shortcutDetails\.targetId)\s*"
+    r"(?:=|!=|<=|>=|<|>|\bcontains\b)"
+    r"|\bin\s+(?:parents|owners|writers|readers)\b"
+    r"|\b(?:properties|appProperties)\s+has\s*\{"
+    r")"
+)
+
+
+def _q(segment: Any, *, field_name: str = "id") -> str:
+    return validate_path_segment(segment, field_name=field_name)
+
+
+def _validate_calendar_id(raw: Any) -> tuple[str, str]:
+    """Return ``(display_id, encoded_segment)`` for a calendar_id defaulting to 'primary'."""
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return "primary", "primary"
+    encoded = _q(raw, field_name="calendar_id")
+    return str(raw).strip(), encoded
+
+
+def _validate_drive_upload_uri(url: str) -> str:
+    """Ensure a Drive resumable upload Location header stays on trusted googleapis.com HTTPS."""
+    raw = url.strip()
+    parsed = urlsplit(raw)
+    if parsed.scheme != "https":
+        raise PluginApiError(
+            "Refused Google Drive resumable upload URI: only https:// is allowed.",
+            code="unsafe_url",
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise PluginApiError(
+            "Refused Google Drive resumable upload URI containing embedded credentials.",
+            code="unsafe_url",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise PluginApiError(
+            "Refused Google Drive resumable upload URI with invalid port.",
+            code="unsafe_url",
+        ) from exc
+    if port is not None and port != 443:
+        raise PluginApiError(
+            "Refused Google Drive resumable upload URI with non-standard port.",
+            code="unsafe_url",
+        )
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    suffix = ".googleapis.com"
+    is_googleapis = host == "www.googleapis.com" or (
+        host.endswith(suffix)
+        and len(host) > len(suffix)
+        and not host[: -len(suffix)].startswith(".")
+        and not host[: -len(suffix)].endswith(".")
+    )
+    if not is_googleapis:
+        raise PluginApiError(
+            f"Refused Google Drive resumable upload URI targeting untrusted host {host!r}.",
+            code="unsafe_url",
+        )
+    return raw
+
+
+def _format_approval_list(raw: Any) -> str:
+    if raw is None:
+        return "none"
+    if isinstance(raw, str):
+        cleaned = sanitize_approval_line(raw)
+        return cleaned or "none"
+    if isinstance(raw, (list, tuple)):
+        items = [sanitize_approval_line(x) for x in raw if sanitize_approval_line(x)]
+        return ", ".join(items) if items else "none"
+    return sanitize_approval_line(raw) or "none"
 
 
 def _escape_drive_q_literal(value: str) -> str:
@@ -397,9 +477,9 @@ class GoogleWorkspaceVirtualServer:
             params["q"] = query
         if args.get("include_spam_trash"):
             params["includeSpamTrash"] = "true"
-        label_ids = args.get("label_ids")
-        if isinstance(label_ids, list) and label_ids:
-            params["labelIds"] = [str(lbl) for lbl in label_ids if str(lbl).strip()]
+        label_ids = normalize_string_list(args.get("label_ids"), field_name="label_ids")
+        if label_ids:
+            params["labelIds"] = label_ids
 
         resp = await self._api_call(
             resolved,
@@ -412,17 +492,21 @@ class GoogleWorkspaceVirtualServer:
         raw_refs = payload.get("messages") or []
         header = format_account_header(resolved)
         if not raw_refs:
-            return f"{header}\nNo Gmail messages matched query {query!r}.", {"messages": []}
+            return (
+                f"{header}\nNo Gmail messages matched query {query!r}.",
+                {"account": resolved.summary.account_id, "messages": []},
+            )
 
         sem = asyncio.Semaphore(5)
 
         async def _fetch_meta(msg_ref: dict[str, Any]) -> dict[str, Any]:
             mid = str(msg_ref.get("id") or "")
+            mid_seg = _q(mid, field_name="message_id")
             async with sem:
                 detail_resp = await self._api_call(
                     resolved,
                     method="GET",
-                    url=f"{GMAIL_API_BASE}/messages/{_q(mid)}",
+                    url=f"{GMAIL_API_BASE}/messages/{mid_seg}",
                     params={
                         "format": "metadata",
                         "metadataHeaders": ["From", "To", "Subject", "Date"],
@@ -457,15 +541,14 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_GMAIL_READ, missing_bundle="gmail_read_draft"
         )
-        message_id = str(args.get("message_id") or "").strip()
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
+        message_id_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
         max_chars = max(500, min(int(args.get("max_body_chars") or 20000), 100000))
 
         resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{GMAIL_API_BASE}/messages/{_q(message_id)}",
+            url=f"{GMAIL_API_BASE}/messages/{message_id_seg}",
             params={"format": "full"},
             missing_bundle="gmail_read_draft",
         )
@@ -510,15 +593,14 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_GMAIL_READ, missing_bundle="gmail_read_draft"
         )
-        thread_id = str(args.get("thread_id") or "").strip()
-        if not thread_id:
-            raise PluginApiError("`thread_id` is required.", code="invalid_args")
+        thread_id_seg = _q(args.get("thread_id"), field_name="thread_id")
+        thread_id = str(args["thread_id"]).strip()
         max_chars = max(500, min(int(args.get("max_body_chars") or 20000), 100000))
 
         resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{GMAIL_API_BASE}/threads/{_q(thread_id)}",
+            url=f"{GMAIL_API_BASE}/threads/{thread_id_seg}",
             params={"format": "full"},
             missing_bundle="gmail_read_draft",
         )
@@ -573,13 +655,25 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_GMAIL_DRAFT, missing_bundle="gmail_read_draft"
         )
-        to = normalize_recipients(args.get("to"))
+        to = validate_recipients(args.get("to"), field_name="to")
         if not to:
             raise PluginApiError("At least one `to` recipient is required.", code="invalid_args")
-        subject = str(args.get("subject") or "")
+        raw_subject = args.get("subject")
+        subject = validate_header_value(
+            raw_subject if raw_subject is not None else "", field_name="subject"
+        )
         body = str(args.get("body") or "")
-        cc = normalize_recipients(args.get("cc"))
-        bcc = normalize_recipients(args.get("bcc"))
+        cc = validate_recipients(args.get("cc"), field_name="cc")
+        bcc = validate_recipients(args.get("bcc"), field_name="bcc")
+        reply_to_message_id: str | None = None
+        if args.get("reply_to_message_id") is not None:
+            reply_to_message_id = (
+                validate_header_value(args["reply_to_message_id"], field_name="reply_to_message_id")
+                or None
+            )
+        thread_id: str | None = None
+        if args.get("thread_id") is not None:
+            thread_id = validate_header_value(args["thread_id"], field_name="thread_id") or None
         attachments = resolve_attachment_files(
             args.get("attachments"),
             cwd=ctx.cwd,
@@ -592,16 +686,12 @@ class GoogleWorkspaceVirtualServer:
             cc=cc,
             bcc=bcc,
             html=bool(args.get("html")),
-            reply_to_message_id=(
-                str(args["reply_to_message_id"]).strip()
-                if args.get("reply_to_message_id")
-                else None
-            ),
+            reply_to_message_id=reply_to_message_id,
             attachments=attachments,
         )
         msg_obj: dict[str, Any] = {"raw": raw}
-        if args.get("thread_id"):
-            msg_obj["threadId"] = str(args["thread_id"]).strip()
+        if thread_id:
+            msg_obj["threadId"] = thread_id
 
         resp = await self._api_call(
             resolved,
@@ -624,13 +714,12 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_GMAIL_MODIFY, missing_bundle="gmail_send"
         )
-        message_id = str(args.get("message_id") or "").strip()
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
-        add_ids = [str(x).strip() for x in (args.get("add_label_ids") or []) if str(x).strip()]
-        remove_ids = [
-            str(x).strip() for x in (args.get("remove_label_ids") or []) if str(x).strip()
-        ]
+        message_id_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
+        add_ids = normalize_string_list(args.get("add_label_ids"), field_name="add_label_ids")
+        remove_ids = normalize_string_list(
+            args.get("remove_label_ids"), field_name="remove_label_ids"
+        )
         if not add_ids and not remove_ids:
             raise PluginApiError(
                 "Provide at least one of `add_label_ids` or `remove_label_ids`.",
@@ -639,7 +728,7 @@ class GoogleWorkspaceVirtualServer:
         resp = await self._api_call(
             resolved,
             method="POST",
-            url=f"{GMAIL_API_BASE}/messages/{_q(message_id)}/modify",
+            url=f"{GMAIL_API_BASE}/messages/{message_id_seg}/modify",
             json_body={"addLabelIds": add_ids, "removeLabelIds": remove_ids},
             missing_bundle="gmail_send",
         )
@@ -659,14 +748,26 @@ class GoogleWorkspaceVirtualServer:
             missing_bundle="gmail_send",
             require_explicit_when_multiple=True,
         )
-        to = normalize_recipients(args.get("to"))
+        to = validate_recipients(args.get("to"), field_name="to")
         if not to:
             raise PluginApiError("At least one `to` recipient is required.", code="invalid_args")
-        subject = str(args.get("subject") or "")
+        raw_subject = args.get("subject")
+        subject = validate_header_value(
+            raw_subject if raw_subject is not None else "", field_name="subject"
+        )
         body = str(args.get("body") or "")
-        cc = normalize_recipients(args.get("cc"))
-        bcc = normalize_recipients(args.get("bcc"))
-        raw_atts = args.get("attachments") or []
+        cc = validate_recipients(args.get("cc"), field_name="cc")
+        bcc = validate_recipients(args.get("bcc"), field_name="bcc")
+        reply_to_message_id: str | None = None
+        if args.get("reply_to_message_id") is not None:
+            reply_to_message_id = (
+                validate_header_value(args["reply_to_message_id"], field_name="reply_to_message_id")
+                or None
+            )
+        thread_id: str | None = None
+        if args.get("thread_id") is not None:
+            thread_id = validate_header_value(args["thread_id"], field_name="thread_id") or None
+        raw_atts = normalize_string_list(args.get("attachments"), field_name="attachments")
 
         approval_text = describe_email_approval(
             action="Send Gmail message",
@@ -700,16 +801,12 @@ class GoogleWorkspaceVirtualServer:
             cc=cc,
             bcc=bcc,
             html=bool(args.get("html")),
-            reply_to_message_id=(
-                str(args["reply_to_message_id"]).strip()
-                if args.get("reply_to_message_id")
-                else None
-            ),
+            reply_to_message_id=reply_to_message_id,
             attachments=attachments,
         )
         payload: dict[str, Any] = {"raw": raw}
-        if args.get("thread_id"):
-            payload["threadId"] = str(args["thread_id"]).strip()
+        if thread_id:
+            payload["threadId"] = thread_id
 
         resp = await self._api_call(
             resolved,
@@ -734,7 +831,7 @@ class GoogleWorkspaceVirtualServer:
             missing_bundle="gmail_send",
             require_explicit_when_multiple=True,
         )
-        draft_id = str(args.get("draft_id") or "").strip()
+        draft_id = validate_header_value(args.get("draft_id"), field_name="draft_id")
         if not draft_id:
             raise PluginApiError("`draft_id` is required.", code="invalid_args")
 
@@ -799,7 +896,7 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_CALENDAR_READ, missing_bundle="calendar"
         )
-        calendar_id = str(args.get("calendar_id") or "primary").strip()
+        calendar_id, calendar_seg = _validate_calendar_id(args.get("calendar_id"))
         max_results = max(1, min(int(args.get("max_results") or 25), 100))
         params: dict[str, Any] = {"maxResults": max_results}
         single_events = args.get("single_events", True)
@@ -816,14 +913,17 @@ class GoogleWorkspaceVirtualServer:
         resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{CALENDAR_API_BASE}/calendars/{_q(calendar_id)}/events",
+            url=f"{CALENDAR_API_BASE}/calendars/{calendar_seg}/events",
             params=params,
             missing_bundle="calendar",
         )
         items = resp.json().get("items") or []
         header = format_account_header(resolved)
         if not items:
-            return f"{header}\nNo events found in calendar {calendar_id!r}.", {"events": []}
+            return (
+                f"{header}\nNo events found in calendar {calendar_id!r}.",
+                {"account": resolved.summary.account_id, "events": []},
+            )
 
         lines = [header, f"Events in {calendar_id!r} ({len(items)}):"]
         for ev in items:
@@ -844,15 +944,14 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_CALENDAR_READ, missing_bundle="calendar"
         )
-        calendar_id = str(args.get("calendar_id") or "primary").strip()
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
+        _calendar_id, calendar_seg = _validate_calendar_id(args.get("calendar_id"))
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
 
         resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{CALENDAR_API_BASE}/calendars/{_q(calendar_id)}/events/{_q(event_id)}",
+            url=f"{CALENDAR_API_BASE}/calendars/{calendar_seg}/events/{event_seg}",
             missing_bundle="calendar",
         )
         ev = resp.json()
@@ -892,10 +991,10 @@ class GoogleWorkspaceVirtualServer:
         if not summary or not start or not end:
             raise PluginApiError("`summary`, `start`, and `end` are required.", code="invalid_args")
 
-        calendar_id = str(args.get("calendar_id") or "primary").strip()
+        _calendar_id, calendar_seg = _validate_calendar_id(args.get("calendar_id"))
         all_day = bool(args.get("all_day"))
         tz = str(args["timezone"]).strip() if args.get("timezone") else None
-        attendees = normalize_recipients(args.get("attendees"))
+        attendees = validate_recipients(args.get("attendees"), field_name="attendees")
 
         if attendees:
             approval_text = self._describe_calendar_write(
@@ -924,13 +1023,15 @@ class GoogleWorkspaceVirtualServer:
             body["attendees"] = [{"email": email} for email in attendees]
 
         params: dict[str, Any] = {}
-        if attendees:
-            params["sendUpdates"] = str(args.get("send_updates") or "all")
+        if args.get("send_updates") is not None:
+            params["sendUpdates"] = str(args["send_updates"])
+        elif attendees:
+            params["sendUpdates"] = "all"
 
         resp = await self._api_call(
             resolved,
             method="POST",
-            url=f"{CALENDAR_API_BASE}/calendars/{_q(calendar_id)}/events",
+            url=f"{CALENDAR_API_BASE}/calendars/{calendar_seg}/events",
             params=params or None,
             json_body=body,
             missing_bundle="calendar",
@@ -952,12 +1053,15 @@ class GoogleWorkspaceVirtualServer:
             missing_bundle="calendar",
             require_explicit_when_multiple=has_external,
         )
-        calendar_id = str(args.get("calendar_id") or "primary").strip()
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
+        _calendar_id, calendar_seg = _validate_calendar_id(args.get("calendar_id"))
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
 
-        attendees = normalize_recipients(args.get("attendees")) if "attendees" in args else []
+        attendees = (
+            validate_recipients(args.get("attendees"), field_name="attendees")
+            if "attendees" in args
+            else []
+        )
         if attendees:
             approval_text = self._describe_calendar_write(
                 "Update Google Calendar event", args, ctx.cwd
@@ -995,13 +1099,15 @@ class GoogleWorkspaceVirtualServer:
             raise PluginApiError("Provide at least one field to update.", code="invalid_args")
 
         params: dict[str, Any] = {}
-        if attendees:
-            params["sendUpdates"] = str(args.get("send_updates") or "all")
+        if args.get("send_updates") is not None:
+            params["sendUpdates"] = str(args["send_updates"])
+        elif attendees:
+            params["sendUpdates"] = "all"
 
         resp = await self._api_call(
             resolved,
             method="PATCH",
-            url=f"{CALENDAR_API_BASE}/calendars/{_q(calendar_id)}/events/{_q(event_id)}",
+            url=f"{CALENDAR_API_BASE}/calendars/{calendar_seg}/events/{event_seg}",
             params=params or None,
             json_body=patch,
             missing_bundle="calendar",
@@ -1023,14 +1129,15 @@ class GoogleWorkspaceVirtualServer:
             missing_bundle="calendar",
             require_explicit_when_multiple=True,
         )
-        calendar_id = str(args.get("calendar_id") or "primary").strip()
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
+        calendar_id, calendar_seg = _validate_calendar_id(args.get("calendar_id"))
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
 
         approval_text = (
-            f"Delete Google Calendar event\nAccount: {resolved.summary.display_tag}\n"
-            f"Calendar: {calendar_id}\nEvent ID: {event_id}"
+            f"Delete Google Calendar event\n"
+            f"Account: {sanitize_approval_line(resolved.summary.display_tag)}\n"
+            f"Calendar: {sanitize_approval_line(calendar_id)}\n"
+            f"Event ID: {sanitize_approval_line(event_id)}"
         )
         refusal = await enforce_send_safety_policy(
             GOOGLE_WORKSPACE_PLUGIN_ID,
@@ -1046,7 +1153,7 @@ class GoogleWorkspaceVirtualServer:
         await self._api_call(
             resolved,
             method="DELETE",
-            url=f"{CALENDAR_API_BASE}/calendars/{_q(calendar_id)}/events/{_q(event_id)}",
+            url=f"{CALENDAR_API_BASE}/calendars/{calendar_seg}/events/{event_seg}",
             params=params,
             missing_bundle="calendar",
         )
@@ -1082,9 +1189,10 @@ class GoogleWorkspaceVirtualServer:
             clauses.append("sharedWithMe = true")
         if args.get("query"):
             raw_q = str(args["query"]).strip()
-            # If caller passed a plain search phrase without Drive operators,
-            # wrap as fullText/name contains so simple queries work seamlessly.
-            if any(op in raw_q for op in ("=", " contains ", " in parents", " and ", " or ")):
+            # Only pass through raw Drive filter syntax when explicitly requested
+            # or when a concrete Drive field/operator predicate is detected; wrap
+            # natural-language phrases (including words like "and"/"or") safely.
+            if args.get("raw_query") or _DRIVE_RAW_QUERY_RE.search(raw_q):
                 clauses.append(f"({raw_q})")
             else:
                 escaped = _escape_drive_q_literal(raw_q)
@@ -1096,8 +1204,9 @@ class GoogleWorkspaceVirtualServer:
             "fields": "files(id,name,mimeType,size,modifiedTime,webViewLink,parents)",
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
-            "q": " and ".join(clauses),
         }
+        if clauses:
+            params["q"] = " and ".join(clauses)
         resp = await self._api_call(
             resolved,
             method="GET",
@@ -1108,7 +1217,10 @@ class GoogleWorkspaceVirtualServer:
         files = resp.json().get("files") or []
         header = format_account_header(resolved)
         if not files:
-            return f"{header}\nNo Google Drive files matched.", {"files": []}
+            return (
+                f"{header}\nNo Google Drive files matched.",
+                {"account": resolved.summary.account_id, "files": []},
+            )
 
         lines = [header, f"Found {len(files)} Drive file(s):"]
         for item in files:
@@ -1138,14 +1250,13 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_DRIVE_READ, missing_bundle="drive"
         )
-        file_id = str(args.get("file_id") or "").strip()
-        if not file_id:
-            raise PluginApiError("`file_id` is required.", code="invalid_args")
+        file_seg = _q(args.get("file_id"), field_name="file_id")
+        file_id = str(args["file_id"]).strip()
 
         resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{DRIVE_API_BASE}/files/{_q(file_id)}",
+            url=f"{DRIVE_API_BASE}/files/{file_seg}",
             params={
                 "fields": (
                     "id,name,mimeType,size,modifiedTime,createdTime,"
@@ -1175,15 +1286,14 @@ class GoogleWorkspaceVirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_DRIVE_READ, missing_bundle="drive"
         )
-        file_id = str(args.get("file_id") or "").strip()
-        if not file_id:
-            raise PluginApiError("`file_id` is required.", code="invalid_args")
+        file_seg = _q(args.get("file_id"), field_name="file_id")
+        file_id = str(args["file_id"]).strip()
         max_bytes = max(1024, min(int(args.get("max_bytes") or 200_000), DRIVE_READ_HARD_MAX_BYTES))
 
         meta_resp = await self._api_call(
             resolved,
             method="GET",
-            url=f"{DRIVE_API_BASE}/files/{_q(file_id)}",
+            url=f"{DRIVE_API_BASE}/files/{file_seg}",
             params={"fields": "id,name,mimeType,size", "supportsAllDrives": "true"},
             missing_bundle="drive",
         )
@@ -1194,13 +1304,16 @@ class GoogleWorkspaceVirtualServer:
         if mime_type in _GOOGLE_EXPORT_MIMES or mime_type.startswith(
             "application/vnd.google-apps."
         ):
-            export_mime = str(
-                args.get("export_mime_type") or _GOOGLE_EXPORT_MIMES.get(mime_type) or "text/plain"
+            raw_export_mime = args.get("export_mime_type")
+            export_mime = validate_mime_type(
+                str(raw_export_mime)
+                if raw_export_mime is not None
+                else (_GOOGLE_EXPORT_MIMES.get(mime_type) or "text/plain")
             )
             dl_resp = await self._api_call(
                 resolved,
                 method="GET",
-                url=f"{DRIVE_API_BASE}/files/{_q(file_id)}/export",
+                url=f"{DRIVE_API_BASE}/files/{file_seg}/export",
                 params={"mimeType": export_mime},
                 headers={"Accept": "*/*"},
                 missing_bundle="drive",
@@ -1219,7 +1332,7 @@ class GoogleWorkspaceVirtualServer:
             dl_resp = await self._api_call(
                 resolved,
                 method="GET",
-                url=f"{DRIVE_API_BASE}/files/{_q(file_id)}",
+                url=f"{DRIVE_API_BASE}/files/{file_seg}",
                 params={"alt": "media", "supportsAllDrives": "true"},
                 headers={"Accept": "*/*"},
                 missing_bundle="drive",
@@ -1353,14 +1466,16 @@ class GoogleWorkspaceVirtualServer:
                 missing_bundle="drive",
                 timeout_s=UPLOAD_HTTP_TIMEOUT_S,
             )
-            upload_uri = init_resp.headers.get("Location") or init_resp.headers.get("location")
-            if not upload_uri:
+            raw_upload_uri = init_resp.headers.get("Location") or init_resp.headers.get("location")
+            if not raw_upload_uri:
                 raise PluginApiError(
                     "Google Drive resumable upload did not return a session Location URI.",
                     code="upload_failed",
                 )
+            upload_uri = _validate_drive_upload_uri(raw_upload_uri)
 
-            uploaded = {}
+            uploaded: dict[str, Any] = {}
+            completed = False
             chunk_size = max(256 * 1024, self._resumable_chunk_bytes)
             for start, end, chunk in source.iter_chunks(chunk_size):
                 chunk_resp = await self._api_call(
@@ -1377,7 +1492,25 @@ class GoogleWorkspaceVirtualServer:
                     timeout_s=UPLOAD_HTTP_TIMEOUT_S,
                 )
                 if chunk_resp.status_code in (200, 201):
-                    uploaded = chunk_resp.json()
+                    try:
+                        body_json = chunk_resp.json()
+                    except ValueError as exc:
+                        raise PluginApiError(
+                            "Google Drive resumable upload returned invalid JSON upon completion.",
+                            code="upload_failed",
+                            status_code=chunk_resp.status_code,
+                        ) from exc
+                    if (
+                        not isinstance(body_json, dict)
+                        or not str(body_json.get("id") or "").strip()
+                    ):
+                        raise PluginApiError(
+                            "Google Drive resumable upload completed without a Drive file ID.",
+                            code="upload_failed",
+                            status_code=chunk_resp.status_code,
+                        )
+                    uploaded = body_json
+                    completed = True
                     break
                 if chunk_resp.status_code != 308:
                     raise PluginApiError(
@@ -1386,6 +1519,11 @@ class GoogleWorkspaceVirtualServer:
                         code="upload_failed",
                         status_code=chunk_resp.status_code,
                     )
+            if not completed:
+                raise PluginApiError(
+                    "Google Drive resumable upload did not finalize after sending all chunks.",
+                    code="upload_failed",
+                )
             mode = "resumable"
 
         return (
@@ -1409,9 +1547,8 @@ class GoogleWorkspaceVirtualServer:
             missing_bundle="drive",
             require_explicit_when_multiple=True,
         )
-        file_id = str(args.get("file_id") or "").strip()
-        if not file_id:
-            raise PluginApiError("`file_id` is required.", code="invalid_args")
+        file_seg = _q(args.get("file_id"), field_name="file_id")
+        file_id = str(args["file_id"]).strip()
         role = str(args.get("role") or "reader").strip()
         share_type = str(args.get("share_type") or "user").strip()
         email_address = str(args.get("email_address") or "").strip()
@@ -1429,8 +1566,11 @@ class GoogleWorkspaceVirtualServer:
 
         target_desc = email_address or domain or "anyone with the link"
         approval_text = (
-            f"Share Google Drive file\nAccount: {resolved.summary.display_tag}\n"
-            f"File ID: {file_id}\nRole: {role}\nTarget: {share_type} ({target_desc})"
+            f"Share Google Drive file\n"
+            f"Account: {sanitize_approval_line(resolved.summary.display_tag)}\n"
+            f"File ID: {sanitize_approval_line(file_id)}\n"
+            f"Role: {sanitize_approval_line(role)}\n"
+            f"Target: {sanitize_approval_line(share_type)} ({sanitize_approval_line(target_desc)})"
         )
         if args.get("message"):
             approval_text += f"\nMessage: {truncate_preview(str(args['message']))}"
@@ -1460,7 +1600,7 @@ class GoogleWorkspaceVirtualServer:
         resp = await self._api_call(
             resolved,
             method="POST",
-            url=f"{DRIVE_API_BASE}/files/{_q(file_id)}/permissions",
+            url=f"{DRIVE_API_BASE}/files/{file_seg}/permissions",
             params=params,
             json_body=body,
             missing_bundle="drive",
@@ -1480,20 +1620,24 @@ class GoogleWorkspaceVirtualServer:
         acct = self._account_tag(args)
         attendees = normalize_recipients(args.get("attendees"))
         lines = [
-            action,
-            f"Account: {acct}",
-            f"Calendar: {args.get('calendar_id') or 'primary'}",
+            sanitize_approval_line(action),
+            f"Account: {sanitize_approval_line(acct)}",
+            f"Calendar: {sanitize_approval_line(args.get('calendar_id') or 'primary')}",
         ]
         if args.get("event_id"):
-            lines.append(f"Event ID: {args['event_id']}")
+            lines.append(f"Event ID: {sanitize_approval_line(args['event_id'])}")
         if args.get("summary"):
-            lines.append(f"Summary: {args['summary']}")
+            lines.append(f"Summary: {sanitize_approval_line(args['summary'])}")
         if args.get("start") or args.get("end"):
-            lines.append(f"When: {args.get('start', '?')} -> {args.get('end', '?')}")
+            lines.append(
+                f"When: {sanitize_approval_line(args.get('start', '?'))} -> "
+                f"{sanitize_approval_line(args.get('end', '?'))}"
+            )
         if attendees:
-            lines.append(f"Attendees ({len(attendees)}): {', '.join(attendees)}")
+            safe_attendees = ", ".join(sanitize_approval_line(a) for a in attendees)
+            lines.append(f"Attendees ({len(attendees)}): {safe_attendees}")
         if args.get("location"):
-            lines.append(f"Location: {args['location']}")
+            lines.append(f"Location: {sanitize_approval_line(args['location'])}")
         if args.get("description"):
             lines.append(f"Preview: {truncate_preview(str(args['description']))}")
         return "\n".join(lines)
@@ -1665,10 +1809,11 @@ class GoogleWorkspaceVirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": False},
                 "describe_approval": lambda args, _cwd: (
-                    f"Modify Gmail labels\nAccount: {self._account_tag(args)}\n"
-                    f"Message ID: {args.get('message_id', '?')}\n"
-                    f"Add: {', '.join(args.get('add_label_ids') or ()) or 'none'} | "
-                    f"Remove: {', '.join(args.get('remove_label_ids') or ()) or 'none'}"
+                    "Modify Gmail labels\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Message ID: {sanitize_approval_line(args.get('message_id', '?'))}\n"
+                    f"Add: {_format_approval_list(args.get('add_label_ids'))} | "
+                    f"Remove: {_format_approval_list(args.get('remove_label_ids'))}"
                 ),
                 "handler": self._gmail_modify_labels,
             },
@@ -1905,9 +2050,10 @@ class GoogleWorkspaceVirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": True},
                 "describe_approval": lambda args, _cwd: (
-                    f"Delete Google Calendar event\nAccount: {self._account_tag(args)}\n"
-                    f"Calendar: {args.get('calendar_id') or 'primary'}\n"
-                    f"Event ID: {args.get('event_id', '?')}"
+                    f"Delete Google Calendar event\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Calendar: {sanitize_approval_line(args.get('calendar_id') or 'primary')}\n"
+                    f"Event ID: {sanitize_approval_line(args.get('event_id', '?'))}"
                 ),
                 "handler": self._calendar_delete_event,
             },
@@ -1922,6 +2068,11 @@ class GoogleWorkspaceVirtualServer:
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
+                        "raw_query": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Treat `query` strictly as raw Drive API query syntax.",
+                        },
                         "name": {"type": "string"},
                         "mime_type": {"type": "string"},
                         "folder_id": {"type": "string"},
@@ -2012,9 +2163,10 @@ class GoogleWorkspaceVirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": False},
                 "describe_approval": lambda args, _cwd: (
-                    f"Create Google Drive folder\nAccount: {self._account_tag(args)}\n"
-                    f"Folder name: {args.get('name', '?')}\n"
-                    f"Parent folder: {args.get('parent_id') or 'root'}"
+                    f"Create Google Drive folder\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Folder name: {sanitize_approval_line(args.get('name', '?'))}\n"
+                    f"Parent folder: {sanitize_approval_line(args.get('parent_id') or 'root')}"
                 ),
                 "handler": self._drive_create_folder,
             },
@@ -2096,12 +2248,15 @@ class GoogleWorkspaceVirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": True},
                 "describe_approval": lambda args, _cwd: (
-                    f"Share Google Drive file\nAccount: {self._account_tag(args)}\n"
-                    f"File ID: {args.get('file_id', '?')}\n"
-                    f"Role: {args.get('role') or 'reader'} | "
-                    f"Type: {args.get('share_type') or 'user'}\n"
-                    f"Target: "
-                    f"{args.get('email_address') or args.get('domain') or 'anyone with the link'}"
+                    "Share Google Drive file\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"File ID: {sanitize_approval_line(args.get('file_id', '?'))}\n"
+                    f"Role: {sanitize_approval_line(args.get('role') or 'reader')} | "
+                    f"Type: {sanitize_approval_line(args.get('share_type') or 'user')}\n"
+                    "Target: "
+                    + sanitize_approval_line(
+                        args.get("email_address") or args.get("domain") or "anyone with the link"
+                    )
                     + (
                         f"\nMessage: {truncate_preview(str(args['message']))}"
                         if args.get("message")

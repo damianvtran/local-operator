@@ -15,10 +15,16 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
-from local_operator.harness.approval import ApprovalUnavailableError, ask_approval
+from local_operator.harness.approval import (
+    PLUGIN_SEND_CONFIRM_GATE,
+    ApprovalUnavailableError,
+    ask_approval,
+)
+from local_operator.harness.bridge_egress import context_is_latched
 from local_operator.harness.types import TextContent, ToolContext, ToolResult
 from local_operator.mcp import redaction as mcp_redaction
 from local_operator.plugins.accounts import (
@@ -43,6 +49,122 @@ API_HTTP_TIMEOUT_S = 30.0
 UPLOAD_HTTP_TIMEOUT_S = 120.0
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MIME_TYPE_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,127}"
+    r"(?:;\s*[A-Za-z0-9_-]+=[A-Za-z0-9._-]+)*$"
+)
+
+
+def sanitize_approval_line(text: Any) -> str:
+    """Flatten newlines and control characters so approval card fields cannot forge headers."""
+    if text is None:
+        return ""
+    cleaned = _CONTROL_CHAR_RE.sub(" ", str(text))
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def validate_path_segment(value: Any, *, field_name: str = "id") -> str:
+    """Validate and URL-encode a single REST path segment, blocking dot-segment traversal."""
+    if not isinstance(value, str):
+        raise PluginApiError(
+            f"Invalid `{field_name}`: expected a non-empty string.", code="invalid_args"
+        )
+    if _CONTROL_CHAR_RE.search(value) or "/" in value or "\\" in value:
+        raise PluginApiError(
+            f"Invalid `{field_name}`: must not contain '/', '\\\\', or control characters.",
+            code="invalid_args",
+        )
+    cleaned = value.strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise PluginApiError(
+            f"Invalid `{field_name}`: must be a non-empty path segment (not '.' or '..').",
+            code="invalid_args",
+        )
+    return quote(cleaned, safe="")
+
+
+def validate_mime_type(mime_type: str) -> str:
+    """Validate an HTTP media type, preventing multipart Content-Type header injection."""
+    if not isinstance(mime_type, str) or _CONTROL_CHAR_RE.search(mime_type):
+        raise PluginApiError(
+            "Invalid `mime_type`: must not contain CR, LF, or control characters.",
+            code="invalid_args",
+        )
+    cleaned = mime_type.strip()
+    if not cleaned or not _MIME_TYPE_RE.fullmatch(cleaned):
+        raise PluginApiError(
+            f"Invalid `mime_type` {mime_type!r}: expected a valid RFC 2045 media type "
+            "(e.g. 'text/plain' or 'application/pdf').",
+            code="invalid_args",
+        )
+    return cleaned
+
+
+def validate_header_value(value: Any, *, field_name: str) -> str:
+    """Validate a single-line email header field, rejecting CR/LF/NUL/control chars."""
+    if not isinstance(value, str):
+        raise PluginApiError(f"Invalid `{field_name}`: expected a string.", code="invalid_args")
+    if _CONTROL_CHAR_RE.search(value):
+        raise PluginApiError(
+            f"Invalid `{field_name}`: must not contain newlines or control characters.",
+            code="invalid_args",
+        )
+    return value.strip()
+
+
+def normalize_string_list(raw: Any, *, field_name: str) -> list[str]:
+    """Normalize a list-of-strings argument without iterating a bare string char-by-char."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise PluginApiError(
+                    f"Invalid `{field_name}`: all items must be strings.", code="invalid_args"
+                )
+            cleaned = item.strip()
+            if cleaned:
+                out.append(cleaned)
+        return out
+    raise PluginApiError(
+        f"Invalid `{field_name}`: expected a list of strings.", code="invalid_args"
+    )
+
+
+def validate_recipients(raw: Any, *, field_name: str = "to") -> list[str]:
+    """Normalize and validate email recipients, rejecting CR/LF/control chars upfront."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise PluginApiError(
+            f"Invalid `{field_name}`: expected an email address or list of addresses.",
+            code="invalid_args",
+        )
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise PluginApiError(
+                f"Invalid `{field_name}`: all recipients must be strings.", code="invalid_args"
+            )
+        if _CONTROL_CHAR_RE.search(item):
+            raise PluginApiError(
+                f"Invalid `{field_name}`: recipient must not contain newlines or control chars.",
+                code="invalid_args",
+            )
+        for sub in re.split(r"[,;]", item):
+            cleaned = sub.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
 
 
 class PluginApiError(RuntimeError):
@@ -221,8 +343,18 @@ async def enforce_send_safety_policy(
                 f"Refused: {plugin_id} has confirm_before_send enabled, and no interactive "
                 "approval gate is available on this run. Nothing was sent."
             )
+        bridge_latched = context_is_latched(context) if context is not None else False
         try:
-            approved = await ask_approval(gate, tool_name, approval_text, job_id)
+            # Always use PLUGIN_SEND_CONFIRM_GATE (in _PERSON_ONLY_GATES) so
+            # --yolo / /approvals auto / TUI approve-all still prompt a person
+            # (or fail closed headless) when confirm_before_send=True is enabled.
+            approved = await ask_approval(
+                gate,
+                PLUGIN_SEND_CONFIRM_GATE,
+                approval_text,
+                job_id,
+                bridge_latched=bridge_latched,
+            )
         except ApprovalUnavailableError as exc:
             return (
                 f"Refused: {plugin_id} requires interactive confirmation "
@@ -268,26 +400,34 @@ def describe_email_approval(
     cc: Sequence[str] = (),
     bcc: Sequence[str] = (),
     subject: str | None = None,
-    attachments: Sequence[str] = (),
+    attachments: Any = (),
     body: str | None = None,
     extra_lines: Sequence[str] = (),
 ) -> str:
     """Build a rich human-readable approval prompt for email drafts/sends/replies."""
-    lines = [f"{action}", f"From: {from_account}"]
+    lines = [sanitize_approval_line(action), f"From: {sanitize_approval_line(from_account)}"]
     if to:
-        lines.append(f"To: {', '.join(to)}")
+        lines.append(f"To: {', '.join(sanitize_approval_line(x) for x in to)}")
     if cc:
-        lines.append(f"CC: {', '.join(cc)}")
+        lines.append(f"CC: {', '.join(sanitize_approval_line(x) for x in cc)}")
     if bcc:
-        lines.append(f"BCC: {', '.join(bcc)}")
+        lines.append(f"BCC: {', '.join(sanitize_approval_line(x) for x in bcc)}")
     if subject is not None:
-        lines.append(f"Subject: {subject or '(no subject)'}")
-    if attachments:
-        names = ", ".join(Path(p).name for p in attachments)
-        lines.append(f"Attachments ({len(attachments)}): {names}")
+        safe_subj = sanitize_approval_line(subject)
+        lines.append(f"Subject: {safe_subj or '(no subject)'}")
+    att_list: list[str] = []
+    if isinstance(attachments, str):
+        if attachments.strip():
+            att_list = [attachments.strip()]
+    elif isinstance(attachments, (list, tuple)):
+        att_list = [str(p).strip() for p in attachments if isinstance(p, str) and p.strip()]
+    if att_list:
+        names = ", ".join(sanitize_approval_line(Path(p).name) for p in att_list)
+        lines.append(f"Attachments ({len(att_list)}): {names}")
     for line in extra_lines:
-        if line:
-            lines.append(line)
+        safe_line = sanitize_approval_line(line)
+        if safe_line:
+            lines.append(safe_line)
     if body is not None:
         lines.append(f"Preview: {truncate_preview(body)}")
     return "\n".join(lines)
@@ -304,7 +444,10 @@ def describe_upload_approval(
     cwd: str,
 ) -> str:
     """Build a rich human-readable approval prompt for Drive/OneDrive uploads."""
-    lines = [f"Upload file to {service}", f"Account: {account_tag}"]
+    lines = [
+        f"Upload file to {sanitize_approval_line(service)}",
+        f"Account: {sanitize_approval_line(account_tag)}",
+    ]
     if file_path:
         raw_path = Path(file_path).expanduser()
         candidate = raw_path if raw_path.is_absolute() else (Path(cwd) / raw_path)
@@ -316,7 +459,7 @@ def describe_upload_approval(
                 size_note = "directory (invalid)"
         except OSError:
             size_note = "unreadable"
-        lines.append(f"Local file: {candidate} ({size_note})")
+        lines.append(f"Local file: {sanitize_approval_line(candidate)} ({size_note})")
         effective_name = target_name or candidate.name
     elif content is not None:
         raw_bytes = content.encode("utf-8")
@@ -325,8 +468,8 @@ def describe_upload_approval(
     else:
         lines.append("Source: (missing)")
         effective_name = target_name or "(unnamed)"
-    lines.append(f"Target filename: {effective_name}")
-    lines.append(f"Target folder: {target_folder or 'root'}")
+    lines.append(f"Target filename: {sanitize_approval_line(effective_name)}")
+    lines.append(f"Target folder: {sanitize_approval_line(target_folder) or 'root'}")
     return "\n".join(lines)
 
 
@@ -404,10 +547,12 @@ def resolve_upload_source(
                 f"{format_byte_size(max_bytes)} upload limit.",
                 code="file_too_large",
             )
-        filename = (name or resolved.name).strip()
+        filename = validate_header_value(name or resolved.name, field_name="name")
         if not filename:
             raise PluginApiError("Upload filename must be non-empty.", code="invalid_args")
-        detected_mime = mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        detected_mime = validate_mime_type(
+            mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        )
         return UploadSource(
             path=resolved,
             inline_bytes=None,
@@ -424,13 +569,15 @@ def resolve_upload_source(
             f"{format_byte_size(max_bytes)} upload limit.",
             code="file_too_large",
         )
-    filename = (name or "").strip()
+    filename = validate_header_value(name or "", field_name="name")
     if not filename:
         raise PluginApiError(
             "When uploading inline `content`, provide a target `name` (e.g. 'notes.txt').",
             code="invalid_args",
         )
-    detected_mime = mime_type or mimetypes.guess_type(filename)[0] or "text/plain"
+    detected_mime = validate_mime_type(
+        mime_type or mimetypes.guess_type(filename)[0] or "text/plain"
+    )
     return UploadSource(
         path=None,
         inline_bytes=raw_bytes,
@@ -441,21 +588,20 @@ def resolve_upload_source(
 
 
 def resolve_attachment_files(
-    paths: Sequence[str] | None,
+    paths: Any,
     *,
     cwd: str,
     confinement_root: str | None = None,
     max_total_bytes: int = MAX_ATTACHMENT_BYTES,
 ) -> list[tuple[str, str, bytes]]:
     """Read and validate local email attachments."""
-    if not paths:
+    normalized = normalize_string_list(paths, field_name="attachments")
+    if not normalized:
         return []
     attachments: list[tuple[str, str, bytes]] = []
     total = 0
-    for raw in paths:
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        resolved = _resolve_local_file_path(raw.strip(), cwd=cwd, confinement_root=confinement_root)
+    for raw in normalized:
+        resolved = _resolve_local_file_path(raw, cwd=cwd, confinement_root=confinement_root)
         size = resolved.stat().st_size
         total += size
         if total > max_total_bytes:

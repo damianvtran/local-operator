@@ -11,6 +11,8 @@ chunked OneDrive upload sessions up to 100 MiB.
 from __future__ import annotations
 
 import base64
+import ipaddress
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -37,14 +39,19 @@ from local_operator.plugins._native_runtime import (
     enforce_send_safety_policy,
     format_byte_size,
     normalize_recipients,
+    normalize_string_list,
     request_with_auth_retry,
     resolve_account_tag_best_effort,
     resolve_attachment_files,
     resolve_upload_source,
+    sanitize_approval_line,
     strip_html_basic,
     tool_err,
     tool_ok,
     truncate_preview,
+    validate_header_value,
+    validate_path_segment,
+    validate_recipients,
 )
 from local_operator.plugins.accounts import (
     MICROSOFT_365_AUTH_PROVIDER,
@@ -76,11 +83,21 @@ _SCOPES_ONEDRIVE_WRITE = ("Files.ReadWrite", "Files.ReadWrite.All")
 _SCOPES_SHAREPOINT_READ = ("Sites.Read.All", "Sites.ReadWrite.All")
 
 
-def _q(segment: str) -> str:
-    return quote(str(segment).strip(), safe="")
+_DRIVE_PATH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _q(segment: Any, *, field_name: str = "id") -> str:
+    return validate_path_segment(segment, field_name=field_name)
 
 
 def _encode_drive_path(raw_path: str) -> str:
+    if not isinstance(raw_path, str):
+        raise PluginApiError("OneDrive path must be a string.", code="invalid_args")
+    if "\\" in raw_path or _DRIVE_PATH_CONTROL_RE.search(raw_path):
+        raise PluginApiError(
+            f"OneDrive path {raw_path!r} must not contain backslashes or control characters.",
+            code="invalid_args",
+        )
     parts = [seg for seg in raw_path.strip().strip("/").split("/") if seg]
     if not parts:
         raise PluginApiError("OneDrive path must not be empty.", code="invalid_args")
@@ -128,13 +145,45 @@ def _calendar_approval_tier(args: dict[str, Any]) -> Literal["read", "write", "e
 
 
 def _validate_presigned_url(url: str, *, label: str) -> str:
-    parsed = urlsplit(url.strip())
-    host = (parsed.hostname or "").strip().lower()
-    if parsed.scheme == "https" and host:
-        return url.strip()
-    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
-        return url.strip()
-    raise PluginApiError(f"Refused unsafe {label} redirect URL.", code="unsafe_url")
+    raw = url.strip()
+    parsed = urlsplit(raw)
+    if parsed.scheme != "https":
+        raise PluginApiError(
+            f"Refused unsafe {label} URL: only https:// is allowed.",
+            code="unsafe_url",
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise PluginApiError(
+            f"Refused unsafe {label} URL containing embedded credentials.",
+            code="unsafe_url",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise PluginApiError(
+            f"Refused unsafe {label} URL with invalid port.",
+            code="unsafe_url",
+        ) from exc
+    if port is not None and port != 443:
+        raise PluginApiError(
+            f"Refused unsafe {label} URL with non-standard port.",
+            code="unsafe_url",
+        )
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        raise PluginApiError(f"Refused unsafe {label} URL host.", code="unsafe_url")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_reserved
+    ):
+        raise PluginApiError(
+            f"Refused unsafe {label} URL targeting non-public IP address.",
+            code="unsafe_url",
+        )
+    return raw
 
 
 class Microsoft365VirtualServer:
@@ -309,10 +358,15 @@ class Microsoft365VirtualServer:
             args, acceptable_scopes=_SCOPES_MAIL_READ, missing_bundle="mail_read_draft"
         )
         query = str(args.get("query") or "").strip()
-        folder_id = str(args.get("folder_id") or "").strip()
+        raw_folder_id = args.get("folder_id")
+        has_folder_id = raw_folder_id is not None and raw_folder_id != ""
         max_results = max(1, min(int(args.get("max_results") or 10), 50))
 
-        path = f"/me/mailFolders/{_q(folder_id)}/messages" if folder_id else "/me/messages"
+        path = (
+            f"/me/mailFolders/{_q(raw_folder_id, field_name='folder_id')}/messages"
+            if has_folder_id
+            else "/me/messages"
+        )
         params: dict[str, Any] = {
             "$top": max_results,
             "$select": (
@@ -338,7 +392,10 @@ class Microsoft365VirtualServer:
         items = resp.json().get("value") or []
         header = format_account_header(resolved)
         if not items:
-            return f"{header}\nNo Outlook messages matched.", {"messages": []}
+            return (
+                f"{header}\nNo Outlook messages matched.",
+                {"account": resolved.summary.account_id, "messages": []},
+            )
 
         lines = [header, f"Found {len(items)} Outlook message(s):"]
         for msg in items:
@@ -356,15 +413,14 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_MAIL_READ, missing_bundle="mail_read_draft"
         )
-        message_id = str(args.get("message_id") or "").strip()
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
+        message_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
         max_chars = max(500, min(int(args.get("max_body_chars") or 20000), 100000))
 
         resp = await self._graph_call(
             resolved,
             method="GET",
-            path=f"/me/messages/{_q(message_id)}",
+            path=f"/me/messages/{message_seg}",
             headers={"Prefer": 'outlook.body-content-type="text"'},
             missing_bundle="mail_read_draft",
         )
@@ -420,13 +476,16 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_MAIL_WRITE, missing_bundle="mail_read_draft"
         )
-        to = normalize_recipients(args.get("to"))
+        to = validate_recipients(args.get("to"), field_name="to")
         if not to:
             raise PluginApiError("At least one `to` recipient is required.", code="invalid_args")
-        subject = str(args.get("subject") or "")
+        raw_subject = args.get("subject")
+        subject = validate_header_value(
+            raw_subject if raw_subject is not None else "", field_name="subject"
+        )
         body = str(args.get("body") or "")
-        cc = normalize_recipients(args.get("cc"))
-        bcc = normalize_recipients(args.get("bcc"))
+        cc = validate_recipients(args.get("cc"), field_name="cc")
+        bcc = validate_recipients(args.get("bcc"), field_name="bcc")
 
         payload: dict[str, Any] = {
             "subject": subject,
@@ -461,31 +520,36 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_MAIL_WRITE, missing_bundle="mail_read_draft"
         )
-        message_id = str(args.get("message_id") or "").strip()
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
+        message_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
 
         patch: dict[str, Any] = {}
         if args.get("subject") is not None:
-            patch["subject"] = str(args["subject"])
+            patch["subject"] = validate_header_value(args["subject"], field_name="subject")
         if args.get("body") is not None:
             patch["body"] = {
                 "contentType": "HTML" if args.get("html") else "Text",
                 "content": str(args["body"]),
             }
         if args.get("to") is not None:
-            patch["toRecipients"] = _format_graph_recipients(normalize_recipients(args["to"]))
+            patch["toRecipients"] = _format_graph_recipients(
+                validate_recipients(args["to"], field_name="to")
+            )
         if args.get("cc") is not None:
-            patch["ccRecipients"] = _format_graph_recipients(normalize_recipients(args["cc"]))
+            patch["ccRecipients"] = _format_graph_recipients(
+                validate_recipients(args["cc"], field_name="cc")
+            )
         if args.get("bcc") is not None:
-            patch["bccRecipients"] = _format_graph_recipients(normalize_recipients(args["bcc"]))
+            patch["bccRecipients"] = _format_graph_recipients(
+                validate_recipients(args["bcc"], field_name="bcc")
+            )
         if not patch:
             raise PluginApiError("Provide at least one field to update.", code="invalid_args")
 
         resp = await self._graph_call(
             resolved,
             method="PATCH",
-            path=f"/me/messages/{_q(message_id)}",
+            path=f"/me/messages/{message_seg}",
             json_body=patch,
             missing_bundle="mail_read_draft",
         )
@@ -502,9 +566,12 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_MAIL_WRITE, missing_bundle="mail_read_draft"
         )
-        message_id = str(args.get("message_id") or "").strip()
-        dest_id = str(args.get("destination_folder_id") or "").strip()
-        if not message_id or not dest_id:
+        message_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
+        dest_id = validate_header_value(
+            args.get("destination_folder_id"), field_name="destination_folder_id"
+        )
+        if not dest_id:
             raise PluginApiError(
                 "`message_id` and `destination_folder_id` are required.",
                 code="invalid_args",
@@ -513,7 +580,7 @@ class Microsoft365VirtualServer:
         resp = await self._graph_call(
             resolved,
             method="POST",
-            path=f"/me/messages/{_q(message_id)}/move",
+            path=f"/me/messages/{message_seg}/move",
             json_body={"destinationId": dest_id},
             missing_bundle="mail_read_draft",
         )
@@ -533,14 +600,17 @@ class Microsoft365VirtualServer:
             missing_bundle="mail_send",
             require_explicit_when_multiple=True,
         )
-        to = normalize_recipients(args.get("to"))
+        to = validate_recipients(args.get("to"), field_name="to")
         if not to:
             raise PluginApiError("At least one `to` recipient is required.", code="invalid_args")
-        subject = str(args.get("subject") or "")
+        raw_subject = args.get("subject")
+        subject = validate_header_value(
+            raw_subject if raw_subject is not None else "", field_name="subject"
+        )
         body = str(args.get("body") or "")
-        cc = normalize_recipients(args.get("cc"))
-        bcc = normalize_recipients(args.get("bcc"))
-        raw_atts = args.get("attachments") or []
+        cc = validate_recipients(args.get("cc"), field_name="cc")
+        bcc = validate_recipients(args.get("bcc"), field_name="bcc")
+        raw_atts = normalize_string_list(args.get("attachments"), field_name="attachments")
 
         approval_text = describe_email_approval(
             action="Send Outlook email",
@@ -615,9 +685,8 @@ class Microsoft365VirtualServer:
             missing_bundle="mail_send",
             require_explicit_when_multiple=True,
         )
-        message_id = str(args.get("message_id") or "").strip()
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
+        message_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
 
         approval_text = describe_email_approval(
             action="Send existing Outlook draft",
@@ -637,7 +706,7 @@ class Microsoft365VirtualServer:
         await self._graph_call(
             resolved,
             method="POST",
-            path=f"/me/messages/{_q(message_id)}/send",
+            path=f"/me/messages/{message_seg}/send",
             missing_bundle="mail_send",
         )
         return (
@@ -654,10 +723,9 @@ class Microsoft365VirtualServer:
             missing_bundle="mail_send",
             require_explicit_when_multiple=True,
         )
-        message_id = str(args.get("message_id") or "").strip()
+        message_seg = _q(args.get("message_id"), field_name="message_id")
+        message_id = str(args["message_id"]).strip()
         comment = str(args.get("comment") or "")
-        if not message_id:
-            raise PluginApiError("`message_id` is required.", code="invalid_args")
         reply_all = bool(args.get("reply_all"))
 
         approval_text = describe_email_approval(
@@ -680,7 +748,7 @@ class Microsoft365VirtualServer:
         await self._graph_call(
             resolved,
             method="POST",
-            path=f"/me/messages/{_q(message_id)}/{endpoint}",
+            path=f"/me/messages/{message_seg}/{endpoint}",
             json_body={"comment": comment},
             missing_bundle="mail_send",
         )
@@ -719,12 +787,13 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_CALENDAR_READ, missing_bundle="calendar"
         )
-        calendar_id = str(args.get("calendar_id") or "").strip()
+        raw_cal = args.get("calendar_id")
+        has_cal = raw_cal is not None and raw_cal != ""
         start_dt = str(args.get("start_datetime") or "").strip()
         end_dt = str(args.get("end_datetime") or "").strip()
         max_results = max(1, min(int(args.get("max_results") or 25), 100))
 
-        base_prefix = f"/me/calendars/{_q(calendar_id)}" if calendar_id else "/me"
+        base_prefix = f"/me/calendars/{_q(raw_cal, field_name='calendar_id')}" if has_cal else "/me"
         params: dict[str, Any] = {"$top": max_results}
         if start_dt and end_dt:
             path = f"{base_prefix}/calendarView"
@@ -745,7 +814,10 @@ class Microsoft365VirtualServer:
         items = resp.json().get("value") or []
         header = format_account_header(resolved)
         if not items:
-            return f"{header}\nNo Outlook calendar events found.", {"events": []}
+            return (
+                f"{header}\nNo Outlook calendar events found.",
+                {"account": resolved.summary.account_id, "events": []},
+            )
 
         lines = [header, f"Outlook calendar events ({len(items)}):"]
         for ev in items:
@@ -764,14 +836,14 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_CALENDAR_READ, missing_bundle="calendar"
         )
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
-        calendar_id = str(args.get("calendar_id") or "").strip()
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
+        raw_cal = args.get("calendar_id")
+        has_cal = raw_cal is not None and raw_cal != ""
         path = (
-            f"/me/calendars/{_q(calendar_id)}/events/{_q(event_id)}"
-            if calendar_id
-            else f"/me/events/{_q(event_id)}"
+            f"/me/calendars/{_q(raw_cal, field_name='calendar_id')}/events/{event_seg}"
+            if has_cal
+            else f"/me/events/{event_seg}"
         )
 
         resp = await self._graph_call(
@@ -820,7 +892,14 @@ class Microsoft365VirtualServer:
             raise PluginApiError("`subject`, `start`, and `end` are required.", code="invalid_args")
 
         tz = str(args.get("timezone") or "UTC").strip()
-        attendees = normalize_recipients(args.get("attendees"))
+        attendees = validate_recipients(args.get("attendees"), field_name="attendees")
+        raw_cal = args.get("calendar_id")
+        has_cal = raw_cal is not None and raw_cal != ""
+        path = (
+            f"/me/calendars/{_q(raw_cal, field_name='calendar_id')}/events"
+            if has_cal
+            else "/me/events"
+        )
         if attendees:
             approval_text = self._describe_calendar_write(
                 "Create Outlook calendar event", args, ctx.cwd
@@ -851,8 +930,6 @@ class Microsoft365VirtualServer:
                 {"emailAddress": {"address": email}, "type": "required"} for email in attendees
             ]
 
-        calendar_id = str(args.get("calendar_id") or "").strip()
-        path = f"/me/calendars/{_q(calendar_id)}/events" if calendar_id else "/me/events"
         resp = await self._graph_call(
             resolved,
             method="POST",
@@ -877,11 +954,21 @@ class Microsoft365VirtualServer:
             missing_bundle="calendar",
             require_explicit_when_multiple=has_external,
         )
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
+        raw_cal = args.get("calendar_id")
+        has_cal = raw_cal is not None and raw_cal != ""
+        path = (
+            f"/me/calendars/{_q(raw_cal, field_name='calendar_id')}/events/{event_seg}"
+            if has_cal
+            else f"/me/events/{event_seg}"
+        )
 
-        attendees = normalize_recipients(args.get("attendees")) if "attendees" in args else []
+        attendees = (
+            validate_recipients(args.get("attendees"), field_name="attendees")
+            if "attendees" in args
+            else []
+        )
         if attendees:
             approval_text = self._describe_calendar_write(
                 "Update Outlook calendar event", args, ctx.cwd
@@ -915,12 +1002,6 @@ class Microsoft365VirtualServer:
         if not patch:
             raise PluginApiError("Provide at least one field to update.", code="invalid_args")
 
-        calendar_id = str(args.get("calendar_id") or "").strip()
-        path = (
-            f"/me/calendars/{_q(calendar_id)}/events/{_q(event_id)}"
-            if calendar_id
-            else f"/me/events/{_q(event_id)}"
-        )
         resp = await self._graph_call(
             resolved,
             method="PATCH",
@@ -944,14 +1025,22 @@ class Microsoft365VirtualServer:
             missing_bundle="calendar",
             require_explicit_when_multiple=True,
         )
-        event_id = str(args.get("event_id") or "").strip()
-        if not event_id:
-            raise PluginApiError("`event_id` is required.", code="invalid_args")
-        calendar_id = str(args.get("calendar_id") or "").strip()
+        event_seg = _q(args.get("event_id"), field_name="event_id")
+        event_id = str(args["event_id"]).strip()
+        raw_cal = args.get("calendar_id")
+        has_cal = raw_cal is not None and raw_cal != ""
+        path = (
+            f"/me/calendars/{_q(raw_cal, field_name='calendar_id')}/events/{event_seg}"
+            if has_cal
+            else f"/me/events/{event_seg}"
+        )
+        calendar_id = str(raw_cal).strip() if has_cal else ""
 
         approval_text = (
-            f"Delete Outlook calendar event\nAccount: {resolved.summary.display_tag}\n"
-            f"Calendar: {calendar_id or 'default'}\nEvent ID: {event_id}"
+            f"Delete Outlook calendar event\n"
+            f"Account: {sanitize_approval_line(resolved.summary.display_tag)}\n"
+            f"Calendar: {sanitize_approval_line(calendar_id or 'default')}\n"
+            f"Event ID: {sanitize_approval_line(event_id)}"
         )
         refusal = await enforce_send_safety_policy(
             MICROSOFT_365_PLUGIN_ID,
@@ -963,11 +1052,6 @@ class Microsoft365VirtualServer:
         if refusal is not None:
             raise PluginApiError(refusal, code="send_refused")
 
-        path = (
-            f"/me/calendars/{_q(calendar_id)}/events/{_q(event_id)}"
-            if calendar_id
-            else f"/me/events/{_q(event_id)}"
-        )
         await self._graph_call(
             resolved,
             method="DELETE",
@@ -1005,7 +1089,10 @@ class Microsoft365VirtualServer:
         items = resp.json().get("value") or []
         header = format_account_header(resolved)
         if not items:
-            return f"{header}\nNo OneDrive items matched {query!r}.", {"items": []}
+            return (
+                f"{header}\nNo OneDrive items matched {query!r}.",
+                {"account": resolved.summary.account_id, "items": []},
+            )
 
         lines = [header, f"Found {len(items)} OneDrive item(s):"]
         for item in items:
@@ -1025,14 +1112,16 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_ONEDRIVE_READ, missing_bundle="onedrive"
         )
-        item_id = str(args.get("item_id") or "").strip()
-        rel_path = str(args.get("path") or "").strip()
+        raw_item_id = args.get("item_id")
+        raw_rel_path = args.get("path")
+        has_item_id = raw_item_id is not None and raw_item_id != ""
+        has_rel_path = raw_rel_path is not None and raw_rel_path != ""
         max_results = max(1, min(int(args.get("max_results") or 50), 200))
 
-        if item_id:
-            endpoint = f"/me/drive/items/{_q(item_id)}/children"
-        elif rel_path:
-            endpoint = f"/me/drive/root:/{_encode_drive_path(rel_path)}:/children"
+        if has_item_id:
+            endpoint = f"/me/drive/items/{_q(raw_item_id, field_name='item_id')}/children"
+        elif has_rel_path:
+            endpoint = f"/me/drive/root:/{_encode_drive_path(str(raw_rel_path))}:/children"
         else:
             endpoint = "/me/drive/root/children"
 
@@ -1046,7 +1135,10 @@ class Microsoft365VirtualServer:
         items = resp.json().get("value") or []
         header = format_account_header(resolved)
         if not items:
-            return f"{header}\nOneDrive folder is empty.", {"items": []}
+            return (
+                f"{header}\nOneDrive folder is empty.",
+                {"account": resolved.summary.account_id, "items": []},
+            )
 
         lines = [header, f"OneDrive children ({len(items)}):"]
         for item in items:
@@ -1063,15 +1155,17 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_ONEDRIVE_READ, missing_bundle="onedrive"
         )
-        item_id = str(args.get("item_id") or "").strip()
-        rel_path = str(args.get("path") or "").strip()
-        if not item_id and not rel_path:
+        raw_item_id = args.get("item_id")
+        raw_rel_path = args.get("path")
+        has_item_id = raw_item_id is not None and raw_item_id != ""
+        has_rel_path = raw_rel_path is not None and raw_rel_path != ""
+        if not has_item_id and not has_rel_path:
             raise PluginApiError("Provide either `item_id` or `path`.", code="invalid_args")
 
         endpoint = (
-            f"/me/drive/items/{_q(item_id)}"
-            if item_id
-            else f"/me/drive/root:/{_encode_drive_path(rel_path)}"
+            f"/me/drive/items/{_q(raw_item_id, field_name='item_id')}"
+            if has_item_id
+            else f"/me/drive/root:/{_encode_drive_path(str(raw_rel_path))}"
         )
         resp = await self._graph_call(
             resolved,
@@ -1099,19 +1193,24 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_ONEDRIVE_READ, missing_bundle="onedrive"
         )
-        item_id = str(args.get("item_id") or "").strip()
-        rel_path = str(args.get("path") or "").strip()
-        if not item_id and not rel_path:
+        raw_item_id = args.get("item_id")
+        raw_rel_path = args.get("path")
+        has_item_id = raw_item_id is not None and raw_item_id != ""
+        has_rel_path = raw_rel_path is not None and raw_rel_path != ""
+        if not has_item_id and not has_rel_path:
             raise PluginApiError("Provide either `item_id` or `path`.", code="invalid_args")
         max_bytes = max(
             1024, min(int(args.get("max_bytes") or 200_000), ONEDRIVE_READ_HARD_MAX_BYTES)
         )
 
-        base_endpoint = (
-            f"/me/drive/items/{_q(item_id)}"
-            if item_id
-            else f"/me/drive/root:/{_encode_drive_path(rel_path)}"
-        )
+        if has_item_id:
+            item_seg = _q(raw_item_id, field_name="item_id")
+            base_endpoint = f"/me/drive/items/{item_seg}"
+            content_endpoint = f"/me/drive/items/{item_seg}/content"
+        else:
+            encoded_path = _encode_drive_path(str(raw_rel_path))
+            base_endpoint = f"/me/drive/root:/{encoded_path}"
+            content_endpoint = f"/me/drive/root:/{encoded_path}:/content"
         meta_resp = await self._graph_call(
             resolved,
             method="GET",
@@ -1132,11 +1231,6 @@ class Microsoft365VirtualServer:
                 code="file_too_large",
             )
 
-        content_endpoint = (
-            f"/me/drive/items/{_q(item_id)}/content"
-            if item_id
-            else f"/me/drive/root:/{_encode_drive_path(rel_path)}:/content"
-        )
         dl_resp = await self._graph_call(
             resolved,
             method="GET",
@@ -1151,10 +1245,18 @@ class Microsoft365VirtualServer:
             if not loc:
                 raise PluginApiError("OneDrive download redirect omitted Location header.")
             safe_loc = _validate_presigned_url(loc, label="OneDrive download")
-            dl_resp = await self._raw_http_request("GET", safe_loc, headers={"Accept": "*/*"})
-            if dl_resp.status_code >= 400:
+            try:
+                dl_resp = await self._raw_http_request("GET", safe_loc, headers={"Accept": "*/*"})
+            except httpx.HTTPError as exc:
+                # Never include safe_loc or str(exc) — pre-signed URLs carry query secrets.
+                raise PluginApiError(
+                    f"Network error downloading OneDrive file ({type(exc).__name__}).",
+                    code="network_error",
+                ) from exc
+            if not (200 <= dl_resp.status_code < 300):
                 raise PluginApiError(
                     f"OneDrive file download failed (HTTP {dl_resp.status_code}).",
+                    code="download_failed",
                     status_code=dl_resp.status_code,
                 )
 
@@ -1182,17 +1284,18 @@ class Microsoft365VirtualServer:
         resolved = self._resolve_and_check_scope(
             args, acceptable_scopes=_SCOPES_ONEDRIVE_WRITE, missing_bundle="onedrive"
         )
-        name = str(args.get("name") or "").strip()
-        if not name:
-            raise PluginApiError("Folder `name` is required.", code="invalid_args")
-        parent_id = str(args.get("parent_id") or "").strip()
-        parent_path = str(args.get("parent_path") or "").strip()
+        _q(args.get("name"), field_name="name")
+        name = str(args["name"]).strip()
+        raw_parent_id = args.get("parent_id")
+        raw_parent_path = args.get("parent_path")
+        has_parent_id = raw_parent_id is not None and raw_parent_id != ""
+        has_parent_path = raw_parent_path is not None and raw_parent_path != ""
         conflict = str(args.get("conflict_behavior") or "rename").strip()
 
-        if parent_id:
-            endpoint = f"/me/drive/items/{_q(parent_id)}/children"
-        elif parent_path:
-            endpoint = f"/me/drive/root:/{_encode_drive_path(parent_path)}:/children"
+        if has_parent_id:
+            endpoint = f"/me/drive/items/{_q(raw_parent_id, field_name='parent_id')}/children"
+        elif has_parent_path:
+            endpoint = f"/me/drive/root:/{_encode_drive_path(str(raw_parent_path))}:/children"
         else:
             endpoint = "/me/drive/root/children"
 
@@ -1238,17 +1341,19 @@ class Microsoft365VirtualServer:
             max_bytes=MAX_UPLOAD_BYTES,
         )
 
-        parent_id = str(args.get("parent_id") or "").strip()
-        remote_path = str(args.get("remote_path") or "").strip()
+        raw_parent_id = args.get("parent_id")
+        has_parent_id = raw_parent_id is not None and raw_parent_id != ""
+        raw_remote_path = args.get("remote_path")
+        has_remote_path = raw_remote_path is not None and raw_remote_path != ""
         conflict = str(args.get("conflict_behavior") or "replace").strip()
 
-        if parent_id:
-            simple_path = f"/me/drive/items/{_q(parent_id)}:/{_q(source.filename)}:/content"
-            session_path = (
-                f"/me/drive/items/{_q(parent_id)}:/{_q(source.filename)}:/createUploadSession"
-            )
+        if has_parent_id:
+            parent_seg = _q(raw_parent_id, field_name="parent_id")
+            file_seg = _q(source.filename, field_name="name")
+            simple_path = f"/me/drive/items/{parent_seg}:/{file_seg}:/content"
+            session_path = f"/me/drive/items/{parent_seg}:/{file_seg}:/createUploadSession"
         else:
-            effective_remote = remote_path or source.filename
+            effective_remote = str(raw_remote_path) if has_remote_path else source.filename
             encoded = _encode_drive_path(effective_remote)
             simple_path = f"/me/drive/root:/{encoded}:/content"
             session_path = f"/me/drive/root:/{encoded}:/createUploadSession"
@@ -1287,21 +1392,47 @@ class Microsoft365VirtualServer:
             if chunk_size >= ONEDRIVE_CHUNK_MULTIPLE:
                 chunk_size = (chunk_size // ONEDRIVE_CHUNK_MULTIPLE) * ONEDRIVE_CHUNK_MULTIPLE
 
-            uploaded = {}
+            uploaded: dict[str, Any] = {}
+            completed = False
             for start, end, chunk in source.iter_chunks(chunk_size):
                 # Do NOT attach Graph Authorization header to pre-authenticated uploadUrl.
-                chunk_resp = await self._raw_http_request(
-                    "PUT",
-                    safe_upload_url,
-                    content=chunk,
-                    headers={
-                        "Content-Length": str(len(chunk)),
-                        "Content-Range": f"bytes {start}-{end}/{source.size}",
-                    },
-                    timeout_s=UPLOAD_HTTP_TIMEOUT_S,
-                )
+                try:
+                    chunk_resp = await self._raw_http_request(
+                        "PUT",
+                        safe_upload_url,
+                        content=chunk,
+                        headers={
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {start}-{end}/{source.size}",
+                        },
+                        timeout_s=UPLOAD_HTTP_TIMEOUT_S,
+                    )
+                except httpx.HTTPError as exc:
+                    # Never include safe_upload_url or str(exc) — pre-signed URLs carry secrets.
+                    raise PluginApiError(
+                        f"Network error uploading OneDrive chunk ({type(exc).__name__}).",
+                        code="network_error",
+                    ) from exc
                 if chunk_resp.status_code in (200, 201):
-                    uploaded = chunk_resp.json()
+                    try:
+                        body_json = chunk_resp.json()
+                    except ValueError as exc:
+                        raise PluginApiError(
+                            "OneDrive upload session returned invalid JSON upon completion.",
+                            code="upload_failed",
+                            status_code=chunk_resp.status_code,
+                        ) from exc
+                    if (
+                        not isinstance(body_json, dict)
+                        or not str(body_json.get("id") or "").strip()
+                    ):
+                        raise PluginApiError(
+                            "OneDrive upload session completed without an item ID.",
+                            code="upload_failed",
+                            status_code=chunk_resp.status_code,
+                        )
+                    uploaded = body_json
+                    completed = True
                     break
                 if chunk_resp.status_code != 202:
                     raise PluginApiError(
@@ -1309,6 +1440,11 @@ class Microsoft365VirtualServer:
                         code="upload_failed",
                         status_code=chunk_resp.status_code,
                     )
+            if not completed:
+                raise PluginApiError(
+                    "OneDrive upload session did not finalize after sending all chunks.",
+                    code="upload_failed",
+                )
             mode = "upload_session"
 
         return (
@@ -1332,15 +1468,17 @@ class Microsoft365VirtualServer:
             missing_bundle="onedrive",
             require_explicit_when_multiple=True,
         )
-        item_id = str(args.get("item_id") or "").strip()
-        if not item_id:
-            raise PluginApiError("`item_id` is required.", code="invalid_args")
+        item_seg = _q(args.get("item_id"), field_name="item_id")
+        item_id = str(args["item_id"]).strip()
         share_type = str(args.get("share_type") or "view").strip()
         scope = str(args.get("scope") or "organization").strip()
 
         approval_text = (
-            f"Share OneDrive item\nAccount: {resolved.summary.display_tag}\n"
-            f"Item ID: {item_id}\nLink type: {share_type}\nScope: {scope}"
+            f"Share OneDrive item\n"
+            f"Account: {sanitize_approval_line(resolved.summary.display_tag)}\n"
+            f"Item ID: {sanitize_approval_line(item_id)}\n"
+            f"Link type: {sanitize_approval_line(share_type)}\n"
+            f"Scope: {sanitize_approval_line(scope)}"
         )
         refusal = await enforce_send_safety_policy(
             MICROSOFT_365_PLUGIN_ID,
@@ -1355,7 +1493,7 @@ class Microsoft365VirtualServer:
         resp = await self._graph_call(
             resolved,
             method="POST",
-            path=f"/me/drive/items/{_q(item_id)}/createLink",
+            path=f"/me/drive/items/{item_seg}/createLink",
             json_body={"type": share_type, "scope": scope},
             missing_bundle="onedrive",
         )
@@ -1386,7 +1524,10 @@ class Microsoft365VirtualServer:
         sites = resp.json().get("value") or []
         header = format_account_header(resolved)
         if not sites:
-            return f"{header}\nNo SharePoint sites matched {search!r}.", {"sites": []}
+            return (
+                f"{header}\nNo SharePoint sites matched {search!r}.",
+                {"account": resolved.summary.account_id, "sites": []},
+            )
 
         lines = [header, f"SharePoint sites ({len(sites)}):"]
         for site in sites:
@@ -1405,23 +1546,27 @@ class Microsoft365VirtualServer:
         query = str(args.get("query") or "").strip()
         if not query:
             raise PluginApiError("`query` is required.", code="invalid_args")
-        site_id = str(args.get("site_id") or "").strip()
+        raw_site_id = args.get("site_id")
+        has_site_id = raw_site_id is not None and raw_site_id != ""
         max_results = max(1, min(int(args.get("max_results") or 25), 100))
         header = format_account_header(resolved)
 
-        if site_id:
+        if has_site_id:
+            site_seg = _q(raw_site_id, field_name="site_id")
+            site_id = str(raw_site_id).strip()
             escaped = _escape_odata_search(query)
             resp = await self._graph_call(
                 resolved,
                 method="GET",
-                path=f"/sites/{_q(site_id)}/drive/root/search(q='{escaped}')",
+                path=f"/sites/{site_seg}/drive/root/search(q='{escaped}')",
                 params={"$top": max_results},
                 missing_bundle="sharepoint",
             )
             items = resp.json().get("value") or []
             if not items:
                 return f"{header}\nNo SharePoint items matched {query!r} in site {site_id}.", {
-                    "items": []
+                    "account": resolved.summary.account_id,
+                    "items": [],
                 }
             lines = [header, f"Found {len(items)} SharePoint item(s) in site {site_id}:"]
             for item in items:
@@ -1453,7 +1598,10 @@ class Microsoft365VirtualServer:
                     if isinstance(hit, dict):
                         hits.append(hit)
         if not hits:
-            return f"{header}\nNo SharePoint results matched {query!r}.", {"hits": []}
+            return (
+                f"{header}\nNo SharePoint results matched {query!r}.",
+                {"account": resolved.summary.account_id, "hits": []},
+            )
 
         lines = [header, f"Found {len(hits)} SharePoint result(s):"]
         for hit in hits:
@@ -1472,17 +1620,25 @@ class Microsoft365VirtualServer:
     def _describe_calendar_write(self, action: str, args: dict[str, Any], _cwd: str) -> str:
         acct = self._account_tag(args)
         attendees = normalize_recipients(args.get("attendees"))
-        lines = [action, f"Account: {acct}", f"Calendar: {args.get('calendar_id') or 'default'}"]
+        lines = [
+            sanitize_approval_line(action),
+            f"Account: {sanitize_approval_line(acct)}",
+            f"Calendar: {sanitize_approval_line(args.get('calendar_id') or 'default')}",
+        ]
         if args.get("event_id"):
-            lines.append(f"Event ID: {args['event_id']}")
+            lines.append(f"Event ID: {sanitize_approval_line(args['event_id'])}")
         if args.get("subject"):
-            lines.append(f"Subject: {args['subject']}")
+            lines.append(f"Subject: {sanitize_approval_line(args['subject'])}")
         if args.get("start") or args.get("end"):
-            lines.append(f"When: {args.get('start', '?')} -> {args.get('end', '?')}")
+            lines.append(
+                f"When: {sanitize_approval_line(args.get('start', '?'))} -> "
+                f"{sanitize_approval_line(args.get('end', '?'))}"
+            )
         if attendees:
-            lines.append(f"Attendees ({len(attendees)}): {', '.join(attendees)}")
+            safe_attendees = ", ".join(sanitize_approval_line(a) for a in attendees)
+            lines.append(f"Attendees ({len(attendees)}): {safe_attendees}")
         if args.get("location"):
-            lines.append(f"Location: {args['location']}")
+            lines.append(f"Location: {sanitize_approval_line(args['location'])}")
         if args.get("body"):
             lines.append(f"Preview: {truncate_preview(str(args['body']))}")
         return "\n".join(lines)
@@ -1669,9 +1825,11 @@ class Microsoft365VirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": False},
                 "describe_approval": lambda args, _cwd: (
-                    f"Move Outlook email\nAccount: {self._account_tag(args)}\n"
-                    f"Message ID: {args.get('message_id', '?')}\n"
-                    f"Destination folder: {args.get('destination_folder_id', '?')}"
+                    f"Move Outlook email\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Message ID: {sanitize_approval_line(args.get('message_id', '?'))}\n"
+                    f"Destination folder: "
+                    f"{sanitize_approval_line(args.get('destination_folder_id', '?'))}"
                 ),
                 "handler": self._mail_move_message,
             },
@@ -1915,9 +2073,10 @@ class Microsoft365VirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": True},
                 "describe_approval": lambda args, _cwd: (
-                    f"Delete Outlook calendar event\nAccount: {self._account_tag(args)}\n"
-                    f"Calendar: {args.get('calendar_id') or 'default'}\n"
-                    f"Event ID: {args.get('event_id', '?')}"
+                    f"Delete Outlook calendar event\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Calendar: {sanitize_approval_line(args.get('calendar_id') or 'default')}\n"
+                    f"Event ID: {sanitize_approval_line(args.get('event_id', '?'))}"
                 ),
                 "handler": self._calendar_delete_event,
             },
@@ -2021,9 +2180,13 @@ class Microsoft365VirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": False},
                 "describe_approval": lambda args, _cwd: (
-                    f"Create OneDrive folder\nAccount: {self._account_tag(args)}\n"
-                    f"Folder name: {args.get('name', '?')}\n"
-                    f"Parent: {args.get('parent_path') or args.get('parent_id') or 'root'}"
+                    "Create OneDrive folder\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Folder name: {sanitize_approval_line(args.get('name', '?'))}\n"
+                    "Parent: "
+                    + sanitize_approval_line(
+                        args.get("parent_path") or args.get("parent_id") or "root"
+                    )
                 ),
                 "handler": self._onedrive_create_folder,
             },
@@ -2118,10 +2281,11 @@ class Microsoft365VirtualServer:
                 "interruptible": False,
                 "mcp_annotations": {"readOnlyHint": False, "destructiveHint": True},
                 "describe_approval": lambda args, _cwd: (
-                    f"Share OneDrive item\nAccount: {self._account_tag(args)}\n"
-                    f"Item ID: {args.get('item_id', '?')}\n"
-                    f"Link type: {args.get('share_type') or 'view'} | "
-                    f"Scope: {args.get('scope') or 'organization'}"
+                    f"Share OneDrive item\n"
+                    f"Account: {sanitize_approval_line(self._account_tag(args))}\n"
+                    f"Item ID: {sanitize_approval_line(args.get('item_id', '?'))}\n"
+                    f"Link type: {sanitize_approval_line(args.get('share_type') or 'view')} | "
+                    f"Scope: {sanitize_approval_line(args.get('scope') or 'organization')}"
                 ),
                 "handler": self._onedrive_share_item,
             },

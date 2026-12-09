@@ -41,7 +41,9 @@ from local_operator.plugins.oauth import (
     GOOGLE_OAUTH_CLIENT_SECRET_ENV,
     MICROSOFT_JWKS_URL,
     MS_OAUTH_CLIENT_ID_ENV,
+    MS_OAUTH_TENANT_ID_ENV,
     OAUTH_BROKER_URL_ENV,
+    _validate_endpoint_url,
     clear_oauth_caches,
     connect_plugin_account,
     fetch_broker_google_client_id,
@@ -600,6 +602,8 @@ async def test_google_broker_discovery_loopback_exchange_and_refresh(
                 )
         return httpx.Response(404)
 
+    callback_threads: list[threading.Thread] = []
+
     def _simulate_browser(auth_url: str) -> None:
         parsed = urlsplit(auth_url)
         qs = parse_qs(parsed.query)
@@ -615,7 +619,9 @@ async def test_google_broker_discovery_loopback_exchange_and_refresh(
                     timeout=5.0,
                 )
 
-        threading.Thread(target=_hit_callback, daemon=True).start()
+        t = threading.Thread(target=_hit_callback, daemon=True)
+        callback_threads.append(t)
+        t.start()
 
     store = _make_store(tmp_path)
     try:
@@ -653,6 +659,8 @@ async def test_google_broker_discovery_loopback_exchange_and_refresh(
             assert captured_broker_bodies[-1]["grant_type"] == "refresh_token"
             assert captured_broker_bodies[-1]["provider"] == "google-workspace"
     finally:
+        for t in callback_threads:
+            t.join(timeout=5.0)
         store.close()
 
 
@@ -926,6 +934,7 @@ async def test_isolated_invalid_grant_tombstone_leaves_sibling_healthy(
         store.close()
         server.shutdown()
         server.server_close()
+        thread.join(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1106,3 +1115,556 @@ print(json.dumps({{"worker": idx, "token": token}}))
                 proc.wait(timeout=5.0)
         server.shutdown()
         server.server_close()
+        srv_thread.join(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regressions (B1, M3, M4, m1, m2, m5, n2)
+# ---------------------------------------------------------------------------
+
+
+def test_plugin_providers_excluded_from_mesh_credential_offers(tmp_path: Path) -> None:
+    """B1: plugin:* accounts in auth.db must never enter Mesh Credential Pairing offers."""
+    from local_operator.network.credentials import offers as mesh_offers
+    from local_operator.network.credentials.types import is_device_bound_provider
+
+    assert is_device_bound_provider(GOOGLE_WORKSPACE_AUTH_PROVIDER) is True
+    assert is_device_bound_provider(MICROSOFT_365_AUTH_PROVIDER) is True
+    assert is_device_bound_provider("plugin:future-connector") is True
+    assert is_device_bound_provider("openai") is False
+
+    future = int(time.time() * 1000) + 3_600_000
+    store = _make_store(tmp_path)
+    try:
+        upsert_plugin_account(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "account_id": "sub-mesh-g",
+                "email": "private@gmail.com",
+                "access": "tok-g",
+                "refresh": "rt-g",
+                "expires": future,
+                "client_mode": "broker",
+            },
+            label="Personal",
+            config_root=tmp_path,
+            auth_store=store,
+        )
+        upsert_plugin_account(
+            MICROSOFT_365_AUTH_PROVIDER,
+            {
+                "account_id": f"{MICROSOFT_PERSONAL_TENANT_ID}:oid-mesh-m",
+                "email": "private@outlook.com",
+                "tenant_id": MICROSOFT_PERSONAL_TENANT_ID,
+                "access": "tok-m",
+                "refresh": "rt-m",
+                "expires": future,
+                "client_mode": "public_pkce",
+            },
+            label="Outlook",
+            config_root=tmp_path,
+            auth_store=store,
+        )
+    finally:
+        store.close()
+
+    items = mesh_offers.build_items(tmp_path)
+    offered_keys = [str(item.get("key") or "") for item in items]
+    assert not any(k.startswith("plugin:") for k in offered_keys)
+
+
+@pytest.mark.asyncio
+async def test_broker_discovery_does_not_negative_cache_disabled_response() -> None:
+    """M3: an enabled=False broker response must not poison the discovery cache."""
+    clear_oauth_caches()
+    broker_base = "http://127.0.0.1:19991"
+    state = {"enabled": False, "calls": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == f"{broker_base}{BROKER_CONFIG_PATH}":
+            state["calls"] += 1
+            if not state["enabled"]:
+                return httpx.Response(
+                    200,
+                    json={"providers": {"google-workspace": {"enabled": False, "client_id": ""}}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "providers": {
+                        "google-workspace": {
+                            "enabled": True,
+                            "client_id": "live-cid.apps.googleusercontent.com",
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        with pytest.raises(ConfigurationError):
+            await fetch_broker_google_client_id(broker_base, http_client=http)
+        assert state["calls"] == 1
+        state["enabled"] = True
+        assert (
+            await fetch_broker_google_client_id(broker_base, http_client=http)
+            == "live-cid.apps.googleusercontent.com"
+        )
+        assert state["calls"] == 2
+        # Positive enabled response IS cached
+        assert (
+            await fetch_broker_google_client_id(broker_base, http_client=http)
+            == "live-cid.apps.googleusercontent.com"
+        )
+        assert state["calls"] == 2
+
+
+@pytest.mark.asyncio
+async def test_granular_consent_records_only_actually_granted_bundles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: if user unchecks Gmail/Mail on granular consent, record bundles=[], never requested."""
+    clear_oauth_caches()
+    priv, jwk = _generate_rsa_jwk_pair("granular-kid-1")
+    broker_base = "http://127.0.0.1:19992"
+    cid = "granular-cid.apps.googleusercontent.com"
+    monkeypatch.setenv(OAUTH_BROKER_URL_ENV, broker_base)
+
+    captured: dict[str, str] = {}
+    callback_threads: list[threading.Thread] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == f"{broker_base}{BROKER_CONFIG_PATH}":
+            return httpx.Response(
+                200, json={"providers": {"google-workspace": {"enabled": True, "client_id": cid}}}
+            )
+        if url == GOOGLE_JWKS_URL:
+            return httpx.Response(200, json={"keys": [jwk]})
+        if url == f"{broker_base}{BROKER_TOKEN_PATH}":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["grant_type"] == "authorization_code":
+                now = int(time.time())
+                id_tok = _sign_id_token(
+                    priv,
+                    {
+                        "iss": "https://accounts.google.com",
+                        "aud": cid,
+                        "sub": "sub-granular-1",
+                        "email": "granular@acme.com",
+                        "email_verified": True,
+                        "nonce": captured["nonce"],
+                        "iat": now - 2,
+                        "exp": now + 3600,
+                    },
+                    kid="granular-kid-1",
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ya29.granular-1",
+                        "refresh_token": "1//granular-rt-1",
+                        "expires_in": 3600,
+                        # User unchecked ALL Gmail scopes on Google's granular consent screen!
+                        "scope": "openid email profile",
+                        "id_token": id_tok,
+                    },
+                )
+            if body["grant_type"] == "refresh_token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ya29.granular-2",
+                        "expires_in": 3600,
+                        "scope": "openid email profile",
+                    },
+                )
+        return httpx.Response(404)
+
+    def _sim_browser(auth_url: str) -> None:
+        qs = parse_qs(urlsplit(auth_url).query)
+        captured["nonce"] = qs["nonce"][0]
+        redirect_uri = qs["redirect_uri"][0]
+        state = qs["state"][0]
+
+        def _hit() -> None:
+            with httpx.Client() as c:
+                c.get(f"{redirect_uri}?code=gran-code&state={state}", timeout=5.0)
+
+        t = threading.Thread(target=_hit, daemon=True)
+        callback_threads.append(t)
+        t.start()
+
+    store = _make_store(tmp_path)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+            summary = await connect_plugin_account(
+                "google-workspace",
+                bundles=["gmail_read_draft", "gmail_send"],
+                open_browser=_sim_browser,
+                config_root=tmp_path,
+                auth_store=store,
+                http_client=http,
+            )
+            assert summary.bundles == []
+            assert summary.scopes == ["openid", "email", "profile"]
+
+            # Refresh returning narrowed scope clears stale bundles too
+            refreshed = await refresh_plugin_oauth_credential(
+                {
+                    "client_mode": "broker",
+                    "client_id": cid,
+                    "broker_url": broker_base,
+                    "refresh": "1//granular-rt-1",
+                    "bundles": ["gmail_send"],
+                },
+                provider=GOOGLE_WORKSPACE_AUTH_PROVIDER,
+                config_root=tmp_path,
+                http_client=http,
+            )
+            assert refreshed["bundles"] == []
+    finally:
+        for t in callback_threads:
+            t.join(timeout=5.0)
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_short_lived_token_and_ms_sovereign_token_url_preserved(tmp_path: Path) -> None:
+    """M4: short-lived token (<=60s) must not spin-timeout; sovereign MS token_url preserved."""
+    clear_oauth_caches()
+    refresh_calls = 0
+
+    class _ShortTtlHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "access_token": "tok-fresh-short-45s",
+                    "refresh_token": "rt-short-v2",
+                    "expires_in": 45,
+                    "token_type": "Bearer",
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ShortTtlHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    now_ms = int(time.time() * 1000)
+    store = _make_store(tmp_path)
+    try:
+        upsert_plugin_account(
+            MICROSOFT_365_AUTH_PROVIDER,
+            {
+                "account_id": f"{MICROSOFT_PERSONAL_TENANT_ID}:oid-short-ttl",
+                "email": "short@outlook.com",
+                "tenant_id": MICROSOFT_PERSONAL_TENANT_ID,
+                "access": "tok-expired-old",
+                "refresh": "rt-short-v1",
+                "expires": now_ms - 5_000,
+                "client_mode": "public_pkce",
+                "client_id": "cid-short",
+                "token_url": f"http://127.0.0.1:{port}/token",
+            },
+            label="ShortTTL",
+            config_root=tmp_path,
+            auth_store=store,
+        )
+        t0 = time.monotonic()
+        tok = await get_valid_access_token(
+            MICROSOFT_365_AUTH_PROVIDER,
+            f"{MICROSOFT_PERSONAL_TENANT_ID}:oid-short-ttl",
+            config_root=tmp_path,
+            auth_store=store,
+            wait_timeout_s=2.0,
+        )
+        elapsed = time.monotonic() - t0
+        assert tok == "tok-fresh-short-45s"
+        assert refresh_calls == 1
+        assert elapsed < 1.5
+    finally:
+        store.close()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
+
+    # Sovereign Microsoft token_url override is honored on refresh
+    sovereign_url = "https://login.microsoftonline.us/organizations/oauth2/v2.0/token"
+    PluginStore(tmp_path).update_settings(
+        "microsoft-365",
+        oauth_client_override={
+            "client_id": "gov-client-uuid",
+            "tenant_id": "organizations",
+            "token_url": sovereign_url,
+        },
+    )
+    seen_urls: list[str] = []
+
+    def _sov_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "ms-gov-fresh",
+                "refresh_token": "ms-gov-rt-2",
+                "expires_in": 3600,
+                "scope": "openid offline_access Mail.ReadWrite",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_sov_handler)) as http:
+        updated = await refresh_plugin_oauth_credential(
+            {
+                "client_mode": "public_pkce",
+                "client_id": "gov-client-uuid",
+                "oauth_tenant_id": "organizations",
+                "refresh": "ms-gov-rt-1",
+            },
+            provider=MICROSOFT_365_AUTH_PROVIDER,
+            config_root=tmp_path,
+            http_client=http,
+        )
+        assert updated["access"] == "ms-gov-fresh"
+        assert seen_urls == [sovereign_url]
+        assert updated["token_url"] == sovereign_url
+
+
+@pytest.mark.asyncio
+async def test_jwks_multi_aud_azp_non_sig_and_single_tenant_and_url_query_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1, m5, n2: azp check on multi-aud, JWK use='sig', single-tenant MS tid, no query URLs."""
+    clear_oauth_caches()
+    priv, jwk_sig = _generate_rsa_jwk_pair("kid-sig")
+    jwk_enc = {**jwk_sig, "kid": "kid-enc", "use": "enc"}
+    tenant_uuid = "aaaaaaaa-1111-2222-3333-444444444444"
+    tenant_jwks_url = f"https://login.microsoftonline.com/{tenant_uuid}/discovery/v2.0/keys"
+    seen_jwks_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_jwks_urls.append(url)
+        if url in (GOOGLE_JWKS_URL, tenant_jwks_url, MICROSOFT_JWKS_URL):
+            return httpx.Response(200, json={"keys": [jwk_sig, jwk_enc]})
+        return httpx.Response(404)
+
+    now = int(time.time())
+    cid = "multi-aud-cid.apps.googleusercontent.com"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        # m1: JWK with use="enc" must NOT verify an RS256 ID token
+        enc_tok = _sign_id_token(
+            priv,
+            {
+                "iss": "https://accounts.google.com",
+                "aud": cid,
+                "sub": "sub-1",
+                "email": "u@acme.com",
+                "email_verified": True,
+                "nonce": "n1",
+                "iat": now - 2,
+                "exp": now + 3600,
+            },
+            kid="kid-enc",
+        )
+        with pytest.raises(LoginError):
+            await verify_google_id_token(enc_tok, client_id=cid, nonce="n1", http_client=http)
+
+        # m1: Multi-audience Google JWT without matching azp rejected; with matching azp accepted
+        multi_no_azp = _sign_id_token(
+            priv,
+            {
+                "iss": "https://accounts.google.com",
+                "aud": [cid, "other-cid.apps.googleusercontent.com"],
+                "sub": "sub-1",
+                "email": "u@acme.com",
+                "email_verified": True,
+                "nonce": "n1",
+                "iat": now - 2,
+                "exp": now + 3600,
+            },
+            kid="kid-sig",
+        )
+        with pytest.raises(LoginError):
+            await verify_google_id_token(multi_no_azp, client_id=cid, nonce="n1", http_client=http)
+
+        multi_good_azp = _sign_id_token(
+            priv,
+            {
+                "iss": "https://accounts.google.com",
+                "aud": [cid, "other-cid.apps.googleusercontent.com"],
+                "azp": cid,
+                "sub": "sub-1",
+                "email": "u@acme.com",
+                "email_verified": True,
+                "nonce": "n1",
+                "iat": now - 2,
+                "exp": now + 3600,
+            },
+            kid="kid-sig",
+        )
+        verified = await verify_google_id_token(
+            multi_good_azp, client_id=cid, nonce="n1", http_client=http
+        )
+        assert verified.account_id == "sub-1"
+
+        # m5: Single-tenant Microsoft config uses tenant-specific JWKS & rejects wrong tid
+        monkeypatch.setenv(MS_OAUTH_CLIENT_ID_ENV, "ms-tenant-cid")
+        monkeypatch.setenv(MS_OAUTH_TENANT_ID_ENV, tenant_uuid)
+        ms_client = resolve_microsoft_oauth_client(config_root=tmp_path)
+        assert ms_client.jwks_url == tenant_jwks_url
+
+        wrong_tid = "bbbbbbbb-1111-2222-3333-444444444444"
+        wrong_tid_tok = _sign_id_token(
+            priv,
+            {
+                "iss": f"https://login.microsoftonline.com/{wrong_tid}/v2.0",
+                "aud": "ms-tenant-cid",
+                "tid": wrong_tid,
+                "oid": "oid-1",
+                "preferred_username": "wrong@other.com",
+                "nonce": "n2",
+                "iat": now - 2,
+                "exp": now + 3600,
+            },
+            kid="kid-sig",
+        )
+        with pytest.raises(LoginError):
+            await verify_microsoft_id_token(
+                wrong_tid_tok,
+                client_id="ms-tenant-cid",
+                nonce="n2",
+                expected_tenant=tenant_uuid,
+                jwks_url=ms_client.jwks_url,
+                http_client=http,
+            )
+        assert tenant_jwks_url in seen_jwks_urls
+
+    # n2: Endpoint URL validator rejects query strings and fragments
+    with pytest.raises(ConfigurationError):
+        _validate_endpoint_url("https://api.radienthq.com?evil=1", label="broker")
+    with pytest.raises(ConfigurationError):
+        _validate_endpoint_url("https://api.radienthq.com#frag", label="broker")
+
+
+@pytest.mark.asyncio
+async def test_microsoft_reauth_scope_upgrade_preserves_existing_bundles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m2: upgrading a Microsoft account with bundles=['sharepoint'] unions existing bundles."""
+    clear_oauth_caches()
+    priv, jwk = _generate_rsa_jwk_pair("ms-upgrade-kid")
+    ms_client_id = "12345678-1234-1234-1234-1234567890ab"
+    work_tid = "33333333-4444-5555-6666-777777777777"
+    acct_id = f"{work_tid}:oid-upgrade-1"
+    monkeypatch.setenv(MS_OAUTH_CLIENT_ID_ENV, ms_client_id)
+
+    store = _make_store(tmp_path)
+    callback_threads: list[threading.Thread] = []
+    captured_scope: dict[str, str] = {}
+
+    try:
+        upsert_plugin_account(
+            MICROSOFT_365_AUTH_PROVIDER,
+            {
+                "account_id": acct_id,
+                "email": "alice@contoso.com",
+                "tenant_id": work_tid,
+                "account_type": "work_school",
+                "bundles": ["mail_read_draft", "calendar", "onedrive"],
+                "scopes": ["openid", "offline_access", "Mail.ReadWrite", "Calendars.ReadWrite"],
+                "access": "old-tok",
+                "refresh": "old-rt",
+                "expires": int(time.time() * 1000) + 3_600_000,
+                "client_mode": "public_pkce",
+                "client_id": ms_client_id,
+            },
+            label="Contoso",
+            config_root=tmp_path,
+            auth_store=store,
+        )
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == MICROSOFT_JWKS_URL:
+                return httpx.Response(200, json={"keys": [jwk]})
+            if url == "https://login.microsoftonline.com/common/oauth2/v2.0/token":
+                now = int(time.time())
+                id_tok = _sign_id_token(
+                    priv,
+                    {
+                        "iss": f"https://login.microsoftonline.com/{work_tid}/v2.0",
+                        "aud": ms_client_id,
+                        "tid": work_tid,
+                        "oid": "oid-upgrade-1",
+                        "preferred_username": "alice@contoso.com",
+                        "nonce": captured_scope["nonce"],
+                        "iat": now - 2,
+                        "exp": now + 3600,
+                    },
+                    kid="ms-upgrade-kid",
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "upgraded-tok",
+                        "refresh_token": "upgraded-rt",
+                        "expires_in": 3600,
+                        "scope": captured_scope["scope"],
+                        "id_token": id_tok,
+                    },
+                )
+            return httpx.Response(404)
+
+        def _sim_browser(auth_url: str) -> None:
+            qs = parse_qs(urlsplit(auth_url).query)
+            captured_scope["scope"] = qs["scope"][0]
+            captured_scope["nonce"] = qs["nonce"][0]
+            redirect_uri = qs["redirect_uri"][0]
+            state = qs["state"][0]
+
+            def _hit() -> None:
+                with httpx.Client() as c:
+                    c.get(f"{redirect_uri}?code=upg-code&state={state}", timeout=5.0)
+
+            t = threading.Thread(target=_hit, daemon=True)
+            callback_threads.append(t)
+            t.start()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+            upgraded = await connect_plugin_account(
+                "microsoft-365",
+                bundles=["sharepoint"],
+                reauth_account_id=acct_id,
+                open_browser=_sim_browser,
+                config_root=tmp_path,
+                auth_store=store,
+                http_client=http,
+            )
+            assert "Mail.ReadWrite" in captured_scope["scope"]
+            assert "Calendars.ReadWrite" in captured_scope["scope"]
+            assert "Files.ReadWrite" in captured_scope["scope"]
+            assert "Sites.Read.All" in captured_scope["scope"]
+            assert set(upgraded.bundles) >= {
+                "mail_read_draft",
+                "calendar",
+                "onedrive",
+                "sharepoint",
+            }
+    finally:
+        for t in callback_threads:
+            t.join(timeout=5.0)
+        store.close()

@@ -11,12 +11,16 @@ import httpx
 import pytest
 
 from local_operator.harness.types import ToolContext
+from local_operator.plugins._native_runtime import PluginApiError
 from local_operator.plugins.accounts import (
     MICROSOFT_365_AUTH_PROVIDER,
     MICROSOFT_PERSONAL_TENANT_ID,
     upsert_plugin_account,
 )
-from local_operator.plugins.microsoft_365 import Microsoft365VirtualServer
+from local_operator.plugins.microsoft_365 import (
+    Microsoft365VirtualServer,
+    _validate_presigned_url,
+)
 from local_operator.providers.auth_store import AuthStore
 
 
@@ -415,5 +419,204 @@ async def test_microsoft_mail_calendar_onedrive_chunked_and_sharepoint(tmp_path:
             assert sp_missing.is_error is True
             assert sp_missing.details["code"] == "missing_scope"
             assert "sharepoint" in sp_missing.content[0].text
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_microsoft_wave1_remediation_security_and_upload_regressions(tmp_path: Path) -> None:
+    """Regressions for B2, B3, M1, M2, n1 on Microsoft 365."""
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    _seed_microsoft_accounts(tmp_path, store)
+
+    # B3: _validate_presigned_url strictly requires public HTTPS on port 443 with no userinfo
+    for unsafe_url in (
+        "http://127.0.0.1:8080/internal-admin",
+        "http://localhost/callback",
+        "https://127.0.0.1/secret",
+        "https://169.254.169.254/latest/meta-data",
+        "https://user:pass@storage.live.com/file?sig=1",
+        "https://storage.live.com:8443/file?sig=1",
+    ):
+        with pytest.raises(PluginApiError) as exc_info:
+            _validate_presigned_url(unsafe_url, label="OneDrive")
+        assert exc_info.value.code == "unsafe_url"
+
+    assert (
+        _validate_presigned_url("https://storage.live.com/presigned?sig=ok", label="OneDrive")
+        == "https://storage.live.com/presigned?sig=ok"
+    )
+
+    seen_calls: list[tuple[str, str]] = []
+    secret_query = "TOP_SECRET_TEMPAUTH_VALUE_9999"
+    mode = {"download": "connect_error", "upload": "unfinalized"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_calls.append((request.method, url))
+        if request.method == "GET" and url.endswith("/v1.0/me/drive/items/f-net"):
+            return httpx.Response(200, json={"id": "f-net", "name": "secret.txt", "size": 10})
+        if request.method == "GET" and url.endswith("/v1.0/me/drive/items/f-net/content"):
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": f"https://storage.live.com/blob/secret.txt?tempauth={secret_query}"
+                },
+            )
+        if request.method == "GET" and "storage.live.com/blob/secret.txt" in url:
+            if mode["download"] == "connect_error":
+                raise httpx.ConnectError(f"Failed connecting to {url}", request=request)
+            # Second redirect (non-2xx) must fail instead of returning empty body
+            return httpx.Response(302, headers={"Location": "https://storage.live.com/other"})
+
+        if request.method == "POST" and "/createUploadSession" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "uploadUrl": f"https://upload.sharepoint.com/session/1?tempauth={secret_query}"
+                },
+            )
+        if request.method == "PUT" and "upload.sharepoint.com/session/1" in url:
+            if mode["upload"] == "connect_error":
+                raise httpx.ConnectError(f"Connection reset on {url}", request=request)
+            # Always returns 202 (unfinalized upload!)
+            return httpx.Response(202, json={"nextExpectedRanges": ["2048-"]})
+
+        # Empty listing responses for n1
+        if request.method == "GET" and (
+            "/v1.0/me/messages" in url
+            or "/v1.0/me/events" in url
+            or "/search(q=" in url
+            or "/v1.0/sites" in url
+        ):
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(404)
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+            server = Microsoft365VirtualServer(
+                config_root=tmp_path,
+                auth_store=store,
+                http_client=http,
+                simple_upload_limit_bytes=1024,
+                upload_chunk_bytes=1024,
+            )
+            tools = _tool_map(server)
+            ctx = ToolContext(cwd=str(tmp_path))
+
+            # B2: dot-segments, slashes, backslashes, control chars rejected BEFORE any HTTP call
+            for tool_name, bad_args in (
+                ("mail_send_draft", {"message_id": "..", "account": "Contoso"}),
+                ("onedrive_read_file", {"item_id": "..", "account": "Contoso"}),
+                ("onedrive_read_file", {"item_id": "a/b", "account": "Contoso"}),
+                (
+                    "onedrive_upload_file",
+                    {"parent_id": "f1", "name": "..", "content": "x", "account": "Contoso"},
+                ),
+                (
+                    "onedrive_upload_file",
+                    {"parent_id": "f1", "name": "a/b", "content": "x", "account": "Contoso"},
+                ),
+                ("onedrive_list_children", {"path": r"docs\..\secret", "account": "Contoso"}),
+                ("onedrive_create_folder", {"name": "bad/name", "account": "Contoso"}),
+            ):
+                err = await tools[tool_name].execute("b2", bad_args, None, None, ctx)
+                assert err.is_error is True, f"{tool_name} must reject {bad_args}"
+                assert err.details is not None and err.details["code"] == "invalid_args"
+            assert seen_calls == []
+
+            # M1: CRLF in email recipient or subject rejected upfront as invalid_args
+            bad_mail = await tools["mail_send_message"].execute(
+                "m1a",
+                {
+                    "to": "vp@contoso.com\r\nBcc: evil@attacker.example",
+                    "subject": "Hi",
+                    "body": "Body",
+                    "account": "Contoso",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert bad_mail.is_error is True
+            assert bad_mail.details is not None and bad_mail.details["code"] == "invalid_args"
+
+            bad_draft = await tools["mail_create_draft"].execute(
+                "m1b",
+                {
+                    "to": "vp@contoso.com",
+                    "subject": "Bad\nSubject",
+                    "body": "Body",
+                    "account": "Contoso",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert bad_draft.is_error is True
+            assert bad_draft.details is not None and bad_draft.details["code"] == "invalid_args"
+            assert seen_calls == []
+
+            # M2: ConnectError during 302 redirect download must NEVER leak ?tempauth=... secret!
+            dl_err = await tools["onedrive_read_file"].execute(
+                "m2a", {"item_id": "f-net", "account": "Contoso"}, None, None, ctx
+            )
+            assert dl_err.is_error is True
+            assert dl_err.details is not None and dl_err.details["code"] == "network_error"
+            assert secret_query not in dl_err.content[0].text
+
+            # M2: Non-2xx after redirect (e.g. second 302) fails cleanly
+            mode["download"] = "second_redirect"
+            dl_302 = await tools["onedrive_read_file"].execute(
+                "m2b", {"item_id": "f-net", "account": "Contoso"}, None, None, ctx
+            )
+            assert dl_302.is_error is True
+            assert dl_302.details is not None and dl_302.details["code"] == "download_failed"
+
+            # M2: Unfinalized upload session (final chunk returns 202) fails with upload_failed
+            big_file = tmp_path / "unfin.bin"
+            big_file.write_bytes(b"B" * 2048)
+            up_unfin = await tools["onedrive_upload_file"].execute(
+                "m2c",
+                {
+                    "file_path": str(big_file),
+                    "remote_path": "Uploads/unfin.bin",
+                    "account": "Contoso",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert up_unfin.is_error is True
+            assert up_unfin.details is not None and up_unfin.details["code"] == "upload_failed"
+
+            # M2: ConnectError on chunk PUT must NEVER leak uploadUrl ?tempauth=... secret!
+            mode["upload"] = "connect_error"
+            up_net = await tools["onedrive_upload_file"].execute(
+                "m2d",
+                {
+                    "file_path": str(big_file),
+                    "remote_path": "Uploads/unfin.bin",
+                    "account": "Contoso",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert up_net.is_error is True
+            assert up_net.details is not None and up_net.details["code"] == "network_error"
+            assert secret_query not in up_net.content[0].text
+
+            # n1: Empty results include account ID in details
+            expected_id = "22222222-3333-4444-5555-666666666666:oid-work"
+            for tool_name, t_args in (
+                ("mail_search", {"account": "Contoso"}),
+                ("calendar_list_events", {"account": "Contoso"}),
+                ("onedrive_search", {"query": "missing", "account": "Contoso"}),
+                ("sharepoint_list_sites", {"account": "Contoso"}),
+            ):
+                empty_res = await tools[tool_name].execute("n1", t_args, None, None, ctx)
+                assert empty_res.is_error is False
+                assert empty_res.details is not None and empty_res.details["account"] == expected_id
     finally:
         store.close()

@@ -100,19 +100,22 @@ def resolve_builtin_virtual_servers(
     flags = _read_builtin_enable_flags(plugins_json) if has_plugins_file else {}
     servers: list[VirtualMcpServer] = []
 
-    has_connected_fn: Any = None
+    list_accounts_fn: Any = None
     for plugin_id in BUILTIN_PLUGIN_IDS:
         explicit_flag = flags.get(plugin_id)
         if explicit_flag is False:
             continue
         should_mount = explicit_flag is True
         if not should_mount and has_auth_db:
-            if has_connected_fn is None:
-                from local_operator.plugins.accounts import has_connected_account
+            if list_accounts_fn is None:
+                from local_operator.plugins.accounts import list_accounts
 
-                has_connected_fn = has_connected_account
+                list_accounts_fn = list_accounts
+            # Mount whenever ANY stored account exists (including needs_reauth
+            # or expired) so the server stays visible as "auth-required" rather
+            # than silently vanishing when a grant expires.
             should_mount = bool(
-                has_connected_fn(
+                list_accounts_fn(
                     _BUILTIN_AUTH_PROVIDERS[plugin_id],
                     config_root=root,
                     auth_store=auth_store,

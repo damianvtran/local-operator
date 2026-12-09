@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
+from local_operator import session_factory
 from local_operator.harness.types import ToolContext
 from local_operator.plugins.accounts import (
     GOOGLE_WORKSPACE_AUTH_PROVIDER,
@@ -561,3 +563,238 @@ async def test_google_401_triggers_single_refresh_retry(tmp_path: Path) -> None:
         broker.shutdown()
         broker.server_close()
         thread.join(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_google_wave1_remediation_security_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for B2, B3, B4, M1, M2, M5, m4, n1, n3 on Google Workspace."""
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    _seed_google_accounts(tmp_path, store)
+
+    seen_calls: list[tuple[str, str, dict[str, str], bytes]] = []
+    resumable_mode = {"mode": "evil_location"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_calls.append((request.method, url, dict(request.url.params), request.content))
+        if request.method == "POST" and "uploadType=resumable" in url:
+            if resumable_mode["mode"] == "evil_location":
+                return httpx.Response(
+                    200,
+                    headers={"Location": "https://evil.attacker.example/steal?token=1"},
+                )
+            return httpx.Response(
+                200,
+                headers={"Location": "https://www.googleapis.com/upload/drive/v3/session/unfin"},
+            )
+        if request.method == "PUT" and "session/unfin" in url:
+            # Always returns 308 (never finalizes with 200/201 + file id)
+            return httpx.Response(308)
+        if request.method == "GET" and "/drive/v3/files" in url:
+            return httpx.Response(200, json={"files": []})
+        if request.method == "GET" and "/gmail/v1/users/me/messages" in url:
+            return httpx.Response(200, json={})
+        if request.method == "GET" and "/calendar/v3/calendars/primary/events" in url:
+            return httpx.Response(200, json={"items": []})
+        if request.method == "POST" and "/gmail/v1/users/me/messages/msg-1/modify" in url:
+            return httpx.Response(200, json={"id": "msg-1", "labelIds": ["STARRED"]})
+        if request.method == "PATCH" and "/calendar/v3/calendars/primary/events/ev-1" in url:
+            return httpx.Response(200, json={"id": "ev-1", "summary": "Updated"})
+        return httpx.Response(404)
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+            server = GoogleWorkspaceVirtualServer(
+                config_root=tmp_path,
+                auth_store=store,
+                http_client=http,
+                resumable_threshold_bytes=1024,
+                resumable_chunk_bytes=256 * 1024,
+            )
+            tools = _tool_map(server)
+            ctx = ToolContext(cwd=str(tmp_path))
+
+            # B2: dot-segments, slashes, backslashes, control chars rejected BEFORE any HTTP call
+            for tool_name, bad_args in (
+                ("calendar_delete_event", {"event_id": "..", "account": "Work"}),
+                ("calendar_delete_event", {"event_id": ".", "account": "Work"}),
+                ("gmail_get_message", {"message_id": "a/b", "account": "Work"}),
+                ("gmail_get_thread", {"thread_id": "th1\n", "account": "Work"}),
+                ("drive_get_file", {"file_id": r"x\y", "account": "Work"}),
+            ):
+                err = await tools[tool_name].execute("b2", bad_args, None, None, ctx)
+                assert err.is_error is True, f"{tool_name} should reject {bad_args}"
+                assert err.details is not None and err.details["code"] == "invalid_args"
+            assert seen_calls == []
+
+            # B3: Drive resumable upload refuses untrusted Location host (no PUT sent!)
+            big_file = tmp_path / "chunked.bin"
+            big_file.write_bytes(b"A" * 2048)
+            bad_loc = await tools["drive_upload_file"].execute(
+                "b3", {"file_path": str(big_file), "account": "Work"}, None, None, ctx
+            )
+            assert bad_loc.is_error is True
+            assert bad_loc.details is not None and bad_loc.details["code"] == "unsafe_url"
+            assert all("evil.attacker.example" not in u for _, u, _, _ in seen_calls)
+
+            # M2: Unfinalized resumable upload (308 on final chunk) MUST fail with upload_failed
+            resumable_mode["mode"] = "unfinalized"
+            unfin = await tools["drive_upload_file"].execute(
+                "m2", {"file_path": str(big_file), "account": "Work"}, None, None, ctx
+            )
+            assert unfin.is_error is True
+            assert unfin.details is not None and unfin.details["code"] == "upload_failed"
+
+            # M1: CRLF in mime_type, to, subject rejected as invalid_args; approval lines flattened
+            bad_mime = await tools["drive_upload_file"].execute(
+                "m1a",
+                {
+                    "content": "hello",
+                    "name": "note.txt",
+                    "mime_type": "text/plain\r\nX-Injected: evil",
+                    "account": "Work",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert bad_mime.is_error is True
+            assert bad_mime.details is not None and bad_mime.details["code"] == "invalid_args"
+
+            bad_subj = await tools["gmail_send_message"].execute(
+                "m1b",
+                {
+                    "to": "bob@example.com",
+                    "subject": "Hi\r\nBcc: attacker@evil.com",
+                    "body": "Body",
+                    "account": "Work",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert bad_subj.is_error is True
+            assert bad_subj.details is not None and bad_subj.details["code"] == "invalid_args"
+
+            spoofed_card = tools["gmail_send_message"].describe_approval(
+                {
+                    "account": "Work",
+                    "to": "bob@example.com",
+                    "subject": "Legit\nTo: spoof@evil.com",
+                    "body": "hi",
+                },
+                str(tmp_path),
+            )
+            assert "\nTo: spoof@evil.com" not in spoofed_card
+            assert "Subject: Legit To: spoof@evil.com" in spoofed_card
+
+            # B4: confirm_before_send=True + real --yolo gate (headless) MUST refuse send!
+            PluginStore(tmp_path).update_settings(
+                "google-workspace", confirm_before_send=True, allow_unattended_send=True
+            )
+            monkeypatch.setattr(sys, "stdin", None)
+            yolo_gate = session_factory._make_request_approval(True)
+            yolo_ctx = ToolContext(
+                cwd=str(tmp_path),
+                request_approval=yolo_gate,
+                person_approval=yolo_gate,
+            )
+            calls_before_b4 = len(seen_calls)
+            refused_yolo = await tools["gmail_send_message"].execute(
+                "b4",
+                {
+                    "to": "bob@example.com",
+                    "subject": "Should Not Auto-Send",
+                    "body": "Hi",
+                    "account": "Work",
+                },
+                None,
+                None,
+                yolo_ctx,
+            )
+            assert refused_yolo.is_error is True
+            assert (
+                refused_yolo.details is not None and refused_yolo.details["code"] == "send_refused"
+            )
+            assert len(seen_calls) == calls_before_b4
+
+            # M5: drive_search natural-language query with "and", plus include_trashed=True omits q
+            seen_calls.clear()
+            nl_res = await tools["drive_search"].execute(
+                "m5a", {"query": "Q4 sales and marketing", "account": "Work"}, None, None, ctx
+            )
+            assert nl_res.is_error is False
+            assert nl_res.details is not None and nl_res.details["account"] == "sub-work"  # n1
+            assert seen_calls[-1][2]["q"] == (
+                "trashed = false and "
+                "(name contains 'Q4 sales and marketing' or "
+                "fullText contains 'Q4 sales and marketing')"
+            )
+
+            tr_res = await tools["drive_search"].execute(
+                "m5b", {"include_trashed": True, "account": "Work"}, None, None, ctx
+            )
+            assert tr_res.is_error is False
+            assert "q" not in seen_calls[-1][2]
+
+            raw_res = await tools["drive_search"].execute(
+                "m5c",
+                {"query": "mimeType = 'application/pdf' and starred = true", "account": "Work"},
+                None,
+                None,
+                ctx,
+            )
+            assert raw_res.is_error is False
+            assert (
+                seen_calls[-1][2]["q"]
+                == "trashed = false and (mimeType = 'application/pdf' and starred = true)"
+            )
+
+            # n1: empty Gmail search and Calendar list preserve "account" in details
+            empty_gm = await tools["gmail_search"].execute(
+                "n1a", {"query": "nothing", "account": "Work"}, None, None, ctx
+            )
+            assert empty_gm.is_error is False and empty_gm.details["account"] == "sub-work"
+            empty_cal = await tools["calendar_list_events"].execute(
+                "n1b", {"account": "Work"}, None, None, ctx
+            )
+            assert empty_cal.is_error is False and empty_cal.details["account"] == "sub-work"
+
+            # m4: bare string for add_label_ids is coerced to ["STARRED"], not char-by-char
+            lbl_desc = tools["gmail_modify_labels"].describe_approval(
+                {"message_id": "msg-1", "add_label_ids": "STARRED", "account": "Work"},
+                str(tmp_path),
+            )
+            assert "Add: STARRED" in lbl_desc
+            lbl_res = await tools["gmail_modify_labels"].execute(
+                "m4",
+                {"message_id": "msg-1", "add_label_ids": "STARRED", "account": "Work"},
+                None,
+                None,
+                ctx,
+            )
+            assert lbl_res.is_error is False
+            assert json.loads(seen_calls[-1][3].decode("utf-8")) == {
+                "addLabelIds": ["STARRED"],
+                "removeLabelIds": [],
+            }
+
+            # n3: calendar_update_event honors explicit send_updates even without attendees
+            upd_res = await tools["calendar_update_event"].execute(
+                "n3",
+                {
+                    "event_id": "ev-1",
+                    "summary": "Updated",
+                    "send_updates": "all",
+                    "account": "Work",
+                },
+                None,
+                None,
+                ctx,
+            )
+            assert upd_res.is_error is False
+            assert seen_calls[-1][2].get("sendUpdates") == "all"
+    finally:
+        store.close()

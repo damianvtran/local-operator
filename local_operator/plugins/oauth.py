@@ -118,6 +118,17 @@ EXPIRY_SKEW_SECONDS = 30
 
 _SECRET_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]{0,127})\}$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_MICROSOFT_SOVEREIGN_HOSTS = frozenset(
+    {
+        "login.microsoftonline.com",
+        "login.microsoftonline.us",
+        "login.partner.microsoftonline.cn",
+        "login.microsoftonline.de",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # Modular Scope Bundles
@@ -264,6 +275,8 @@ def _validate_endpoint_url(url: str, *, label: str) -> str:
     parsed = urlsplit(cleaned)
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ConfigurationError(f"{label} must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ConfigurationError(f"{label} must not contain query parameters or fragments")
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ConfigurationError(f"Invalid {label}: missing host")
@@ -527,10 +540,13 @@ async def fetch_broker_google_client_id(
             f"OAuth broker discovery at {config_url} returned an unexpected payload shape."
         )
 
+    # Extract and validate BEFORE caching so disabled/empty/broken broker
+    # responses never poison the discovery cache across subsequent retries.
+    client_id = _extract_broker_google_client_id(payload, base_url)
     with _BROKER_CONFIG_LOCK:
         _BROKER_CONFIG_CACHE[base_url] = (now, payload)
 
-    return _extract_broker_google_client_id(payload, base_url)
+    return client_id
 
 
 def _extract_broker_google_client_id(doc: Mapping[str, Any], base_url: str) -> str:
@@ -699,7 +715,7 @@ def resolve_microsoft_oauth_client(
         jwks_url=(
             _validate_endpoint_url(override_jwks_url, label="Microsoft JWKS URL")
             if override_jwks_url
-            else MICROSOFT_JWKS_URL
+            else f"{MICROSOFT_LOGIN_ORIGIN}/{tenant_id}/discovery/v2.0/keys"
         ),
     )
 
@@ -785,7 +801,13 @@ async def _decode_rs256_id_token(
             force_refresh=force_refresh,
         )
         jwk_match = next(
-            (key for key in keys if key.get("kty") == "RSA" and key.get("kid") == kid),
+            (
+                key
+                for key in keys
+                if key.get("kty") == "RSA"
+                and key.get("kid") == kid
+                and key.get("use") in (None, "sig")
+            ),
             None,
         )
         if jwk_match is not None:
@@ -844,8 +866,13 @@ async def verify_google_id_token(
     iss = claims.get("iss")
     if iss not in GOOGLE_ISSUERS:
         raise LoginError(f"Unexpected Google OIDC issuer {iss!r}.")
+    aud = claims.get("aud")
     azp = claims.get("azp")
-    if azp is not None and azp != client_id:
+    # OIDC Core §3.1.3.7: multi-audience tokens MUST carry azp == client_id.
+    if isinstance(aud, list) and len(aud) > 1:
+        if not isinstance(azp, str) or azp != client_id:
+            raise LoginError("Google OIDC multi-audience id_token requires matching azp.")
+    elif azp is not None and azp != client_id:
         raise LoginError("Google OIDC id_token authorized party (azp) mismatch.")
 
     sub = claims.get("sub")
@@ -884,6 +911,7 @@ async def verify_microsoft_id_token(
     nonce: str,
     http_client: httpx.AsyncClient,
     jwks_url: str = MICROSOFT_JWKS_URL,
+    expected_tenant: str = DEFAULT_MICROSOFT_TENANT_ID,
 ) -> VerifiedOidcIdentity:
     """Verify a Microsoft Entra / MSA v2.0 ID token and extract ``"{tid}:{oid}"``."""
     claims = await _decode_rs256_id_token(
@@ -903,7 +931,40 @@ async def verify_microsoft_id_token(
 
     tid_clean = tid.strip()
     oid_clean = oid.strip()
-    expected_iss = f"{MICROSOFT_LOGIN_ORIGIN}/{tid_clean}/v2.0"
+
+    # Enforce configured tenant audience policy when pinned beyond "common".
+    policy = (expected_tenant or DEFAULT_MICROSOFT_TENANT_ID).strip().lower()
+    if policy == "consumers":
+        if tid_clean.lower() != MICROSOFT_PERSONAL_TENANT_ID:
+            raise LoginError(
+                "Microsoft sign-in rejected: this client is restricted to personal accounts."
+            )
+    elif policy == "organizations":
+        if tid_clean.lower() == MICROSOFT_PERSONAL_TENANT_ID:
+            raise LoginError(
+                "Microsoft sign-in rejected: this client is restricted to work/school accounts."
+            )
+    elif policy != "common":
+        if _UUID_RE.fullmatch(policy):
+            if tid_clean.lower() != policy:
+                raise LoginError(
+                    f"Microsoft OIDC tenant mismatch (expected {expected_tenant!r}, "
+                    f"got {tid_clean!r})."
+                )
+        elif tid_clean.lower() == MICROSOFT_PERSONAL_TENANT_ID:
+            raise LoginError(
+                f"Microsoft sign-in rejected: expected tenant {expected_tenant!r}, "
+                "got personal Microsoft account."
+            )
+
+    parsed_jwks = urlsplit(jwks_url)
+    jwks_host = (parsed_jwks.hostname or "").lower()
+    iss_origin = (
+        f"https://{jwks_host}"
+        if jwks_host in _MICROSOFT_SOVEREIGN_HOSTS
+        else MICROSOFT_LOGIN_ORIGIN
+    )
+    expected_iss = f"{iss_origin}/{tid_clean}/v2.0"
     if claims.get("iss") != expected_iss:
         actual_iss = claims.get("iss")
         raise LoginError(
@@ -1194,13 +1255,16 @@ class GoogleWorkspaceOAuthFlow(OAuthCallbackFlow):
             )
 
         raw_scope = data.get("scope")
-        granted_scopes = (
-            _dedupe_preserve_order(raw_scope.split())
-            if isinstance(raw_scope, str) and raw_scope.strip()
-            else list(self._requested_scopes)
-        )
+        if isinstance(raw_scope, str) and raw_scope.strip():
+            has_idp_scope = True
+            granted_scopes = _dedupe_preserve_order(raw_scope.split())
+        else:
+            has_idp_scope = False
+            granted_scopes = list(self._requested_scopes)
         inferred_bundles = infer_bundles_from_scopes(GOOGLE_WORKSPACE_AUTH_PROVIDER, granted_scopes)
-        bundles = inferred_bundles or list(self._requested_bundles)
+        # Never fabricate requested bundles when the IdP returned an explicit
+        # (narrower) scope string, e.g. user unchecked items on granular consent.
+        bundles = inferred_bundles if has_idp_scope else list(self._requested_bundles)
 
         record: dict[str, Any] = {
             "type": "oauth",
@@ -1312,6 +1376,7 @@ class Microsoft365OAuthFlow(OAuthCallbackFlow):
             nonce=self._oidc_nonce,
             http_client=self._http,
             jwks_url=self._client.jwks_url,
+            expected_tenant=self._client.tenant_id,
         )
         if self._reauth_account_id and identity.account_id != self._reauth_account_id:
             raise LoginError(
@@ -1320,13 +1385,14 @@ class Microsoft365OAuthFlow(OAuthCallbackFlow):
             )
 
         raw_scope = data.get("scope")
-        granted_scopes = (
-            _dedupe_preserve_order(raw_scope.split())
-            if isinstance(raw_scope, str) and raw_scope.strip()
-            else list(self._requested_scopes)
-        )
+        if isinstance(raw_scope, str) and raw_scope.strip():
+            has_idp_scope = True
+            granted_scopes = _dedupe_preserve_order(raw_scope.split())
+        else:
+            has_idp_scope = False
+            granted_scopes = list(self._requested_scopes)
         inferred_bundles = infer_bundles_from_scopes(MICROSOFT_365_AUTH_PROVIDER, granted_scopes)
-        bundles = inferred_bundles or list(self._requested_bundles)
+        bundles = inferred_bundles if has_idp_scope else list(self._requested_bundles)
 
         record: dict[str, Any] = {
             "type": "oauth",
@@ -1360,6 +1426,7 @@ async def connect_plugin_account(
     label: str | None = None,
     bundles: Sequence[str] | None = None,
     reauth_account_id: str | None = None,
+    replace_bundles: bool = False,
     make_default: bool | None = None,
     callbacks: LoginCallbacks | None = None,
     open_browser: Callable[[str], None] | None = None,
@@ -1371,14 +1438,17 @@ async def connect_plugin_account(
     """Run an interactive loopback PKCE sign-in and persist the verified account.
 
     Validates client configuration and scope bundles BEFORE starting the local
-    callback listener or opening a browser. Returns a strictly token-free
+    callback listener or opening a browser. When ``reauth_account_id`` is set
+    and ``replace_bundles=False`` (default), newly requested bundles are merged
+    with the existing account's granted bundles so incremental scope upgrades
+    do not wipe previously consented permissions. Returns a strictly token-free
     :class:`PluginAccountSummary`.
     """
     canonical = normalize_plugin_auth_provider(provider)
-    selected_bundles, requested_scopes = expand_scopes(canonical, bundles)
 
     login_hint: str | None = None
     existing_refresh: str | None = None
+    existing_bundles: list[str] = []
     if reauth_account_id:
         existing_row = get_account_row(
             canonical,
@@ -1393,6 +1463,20 @@ async def connect_plugin_account(
             prior_refresh = _token_string(existing_row.data.get("refresh"))
             if prior_refresh:
                 existing_refresh = prior_refresh
+            prior_bundles = existing_row.data.get("bundles")
+            if isinstance(prior_bundles, list):
+                existing_bundles = [
+                    str(b).strip() for b in prior_bundles if isinstance(b, str) and b.strip()
+                ]
+
+    effective_bundles: Sequence[str] | None = bundles
+    if reauth_account_id and existing_bundles and not replace_bundles:
+        if bundles is None:
+            effective_bundles = existing_bundles
+        else:
+            effective_bundles = _dedupe_preserve_order([*existing_bundles, *bundles])
+
+    selected_bundles, requested_scopes = expand_scopes(canonical, effective_bundles)
 
     async def _run_with_http(http: httpx.AsyncClient) -> dict[str, Any]:
         if canonical == GOOGLE_WORKSPACE_AUTH_PROVIDER:
@@ -1447,12 +1531,22 @@ async def connect_plugin_account(
 # ---------------------------------------------------------------------------
 
 
-def _allowed_stored_token_url(raw_url: object, *, expected_default: str) -> str:
+def _allowed_stored_token_url(
+    raw_url: object,
+    *,
+    expected_default: str,
+    allowed_hosts: frozenset[str] = frozenset(),
+) -> str:
     if not isinstance(raw_url, str) or not raw_url.strip():
         return expected_default
     cleaned = _validate_endpoint_url(raw_url, label="OAuth token URL")
     parsed = urlsplit(cleaned)
-    if cleaned == expected_default or _is_loopback_host(parsed.hostname or ""):
+    host = (parsed.hostname or "").lower()
+    if (
+        cleaned == expected_default
+        or _is_loopback_host(host)
+        or (parsed.scheme == "https" and host in allowed_hosts)
+    ):
         return cleaned
     return expected_default
 
@@ -1543,18 +1637,26 @@ async def refresh_plugin_oauth_credential(
 
         # Microsoft 365 secretless Public Desktop PKCE refresh
         try:
+            ms_override = _load_builtin_oauth_override(MICROSOFT_365_PLUGIN_ID, config_root)
+            override_token_url = str(ms_override.get("token_url") or "").strip()
             stored_client_id = str(credential.get("client_id") or "").strip()
             raw_tenant = (
                 str(credential.get("oauth_tenant_id") or "").strip()
+                or str(ms_override.get("tenant_id") or "").strip()
                 or os.environ.get(MS_OAUTH_TENANT_ID_ENV, "").strip()
                 or DEFAULT_MICROSOFT_TENANT_ID
             )
             tenant_id = _validate_microsoft_tenant(raw_tenant)
-            default_token_url = f"{MICROSOFT_LOGIN_ORIGIN}/{tenant_id}/oauth2/v2.0/token"
+            default_token_url = (
+                _validate_endpoint_url(override_token_url, label="Microsoft token URL")
+                if override_token_url
+                else f"{MICROSOFT_LOGIN_ORIGIN}/{tenant_id}/oauth2/v2.0/token"
+            )
             if stored_client_id:
                 token_url = _allowed_stored_token_url(
                     credential.get("token_url"),
                     expected_default=default_token_url,
+                    allowed_hosts=_MICROSOFT_SOVEREIGN_HOSTS,
                 )
                 ms_client = MicrosoftOAuthClient(
                     client_id=stored_client_id,
@@ -1579,9 +1681,13 @@ async def refresh_plugin_oauth_credential(
             scopes=scope_list,
             refresh_token=refresh_token,
         )
-        return _build_refresh_update(
+        update = _build_refresh_update(
             canonical, data, previous_refresh=refresh_token, previous_credential=credential
         )
+        canonical_ms_token_url = f"{MICROSOFT_LOGIN_ORIGIN}/{ms_client.tenant_id}/oauth2/v2.0/token"
+        if ms_client.token_url != canonical_ms_token_url:
+            update["token_url"] = ms_client.token_url
+        return update
 
     if http_client is not None:
         return await _do_refresh(http_client)
@@ -1619,9 +1725,7 @@ def _build_refresh_update(
         scopes = _dedupe_preserve_order(raw_scope.split())
         if scopes:
             update["scopes"] = scopes
-            inferred = infer_bundles_from_scopes(provider, scopes)
-            if inferred:
-                update["bundles"] = inferred
+            update["bundles"] = infer_bundles_from_scopes(provider, scopes)
     if "refresh_token_expires_in" in data:
         update["refresh_expires"] = (
             now_ms + _parse_expires_in(data["refresh_token_expires_in"]) * 1000
@@ -1648,6 +1752,21 @@ def _is_token_fresh_enough(
     if force_refresh and stale_access_token is not None and access == stale_access_token:
         return False
     return not AuthStore._needs_refresh(dict(data), force=False)
+
+
+def _is_usable_uncontended_bearer(
+    data: Mapping[str, Any],
+    *,
+    force_refresh: bool,
+    stale_access_token: str | None,
+) -> bool:
+    """True for a live short-lived bearer (e.g. expires_in <= 60s) when no peer holds the lease."""
+    access = data.get("access")
+    if not isinstance(access, str) or not access:
+        return False
+    if force_refresh and stale_access_token is not None and access == stale_access_token:
+        return False
+    return AuthStore._holds_live_bearer(dict(data), now_ms=int(time.time() * 1000))
 
 
 async def get_valid_access_token(
@@ -1700,6 +1819,13 @@ async def get_valid_access_token(
         creds,
         force_refresh=force_refresh,
         stale_access_token=stale_access_token,
+    ) or (
+        not store.has_live_refresh_lease(row.id)
+        and _is_usable_uncontended_bearer(
+            creds,
+            force_refresh=force_refresh,
+            stale_access_token=stale_access_token,
+        )
     ):
         token = str(creds["access"])
         mcp_redaction.register(token)
@@ -1732,17 +1858,36 @@ async def get_valid_access_token(
             token = str(latest_data["access"])
             mcp_redaction.register(token)
             return token
-        if not store.has_live_refresh_lease(row.id) and not retried_after_lease_clear:
-            retried_after_lease_clear = True
-            creds = await store.ensure_oauth_fresh_or_raise(row.id, force=force_refresh)
-            if creds is not None and _is_token_fresh_enough(
-                creds,
+        if not store.has_live_refresh_lease(row.id):
+            if _is_usable_uncontended_bearer(
+                latest_data,
                 force_refresh=force_refresh,
                 stale_access_token=stale_access_token,
             ):
-                token = str(creds["access"])
+                token = str(latest_data["access"])
                 mcp_redaction.register(token)
                 return token
+            if not retried_after_lease_clear:
+                retried_after_lease_clear = True
+                creds = await store.ensure_oauth_fresh_or_raise(row.id, force=force_refresh)
+                if creds is not None and (
+                    _is_token_fresh_enough(
+                        creds,
+                        force_refresh=force_refresh,
+                        stale_access_token=stale_access_token,
+                    )
+                    or (
+                        not store.has_live_refresh_lease(row.id)
+                        and _is_usable_uncontended_bearer(
+                            creds,
+                            force_refresh=force_refresh,
+                            stale_access_token=stale_access_token,
+                        )
+                    )
+                ):
+                    token = str(creds["access"])
+                    mcp_redaction.register(token)
+                    return token
 
     plugin_slug = plugin_id_for_auth_provider(canonical)
     raise AuthStoreError(
