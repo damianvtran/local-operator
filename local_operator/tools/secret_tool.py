@@ -312,6 +312,18 @@ async def execute_secret(
     from local_operator.tools.builtin import _error, _text
 
     del signal, on_update
+    if args.get("op") == "vault_resolve" and args.get("kind") == "payment_card":
+        # R-3: Refuse payment_card before Pydantic enum validation, network
+        # calls, or VariableStore writes, returning the explicit checkout-flow
+        # guidance instead of a generic schema error.
+        from local_operator.vault_agent.resolve import PAYMENT_CARD_RESOLVE_REFUSED
+
+        return _error(
+            tool_call_id,
+            "secret",
+            PAYMENT_CARD_RESOLVE_REFUSED,
+            details={"op": "vault_resolve", "code": "payment_card_resolve_refused"},
+        )
     try:
         params = SecretParams(**args)
     except ValidationError as exc:
@@ -580,7 +592,20 @@ async def _op_vault_resolve(
     import asyncio
 
     from local_operator.tools.builtin import _error, _text
-    from local_operator.vault_agent.resolve import VaultAgentRefusal, parse_reference
+    from local_operator.vault_agent.resolve import (
+        PAYMENT_CARD_RESOLVE_REFUSED,
+        VaultAgentRefusal,
+        parse_reference,
+    )
+
+    if getattr(params, "kind", None) == "payment_card":
+        # R-3 defense-in-depth for direct callers bypassing execute_secret.
+        return _error(
+            tool_call_id,
+            "secret",
+            PAYMENT_CARD_RESOLVE_REFUSED,
+            details={"op": "vault_resolve", "code": "payment_card_resolve_refused"},
+        )
 
     store = getattr(context, "variables", None) if context is not None else None
     if not callable(getattr(store, "store_credential", None)):
@@ -594,7 +619,9 @@ async def _op_vault_resolve(
     try:
         vault_id, item_id = parse_reference(params.vault_id, params.item_id)
     except VaultAgentRefusal as exc:
-        return _error(tool_call_id, "secret", str(exc))
+        return _error(
+            tool_call_id, "secret", str(exc), details={"op": "vault_resolve", "code": exc.code}
+        )
 
     key = vault_credential_key(params.name, item_id)
     if key is None:  # pragma: no cover - the default always normalizes
@@ -638,6 +665,15 @@ async def _op_vault_resolve(
     except VaultAgentRefusal as exc:
         return _error(
             tool_call_id, "secret", str(exc), details={"op": "vault_resolve", "code": exc.code}
+        )
+    if getattr(resolved, "kind", None) == "payment_card":
+        # R-3 hard guard BEFORE touching VariableStore: payment cards must
+        # never enter session credentials or shell environment variables.
+        return _error(
+            tool_call_id,
+            "secret",
+            PAYMENT_CARD_RESOLVE_REFUSED,
+            details={"op": "vault_resolve", "code": "payment_card_resolve_refused"},
         )
     assert store is not None  # checked callable above, before the mint
     result = store.store_credential(key, resolved.value, "vault", trim=False)

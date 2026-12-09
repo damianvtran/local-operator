@@ -1057,3 +1057,59 @@ def test_durable_resolve_ignores_unsigned_outer_expires_at_and_share_rejects_bad
             trust_anchor=auth.anchor(),
         )
     assert exc_bad_exp.value.code == "trust_invalid_object"
+
+
+def test_v21_resolve_refuses_payment_card_before_hpke_open(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RFC v2 R-3: Gen 2 resolve refuses kind='payment_card' before HPKE decryption."""
+    auth = FixtureAuthority()
+    _setup_gen2_device(config_dir, monkeypatch, auth)
+    bootstrap = auth.make_bootstrap()
+
+    def relay(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        del method
+        body = kwargs.get("json")
+        if url.endswith("/vaults/agent/bootstrap"):
+            return FakeResponse(200, bootstrap)
+        if url.endswith("/vaults/agent/challenge"):
+            assert isinstance(body, dict)
+            return FakeResponse(200, auth.sign_challenge(op_kind=body["op_kind"]))
+        if url.endswith("/vaults/agent/resolve"):
+            assert isinstance(body, dict)
+            return FakeResponse(
+                200,
+                {
+                    "op": body["op"],
+                    "item": ITEM_V2,
+                    "kind": "payment_card",
+                    "sealed": "should-never-be-opened",
+                },
+            )
+        raise AssertionError(url)
+
+    hpke_calls = {"n": 0}
+    orig_open = crypto.hpke_open
+
+    def spy_open(*args: Any, **kwargs: Any) -> bytes:
+        hpke_calls["n"] += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(crypto, "hpke_open", spy_open)
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=relay,
+    )
+    with pytest.raises(resolve.VaultAgentRefusal) as exc:
+        resolve.resolve_item(
+            config_dir,
+            vault_id=VAULT_V2,
+            item_id=ITEM_V2,
+            client_factory=lambda _r: client,
+            clock=lambda: float(NOW),
+            trust_anchor=auth.anchor(),
+        )
+    assert exc.value.code == "payment_card_resolve_refused"
+    assert hpke_calls["n"] == 0
+    assert "should-never-be-opened" not in str(exc.value)
