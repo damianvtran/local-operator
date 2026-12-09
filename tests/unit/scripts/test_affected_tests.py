@@ -1129,7 +1129,41 @@ def test_main_removes_a_tmpdir_left_read_only_on_every_exit_path(
 
 
 def _session(script: str) -> subprocess.Popen[str]:
-    return subprocess.Popen(["sh", "-c", script], start_new_session=True, text=True)
+    """Spawn `sh -c script` in its own session with a DEFAULT SIGINT.
+
+    WHY: an ignored disposition survives fork/exec, so a worker whose SIGINT is
+    SIG_IGN (inherited from a nohup/background launcher, or left behind by an
+    earlier in-process test on the same xdist worker) hands it to `sh` and
+    `sleep`, and the "polite" child then shrugs off stop_child's SIGINT and is
+    killed after the grace (main run 48297444056, gw2). Installing a Python
+    handler for the spawn makes SIGINT *caught* in the parent, and exec resets
+    a caught signal to SIG_DFL — the same mechanism the product relies on
+    (main() installs `_raise_on_signals` before it spawns). Chosen over
+    `preexec_fn` (not thread-safe; workers carry leaked threads) and over an
+    exec shim (it would reset SIGINT only after Popen returns, a window in
+    which the test's SIGINT is silently discarded)."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return subprocess.Popen(["sh", "-c", script], start_new_session=True, text=True)
+    finally:
+        if previous is not None:  # None: installed outside Python; leave ours
+            signal.signal(signal.SIGINT, previous)
+
+
+def test_stop_child_stops_a_polite_child_even_when_the_worker_ignores_sigint() -> None:
+    """Regression: the polite-child precondition must not depend on what the
+    worker inherited. On the old `_session` this fails deterministically with
+    'killed after 10s'."""
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        polite = _session("sleep 60")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert affected_tests.stop_child(polite, signal.SIGINT, grace=10) == (
+        f"stopped on signal {int(signal.SIGINT)}"
+    )
+    # The worker's own disposition is left exactly as it was.
+    assert signal.getsignal(signal.SIGINT) is previous
 
 
 def test_stop_child_signals_the_group_then_kills_it_after_the_grace() -> None:
