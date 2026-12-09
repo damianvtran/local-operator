@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "providers.google_ai_ultra",
+  "history_sha256": "301cf521c82b898bb44b5ec8c273cef7b34445caeff7b8406abe2b3351e33b9d",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "providers.google_ai_ultra",
+      "source_sha256": "9a5d50d5fa8e79e78906d270ba8f73ce7b02b0ca220e6b7f6f3510771eb0751c",
+      "target_sha256": "bc91fd96126a83b37ea3a445f0b05798a6e6a654c99f5496f87a8e04f5d856e9",
+      "context_sha256": "bd5ceca29f0985a43daec0be24b74fcef0ac6b58e259b5ca8c6a5fa5392c168c",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google-vertex/gemini-4-neon",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session 11c6e018ae76)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "0 findings. asignación (allowance), feminine cuenta agreement, tú register, tokens and placeholders verified.",
+      "head": "4377ee95bbc285b59ebe2f9023c8620b34507e87",
+      "keys_reviewed": [
+        "providers.google_ai_ultra.login.description",
+        "providers.google_ai_ultra.oauth.client_not_configured",
+        "providers.google_ai_ultra.oauth.client_changed",
+        "providers.google_ai_ultra.oauth.exchange_failed",
+        "providers.google_ai_ultra.inference.plan_unavailable",
+        "providers.google_ai_ultra.inference.allowance_exhausted",
+        "providers.google_ai_ultra.inference.request_failed",
+        "providers.google_ai_ultra.inference.stream_incomplete",
+        "providers.google_ai_ultra.accounts.select_help",
+        "providers.google_ai_ultra.accounts.remove_help",
+        "providers.google_ai_ultra.accounts.actions",
+        "providers.google_ai_ultra.accounts.selected",
+        "providers.google_ai_ultra.usage.exhaustion_observed",
+        "providers.google_ai_ultra.usage.allowance_unknown",
+        "providers.google_ai_ultra.usage.monthly_allowance"
+      ]
+    }
+  ]
+}
