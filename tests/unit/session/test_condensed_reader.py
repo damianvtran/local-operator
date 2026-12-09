@@ -4799,7 +4799,7 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
 
     sid = "sess-v16-wake-grouping"
     t0 = 1_700_000_000.0
-    lines: list[dict[str, Any]] = [
+    lines: list[bytes] = [
         # Turn 0: ordinary user turn (must omit wire `invocation_start`)
         _entry_line("u-plain", t0, "message", {"role": "user", "content": "Check repo"}),
         _entry_line(

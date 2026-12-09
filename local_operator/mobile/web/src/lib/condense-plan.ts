@@ -2540,7 +2540,7 @@ function splitSpansForInvocations(
 						typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0
 							? rec.ts
 							: 0;
-					if (tsMs >= floorMs) hasLive = true;
+					if (tsMs > 0 && tsMs >= floorMs) hasLive = true;
 				}
 			}
 			if (hasPrior && hasLive) {

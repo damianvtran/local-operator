@@ -285,6 +285,19 @@ export function buildToolGroupHeader(
 		}
 		text = parts.join(UNIT_SEP);
 		kind = "receipt";
+	} else if (input.labelKind === "wake" && input.actionCount > 0) {
+		const wakeLead = input.label ?? messageRuntime.t("relay.transcript.label.wake");
+		if (!partial && input.durationS != null && input.durationS >= 1) {
+			text = withOptionalPrefix(
+				wakeLead,
+				messageRuntime.t("relay.transcript.tool_group.worked_for", {
+					duration: formatWorkedDuration(input.durationS),
+				}),
+			);
+		} else {
+			text = withOptionalPrefix(wakeLead, formatWorkedSteps(input.actionCount, partial));
+		}
+		kind = "summary";
 	} else if (input.actionCount === 0) {
 		if (input.receiptSender) {
 			text = messageRuntime.t("relay.transcript.tool_group.message_from", {

@@ -2119,6 +2119,30 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		});
 		expect(peerGroupSubSecondSpan.text).toBe("Peer messages · 2");
 
+		// Single settled wake (`labelKind: "wake"`, `group: null`): uses worked duration when >= 1s
+		// and `Worked · N step(s)` when sub-second/undated or partial (never falling into singleFamily prose).
+		const singleWakeSubSecond = buildToolGroupHeader({
+			active: false,
+			intents: [],
+			actionCount: 1,
+			durationS: null,
+			singleFamily: { family: "files", count: 1 },
+			labelKind: "wake",
+		});
+		expect(singleWakeSubSecond.text).toBe("Wake · Worked · 1 step");
+		expect(singleWakeSubSecond.kind).toBe("summary");
+
+		const singleWakePartial = buildToolGroupHeader({
+			active: false,
+			intents: [],
+			actionCount: 2,
+			partial: true,
+			durationS: 12,
+			labelKind: "wake",
+		});
+		expect(singleWakePartial.text).toBe("Wake · Worked · 2+ steps");
+		expect(singleWakePartial.kind).toBe("summary");
+
 		// 3. TurnBar live clock with `activeElapsedBaseS` (prior 35s + 2m idle gap + 12s live tail = 47s,
 		// neither counting the 2m idle gap nor double-counting 35s).
 		vi.useFakeTimers();
