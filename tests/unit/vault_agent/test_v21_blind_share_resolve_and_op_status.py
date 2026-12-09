@@ -1059,10 +1059,11 @@ def test_durable_resolve_ignores_unsigned_outer_expires_at_and_share_rejects_bad
     assert exc_bad_exp.value.code == "trust_invalid_object"
 
 
+@pytest.mark.parametrize("raw_kind", ["payment_card", "PAYMENT_CARD", " payment_card ", 6])
 def test_v21_resolve_refuses_payment_card_before_hpke_open(
-    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, raw_kind: Any
 ) -> None:
-    """RFC v2 R-3: Gen 2 resolve refuses kind='payment_card' before HPKE decryption."""
+    """RFC v2 R-3 / MAJOR-2: Gen 2 resolve refuses payment_card variants before HPKE decryption."""
     auth = FixtureAuthority()
     _setup_gen2_device(config_dir, monkeypatch, auth)
     bootstrap = auth.make_bootstrap()
@@ -1082,7 +1083,7 @@ def test_v21_resolve_refuses_payment_card_before_hpke_open(
                 {
                     "op": body["op"],
                     "item": ITEM_V2,
-                    "kind": "payment_card",
+                    "kind": raw_kind,
                     "sealed": "should-never-be-opened",
                 },
             )

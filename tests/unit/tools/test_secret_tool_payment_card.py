@@ -61,8 +61,9 @@ async def test_vault_resolve_refuses_console_card_url_before_http_and_store(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_kind", ["payment_card", "PAYMENT_CARD", " payment_card ", 6])
 async def test_vault_resolve_refuses_explicit_payment_card_kind_before_http_and_store(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, raw_kind
 ) -> None:
     called = {"resolve": 0}
 
@@ -79,7 +80,7 @@ async def test_vault_resolve_refuses_explicit_payment_card_kind_before_http_and_
             "op": "vault_resolve",
             "vault_id": VAULT,
             "item_id": ITEM,
-            "kind": "payment_card",
+            "kind": raw_kind,
             "name": "corp_card",
         },
         AbortSignal(),
@@ -95,11 +96,13 @@ async def test_vault_resolve_refuses_explicit_payment_card_kind_before_http_and_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_kind", ["payment_card", "PAYMENT_CARD", " payment_card ", 6])
 async def test_vault_resolve_refuses_resolved_payment_card_before_variable_store_write(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw_kind
 ) -> None:
-    """Defense-in-depth: even if resolve_item returned a payment_card payload,
-    _op_vault_resolve must refuse BEFORE VariableStore.store_credential."""
+    """Defense-in-depth (MAJOR-2): even if resolve_item returned a payment_card
+    payload (any case/whitespace or int 6), _op_vault_resolve must refuse BEFORE
+    VariableStore.store_credential."""
 
     def _fake_resolve(_root, *, vault_id: str, item_id: str) -> resolve.Resolved:
         assert vault_id == VAULT and item_id == ITEM
@@ -108,7 +111,7 @@ async def test_vault_resolve_refuses_resolved_payment_card_before_variable_store
             username="cardholder",
             expires_at=None,
             name="Cloud Card",
-            kind="payment_card",
+            kind=raw_kind,  # type: ignore[arg-type]
         )
 
     monkeypatch.setattr(resolve, "resolve_item", _fake_resolve)

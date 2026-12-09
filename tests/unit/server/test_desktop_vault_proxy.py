@@ -567,6 +567,11 @@ async def test_desktop_vault_payment_card_closed_11_field_allowlist_and_strippin
             "scope": "manual",
             "expires_at": None,
             "stripe_issuing_card_id": "ic_outer_must_strip",
+            "card_id": "ic_outer_card_id_must_strip",
+            "stripe_account_id": "acct_outer_must_strip",
+            "stripe_custom_key": "stripe_prefix_must_strip",
+            "billing_address": {"line1": "123 Outer Secret St"},
+            "cardholder_name": "Outer Cardholder",
             "payment_card": dict(raw_card),
         },
     )
@@ -618,7 +623,15 @@ async def test_desktop_vault_payment_card_closed_11_field_allowlist_and_strippin
         r_status = await http.get(f"/v1/desktop/vault/items/{VLT}/{VIT}/status", headers=AUTH)
         assert r_status.status_code == 200, r_status.text
         res = r_status.json()["result"]
-        assert "stripe_issuing_card_id" not in res
+        for forbidden_outer in (
+            "stripe_issuing_card_id",
+            "card_id",
+            "stripe_account_id",
+            "stripe_custom_key",
+            "billing_address",
+            "cardholder_name",
+        ):
+            assert forbidden_outer not in res, forbidden_outer
         card = res["payment_card"]
         assert set(card.keys()) == expected_11_keys
         assert card == {
@@ -731,3 +744,79 @@ async def test_desktop_vault_freeze_card_route_happy_auth_validation_and_error(
         err = await http.post(f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card", headers=AUTH)
         assert err.status_code == 409
         assert err.json()["detail"]["code"] == "card_canceled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "availability", ["no_access", "not_found", "frozen", "vault_frozen", "paused"]
+)
+async def test_desktop_vault_list_items_omits_payment_card_on_non_disclosing_availability(
+    desktop_app, monkeypatch: pytest.MonkeyPatch, availability: str
+) -> None:
+    """MAJOR-3: list_items rows report state via `availability`; non-disclosing
+    availability values MUST strip `payment_card` and top-level Stripe/PII keys."""
+
+    app, vault_client, _conv = desktop_app
+    monkeypatch.setattr(
+        vault_client,
+        "list_items",
+        lambda *, vault_id, cursor=None, limit=None: {
+            "items": [
+                {
+                    "id": VIT,
+                    "vault_id": vault_id,
+                    "name": "Hidden Card",
+                    "kind": "payment_card",
+                    "availability": availability,
+                    "card_id": "ic_strip_from_list",
+                    "stripe_account_id": "acct_strip_from_list",
+                    "billing_address": {"line1": "Secret"},
+                    "cardholder_name": "Jane",
+                    "payment_card": {
+                        "brand": "visa",
+                        "last4": "4242",
+                        "exp_month": 12,
+                        "exp_year": 2028,
+                        "currency": "usd",
+                        "card_status": "active",
+                        "single_use": False,
+                    },
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        res = await http.get(f"/v1/desktop/vault/vaults/{VLT}/items", headers=AUTH)
+        assert res.status_code == 200, res.text
+        item = res.json()["result"]["items"][0]
+        assert "payment_card" not in item
+        for forbidden in ("card_id", "stripe_account_id", "billing_address", "cardholder_name"):
+            assert forbidden not in item
+
+
+def test_normalize_payment_card_metadata_returns_none_when_all_retained_values_are_null() -> None:
+    """MINOR-2: all-null optional allowlisted fields normalize to None rather than truthy dict."""
+
+    assert routes._normalize_payment_card_metadata({"allowed_sites_label": None}) is None
+    assert (
+        routes._normalize_payment_card_metadata(
+            {
+                "spending_limit_minor": None,
+                "spending_interval": None,
+                "spending_remaining_minor": None,
+                "allowed_sites_label": "   ",
+            }
+        )
+        is None
+    )
+    normalized = routes._normalize_vault_item_metadata(
+        {
+            "state": "available",
+            "kind": "payment_card",
+            "name": "Partial Card",
+            "payment_card": {"allowed_sites_label": None},
+        }
+    )
+    assert "payment_card" not in normalized

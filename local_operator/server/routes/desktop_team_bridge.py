@@ -5602,9 +5602,13 @@ _VAULT_SECRET_RESPONSE_FIELDS: frozenset[str] = frozenset(
         "pan",
         "cvc",
         "cvv",
+        "card_id",
+        "stripe_account_id",
         "stripe_issuing_card_id",
         "stripe_connect_account_id",
         "stripe_cardholder_id",
+        "billing_address",
+        "cardholder_name",
         "ephemeral_key_secret",
     }
 )
@@ -5706,7 +5710,9 @@ def _normalize_payment_card_metadata(raw: Any) -> dict[str, Any] | None:
     ):
         normalized.pop("spending_remaining_minor", None)
 
-    return normalized or None
+    if not any(v is not None for v in normalized.values()):
+        return None
+    return normalized
 
 
 def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -5714,20 +5720,29 @@ def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
 
     Agent-shared Gen 2 items classify ``name`` as secret and return ``name: null``
     (or omit ``name``) alongside ``origin: "agent"``. Normalize missing/blank
-    ``name`` cleanly to ``None``, strip any unexpected secret fields, and enforce
-    the closed 11-field ``payment_card`` allowlist (omitting ``payment_card``
-    entirely on non-disclosing states or non-card items).
+    ``name`` cleanly to ``None``, strip any unexpected secret/Stripe/PII fields,
+    and enforce the closed 11-field ``payment_card`` allowlist (omitting
+    ``payment_card`` entirely on non-disclosing ``state``/``availability``
+    values or non-card items).
     """
 
-    cleaned = {k: v for k, v in item.items() if k not in _VAULT_SECRET_RESPONSE_FIELDS}
+    cleaned = {
+        k: v
+        for k, v in item.items()
+        if k not in _VAULT_SECRET_RESPONSE_FIELDS
+        and not (isinstance(k, str) and k.startswith("stripe_"))
+    }
     raw_name = cleaned.get("name")
     if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
         cleaned["name"] = None
 
     raw_state = cleaned.get("state")
     state_str = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+    raw_availability = cleaned.get("availability")
+    availability_str = raw_availability.strip().lower() if isinstance(raw_availability, str) else ""
     if (
         state_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
+        or availability_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
         or cleaned.get("kind") != "payment_card"
     ):
         cleaned.pop("payment_card", None)

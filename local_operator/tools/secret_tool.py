@@ -312,18 +312,22 @@ async def execute_secret(
     from local_operator.tools.builtin import _error, _text
 
     del signal, on_update
-    if args.get("op") == "vault_resolve" and args.get("kind") == "payment_card":
-        # R-3: Refuse payment_card before Pydantic enum validation, network
-        # calls, or VariableStore writes, returning the explicit checkout-flow
-        # guidance instead of a generic schema error.
-        from local_operator.vault_agent.resolve import PAYMENT_CARD_RESOLVE_REFUSED
-
-        return _error(
-            tool_call_id,
-            "secret",
+    if args.get("op") == "vault_resolve":
+        from local_operator.vault_agent.resolve import (
             PAYMENT_CARD_RESOLVE_REFUSED,
-            details={"op": "vault_resolve", "code": "payment_card_resolve_refused"},
+            is_payment_card_kind,
         )
+
+        if is_payment_card_kind(args.get("kind")):
+            # R-3: Refuse payment_card before Pydantic enum validation, network
+            # calls, or VariableStore writes, returning the explicit checkout-flow
+            # guidance instead of a generic schema error.
+            return _error(
+                tool_call_id,
+                "secret",
+                PAYMENT_CARD_RESOLVE_REFUSED,
+                details={"op": "vault_resolve", "code": "payment_card_resolve_refused"},
+            )
     try:
         params = SecretParams(**args)
     except ValidationError as exc:
@@ -595,10 +599,11 @@ async def _op_vault_resolve(
     from local_operator.vault_agent.resolve import (
         PAYMENT_CARD_RESOLVE_REFUSED,
         VaultAgentRefusal,
+        is_payment_card_kind,
         parse_reference,
     )
 
-    if getattr(params, "kind", None) == "payment_card":
+    if is_payment_card_kind(getattr(params, "kind", None)):
         # R-3 defense-in-depth for direct callers bypassing execute_secret.
         return _error(
             tool_call_id,
@@ -666,7 +671,7 @@ async def _op_vault_resolve(
         return _error(
             tool_call_id, "secret", str(exc), details={"op": "vault_resolve", "code": exc.code}
         )
-    if getattr(resolved, "kind", None) == "payment_card":
+    if is_payment_card_kind(getattr(resolved, "kind", None)):
         # R-3 hard guard BEFORE touching VariableStore: payment cards must
         # never enter session credentials or shell environment variables.
         return _error(
