@@ -55,12 +55,18 @@ Usage:
     .venv/bin/python scripts/affected_tests.py --evidence --workers 2  # explicit xdist width
     .venv/bin/python scripts/affected_tests.py --evidence --chunk      # one pytest per target
     make test-affected                                         # == --evidence
+    make test-affected HEAVY=0                                 # == --no-heavy-run
+
+--run/--evidence go under `lop services heavy run` by default (the node's
+heavy-job slot and a scope MemoryMax equal to the memory budget); see "the
+node's heavy-job slot" below for which `lop`, nesting and every fallback.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -270,7 +276,14 @@ AVAILABLE_SHARE = 0.75
 #: peak (~2.6 GB from the cohort shapes above).
 FALLBACK_BUDGET_MB = 4096
 #: Seams for tests: where the cgroup v2 hierarchy and procfs are read from.
-PROC_ROOT = Path("/proc")
+#: In-process tests patch the constants; a test that runs this script as a
+#: process sets $LOP_AFFECTED_PROC_ROOT instead. WHY the env seam: the suite
+#: now runs inside a `lop-heavy-*` scope by default, and a child script
+#: reading the real /proc/self/cgroup would see that outer scope and take the
+#: "already inside" branch, so a CLI test of the wrapper would test nothing.
+#: Test-only; never set by the Makefile or any runner.
+PROC_ROOT_ENV = "LOP_AFFECTED_PROC_ROOT"
+PROC_ROOT = Path(os.environ.get(PROC_ROOT_ENV) or "/proc")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 _SUMMARY = re.compile(r"(\d+) (passed|failed|error|errors|skipped|xfailed|xpassed|deselected)")
@@ -690,6 +703,25 @@ class MemoryBudget:
             return f"guard OFF ({self.source}); width sized for {self.sizing_mb} MiB"
         return f"{self.ceiling_mb} MiB ({self.source})"
 
+    def warning(self) -> str | None:
+        """Why this budget is likely too small, or None.
+
+        WHY: a budget under one worker's measured need still runs (`-n 0`),
+        but a selection that needs more is then stopped at the budget (a
+        scope OOM kill, under heavy run) with nothing up front saying the
+        budget, not the code, was the problem. Warn, never refuse: a small
+        selection fits. 0 (guard off) has no ceiling to fall below.
+        """
+        need = PER_WORKER_MB + CONTROLLER_MB
+        if not 0 < self.ceiling_mb < need:
+            return None
+        return (
+            f"memory budget {self.ceiling_mb} MiB is below one worker's measured need of "
+            f"{need} MiB ({PER_WORKER_MB} MiB a worker + {CONTROLLER_MB} MiB controller); "
+            "a selection that needs more is stopped at the budget: raise MEMORY_MB or "
+            "narrow the selection"
+        )
+
 
 def cgroup_limit(
     proc_root: Path | None = None, cgroup_root: Path | None = None
@@ -891,15 +923,23 @@ def pytest_command(targets: Iterable[str], python: str, workers: int | None = No
 
 
 def bounded_command(
-    command: Sequence[str], python: str, timeout: int, memory_mb: int | None = None
+    command: Sequence[str],
+    python: str,
+    timeout: int,
+    memory_mb: int | None = None,
+    heavy: Sequence[str] = (),
 ) -> list[str]:
     """Wrap in run_bounded.py so a hung run is group-reaped (command-status:
     we need pytest's status, and cleanup-required refuses on Darwin).
     `memory_mb` (see `resolve_memory_budget`) becomes `--memory-mb`; None
-    leaves run_bounded on its inherited budget."""
+    leaves run_bounded on its inherited budget. `heavy` (a HeavyPlan's
+    prefix) goes OUTSIDE run_bounded: the slot is held for the whole run, the
+    scope contains run_bounded too, and heavy run reads the scope's MemoryMax
+    from the `--memory-mb` it finds after run_bounded.py in this argv."""
     wrapper = str(Path(__file__).resolve().parent / "run_bounded.py")
     budget = [] if memory_mb is None else ["--memory-mb", str(memory_mb)]
     return [
+        *heavy,
         python,
         wrapper,
         "--contract=command-status",
@@ -909,6 +949,457 @@ def bounded_command(
         "--",
         *command,
     ]
+
+
+# --- the node's heavy-job slot: `lop services heavy run` ---------------------
+#
+# WHY (release owner's decision A, after #5019): #5019 sized the run to a
+# memory budget and made run_bounded's SAMPLED guard enforce it, but `make
+# test-affected` typed in a shell still ran beside every other heavy job on
+# the node and under no kernel ceiling: a sampler can be outrun between two
+# reads, and nothing queued it. `lop services heavy run` does both: it takes
+# the machine-wide heavy-job slot (queueing, and saying so, while another
+# holder runs) and runs its payload in a transient `lop-heavy-*` systemd scope
+# whose MemoryMax it reads from run_bounded's own `--memory-mb` in the argv
+# (local_operator/heavy_scope.py `resolve_limits`). So the run becomes
+#
+#     lop services heavy run -- run_bounded --memory-mb <budget> -- pytest
+#
+# with the slot held for the whole run, the kernel ceiling equal to #5019's
+# budget (which also sized `-n`), and run_bounded's group reaping and sampled
+# guard still inside. Every case that cannot be wrapped still runs, and both
+# the plan and the evidence say why ("not under heavy run: <reason>; sampled
+# guard only"); the pytest process itself reports the cgroup it ran in (see
+# scripts/pytest_plugins/affected_progress.py), so the evidence names the
+# scope and memory.max the run actually had, not what was intended.
+#
+# WHICH `lop`: the first `lop` on PATH that is NOT inside this checkout, never
+# the worktree's `.venv/bin/lop`. The lease is machine-wide: it only queues
+# this run behind the other holders (every session's bash tool, every other
+# `heavy run`) if it is taken by the same lease code they use, the installed
+# runtime's. A PR worktree's own `local_operator` is the code UNDER TEST and
+# may be mid-change to heavy_lease itself; it is pytest's subject, not the
+# node's scheduler. `LOP_AFFECTED_LOP` names a specific binary instead (a
+# test's fake, or an operator's other install).
+#
+# NESTING:
+# * Already inside a `lop-heavy-*` scope (`lop services heavy run -- make
+#   test-affected`): not wrapped again. The outer run holds the slot and its
+#   MemoryMax binds everything below it; heavy_scope would refuse to nest a
+#   scope there anyway (`nested-in-heavy-scope`), so a second `heavy run`
+#   adds nothing. The budget below is already sized from that scope's
+#   memory.max (`detected_budget`), so the guard never exceeds it.
+# * The caller holds the slot (the bash tool takes it for heavy commands and
+#   exports LOCAL_OPERATOR_HEAVY_LEASE=<slot>:<fd>): wrapped, and the lock fd
+#   is passed down (`pass_fds`; Popen closes every other fd), so heavy run
+#   verifies the inherited lease, shares that slot without queueing, and
+#   still makes the scope. If the marker names an fd that is NOT open here (a
+#   runner between dropped it), heavy run could not verify it and would queue
+#   behind this run's own caller until its queue limit: that run is not
+#   wrapped, and says so.
+
+#: Override for the `lop` used to take the slot (path to an executable).
+HEAVY_LOP_ENV = "LOP_AFFECTED_LOP"
+#: local_operator.heavy_lease.HEAVY_LEASE_INHERITED_ENV (stdlib-only here).
+HEAVY_LEASE_ENV = "LOCAL_OPERATOR_HEAVY_LEASE"
+#: local_operator.heavy_scope.SCOPE_ENV: `off` makes heavy run skip the scope.
+HEAVY_SCOPE_ENV = "LOCAL_OPERATOR_HEAVY_SCOPE"
+#: local_operator.heavy_scope.UNIT_PREFIX.
+HEAVY_UNIT_PREFIX = "lop-heavy-"
+#: `heavy run`'s exit status when its queue limit ran out: the payload never ran.
+EXIT_HEAVY_QUEUE_TIMEOUT = 75
+#: Bound on the `lop services heavy run --help` capability probe. Measured
+#: 0.3 s on node-2 (v0.118.39); 30 s only absorbs a loaded host.
+HEAVY_PROBE_TIMEOUT = 30.0
+#: The fallback's fixed tail: what still guards the run.
+SAMPLED_ONLY = "sampled guard only"
+
+
+@dataclass(frozen=True)
+class HeavyPlan:
+    """How this run relates to the node's heavy-job slot.
+
+    `prefix` is the argv put before run_bounded (empty: not wrapped);
+    `pass_fds` the inherited lease fd heavy run must see; `line` what the
+    plan and the evidence print; `outer_scope` the `lop-heavy-*` scope this
+    process already runs in, when it does.
+    """
+
+    line: str
+    prefix: tuple[str, ...] = ()
+    pass_fds: tuple[int, ...] = ()
+    outer_scope: str = ""
+
+    @property
+    def wrapped(self) -> bool:
+        return bool(self.prefix)
+
+
+def heavy_scope_of(cgroup: str) -> str | None:
+    """The `lop-heavy-*.scope` component of a cgroup v2 path, or None."""
+    for part in cgroup.split("/"):
+        if part.startswith(HEAVY_UNIT_PREFIX) and part.endswith(".scope"):
+            return part
+    return None
+
+
+def own_cgroup(proc_root: Path | None = None) -> str:
+    """This process's cgroup v2 path ('' when there is none to read)."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    try:
+        lines = (proc_root / "self" / "cgroup").read_text().splitlines()
+    except OSError:
+        return ""
+    return next((line[3:].strip() for line in lines if line.startswith("0::")), "")
+
+
+def find_lop(env: Mapping[str, str], root: Path) -> tuple[str | None, str]:
+    """The `lop` to take the slot with, or (None, why not). See WHICH `lop`."""
+    override = env.get(HEAVY_LOP_ENV, "").strip()
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override, ""
+        return None, f"${HEAVY_LOP_ENV}={_tilde(override)} is not an executable file"
+    own = os.path.realpath(root)
+    skipped: list[str] = []
+    for directory in env.get("PATH", "").split(os.pathsep):
+        # Absolute entries only: a relative one (`.venv/bin`, or the empty
+        # entry meaning ".") names a different directory for this check
+        # (resolved against our cwd) than for the launch (cwd=root), so it
+        # could pass as "outside the checkout" here and then run the
+        # checkout's own `lop` there, or not exist there at all.
+        if not os.path.isabs(directory):
+            continue
+        candidate = os.path.join(directory, "lop")
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+        real = os.path.realpath(candidate)
+        if real == own or real.startswith(own + os.sep):
+            skipped.append(candidate)
+            continue
+        return candidate, ""
+    why = "no `lop` CLI on PATH"
+    if skipped:
+        why += f" outside this checkout (skipped its own {', '.join(map(_tilde, skipped))})"
+    return None, why
+
+
+#: Interpreter-injection variables `lop` must not inherit. WHY: with the
+#: caller's PYTHONPATH=<worktree> (the documented way to point the primary
+#: .venv at a PR worktree), the installed `lop` would import the WORKTREE's
+#: local_operator, and the code under test would schedule the node after all
+#: (see WHICH `lop`). PYTHONHOME / PYTHONPLATLIBDIR re-point the stdlib,
+#: PYTHONUSERBASE the user site. The payload still gets every one of them:
+#: `launch_argv` hands them back through `env VAR=value` after heavy run's
+#: `--`, where heavy_scope never looks (it only reads run_bounded's argv).
+LOP_SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHONUSERBASE")
+
+#: The product's notification kill switch (`local_operator.tui.notify.ENV_DISABLE`
+#: / `ENV_DISABLE_VALUE`), spelled as a literal because this script stays
+#: stdlib-only (see `memory_budget_refusal`); a unit test pins the pair. WHY:
+#: `lop` is a local-operator process launched with an environment built here,
+#: and a test runner must never put a mock session's reply on the operator's
+#: lock screen. Relying on the caller's ambient environment to carry it is
+#: luck, not a property (tests/unit/test_notification_isolation.py).
+NO_NOTIFICATIONS_ENV = "LOCAL_OPERATOR_NO_NOTIFICATIONS"
+NO_NOTIFICATIONS_VALUE = "1"
+
+
+def lop_env(env: Mapping[str, str]) -> dict[str, str]:
+    """What the installed `lop` runs with: the `heavy run` launch AND its
+    `--help` probe. `env` without LOP_SCRUBBED_ENV, with notifications off.
+
+    The gate is forced, not defaulted: a caller's empty value would read as
+    "notifications on". The payload inherits it through heavy run, which is
+    harmless — tests/conftest.py arms the same switch in every pytest session.
+    """
+    built = {k: v for k, v in env.items() if k not in LOP_SCRUBBED_ENV}
+    built[NO_NOTIFICATIONS_ENV] = NO_NOTIFICATIONS_VALUE
+    return built
+
+
+def launch_argv(plan: HeavyPlan, env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+    """(the prefix before run_bounded, the Popen env) for one launch.
+
+    Unwrapped: no prefix, `env` as is. Wrapped: `lop` gets `lop_env(env)`,
+    and the payload gets the scrubbed variables back by `env VAR=value`, so
+    pytest still imports the plugin and the checkout it tests. Computed per
+    launch, from the final env (record_env prepends the plugin dir).
+    """
+    if not plan.wrapped:
+        return [], dict(env)
+    restored = [f"{name}={env[name]}" for name in LOP_SCRUBBED_ENV if name in env]
+    via_env = [shutil.which("env", path=env.get("PATH")) or "/usr/bin/env", *restored]
+    return [*plan.prefix, *(via_env if restored else [])], lop_env(env)
+
+
+def heavy_cli_works(lop: str, env: Mapping[str, str]) -> str:
+    """'' when `lop services heavy run` exists in that install, else why not.
+
+    An older install, or a broken one, would otherwise fail the whole run
+    with its own usage error (exit 2) instead of falling back.
+    """
+    try:
+        done = subprocess.run(
+            [lop, "services", "heavy", "run", "--help"],
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=HEAVY_PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"`{_tilde(lop)} services heavy run --help` failed ({exc.__class__.__name__})"
+    if done.returncode != 0:
+        return f"`{_tilde(lop)} services heavy run --help` exited {done.returncode}"
+    return ""
+
+
+def inherited_lease_fd(
+    env: Mapping[str, str], proc_root: Path | None = None
+) -> tuple[int | None, int | None, str]:
+    """(slot, fd, problem) for the caller's LOCAL_OPERATOR_HEAVY_LEASE marker.
+
+    (None, None, '') when there is no well-formed marker: heavy run treats a
+    malformed one as absent too, and queues normally. A well-formed marker
+    whose fd is not open here, or (where /proc shows it) is not that slot's
+    lock file, comes back with `problem` set: see NESTING.
+    """
+    found = re.fullmatch(r"\s*(\d+):(\d+)\s*", env.get(HEAVY_LEASE_ENV, ""))
+    if found is None:
+        return None, None, ""
+    slot, fd = int(found.group(1)), int(found.group(2))
+    try:
+        os.fstat(fd)
+    except OSError:
+        return slot, None, f"${HEAVY_LEASE_ENV} names fd {fd}, which is not open in this process"
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    try:
+        target = os.readlink(proc_root / "self" / "fd" / str(fd))
+    except OSError:
+        # No /proc (macOS): heavy run verifies the fd itself.
+        return slot, fd, ""
+    if os.path.basename(target) != f"slot-{slot}.lock":
+        return (
+            slot,
+            None,
+            f"${HEAVY_LEASE_ENV} names fd {fd}, which is {target}, not slot-{slot}.lock",
+        )
+    return slot, fd, ""
+
+
+def plan_heavy_run(
+    env: Mapping[str, str],
+    root: Path,
+    *,
+    opt_out: bool,
+    probe: Callable[[str, Mapping[str, str]], str] | None = None,
+) -> HeavyPlan:
+    """Decide whether this run goes through `lop services heavy run`, and say why.
+
+    `probe` defaults to `heavy_cli_works`, looked up at call time (a seam).
+    """
+
+    def fallback(why: str) -> HeavyPlan:
+        return HeavyPlan(line=f"not under heavy run: {why}; {SAMPLED_ONLY}")
+
+    if opt_out:
+        return fallback("opted out (--no-heavy-run / make test-affected HEAVY=0)")
+    if os.name == "nt":
+        return fallback("no heavy-job lease on Windows")
+    outer = heavy_scope_of(own_cgroup())
+    if outer is not None:
+        return HeavyPlan(
+            line=(
+                f"already inside `{outer}`: an outer `lop services heavy run` holds the "
+                "slot and its MemoryMax bounds this run; not wrapping again"
+            ),
+            outer_scope=outer,
+        )
+    lop, why = find_lop(env, root)
+    if lop is None:
+        return fallback(why)
+    broken = (probe or heavy_cli_works)(lop, lop_env(env))
+    if broken:
+        return fallback(broken)
+    slot, fd, problem = inherited_lease_fd(env)
+    if problem:
+        return fallback(
+            f"{problem}; heavy run could not verify it and would queue behind this run's "
+            "own caller"
+        )
+    via = f"under `lop services heavy run` ({_tilde(lop)})"
+    if fd is not None:
+        line = (
+            f"{via}, sharing heavy-job slot {slot} the caller already holds "
+            f"(${HEAVY_LEASE_ENV}); not queueing"
+        )
+    else:
+        line = f"{via}: takes the node's heavy-job slot, queueing behind any holder"
+    if env.get(HEAVY_SCOPE_ENV, "").strip().lower() == "off":
+        line += f"; {HEAVY_SCOPE_ENV}=off, so heavy run makes no scope"
+    return HeavyPlan(
+        line=line,
+        prefix=(lop, "services", "heavy", "run", "--"),
+        pass_fds=(fd,) if fd is not None else (),
+    )
+
+
+#: The line scripts/pytest_plugins/affected_progress.py prints at session start
+#: (its CGROUP_LINE). Read from THIS run's own captured output, not from the
+#: record: two runs of one head and selection share a record file, and a
+#: second run queued behind the first truncates it when it starts.
+_CGROUP_LINE = re.compile(
+    r"^test-affected: pytest pid (?P<pid>\d+) cgroup (?P<cgroup>/\S*) "
+    r"memory\.max (?P<memory_max>\S+)$",
+    re.MULTILINE,
+)
+
+
+def parse_cgroup_lines(output: str) -> list[dict[str, str]]:
+    """Every pytest session's own cgroup report in `output`, in order."""
+    return [found.groupdict() for found in _CGROUP_LINE.finditer(output)]
+
+
+def _memory_max_text(raw: str) -> str:
+    return f"{raw} ({int(raw) // (1024 * 1024)} MiB)" if raw.isdigit() else raw
+
+
+def containment_line(
+    plan: HeavyPlan, cgroups: Sequence[Mapping[str, str]], env: Mapping[str, str], rc: int
+) -> str:
+    """Where pytest actually ran, as the pytest process recorded it."""
+    if not cgroups:
+        if plan.wrapped and rc == EXIT_HEAVY_QUEUE_TIMEOUT:
+            return (
+                f"pytest cgroup: none, heavy run gave up queueing for the slot (exit "
+                f"{EXIT_HEAVY_QUEUE_TIMEOUT}) and nothing ran; `lop services heavy status` "
+                "names the holder"
+            )
+        unseen = "pytest cgroup: not recorded (no cgroup v2 here, or pytest never started)"
+        # Wrapped, yet no process reported a scope (Darwin, no cgroup v2, or
+        # killed before its session started): nothing shows a kernel ceiling
+        # held this run, so the evidence must not read as if one did.
+        return f"{unseen}; no scope evidence; {SAMPLED_ONLY}" if plan.wrapped else unseen
+    views = list({(v["cgroup"], v["memory_max"]): v for v in cgroups}.values())
+    shown = "; ".join(
+        f"`{v['cgroup']}` memory.max {_memory_max_text(v['memory_max'])}" for v in views
+    )
+    count = f" ({len(cgroups)} sessions)" if len(cgroups) > 1 else ""
+    scopes = {heavy_scope_of(v["cgroup"]) for v in views}
+    if None not in scopes:
+        return f"pytest cgroup{count}: {shown}, inside a heavy run scope"
+    if plan.wrapped:
+        why = (
+            f"{HEAVY_SCOPE_ENV}=off"
+            if env.get(HEAVY_SCOPE_ENV, "").strip().lower() == "off"
+            else "heavy run found no usable systemd user scope (its reason is in the output)"
+        )
+        return f"pytest cgroup{count}: {shown}; not under a heavy run scope: {why}; {SAMPLED_ONLY}"
+    return f"pytest cgroup{count}: {shown}"
+
+
+# --- how the heavy-run scope ended -------------------------------------------
+#
+# WHY: a scope that hits its MemoryMax is killed whole by the kernel (pytest,
+# run_bounded and the plugin alike), so the run's own output ends with no
+# summary and the evidence used to read only "FAIL (rc=143) — no pytest
+# summary parsed". The verdict is in heavy run's RELEASE row on the lease audit
+# trail (`<config>/run/heavy-jobs/heavy-lease.jsonl`): `result` (systemd's,
+# e.g. `oom-kill`), `oom_kills` from the scope's final memory.events, and
+# `memory_max_mb`. That row is the robust source: heavy run writes it AFTER the
+# scope is provably gone, from facts read outside the scope, before it exits,
+# so it is on disk when our wait() returns. Reading memory.events from inside
+# cannot work (the reader dies with the scope), and from outside it races
+# the scope's removal. The row is matched by heavy run's own pid (our direct
+# child: the lease records os.getpid()) and a timestamp after the launch, never
+# by "the last row", which another holder may have written. A run sharing the
+# caller's slot (an inherited lease) writes NO release row: then the outcome
+# is unknown, and a kill status says so instead of guessing.
+
+#: local_operator.heavy_audit.AUDIT_FILENAME, under heavy_lease.lease_dir().
+HEAVY_AUDIT_FILE = Path("run") / "heavy-jobs" / "heavy-lease.jsonl"
+#: The tail read for the release row: rows are ~400 bytes and ours was
+#: appended moments ago, so 256 KiB is hundreds of rows of slack.
+HEAVY_AUDIT_TAIL_BYTES = 256 * 1024
+#: Exit statuses that mean "killed" rather than "pytest decided" (SIGKILL 9,
+#: SIGTERM 15, as a shell status or Popen's negative; numeric: no SIGKILL
+#: attribute on Windows).
+_KILLED_RC = {128 + 9, 128 + 15, -9, -15}
+
+
+def heavy_audit_path(env: Mapping[str, str]) -> Path:
+    """The lease audit trail the `lop` we launched writes (its config dir)."""
+    config = env.get("LOCAL_OPERATOR_CONFIG_DIR") or ""
+    home = env.get("HOME") or os.path.expanduser("~")
+    return (Path(config) if config else Path(home) / ".local-operator") / HEAVY_AUDIT_FILE
+
+
+def heavy_release_row(path: Path, pid: int, since: float) -> dict[str, object] | None:
+    """heavy run's release row for `pid`, written at or after `since`, or None."""
+    rows: list[dict[str, object]] = []
+    # The live file, then the newest rotated one (a rotation can fall between
+    # the launch and the release).
+    for candidate in (path, path.with_name(path.name + ".1")):
+        try:
+            with candidate.open("rb") as fh:
+                fh.seek(max(0, fh.seek(0, os.SEEK_END) - HEAVY_AUDIT_TAIL_BYTES))
+                text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # the first, partial line of the tail; a torn write
+            if isinstance(row, dict):
+                rows.append(row)
+    for row in rows:
+        ts = row.get("ts")
+        if (
+            row.get("event") == "release"
+            and row.get("pid") == pid
+            and isinstance(ts, (int, float))
+            and ts >= since
+        ):
+            return row
+    return None
+
+
+def heavy_outcome_lines(
+    plan: HeavyPlan, env: Mapping[str, str], launches: Sequence[tuple[int, float, int]]
+) -> list[str]:
+    """What heavy run recorded about each wrapped launch that went wrong.
+
+    `launches` is (heavy run pid, launch wall time, exit status) per launch.
+    Only failures speak: a kernel OOM kill of the scope always, and a kill
+    status with no release row to explain it.
+    """
+    if not plan.wrapped:
+        return []
+    trail = heavy_audit_path(env)
+    lines: list[str] = []
+    for pid, since, rc in launches:
+        row = heavy_release_row(trail, pid, since)
+        if row is None:
+            if rc in _KILLED_RC:
+                lines.append(
+                    f"heavy-run scope outcome unknown: no release row for heavy run pid {pid} "
+                    f"in {_tilde(trail)} (a run sharing the caller's slot writes none); "
+                    f"exit {rc} may be a kill at the scope's MemoryMax"
+                )
+            continue
+        oom_kills = row.get("oom_kills")
+        if row.get("result") == "oom-kill" or (isinstance(oom_kills, int) and oom_kills > 0):
+            unit = row.get("unit") or f"of heavy run pid {pid}"
+            limit = row.get("memory_max_mb")
+            at = f"its memory limit of {limit} MiB" if limit else "its memory limit"
+            lines.append(
+                f"the heavy-run scope {unit} was killed at {at} (kernel oom-kill); "
+                "raise MEMORY_MB or narrow the selection"
+            )
+    return lines
 
 
 def parse_counts(output: str) -> dict[str, int]:
@@ -1122,6 +1613,49 @@ def read_record(path: Path, head: str, selection: str) -> Record | None:
     return record
 
 
+def claim_record(path: Path) -> tuple[int | None, str]:
+    """(lock fd, '') once this run owns `path`; (None, why not) when another does.
+
+    WHY: two runs of one head and selection share one record file, and the
+    plugin appends to it through an O_APPEND handle opened at its start. A
+    second run (e.g. queued behind the first for the heavy slot) used to
+    truncate the file in `start_attempt` while the first was still writing:
+    the first lost its `collected` line, and both runs' totals then mixed the
+    other's `done` lines (#5024's probe: "721 of 0 collected" and "751 of
+    2315"). The second run is refused instead, before anything is touched:
+    it would only repeat the same selection. Refused, never waited for: a
+    waiter might itself hold the heavy slot the holder is queueing for.
+
+    An flock on `<record>.lock`, held (by fd) until main() returns; the
+    kernel drops it if this process dies, so a killed run never wedges the
+    next. The holder's pid is written into the lock file only to name it. No
+    fcntl (Windows): (-1, ''), no claim, as before.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        return -1, ""
+    lock = path.with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            holder = os.read(fd, 32).decode("ascii", errors="replace").strip() or "?"
+        finally:
+            os.close(fd)
+        return None, (
+            f"another run of this head and selection (pid {holder}) is recording to "
+            f"{_tilde(path)}; starting now would truncate its record under it. Let it "
+            f"finish (`lop services heavy status` names a queued or running holder), then "
+            f"run again or use {RESUME_HINT}"
+        )
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd, ""
+
+
 def start_attempt(path: Path, head: str, selection: str, targets: int, resume: bool) -> None:
     """Write the attempt header: truncating for a fresh run, appending on resume."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1180,8 +1714,15 @@ def record_lines(record: Record, earlier: Record | None) -> list[str]:
     """
     total, done = len(record.collected), len(record.done)
     prior = len(earlier.done) if earlier is not None else 0
+    # No collection on record: the total is unknown, never "of 0" (which
+    # reads as "nothing was selected" next to hundreds of finished tests).
+    of_total = (
+        f"{done} of {total} collected"
+        if record.collected
+        else f"{done} done; collected total unknown (run ended before collection was recorded)"
+    )
     lines = [
-        f"- completed: {done} of {total} collected"
+        f"- completed: {of_total}"
         # `this attempt` is what this attempt itself recorded, not done - prior:
         # if a done id were re-run, the two would disagree and the line shows it.
         + (f" ({prior} from earlier attempts + {record.last[1]} this attempt)" if earlier else "")
@@ -1251,6 +1792,7 @@ def evidence_markdown(
     tmp: ChildTmp | None = None,
     memory: MemoryBudget | None = None,
     record: tuple[Path, list[str]] | None = None,
+    heavy: Sequence[str] = (),
 ) -> str:
     verdict = "PASS" if rc == 0 else f"FAIL (rc={rc})"
     tally = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "no pytest summary parsed"
@@ -1279,6 +1821,11 @@ def evidence_markdown(
         lines.append(f"- workers: `-n {workers[0]}` ({workers[1]})")
     if memory is not None:
         lines.append(f"- memory budget: {memory.describe()}")
+        if memory.warning():
+            lines.append(f"- WARNING: {memory.warning()}")
+    # The heavy-slot plan, then where pytest actually ran (see
+    # `plan_heavy_run` / `containment_line`).
+    lines.extend(f"- {line}" for line in heavy)
     if record is not None:
         lines.append(f"- record: `{_tilde(record[0])}`")
         lines.extend(record[1])
@@ -1666,6 +2213,14 @@ _CAN_SIGNAL_GROUPS = hasattr(os, "killpg")
 #: run_bounded sooner would orphan pytest's group, which only it can reap.
 CHILD_STOP_SECONDS = 20.0
 
+#: The same wait when the child is `lop services heavy run`: it forwards the
+#: signal to its scope (run_bounded and pytest inside), waits its
+#: SIGNAL_GRACE_S (10 s), SIGKILLs the scope, waits up to KILL_WAIT_S (10 s)
+#: for the cgroup to go and RESULT_SETTLE_S (3 s) for systemd, then releases
+#: the slot: 23 s (local_operator/heavy_scope.py). Killing it at 20 s could
+#: cut that short; 30 s leaves it room to finish and free the slot itself.
+HEAVY_CHILD_STOP_SECONDS = 30.0
+
 #: Signals that unwind a run (SIGINT already raises KeyboardInterrupt).
 _UNWIND_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
@@ -1828,10 +2383,27 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="run one pytest per target, serially, and sum the counts (lowest memory)",
     )
+    parser.add_argument(
+        "--no-heavy-run",
+        action="store_true",
+        help=(
+            "with --run/--evidence: do not run under `lop services heavy run` (no "
+            "heavy-job slot, no scope MemoryMax; run_bounded's sampled guard only). "
+            "Default: wrapped whenever a `lop` with that command is on PATH "
+            f"(or ${HEAVY_LOP_ENV})"
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Owns what the run holds until it returns, on every path (the record
+    # claim, see `claim_record`): main() is also called in-process by tests.
+    with contextlib.ExitStack() as held:
+        return _main(argv, held)
+
+
+def _main(argv: Sequence[str] | None, held: contextlib.ExitStack) -> int:
     args = _parse_args(argv)
     root = Path(args.root).resolve() if args.root else ci_scope.default_root(Path(__file__))
 
@@ -1916,6 +2488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"affected_tests: refusing: {exc}", file=sys.stderr)
         return 2
     print(f"memory budget: {memory.describe()}", file=stream)
+    if memory.warning():
+        print(f"WARNING: {memory.warning()}", file=sys.stderr)
     # A chunk is one target, so the default resolves to `-n0` per chunk; an
     # explicit --workers / env value still applies to each chunk as given.
     workers = resolve_workers(
@@ -1925,10 +2499,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         memory_mb=memory.sizing_mb,
     )
     print(f"workers: -n {workers[0]} ({workers[1]})", file=stream)
+    heavy = plan_heavy_run(env, root, opt_out=args.no_heavy_run)
+    print(heavy.line, file=stream)
+    # Under heavy run the budget is ALWAYS passed explicitly, so the scope's
+    # MemoryMax is this run's budget (the one that sized -n) rather than
+    # whatever heavy_scope would derive on its own; an inherited budget kept
+    # as-is is the same number, which run_bounded accepts. 0 (guard off by
+    # choice) stays 0: heavy_scope then sets no MemoryMax either.
+    guard_flag = memory.ceiling_mb if heavy.wrapped else memory.flag
 
     record_head = head if base not in ("guards",) else _head_identity(root)
     selection_key = selection_hash(selection.targets)
     path = record_path(root, record_head, selection.targets)
+    if not args.dry_run:
+        # Before the resume read, so no other run is mid-write when it reads.
+        claim, refused = claim_record(path)
+        if claim is None:
+            print(f"affected_tests: refusing: {refused}", file=sys.stderr)
+            return 2
+        if claim >= 0:
+            held.callback(os.close, claim)
     earlier: Record | None = None
     if args.resume:
         found = read_record(path, record_head, selection_key)
@@ -1963,25 +2553,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             pytest_command(selection.targets, shown_python, workers[0]),
             shown_python,
             args.timeout,
-            memory.flag,
+            guard_flag,
+            launch_argv(heavy, env)[0],
         )
         shown = [_tilde(token) for token in planned]
         print("dry run, not launched: " + " ".join(_display(shown)), file=stream)
         return 0
 
+    #: Where each pytest session ran, as it printed it (see `containment_line`).
+    seen_cgroups: list[dict[str, str]] = []
+    #: (heavy run pid, launch wall time, exit status) per launch, to find
+    #: heavy run's release row afterwards (see `heavy_outcome_lines`).
+    launches: list[tuple[int, float, int]] = []
+
     def run(targets: Sequence[str]) -> tuple[int, str]:
+        prefix, launch_env = launch_argv(heavy, env)
+        # Whole seconds down: the audit row's ts is rounded to milliseconds.
+        launched_at = float(int(time.time()))
         proc = subprocess.Popen(
             bounded_command(
-                pytest_command(targets, python, workers[0]), python, args.timeout, memory.flag
+                pytest_command(targets, python, workers[0]),
+                python,
+                args.timeout,
+                guard_flag,
+                prefix,
             ),
             cwd=root,
-            env=env,
+            env=launch_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             # Its own group, so a stop can signal run_bounded's group as a
             # whole and a terminal Ctrl-C reaches it once, through us.
             start_new_session=_CAN_SIGNAL_GROUPS,
+            # The caller's heavy-lease fd, so heavy run shares that slot
+            # instead of queueing behind our own caller (see NESTING).
+            pass_fds=heavy.pass_fds,
         )
         captured: list[str] = []
         assert proc.stdout is not None
@@ -1999,11 +2606,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             rc = proc.wait()
         except BaseException as exc:
-            stop_child(proc, _stop_signal(exc))
+            stop_child(
+                proc,
+                _stop_signal(exc),
+                HEAVY_CHILD_STOP_SECONDS if heavy.wrapped else CHILD_STOP_SECONDS,
+            )
             reader.join(timeout=5)
             raise
         reader.join()
-        return rc, "".join(captured)
+        output = "".join(captured)
+        seen_cgroups.extend(parse_cgroup_lines(output))
+        launches.append((proc.pid, launched_at, rc))
+        return rc, output
 
     if earlier is not None and earlier.complete:
         # Everything collected is already done: there is nothing to launch,
@@ -2030,6 +2644,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     interpreter=chosen,
                     memory=memory,
                     record=(path, summary),
+                    heavy=[heavy.line, "pytest cgroup: nothing launched"],
                 )
             )
         return rc
@@ -2072,6 +2687,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = record_lines(final, earlier)
     for line in summary:
         print(f"record {line[2:]}", file=stream)
+    contained = containment_line(heavy, seen_cgroups, env, rc)
+    print(contained, file=stream)
+    outcome = heavy_outcome_lines(heavy, env, launches)
+    for line in outcome:
+        print(line, file=sys.stderr)
     if args.evidence:
         print(
             evidence_markdown(
@@ -2088,6 +2708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tmp=tmp,
                 memory=memory,
                 record=(path, summary),
+                heavy=[heavy.line, contained, *outcome],
             )
         )
     return rc
