@@ -614,6 +614,12 @@ def test_an_edit_body_read_naming_a_non_human_author_holds(rig, monkeypatch) -> 
     hub.edit(REV2, EDITED, 2, sender_kind="agent")
     out = run(_ref(REV2, revision=2))
     assert (out["action"], out["code"]) == ("hold", "edit_binding_mismatch")
+    # QA O-3: since bridge-screen-v9 (#4987) ``screening_routing`` forwards the
+    # server-stated ``integration`` class to the screener, so an integration-class
+    # edit body must still stop at the binding check, never reach a v9 screen.
+    hub.edit(REV2, EDITED, 2, sender_kind="integration")
+    out = run(_ref(REV2, revision=2))
+    assert (out["action"], out["code"]) == ("hold", "edit_binding_mismatch")
     # Every other non-human word holds too (some already at the card's sender check).
     for kind in ("app", "unknown", "", None):
         hub.edit(REV2, EDITED, 2, sender_kind=kind)
