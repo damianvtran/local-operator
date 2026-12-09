@@ -46922,3 +46922,12 @@ class Session:
             if unsubscribe_community is not None:
                 self._unsubscribe_community_taint = None
                 unsubscribe_community()
+            # Release this session's hold on the transcript writer lock LAST,
+            # after every dispose hook has finished appending and the taint
+            # observers have unsubscribed. Relying on ``Transcript.__del__``
+            # leaves ``.transcript.lock`` open until cyclic GC breaks
+            # ``Session``'s reference cycles (blocking compression and holding
+            # an fd per disposed session/subagent). Idempotent and non-raising.
+            close_transcript = getattr(self._transcript, "close", None)
+            if callable(close_transcript):
+                close_transcript()

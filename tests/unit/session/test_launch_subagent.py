@@ -1304,7 +1304,7 @@ async def test_child_inherits_parent_compaction_settings(tmp_path, monkeypatch):
         built_children.append(child)
         return child
 
-    subagent_mod._build_child_session = captured_build
+    monkeypatch.setattr(subagent_mod, "_build_child_session", captured_build)
 
     job_id = parent._launch_subagent(label="sub", prompt="review")
     await wait_for(lambda: parent.jobs.get(job_id) is not None)

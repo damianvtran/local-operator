@@ -424,3 +424,72 @@ def test_sync_engine_close_without_a_loop_is_a_noop(
     assert engine._closed is True  # noqa: SLF001
     assert _warnings(caplog) == []
     assert not any(name.endswith("eeeeeeee") for name in _broker_loop_names())
+
+
+def test_broker_close_closes_owned_auth_store_and_preserves_injected_store(
+    tmp_path: Any,
+) -> None:
+    """``MeshCredentialBroker.close()`` closes only its self-created ``AuthStore``.
+
+    * A lazily constructed store is closed once the loop stops, repeat closes
+      are idempotent, and a late ``_auth_store_instance()`` does not open a
+      fresh leaking database connection.
+    * A caller-injected ``auth_store`` remains owned by the caller.
+    * While the broker loop thread is still alive (wedged survivor), the store
+      stays open until a later ``close()`` sees the thread gone.
+    """
+    from local_operator.providers.auth_store import AuthStore
+
+    # 1. Self-created store is closed cleanly and never reopened after close.
+    owned_root = tmp_path / "owned"
+    owned_root.mkdir()
+    owned_broker = owner_mod.MeshCredentialBroker(root=owned_root, self_device="d_" + "1" * 32)
+    owned_store = owned_broker._auth_store_instance()
+    assert not owned_store.closed
+    owned_broker.close()
+    assert owned_store.closed
+    owned_broker.close()
+    assert owned_broker._auth_store_instance() is owned_store
+
+    # 2. Caller-injected store is NOT closed by broker teardown.
+    injected_root = tmp_path / "injected"
+    injected_root.mkdir()
+    injected_store = AuthStore(injected_root / "auth.db", config_dir=injected_root)
+    try:
+        injected_broker = owner_mod.MeshCredentialBroker(
+            root=injected_root,
+            self_device="d_" + "2" * 32,
+            auth_store=injected_store,
+        )
+        assert injected_broker._auth_store_instance() is injected_store
+        injected_broker.close()
+        assert not injected_store.closed
+    finally:
+        injected_store.close()
+
+    # 3. Wedged loop thread keeps the owned store open until the thread exits.
+    import asyncio
+
+    wedged_root = tmp_path / "wedged"
+    wedged_root.mkdir()
+    wedged_broker = owner_mod.MeshCredentialBroker(root=wedged_root, self_device="d_" + "3" * 32)
+    wedged_store = wedged_broker._auth_store_instance()
+    release = threading.Event()
+    started = threading.Event()
+
+    async def _block_loop() -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    try:
+        fut = wedged_broker._loop.loop()
+        asyncio.run_coroutine_threadsafe(_block_loop(), fut)
+        assert started.wait(timeout=5.0)
+        wedged_broker.close(timeout=0.05)
+        assert not wedged_broker._loop.is_stopped()
+        assert not wedged_store.closed
+    finally:
+        release.set()
+        wedged_broker.close(timeout=5.0)
+    assert wedged_broker._loop.is_stopped()
+    assert wedged_store.closed

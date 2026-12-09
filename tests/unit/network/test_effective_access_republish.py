@@ -447,3 +447,60 @@ def test_a_failing_listener_never_fails_the_resolve(tmp_path: Path) -> None:
         remove_broken()
         remove_seen()
     assert seen == [(str(tmp_path.resolve()), "openai")]
+
+
+@pytest.mark.asyncio
+async def test_disposing_session_directly_unsubscribes_handle_listeners(
+    tmp_path: Path, mesh: Any
+) -> None:
+    """Disposing a real ``Session`` directly detaches ``ServingSessionHandle``.
+
+    Callers that stop a runtime and call ``await session.dispose()`` without
+    calling ``handle.dispose()`` previously left the handle's bound method
+    pinned in ``effective._listeners`` (and ``ConfigWatcher``), retaining the
+    entire disposed handle, session, and transcript for the life of the process.
+    """
+    import gc
+    import weakref
+
+    from local_operator.config_watch import ConfigWatcher
+    from local_operator.harness.types import ModelSpec
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    def _empty_stream(_req: Any, _sig: Any) -> Any:
+        async def _gen() -> Any:
+            if False:  # pragma: no cover - makes this an async generator
+                yield
+
+        return _gen()
+
+    before_access = list(effective._listeners)
+    watcher = ConfigWatcher(tmp_path)
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=_empty_stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    handle = ServingSessionHandle(
+        session, asyncio.get_running_loop(), cwd=str(tmp_path), config_dir=tmp_path
+    )
+    handle.follow_config(watcher)
+    handle_ref = weakref.ref(handle)
+
+    assert len(effective._listeners) == len(before_access) + 1
+    assert len(watcher._listeners) == 1
+
+    await session.dispose()
+
+    assert effective._listeners == before_access
+    assert len(watcher._listeners) == 0
+
+    # Dropping local references must now allow the handle to be collected.
+    del handle
+    del session
+    gc.collect()
+    assert handle_ref() is None

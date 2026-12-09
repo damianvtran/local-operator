@@ -346,6 +346,11 @@ class _BrokerLoop:
             timeout,
         )
 
+    def is_stopped(self) -> bool:
+        """Whether the loop has been closed and has no live worker thread."""
+        with self._lock:
+            return self._closed and (self._thread is None or not self._thread.is_alive())
+
 
 @dataclass(frozen=True)
 class _SignedStatement:
@@ -409,6 +414,8 @@ class MeshCredentialBroker:
         #: relay's (``relay_handler``) in every production construction.
         self._server = server
         self._auth_store = auth_store
+        self._owns_auth_store = False
+        self._auth_store_lock = threading.Lock()
         self._client = client
         #: The github adapter's minter seam (a test injects a fake transport here)
         #: and its one lender, built on the first mint — a relay that never lends
@@ -3529,16 +3536,22 @@ class MeshCredentialBroker:
         enforce nothing.
         """
         if self._auth_store is None:
-            from local_operator.providers.auth_store import AuthStore
+            with self._auth_store_lock:
+                if self._auth_store is None:
+                    from local_operator.providers.auth_store import AuthStore
 
-            self._auth_store = AuthStore(config_dir=self.root)
-            # The owner relay renews its own logins to serve grants: a LENT one is
-            # claimed from the renewing node first, exactly as in a session
-            # (mesh-credential-renewal §B.3 R3). Without the fence a lent row is
-            # refused by the store (fail closed).
-            from local_operator.network.credentials.renewal import OwnerLendFence
+                    store = AuthStore(config_dir=self.root)
+                    # The owner relay renews its own logins to serve grants: a LENT one is
+                    # claimed from the renewing node first, exactly as in a session
+                    # (mesh-credential-renewal §B.3 R3). Without the fence a lent row is
+                    # refused by the store (fail closed).
+                    from local_operator.network.credentials.renewal import (
+                        OwnerLendFence,
+                    )
 
-            self._auth_store.set_lend_fence(OwnerLendFence(self.root))
+                    store.set_lend_fence(OwnerLendFence(self.root))
+                    self._auth_store = store
+                    self._owns_auth_store = True
         return self._auth_store
 
     def _selection_policy(self) -> str:
@@ -3822,6 +3835,21 @@ class MeshCredentialBroker:
         if self._github_lender is not None:
             self._github_lender.close()
         self._loop.close(timeout=timeout)
+        # Only close a self-created AuthStore once the broker's event-loop
+        # thread has actually stopped: closing SQLite under a wedged survivor
+        # thread would turn its hang into a ProgrammingError mid-statement, and
+        # caller-injected stores belong to the caller. Leaving the closed store
+        # in ``self._auth_store`` prevents a late call from opening a fresh fd.
+        if self._loop.is_stopped():
+            with self._auth_store_lock:
+                store = self._auth_store if self._owns_auth_store else None
+                if store is not None:
+                    self._owns_auth_store = False
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:  # noqa: BLE001 — teardown must not raise on a broken store
+                    logger.debug("mesh broker: auth store close failed", exc_info=True)
 
 
 #: The private attribute a relay server carries its one broker under.
