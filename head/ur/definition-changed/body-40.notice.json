@@ -1,0 +1,103 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    50,
+    26
+  ],
+  "body_width": 40,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    15,
+    46,
+    4
+  ],
+  "notice_content_region": [
+    2,
+    15,
+    46,
+    4
+  ],
+  "notice_clip": [
+    2,
+    2,
+    46,
+    17
+  ],
+  "notice_styles_height": "4",
+  "authored_at_width": 46,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    48,
+    19
+  ],
+  "transcript_virtual_size": [
+    46,
+    44
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 27,
+  "transcript_max_scroll_y": 27,
+  "body": "ٹیم lopdev کی تعریف بدل گئی ہے اور ٹیم یہاں فعال نہیں ہے۔ تعریف کا جائزہ لیں، پھر دوبارہ منسلک کرنے کے لیے /team lopdev چلائیں۔",
+  "rows": [
+    {
+      "screen_row": 15,
+      "start_column": 6,
+      "authored": "ٹیم lopdev کی تعریف بدل گئی ہے اور ٹیم",
+      "painted": "ٹیم lopdev کی تعریف بدل گئی ہے اور ٹیم",
+      "authored_cells": 38,
+      "visible_cells": 38,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 16,
+      "start_column": 6,
+      "authored": "یہاں فعال نہیں ہے۔ تعریف کا جائزہ لیں،",
+      "painted": "یہاں فعال نہیں ہے۔ تعریف کا جائزہ لیں،",
+      "authored_cells": 38,
+      "visible_cells": 38,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 17,
+      "start_column": 6,
+      "authored": "پھر دوبارہ منسلک کرنے کے لیے /team",
+      "painted": "پھر دوبارہ منسلک کرنے کے لیے /team",
+      "authored_cells": 34,
+      "visible_cells": 34,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "lopdev چلائیں۔",
+      "painted": "lopdev چلائیں۔",
+      "authored_cells": 14,
+      "visible_cells": 14,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 4,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "head",
+  "sha": "d93d3516de257b6e178d4aa8249a3ac513459b73",
+  "locale": "ur",
+  "case": "definition-changed",
+  "catalogue_key": "session.attachment.team_definition_changed",
+  "path": "Session local restore → OperatorApp._adopt_session → _report_attachment_restore → _system_notice → NoticeBlock",
+  "team_status": ""
+}

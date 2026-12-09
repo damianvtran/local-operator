@@ -1,0 +1,103 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    51,
+    26
+  ],
+  "body_width": 41,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    15,
+    47,
+    4
+  ],
+  "notice_content_region": [
+    2,
+    15,
+    47,
+    4
+  ],
+  "notice_clip": [
+    2,
+    2,
+    47,
+    17
+  ],
+  "notice_styles_height": "4",
+  "authored_at_width": 47,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    49,
+    19
+  ],
+  "transcript_virtual_size": [
+    47,
+    44
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 27,
+  "transcript_max_scroll_y": 27,
+  "body": "This session’s team isn’t active here because its attachment couldn’t be verified. Only the operator can re-attach it with /team.",
+  "rows": [
+    {
+      "screen_row": 15,
+      "start_column": 6,
+      "authored": "This session’s team isn’t active here",
+      "painted": "This session’s team isn’t active here",
+      "authored_cells": 37,
+      "visible_cells": 37,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 16,
+      "start_column": 6,
+      "authored": "because its attachment couldn’t be",
+      "painted": "because its attachment couldn’t be",
+      "authored_cells": 34,
+      "visible_cells": 34,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 17,
+      "start_column": 6,
+      "authored": "verified. Only the operator can re-attach",
+      "painted": "verified. Only the operator can re-attach",
+      "authored_cells": 41,
+      "visible_cells": 41,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "it with /team.",
+      "painted": "it with /team.",
+      "authored_cells": 14,
+      "visible_cells": 14,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 4,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "head",
+  "sha": "d93d3516de257b6e178d4aa8249a3ac513459b73",
+  "locale": "en",
+  "case": "restore-unverified",
+  "catalogue_key": "session.attachment.team_restore_unverified",
+  "path": "Session local restore → OperatorApp._adopt_session → _report_attachment_restore → _system_notice → NoticeBlock",
+  "team_status": ""
+}

@@ -1,0 +1,73 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    110,
+    26
+  ],
+  "body_width": 100,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    18,
+    106,
+    1
+  ],
+  "notice_content_region": [
+    2,
+    18,
+    106,
+    1
+  ],
+  "notice_clip": [
+    2,
+    2,
+    106,
+    17
+  ],
+  "notice_styles_height": "1",
+  "authored_at_width": 106,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    108,
+    19
+  ],
+  "transcript_virtual_size": [
+    106,
+    42
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 25,
+  "transcript_max_scroll_y": 25,
+  "body": "/team new بغیر اضافی دلائل کے استعمال کریں۔",
+  "rows": [
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "/team new بغیر اضافی دلائل کے استعمال کریں۔",
+      "painted": "/team new بغیر اضافی دلائل کے استعمال کریں۔",
+      "authored_cells": 43,
+      "visible_cells": 43,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 1,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "base",
+  "sha": "8b5ce5a1c521e15cd012261472e36b0a1bd618d3",
+  "locale": "ur",
+  "case": "existing-team-warning",
+  "catalogue_key": "tui.team_authoring.usage_new",
+  "path": "OperatorApp._cmd_team (new unexpected) → _system_notice → NoticeBlock",
+  "team_status": ""
+}

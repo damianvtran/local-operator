@@ -1,0 +1,93 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    51,
+    26
+  ],
+  "body_width": 41,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    16,
+    47,
+    3
+  ],
+  "notice_content_region": [
+    2,
+    16,
+    47,
+    3
+  ],
+  "notice_clip": [
+    2,
+    2,
+    47,
+    17
+  ],
+  "notice_styles_height": "3",
+  "authored_at_width": 47,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    49,
+    19
+  ],
+  "transcript_virtual_size": [
+    47,
+    43
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 26,
+  "transcript_max_scroll_y": 26,
+  "body": "Team lopdev changed and isn’t active here — review it, then run /team lopdev to re-attach.",
+  "rows": [
+    {
+      "screen_row": 16,
+      "start_column": 6,
+      "authored": "Team lopdev changed and isn’t active here",
+      "painted": "Team lopdev changed and isn’t active here",
+      "authored_cells": 41,
+      "visible_cells": 41,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 17,
+      "start_column": 6,
+      "authored": "— review it, then run /team lopdev to",
+      "painted": "— review it, then run /team lopdev to",
+      "authored_cells": 37,
+      "visible_cells": 37,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "re-attach.",
+      "painted": "re-attach.",
+      "authored_cells": 10,
+      "visible_cells": 10,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 3,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "head",
+  "sha": "d93d3516de257b6e178d4aa8249a3ac513459b73",
+  "locale": "en",
+  "case": "definition-changed",
+  "catalogue_key": "session.attachment.team_definition_changed",
+  "path": "Session local restore → OperatorApp._adopt_session → _report_attachment_restore → _system_notice → NoticeBlock",
+  "team_status": ""
+}

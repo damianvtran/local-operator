@@ -1,0 +1,83 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    51,
+    26
+  ],
+  "body_width": 41,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    17,
+    47,
+    2
+  ],
+  "notice_content_region": [
+    2,
+    17,
+    47,
+    2
+  ],
+  "notice_clip": [
+    2,
+    2,
+    47,
+    17
+  ],
+  "notice_styles_height": "2",
+  "authored_at_width": 47,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    49,
+    19
+  ],
+  "transcript_virtual_size": [
+    47,
+    42
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 25,
+  "transcript_max_scroll_y": 25,
+  "body": "ceiling: would grant tool pins: edit; re-attach via /team",
+  "rows": [
+    {
+      "screen_row": 17,
+      "start_column": 6,
+      "authored": "ceiling: would grant tool pins: edit;",
+      "painted": "ceiling: would grant tool pins: edit;",
+      "authored_cells": 37,
+      "visible_cells": 37,
+      "clipped_cells": 0,
+      "paint_equal": true
+    },
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "re-attach via /team",
+      "painted": "re-attach via /team",
+      "authored_cells": 19,
+      "visible_cells": 19,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 2,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "base",
+  "sha": "8b5ce5a1c521e15cd012261472e36b0a1bd618d3",
+  "locale": "en",
+  "case": "restore-unverified",
+  "catalogue_key": null,
+  "path": "Session local restore → OperatorApp._adopt_session → _report_attachment_restore → _system_notice → NoticeBlock",
+  "team_status": ""
+}

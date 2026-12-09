@@ -1,0 +1,73 @@
+{
+  "label": "Textual compositor (fallback instrument, AGENTS.md Visual validation §1)",
+  "terminal": [
+    110,
+    26
+  ],
+  "body_width": 100,
+  "notice_kind": "warning",
+  "notice_region": [
+    2,
+    18,
+    106,
+    1
+  ],
+  "notice_content_region": [
+    2,
+    18,
+    106,
+    1
+  ],
+  "notice_clip": [
+    2,
+    2,
+    106,
+    17
+  ],
+  "notice_styles_height": "1",
+  "authored_at_width": 106,
+  "body_start_column": 6,
+  "first_glyph": "! ",
+  "transcript_region": [
+    1,
+    1,
+    108,
+    19
+  ],
+  "transcript_virtual_size": [
+    106,
+    41
+  ],
+  "transcript_vertical_scrollbar": true,
+  "transcript_scroll_y": 24,
+  "transcript_max_scroll_y": 24,
+  "body": "Team lopdev changed and isn’t active here — review it, then run /team lopdev to re-attach.",
+  "rows": [
+    {
+      "screen_row": 18,
+      "start_column": 6,
+      "authored": "Team lopdev changed and isn’t active here — review it, then run /team lopdev to re-attach.",
+      "painted": "Team lopdev changed and isn’t active here — review it, then run /team lopdev to re-attach.",
+      "authored_cells": 90,
+      "visible_cells": 90,
+      "clipped_cells": 0,
+      "paint_equal": true
+    }
+  ],
+  "row_count": 1,
+  "clipped_cells": 0,
+  "paint_mismatches": 0,
+  "text_colors": [
+    [
+      "Color('#e0b04b', ColorType.TRUECOLOR, triplet=ColorTriplet(red=224, green=176, blue=75))",
+      "Color('#14110c', ColorType.TRUECOLOR, triplet=ColorTriplet(red=20, green=17, blue=12))"
+    ]
+  ],
+  "revision": "head",
+  "sha": "d93d3516de257b6e178d4aa8249a3ac513459b73",
+  "locale": "en",
+  "case": "definition-changed",
+  "catalogue_key": "session.attachment.team_definition_changed",
+  "path": "Session local restore → OperatorApp._adopt_session → _report_attachment_restore → _system_notice → NoticeBlock",
+  "team_status": ""
+}
