@@ -16,6 +16,7 @@ metadata overrides, desktop-app support, and server-specific limitations.
 | Anthropic / Claude | `anthropic`, or `ANTHROPIC_API_KEY` |
 | Kimi (Moonshot) | `kimi`, or `KIMI_API_KEY` |
 | Meta Muse Code (unofficial subscription) | `meta-muse` device approval; no PAYG-key fallback |
+| Meta Model API (pay-as-you-go) | `meta`, or `META_API_KEY` / `MODEL_API_KEY`; never shares a key with `meta-muse` ([guide](../../docs/META_MODEL_API.md)) |
 | xAI / Grok | `xai-oauth`, or `xai` / `XAI_API_KEY` |
 | Z.AI (GLM) | `zai-oauth`, or `zai` / `ZAI_API_KEY` |
 | Qwen (Alibaba) | `alibaba-token-plan-oauth`, or API key |

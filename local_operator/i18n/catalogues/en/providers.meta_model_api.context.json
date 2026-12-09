@@ -1,0 +1,83 @@
+{
+  "providers.meta_model_api.login.description": {
+    "role": "description",
+    "tone": "plain",
+    "note": "One-line description of the Meta Model API login option in `lop login` and the server provider catalogue: what the user needs to have (a pay-as-you-go API key, as opposed to the separate Muse Code subscription). 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.login.picker_description": {
+    "role": "description",
+    "tone": "plain",
+    "maxCells": 36,
+    "note": "Short description beside the 'Meta Model API' row in the TUI login picker. Must fit 36 terminal cells. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.key.subscription_key": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Shown when the pasted or configured key has the Muse Code SUBSCRIPTION format (it starts with 'LLM|'). Lop deliberately refuses to spend a subscription key on the pay-as-you-go API (and vice versa); the user must use the other login. No request was sent. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.key.missing": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "No Meta Model API key is stored or set in the environment, so no request was sent. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.auth_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Meta answered HTTP 401/403: the API key was rejected. {status} is the HTTP status code digits (e.g. 401); keep it as-is. The provider's own error text is deliberately not shown because it can echo the key. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.rate_limited": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Meta answered HTTP 429. Meta's rate limits are shared by every key on the same TEAM (organisation account), per model. 'Fallback model' is a model the user configured to take over when this one fails. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.request_rejected": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Meta read the request and refused it (HTTP 4xx validation error). Retrying the identical request will fail again. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.request_rejected_details": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Same as request_rejected, plus {details}: machine diagnostics such as 'type=invalid_request_error; param=tools' copied from a fixed protocol vocabulary. Keep {details} untranslated and in place after 'Details:'. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.context_too_long": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Meta refused the request because the conversation plus the requested reply exceed the model's context window (its maximum input size). 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.request_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Any other failure with an HTTP status, e.g. a 5xx outage. {status} is HTTP status code digits; keep as-is. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.request_failed_unknown": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "A failure with no HTTP status (e.g. the stream reported an error). 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.connection_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Network failure: lop could not reach api.meta.ai (DNS, TLS, dropped connection, timeout). 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.stream_failed": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "The streamed reply stopped with an error before it finished. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.tool_choice_required": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Developer-facing refusal: a caller asked to FORCE a tool call, but Meta only lets the model decide whether to call a tool. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.custom_tools": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Developer-facing refusal: Meta only accepts function tools, not other tool types. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  },
+  "providers.meta_model_api.inference.contributor_refused": {
+    "role": "error message",
+    "tone": "plain",
+    "note": "Shown when a model id ending in '-contributor' is requested. Meta's 'Contributor mode' is a discounted pricing mode in which the user grants Meta permission to train on their content; 'Standard mode' is the normal mode where content is not used for training. Use the established equivalents of 'Contributor mode'/'Standard mode' if the locale's glossary has them, otherwise keep them recognisable. No request was sent. 'Meta Model API' is Meta's product name and stays in English; '/login meta', '/login meta-muse', '/model' and 'META_API_KEY' are commands/identifiers and stay verbatim."
+  }
+}

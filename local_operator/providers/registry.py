@@ -424,7 +424,13 @@ def _bedrock_login() -> LoginFn:
     return login
 
 
-def create_api_key_login(provider_label: str, auth_url: str, instructions: str = "") -> LoginFn:
+def create_api_key_login(
+    provider_label: str,
+    auth_url: str,
+    instructions: str = "",
+    *,
+    reject: Callable[[str], str | None] | None = None,
+) -> LoginFn:
     """Paste-an-API-key "login" for providers without real OAuth.
 
     Opens the dashboard URL, prompts for a paste, returns the trimmed key:
@@ -436,6 +442,14 @@ def create_api_key_login(provider_label: str, auth_url: str, instructions: str =
     ``on_manual_code_input`` cannot log in to any of these providers, so the
     requirement has to reach the host rather than being discovered as an error
     after the browser has already been opened.
+
+    ``reject`` is an optional LOCAL grammar gate: given the trimmed paste it
+    returns the refusal sentence for a key this provider must never store, or
+    ``None``. It exists for the one case a provider check cannot be trusted to
+    catch -- a key of a DIFFERENT product on the same host (a Muse Code
+    subscription ``LLM|`` key pasted into the pay-as-you-go ``meta`` login), which
+    Meta's own listing endpoint may well accept. It is a refusal, not a format
+    validator: an unfamiliar spelling still saves, and the provider decides.
     """
 
     async def login(callbacks: LoginCallbacks, **_kwargs: Any) -> str:
@@ -445,6 +459,7 @@ def create_api_key_login(provider_label: str, auth_url: str, instructions: str =
         # paid for a loopback HTTP server it only needs if the user logs in.
         from local_operator.providers.oauth.callback_server import (
             LoginCancelledError,
+            LoginError,
             maybe_await,
         )
 
@@ -472,6 +487,12 @@ def create_api_key_login(provider_label: str, auth_url: str, instructions: str =
             # write a blank api_key row that shadows a working env key and turns
             # every later request into an auth error with no visible cause.
             raise LoginCancelledError(f"{provider_label} login cancelled")
+        refusal = reject(key) if reject is not None else None
+        if refusal:
+            # Raised BEFORE the key is returned, so nothing is stored. A
+            # LoginError (not ValueError) because every host already renders
+            # that as a one-line "Login failed: …" rather than a stack trace.
+            raise LoginError(refusal)
         return key
 
     setattr(login, PASTE_PROMPT_ATTR, True)
@@ -503,6 +524,14 @@ def _anthropic_env_key() -> str | None:
     return os.environ.get("ANTHROPIC_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
 
 
+def _reject_meta_subscription_key(key: str) -> str | None:
+    # Lazy: the client module imports the wire stack, which the registry (on
+    # every picker's path) must not pay for until someone actually logs in.
+    from local_operator.providers.meta_model_api_client import reject_subscription_key
+
+    return reject_subscription_key(key)
+
+
 PROVIDER_REGISTRY: list[ProviderDefinition] = [
     # Separate namespace, with NO ambient/legacy Meta keys: a subscription
     # denial must never convert into a successful PAYG request.
@@ -511,6 +540,35 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         name="Muse Code",
         search_aliases=("muse", "wonder", "spark", "meta"),
         login=_lazy_login("local_operator.providers.oauth.meta_muse", "login_meta_muse"),
+        base_url="https://api.meta.ai/v1",
+    ),
+    # The OFFICIAL pay-as-you-go Meta Model API (docs/META_MODEL_API.md). Same
+    # host as ``meta-muse`` above, deliberately a different provider: its own
+    # credential row, its own env keys, its own client
+    # (``meta_model_api_client``), and NO ``store_credentials_as`` -- sharing a
+    # row with the subscription route is exactly what would let a denied
+    # subscription request quietly succeed on PAYG billing, or a PAYG key pass
+    # as plan usage. The two meet only in a fallback chain the user writes.
+    #
+    # Env keys: ``META_API_KEY`` is what Meta's own Muse Code reads for a
+    # Model API key (https://dev.meta.ai/help/policies-and-privacy/zero-data-retention,
+    # read 2026-12-09); ``MODEL_API_KEY`` is the name Meta's Model API docs
+    # export (https://dev.meta.ai/docs/authentication). Primary first.
+    #
+    # Aliases avoid ``muse``/``spark``/``wonder``/``meta``: those are
+    # ``meta-muse``'s, and the exact id ``meta`` already finds this row.
+    ProviderDefinition(
+        id="meta",
+        name="Meta Model API",
+        search_aliases=("ember", "meta-api", "meta-model-api", "meta-payg"),
+        env_keys=("META_API_KEY", "MODEL_API_KEY"),
+        login=create_api_key_login(
+            "Meta Model API",
+            # Meta's help centre names this page for creating a key
+            # (https://dev.meta.ai/help/api-keys/create-api-key, read 2026-12-09).
+            "https://dev.meta.ai/api-keys",
+            reject=_reject_meta_subscription_key,
+        ),
         base_url="https://api.meta.ai/v1",
     ),
     ProviderDefinition(
@@ -1526,6 +1584,9 @@ API_ONLY_PROVIDER_IDS: frozenset[str] = frozenset(
         "fireworks",
         "groq",
         "deepseek",
+        # The PAYG Meta Model API; its subscription sibling ``meta-muse`` is in
+        # SUBSCRIPTION_LOGIN_FLAVOURS above and the two never share a basis.
+        "meta",
         "mistral",
         "mistralai",
         "perplexity",

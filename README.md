@@ -261,6 +261,7 @@ chain. `/usage` shows quota windows and spend, `/failovers` the cascade.
 | Z.AI (GLM) | `lop login zai-oauth` (GLM Coding Plan), or `ZAI_API_KEY` |
 | Qwen (Alibaba) | `lop login alibaba-token-plan-oauth`, or API key |
 | Meta Muse Code (unofficial) | `lop login meta-muse` ([limitations](docs/META_MUSE.md)) |
+| Meta Model API (pay-as-you-go) | `lop login meta`, or `META_API_KEY` ([guide](docs/META_MODEL_API.md)) |
 | Google Gemini · DeepSeek · Mistral | `GOOGLE_AI_STUDIO_API_KEY` · `DEEPSEEK_API_KEY` · `MISTRAL_API_KEY` |
 | OpenRouter · Radient | `OPENROUTER_API_KEY` · `lop login radient` (automatic per-step model selection) |
 | LM Studio, Ollama, vLLM, llama.cpp, OpenAI-compatible | `/login`, your own server, optional token ([guide](docs/LOCAL_PROVIDERS.md)) |

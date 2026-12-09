@@ -67,6 +67,12 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
     # Official models documentation names this wire ID; no published Full
     # wire ID exists, so a marketing label must not become a broken alias.
     "meta-muse": SuggestedModel("muse-wonder-1.0", "Muse Wonder 1.0"),
+    # The PAYG Meta Model API: Meta's quickstart and API docs use
+    # ``muse-spark-1.3`` as the default model for direct calls ("the default in
+    # these examples", https://dev.meta.ai/docs/quickstart, read 2026-12-09)
+    # and call it "Recommended for new work"; Wonder is preview and 3x the
+    # price. Ember stays a deliberate pick for high-volume work.
+    "meta": SuggestedModel("muse-spark-1.3", "Muse Spark 1.3"),
     # platform.claude.com models overview: "start with Claude Opus 5.5 for most
     # workloads"; also served by the live /v1/models listing under a Claude
     # Pro/Max OAuth grant, so the subscription route can use it too.

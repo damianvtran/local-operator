@@ -356,6 +356,13 @@ _EFFORT_TABLE: tuple[tuple[re.Pattern[str], EffortSupport], ...] = (
         re.compile(r"(?:^|/)muse-(?:wonder-1\.0|spark-1\.3)$"),
         EffortSupport(("minimal", "low", "medium", "high", "xhigh", "max")),
     ),
+    # dev.meta.ai/docs/muse-ember (read 2026-12-09): "``minimal`` to ``max`` on
+    # every version; the default is ``max``" -- a FAMILY-wide default, so it is
+    # seeded (sending ``max`` is what omitting the field already does there).
+    (
+        re.compile(r"(?:^|/)muse-ember-1\.[01]$"),
+        EffortSupport(("minimal", "low", "medium", "high", "xhigh", "max"), default="max"),
+    ),
     # 4.5: the generation that introduced `effort`, and the ONE arm written as a
     # tier rather than a generation range. The doc lists exactly one 4.5 model as
     # supporting it — `claude-opus-4-5-20251101` — and the repo ships

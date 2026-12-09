@@ -9941,6 +9941,13 @@ def client_for_spec(
         from local_operator.providers.meta_muse_client import MetaMuseClient
 
         return MetaMuseClient(base_url=base, http_client=http_client, openai_api="responses")
+    if spec.provider == "meta":
+        # The pay-as-you-go Meta Model API: the same Responses dialect, its own
+        # key gate (``meta_model_api_client``). A separate branch, never the
+        # Muse client with a flag, so neither route can serve the other's key.
+        from local_operator.providers.meta_model_api_client import MetaModelApiClient
+
+        return MetaModelApiClient(base_url=base, http_client=http_client, openai_api="responses")
     extra_headers = None
     if spec.provider == "openrouter":
         extra_headers = openrouter_attribution_headers()
