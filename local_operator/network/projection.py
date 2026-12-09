@@ -328,6 +328,19 @@ def _binding_name(binding: Any, key: str) -> str:
     return value.strip()[:256]
 
 
+def _binding_team_attached(binding: Any) -> bool | None:
+    """The owner's ``team_attached`` claim, or ``None`` (no claim).
+
+    Only a real bool beside a named team counts: an owner on a build older than
+    the key omits it, and a truthy string or number from a peer is not a claim
+    this device may read as either answer.
+    """
+    if not _binding_name(binding, "team"):
+        return None
+    value = binding.get("team_attached")
+    return value if isinstance(value, bool) else None
+
+
 @dataclass(frozen=True)
 class PeerRow:
     """One of a peer's session rows, RE-ADDRESSED at our relay.
@@ -394,6 +407,10 @@ class PeerRow:
     #: team badge on a remote row exactly as on a local one.
     team: str = ""
     agent: str = ""
+    #: Whether ``team`` is in force ON THE PEER, as its runtime last observed it
+    #: (``relay._row_binding``'s ``team_attached``). ``None`` is NO CLAIM — an
+    #: owner predating the key, or one that has not observed this team yet.
+    team_attached: bool | None = None
     # Admission uses the OWNER runtime's advertised build and provider inventory,
     # never the origin's registry defaults. None is unknown; () is known empty.
     version: str = ""
@@ -560,6 +577,7 @@ class PeerRow:
             archived=(bool(data["archived"]) if isinstance(data.get("archived"), bool) else None),
             team=_binding_name(data.get("binding"), "team"),
             agent=_binding_name(data.get("binding"), "agent"),
+            team_attached=_binding_team_attached(data.get("binding")),
             # A STALE row's runtime is gone, so its live notice claim is too; the
             # completion is a stored fact and rides either way.
             attention=_attention_block(data.get("attention")),
@@ -606,7 +624,13 @@ class PeerRow:
             "placement": self.placement.to_json(),
             "origin": dict(self.origin) or None,
             "last_synced_at": None,
-            "binding": {"agent": self.agent or None, "team": self.team or None},
+            "binding": {
+                "agent": self.agent or None,
+                "team": self.team or None,
+                # Omitted, never null, when the owner made no claim: the key's
+                # absence is the older-owner spelling every reader already knows.
+                **({"team_attached": self.team_attached} if self.team_attached is not None else {}),
+            },
         }
 
 

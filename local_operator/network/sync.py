@@ -506,6 +506,11 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # device's.
     "mesh.json": "the ownership stamp, rewritten by whoever adopts the copy",
     "local-team-binding.json": "local authority journal, never inherited from a peer",
+    # ``resume.TEAM_STATE_SIDECAR_NAME``: whether THIS device's runtime last saw the
+    # named team in force. An observation about a run here, like the run records
+    # above: a destination re-verifies the team on adopt and journals its own,
+    # and a carried "attached" would vouch for a restore that never ran there.
+    "team-state.json": "this device's runtime's team-attachment observation; re-observed on adopt",
     # ``move_team.REDERIVATION_JOURNAL_NAME``: the audit trail of re-derivations
     # of that local binding. It describes a binding that does not travel, and an
     # arrival is re-attested strictly (never re-derived), so a copy would audit

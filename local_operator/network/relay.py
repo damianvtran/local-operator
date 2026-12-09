@@ -11001,7 +11001,7 @@ class RelayServer:
 
         return session_row_fields(self.root, session_id)
 
-    def _row_binding(self, session_id: str) -> dict[str, str | None]:
+    def _row_binding(self, session_id: str) -> dict[str, str | bool | None]:
         """The agent/team this session is attached to, for its listing row.
 
         WHY THE PEER STAMPS IT (operator report, 2026-10-21). The desktop sidebar
@@ -11018,14 +11018,32 @@ class RelayServer:
         and an unreadable or absent sidecar is the honest ``None``/``None`` (no
         claim). A peer on a build that predates this key omits it entirely, which
         the origin reads the same way (``PeerRow.from_json``).
-        """
-        from local_operator.resume import read_session_attachment
 
-        stored = read_session_attachment(self.root / "sessions" / session_id)
-        return {
+        ``team_attached`` (remote team-follow lane, 2026-12-07): the NAME above
+        survives a refused restore as a recovery hint, so on its own it told a
+        coordinator on another device that a detached worker still ran under
+        its team. This device's runtime journals the restore's verdict
+        (``resume.write_team_state``) and it rides here as a bool — ONLY when
+        that record is about the very name being reported. No record, an
+        unreadable one, or one about another name OMITS the key: that is the
+        same "no claim" an owner on an older build sends, never a guess. A
+        stored row reports its runtime's last observation; the next resume
+        re-verifies and rewrites it. One more ``stat`` per teamed row, cached.
+        """
+        from local_operator.resume import read_session_attachment, read_team_state
+
+        session_dir = self.root / "sessions" / session_id
+        stored = read_session_attachment(session_dir)
+        team = (stored.team or None) if stored else None
+        binding: dict[str, str | bool | None] = {
             "agent": (stored.agent or None) if stored else None,
-            "team": (stored.team or None) if stored else None,
+            "team": team,
         }
+        if team:
+            state = read_team_state(session_dir)
+            if state is not None and state.team == team:
+                binding["team_attached"] = state.attached
+        return binding
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.

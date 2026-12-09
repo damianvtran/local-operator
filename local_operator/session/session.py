@@ -10721,6 +10721,9 @@ class Session:
             # may take it away. The persist/refresh below are unconditional
             # because the team BRIEF is now empty either way.
             self._persist_attachment()
+            # No team is named any more, so there is no attachment state to
+            # report; a stale record must not outlive the slot it described.
+            self._record_team_state("", attached=False)
             self.refresh_frontend_state()
             return None
         preamble = getattr(team, "manager_preamble", lambda: "")()
@@ -10761,6 +10764,10 @@ class Session:
             # Clearing the hint, refusing a reattach, or dismissing the inbox
             # item is not evidence that team authority ever returned.
             self._queue_team_restore_update(None)
+            # The same admission is what flips a remote listing's row back to
+            # attached (``resume.write_team_state``): restore, bound retry,
+            # re-resolve and an explicit ``/team <name>`` all land here.
+            self._record_team_state(self.active_team_name, attached=True)
         return replaced or None
 
     def _team_manager_name(self) -> str:
@@ -11033,11 +11040,35 @@ class Session:
             self._unresolved_agent = ""
             self._standalone_agent_recovery = None
 
+    def _record_team_state(self, team: str, *, attached: bool) -> None:
+        """Journal whether ``team`` is in force, for this device's listing rows.
+
+        Not suppressed by ``_restoring_attachment`` (unlike the attachment
+        write): a restore's verdict is exactly the observation this records.
+        Best-effort by contract; a reduced host without a transcript directory
+        records nothing, which every reader treats as no claim.
+        """
+        from local_operator.resume import write_team_state
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None:
+            return
+        try:
+            write_team_state(Path(directory), team, attached=attached)
+        except Exception:  # noqa: BLE001 — a status record never fails an attach
+            logger.debug("could not record team attachment state", exc_info=True)
+
     def _remember_team_restore_refusal(
         self, name: str, cause: TeamRestoreCause, *, revision: TeamRestoreRevision | None = None
     ) -> TeamRestoreRefusal | None:
         from local_operator.notifications.team_restore import TeamRestoreRefusal
 
+        # EVERY team-restore refusal funnels through here (construction-time
+        # restore, the authority gate, an unreadable registry, the bound retry
+        # at admission), and for children and jobs too — unlike the inbox
+        # notice queued below it. That makes it the one seat where "the named
+        # team is not in force" is known for every session kind.
+        self._record_team_state(name, attached=False)
         directory = getattr(self._transcript, "directory", None)
         if directory is not None:
             try:

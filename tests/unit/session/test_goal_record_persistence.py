@@ -549,3 +549,48 @@ def test_a_record_on_disk_keeps_its_own_token(tmp_path: Path) -> None:
 
     assert session.goal == "A"
     assert session.goal_token == "token-from-disk"
+
+
+def test_team_state_sidecar_is_change_only_strict_and_mtime_neutral(tmp_path: Path) -> None:
+    """``team-state.json``: the owner's attached/detached record (remote team-follow).
+
+    Change-only (a bound retry refusing every turn rewrites nothing), strict on
+    shape (anything but a named team and a real bool is no claim), erased by an
+    empty team, and the directory mtime is preserved like every sibling sidecar.
+    """
+    from local_operator.resume import (
+        TEAM_STATE_SIDECAR_NAME,
+        TeamState,
+        read_team_state,
+        write_team_state,
+    )
+
+    directory = tmp_path / "sess"
+    directory.mkdir()
+    os.utime(directory, (1_000_000.0, 1_000_000.0))
+    assert read_team_state(directory) is None
+
+    write_team_state(directory, " lopdev ", attached=False)
+    assert read_team_state(directory) == TeamState("lopdev", False)
+    path = directory / TEAM_STATE_SIDECAR_NAME
+    first = path.stat().st_ino, path.stat().st_mtime_ns
+    write_team_state(directory, "lopdev", attached=False)
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == first, "unchanged is not rewritten"
+    write_team_state(directory, "lopdev", attached=True)
+    assert read_team_state(directory) == TeamState("lopdev", True)
+    assert directory.stat().st_mtime == 1_000_000.0
+
+    for garbage in (
+        '{"team": "lopdev", "attached": "false"}',
+        '{"team": "", "attached": true}',
+        "[",
+        "[]",
+    ):
+        path.write_text(garbage, encoding="utf-8")
+        assert read_team_state(directory) is None, garbage
+
+    write_team_state(directory, "", attached=False)
+    assert not path.exists()
+    # A session directory that does not exist yet is not created for a status.
+    write_team_state(tmp_path / "absent", "lopdev", attached=True)
+    assert not (tmp_path / "absent").exists()

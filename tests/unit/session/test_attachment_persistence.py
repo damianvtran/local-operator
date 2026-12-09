@@ -2230,3 +2230,50 @@ async def test_unattended_team_notice_ignores_peer_steering(tmp_path, registries
         release.set()
         await resumed.dispose()
     assert NotificationStore(tmp_path).list_items(session_id=directory.name)[0] == []
+
+
+@pytest.mark.asyncio
+async def test_team_state_records_detach_on_refusal_and_attached_on_reattach(tmp_path, registries):
+    """The owner journals whether the NAMED team is in force (remote team-follow).
+
+    ``attachment.json`` keeps ``lopdev`` after a refused restore (the recovery
+    hint), which is why a remote listing said ``team: lopdev`` for a detached
+    worker. ``team-state.json`` is the runtime's verdict beside it: attached on
+    an admitted attach, detached on the refusal, attached again on an explicit
+    ``/team lopdev``, and erased by ``/team clear``.
+    """
+    from local_operator.resume import (
+        TeamState,
+        read_session_attachment,
+        read_team_state,
+    )
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    directory = tmp_path / "sess"
+    original = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    source = _session(tmp_path, registries)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    assert read_team_state(directory) == TeamState("lopdev", True)
+    await source.dispose()
+
+    # The head edits the definition; the resumed session refuses the restore.
+    teams.save_team(original.model_copy(update={"members": []}))
+    resumed = _session(tmp_path, registries)
+    try:
+        assert resumed.active_team is None
+        stored = read_session_attachment(directory)
+        assert stored is not None and stored.team == "lopdev", "the name is still the hint"
+        assert read_team_state(directory) == TeamState("lopdev", False)
+
+        resumed.attach_team(teams.get_team_by_name("lopdev"))
+        assert resumed.active_team_name == "lopdev"
+        assert read_team_state(directory) == TeamState("lopdev", True)
+
+        resumed.attach_team(None)
+        assert read_team_state(directory) is None
+        assert not (directory / "team-state.json").exists()
+    finally:
+        await resumed.dispose()
