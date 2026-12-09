@@ -256,8 +256,8 @@ async def test_a_name_only_team_is_not_painted_and_says_why(tmp_path) -> None:
         assert app._status._team == ""
         assert app._status._agent_profile == ""
         assert resumed.attachment_restore_notice == (
-            "Team lopdev isn’t active here because its attachment couldn’t be verified — "
-            "run /team lopdev to attach it explicitly."
+            "Team lopdev isn’t active here because its recorded authority couldn’t be verified. "
+            "Only the operator can re-attach it with /team lopdev."
         )
         # The typed copy may wrap; check the actual viewport, not string length.
         notice = _restore_notice(app, resumed)

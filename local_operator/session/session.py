@@ -425,8 +425,9 @@ if TYPE_CHECKING:
         PendingLocalInstructions,
         PendingMovedTeam,
         TeamIdentityRefused,
+        TeamRestoreRevision,
     )
-    from local_operator.notifications.team_restore import TeamRestoreRefusal
+    from local_operator.notifications.team_restore import TeamRestoreCause, TeamRestoreRefusal
 
     # Type-only: the contract itself is built by the host that installs it
     # (``exec_startup`` / ``sdk._build_session``), and the session holds the
@@ -471,18 +472,15 @@ _APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
 )
 
 
-def _team_restore_copy(refusal: TeamIdentityRefused) -> Msg | None:
-    """Only an allowlisted cause and a valid command token reach human copy."""
-    team = refusal.display_name
-    if not team:
-        return None
-    if refusal.restore_reason == "team_definition_changed":
-        return _attach_copy.team_definition_changed(team=team)
-    if refusal.restore_reason == "team_definition_missing":
-        return _attach_copy.team_definition_missing(team=team)
-    if refusal.restore_reason == "team_authority_missing":
-        return _attach_copy.team_authority_missing(team=team)
-    return None
+def _team_restore_copy(
+    refusal: TeamIdentityRefused, observation: TeamRestoreRefusal | None = None
+) -> Msg | None:
+    """Adopt can use local evidence; the existing admission copy stays undated."""
+    from local_operator.notifications.team_restore import restore_copy
+
+    if observation is not None:
+        return observation.owner_copy(refusal.display_name)
+    return restore_copy(refusal.display_name, refusal.restore_reason)
 
 
 #: The fallback remedy for a refusal without its own one-step repair.
@@ -525,10 +523,10 @@ def _team_rederivation_entry_id(record: dict[str, Any]) -> str:
     return f"team-rederived-{key}"
 
 
-def _generic_team_restore_notice() -> str:
+def _render_team_restore_notice(copy: Msg | None) -> str:
     # Neither an inconclusive lookup nor an unsafe name can support a specific
-    # diagnosis. Keep this local notice separate from the typed refusal copy.
-    return render_resolved(_attach_copy.team_restore_unverified())
+    # diagnosis. Keep the neutral fallback separate from typed refusal copy.
+    return render_resolved(copy if copy is not None else _attach_copy.team_restore_unverified())
 
 
 def _stamp_remote_prompt(message: Any) -> None:
@@ -5504,11 +5502,6 @@ class Session:
         # the refusal after a completed miss so provider-side restore cannot try
         # again with weaker identity checks or fall through to a packaged seed.
         self._standalone_agent_recovery: Literal["pending", "refused"] | None = None
-        #: Why ``_unresolved_team`` is set: ``"authority"`` when the authority
-        #: gate refused the stored name, ``""`` for any other miss (definition
-        #: not landed, registry unreadable). Only selects the notice's reason
-        #: clause; it never decides whether a brief is granted.
-        self._unresolved_team_reason: str = ""
         self._pending_moved_team: PendingMovedTeam | None = None
         self._pending_local_instructions: PendingLocalInstructions | None = None
         self._bound_team_generation_seen: tuple[int, ...] | None = None
@@ -10955,23 +10948,28 @@ class Session:
             self._bound_team_generation_seen = None
             self._bound_team_retry = None
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
             self._unresolved_team_notice = None
         else:
             self._unresolved_agent = ""
             self._standalone_agent_recovery = None
 
-    def _remember_team_restore_refusal(self, name: str, cause: str) -> None:
+    def _remember_team_restore_refusal(
+        self, name: str, cause: TeamRestoreCause, *, revision: TeamRestoreRevision | None = None
+    ) -> TeamRestoreRefusal | None:
         from local_operator.notifications.team_restore import TeamRestoreRefusal
 
         directory = getattr(self._transcript, "directory", None)
         if directory is not None:
             try:
-                self._unresolved_team_notice = TeamRestoreRefusal.capture(directory, name, cause)
+                root = getattr(self.team_registry, "config_dir", None)
+                self._unresolved_team_notice = TeamRestoreRefusal.capture(
+                    directory, name, cause, root=root, revision=revision
+                )
             except Exception:  # noqa: BLE001 — observations must not change restore/admission
                 self._unresolved_team_notice = None
                 logger.debug("could not capture team restore notice evidence", exc_info=True)
+        return self._unresolved_team_notice
 
     def _queue_team_restore_update(self, refusal: TeamRestoreRefusal | None) -> None:
         # A human's fork also records a provenance parent. The worker uses
@@ -11081,13 +11079,10 @@ class Session:
             read_local_attachment,
         )
 
-        # The reason describes THIS pass's miss (PR #4583 review R1-1). Only the
-        # authority branch below sets it, so it must start empty every pass:
-        # otherwise a session first refused for authority whose definition later
-        # went missing (a re-resolve landing on another miss site) would keep
-        # telling the model "authority could not be verified" — the wrong cause
-        # and the wrong remedy. Empty reads as the neutral "unavailable" reason.
-        self._unresolved_team_reason = ""
+        # Copy describes THIS comparison (PR #4583 review R1-1), not an
+        # earlier miss. A later missing definition may invalidate its cause
+        # and any application time, even while the carried name survives.
+        self._unresolved_team_notice = None
         self._unresolved_team_restore_copy = None
         directory = getattr(self._transcript, "directory", None)
         if directory is None:
@@ -11137,15 +11132,13 @@ class Session:
             # binding, no mesh team record, grandfather declined): say WHY in
             # the per-turn notice, because it is the one cause the re-resolve
             # loop can never cure on its own — only an explicit attach can.
-            self._unresolved_team_reason = "authority"
-            self._remember_team_restore_refusal(stored.team, "team_authority_missing")
+            observation = self._remember_team_restore_refusal(stored.team, "team_authority_missing")
             # The carried hint is not safe display text. Use the same vetted
-            # copy as a bound restore refusal; the model notice stays separate.
+            # copy as a bound restore refusal; the model sanitizes separately.
             refusal = TeamIdentityRefused(stored.team, restore_reason="team_authority_missing")
-            copy = _team_restore_copy(refusal)
-            self._unresolved_team_restore_copy = copy
-            self.attachment_restore_notice = (
-                render_resolved(copy) if copy is not None else _generic_team_restore_notice()
+            self._unresolved_team_restore_copy = _team_restore_copy(refusal)
+            self.attachment_restore_notice = _render_team_restore_notice(
+                _team_restore_copy(refusal, observation)
             )
             return
         if stored.agent or stored.team:
@@ -11258,9 +11251,6 @@ class Session:
                 from local_operator.notifications.team_restore import refusal_cause
 
                 copy = _team_restore_copy(refusal)
-                notice = (
-                    render_resolved(copy) if copy is not None else _generic_team_restore_notice()
-                )
                 if is_pending_definition(refusal):
                     # THE RECORD IS INTACT; ONLY THE DEFINITION IS IN FLIGHT
                     # (Q-R5-1). Definitions reconciliation runs independently of a
@@ -11272,7 +11262,9 @@ class Session:
                     # grants nothing; a RECORD that does not match still raises
                     # below, exactly as before.
                     self._unresolved_team = stored.team
-                    self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                    observation = self._remember_team_restore_refusal(
+                        stored.team, refusal_cause(refusal)
+                    )
                     if self.team_registry is not None and self._pending_moved_team is None:
                         root = getattr(self.team_registry, "config_dir", None)
                         if root is not None:
@@ -11280,26 +11272,34 @@ class Session:
                                 root, directory, stored.team, refusal
                             )
                     self._unresolved_team_restore_copy = copy
-                    self.attachment_restore_notice = notice
+                    self.attachment_restore_notice = _render_team_restore_notice(
+                        _team_restore_copy(refusal, observation)
+                    )
                     self._attachment_refusal_detail = ""
                     return
                 if not was_authorized_locally(directory):
                     # This failure still prevents reopen. Keep its exception
-                    # type and cause, but do not display comparison internals.
-                    refusal.args = (notice,)
+                    # type and cause, but do not display comparison internals
+                    # or the local mirror's clock to remote admission callers.
+                    refusal.args = (_render_team_restore_notice(copy),)
                     raise
                 self._unresolved_team = stored.team
-                self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                observation = self._remember_team_restore_refusal(
+                    stored.team, refusal_cause(refusal), revision=refusal.restore_revision
+                )
                 local_wait = refusal.pending_local_instructions
                 if local_wait is not None and self._pending_local_instructions is None:
                     self._pending_local_instructions = local_wait
                     self._bound_team_generation_seen = local_wait.generation
-                # Widening already carries its own reason and repair to the
-                # owner and attached viewers. Do not also emit localized copy.
+                # Preserve the existing admission detail and undated codes.
+                # Local adopt may instead use exactly what the model/inbox know.
                 self._attachment_refusal_detail = str(refusal) if refusal.widening else ""
                 self._unresolved_team_restore_copy = None if refusal.widening else copy
+                owner_copy = _team_restore_copy(refusal, observation)
                 self.attachment_restore_notice = (
-                    _with_team_remedy(refusal) if refusal.widening else notice
+                    _with_team_remedy(refusal)
+                    if refusal.widening and owner_copy is None
+                    else _render_team_restore_notice(owner_copy)
                 )
                 return
         # A stored agent name is SUPERSEDED, not missing, when the same sidecar
@@ -11387,21 +11387,29 @@ class Session:
         retry cannot disagree about whether the slot is still missing. It
         grants nothing: it names the miss and the remedy, never the brief.
 
-        The sentence is the keyed ``session.attachment`` copy pinned to
-        English (model-facing; see :func:`_text`), so the model, the TUI line
-        and the admission refusal a peer decodes all say the same thing.
+        Render in English for the model. Use the same typed observation as
+        owner copy, but never include refusal prose, a role name, or a raw
+        timestamp from disk in the prompt.
         """
         lines: list[str] = []
         if self._unresolved_team and self.active_team is None:
-            reason = (
-                _attach_copy.reason_authority()
-                if self._unresolved_team_reason == "authority"
-                else _attach_copy.reason_unavailable()
-            )
+            evidence = self._unresolved_team_notice
+            cause = evidence.cause if evidence is not None else None
+            if cause == "team_definition_changed":
+                reason = "its definition changed"
+                if evidence is not None and evidence.updated_here_on is not None:
+                    reason += f" (updated here on {evidence.updated_here_on})"
+                reason += "."
+            elif cause == "team_authority_missing":
+                reason = "its recorded authority could not be verified on this device."
+            elif cause == "team_definition_missing":
+                reason = "its definition is not available on this device."
+            else:
+                reason = _text(_attach_copy.reason_unavailable())
             lines.append(
                 _text(
                     _attach_copy.team_unrestored(
-                        team=_notice_name(self._unresolved_team), reason=_text(reason)
+                        team=_notice_name(self._unresolved_team), reason=reason
                     )
                 )
             )
@@ -11549,7 +11557,9 @@ class Session:
             if isinstance(error, TeamIdentityRefused):
                 from local_operator.notifications.team_restore import refusal_cause
 
-                self._remember_team_restore_refusal(pending.team, refusal_cause(error))
+                self._remember_team_restore_refusal(
+                    pending.team, refusal_cause(error), revision=error.restore_revision
+                )
             # Existing owner admission still returns AttachmentUnavailable. No
             # name-only fallback, grandfathering or sync request from this path.
             logger.debug("bound attachment still unavailable at admission", exc_info=True)
@@ -11699,8 +11709,8 @@ class Session:
         )
         if team_done and pending_team:
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
+            self._unresolved_team_notice = None
         if agent_done and pending_agent:
             self._unresolved_agent = ""
         if team_done and agent_done:

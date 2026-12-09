@@ -33,6 +33,13 @@ def team_definition_changed(*, team: str) -> Msg:
     return Msg("session.attachment.team_definition_changed", {"team": team})
 
 
+def team_definition_changed_here(*, team: str, updated_at: str) -> Msg:
+    return Msg(
+        "session.attachment.team_definition_changed_here",
+        {"team": team, "updated_at": updated_at},
+    )
+
+
 def team_definition_missing(*, team: str) -> Msg:
     return Msg("session.attachment.team_definition_missing", {"team": team})
 

@@ -63,9 +63,20 @@ TeamRestoreReason = Literal[
 ]
 
 
+@dataclass(frozen=True)
+class TeamRestoreRevision:
+    """Local display evidence for a refusal caused by the root team's revision."""
+
+    name: str
+    team_id: str
+    pinned_digest: str
+    compared_digest: str
+
+
 class TeamIdentityRefused(ValueError):
     code = CODE
     pending_local_instructions: PendingLocalInstructions | None = None
+    restore_revision: TeamRestoreRevision | None = None
     #: True only for a local re-derivation refused because the current
     #: definition WIDENS the recorded one (move_team "Local re-derivation").
     #: Its text names what widened and the repair, and is built from local
@@ -973,6 +984,26 @@ def _snapshot(
     return TeamAuthority(team, resolved, roles, manager, max_depth, frozenset(absent))
 
 
+def _root_revision_mismatch(
+    expected: dict[str, Any], actual: dict[str, Any], revision: str
+) -> TeamRestoreRevision | None:
+    """Describe a root mismatch only from the very revisions the gate compared."""
+    name, team_id = actual["name"], actual["id"]
+    key = name.casefold()
+    old = expected["delegation"]["teams"].get(key)
+    new = actual["delegation"]["teams"][key]
+    if (
+        expected["name"] == name
+        and isinstance(old, dict)
+        and old.get("id") == new["id"] == expected["id"] == team_id
+        and old["digest"] == expected["digest"]
+        and old["digest"] != actual["digest"]
+        and old[revision] != new[revision]
+    ):
+        return TeamRestoreRevision(name, team_id, old["digest"], actual["digest"])
+    return None
+
+
 def _compare(
     expected: Any,
     actual: dict[str, Any],
@@ -1033,17 +1064,23 @@ def _compare(
     if local and expected["manager"].get("id") != actual["manager"]["id"]:
         raise TeamIdentityRefused(name, restore_reason="team_authority_missing")
     old, new = expected["delegation"], actual["delegation"]
-    if exact_revision and expected.get("digest") != actual["digest"]:
-        raise TeamIdentityRefused(name, restore_reason=revision_reason())
     revision = "digest" if exact_revision else "structure"
+
+    def revision_refusal(authority: str = "") -> TeamIdentityRefused:
+        reason = revision_reason()
+        refusal = TeamIdentityRefused(name, authority, restore_reason=reason)
+        # A closure mismatch can include the root's own roster changing. A
+        # changed role or nested row alone must not borrow the root's clock.
+        if reason == "team_definition_changed":
+            refusal.restore_revision = _root_revision_mismatch(expected, actual, revision)
+        return refusal
+
+    if exact_revision and expected.get("digest") != actual["digest"]:
+        raise revision_refusal()
     for key in ("teams", "roles"):
         allowed = old.get(key)
         if not isinstance(allowed, dict) or set(allowed) != set(new[key]):
-            raise TeamIdentityRefused(
-                name,
-                "recorded delegation does not match; re-attach via /team",
-                restore_reason=revision_reason(),
-            )
+            raise revision_refusal("recorded delegation does not match; re-attach via /team")
         for slot, candidate in new[key].items():
             entry = allowed[slot]
             if (
@@ -1066,9 +1103,10 @@ def _compare(
                 if reason == "team_definition_changed" and live is not None and slot in live.teams:
                     issue = _tier_restore_issue(expected, slot, entry, live.teams[slot])
                     reason = _restore_reason_for_journal(issue)
-                raise TeamIdentityRefused(
-                    name, f"team definition {slot!r} does not match", restore_reason=reason
-                )
+                authority = f"team definition {slot!r} does not match"
+                if slot == name.casefold() and reason == "team_definition_changed":
+                    raise revision_refusal(authority)
+                raise TeamIdentityRefused(name, authority, restore_reason=reason)
 
 
 def _local_instruction_continuation(root: Path, directory: Path, expected: Any) -> bool:
@@ -1446,8 +1484,19 @@ def _compare_local_restore(
                 name,
                 # i18n: ignore technical diagnostic carried verbatim by the relay protocol
                 f"{widening}; run /team {name} {REDERIVATION_REMEDY_SUFFIX}",
+                restore_reason=refusal.restore_reason,
             )
             actionable.widening = True
+            revision = refusal.restore_revision
+            if (
+                revision is not None
+                and not contracted
+                and name.casefold() not in consented
+                and revision.compared_digest == actual["digest"]
+            ):
+                # A root mismatch that the final check still refuses can be
+                # dated. A receipted edit or contraction that passed cannot.
+                actionable.restore_revision = revision
             # Keep any receipt wait the exact path armed: an approval landing
             # later must still re-try this restore on the same owner.
             actionable.pending_local_instructions = refusal.pending_local_instructions
@@ -2597,6 +2646,73 @@ def _recorded_limits(expected: Any, root: Path | None, role: str) -> tuple[int, 
         and manager.get("readonly_shell") is True
     )
     return min(depth, prior), confined
+
+
+def team_restore_applied_at(
+    root: Path, directory: Path, revision: TeamRestoreRevision
+) -> str | None:
+    """Return an exact mirror revision's audited application time, not an edit time."""
+    import time
+    from datetime import datetime, timezone
+
+    from local_operator.network.definitions import (
+        _recorded,
+        _team_row_from_bundle,
+        _team_row_from_team,
+        digest_of,
+        read_index,
+    )
+    from local_operator.teams import read_team_snapshot
+
+    try:
+        path = directory / LOCAL_BINDING_NAME
+        pin = path.lstat()
+        if not stat.S_ISREG(pin.st_mode):
+            return None  # A legacy or move-only record gives no local pin-time fence.
+        expected = _local_binding(directory)
+        if not isinstance(expected, dict) or (
+            expected.get("name"),
+            expected.get("id"),
+            expected.get("digest"),
+        ) != (revision.name, revision.team_id, revision.pinned_digest):
+            return None
+        row = _recorded(read_index(root), "teams", revision.name)
+        if row is None or row.get("id") != revision.team_id or row.get("name") != revision.name:
+            return None
+        at = row.get("at")
+        # Journal mtime can veto stale evidence (e.g. a local edit was pinned
+        # and later reverted to the OLD mirror). It never dates an update.
+        if type(at) not in (int, float) or not 0 < pin.st_mtime < at <= time.time():
+            return None
+        team = read_team_snapshot(root / "teams", revision.team_id)
+        if team is None or team.name != revision.name or _digest(team) != revision.compared_digest:
+            return None
+        mirrored = _team_row_from_bundle(_team_row_from_team(team))
+        if (
+            row.get("digest") != digest_of(mirrored)
+            or len(mirrored["members"]) != len(team.members)
+            or mirrored["instructions"] != team.instructions
+            or mirrored["project"] != team.project
+            or team.model_suggestion is not None
+            or any(
+                slot.tier is not None or slot.effort is not None or slot.saver is not None
+                for slot in team.members
+            )
+        ):
+            # The mirror hash omits local-only fields and may truncate text.
+            # It cannot date a mismatch in bytes it never attested.
+            return None
+        after = path.lstat()
+        if (pin.st_dev, pin.st_ino, pin.st_mtime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_mtime_ns,
+        ):
+            return None
+        return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OSError, ValueError, TypeError, OverflowError, RuntimeError):
+        # Best-effort diagnostics only: unreadable/racing evidence stays undated.
+        return None
 
 
 def _mirrored_origin(root: Path, team: Team) -> str:
