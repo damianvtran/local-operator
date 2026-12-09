@@ -709,3 +709,84 @@ def test_headless_sdk_worker_omits_desktop_ui_deliverables_and_absence_notes() -
     assert "When the `console` tool is NOT in your tool list" in head_ask
     assert "This session has NO browser tool" in inv_ask
     assert "This session has no `console` tool" in inv_ask
+
+
+@pytest.mark.asyncio
+async def test_headless_sdk_subagent_reconcile_never_reinjects_absence_notes(
+    tmp_path: Any,
+) -> None:
+    """Regression for PR #5014 MAJOR-1: a headless Session with
+    ``include_resources_catalog=False`` (and regular subagents spawned under it)
+    must keep block 1 free of browser/console absence notes across
+    ``Session._reconcile_tool_inventory``."""
+    import asyncio
+
+    from local_operator.harness.subagent import ChildSurface, run_subagent
+    from local_operator.harness.types import ModelSpec, StreamEndEvent, StreamTextDelta
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    captured_child_systems: list[list[str]] = []
+
+    def _stream(request: Any, _signal: Any) -> Any:
+        captured_child_systems.append(list(request.system_blocks))
+
+        async def _gen() -> Any:
+            yield StreamTextDelta(delta="ok")
+            yield StreamEndEvent(stop_reason="stop")
+
+        return _gen()
+
+    model = ModelSpec(provider="test", model_id="headless-child", context_window=100_000)
+    tools = [_tool(n, intent=False) for n in ("read", "write", "edit", "bash")]
+
+    def _bare_provider() -> list[str]:
+        return build_system_blocks(
+            tools,
+            "",
+            "",
+            "2026-12-09",
+            host_has_browser=False,
+            host_has_console=False,
+            include_resources_catalog=False,
+        )
+
+    setattr(_bare_provider, "host_has_browser", False)
+    setattr(_bare_provider, "host_has_console", False)
+
+    parent = Session(
+        model=model,
+        stream_fn=_stream,
+        tools=tools,
+        cwd=str(tmp_path),
+        transcript=Transcript(tmp_path / "parent"),
+        system_blocks_provider=_bare_provider,
+        include_resources_catalog=False,
+    )
+    try:
+        # Parent with a provider lacking explicit ``include_absence_notes`` attr
+        # falls back to ``self._include_resources_catalog or has_ask`` (False).
+        reconciled = parent._reconcile_tool_inventory(_bare_provider())
+        assert "This session has NO browser tool" not in reconciled[1]
+        assert "This session has no `console` tool" not in reconciled[1]
+
+        job_id = run_subagent(
+            "headless-child",
+            "report ok",
+            parent_session=parent,
+            jobs_manager=parent.jobs,
+            surface=ChildSurface(ceiling=frozenset({"read", "write", "edit", "bash"})),
+            announce=False,
+            include_tool_intent=False,
+        )
+        task = parent.jobs._tasks.get(job_id)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=10.0)
+        assert captured_child_systems, "child should have issued one provider request"
+        child_system = "\n".join(captured_child_systems[0])
+        assert "This session has NO browser tool" not in child_system
+        assert "This session has no `console` tool" not in child_system
+        assert "Deliverables surface themselves." not in child_system
+        assert "When the `console` tool is NOT in your tool list" not in child_system
+    finally:
+        await parent.dispose()

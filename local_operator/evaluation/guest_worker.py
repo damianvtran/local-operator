@@ -1240,25 +1240,26 @@ def _collect_verifier_touched_paths(
 ) -> tuple[str, ...]:
     """Return a deterministic, scrubbed manifest of files written/edited by the worker.
 
-    Combines successful ``write``/``edit`` paths observed on ``ToolExecutionEndEvent``
-    with successful ``write``/``edit`` calls in ``session._context.messages`` so the
-    cold verifier knows where deliverables live even when the final 8 tool calls in
-    ``recent_tool_evidence`` were GUI verification steps.
+    Combines successful ``write``/``edit`` calls from ``session._context.messages``
+    (preferring the canonical resolved ``details["path"]`` over raw ``args["path"]``
+    so relative-path writes never emit duplicate bullets) with successful
+    ``ToolExecutionEndEvent`` paths, deduplicating by recency and retaining the
+    newest ``max_paths`` unique paths so late or Round-2 repair deliverables are
+    never evicted by earlier scratch writes.
     """
-    ordered: list[str] = []
-    seen: set[str] = set()
+    if max_paths <= 0:
+        return ()
+    ordered: dict[str, None] = {}
 
     def _add(raw_path: Any) -> None:
         if not isinstance(raw_path, str):
             return
-        cleaned = scrub_secrets(raw_path.strip(), secrets)
-        if not cleaned or cleaned in seen or len(ordered) >= max_paths:
+        collapsed = " ".join(raw_path.replace("\r", " ").replace("\n", " ").split())
+        cleaned = scrub_secrets(collapsed, secrets).strip()
+        if not cleaned:
             return
-        seen.add(cleaned)
-        ordered.append(cleaned)
-
-    for path_item in event_paths:
-        _add(path_item)
+        ordered.pop(cleaned, None)
+        ordered[cleaned] = None
 
     ctx = getattr(session, "_context", None)
     messages = getattr(ctx, "messages", None) or ()
@@ -1275,14 +1276,21 @@ def _collect_verifier_touched_paths(
             res = tool_results.get(str(getattr(call, "id", "")))
             if res is None or getattr(res, "is_error", False):
                 continue
-            args = getattr(call, "arguments", None)
-            if isinstance(args, Mapping):
-                _add(args.get("path"))
             payload = getattr(res, "provider_payload", None)
             details = payload.get("details") if isinstance(payload, Mapping) else None
-            if isinstance(details, Mapping):
-                _add(details.get("path"))
-    return tuple(ordered)
+            canonical_path = details.get("path") if isinstance(details, Mapping) else None
+            if isinstance(canonical_path, str) and canonical_path.strip():
+                _add(canonical_path)
+            else:
+                args = getattr(call, "arguments", None)
+                if isinstance(args, Mapping):
+                    _add(args.get("path"))
+
+    for path_item in event_paths:
+        _add(path_item)
+
+    paths = list(ordered.keys())
+    return tuple(paths[-max_paths:])
 
 
 def _compose_verifier_observation(
@@ -2069,6 +2077,7 @@ async def run_guest_worker(
                     result = getattr(event, "result", None)
                     if (
                         tool_name in {"write", "edit"}
+                        and not getattr(event, "is_error", False)
                         and result is not None
                         and not getattr(result, "is_error", False)
                     ):

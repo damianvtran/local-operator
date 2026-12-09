@@ -3593,15 +3593,6 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "identical pixels to previous frame already in context]"
 )
 
-#: Wire-projection notice replacing a newly arrived captured image whose bytes
-#: differ from the prior pixel-bearing frame on the same stream (e.g. a ticking
-#: desktop clock or blinking caret) but whose clock-masked perceptual thumbnail
-#: is visually unchanged within threshold. Canonical pixels remain intact.
-PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
-    "[Image elided on stream '{stream_id}': screen visually unchanged from prior frame "
-    "(MAD={mad:.2f}); prior frame remains current.]"
-)
-
 #: Wire-projection notice replacing a repeated ``read`` image of the exact same
 #: file path whose raw pre-compression bytes (``source_sha256``) match an
 #: unpruned pixel-bearing copy already live in the current wire epoch.
@@ -6430,9 +6421,9 @@ class Session:
         #: the exact ratio computed by :meth:`_stale_flush_cache_ratio` without
         #: blocking the event loop or leaking across route switches.
         self._route_cache_ratio_cache: tuple[Any, float | None] | None = None
-        #: Wire-epoch elisions of newly arrived consecutive duplicate (byte-exact
-        #: or perceptually unchanged) captured frames: ``(message_id, content_index)
-        #: -> (producer_scope, stream_id, anchor_message_id[, notice_text])``.
+        #: Wire-epoch elisions of newly arrived consecutive byte-exact duplicate
+        #: captured frames and image reads: ``(message_id, content_index) ->
+        #: (producer_scope, stream_id, anchor_message_id[, notice_text])``.
         #: Frozen across subsequent turns of the current wire epoch so the
         #: already-sent prefix stays byte-identical (zero cache breaks), and
         #: cleared on compaction commit so canonical images in durable history
@@ -7496,19 +7487,11 @@ class Session:
                 sent_end = idx
                 break
 
-        # Which ``(stream_key, source_sha256)`` pairs currently carry at least
-        # one unpruned, non-elided pixel-bearing frame in this wire epoch.
-        live_pixel_shas: set[tuple[tuple[str, str], str]] = set()
-        if active_elisions:
-            for msg in messages:
-                for pos, blk in enumerate(msg.content):
-                    if isinstance(blk, ImageContent) and (msg.id, pos) not in active_elisions:
-                        stream_info = _wire_image_stream(msg, blk)
-                        if stream_info is not None and blk.source_sha256:
-                            skey = (stream_info[0], stream_info[1])
-                            live_pixel_shas.add((skey, blk.source_sha256))
-
+        # Forward-only tracking of unpruned, non-elided pixel-bearing frames
+        # already emitted earlier in this pass so a frozen elision can only
+        # anchor to a prior pixel-bearing message, never a future one.
         seen_pixel_msg_ids: set[str] = set()
+        seen_pixel_shas: set[tuple[tuple[str, str], str]] = set()
         latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
         out: list[Message] = []
         any_changed = False
@@ -7535,7 +7518,7 @@ class Session:
                 if frozen is not None:
                     anchor_id = frozen[2]
                     still_live = anchor_id in seen_pixel_msg_ids or (
-                        sha is not None and (stream_key, sha) in live_pixel_shas
+                        sha is not None and (stream_key, sha) in seen_pixel_shas
                     )
                     if still_live:
                         if new_content is None:
@@ -7567,8 +7550,8 @@ class Session:
                                 notice_text,
                             )
                         continue
-                    # Anchor disappeared and no matching pixel-bearing frame on
-                    # this stream survives in the epoch: drop the stale elision
+                    # Anchor disappeared and no matching prior pixel-bearing frame
+                    # on this stream survives in the epoch: drop the stale elision
                     # and rematerialize canonical pixels.
                     active_elisions.pop(key, None)
 
@@ -7603,7 +7586,7 @@ class Session:
                 if message.id:
                     seen_pixel_msg_ids.add(message.id)
                 if sha is not None:
-                    live_pixel_shas.add((stream_key, sha))
+                    seen_pixel_shas.add((stream_key, sha))
                 latest_pixel_frame[stream_key] = (sha, message.id, block)
 
             if new_content is not None:
@@ -8957,6 +8940,16 @@ class Session:
         no inventory to reconcile and is passed through untouched rather than
         having block 1 overwritten with a section it never had.
         """
+        raw_include_absence_notes = getattr(
+            self._system_blocks_provider, "include_absence_notes", None
+        )
+        include_absence_notes = (
+            bool(raw_include_absence_notes)
+            if raw_include_absence_notes is not None
+            else bool(
+                self._include_resources_catalog or any(tool.name == "ask" for tool in self._tools)
+            )
+        )
         rendered = render_tool_inventory_block(
             self._tools,
             # The SAME host probes the frozen head block was built with, when the
@@ -8971,9 +8964,7 @@ class Session:
             host_has_browser=getattr(self._system_blocks_provider, "host_has_browser", None),
             host_has_console=getattr(self._system_blocks_provider, "host_has_console", None),
             deferred=self.deferred_tool_names(),
-            include_absence_notes=bool(
-                getattr(self._system_blocks_provider, "include_absence_notes", True)
-            ),
+            include_absence_notes=include_absence_notes,
         )
         for index, block in enumerate(blocks):
             if block.startswith(TOOL_INVENTORY_HEADING):

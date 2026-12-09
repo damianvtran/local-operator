@@ -920,6 +920,24 @@ async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrom
         out_trimmed = session._render_history(trimmed, read_only=True)
         assert any(isinstance(b, ImageContent) for b in out_trimmed[2].content)
         assert any(isinstance(b, ImageContent) for b in out_trimmed[4].content)
+
+        # Forward-only invariant (MINOR-1): even if a LATER frame (r6) carries the
+        # same SHA as r2 after r1 was dropped, r2 must rematerialize because no
+        # PRIOR unpruned frame with that SHA precedes r2.
+        later_same = canonical_tools[0].model_copy(
+            update={"id": "later-same-base", "tool_call_id": "c-later-same"}
+        )
+        sliced_with_future_dup: list[AgentMessage] = [
+            Message.user("sliced"),
+            Message.assistant("a2"),
+            canonical_tools[1],  # r2 (sha=base, anchor=r1 now missing)
+            Message.assistant("a3"),
+            canonical_tools[2],  # r3 (sha=top_change)
+            Message.assistant("a4"),
+            later_same,  # future frame with sha=base
+        ]
+        out_sliced = session._render_history(sliced_with_future_dup, read_only=True)
+        assert any(isinstance(b, ImageContent) for b in out_sliced[2].content)
     finally:
         await session.dispose()
 
