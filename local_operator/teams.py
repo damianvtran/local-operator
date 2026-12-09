@@ -2451,23 +2451,6 @@ class TeamRegistry:
             self._hydrate_briefs_for_save(team)
         payload = team.model_dump(mode="json", exclude={"instructions", "project"})
         metadata = yaml.safe_dump(payload, default_flow_style=False, sort_keys=False)
-        outbox = restore_outbox
-        if follow_before is not None:
-            from local_operator.network.team_follow_publisher import stage_owner_save
-
-            previous_metadata = yaml.safe_dump(
-                follow_before.model_dump(mode="json", exclude={"instructions", "project"}),
-                default_flow_style=False,
-                sort_keys=False,
-            )
-            outbox = stage_owner_save(
-                self.config_dir,
-                team_dir,
-                follow_before,
-                team,
-                previous_metadata,
-                self._follow_owner_lookup,
-            )
         try:
             self.teams_dir.mkdir(parents=True, exist_ok=True)
             # R5-2: BOTH the create and the update path publish the row as one
@@ -2481,6 +2464,26 @@ class TeamRegistry:
             staging = Path(tempfile.mkdtemp(prefix=f".{team_id}.", dir=self.teams_dir))
             try:
                 _write_row_files(staging, metadata, team)
+                outbox = restore_outbox
+                if follow_before is not None:
+                    from local_operator.network.team_follow_publisher import (
+                        stage_owner_save,
+                    )
+
+                    previous_metadata = yaml.safe_dump(
+                        follow_before.model_dump(mode="json", exclude={"instructions", "project"}),
+                        default_flow_style=False,
+                        sort_keys=False,
+                    )
+                    outbox = stage_owner_save(
+                        self.config_dir,
+                        team_dir,
+                        follow_before,
+                        team,
+                        previous_metadata,
+                        self._follow_owner_lookup,
+                        staging=staging,
+                    )
                 if outbox is not None:
                     # The existing recoverable swap selects the entire row,
                     # not independently committed definition and proof files.
@@ -2507,6 +2510,13 @@ class TeamRegistry:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
         except Exception as exc:
+            if follow_before is not None:
+                from local_operator.network.team_follow_publisher import (
+                    TeamFollowRefused,
+                )
+
+                if isinstance(exc, TeamFollowRefused):
+                    raise  # The ordinary editor can report a typed refusal, not a server error.
             raise Exception(f"Failed to save team metadata: {exc}") from exc
         _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
         self._teams[team_id] = team

@@ -1,5 +1,7 @@
 """Disposable proofs for the real ordinary editor save and its untouched legacy wire."""
 
+import json
+import os
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -126,6 +128,20 @@ async def test_flag_off_preserves_full_http_and_mesh_bytes(api, monkeypatch):
     assert not list(root.rglob("*follow*"))
 
 
+@pytest.mark.asyncio
+async def test_flag_off_preserves_legacy_brief_encoding(api):
+    client, root = api
+    initialise(root)
+    briefs = {"instructions": "\ufeffLegacy instructions.\n", "project": "\ufeffLegacy project.\n"}
+    response = await client.patch(PATH, json=request(**briefs))
+    assert response.status_code == 200, response.text
+    for field, text in briefs.items():
+        assert response.json()["result"][field] == text
+        written = text.replace("\n", os.linesep).encode("utf-8")
+        assert (root / "teams" / TEAM_ID / f"{field}.md").read_bytes() == written
+    assert not list(root.rglob("*follow*"))
+
+
 @pytest.fixture
 def managed(tmp_path, monkeypatch):
     team = initialise(tmp_path)
@@ -227,6 +243,77 @@ async def test_ordinary_http_save_publishes_exact_successors(api, managed, monke
     before = path.read_bytes()
     noop = await client.patch(PATH, json=request(project="Second project.\n"))
     assert noop.status_code == 200 and path.read_bytes() == before, noop.text
+
+
+@pytest.mark.parametrize("brief", ["instructions", "project"])
+@pytest.mark.parametrize(
+    "unsupported", ["\ufeffBOM-prefixed\n", "Two\r\nlines\r\n"], ids=["bom", "crlf"]
+)
+@pytest.mark.asyncio
+async def test_managed_briefs_must_round_trip_through_the_real_reader(
+    api, managed, monkeypatch, brief, unsupported
+):
+    client, root = api
+    _, proof, path = managed
+    install_lookup(monkeypatch, lambda _: proof)
+    first = await client.patch(PATH, json=request(description="First"))
+    assert first.status_code == 200, first.text
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
+    current = await client.get(PATH)
+    assert current.status_code == 200, current.text
+    tag = current.json()["result"]["definition_revision"]
+
+    refused = await client.patch(
+        PATH, json=request(expected_definition_revision=tag, **{brief: unsupported})
+    )
+    assert refused.status_code == 409, refused.text
+    assert "does not round-trip" in refused.text
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
+    fresh = await client.get(PATH)
+    assert fresh.status_code == 200 and fresh.json() == current.json(), fresh.text
+
+    # Refuse the lossy boundary, not U+FEFF generally: an interior character
+    # survives both decoders and must be part of the next authenticated image.
+    text = "Exact \ufeff authored brief.\n"
+    successor = await client.patch(
+        PATH, json=request(expected_definition_revision=tag, **{brief: text})
+    )
+    assert successor.status_code == 200, successor.text
+    assert (path.parent / f"{brief}.md").read_bytes() == text.replace("\n", os.linesep).encode()
+    entries = PublicationOutbox.model_validate_json(path.read_bytes()).publications
+    assert len(entries) == 2 and entries[-1].after.team == successor.json()["result"]
+    assert entries[-1].publication.predecessor_id == entries[0].publication.publication_id()
+    fresh = await client.get(PATH)
+    assert fresh.status_code == 200, fresh.text
+    installed = fresh.json()["result"]
+    assert installed.pop("definition_revision") != tag
+    assert installed.pop("scope") == "global"
+    assert (
+        installed
+        == entries[-1].after.team
+        == definition_transaction.team_image(TeamRegistry(root), TEAM_ID)
+    )
+
+
+@pytest.mark.parametrize("lifecycle", ["provisioning", "draining"])
+@pytest.mark.asyncio
+async def test_nonactive_lifecycle_cannot_append_a_publication(
+    api, managed, monkeypatch, lifecycle
+):
+    client, root = api
+    _, proof, path = managed
+    install_lookup(monkeypatch, lambda _: proof)
+    with store.mutate(proof.scope.network_id, root) as network:
+        network.members[0].lifecycle = lifecycle
+        store.save(network, root)
+    (member,) = store.load(proof.scope.network_id, root).members
+    assert member.lifecycle == lifecycle and member.active
+
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
+    response = await client.patch(PATH, json=request(description="Must not sign"))
+    assert response.status_code == 409, response.text
+    assert "no active local membership" in response.text
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
 
 
 @pytest.mark.asyncio
@@ -378,6 +465,146 @@ def test_definition_exception_rollback_restores_original_outbox(managed, tmp_pat
         )
     assert failed
     assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "fault", ["before_complete", "after_complete", "completion_fsync", "rollback_outbox"]
+)
+@pytest.mark.asyncio
+async def test_managed_completion_fault_settles_or_fences_the_exact_pair(
+    api, managed, monkeypatch, fault
+):
+    client, root = api
+    _, proof, path = managed
+    install_lookup(monkeypatch, lambda _: proof)
+    intent = root / "profile-transactions" / f".follow-{TEAM_ID}.intent"
+
+    def files():
+        return {p.name: p.read_bytes() for p in path.parent.iterdir()}
+
+    for description in ("First", "Second"):
+        saved = await client.patch(PATH, json=request(description=description))
+        assert saved.status_code == 200, saved.text
+    previous = json.loads(intent.read_text(encoding="utf-8"))
+    assert previous["state"] == "complete"
+    before = files()
+    first_two = PublicationOutbox.model_validate_json(before[OUTBOX_FILE]).publications
+    assert [p.publication.sequence for p in first_two] == [1, 2]
+    previous_view = (await client.get(PATH)).json()
+
+    write = definition_transaction._durable_json
+    sync_journal = definition_transaction._sync_directory
+    save = TeamRegistry._save_team_locked
+    prepared, published = {}, {}
+
+    def fail_at_completion(target, record):
+        if target != intent or record["state"] != "complete" or prepared:
+            return write(target, record)
+        prepared.update(json.loads(intent.read_text(encoding="utf-8")))
+        published.update(files())
+        if fault in {"after_complete", "completion_fsync"}:
+            write(target, record)
+        raise OSError("disposable completion fault")
+
+    def fail_journal_sync(directory):
+        if prepared and directory == intent.parent:
+            raise OSError("disposable directory fsync fault")
+        sync_journal(directory)
+
+    def restore_row_but_not_outbox(registry, *args, **kwargs):
+        saved = save(registry, *args, **kwargs)
+        if kwargs.get("restore_outbox") is not None:
+            path.write_bytes(published[OUTBOX_FILE])
+        return saved
+
+    monkeypatch.setattr(definition_transaction, "_durable_json", fail_at_completion)
+    if fault == "rollback_outbox":
+        monkeypatch.setattr(TeamRegistry, "_save_team_locked", restore_row_but_not_outbox)
+    elif fault == "completion_fsync":
+        monkeypatch.setattr(definition_transaction, "_sync_directory", fail_journal_sync)
+    result = await client.patch(PATH, json=request(description="Attempted", project="Third\n"))
+    assert prepared["state"] == "prepared"
+    assert prepared["before"] == previous["after"]
+    assert prepared["before_image"]["files"] == {
+        name: sha256(content).hexdigest() for name, content in before.items()
+    }
+    third = PublicationOutbox.model_validate_json(published[OUTBOX_FILE]).publications[-1]
+    assert third.publication.sequence == 3 and third.after.team["description"] == "Attempted"
+    journal = intent.read_bytes()
+    state = json.loads(journal)
+
+    if fault == "after_complete":
+        # An error after durable completion must acknowledge exactly the pair
+        # already committed, not roll back or duplicate its successor.
+        assert result.status_code == 200, result.text
+        assert result.json()["result"] == third.after.team
+        assert state["state"] == "complete" and files() == published
+    elif fault == "completion_fsync":
+        # Rename made the terminal marker visible, but an ongoing sync error
+        # means visibility alone must not acknowledge it or allow extension.
+        assert result.status_code == 500, result.text
+        assert state["state"] == "complete" and files() == published
+        refused = await client.patch(PATH, json=request(description="Must not extend"))
+        assert refused.status_code == 409, refused.text
+        assert "publication outcome is unconfirmed" in refused.text
+        assert intent.read_bytes() == journal and files() == published
+        monkeypatch.setattr(definition_transaction, "_sync_directory", sync_journal)
+    elif fault == "before_complete":
+        assert result.status_code == 500, result.text
+        assert state == {**prepared, "state": "rolled_back"}
+        assert files() == before
+        assert (await client.get(PATH)).json() == previous_view
+    else:
+        # Metadata/brief readback alone looks rolled back but the outbox is
+        # still the new one. Even a fresh request cannot start another edit.
+        assert result.status_code == 500, result.text
+        assert state == prepared
+        assert files() == {**before, OUTBOX_FILE: published[OUTBOX_FILE]}
+        assert (await client.get(PATH)).json() == previous_view
+        refused = await client.patch(PATH, json=request(description="Must not extend"))
+        assert refused.status_code == 409, refused.text
+        assert "publication outcome is unconfirmed" in refused.text
+        assert intent.read_bytes() == journal
+        assert files() == {**before, OUTBOX_FILE: published[OUTBOX_FILE]}
+        return
+
+    fresh = await client.get(PATH)
+    assert fresh.status_code == 200, fresh.text
+    following = await client.patch(
+        PATH,
+        json=request(
+            description="Following",
+            expected_definition_revision=fresh.json()["result"]["definition_revision"],
+        ),
+    )
+    assert following.status_code == 200, following.text
+    entries = PublicationOutbox.model_validate_json(path.read_bytes()).publications
+    prior = first_two[-1] if fault == "before_complete" else third
+    assert len(entries) == prior.publication.sequence + 1
+    assert entries[-1].publication.predecessor_id == prior.publication.publication_id()
+    assert entries[-1].after.team == following.json()["result"]
+    assert json.loads(intent.read_bytes())["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_flag_off_keeps_legacy_completion_error_behavior(api, monkeypatch):
+    client, root = api
+    initialise(root)
+    write = definition_transaction._durable_json
+
+    def fail_at_completion(path, record):
+        if record["state"] == "complete":
+            raise OSError("disposable legacy completion fault")
+        return write(path, record)
+
+    monkeypatch.setattr(definition_transaction, "_durable_json", fail_at_completion)
+    failed = await client.patch(PATH, json=request(description="Legacy written row"))
+    assert failed.status_code == 500, failed.text
+    fresh = await client.get(PATH)
+    assert (
+        fresh.status_code == 200 and fresh.json()["result"]["description"] == "Legacy written row"
+    )
+    assert not list(root.rglob("*follow*"))
 
 
 @pytest.mark.asyncio

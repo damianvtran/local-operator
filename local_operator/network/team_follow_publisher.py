@@ -14,6 +14,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -244,6 +245,20 @@ def snapshot_outbox(directory: Path) -> StagedOutbox | None:
         return None
 
 
+def publication_file_digests(directory: Path) -> dict[str, str | None]:
+    """Commit the exact installed row and proof without journaling another outbox copy."""
+    files: dict[str, str | None] = {}
+    for name in ("team.yml", "instructions.md", "project.md", OUTBOX_FILE):
+        path = directory / name
+        if path.is_symlink():
+            raise TeamFollowRefused("team follow does not use symlinked row files")
+        try:
+            files[name] = sha256(path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            files[name] = None
+    return files
+
+
 def _require_active_head(root: Path, scope: FollowScope) -> None:
     from local_operator.network import store
 
@@ -256,6 +271,8 @@ def _require_active_head(root: Path, scope: FollowScope) -> None:
         or record.stale
         or record.is_burned(scope.head_device_id)
         or len(matching) != 1
+        # `active` checks removal/expiry, not provisioning or draining.
+        or matching[0].lifecycle != "active"
         or not matching[0].active
         or matching[0].public_key != scope.head_public_key
     ):
@@ -269,6 +286,8 @@ def stage_owner_save(
     candidate: Team,
     previous_metadata: str,
     lookup: OwnerLookup | None,
+    *,
+    staging: Path,
 ) -> StagedOutbox | None:
     """Under the ordinary edit's definition/team writer locks; no disk writes here."""
     outbox_path = directory / OUTBOX_FILE
@@ -281,6 +300,7 @@ def stage_owner_save(
 
     from local_operator.network.identity import device_id_for, load
     from local_operator.network.wire import b64u
+    from local_operator.teams import _read_row_snapshot
 
     scope, baseline = evidence.scope, evidence.baseline
     if (
@@ -320,8 +340,15 @@ def stage_owner_save(
         or before.digest() != previous.digest()
     ):
         raise TeamFollowRefused("team follow predecessor does not match the saved row")
+    # Authenticate the image a fresh registry will read, not just what the
+    # writer encoded. In particular, the decoder strips a leading BOM and the
+    # path reader normalizes CR/CRLF, so neither spelling round-trips portably.
+    hydrated = _read_row_snapshot(staging, candidate.id)
+    hydrated_image = hydrated.model_dump(mode="json") if hydrated is not None else None
+    if hydrated_image is None or hydrated_image != candidate.model_dump(mode="json"):
+        raise TeamFollowRefused("staged team row does not round-trip through the registry reader")
     after = FollowImage(
-        team=candidate.model_dump(mode="json"),
+        team=hydrated_image,
         dependencies={
             role: revision
             for role, revision in before.dependencies.items()
