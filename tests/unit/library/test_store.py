@@ -638,8 +638,9 @@ def test_a_decode_failure_never_records_a_stale_target(tmp_path, monkeypatch) ->
     def key_then_rewrite(path, width):
         key = real_key(path, width)
         # A peer already published the old content's thumbnail ...
-        thumbs.mkdir(parents=True, exist_ok=True)
-        (thumbs / f"{key}.webp").write_bytes(b"old-content-webp")
+        sharded = thumbs / key[:2]
+        sharded.mkdir(parents=True, exist_ok=True)
+        (sharded / f"{key}.webp").write_bytes(b"old-content-webp")
         # ... and the source changes before this writer decodes it.
         Path(path).write_bytes(b"not an image any more")
         return key
@@ -647,7 +648,7 @@ def test_a_decode_failure_never_records_a_stale_target(tmp_path, monkeypatch) ->
     monkeypatch.setattr(store_module, "_thumb_key", key_then_rewrite)
     assert store.ensure_thumbnail(asset_id, width=480, quality=82) is None
     assert store.thumb_is_live(asset_id, 480) is None
-    assert not list(thumbs.glob("*.tmp"))
+    assert not list(thumbs.rglob("*.tmp"))
 
 
 def test_a_path_token_is_searchable(tmp_path, monkeypatch) -> None:
@@ -1716,3 +1717,258 @@ def test_store_connections_keep_temp_structures_in_memory(tmp_path, monkeypatch)
     metadata = MetadataStore(root)
     with metadata._connect() as connection:
         assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
+
+
+def test_v3_to_v4_in_place_migration_preserves_index_and_backfills_columns(
+    tmp_path, monkeypatch
+) -> None:
+    """Upgrading a v3 index to v4 runs in place without discarding rows or backfill_done."""
+    root = config_root(monkeypatch, tmp_path)
+    meta = MetadataStore(root)
+    assert meta.ensure_schema() is True
+
+    db_path = LibraryStore(root).path
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript("""
+            CREATE TABLE idx_assets(
+                asset_id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL,
+                path TEXT, digest TEXT, derived_name TEXT NOT NULL,
+                effective_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL, kind TEXT NOT NULL, content_type TEXT,
+                origin TEXT NOT NULL, origin_group TEXT NOT NULL,
+                origins TEXT NOT NULL, highlighted INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER, width INTEGER, height INTEGER, duration_s REAL,
+                first_ts REAL NOT NULL, last_ts REAL NOT NULL,
+                is_final INTEGER NOT NULL DEFAULT 0,
+                tag_names TEXT NOT NULL DEFAULT '',
+                session_titles TEXT NOT NULL DEFAULT '',
+                remote TEXT, remote_device TEXT, remote_device_name TEXT,
+                indexed_at REAL NOT NULL);
+            CREATE TABLE idx_occurrences(
+                asset_id TEXT NOT NULL, key TEXT NOT NULL,
+                session_id TEXT NOT NULL, title TEXT NOT NULL, origin TEXT NOT NULL,
+                child_id TEXT, label TEXT, tool TEXT, intent TEXT,
+                first_ts REAL NOT NULL, last_ts REAL NOT NULL,
+                first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+                touches INTEGER NOT NULL, highlighted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(asset_id, session_id, origin));
+            CREATE TABLE idx_sessions(
+                session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                sig_size INTEGER NOT NULL, sig_mtime REAL NOT NULL,
+                sig_inode INTEGER NOT NULL, title_key TEXT NOT NULL,
+                roster_key TEXT NOT NULL, revision REAL NOT NULL,
+                complete INTEGER NOT NULL, indexed_at REAL NOT NULL,
+                last_error TEXT, origin_device TEXT NOT NULL DEFAULT '',
+                misses INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE idx_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE idx_counts(
+                scope TEXT NOT NULL, bucket TEXT NOT NULL, value TEXT NOT NULL,
+                n INTEGER NOT NULL, PRIMARY KEY(scope, bucket, value));
+            CREATE TABLE idx_thumbnails(
+                asset_id TEXT NOT NULL, width INTEGER NOT NULL,
+                path TEXT NOT NULL, key TEXT NOT NULL,
+                src TEXT NOT NULL, created_at REAL NOT NULL,
+                PRIMARY KEY(asset_id, width));
+            CREATE VIRTUAL TABLE idx_assets_fts USING fts5(
+                name, description, tags, sessions, path,
+                tokenize='unicode61 remove_diacritics 2');
+            CREATE INDEX idx_occurrences_asset ON idx_occurrences(asset_id);
+            CREATE INDEX idx_thumbnails_asset ON idx_thumbnails(asset_id);
+            """)
+        aid = "la_0011223344556677"
+        conn.execute(
+            "INSERT INTO assets(asset_id, key, name, name_source, favorite, "
+            "organized_at, created_at, updated_at) "
+            "VALUES(?, 'p:/tmp/spec.md', 'Spec', 'librarian', 1, 555.0, 1.0, 2.0)",
+            (aid,),
+        )
+        conn.execute(
+            "INSERT INTO idx_assets(asset_id, key, path, derived_name, effective_name, "
+            "category, kind, origin, origin_group, origins, first_ts, last_ts, "
+            "is_final, indexed_at) VALUES(?, 'p:/tmp/spec.md', '/tmp/spec.md', "
+            "'spec.md', 'Spec', 'document', 'markdown', 'generated', 'created', "
+            '\'["generated","edited"]\', 10.0, 30.0, 1, 30.0)',
+            (aid,),
+        )
+        for idx, sid in enumerate(("s1", "s2", "s3"), start=1):
+            conn.execute(
+                "INSERT INTO idx_occurrences(asset_id, key, session_id, title, origin, "
+                "first_ts, last_ts, first_seq, last_seq, touches) "
+                "VALUES(?, 'p:/tmp/spec.md', ?, ?, 'generated', ?, ?, 1, 1, 1)",
+                (aid, sid, f"Session {idx}", float(idx * 10), float(idx * 10)),
+            )
+        conn.execute("INSERT INTO idx_state(key, value) VALUES('schema_version', '3')")
+        conn.execute("INSERT INTO idx_state(key, value) VALUES('backfill_done', '1')")
+        conn.execute("INSERT INTO idx_state(key, value) VALUES('revision', '7')")
+        conn.execute(
+            "INSERT INTO idx_counts(scope, bucket, value, n) "
+            "VALUES('all', 'category', 'document', 1), ('final', 'category', 'document', 1)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = LibraryStore(root)
+    assert store.ensure_schema() is True
+    assert store.state()["schema_version"] == "4"
+    assert store.state()["backfill_done"] == "1"
+    assert store.state()["revision"] == "7"
+
+    with store.read() as read_conn:
+        row = read_conn.execute(
+            "SELECT origins_mask, favorite, organized_at, session_count "
+            "FROM idx_assets WHERE asset_id = ?",
+            (aid,),
+        ).fetchone()
+        assert row is not None
+        expected_mask = store_module.origins_to_mask(("generated", "edited"))
+        assert row["origins_mask"] == expected_mask
+        assert row["favorite"] == 1
+        assert row["organized_at"] == 555.0
+        assert row["session_count"] == 3
+        indexes = {
+            r[0] for r in read_conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert "idx_occurrences_asset" not in indexes
+        assert "idx_thumbnails_asset" not in indexes
+        assert "idx_assets_final_recent" in indexes
+        tables = {
+            r[0] for r in read_conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        assert "idx_previews" in tables
+
+    # Metadata triggers mirror subsequent favorite/organized_at mutations onto idx_assets.
+    meta.update_fields(aid, {"favorite": False}, actor="user", at=600.0)
+    with store.read() as read_conn:
+        fav = read_conn.execute(
+            "SELECT favorite FROM idx_assets WHERE asset_id = ?", (aid,)
+        ).fetchone()
+        assert fav is not None and fav[0] == 0
+
+
+def test_list_bundle_uses_one_connection_and_caps_listing_occurrences(
+    tmp_path, monkeypatch
+) -> None:
+    """Listing opens one connection, caps occurrences to 5, and keeps exact session_count."""
+    root = config_root(monkeypatch, tmp_path)
+    shared = tmp_path / "shared.md"
+    shared.write_text("# Shared doc\n", encoding="utf-8")
+    for idx in range(10):
+        sid = f"{idx:012x}"
+        session(root, sid, write_rows(f"w{idx}", float(idx + 1), shared))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+
+    opens = 0
+    real_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_connect(*args, **kwargs)
+
+    # Warm keeper + schema first, then measure a live listing bundle.
+    q = service.Query(scope="all", limit=20)
+    store.list_bundle(q, limit=20)
+    monkeypatch.setattr(sqlite3, "connect", counting_connect)
+    bundle = store.list_bundle(q, limit=20, occurrence_cap=5)
+    assert opens == 1
+    assert len(bundle.assets) == 1
+    listed = bundle.assets[0]
+    assert len(listed.occurrences) == 5
+    assert listed.session_count == 10
+    assert listed.first_ts == pytest.approx(1.5)
+    assert listed.last_ts == pytest.approx(10.5)
+    # Most recent 5 sessions are returned.
+    assert [occ.session_id for occ in listed.occurrences] == [f"{i:012x}" for i in range(9, 4, -1)]
+
+    # Detail bundle retains full occurrence history (up to detail cap).
+    detail = store.asset_detail_bundle(listed.id, occurrence_cap=200)
+    assert detail is not None
+    assert len(detail.asset.occurrences) == 10
+    assert detail.asset.session_count == 10
+
+
+def test_origins_mask_query_plan_librarian_counts_and_batched_primary_tags(
+    tmp_path, monkeypatch
+) -> None:
+    """Origin filters avoid json_each, librarian_counts is exact, primary_tags batches."""
+    root = config_root(monkeypatch, tmp_path)
+    a = tmp_path / "a.txt"
+    b = tmp_path / "b.txt"
+    a.write_text("alpha", encoding="utf-8")
+    b.write_text("beta", encoding="utf-8")
+    session(root, SESSION, write_rows("w1", 1.0, a) + write_rows("w2", 2.0, b))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    meta = MetadataStore(root)
+
+    with store.read() as conn:
+        ids = [r[0] for r in conn.execute("SELECT asset_id FROM idx_assets ORDER BY last_ts")]
+    assert len(ids) == 2
+
+    # Organize one of two assets and assign primary tags to both.
+    tag = meta.create_tag("project-x")
+    meta.ensure_asset(ids[0], f"p:{a}", derived_name="a.txt")
+    meta.ensure_asset(ids[1], f"p:{b}", derived_name="b.txt")
+    meta.update_fields(
+        ids[0], {"name": "Organized A", "organized_at": 10.0}, actor="librarian", at=10.0
+    )
+    meta.set_asset_tags(ids[0], [tag["id"]], primary=tag["id"], actor="user")
+    meta.set_asset_tags(ids[1], [tag["id"]], primary=tag["id"], actor="user")
+
+    counts = store.librarian_counts()
+    assert counts["total"] == 2
+    assert counts["unorganized"] == 1
+    assert counts["state"] == "ready"
+
+    primaries = meta.primary_tags(ids)
+    assert primaries == {ids[0]: tag["id"], ids[1]: tag["id"]}
+
+    # Verify origins filter uses origins_mask bitmask and never touches json_each.
+    origin_q = service.Query(scope="all", origins=frozenset({"written"}), limit=10)
+    where_parts, params = store_module._where_clause(origin_q)
+    where_sql = " AND ".join(where_parts)
+    assert "origins_mask" in where_sql
+    assert "json_each" not in where_sql
+    with store.read() as conn:
+        plan = "\n".join(
+            str(r[3])
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT i.asset_id FROM idx_assets i WHERE {where_sql}",
+                params,
+            )
+        )
+    assert "json_each" not in plan.lower()
+    assets, total = store.query_page(origin_q, limit=10)
+    assert total == 2
+    assert len(assets) == 2
+
+
+def test_sharded_thumbnails_backwards_compat_and_orphan_prune(tmp_path, monkeypatch) -> None:
+    """New thumbs write into <key[:2]>/<key>.webp, flat cache still resolves, orphans prune."""
+    root, asset_id, store = _thumb_asset(tmp_path, monkeypatch)
+    thumbs = root / "cache" / "library" / "thumbs"
+    key = store.ensure_thumbnail(asset_id, width=480, quality=82)
+    assert key is not None
+    built = store.thumb_is_live(asset_id, 480)
+    assert built is not None and built.is_file()
+    assert built.parent.parent == thumbs
+    assert len(built.parent.name) == 2
+
+    # Drop an unreferenced orphan WebP under a shard directory; prune must remove only it.
+    orphan_dir = thumbs / "ff"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan = orphan_dir / "ffdeadbeef000000.webp"
+    orphan.write_bytes(b"stale")
+    removed = store.prune_orphan_thumbnails()
+    assert removed == 1
+    assert not orphan.exists()
+    assert built.is_file()
+
+    # Backwards-compat: a legacy flat <key>.webp file still resolves via thumb_is_live.
+    flat = thumbs / built.name
+    built.rename(flat)
+    resolved = store.thumb_is_live(asset_id, 480)
+    assert resolved == flat

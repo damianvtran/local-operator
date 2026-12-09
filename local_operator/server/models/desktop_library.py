@@ -82,6 +82,9 @@ class LibraryPreview(BaseModel):
     state: Literal["ready", "unsupported"] = "unsupported"
     mime_type: str = "application/octet-stream"
     pages: int | None = None
+    snippet: str | None = None
+    meta: dict[str, Any] | None = None
+    has_thumbnail: bool = False
 
 
 class LibraryRemote(BaseModel):

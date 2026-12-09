@@ -30,6 +30,7 @@ primary-key lookup per bucket instead of a scan.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -37,28 +38,50 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
 
 from local_operator.library import classify, identity
 from local_operator.library import index as library_index
+from local_operator.library import previews as library_previews
 from local_operator.library.atomic import unique_temp
 from local_operator.library.metadata import (
+    _KEEPERS,
     AUTHORITATIVE_TABLES,
     DB_DIRNAME,
     DB_FILENAME,
+)
+from local_operator.library.metadata import SCHEMA_VERSION as _METADATA_SCHEMA_VERSION
+from local_operator.library.metadata import (
     MetadataStore,
+    _keep_open,
+    release_keepers,
     schema_sql,
 )
 
 logger = logging.getLogger(__name__)
 
-#: The derived schema. Derived tables only: bumping this discards and rebuilds
-#: them, so it is not the metadata store's version and must not be compared to
-#: it.
-SCHEMA_VERSION: Final = 3
+#: The derived schema. Derived tables only: v3 -> v4 migrates in place without
+#: discarding existing occurrences/FTS/counts; older or future versions rebuild.
+SCHEMA_VERSION: Final = 4
+
+#: Bit position per raw origin in ``idx_assets.origins_mask``. Derived directly
+#: from ``library_index.ORIGINS`` so the filter bitmask never drifts from scan.
+ORIGIN_BITS: Final[dict[str, int]] = {
+    name: 1 << index for index, name in enumerate(library_index.ORIGINS)
+}
+
+
+def origins_to_mask(origins: Iterable[str]) -> int:
+    """Encode raw origin names as a SQLite integer bitmask."""
+    mask = 0
+    for origin in origins:
+        mask |= ORIGIN_BITS.get(origin, 0)
+    return mask
+
 
 #: Re-exported for the indexer and for ``library doctor``-style callers.
 DB_PATH_PARTS: Final = (DB_DIRNAME, DB_FILENAME)
@@ -288,11 +311,14 @@ def _fts_values(row: str) -> str:
     ).format(row=row)
 
 
-def _schema_sql() -> str:
-    # ``is_final`` is stored, not computed: the sidebar's final scope and the
-    # scope filter both read it, and a generated expression in a WHERE clause
-    # cannot use an index.
-    statements = [
+def _schema_statements() -> list[str]:
+    """Every DDL statement of the derived v4 schema, one statement per entry.
+
+    Split into individual statements so :meth:`LibraryStore._migrate_v3_to_v4`
+    can run them via ``connection.execute`` inside one ``BEGIN IMMEDIATE``
+    transaction (``executescript`` implicitly commits before running).
+    """
+    return [
         """
 CREATE TABLE IF NOT EXISTS idx_assets(
     asset_id TEXT PRIMARY KEY,
@@ -308,7 +334,11 @@ CREATE TABLE IF NOT EXISTS idx_assets(
     origin TEXT NOT NULL DEFAULT 'mentioned',
     origin_group TEXT NOT NULL DEFAULT 'mentioned',
     origins TEXT NOT NULL DEFAULT '[]',
+    origins_mask INTEGER NOT NULL DEFAULT 0,
     highlighted INTEGER NOT NULL DEFAULT 0,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    organized_at REAL,
+    session_count INTEGER NOT NULL DEFAULT 0,
     size_bytes INTEGER,
     width INTEGER,
     height INTEGER,
@@ -324,20 +354,35 @@ CREATE TABLE IF NOT EXISTS idx_assets(
     remote_device TEXT NOT NULL DEFAULT '',
     remote_device_name TEXT NOT NULL DEFAULT '',
     indexed_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_assets_recent ON idx_assets(last_ts DESC, asset_id);
-CREATE INDEX IF NOT EXISTS idx_assets_name ON idx_assets(effective_name COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS idx_assets_size ON idx_assets(size_bytes);
-CREATE INDEX IF NOT EXISTS idx_assets_kind ON idx_assets(kind);
-CREATE INDEX IF NOT EXISTS idx_assets_category ON idx_assets(category);
-CREATE INDEX IF NOT EXISTS idx_assets_origin_group ON idx_assets(origin_group);
-CREATE INDEX IF NOT EXISTS idx_assets_final ON idx_assets(is_final);
-CREATE INDEX IF NOT EXISTS idx_assets_remote ON idx_assets(remote);
+)
 """,
-        # The record fragments are carried per occurrence so an asset's
-        # aggregate is a pure function of its occurrences: a session's removal
-        # (or a rebuild from a pre-populated checkpoint) then recomputes exactly
-        # what ``index._build_assets`` would have, without rescanning a journal.
+        "CREATE INDEX IF NOT EXISTS idx_assets_recent ON idx_assets(last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_final_recent "
+        "ON idx_assets(is_final, last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_category_recent "
+        "ON idx_assets(category, last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_final_category_recent "
+        "ON idx_assets(is_final, category, last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_name "
+        "ON idx_assets(effective_name COLLATE NOCASE, asset_id)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_kind_name "
+        "ON idx_assets(kind, effective_name COLLATE NOCASE, asset_id)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_created ON idx_assets(first_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_size_sort "
+        "ON idx_assets(COALESCE(size_bytes, 0) DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_origin_group "
+        "ON idx_assets(origin_group, last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_origins_recent "
+        "ON idx_assets(origins_mask, last_ts DESC, asset_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_remote ON idx_assets(remote)",
+        "CREATE INDEX IF NOT EXISTS idx_assets_favorite_recent "
+        "ON idx_assets(last_ts DESC, asset_id DESC) WHERE favorite = 1",
+        "CREATE INDEX IF NOT EXISTS idx_assets_organized_sort "
+        "ON idx_assets(organized_at DESC, asset_id DESC) "
+        "WHERE organized_at IS NOT NULL AND organized_at != 0",
+        "CREATE INDEX IF NOT EXISTS idx_assets_final_organized "
+        "ON idx_assets(asset_id) "
+        "WHERE is_final = 1 AND organized_at IS NOT NULL AND organized_at != 0",
         """
 CREATE TABLE IF NOT EXISTS idx_occurrences(
     asset_id TEXT NOT NULL,
@@ -376,13 +421,11 @@ CREATE TABLE IF NOT EXISTS idx_occurrences(
     origin_device_name TEXT NOT NULL DEFAULT '',
     remote_file_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(asset_id, session_id, child_id)
-);
-CREATE INDEX IF NOT EXISTS idx_occurrences_asset ON idx_occurrences(asset_id);
-CREATE INDEX IF NOT EXISTS idx_occurrences_session ON idx_occurrences(session_id);
+)
 """,
-        # The resumable checkpoint. ``sig_*`` is the journal identity
-        # (size/mtime_ns/inode): a session whose signature is unchanged is not
-        # rescanned, which is what makes a restart cheap.
+        "CREATE INDEX IF NOT EXISTS idx_occurrences_session ON idx_occurrences(session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_occurrences_asset_recent "
+        "ON idx_occurrences(asset_id, last_ts DESC, session_id, child_id)",
         """
 CREATE TABLE IF NOT EXISTS idx_sessions(
     session_id TEXT PRIMARY KEY,
@@ -404,15 +447,13 @@ CREATE TABLE IF NOT EXISTS idx_sessions(
     -- files revision and ``misses`` its consecutive absences from the catalogue.
     origin_device TEXT NOT NULL DEFAULT '',
     misses INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS idx_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS idx_counts(
-    scope TEXT NOT NULL, bucket TEXT NOT NULL, value TEXT NOT NULL, n INTEGER NOT NULL,
-    PRIMARY KEY(scope, bucket, value));
--- One row PER WIDTH. A single slot on idx_assets could only ever serve the
--- width the worker happened to generate last, so a `w=240` caller was handed
--- the full-size original on every render. ``path`` is the cached WebP and
--- ``src`` the source's stat identity (a moved source invalidates its row).
+)
+""",
+        "CREATE TABLE IF NOT EXISTS idx_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS idx_counts("
+        "scope TEXT NOT NULL, bucket TEXT NOT NULL, value TEXT NOT NULL, n INTEGER NOT NULL, "
+        "PRIMARY KEY(scope, bucket, value))",
+        """
 CREATE TABLE IF NOT EXISTS idx_thumbnails(
     asset_id TEXT NOT NULL,
     width INTEGER NOT NULL,
@@ -420,21 +461,30 @@ CREATE TABLE IF NOT EXISTS idx_thumbnails(
     key TEXT NOT NULL,
     src TEXT NOT NULL,
     created_at REAL NOT NULL,
-    PRIMARY KEY(asset_id, width));
-CREATE INDEX IF NOT EXISTS idx_thumbnails_asset ON idx_thumbnails(asset_id);
+    PRIMARY KEY(asset_id, width)
+)
 """,
         """
-CREATE VIRTUAL TABLE IF NOT EXISTS idx_assets_fts USING fts5(
-    name, description, tags, sessions, path,
-    tokenize = 'unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS idx_previews(
+    asset_id TEXT PRIMARY KEY,
+    src TEXT NOT NULL,
+    snippet TEXT,
+    meta_json TEXT,
+    pages INTEGER,
+    has_thumb INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+)
 """,
+        "CREATE VIRTUAL TABLE IF NOT EXISTS idx_assets_fts USING fts5("
+        "name, description, tags, sessions, path, "
+        "tokenize = 'unicode61 remove_diacritics 2')",
         # -- counts, maintained by the database rather than by a caller --------
         "CREATE TRIGGER IF NOT EXISTS idx_assets_counts_ins AFTER INSERT ON idx_assets BEGIN "
         + " ".join(_count_statements(verb="insert", row="NEW", sign=1))
-        + " END;",
+        + " END",
         "CREATE TRIGGER IF NOT EXISTS idx_assets_counts_del AFTER DELETE ON idx_assets BEGIN "
         + " ".join(_count_statements(verb="delete", row="OLD", sign=1))
-        + " END;",
+        + " END",
         "CREATE TRIGGER IF NOT EXISTS idx_assets_counts_upd AFTER UPDATE ON idx_assets "
         "WHEN OLD.category IS NOT NEW.category OR OLD.kind IS NOT NEW.kind "
         "OR OLD.origin_group IS NOT NEW.origin_group OR OLD.is_final IS NOT NEW.is_final "
@@ -443,13 +493,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS idx_assets_fts USING fts5(
             _count_statements(verb="delete", row="OLD", sign=1)
             + _count_statements(verb="insert", row="NEW", sign=1)
         )
-        + " END;",
+        + " END",
         # -- full text ---------------------------------------------------------
         "CREATE TRIGGER IF NOT EXISTS idx_assets_fts_ins AFTER INSERT ON idx_assets BEGIN "
         "INSERT INTO idx_assets_fts(rowid, name, description, tags, sessions, path) "
-        "VALUES (NEW.rowid, {values}); END;".format(values=_fts_values("NEW")),
+        "VALUES (NEW.rowid, {values}); END".format(values=_fts_values("NEW")),
         "CREATE TRIGGER IF NOT EXISTS idx_assets_fts_del AFTER DELETE ON idx_assets BEGIN "
-        "DELETE FROM idx_assets_fts WHERE rowid = OLD.rowid; END;",
+        "DELETE FROM idx_assets_fts WHERE rowid = OLD.rowid; END",
         "CREATE TRIGGER IF NOT EXISTS idx_assets_fts_upd AFTER UPDATE ON idx_assets "
         "WHEN OLD.effective_name IS NOT NEW.effective_name "
         "OR OLD.derived_name IS NOT NEW.derived_name "
@@ -460,45 +510,66 @@ CREATE VIRTUAL TABLE IF NOT EXISTS idx_assets_fts USING fts5(
         "BEGIN "
         "DELETE FROM idx_assets_fts WHERE rowid = OLD.rowid; "
         "INSERT INTO idx_assets_fts(rowid, name, description, tags, sessions, path) "
-        "VALUES (NEW.rowid, {values}); END;".format(values=_fts_values("NEW")),
+        "VALUES (NEW.rowid, {values}); END".format(values=_fts_values("NEW")),
+        "CREATE TRIGGER IF NOT EXISTS idx_assets_previews_del AFTER DELETE ON idx_assets BEGIN "
+        "DELETE FROM idx_previews WHERE asset_id = OLD.asset_id; END",
         # -- authoritative metadata flows INTO the index -----------------------
         #
-        # These are the reason a rename, a description edit and a tag change are
-        # searchable immediately without the service having to know the index
-        # exists. Each is a no-op when the asset has no idx row yet (SQLite
-        # UPDATE simply matches nothing).
-        "CREATE TRIGGER IF NOT EXISTS meta_assets_idx_ins AFTER INSERT ON assets BEGIN "
-        + _METADATA_REFRESH_TRIGGER_BODY
-        + " END;",
+        # Mirror effective_name, description, favorite, and organized_at onto
+        # idx_assets so query_page() never needs LEFT JOIN assets. WHEN guards
+        # on INSERT/DELETE prevent bare stub inserts or pure-stub compaction
+        # from touching idx_assets pages unnecessarily.
+        "CREATE TRIGGER IF NOT EXISTS meta_assets_idx_ins AFTER INSERT ON assets "
+        "WHEN (NEW.name IS NOT NULL AND NEW.name != '' "
+        "      AND NEW.name_source IN ('user', 'librarian', 'agent')) "
+        "  OR (NEW.description IS NOT NULL AND NEW.description != '' "
+        "      AND NEW.description_source IN ('user', 'librarian', 'agent')) "
+        "  OR NEW.favorite != 0 "
+        "  OR (NEW.organized_at IS NOT NULL AND NEW.organized_at != 0) "
+        "BEGIN " + _METADATA_REFRESH_TRIGGER_BODY + " END",
         "CREATE TRIGGER IF NOT EXISTS meta_assets_idx_upd "
-        "AFTER UPDATE OF name, description, name_source, description_source ON assets BEGIN "
-        + _METADATA_REFRESH_TRIGGER_BODY
-        + " END;",
+        "AFTER UPDATE OF name, description, name_source, description_source, "
+        "favorite, organized_at ON assets BEGIN " + _METADATA_REFRESH_TRIGGER_BODY + " END",
+        "CREATE TRIGGER IF NOT EXISTS meta_assets_idx_del AFTER DELETE ON assets "
+        "WHEN OLD.name_source IN ('user', 'librarian', 'agent') "
+        "  OR OLD.description_source IN ('user', 'librarian', 'agent') "
+        "  OR OLD.favorite != 0 "
+        "  OR (OLD.organized_at IS NOT NULL AND OLD.organized_at != 0) "
+        "BEGIN "
+        "UPDATE idx_assets SET "
+        "  effective_name = idx_assets.derived_name, "
+        "  description = '', "
+        "  favorite = 0, "
+        "  organized_at = NULL "
+        "WHERE asset_id = OLD.asset_id; "
+        "END",
         # A tag link, an unlink, and a tag rename each rewrite the joined names
         # for exactly the assets affected. ``merge_tags`` re-inserts and deletes
         # rows rather than updating ``tag_id``, so insert/delete covers it.
         "CREATE TRIGGER IF NOT EXISTS meta_asset_tags_ins AFTER INSERT ON asset_tags BEGIN "
         + _TAG_REFRESH_SQL.format(session="NEW")
-        + " END;",
+        + " END",
         "CREATE TRIGGER IF NOT EXISTS meta_asset_tags_del AFTER DELETE ON asset_tags BEGIN "
         + _TAG_REFRESH_SQL.format(session="OLD")
-        + " END;",
+        + " END",
         "CREATE TRIGGER IF NOT EXISTS meta_asset_tags_upd AFTER UPDATE ON asset_tags BEGIN "
         + _TAG_REFRESH_SQL.format(session="NEW")
         + _TAG_REFRESH_SQL.format(session="OLD")
-        + " END;",
+        + " END",
         "CREATE TRIGGER IF NOT EXISTS meta_tags_rename AFTER UPDATE OF name ON tags BEGIN "
         "UPDATE idx_assets SET tag_names = ("
         "  SELECT COALESCE(GROUP_CONCAT(t.name, ' '), '') FROM asset_tags at "
         "  JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = idx_assets.asset_id) "
-        "WHERE asset_id IN (SELECT asset_id FROM asset_tags WHERE tag_id = NEW.id); END;",
+        "WHERE asset_id IN (SELECT asset_id FROM asset_tags WHERE tag_id = NEW.id); END",
     ]
-    return "".join(statement.strip() + "\n" for statement in statements)
 
 
-#: Effective name/description precedence, in SQL. Mirrors
-#: ``service._effective`` exactly: a stored value counts only when its source is
-#: one of the three deliberate writers, and an empty string is not a choice.
+def _schema_sql() -> str:
+    return "".join(statement.strip() + ";\n" for statement in _schema_statements())
+
+
+#: Effective name/description/favorite/organized_at precedence, in SQL. Mirrors
+#: ``service._effective`` and authoritative flags onto ``idx_assets``.
 _METADATA_REFRESH_TRIGGER_BODY: Final = """
 UPDATE idx_assets SET
   effective_name = CASE
@@ -508,7 +579,11 @@ UPDATE idx_assets SET
   description = CASE
     WHEN NEW.description IS NOT NULL AND NEW.description != ''
      AND NEW.description_source IN ('user', 'librarian', 'agent') THEN NEW.description
-    ELSE '' END
+    ELSE '' END,
+  favorite = CASE WHEN NEW.favorite != 0 THEN 1 ELSE 0 END,
+  organized_at = CASE
+    WHEN NEW.organized_at IS NOT NULL AND NEW.organized_at != 0 THEN NEW.organized_at
+    ELSE NULL END
 WHERE asset_id = NEW.asset_id;
 """
 
@@ -523,6 +598,7 @@ _TAG_REFRESH_SQL: Final = (
 #: drop never trips a trigger on a table that still exists.
 _DERIVED_TABLES: Final = (
     "idx_assets_fts",
+    "idx_previews",
     "idx_thumbnails",
     "idx_counts",
     "idx_occurrences",
@@ -542,12 +618,27 @@ _DERIVED_TRIGGERS: Final = (
     "idx_assets_fts_ins",
     "idx_assets_fts_del",
     "idx_assets_fts_upd",
+    "idx_assets_previews_del",
     "meta_assets_idx_ins",
     "meta_assets_idx_upd",
+    "meta_assets_idx_del",
     "meta_asset_tags_ins",
     "meta_asset_tags_del",
     "meta_asset_tags_upd",
     "meta_tags_rename",
+)
+
+#: Legacy v3 indexes dropped during in-place v3 -> v4 migration.
+_OBSOLETE_V3_INDEXES: Final = (
+    "idx_assets_recent",
+    "idx_assets_name",
+    "idx_assets_size",
+    "idx_assets_kind",
+    "idx_assets_category",
+    "idx_assets_origin_group",
+    "idx_assets_final",
+    "idx_occurrences_asset",
+    "idx_thumbnails_asset",
 )
 
 
@@ -585,88 +676,6 @@ def fts_expression(q: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-#: One idle connection per library database file, held for the process life.
-#:
-#: WHY: every store call opens and closes its own connection (connections are
-#: not shared across the server's threads). When the LAST connection to a WAL
-#: database closes, SQLite checkpoints, deletes the ``-wal`` and the next open
-#: rebuilds the ``-shm`` wal-index from scratch. Measured 2026-11-10 on a clone
-#: of the operator's 178 MB index: 1,000 open/read/close cycles wrote 31.25 MiB
-#: (~32 KiB each) with nothing else holding the file, and 0.00 MiB with one idle
-#: connection held. The indexer opened ~85 connections/s under the operator's
-#: load, i.e. ~40 MiB per 15 s of pure connection churn in ``lop serve``.
-#:
-#: Constraints: the keeper never runs a transaction (a held read snapshot would
-#: pin the WAL and stop checkpoints), so it changes no locking or visibility;
-#: it is keyed by inode so a recovery swap (``_swap_in_database``) or an
-#: out-of-band replace gets a fresh keeper on the new file instead of pinning
-#: the unlinked one; it is skipped on Windows, where an open handle would block
-#: that swap's ``os.replace``; and at most ``_KEEPER_LIMIT`` files are held so a
-#: test run creating thousands of temporary indexes cannot exhaust descriptors.
-_KEEPERS: dict[str, tuple[int, sqlite3.Connection]] = {}
-_KEEPERS_LOCK: Final = threading.Lock()
-_KEEPER_LIMIT: Final = 4
-
-
-def _close_quietly(connection: sqlite3.Connection) -> None:
-    try:
-        connection.close()
-    except sqlite3.Error:
-        pass
-
-
-def _keep_open(path: Path) -> None:
-    """Make sure one idle connection holds ``path`` open (see ``_KEEPERS``)."""
-    if os.name == "nt":
-        return
-    key = str(path)
-    try:
-        inode = path.stat().st_ino
-    except OSError:
-        return
-    with _KEEPERS_LOCK:
-        held = _KEEPERS.get(key)
-        if held is not None and held[0] == inode:
-            return
-        if held is not None:
-            _close_quietly(_KEEPERS.pop(key)[1])
-        while len(_KEEPERS) >= _KEEPER_LIMIT:
-            _close_quietly(_KEEPERS.pop(next(iter(_KEEPERS)))[1])
-        try:
-            keeper = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-            # One completed statement attaches it to the wal-index; in the
-            # sqlite3 module's default mode a SELECT opens no transaction, so
-            # nothing stays pinned once it returns.
-            keeper.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            # Held only once the file is in WAL mode: a keeper that attached
-            # while it was still a rollback-journal file (the first open,
-            # before ``_ensure_schema`` switches it) never joins the wal-index,
-            # so closes would still see themselves as the last connection.
-            # Not stored here means the next open simply tries again.
-            mode = keeper.execute("PRAGMA journal_mode").fetchone()
-            if not mode or str(mode[0]).lower() != "wal":
-                _close_quietly(keeper)
-                return
-        except sqlite3.Error:
-            return
-        _KEEPERS[key] = (inode, keeper)
-
-
-def release_keepers(path: Path | None = None) -> None:
-    """Close the held connection for ``path`` (every one when ``None``).
-
-    Called before a recovery deletes the ``-wal``/``-shm`` and swaps the file:
-    a keeper closing AFTER the swap would checkpoint and unlink the WAL by
-    NAME, which by then belongs to the new database. Tests use the bare form.
-    """
-    with _KEEPERS_LOCK:
-        keys = list(_KEEPERS) if path is None else [str(path)]
-        for key in keys:
-            held = _KEEPERS.pop(key, None)
-            if held is not None:
-                _close_quietly(held[1])
-
-
 #: ``idx_assets`` columns ``recompute_assets`` derives, in its value order:
 #: everything except the key and ``indexed_at``. Comparing exactly these is
 #: what lets an unchanged aggregate skip its write.
@@ -683,7 +692,11 @@ _ASSET_COMPARED_COLUMNS: Final = (
     "origin",
     "origin_group",
     "origins",
+    "origins_mask",
     "highlighted",
+    "favorite",
+    "organized_at",
+    "session_count",
     "size_bytes",
     "width",
     "height",
@@ -697,6 +710,50 @@ _ASSET_COMPARED_COLUMNS: Final = (
     "remote_device",
     "remote_device_name",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ListingBundle:
+    """Everything ``service._list()`` needs, fetched on one SQLite read snapshot."""
+
+    revision: int
+    offset: int
+    cursor_reset: bool
+    assets: list[library_index.Asset]
+    total: int
+    metas: dict[str, dict[str, Any]]
+    tag_map: dict[str, list[dict[str, Any]]]
+    primary_map: dict[str, str]
+    chats: dict[str, dict[str, Any]]
+    previews: dict[str, dict[str, Any]]
+    counts: dict[str, dict[str, int]]
+    tags: list[dict[str, Any]]
+    state: str
+    sessions_scanned: int
+    sessions_total: int
+
+
+@dataclass(frozen=True, slots=True)
+class AssetDetailBundle:
+    """Everything ``service.get_asset()`` needs, fetched on one SQLite read snapshot."""
+
+    asset: library_index.Asset
+    metadata: dict[str, Any] | None
+    tags: list[dict[str, Any]]
+    primary: str | None
+    chat: dict[str, Any] | None
+    preview: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ThumbLookup:
+    """Single-connection header + live cached thumbnail lookup for ``/thumbnail``."""
+
+    asset: library_index.Asset
+    live_path: Path | None
+    live_content_type: str | None
+    source_path: Path | None
+    source_suffix: str
 
 
 #: ``idx_occurrences`` columns in the order :func:`_occurrence_values` builds
@@ -871,7 +928,8 @@ class LibraryStore:
             except sqlite3.Error:
                 pass
             raise
-        _keep_open(self.path)
+        if self._key in self._ready_paths:
+            _keep_open(self.path)
         return connection
 
     @contextmanager
@@ -978,34 +1036,44 @@ class LibraryStore:
                     raise IndexUnavailable("library metadata schema is unavailable")
                 row = self._state_value(connection, STATE_SCHEMA)
                 current = int(row) if row and row.isdigit() else None
-                if current is not None and current != SCHEMA_VERSION:
-                    # These tables are derived: a version move discards them and
-                    # the indexer rebuilds. Never touched: the metadata tables.
-                    self._drop_derived(connection)
-                    # The COUNTERS are derived too. Left behind, ``backfill_done``
-                    # still said "1" and ``sessions_total`` still described the
-                    # dropped rows, so a rebuilding index reported state=ready
-                    # with scanned=0 and the worker picked the 6 h cadence.
-                    for key in (STATE_REVISION, STATE_BACKFILL_DONE):
-                        connection.execute("DELETE FROM idx_state WHERE key = ?", (key,))
-                    for key in (STATE_SESSIONS_TOTAL, STATE_SESSIONS_SCANNED):
-                        connection.execute("DELETE FROM idx_state WHERE key = ?", (key,))
+                migrated_in_place = False
+                if current == 3 and SCHEMA_VERSION == 4:
+                    migrated_in_place = self._migrate_v3_to_v4(connection)
+                if not migrated_in_place:
+                    if current is not None and current != SCHEMA_VERSION:
+                        # These tables are derived: an older (<3) or future
+                        # version discards them and the indexer rebuilds. Never
+                        # touched: the authoritative metadata tables.
+                        self._drop_derived(connection)
+                        # The COUNTERS are derived too. Left behind,
+                        # ``backfill_done`` still said "1" and ``sessions_total``
+                        # still described the dropped rows, so a rebuilding index
+                        # reported state=ready with scanned=0.
+                        for key in (STATE_REVISION, STATE_BACKFILL_DONE):
+                            connection.execute("DELETE FROM idx_state WHERE key = ?", (key,))
+                        for key in (STATE_SESSIONS_TOTAL, STATE_SESSIONS_SCANNED):
+                            connection.execute("DELETE FROM idx_state WHERE key = ?", (key,))
+                        connection.commit()
+                    connection.executescript(_schema_sql())
+                    connection.execute(
+                        "INSERT INTO idx_state(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (STATE_SCHEMA, str(SCHEMA_VERSION)),
+                    )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
+                        (STATE_REVISION,),
+                    )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
+                        (STATE_BACKFILL_DONE,),
+                    )
                     connection.commit()
-                connection.executescript(_schema_sql())
-                connection.execute(
-                    "INSERT INTO idx_state(key, value) VALUES(?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (STATE_SCHEMA, str(SCHEMA_VERSION)),
-                )
-                connection.execute(
-                    "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
-                    (STATE_REVISION,),
-                )
-                connection.execute(
-                    "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
-                    (STATE_BACKFILL_DONE,),
-                )
-                connection.commit()
+                # Best-effort passive checkpoint after DDL/migration so page 1
+                # lands in the main database file even if another connection
+                # (such as a metadata keeper) holds the file open.
+                with suppress(sqlite3.Error):
+                    connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 self._ready_paths.add(self._key)
                 return True
             except IndexUnavailable:
@@ -1013,6 +1081,110 @@ class LibraryStore:
             except sqlite3.Error as error:
                 logger.warning("library index schema failure", exc_info=True)
                 raise IndexUnavailable(str(error), corrupt=_is_corruption(error)) from error
+
+    @staticmethod
+    def _migrate_v3_to_v4(connection: sqlite3.Connection) -> bool:
+        """Upgrade a v3 derived index to v4 in place without rescanning journals.
+
+        Runs atomically inside a single ``BEGIN IMMEDIATE`` transaction. Adds
+        the four mirrored columns on ``idx_assets``, backfills them in pure SQL,
+        replaces obsolete indexes and metadata triggers, creates ``idx_previews``,
+        and advances ``schema_version`` to 4 while preserving ``idx_occurrences``,
+        ``idx_counts``, ``idx_assets_fts``, ``idx_sessions``, ``idx_thumbnails``,
+        and ``backfill_done``. Returns ``False`` on error so the caller falls
+        back to a clean derived rebuild.
+        """
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_cols = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(idx_assets)")
+            }
+            if not existing_cols:
+                connection.rollback()
+                return False
+            for index_name in _OBSOLETE_V3_INDEXES:
+                connection.execute(f"DROP INDEX IF EXISTS {index_name}")
+            for column, ddl in (
+                ("origins_mask", "INTEGER NOT NULL DEFAULT 0"),
+                ("favorite", "INTEGER NOT NULL DEFAULT 0"),
+                ("organized_at", "REAL"),
+                ("session_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in existing_cols:
+                    connection.execute(f"ALTER TABLE idx_assets ADD COLUMN {column} {ddl}")
+            # Pre-aggregate distinct session_count in a memory-backed temp table
+            # (PRAGMA temp_store=MEMORY) so origins_mask and session_count land in
+            # ONE single-pass UPDATE over idx_assets instead of two full rewrites.
+            connection.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _v4_sess("
+                "asset_id TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID"
+            )
+            connection.execute("DELETE FROM _v4_sess")
+            connection.execute(
+                "INSERT INTO _v4_sess(asset_id, n) "
+                "SELECT asset_id, COUNT(DISTINCT session_id) FROM idx_occurrences "
+                "GROUP BY asset_id"
+            )
+            mask_terms = " | ".join(
+                f"(CASE WHEN instr(origins, '\"{name}\"') > 0 THEN {bit} ELSE 0 END)"
+                for name, bit in ORIGIN_BITS.items()
+            )
+            connection.execute(
+                f"UPDATE idx_assets SET origins_mask = {mask_terms}, "
+                "session_count = COALESCE("
+                "  (SELECT n FROM _v4_sess WHERE _v4_sess.asset_id = idx_assets.asset_id), 0)"
+            )
+            connection.execute("DROP TABLE IF EXISTS _v4_sess")
+            # Backfill mirrored favorite / organized_at only for rows that have
+            # non-default values in authoritative ``assets`` (fast even when
+            # ``assets`` holds 280k pre-compaction derived stubs).
+            connection.execute(
+                "UPDATE idx_assets "
+                "SET favorite = COALESCE("
+                "      (SELECT CASE WHEN m.favorite != 0 THEN 1 ELSE 0 END "
+                "       FROM assets m WHERE m.asset_id = idx_assets.asset_id), 0), "
+                "    organized_at = ("
+                "      SELECT CASE WHEN m.organized_at IS NOT NULL AND m.organized_at != 0 "
+                "             THEN m.organized_at ELSE NULL END "
+                "      FROM assets m WHERE m.asset_id = idx_assets.asset_id) "
+                "WHERE asset_id IN ("
+                "  SELECT asset_id FROM assets "
+                "  WHERE favorite != 0 OR (organized_at IS NOT NULL AND organized_at != 0)"
+                ")"
+            )
+            for trigger_name in (
+                "meta_assets_idx_ins",
+                "meta_assets_idx_upd",
+                "meta_assets_idx_del",
+                "idx_assets_previews_del",
+            ):
+                connection.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
+            for statement in _schema_statements():
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO idx_state(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (STATE_SCHEMA, str(SCHEMA_VERSION)),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
+                (STATE_REVISION,),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO idx_state(key, value) VALUES(?, '0')",
+                (STATE_BACKFILL_DONE,),
+            )
+            connection.commit()
+            logger.info("library: migrated derived index schema v3 -> v4 in place")
+            return True
+        except sqlite3.Error:
+            with suppress(sqlite3.Error):
+                connection.rollback()
+            logger.warning(
+                "library: in-place v3 -> v4 migration failed; rebuilding derived tables",
+                exc_info=True,
+            )
+            return False
 
     @staticmethod
     def _drop_derived_statements() -> list[str]:
@@ -1676,8 +1848,8 @@ class LibraryStore:
                 connection.execute("DELETE FROM idx_assets WHERE asset_id = ?", (asset_id,))
                 continue
             meta = connection.execute(
-                "SELECT name, name_source, description, description_source FROM assets "
-                "WHERE asset_id = ?",
+                "SELECT name, name_source, description, description_source, "
+                "favorite, organized_at FROM assets WHERE asset_id = ?",
                 (asset_id,),
             ).fetchone()
             effective_name = _effective_from_row(
@@ -1690,6 +1862,10 @@ class LibraryStore:
                 meta["description_source"] if meta else None,
                 "",
             )
+            favorite = 1 if (meta and meta["favorite"]) else 0
+            raw_organized = meta["organized_at"] if meta else None
+            organized_at = float(raw_organized) if raw_organized else None
+            session_count = len({occ.session_id for occ in aggregate.occurrences})
             # Tag names are the metadata store's, not the previous idx row's:
             # an asset whose metadata row survived a rebuild must come back
             # searchable by its tags without waiting for the next tag write.
@@ -1711,7 +1887,11 @@ class LibraryStore:
                 aggregate.origin,
                 aggregate.origin_group,
                 json.dumps(aggregate.origins),
+                origins_to_mask(aggregate.origins),
                 1 if aggregate.highlighted else 0,
+                favorite,
+                organized_at,
+                session_count,
                 aggregate.size_bytes,
                 aggregate.width,
                 aggregate.height,
@@ -1744,14 +1924,112 @@ class LibraryStore:
 
     # -- read path ----------------------------------------------------------
 
-    def query_page(
-        self, query: ListingQuery, *, offset: int = 0, limit: int = 100
-    ) -> tuple[list[library_index.Asset], int]:
-        """One page of assets plus the total the filters match.
+    @staticmethod
+    def _metadata_available(connection: sqlite3.Connection) -> bool:
+        try:
+            row = connection.execute(
+                "SELECT value FROM state WHERE key = 'schema_version'"
+            ).fetchone()
+            return row is not None and int(row["value"]) <= _METADATA_SCHEMA_VERSION
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
 
-        Ordering, filters and the count share ONE ``WHERE`` clause: a total that
-        disagreed with the rows would make ``next_cursor`` lie.
+    @staticmethod
+    def _metadata_revision(connection: sqlite3.Connection) -> int:
+        try:
+            row = connection.execute(
+                "SELECT value FROM state WHERE key = 'metadata_revision'"
+            ).fetchone()
+            return int(row["value"]) if row is not None else 0
+        except (sqlite3.Error, TypeError, ValueError):
+            return 0
+
+    def _listing_state_on(self, connection: sqlite3.Connection) -> tuple[str, int, int]:
+        state = self._state(connection)
+        scanned = self._count_sessions(connection, complete=True)
+        total = self._int_state(state, STATE_SESSIONS_TOTAL)
+        if state.get(STATE_BACKFILL_DONE, "0") == "1" or self.sessions_dir_empty():
+            return ("ready", scanned, total)
+        return ("building", scanned, total)
+
+    @staticmethod
+    def _fast_count(connection: sqlite3.Connection, query: ListingQuery) -> int | None:
+        """Answer common unfiltered / single-facet counts in O(1) or partial-index scan.
+
+        Returns ``None`` whenever a filter requires evaluating ``idx_assets``
+        with the full ``WHERE`` clause.
         """
+        if (
+            (query.q or "").strip()
+            or query.tag
+            or query.session
+            or query.session_ids
+            or query.origins
+            or query.highlighted is not None
+            or query.favorite is not None
+        ):
+            return None
+        scope = "final" if query.scope == "final" else "all"
+        active_buckets = [
+            (bucket, values)
+            for bucket, values in (
+                ("category", query.categories),
+                ("kind", query.kinds),
+                ("origin_group", query.origin_groups),
+            )
+            if values
+        ]
+        if query.organized is None:
+            if not active_buckets:
+                row = connection.execute(
+                    "SELECT COALESCE(SUM(n), 0) AS n FROM idx_counts "
+                    "WHERE scope = ? AND bucket = 'category'",
+                    (scope,),
+                ).fetchone()
+                return int(row["n"]) if row is not None else 0
+            if len(active_buckets) == 1:
+                bucket, values = active_buckets[0]
+                placeholders = ",".join("?" * len(values))
+                row = connection.execute(
+                    f"SELECT COALESCE(SUM(n), 0) AS n FROM idx_counts "
+                    f"WHERE scope = ? AND bucket = ? AND value IN ({placeholders})",
+                    [scope, bucket, *sorted(values)],
+                ).fetchone()
+                return int(row["n"]) if row is not None else 0
+            return None
+        if active_buckets:
+            return None
+        # Partial covering index scan on organized_at (tiny subset of catalog).
+        if scope == "final":
+            org_row = connection.execute(
+                "SELECT COUNT(*) AS n FROM idx_assets "
+                "WHERE is_final = 1 AND organized_at IS NOT NULL AND organized_at != 0"
+            ).fetchone()
+        else:
+            org_row = connection.execute(
+                "SELECT COUNT(*) AS n FROM idx_assets "
+                "WHERE organized_at IS NOT NULL AND organized_at != 0"
+            ).fetchone()
+        organized_count = int(org_row["n"]) if org_row is not None else 0
+        if query.organized:
+            return organized_count
+        total_row = connection.execute(
+            "SELECT COALESCE(SUM(n), 0) AS n FROM idx_counts "
+            "WHERE scope = ? AND bucket = 'category'",
+            (scope,),
+        ).fetchone()
+        scope_total = int(total_row["n"]) if total_row is not None else 0
+        return max(0, scope_total - organized_count)
+
+    def _query_page_on(
+        self,
+        connection: sqlite3.Connection,
+        query: ListingQuery,
+        *,
+        offset: int,
+        limit: int,
+        occurrence_cap: int | None,
+    ) -> tuple[list[library_index.Asset], int]:
         where, params = _where_clause(query)
         match = fts_expression(query.q)
         if match is None and query.q.strip():
@@ -1769,58 +2047,242 @@ class LibraryStore:
         # Reading ``query.order`` alone turned "kind" into a DESC sort for every
         # caller that leaves the order out (the TUI, the mobile API).
         order = _order_clause(query.sort, getattr(query, "effective_order", None) or query.order)
-        with self.read() as connection:
+        fast_total = self._fast_count(connection, query)
+        if fast_total is not None:
+            total = fast_total
+        else:
             total = int(
                 connection.execute(
-                    "SELECT COUNT(*) AS n FROM idx_assets i "
-                    "LEFT JOIN assets m ON m.asset_id = i.asset_id" + clause,
+                    "SELECT COUNT(*) AS n FROM idx_assets i" + clause,
                     params,
                 ).fetchone()["n"]
             )
-            rows = list(
-                connection.execute(
-                    "SELECT i.* FROM idx_assets i "
-                    "LEFT JOIN assets m ON m.asset_id = i.asset_id"
-                    + clause
-                    + order
-                    + " LIMIT ? OFFSET ?",
-                    [*params, int(limit), int(offset)],
-                )
+        rows = list(
+            connection.execute(
+                "SELECT i.* FROM idx_assets i" + clause + order + " LIMIT ? OFFSET ?",
+                [*params, int(limit), int(offset)],
             )
-            occurrences = self._occurrences(connection, [str(row["asset_id"]) for row in rows])
+        )
+        occurrences = self._occurrences(
+            connection,
+            [str(row["asset_id"]) for row in rows],
+            per_asset_limit=occurrence_cap,
+        )
         return [
             _asset_from_row(row, occurrences.get(str(row["asset_id"]), [])) for row in rows
         ], total
 
-    def asset(self, asset_id: str) -> library_index.Asset | None:
+    def query_page(
+        self,
+        query: ListingQuery,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        occurrence_cap: int | None = None,
+        _connection: sqlite3.Connection | None = None,
+    ) -> tuple[list[library_index.Asset], int]:
+        """One page of assets plus the total the filters match.
+
+        Ordering, filters and the count share ONE ``WHERE`` clause: a total that
+        disagreed with the rows would make ``next_cursor`` lie.
+        """
+        if _connection is not None:
+            return self._query_page_on(
+                _connection, query, offset=offset, limit=limit, occurrence_cap=occurrence_cap
+            )
         with self.read() as connection:
+            return self._query_page_on(
+                connection, query, offset=offset, limit=limit, occurrence_cap=occurrence_cap
+            )
+
+    def list_bundle(
+        self,
+        query: ListingQuery,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        occurrence_cap: int | None = 5,
+        cursor_resolver: Callable[[int], tuple[int, bool]] | None = None,
+    ) -> ListingBundle:
+        """Read every piece of a listing response on ONE SQLite read snapshot.
+
+        Consolidates what used to be ~11 separate SQLite connections (plus a
+        100-query N+1 loop for ``primary_tags`` and a duplicate occurrence
+        fetch) into a single connection. Delegates page selection to
+        :meth:`query_page` with ``_connection`` so existing fault-injection
+        hooks remain live on the real path.
+        """
+        with self.read() as connection:
+            meta_ok = self._metadata_available(connection)
+            meta_rev = self._metadata_revision(connection) if meta_ok else 0
+            revision = self._revision(connection) + meta_rev
+            cursor_reset = False
+            if cursor_resolver is not None:
+                offset, cursor_reset = cursor_resolver(revision)
+            assets, total = self.query_page(
+                query,
+                offset=offset,
+                limit=limit,
+                occurrence_cap=occurrence_cap,
+                _connection=connection,
+            )
+            page_ids = [asset.id for asset in assets]
+            if meta_ok:
+                metas = self._metadata_rows_on(connection, page_ids)
+                tag_map = self._page_tags_on(connection, page_ids)
+                primary_map = self._primary_tags_on(connection, page_ids)
+                chats = self._chats_for_assets_on(connection, page_ids)
+                tags = (
+                    self._scoped_tags_on(connection, "final")
+                    if query.scope == "final"
+                    else self._all_tags_on(connection)
+                )
+            else:
+                metas = {}
+                tag_map = {}
+                primary_map = {}
+                chats = {}
+                tags = []
+            previews = self._previews_for_assets_on(connection, page_ids)
+            counts = self._counts_on(connection, query.scope)
+            state, scanned, sessions_total = self._listing_state_on(connection)
+        return ListingBundle(
+            revision=revision,
+            offset=offset,
+            cursor_reset=cursor_reset,
+            assets=assets,
+            total=total,
+            metas=metas,
+            tag_map=tag_map,
+            primary_map=primary_map,
+            chats=chats,
+            previews=previews,
+            counts=counts,
+            tags=tags,
+            state=state,
+            sessions_scanned=scanned,
+            sessions_total=sessions_total,
+        )
+
+    def librarian_counts(self) -> dict[str, Any]:
+        """Fast O(1)/partial-index catalog counts for ``/v1/desktop/librarian``."""
+        with self.read() as connection:
+            total_row = connection.execute(
+                "SELECT COALESCE(SUM(n), 0) AS n FROM idx_counts "
+                "WHERE scope = 'all' AND bucket = 'category'"
+            ).fetchone()
+            total = int(total_row["n"]) if total_row is not None else 0
+            org_row = connection.execute(
+                "SELECT COUNT(*) AS n FROM idx_assets "
+                "WHERE organized_at IS NOT NULL AND organized_at != 0"
+            ).fetchone()
+            organized = int(org_row["n"]) if org_row is not None else 0
+            state, _scanned, _sessions_total = self._listing_state_on(connection)
+        return {
+            "total": total,
+            "unorganized": max(0, total - organized),
+            "state": state,
+        }
+
+    def asset_header(self, asset_id: str) -> library_index.Asset | None:
+        """Lightweight single-row lookup without fetching ``idx_occurrences``."""
+        return self.asset(asset_id, occurrence_cap=0)
+
+    def asset(
+        self,
+        asset_id: str,
+        *,
+        occurrence_cap: int | None = None,
+        _connection: sqlite3.Connection | None = None,
+    ) -> library_index.Asset | None:
+        def _fetch(connection: sqlite3.Connection) -> library_index.Asset | None:
             row = connection.execute(
                 "SELECT * FROM idx_assets WHERE asset_id = ?", (asset_id,)
             ).fetchone()
             if row is None:
                 return None
-            occurrences = self._occurrences(connection, [asset_id]).get(asset_id, [])
-        return _asset_from_row(row, occurrences)
+            if occurrence_cap == 0:
+                return _asset_from_row(row, ())
+            occurrences = self._occurrences(
+                connection, [asset_id], per_asset_limit=occurrence_cap
+            ).get(asset_id, [])
+            return _asset_from_row(row, occurrences)
 
-    def occurrences(self, asset_ids: Sequence[str]) -> dict[str, list[library_index.Occurrence]]:
+        if _connection is not None:
+            return _fetch(_connection)
+        with self.read() as connection:
+            return _fetch(connection)
+
+    def asset_detail_bundle(
+        self, asset_id: str, *, occurrence_cap: int = 200
+    ) -> AssetDetailBundle | None:
+        """Read one asset's full detail payload on ONE SQLite read snapshot."""
+        with self.read() as connection:
+            asset = self.asset(asset_id, occurrence_cap=occurrence_cap, _connection=connection)
+            if asset is None:
+                return None
+            meta_ok = self._metadata_available(connection)
+            if meta_ok:
+                meta_row = connection.execute(
+                    "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+                ).fetchone()
+                metadata = dict(meta_row) if meta_row is not None else None
+                tags = self._page_tags_on(connection, [asset_id]).get(asset_id, [])
+                primary = self._primary_tags_on(connection, [asset_id]).get(asset_id)
+                chat = self._chats_for_assets_on(connection, [asset_id]).get(asset_id)
+            else:
+                metadata = None
+                tags = []
+                primary = None
+                chat = None
+            preview = self._previews_for_assets_on(connection, [asset_id]).get(asset_id)
+        return AssetDetailBundle(
+            asset=asset,
+            metadata=metadata,
+            tags=tags,
+            primary=primary,
+            chat=chat,
+            preview=preview,
+        )
+
+    def occurrences(
+        self, asset_ids: Sequence[str], *, per_asset_limit: int | None = None
+    ) -> dict[str, list[library_index.Occurrence]]:
         """Hydrate one page's occurrences. A page, never the catalog."""
         if not asset_ids:
             return {}
         with self.read() as connection:
-            return self._occurrences(connection, asset_ids)
+            return self._occurrences(connection, asset_ids, per_asset_limit=per_asset_limit)
 
     def _occurrences(
-        self, connection: sqlite3.Connection, asset_ids: Sequence[str]
+        self,
+        connection: sqlite3.Connection,
+        asset_ids: Sequence[str],
+        *,
+        per_asset_limit: int | None = None,
     ) -> dict[str, list[library_index.Occurrence]]:
         found: dict[str, list[library_index.Occurrence]] = {}
         if not asset_ids:
             return found
         placeholders = ",".join("?" * len(asset_ids))
-        for row in connection.execute(
-            "SELECT * FROM idx_occurrences WHERE asset_id IN (%s) "
-            "ORDER BY first_ts, session_id, child_id" % placeholders,
-            list(asset_ids),
-        ):
+        if per_asset_limit is not None and per_asset_limit > 0:
+            sql = (
+                "SELECT * FROM ("
+                "  SELECT *, ROW_NUMBER() OVER ("
+                "    PARTITION BY asset_id ORDER BY last_ts DESC, session_id, child_id"
+                "  ) AS _rn "
+                f"  FROM idx_occurrences WHERE asset_id IN ({placeholders})"
+                ") WHERE _rn <= ? "
+                "ORDER BY asset_id, last_ts DESC, session_id, child_id"
+            )
+            query_params: list[Any] = [*asset_ids, int(per_asset_limit)]
+        else:
+            sql = (
+                f"SELECT * FROM idx_occurrences WHERE asset_id IN ({placeholders}) "
+                "ORDER BY first_ts, session_id, child_id"
+            )
+            query_params = list(asset_ids)
+        for row in connection.execute(sql, query_params):
             asset_id = str(row["asset_id"])
             found.setdefault(asset_id, []).append(
                 library_index.Occurrence(
@@ -1841,17 +2303,61 @@ class LibraryStore:
             )
         return found
 
+    @staticmethod
+    def _counts_on(connection: sqlite3.Connection, scope: str) -> dict[str, dict[str, int]]:
+        counts: dict[str, dict[str, int]] = {bucket: {} for bucket in COUNT_BUCKETS}
+        for row in connection.execute(
+            "SELECT bucket, value, n FROM idx_counts WHERE scope = ?", (scope,)
+        ):
+            bucket = str(row["bucket"])
+            if bucket in counts:
+                counts[bucket][str(row["value"])] = int(row["n"])
+        return counts
+
     def counts(self, scope: str) -> dict[str, dict[str, int]]:
         """The sidebar counts for one scope, from ``idx_counts``."""
-        counts: dict[str, dict[str, int]] = {bucket: {} for bucket in COUNT_BUCKETS}
         with self.read() as connection:
-            for row in connection.execute(
-                "SELECT bucket, value, n FROM idx_counts WHERE scope = ?", (scope,)
-            ):
-                bucket = str(row["bucket"])
-                if bucket in counts:
-                    counts[bucket][str(row["value"])] = int(row["n"])
-        return counts
+            return self._counts_on(connection, scope)
+
+    @staticmethod
+    def _scoped_tags_on(connection: sqlite3.Connection, scope: str) -> list[dict[str, Any]]:
+        clause = " WHERE i.is_final = 1" if scope == "final" else ""
+        rows = connection.execute(
+            "SELECT t.id, t.name, t.category, COUNT(*) AS n FROM tags t "
+            "JOIN asset_tags at ON at.tag_id = t.id "
+            "JOIN idx_assets i ON i.asset_id = at.asset_id"
+            + clause
+            + " GROUP BY t.id, t.name, t.category ORDER BY t.name COLLATE NOCASE",
+        )
+        return [
+            {
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "category": str(row["category"]),
+                "count": int(row["n"]),
+            }
+            for row in rows
+        ]
+
+    @staticmethod
+    def _all_tags_on(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            "SELECT t.*, COUNT(a.asset_id) AS count FROM tags t "
+            "LEFT JOIN asset_tags a ON a.tag_id = t.id "
+            "GROUP BY t.id ORDER BY LOWER(t.name)"
+        )
+        return [
+            {
+                "id": str(row["id"]),
+                "name": str(row["name"]),
+                "category": str(row["category"]),
+                "created_by": str(row["created_by"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "count": int(row["count"]),
+            }
+            for row in rows
+        ]
 
     def scoped_tags(self, scope: str) -> list[dict[str, Any]]:
         """Tag vocabulary restricted to a scope, with counts inside it.
@@ -1859,71 +2365,126 @@ class LibraryStore:
         ``metadata.list_tags`` counts the whole store; a ``scope=final`` rail
         must not advertise tags only scratch assets carry.
         """
-        clause = " WHERE i.is_final = 1" if scope == "final" else ""
         with self.read() as connection:
-            rows = connection.execute(
-                "SELECT t.id, t.name, t.category, COUNT(*) AS n FROM tags t "
-                "JOIN asset_tags at ON at.tag_id = t.id "
-                "JOIN idx_assets i ON i.asset_id = at.asset_id"
-                + clause
-                + " GROUP BY t.id, t.name, t.category ORDER BY t.name COLLATE NOCASE",
-            )
-            return [
-                {
-                    "id": str(row["id"]),
-                    "name": str(row["name"]),
-                    "category": str(row["category"]),
-                    "count": int(row["n"]),
-                }
-                for row in rows
-            ]
+            return self._scoped_tags_on(connection, scope)
 
-    def page_tags(self, asset_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-        """Tags for the assets on one page (a page, never the catalog)."""
+    @staticmethod
+    def _page_tags_on(
+        connection: sqlite3.Connection, asset_ids: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
         found: dict[str, list[dict[str, Any]]] = {}
         if not asset_ids:
             return found
         placeholders = ",".join("?" * len(asset_ids))
-        with self.read() as connection:
-            for row in connection.execute(
-                "SELECT at.asset_id AS asset_id, t.id, t.name, t.category FROM asset_tags at "
-                "JOIN tags t ON t.id = at.tag_id WHERE at.asset_id IN (%s) "
-                "ORDER BY t.name COLLATE NOCASE" % placeholders,
-                list(asset_ids),
-            ):
-                found.setdefault(str(row["asset_id"]), []).append(
-                    {
-                        "id": str(row["id"]),
-                        "name": str(row["name"]),
-                        "category": str(row["category"]),
-                    }
-                )
+        for row in connection.execute(
+            "SELECT at.asset_id AS asset_id, t.id, t.name, t.category FROM asset_tags at "
+            "JOIN tags t ON t.id = at.tag_id WHERE at.asset_id IN (%s) "
+            "ORDER BY t.name COLLATE NOCASE" % placeholders,
+            list(asset_ids),
+        ):
+            found.setdefault(str(row["asset_id"]), []).append(
+                {
+                    "id": str(row["id"]),
+                    "name": str(row["name"]),
+                    "category": str(row["category"]),
+                }
+            )
         return found
 
-    def metadata_rows(self, asset_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
-        """The authoritative ``assets`` rows for a page, for the projection."""
+    def page_tags(self, asset_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+        """Tags for the assets on one page (a page, never the catalog)."""
+        if not asset_ids:
+            return {}
+        with self.read() as connection:
+            return self._page_tags_on(connection, asset_ids)
+
+    @staticmethod
+    def _metadata_rows_on(
+        connection: sqlite3.Connection, asset_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
         if not asset_ids:
             return found
         placeholders = ",".join("?" * len(asset_ids))
-        with self.read() as connection:
-            for row in connection.execute(
-                "SELECT * FROM assets WHERE asset_id IN (%s)" % placeholders, list(asset_ids)
-            ):
-                found[str(row["asset_id"])] = dict(row)
+        for row in connection.execute(
+            "SELECT * FROM assets WHERE asset_id IN (%s)" % placeholders, list(asset_ids)
+        ):
+            found[str(row["asset_id"])] = dict(row)
         return found
 
-    def primary_tags(self, asset_ids: Sequence[str]) -> dict[str, str]:
+    def metadata_rows(self, asset_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """The authoritative ``assets`` rows for a page, for the projection."""
+        if not asset_ids:
+            return {}
+        with self.read() as connection:
+            return self._metadata_rows_on(connection, asset_ids)
+
+    @staticmethod
+    def _primary_tags_on(
+        connection: sqlite3.Connection, asset_ids: Sequence[str]
+    ) -> dict[str, str]:
         found: dict[str, str] = {}
         if not asset_ids:
             return found
+        prefix = "primary_tag:"
+        keys = [f"{prefix}{asset_id}" for asset_id in asset_ids]
+        placeholders = ",".join("?" * len(keys))
+        for row in connection.execute(
+            f"SELECT key, value FROM state WHERE key IN ({placeholders})", keys
+        ):
+            found[str(row["key"])[len(prefix) :]] = str(row["value"])
+        return found
+
+    def primary_tags(self, asset_ids: Sequence[str]) -> dict[str, str]:
+        if not asset_ids:
+            return {}
         with self.read() as connection:
-            for asset_id in asset_ids:
-                row = connection.execute(
-                    "SELECT value FROM state WHERE key = ?", (f"primary_tag:{asset_id}",)
-                ).fetchone()
-                if row is not None:
-                    found[asset_id] = str(row["value"])
+            return self._primary_tags_on(connection, asset_ids)
+
+    @staticmethod
+    def _chats_for_assets_on(
+        connection: sqlite3.Connection, asset_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        if not asset_ids:
+            return found
+        placeholders = ",".join("?" * len(asset_ids))
+        for row in connection.execute(
+            f"SELECT * FROM chats WHERE asset_id IN ({placeholders})", list(asset_ids)
+        ):
+            found[str(row["asset_id"])] = dict(row)
+        return found
+
+    @staticmethod
+    def _previews_for_assets_on(
+        connection: sqlite3.Connection, asset_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        if not asset_ids:
+            return found
+        placeholders = ",".join("?" * len(asset_ids))
+        for row in connection.execute(
+            "SELECT asset_id, src, snippet, meta_json, pages, has_thumb, updated_at "
+            f"FROM idx_previews WHERE asset_id IN ({placeholders})",
+            list(asset_ids),
+        ):
+            meta = None
+            raw_meta = row["meta_json"]
+            if isinstance(raw_meta, str) and raw_meta:
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except ValueError:
+                    meta = None
+            found[str(row["asset_id"])] = {
+                "src": str(row["src"]),
+                "snippet": row["snippet"],
+                "meta": meta,
+                "pages": row["pages"],
+                "has_thumb": bool(row["has_thumb"]),
+                "updated_at": float(row["updated_at"] or 0.0),
+            }
         return found
 
     # -- thumbnails ---------------------------------------------------------
@@ -1992,8 +2553,13 @@ class LibraryStore:
             result.append((str(row["asset_id"]), width))
         return result
 
-    def _source_from_row(self, row: sqlite3.Row | None) -> tuple[Path, str, str] | None:
-        if row is None or str(row["kind"]) != "image":
+    def _source_from_row(
+        self, row: sqlite3.Row | None, *, allow_ooxml: bool = False
+    ) -> tuple[Path, str, str] | None:
+        if row is None:
+            return None
+        kind = str(row["kind"] or "")
+        if kind != "image" and not (allow_ooxml and kind in ("pptx", "docx")):
             return None
         name = str(row["derived_name"] or "")
         digest = row["digest"]
@@ -2040,16 +2606,38 @@ class LibraryStore:
                 (asset_id,),
             ).fetchone()
 
-    def _thumb_joined_row(self, asset_id: str, width: int) -> sqlite3.Row | None:
-        """Fetch asset metadata and existing thumbnail row in one SQLite read."""
+    def _thumb_joined_row(
+        self, asset_id: str, width: int, *, include_full_header: bool = False
+    ) -> sqlite3.Row | None:
+        """Fetch asset metadata and existing thumbnail row in one SQLite read.
+
+        Images match exact ``width``; OOXML (``pptx``/``docx``) prefer exact
+        ``width`` and fall back to any cached embedded thumbnail width so
+        ``w=240`` and ``w=480`` both serve the extracted ``docProps/thumbnail``.
+        """
+        cols = (
+            "i.*"
+            if include_full_header
+            else ("i.asset_id, i.path, i.digest, i.derived_name, i.kind, i.content_type")
+        )
         with self.read() as connection:
             return connection.execute(
-                "SELECT i.asset_id, i.path, i.digest, i.derived_name, i.kind, i.content_type, "
+                f"SELECT {cols}, "
                 "t.path AS thumb_path, t.key AS thumb_key, t.src AS thumb_src "
                 "FROM idx_assets i "
-                "LEFT JOIN idx_thumbnails t ON t.asset_id = i.asset_id AND t.width = ? "
+                "LEFT JOIN idx_thumbnails t "
+                "  ON t.asset_id = i.asset_id "
+                " AND t.width = CASE "
+                "      WHEN i.kind IN ('pptx', 'docx') THEN COALESCE("
+                "        (SELECT width FROM idx_thumbnails "
+                "         WHERE asset_id = i.asset_id AND width = ?), "
+                "        (SELECT width FROM idx_thumbnails WHERE asset_id = i.asset_id "
+                "         ORDER BY width DESC LIMIT 1)"
+                "      ) "
+                "      ELSE ? "
+                "    END "
                 "WHERE i.asset_id = ?",
-                (width, asset_id),
+                (width, width, asset_id),
             ).fetchone()
 
     def _live_target_from_joined(
@@ -2064,7 +2652,14 @@ class LibraryStore:
             return None
         target = Path(str(thumb_path))
         if not target.is_file():
-            return None
+            # Backwards-compat fallback between sharded (<key[:2]>/<key>.webp)
+            # and legacy flat (<key>.webp) layouts under cache/library/thumbs.
+            thumbs_dir = self.config_dir / "cache" / "library" / "thumbs"
+            flat = thumbs_dir / target.name
+            if flat != target and flat.is_file():
+                target = flat
+            else:
+                return None
         # ``src`` is the source's stat identity — one stat, never a content
         # hash: re-reading a 4 MB image per grid request is the cost this cache
         # exists to remove.
@@ -2075,10 +2670,41 @@ class LibraryStore:
         row = self._thumb_joined_row(asset_id, width)
         if row is None:
             return None
-        source = self._source_from_row(row)
+        source = self._source_from_row(row, allow_ooxml=True)
         if source is None:
             return None
         return self._live_target_from_joined(row, source)
+
+    def thumb_lookup(self, asset_id: str, width: int) -> ThumbLookup | None:
+        """One-connection header + live thumbnail lookup for ``service.thumbnail()``."""
+        row = self._thumb_joined_row(asset_id, width, include_full_header=True)
+        if row is None:
+            return None
+        asset = _asset_from_row(row, ())
+        source = self._source_from_row(row, allow_ooxml=True)
+        if source is None:
+            return ThumbLookup(
+                asset=asset,
+                live_path=None,
+                live_content_type=None,
+                source_path=None,
+                source_suffix=Path(asset.derived_name or "").suffix.lower(),
+            )
+        live = self._live_target_from_joined(row, source)
+        live_mime = _thumb_mime_for_path(live) if live is not None else None
+        return ThumbLookup(
+            asset=asset,
+            live_path=live,
+            live_content_type=live_mime,
+            source_path=source[0],
+            source_suffix=source[2],
+        )
+
+    def _thumb_target(self, key: str, ext: str = ".webp") -> Path:
+        """Sharded thumbnail path ``thumbs/<key[:2]>/<key><ext>``."""
+        cache_dir = self.config_dir / "cache" / "library" / "thumbs"
+        shard = key[:2] if len(key) >= 2 else "00"
+        return cache_dir / shard / f"{key}{ext}"
 
     def ensure_thumbnail(self, asset_id: str, *, width: int, quality: int) -> str | None:
         """Generate the cached WebP for one asset at one width.
@@ -2107,9 +2733,10 @@ class LibraryStore:
         if Image is None:
             # Pillow is an optional extra. Serving the original is honest.
             return None
-        cache_dir = self.config_dir / "cache" / "library" / "thumbs"
         key = _thumb_key(path, width)
-        target = cache_dir / f"{key}.webp"
+        if not key:
+            return None
+        target = self._thumb_target(key, ".webp")
         temp: Path | None = None
         # Set only once the WebP for THIS content is on disk: the peer-won
         # fallback below is valid for a failed replace, never for a failed
@@ -2117,7 +2744,6 @@ class LibraryStore:
         # target at that key would then be the OLD picture).
         saved = False
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
             with Image.open(path) as image:
                 image.load()
                 if image.width > width:
@@ -2125,6 +2751,7 @@ class LibraryStore:
                     image = image.resize((width, height), Image.Resampling.LANCZOS)
                 if image.mode not in ("RGB", "RGBA"):
                     image = image.convert("RGBA")
+                target.parent.mkdir(parents=True, exist_ok=True)
                 # Atomic: a reader must never see a half-written WebP. The temp
                 # name must be unique PER WRITE, not per process (see
                 # ``library.atomic``): the indexer's thread and an on-demand
@@ -2139,6 +2766,8 @@ class LibraryStore:
                 # Never strand a partial temp in the cache: nothing else reaps it.
                 with suppress(OSError):
                     temp.unlink(missing_ok=True)
+            with suppress(OSError):
+                target.parent.rmdir()
             # The name is the source CONTENT hash plus the width, so once this
             # call has encoded that content, a target a concurrent writer already
             # published is the very file this call was making. Losing that race
@@ -2162,23 +2791,254 @@ class LibraryStore:
             )
         return str(target)
 
+    def save_ooxml_thumbnail(
+        self,
+        asset_id: str,
+        thumb_bytes: bytes,
+        thumb_ext: str,
+        src_stamp: str,
+        *,
+        width: int = 480,
+        quality: int = 82,
+    ) -> str | None:
+        """Cache an embedded OOXML ``docProps/thumbnail.*`` into ``idx_thumbnails``."""
+        if not thumb_bytes or not src_stamp:
+            return None
+        digest = hashlib.sha256(thumb_bytes).hexdigest()[:16]
+        key = f"{digest}-{width}"
+        ext = thumb_ext if thumb_ext in (".jpg", ".jpeg", ".png") else ".jpg"
+        Image = _image_module()
+        target: Path
+        temp: Path | None = None
+        try:
+            if Image is not None:
+                with Image.open(io.BytesIO(thumb_bytes)) as image:
+                    image.load()
+                    if image.width > width:
+                        height = max(1, round(image.height * width / image.width))
+                        image = image.resize((width, height), Image.Resampling.LANCZOS)
+                    if image.mode not in ("RGB", "RGBA"):
+                        image = image.convert("RGBA")
+                    target = self._thumb_target(key, ".webp")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    temp = unique_temp(target)
+                    image.save(temp, "WEBP", quality=quality)
+                    os.replace(temp, target)
+                    temp = None
+            else:
+                target = self._thumb_target(key, ext)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temp = unique_temp(target)
+                temp.write_bytes(thumb_bytes)
+                os.replace(temp, target)
+                temp = None
+        except Exception:  # noqa: BLE001 - thumbnail caching is best-effort
+            if temp is not None:
+                with suppress(OSError):
+                    temp.unlink(missing_ok=True)
+            logger.debug("library: ooxml thumbnail failed for %s", asset_id, exc_info=True)
+            return None
+        with self.write() as connection:
+            connection.execute(
+                "INSERT INTO idx_thumbnails(asset_id, width, path, key, src, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(asset_id, width) DO UPDATE SET path = excluded.path, "
+                "key = excluded.key, src = excluded.src, created_at = excluded.created_at",
+                (asset_id, width, str(target), key, src_stamp, time.time()),
+            )
+        return str(target)
+
     def thumb_size(self) -> tuple[int, int]:
-        """``(files, bytes)`` of the thumbnail cache, for the build log."""
+        """``(files, bytes)`` of the thumbnail cache (both flat and sharded)."""
         root = self.config_dir / "cache" / "library" / "thumbs"
         files = 0
         total = 0
         try:
-            for entry in root.iterdir():
-                try:
-                    info = entry.stat()
-                except OSError:
-                    continue
-                if info.st_size:
-                    files += 1
-                    total += info.st_size
+            entries = list(root.iterdir())
         except OSError:
             return (0, 0)
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    for child in entry.iterdir():
+                        try:
+                            info = child.stat()
+                        except OSError:
+                            continue
+                        if child.is_file() and info.st_size:
+                            files += 1
+                            total += info.st_size
+                else:
+                    info = entry.stat()
+                    if info.st_size:
+                        files += 1
+                        total += info.st_size
+            except OSError:
+                continue
         return (files, total)
+
+    def prune_orphan_thumbnails(self, *, grace_s: float = 60.0) -> int:
+        """Delete cached thumbnail files no longer referenced by ``idx_thumbnails``."""
+        root = self.config_dir / "cache" / "library" / "thumbs"
+        if not root.is_dir():
+            return 0
+        try:
+            with self.read() as connection:
+                live = {
+                    str(Path(str(row["path"])).resolve())
+                    for row in connection.execute("SELECT path FROM idx_thumbnails")
+                    if row["path"]
+                }
+        except IndexUnavailable:
+            return 0
+        cutoff = time.time() - max(0.0, grace_s)
+        removed = 0
+        try:
+            top_entries = list(root.iterdir())
+        except OSError:
+            return 0
+        for entry in top_entries:
+            if entry.is_dir():
+                try:
+                    children = list(entry.iterdir())
+                except OSError:
+                    continue
+                for child in children:
+                    if not child.is_file():
+                        continue
+                    try:
+                        resolved = str(child.resolve())
+                        if resolved in live:
+                            continue
+                        if child.name.endswith(".tmp") and child.stat().st_mtime > cutoff:
+                            continue
+                        child.unlink()
+                        removed += 1
+                    except OSError:
+                        continue
+                with suppress(OSError):
+                    entry.rmdir()
+            elif entry.is_file():
+                try:
+                    resolved = str(entry.resolve())
+                    if resolved in live:
+                        continue
+                    if entry.name.endswith(".tmp") and entry.stat().st_mtime > cutoff:
+                        continue
+                    entry.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
+
+    # -- previews -----------------------------------------------------------
+
+    def preview_candidates(
+        self, asset_ids: Iterable[str] | None = None, *, limit: int = 200
+    ) -> list[str]:
+        """Local previewable assets missing an ``idx_previews`` row, kept first."""
+        kinds = sorted(library_previews.PREVIEWABLE_KINDS)
+        kind_placeholders = ",".join("?" * len(kinds))
+        params: list[Any] = list(kinds)
+        ids = list(dict.fromkeys(asset_ids or ()))
+        id_clause = ""
+        if ids:
+            id_placeholders = ",".join("?" * len(ids))
+            id_clause = f" AND i.asset_id IN ({id_placeholders})"
+            params.extend(ids)
+        params.append(max(1, int(limit)))
+        with self.read() as connection:
+            rows = connection.execute(
+                "SELECT i.asset_id FROM idx_assets i "
+                "LEFT JOIN idx_previews p ON p.asset_id = i.asset_id "
+                f"WHERE i.remote = 0 AND i.kind IN ({kind_placeholders}) "
+                f"AND p.asset_id IS NULL{id_clause} "
+                "ORDER BY i.is_final DESC, i.last_ts DESC LIMIT ?",
+                params,
+            )
+            return [str(row["asset_id"]) for row in rows]
+
+    def ensure_preview(
+        self,
+        asset_id: str,
+        *,
+        deny: Callable[[str], bool] | None = None,
+        width: int = 480,
+        quality: int = 82,
+    ) -> bool:
+        """Extract and persist ``idx_previews`` for one local asset.
+
+        Always stamps ``src`` (including a negative/empty row when extraction
+        yields nothing or refuses a corrupt/oversize/denied file) so the
+        background worker never retries a broken file until its mtime/size
+        changes. Returns ``True`` if a row was written.
+        """
+        with self.read() as connection:
+            row = connection.execute(
+                "SELECT i.asset_id, i.path, i.digest, i.derived_name, i.kind, i.remote, "
+                "p.src AS preview_src "
+                "FROM idx_assets i "
+                "LEFT JOIN idx_previews p ON p.asset_id = i.asset_id "
+                "WHERE i.asset_id = ?",
+                (asset_id,),
+            ).fetchone()
+        if row is None or row["remote"]:
+            return False
+        kind = str(row["kind"] or "")
+        if kind not in library_previews.PREVIEWABLE_KINDS:
+            return False
+        digest = row["digest"]
+        if digest:
+            from local_operator.session.attachments import AttachmentStore
+
+            local_path = AttachmentStore(self.config_dir / "attachments").path_for(str(digest))
+        elif row["path"]:
+            local_path = Path(str(row["path"]))
+        else:
+            return False
+        stamp = self._source_stamp(local_path, digest)
+        if not stamp:
+            return False
+        if row["preview_src"] and str(row["preview_src"]) == stamp:
+            return False
+        extracted = library_previews.extract_preview(
+            local_path,
+            kind,
+            str(row["derived_name"] or ""),
+            config_dir=self.config_dir,
+            deny=deny,
+            allow_heavy=True,
+        )
+        snippet: str | None = None
+        meta_json: str | None = None
+        pages: int | None = None
+        has_thumb = 0
+        if extracted is not None:
+            snippet = extracted.snippet
+            if extracted.meta is not None:
+                meta_json = json.dumps(extracted.meta, ensure_ascii=False, separators=(",", ":"))
+            pages = extracted.pages
+            if extracted.thumb_bytes and kind in ("pptx", "docx"):
+                saved_thumb = self.save_ooxml_thumbnail(
+                    asset_id,
+                    extracted.thumb_bytes,
+                    extracted.thumb_ext or ".jpg",
+                    stamp,
+                    width=width,
+                    quality=quality,
+                )
+                has_thumb = 1 if saved_thumb else 0
+        with self.write() as connection:
+            connection.execute(
+                "INSERT INTO idx_previews(asset_id, src, snippet, meta_json, pages, has_thumb, "
+                "updated_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(asset_id) DO UPDATE SET src = excluded.src, "
+                "snippet = excluded.snippet, meta_json = excluded.meta_json, "
+                "pages = excluded.pages, has_thumb = excluded.has_thumb, "
+                "updated_at = excluded.updated_at",
+                (asset_id, stamp, snippet, meta_json, pages, has_thumb, time.time()),
+            )
+        return True
 
     def refresh_session_title(
         self, connection: sqlite3.Connection, session_id: str, title: str
@@ -2279,6 +3139,15 @@ def _thumb_key(path: Path, width: int) -> str:
     return f"{digest}-{width}"
 
 
+def _thumb_mime_for_path(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if suffix == ".png":
+        return "image/png"
+    return "image/webp"
+
+
 def _where_clause(query: ListingQuery) -> tuple[list[str], list[Any]]:
     where: list[str] = []
     params: list[Any] = []
@@ -2293,25 +3162,24 @@ def _where_clause(query: ListingQuery) -> tuple[list[str], list[Any]]:
             where.append(f"i.{column} IN ({','.join('?' * len(values))})")
             params.extend(sorted(values))
     if query.origins:
-        where.append(
-            "EXISTS (SELECT 1 FROM json_each(i.origins) WHERE json_each.value IN (%s))"
-            % ",".join("?" * len(query.origins))
-        )
-        params.extend(sorted(query.origins))
+        mask = origins_to_mask(query.origins)
+        if mask:
+            where.append("(i.origins_mask & ?) != 0")
+            params.append(mask)
+        else:
+            where.append("1 = 0")
     if query.highlighted is not None:
         where.append("i.highlighted = ?")
         params.append(1 if query.highlighted else 0)
     if query.favorite is not None:
-        where.append("COALESCE(m.favorite, 0) = ?")
+        where.append("i.favorite = ?")
         params.append(1 if query.favorite else 0)
     if query.organized is not None:
         where.append(
-            "(m.organized_at IS NOT NULL AND m.organized_at != 0) = ?"
+            "(i.organized_at IS NOT NULL AND i.organized_at != 0)"
             if query.organized
-            else "(m.organized_at IS NULL OR m.organized_at = 0)"
+            else "(i.organized_at IS NULL OR i.organized_at = 0)"
         )
-        if query.organized:
-            params.append(1)
     if query.tag:
         # One tag id today (``Query.tag``), so ``tag_mode`` is a no-op here; the
         # EXISTS form is what a multi-tag ``tag_mode=any`` would extend.
@@ -2338,7 +3206,7 @@ _ORDER_SQL: Final = {
     "kind": "i.kind",
     "size": "COALESCE(i.size_bytes, 0)",
     "created": "i.first_ts",
-    "organized": "COALESCE(m.organized_at, 0)",
+    "organized": "COALESCE(i.organized_at, 0)",
 }
 
 
@@ -2490,6 +3358,12 @@ def _asset_from_row(
     row: sqlite3.Row, occurrences: Sequence[library_index.Occurrence]
 ) -> library_index.Asset:
     """Rebuild the :class:`Asset` an existing projection expects from an idx row."""
+    keys = row.keys()
+    stored_session_count = (
+        int(row["session_count"])
+        if "session_count" in keys and row["session_count"] is not None
+        else None
+    )
     asset = library_index.Asset(
         key=str(row["key"]),
         id=str(row["asset_id"]),
@@ -2505,9 +3379,12 @@ def _asset_from_row(
         duration_s=row["duration_s"],
         origins=list(json.loads(row["origins"] or "[]")),
         highlighted=bool(row["highlighted"]),
+        stored_first_ts=float(row["first_ts"] or 0.0) if "first_ts" in keys else None,
+        stored_last_ts=float(row["last_ts"] or 0.0) if "last_ts" in keys else None,
+        stored_session_count=stored_session_count,
     )
     asset.occurrences = list(occurrences)
-    if "remote" in row.keys() and row["remote"]:
+    if "remote" in keys and row["remote"]:
         asset.remote = {
             "device_id": str(row["remote_device"] or ""),
             "device_name": str(row["remote_device_name"] or ""),
@@ -2516,10 +3393,12 @@ def _asset_from_row(
 
 
 __all__ = [
+    "AssetDetailBundle",
     "DB_PATH_PARTS",
-    "release_keepers",
     "IndexUnavailable",
     "LibraryStore",
+    "ListingBundle",
+    "ORIGIN_BITS",
     "SCHEMA_VERSION",
     "STATE_BACKFILL_DONE",
     "STATE_BUILT_AT",
@@ -2527,7 +3406,12 @@ __all__ = [
     "STATE_REVISION",
     "STATE_SESSIONS_SCANNED",
     "STATE_SESSIONS_TOTAL",
+    "ThumbLookup",
+    "_KEEPERS",
+    "_keep_open",
     "fts_expression",
     "is_final",
+    "origins_to_mask",
+    "release_keepers",
     "search_tokens",
 ]
