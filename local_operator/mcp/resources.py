@@ -41,9 +41,34 @@ _CAPABILITY_HINTS: dict[str, str] = {
     "notion": "Workspace pages, notes, databases, and knowledge.",
     "linear": "Issues, projects, product planning, and roadmaps.",
     "google-workspace": "Email, calendars, meetings, Drive files, and documents.",
+    "microsoft-365": "Outlook email, calendars, meetings, OneDrive files, and SharePoint sites.",
     "datadog": "Monitoring, logs, metrics, traces, alerts, and incidents.",
     "hubspot": "CRM contacts, companies, deals, marketing, and sales.",
     "cloudflare": "DNS, domains, edge services, Workers, tunnels, and security.",
+    "github": "Repositories, pull requests, issues, code reviews, and Actions workflows.",
+    "figma": "Design files, components, frames, prototypes, and design tokens.",
+    "sentry": "Application error tracking, stack traces, crash reports, and releases.",
+    "stripe": "Payments, invoices, subscriptions, refunds, and billing customers.",
+    "supabase": "Postgres databases, auth users, edge functions, and storage buckets.",
+    "vercel": "Frontend deployments, preview URLs, domains, and environment variables.",
+    "atlassian": "Jira issues, sprints, boards, and Confluence documentation spaces.",
+    "asana": "Project tasks, milestones, portfolios, and team assignments.",
+    "trello": "Kanban boards, lists, cards, and checklists.",
+    "intercom": "Customer support conversations, help center articles, and user contacts.",
+    "posthog": "Product analytics, funnels, feature flags, experiments, and session replays.",
+    "canva": "Visual designs, presentations, templates, and brand assets.",
+    "zapier": "Cross-app workflow automations, zaps, and triggers.",
+    "dropbox": "Cloud files, shared folders, and document links.",
+    "box": "Enterprise cloud content, folders, and document collaboration.",
+    "clickup": "Tasks, spaces, docs, goals, and time tracking.",
+    "monday": "Workboards, items, timelines, and team workflows.",
+    "airtable": "Relational bases, tables, views, and structured records.",
+    "granola": "Meeting transcripts, summaries, and action items.",
+    "zoom": "Video meetings, recordings, webinars, and schedules.",
+    "shopify": "Storefront products, orders, inventory, and customers.",
+    "paypal": "Online payments, payouts, invoices, and transaction history.",
+    "grafana-cloud": "Dashboards, Prometheus metrics, Loki logs, and alert rules.",
+    "postman": "API collections, environments, mock servers, and requests.",
 }
 
 # Intent terms are release-owned routing policy, not examples copied from user
@@ -86,6 +111,18 @@ _SERVICE_OBJECTS: dict[str, frozenset[str]] = {
     "google-workspace": frozenset(
         {"calendar", "drive", "email", "gmail", "meeting", "meetings", "spreadsheet"}
     ),
+    "microsoft-365": frozenset(
+        {
+            "calendar",
+            "email",
+            "meeting",
+            "meetings",
+            "microsoft",
+            "onedrive",
+            "outlook",
+            "sharepoint",
+        }
+    ),
     "datadog": frozenset(
         {
             "alert",
@@ -101,6 +138,43 @@ _SERVICE_OBJECTS: dict[str, frozenset[str]] = {
     ),
     "hubspot": frozenset({"account", "company", "contact", "crm", "customer", "deal", "sales"}),
     "cloudflare": frozenset({"dns", "domain", "edge", "settings", "tunnel", "worker", "zone"}),
+    "github": frozenset({"commit", "github", "pr", "pull", "repo", "repository", "workflow"}),
+    "figma": frozenset({"figma", "frame", "mockup", "prototype", "wireframe"}),
+    "sentry": frozenset({"crash", "exception", "release", "sentry", "stacktrace"}),
+    "stripe": frozenset(
+        {
+            "billing",
+            "invoice",
+            "invoices",
+            "payment",
+            "payments",
+            "refund",
+            "stripe",
+            "subscription",
+        }
+    ),
+    "supabase": frozenset({"bucket", "migrations", "postgres", "supabase"}),
+    "vercel": frozenset({"deployment", "deployments", "preview", "vercel"}),
+    "atlassian": frozenset({"board", "confluence", "epic", "jira", "sprint", "ticket"}),
+    "asana": frozenset({"asana", "milestone", "portfolio", "task", "tasks"}),
+    "trello": frozenset({"board", "card", "cards", "kanban", "trello"}),
+    "intercom": frozenset({"conversation", "helpdesk", "inbox", "intercom", "ticket"}),
+    "posthog": frozenset(
+        {"analytics", "experiment", "flag", "flags", "funnel", "funnels", "posthog"}
+    ),
+    "canva": frozenset({"banner", "canva", "deck", "presentation", "template"}),
+    "zapier": frozenset({"automation", "trigger", "zap", "zapier", "zaps"}),
+    "dropbox": frozenset({"dropbox", "folder", "shared"}),
+    "box": frozenset({"box"}),
+    "clickup": frozenset({"clickup", "goal", "goals", "task", "tasks"}),
+    "monday": frozenset({"monday", "timeline", "workboard"}),
+    "airtable": frozenset({"airtable", "base", "bases", "records"}),
+    "granola": frozenset({"granola", "transcript", "transcripts"}),
+    "zoom": frozenset({"recording", "recordings", "webinar", "zoom"}),
+    "shopify": frozenset({"inventory", "order", "orders", "shopify", "storefront"}),
+    "paypal": frozenset({"paypal", "payout", "payouts", "transaction"}),
+    "grafana-cloud": frozenset({"alert", "alerts", "grafana", "loki", "prometheus"}),
+    "postman": frozenset({"collection", "collections", "postman"}),
 }
 # Service-specific nouns outrank generic cross-service nouns such as customer,
 # company, and dashboard. The weights resolve known collisions explicitly
@@ -119,6 +193,9 @@ _OBJECT_WEIGHTS = {
     "calendar": 3,
     "email": 3,
     "gmail": 3,
+    "outlook": 3,
+    "onedrive": 3,
+    "sharepoint": 3,
     "meeting": 2,
     "meetings": 2,
     "latency": 2,
@@ -131,6 +208,18 @@ _OBJECT_WEIGHTS = {
     "dns": 3,
     "domain": 2,
     "zone": 2,
+    "github": 3,
+    "figma": 3,
+    "sentry": 3,
+    "stripe": 3,
+    "invoice": 2,
+    "jira": 3,
+    "confluence": 3,
+    "posthog": 3,
+    "shopify": 3,
+    "zapier": 3,
+    "granola": 3,
+    "grafana": 3,
 }
 
 # Product-building contexts outrank a coincidental service name. Construction
@@ -234,6 +323,8 @@ def _server_description(manager: McpResourceManager, name: str) -> str:
     command = str(getattr(cfg, "command", "") or "")
     if command:
         return _compact(f"Local MCP server provided by {command}.", MAX_PROMPT_DESCRIPTION_CHARS)
+    if getattr(cfg, "type", None) == "virtual":
+        return "Built-in in-process plugin server."
     return "Configured MCP server."
 
 
@@ -325,7 +416,7 @@ def select_mcp_suggestions(names: Sequence[str], query: str) -> list[str]:
             # and auditable rather than an accidental cosine winner.
             if name.casefold() == "notion" and {"meeting", "notes"} <= words:
                 score += 3
-            if name.casefold() == "google-workspace" and "meeting" in objects:
+            if name.casefold() in ("google-workspace", "microsoft-365") and "meeting" in objects:
                 score += 3 if "schedule" in operations else 0
             lexical.append((score, name))
     if lexical:

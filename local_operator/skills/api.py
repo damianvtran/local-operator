@@ -139,6 +139,29 @@ def ecosystem_skill_roots(home: Path | None = None) -> list[Path]:
     return _ecosystem_roots((home or Path.home()).resolve())
 
 
+def _plugin_skill_roots(start: Path, *, boundary: Path | None) -> list[Path]:
+    """Return ``skills/`` directories from enabled local/Git plugin bundles.
+
+    Strictly lazy-imported and fast-pathed when no plugin state or plugin
+    directories exist so ``test_import_graph.py`` stays green and clean
+    machines pay zero plugin import cost.
+    """
+    from local_operator.paths import config_dir
+
+    user_root = config_dir()
+    has_state = (user_root / "plugins.json").is_file()
+    has_user_dir = (user_root / "plugins").is_dir()
+    has_project_dir = (start / ".local-operator" / "plugins").is_dir()
+    if not (has_state or has_user_dir or has_project_dir):
+        return []
+    try:
+        from local_operator.plugins.store import PluginStore
+
+        return PluginStore().enabled_plugin_skill_roots(cwd=start, boundary=boundary)
+    except Exception:  # noqa: BLE001 — broken plugin metadata must never break skill discovery
+        return []
+
+
 def default_skill_roots(cwd: Path | None = None, *, boundary: Path | None = None) -> list[Path]:
     """Compute the default discovery roots for a working directory.
 
@@ -186,6 +209,10 @@ def default_skill_roots(cwd: Path | None = None, *, boundary: Path | None = None
         home = Path.home().resolve()
         if home == world or home.is_relative_to(world):
             candidates.append(home / _SKILLS_SUBDIR)
+        # Enabled local/Git plugin skill roots (already clipped to ``world``)
+        # sit after user native skills and before ecosystem/packaged skills.
+        candidates.extend(_plugin_skill_roots(start, boundary=world))
+        if home == world or home.is_relative_to(world):
             candidates.extend(_ecosystem_roots(home))
         # Appended LAST = weakest, exactly as in the unclipped walk.
         candidates.append(PACKAGED_SKILL_ROOT)
@@ -199,9 +226,11 @@ def default_skill_roots(cwd: Path | None = None, *, boundary: Path | None = None
             if current.parent == current:  # reached "/"
                 break
             current = current.parent
-        # Global native root, then ecosystem roots: the deepest project root
-        # wins collisions, and native beats imported.
+        # Global native root, then enabled plugin bundle skill roots, then
+        # ecosystem roots: the deepest project root wins collisions, native
+        # beats plugins, and plugins beat imported ecosystem roots.
         candidates.append(home / _SKILLS_SUBDIR)
+        candidates.extend(_plugin_skill_roots(start, boundary=None))
         candidates.extend(_ecosystem_roots(home))
         # Appended LAST = weakest: it is the only root the user did not author,
         # so a same-named copy in any earlier root wins (and is warned about).

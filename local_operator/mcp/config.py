@@ -19,6 +19,7 @@ over a per-server ``enabled: false``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tomllib
@@ -32,6 +33,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from local_operator.paths import config_dir
+
+logger = logging.getLogger(__name__)
 
 # Server names allow letters, digits, underscore, dash, dot, colon; max 100
 # chars (config-writer rule; the colon covers namespaced plugin entries).
@@ -350,7 +353,7 @@ def _string_list(value: JsonValue) -> list[str]:
 
 
 def server_suppressed(
-    name: str, cfg: MCPServerConfig, *, disabled: set[str], enabled: set[str]
+    name: str, cfg: Any, *, disabled: set[str], enabled: set[str]
 ) -> bool:
     """Does the enable/disable resolution turn this declaration off?
 
@@ -498,6 +501,99 @@ def server_own_turn_only(cfg: Any) -> bool:
     return bool(getattr(cfg, "own_turn_only", False))
 
 
+def _plugin_bundle_servers(
+    root: Path,
+    *,
+    boundary: Path | None,
+) -> list[tuple[str, MCPServerConfig, str]]:
+    """Collect enabled local/Git plugin bundle ``mcpServers`` lazily.
+
+    Fast-paths with zero plugin imports when neither ``plugins.json`` nor a
+    local ``plugins/`` folder exists, keeping startup and default configs free
+    of plugin module overhead.
+    """
+    user_root = config_dir()
+    has_state = (user_root / "plugins.json").is_file()
+    has_user_dir = (user_root / "plugins").is_dir()
+    has_project_dir = (root / ".local-operator" / "plugins").is_dir()
+    if not (has_state or has_user_dir or has_project_dir):
+        return []
+    try:
+        from local_operator.plugins.store import PluginStore
+
+        store = PluginStore()
+        plugin_configs, plugin_sources = store.enabled_plugin_mcp_servers(
+            cwd=root,
+            boundary=boundary,
+        )
+    except Exception:  # noqa: BLE001 — plugin discovery must never break MCP config loading
+        logger.debug("Failed to load MCP servers from enabled plugin bundles", exc_info=True)
+        return []
+    return [
+        (name, cfg, plugin_sources[name])
+        for name, cfg in plugin_configs.items()
+    ]
+
+
+def load_mcp_server_filters(
+    cwd: str | os.PathLike[str],
+    *,
+    boundary: Path | None = None,
+) -> tuple[set[str], set[str], dict[str, dict[str, Any]]]:
+    """Read ``disabledServers``, ``enabledServers``, and ``virtualServers`` overrides.
+
+    Uses the exact same Local Operator config files and ``boundary`` clipping
+    semantics as :func:`load_all_mcp_configs`, so virtual servers honor the
+    same enable/disable/tool/ownTurnOnly controls as file-backed servers.
+    """
+    root = Path(cwd).expanduser()
+    world: Path | None = None
+    if boundary is not None:
+        world = Path(boundary).expanduser().resolve()
+        cwd_root = Path(cwd).expanduser().resolve()
+        if not (cwd_root == world or cwd_root.is_relative_to(world)):
+            raise ValueError(
+                f"cwd {cwd_root} is not inside the boundary {world}; a world boundary "
+                "only clips discovery that starts inside it"
+            )
+
+    project_path = root / ".local-operator" / "mcp.json"
+    project_dot_path = root / ".mcp.json"
+    user_path = config_dir() / "mcp.json"
+    paths = [project_path, project_dot_path, user_path]
+
+    if world is not None:
+        filtered: list[Path] = []
+        for path in paths:
+            if path == user_path:
+                filtered.append(path)
+                continue
+            try:
+                canonical = path.expanduser().resolve()
+            except OSError:
+                continue
+            if canonical == world or canonical.is_relative_to(world):
+                filtered.append(path)
+        paths = filtered
+
+    disabled: set[str] = set()
+    enabled: set[str] = set()
+    virtual_overrides: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        doc = _read_json(path)
+        if doc is None:
+            continue
+        disabled.update(_string_list(doc.get("disabledServers")))
+        enabled.update(_string_list(doc.get("enabledServers")))
+        raw_virtual = doc.get("virtualServers")
+        if isinstance(raw_virtual, dict):
+            for name, override in raw_virtual.items():
+                if isinstance(name, str) and isinstance(override, dict):
+                    # First-seen (project before user) wins per server.
+                    virtual_overrides.setdefault(name, dict(override))
+    return disabled, enabled, virtual_overrides
+
+
 def load_all_mcp_configs(
     cwd: str | os.PathLike[str],
     *,
@@ -614,23 +710,35 @@ def load_all_mcp_configs(
     # name slot, block the user-level entry of the same name, and then get
     # deleted — leaving the server absent instead of falling back.
     per_name: dict[str, list[tuple[MCPServerConfig, str]]] = {}
+    plugin_merged = False
     for path, reader, key_path in candidates:
         doc = reader(path)
-        if doc is None:
-            continue
-        # Local-operator files contribute enable/disable lists.
-        if key_path is None and (path in (project_path, project_dot_path, user_path)):
-            disabled.update(_string_list(doc.get("disabledServers")))
-            enabled.update(_string_list(doc.get("enabledServers")))
-        if path == claude_path:
-            server_entries = _claude_json_servers(doc, root)
-        else:
-            server_entries = _imported_servers(doc, key_path)
-        for name, raw in server_entries.items():
-            cfg = _coerce_server_config(raw)
-            if cfg is None:
-                continue  # unparsable entry; validation flags it if referenced
-            per_name.setdefault(name, []).append((cfg, str(path)))
+        if doc is not None:
+            # Local-operator files contribute enable/disable lists.
+            if key_path is None and (path in (project_path, project_dot_path, user_path)):
+                disabled.update(_string_list(doc.get("disabledServers")))
+                enabled.update(_string_list(doc.get("enabledServers")))
+            if path == claude_path:
+                server_entries = _claude_json_servers(doc, root)
+            else:
+                server_entries = _imported_servers(doc, key_path)
+            for name, raw in server_entries.items():
+                cfg = _coerce_server_config(raw)
+                if cfg is None:
+                    continue  # unparsable entry; validation flags it if referenced
+                per_name.setdefault(name, []).append((cfg, str(path)))
+        # Merge enabled local/Git plugin bundle mcpServers immediately after
+        # user mcp.json and before foreign read-only configs (Claude, Cursor,
+        # VS Code, Codex) so user declarations beat plugins and plugins beat
+        # passive foreign imports.
+        if path == user_path and not plugin_merged:
+            plugin_merged = True
+            for pname, pcfg, psource in _plugin_bundle_servers(root, boundary=boundary):
+                per_name.setdefault(pname, []).append((pcfg, psource))
+
+    if not plugin_merged:
+        for pname, pcfg, psource in _plugin_bundle_servers(root, boundary=boundary):
+            per_name.setdefault(pname, []).append((pcfg, psource))
 
     # Resolution: denylist beats allowlist beats ``enabled: false``. An owned
     # disabled entry is a name-level tombstone, not an invitation to reconnect
@@ -880,14 +988,16 @@ def add_server(
     url: str | None = None,
     headers: dict[str, str] | None = None,
     oauth: bool = False,
+    transport: Literal["http", "sse"] | None = None,
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Add one server to the scoped mcp.json (``mcp add``).
 
-    ``oauth=True`` writes the canonical HTTP auth block used by the SDK's
-    dynamic client-registration flow. It is rejected for stdio because that
-    transport owns authentication inside its child process.
+    ``oauth=True`` writes the canonical remote auth block used by the SDK's
+    dynamic client-registration flow (supported for both ``http`` and ``sse``
+    transports). It is rejected for stdio because that transport owns
+    authentication inside its child process.
 
     Returns the path written, so a caller can NAME the file in its receipt —
     scope is otherwise an invisible default and "added" gives the user no way
@@ -899,7 +1009,9 @@ def add_server(
     if not command and not url:
         raise MCPConfigWriteError(["a server needs a command (stdio) or a url (http)"])
     if oauth and not url:
-        raise MCPConfigWriteError(["OAuth is supported only for remote HTTP servers"])
+        raise MCPConfigWriteError(["OAuth is supported only for remote HTTP/SSE servers"])
+    if transport is not None and command:
+        raise MCPConfigWriteError(["transport override is supported only for remote URL servers"])
 
     raw: dict[str, Any]
     if command:
@@ -909,7 +1021,8 @@ def add_server(
         if env:
             raw["env"] = env
     else:
-        raw = {"type": "http", "url": url}
+        remote_type = transport or "http"
+        raw = {"type": remote_type, "url": url}
         if headers:
             raw["headers"] = headers
         if oauth:
@@ -1168,6 +1281,44 @@ def remove_server(
     if doc is None or not isinstance(servers, dict) or name not in servers:
         raise MCPConfigWriteError([f"server {name!r} not found in {path}"], "unknown_server")
     del servers[name]
+    try:
+        _write_json_atomic(path, doc)
+    except OSError as exc:
+        raise MCPConfigWriteError([f"could not write {path}: {exc}"]) from exc
+    return path
+
+
+def set_server_enabled(
+    name: str,
+    enabled: bool,
+    *,
+    scope: str = "global",
+    cwd: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Enable or disable one server in the scoped ``mcp.json`` atomically.
+
+    Updates the server's ``enabled`` flag when present in ``mcpServers``, and
+    reconciles ``disabledServers`` so toggling an installed server on/off
+    immediately takes effect under :func:`load_all_mcp_configs`.
+    """
+    _refuse_collapsed_project_scope(scope, cwd)
+    path = _scope_path(cwd, scope)
+    doc = _read_json(path) or {}
+    servers = doc.get("mcpServers")
+    if isinstance(servers, dict) and name in servers and isinstance(servers[name], dict):
+        if enabled:
+            servers[name].pop("enabled", None)
+        else:
+            servers[name]["enabled"] = False
+
+    disabled = [item for item in _string_list(doc.get("disabledServers")) if item != name]
+    if not enabled:
+        disabled.append(name)
+    if disabled:
+        doc["disabledServers"] = disabled
+    else:
+        doc.pop("disabledServers", None)
+
     try:
         _write_json_atomic(path, doc)
     except OSError as exc:

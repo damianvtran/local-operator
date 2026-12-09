@@ -82,7 +82,9 @@ from local_operator.mcp.config import (
     MCPSseServerConfig,
     MCPStdioServerConfig,
     load_all_mcp_configs,
+    load_mcp_server_filters,
     server_own_turn_only,
+    server_suppressed,
     tool_enabled_by_config,
     validate_server_config,
 )
@@ -96,9 +98,15 @@ from local_operator.mcp.tool_bridge import (
     create_mcp_tool_name,
     format_mcp_result,
     is_retriable_connection_error,
+    mcp_tool_name_prefix,
     outbound_args_note,
 )
 from local_operator.mcp.tool_cache import McpToolCache, config_digest
+from local_operator.mcp.virtual import (
+    VirtualMcpServer,
+    VirtualMcpServerConfig,
+    resolve_virtual_servers,
+)
 from local_operator.optional import missing_extra_error
 from local_operator.tools.result_normalize import (
     RESULT_NORMALIZATION_DEFAULT,
@@ -2002,6 +2010,7 @@ class McpToolMeta(TypedDict, total=False):
     mcp_tool_name: str
     deferred: bool
     agent_name: str
+    virtual: bool
 
 
 # Abort semantics: an abort racing a tool call raises ``asyncio.CancelledError``
@@ -2067,6 +2076,7 @@ class McpManager:
         boundary: Path | None = None,
         detach_stdio: bool | None = None,
         include_tool_intent: bool = True,
+        virtual_servers: Sequence[VirtualMcpServer] | None = None,
     ) -> None:
         self.cwd = str(cwd)
         # Headless/SDK sessions that never render a TUI working line opt out of
@@ -2101,6 +2111,12 @@ class McpManager:
         self._configs: dict[str, MCPServerConfig] = {}
         self._sources: dict[str, str] = {}
         self._connections: dict[str, ServerConnection] = {}
+        # In-process first-party virtual servers (Google Workspace, Microsoft 365).
+        # Mounted synchronously with zero subprocess/socket overhead and native
+        # AgentTool approval metadata preserved.
+        self._explicit_virtual_servers: tuple[VirtualMcpServer, ...] = tuple(virtual_servers or ())
+        self._virtual_servers: dict[str, VirtualMcpServer] = {}
+        self._virtual_configs: dict[str, VirtualMcpServerConfig] = {}
         self._tools_by_server: dict[str, list[AgentTool]] = {}
         self._connect_futures: dict[str, asyncio.Future[ServerConnection]] = {}
         self._pending_reconnects: dict[str, asyncio.Task[None]] = {}
@@ -2330,6 +2346,9 @@ class McpManager:
         """
         if name in self._connections:
             return "connected"
+        virtual_servers = getattr(self, "_virtual_servers", None)
+        if virtual_servers and name in virtual_servers:
+            return virtual_servers[name].status()
         if name in self._connect_futures or name in self._pending_reconnects:
             return "connecting"
         if name in self._auth_blocked:
@@ -2337,7 +2356,11 @@ class McpManager:
         return "disconnected"
 
     def get_connected_servers(self) -> list[str]:
-        return sorted(self._connections)
+        connected = set(self._connections)
+        for name, server in getattr(self, "_virtual_servers", {}).items():
+            if server.status() == "connected":
+                connected.add(name)
+        return sorted(connected)
 
     def _empty_catalogue_epoch(self) -> int | None:
         """Attest an empty, live manager for the SDK's builtin-only warm hint.
@@ -2349,6 +2372,7 @@ class McpManager:
         if (
             self._disposed
             or self._configs
+            or getattr(self, "_virtual_servers", None)
             or self._connections
             or self._tools_by_server
             or self._connect_futures
@@ -2359,13 +2383,13 @@ class McpManager:
         return self._epoch
 
     def get_all_server_names(self) -> list[str]:
-        return sorted(self._configs)
+        return sorted(set(self._configs) | set(getattr(self, "_virtual_servers", ())))
 
     def get_source(self, name: str) -> str | None:
         return self._sources.get(name)
 
-    def get_server_config(self, name: str) -> MCPServerConfig | None:
-        return self._configs.get(name)
+    def get_server_config(self, name: str) -> MCPServerConfig | VirtualMcpServerConfig | None:
+        return self._configs.get(name) or getattr(self, "_virtual_configs", {}).get(name)
 
     async def connect_configured_server(
         self, name: str, *, timeout_ms: float | None = None, interactive: bool = True
@@ -2509,6 +2533,162 @@ class McpManager:
                 with suppress(Exception):
                     self.tool_cache.delete(name)
 
+    def _build_virtual_server_config(
+        self,
+        server: VirtualMcpServer,
+        override: dict[str, Any] | None,
+    ) -> VirtualMcpServerConfig:
+        """Merge a virtual server's own config defaults with ``mcp.json`` overrides."""
+        raw_base = getattr(server, "config", None)
+        if isinstance(raw_base, VirtualMcpServerConfig):
+            data = raw_base.model_dump(by_alias=True)
+        elif isinstance(raw_base, dict):
+            data = dict(raw_base)
+        else:
+            data = {}
+        if override:
+            data.update(override)
+        data["type"] = "virtual"
+        try:
+            return VirtualMcpServerConfig.model_validate(data)
+        except Exception:  # noqa: BLE001 — fall back to safe defaults on malformed override
+            return VirtualMcpServerConfig()
+
+    def _wrap_virtual_tool(
+        self,
+        server_name: str,
+        raw_name: str,
+        tool: AgentTool,
+    ) -> AgentTool:
+        """Wrap ``tool.execute`` with ``on_tool_called`` + ``ownTurnOnly`` enforcement.
+
+        Uses ``model_copy`` so native ``AgentTool`` approval metadata
+        (``approval_tier``, ``call_approval_tier``, ``describe_approval``,
+        ``mcp_annotations``, ``interruptible``, etc.) is preserved verbatim
+        without passing through ``tool_bridge.build_agent_tool()``.
+        """
+        original_execute = tool.execute
+
+        async def _execute(
+            tool_call_id: str,
+            args: dict[str, Any],
+            signal: AbortSignal | None,
+            on_update: Callable[[AgentToolUpdate], None] | None,
+            context: ToolContext,
+        ) -> ToolResult:
+            use_hook = self.on_tool_called
+            if use_hook is not None:
+                try:
+                    use_hook(server_name, raw_name)
+                except Exception:  # noqa: BLE001 — bookkeeping must never fail a call
+                    logger.debug("MCP on_tool_called hook raised", exc_info=True)
+            if context.job_id is not None and server_own_turn_only(
+                self.get_server_config(server_name)
+            ):
+                tool_label = create_mcp_tool_name(server_name, raw_name)
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_label,
+                    content=[
+                        TextContent(
+                            text=(
+                                f"Refused: the {server_name!r} MCP server is declared "
+                                "ownTurnOnly, so only the owning session's own turn may "
+                                f"call it. This call ran on behalf of background job "
+                                f"{context.job_id!r}; nothing was sent to the server."
+                            )
+                        )
+                    ],
+                    is_error=True,
+                )
+            return await original_execute(tool_call_id, args, signal, on_update, context)
+
+        return tool.model_copy(update={"execute": _execute})
+
+    def _mount_virtual_servers(
+        self,
+        configs: dict[str, MCPServerConfig],
+        result: McpLoadResult,
+    ) -> None:
+        """Mount enabled in-process virtual servers synchronously (zero gate wait)."""
+        # Drop any previously mounted virtual server state before rebuilding.
+        for prev_name in list(self._virtual_servers):
+            self._tools_by_server.pop(prev_name, None)
+            self._unregister_origins(prev_name)
+            if prev_name not in configs:
+                self._sources.pop(prev_name, None)
+        self._virtual_servers.clear()
+        self._virtual_configs.clear()
+
+        candidates: list[VirtualMcpServer] = list(self._explicit_virtual_servers)
+        seen_names = {srv.name for srv in candidates}
+        for srv in resolve_virtual_servers(self.cwd, boundary=self._boundary):
+            if srv.name not in seen_names:
+                seen_names.add(srv.name)
+                candidates.append(srv)
+
+        if not candidates:
+            self._rebuild_agent_names()
+            return
+
+        disabled_servers, enabled_servers, virtual_overrides = load_mcp_server_filters(
+            self.cwd,
+            boundary=self._boundary,
+        )
+
+        for server in candidates:
+            name = server.name
+            # Explicit user-configured server in mcp.json takes precedence.
+            if name in configs:
+                continue
+            vcfg = self._build_virtual_server_config(server, virtual_overrides.get(name))
+            if server_suppressed(name, vcfg, disabled=disabled_servers, enabled=enabled_servers):
+                continue
+
+            self._virtual_servers[name] = server
+            self._virtual_configs[name] = vcfg
+            self._sources[name] = f"builtin:{name}"
+            self._unregister_origins(name)
+
+            if server.status() != "connected":
+                self._tools_by_server.pop(name, None)
+                continue
+
+            prefix = mcp_tool_name_prefix(name)
+            try:
+                built_tools = server.build_tools(self._include_tool_intent)
+            except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
+                logger.warning("Virtual MCP server %r failed to build tools: %s", name, exc)
+                result.errors[name] = str(exc)
+                self._tools_by_server.pop(name, None)
+                continue
+
+            mounted: list[AgentTool] = []
+            for tool in built_tools:
+                raw_name = (
+                    tool.name[len(prefix) :]
+                    if tool.name.startswith(prefix) and len(tool.name) > len(prefix)
+                    else tool.name
+                )
+                if not tool_enabled_by_config(vcfg, raw_name):
+                    continue
+                origin = (name, raw_name)
+                wrapped = self._wrap_virtual_tool(name, raw_name, tool)
+                self._tool_by_origin[origin] = wrapped
+                self._meta_by_origin[origin] = {
+                    "server_name": name,
+                    "mcp_tool_name": raw_name,
+                    "deferred": False,
+                    "virtual": True,
+                }
+                self._origins_by_server.setdefault(name, set()).add(origin)
+                mounted.append(wrapped)
+
+            self._tools_by_server[name] = mounted
+            result.connected_servers.append(name)
+
+        self._rebuild_agent_names()
+
     async def _connect_round(
         self, configs: dict[str, MCPServerConfig], sources: dict[str, str]
     ) -> McpLoadResult:
@@ -2523,14 +2703,18 @@ class McpManager:
         self._startup_deferred = set()
 
         result = McpLoadResult()
+        # Mount virtual servers BEFORE the SDK availability check: in-process
+        # plugins require neither the optional ``mcp`` SDK nor subprocesses or
+        # the 250 ms startup gate.
+        self._mount_virtual_servers(configs, result)
         if configs and not _sdk_available():
             # One actionable line instead of the same opaque
             # "No module named 'mcp'" repeated per configured server. The
             # session treats MCP as enrichment, so this surfaces as a warning
-            # and the turn proceeds with zero MCP tools. Every server carries the
-            # SAME message, which is what lets the session layer recognise the
-            # cause and report it once (see MCP_SDK_MISSING_ERROR).
+            # and the turn proceeds with zero remote/stdio MCP tools while
+            # keeping mounted virtual servers available.
             result.errors.update({name: MCP_SDK_MISSING_ERROR for name in configs})
+            result.tools = self.get_tools()
             return result
 
         tasks: dict[str, asyncio.Task[ServerConnection]] = {}
@@ -2849,6 +3033,8 @@ class McpManager:
         future = self._connect_futures.pop(name, None)
         _settle_future_error(future, McpConnectionError(f"MCP server {name!r} disconnected"))
         await self._teardown_connection(name)
+        self._virtual_servers.pop(name, None)
+        self._virtual_configs.pop(name, None)
         self._tools_by_server.pop(name, None)
         self._unregister_origins(name)
         self._rebuild_agent_names()
@@ -2942,6 +3128,8 @@ class McpManager:
         self._watchers.clear()
         self._tools_by_server.clear()
         self._connections.clear()
+        self._virtual_servers.clear()
+        self._virtual_configs.clear()
         # DRAIN BEFORE ANY STORE CLOSES. Cancelling the connects above is what
         # detaches a refresh exchange that was mid-POST (the connect's
         # cancellation must never abort a request the provider may already have
@@ -3506,13 +3694,38 @@ class McpManager:
             streams_cm = streamable_http_client(cfg.url, http_client=http_client)
         elif isinstance(cfg, MCPSseServerConfig):
             from mcp.client.sse import sse_client
+            from mcp.client.streamable_http import create_mcp_http_client
 
-            # SSE wires no auth into its client here (pre-existing gap), but
-            # the provider is still built so an OAuth config's loopback flow
-            # is recorded: the abandoned-grant check in ``_connect_server``
-            # reads it off the manager's per-URL map.
-            self._build_oauth_auth(cfg.url, cfg, interactive=interactive)
-            streams_cm = sse_client(cfg.url, headers=dict(cfg.headers) or None)
+            oauth_provider = self._build_oauth_auth(
+                cfg.url, cfg, interactive=interactive, force_brokered=force_brokered
+            )
+
+            def _sse_http_client_factory(
+                headers: dict[str, str] | None = None,
+                timeout: Any = None,
+                auth: Any = None,
+            ) -> Any:
+                http_client = create_mcp_http_client(
+                    headers=headers,
+                    timeout=timeout,
+                    auth=auth,
+                )
+                # Mirror Streamable HTTP: observe response status directly so a
+                # 401/403 challenge on the SSE handshake or message POST is
+                # classified as ``McpAuthChallengeError`` instead of an opaque
+                # transport failure.
+                if challenge_watcher is not None:
+                    conn.auth_challenge = challenge_watcher
+                    http_client.event_hooks["request"].append(challenge_watcher.begin)
+                    http_client.event_hooks["response"].append(challenge_watcher.observe)
+                return http_client
+
+            streams_cm = sse_client(
+                cfg.url,
+                headers=dict(cfg.headers) or None,
+                httpx_client_factory=_sse_http_client_factory,
+                auth=oauth_provider,
+            )
         else:  # pragma: no cover - validation rejects unknown shapes
             raise McpConnectionError(f"unsupported MCP transport for {name!r}")
 
@@ -4695,7 +4908,7 @@ class McpManager:
         provider tools array (the context-cost and trust guarantees are the
         same at startup and after recovery).
         """
-        return tool_enabled_by_config(self._configs.get(server_name), tool_name)
+        return tool_enabled_by_config(self.get_server_config(server_name), tool_name)
 
     def _build_tool(
         self, server_name: str, tool: Tool | dict[str, Any], *, deferred: bool
