@@ -137,9 +137,8 @@ _DROPPED_PROVIDER_KEYS = ("native_replay", "system_fingerprint", "id")
 #: enumeration is done from each client's code rather than from a byte table.
 #:
 #: MESSAGE-row customs are a different shape with different rules (``kind:
-#: "custom"``): the receipts, the job results, todo snapshots and
-#: ``session_mcp_unavailable`` are all PAINTED, and the reducer's
-#: ``SILENT_CUSTOM_TYPES`` names the ones that are not. Both spellings are here
+#: "custom"``): receipts, job results and todo snapshots are PAINTED, and
+#: the reducer's ``SILENT_CUSTOM_TYPES`` names the ones that are not. Both spellings are here
 #: because both appear in real journals for the same logical row.
 #: ``type: "custom"`` rows are handled by the allow-list (``_KEPT_CUSTOM_TYPE``);
 #: the message-row customs the reducer's ``SILENT_CUSTOM_TYPES`` names are the
@@ -627,9 +626,12 @@ def strip_entry(
     removed, never renamed: every key the three clients read survives (the table
     in the PR names each read and the file it was found in).
     """
-    from local_operator.harness.rows import is_binding_notice_row
+    from local_operator.harness.rows import (
+        is_binding_notice_row,
+        is_internal_mcp_notice_row,
+    )
 
-    if is_binding_notice_row(entry):
+    if is_binding_notice_row(entry) or is_internal_mcp_notice_row(entry):
         # Apply the same display-only rule on direct open-frame reads as on
         # ordinary desktop/peer history. Never rewrite the stored transcript.
         return None

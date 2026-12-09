@@ -85,6 +85,7 @@ from local_operator.harness.rows import (
     is_harness_chrome,
     is_harness_injection,
     is_harness_notice_row,
+    is_internal_mcp_notice,
     is_quiet_turn_call,
     is_quiet_turn_name,
     is_quiet_turn_result,
@@ -2396,6 +2397,10 @@ def fold_messages_to_entries(
             # ``provider_payload`` stamp / elision id ``cutpoint`` mints), never
             # by wording, so a genuine user row cannot match.
             continue
+        # MCP availability is agent context. Don't spend a tail row or move an
+        # invocation boundary when projecting an attach seed or history page.
+        if isinstance(message, CustomMessage) and is_internal_mcp_notice(message.custom_type):
+            continue
         if invocation_start_message_ids and message.id in invocation_start_message_ids:
             pending_invocation_start = True
         if isinstance(message, CustomMessage):
@@ -3451,7 +3456,9 @@ class ProjectionFold:
 
         # Typed context metadata is invisible, including to the peer grouping
         # state machine. In particular it must not reset a pending peer cycle.
-        if isinstance(event, PeerMessageDeliveredEvent) and event.custom_type == "session_state":
+        if isinstance(event, PeerMessageDeliveredEvent) and (
+            event.custom_type == "session_state" or is_internal_mcp_notice(event.custom_type)
+        ):
             return
         self._fold_event(event)
         if self.projection.peer_cycles != 1:
@@ -4170,7 +4177,11 @@ class ProjectionFold:
         does not read, so this stays additive on the wire."""
         # Match the history fold: context snapshots must not become optimistic
         # delivery rows, consume the tail budget, or emit a changed frame.
-        if custom_type == "session_state" or cross_session_hidden():
+        if (
+            custom_type == "session_state"
+            or is_internal_mcp_notice(custom_type)
+            or cross_session_hidden()
+        ):
             return
         # The account-change notice is never a phone row (operator ruling
         # 2026-11-23; see the history fold's arm). No producer delivers it as an

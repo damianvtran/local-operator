@@ -442,6 +442,37 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
     assert "m-bridge" in live, "the neighbouring delivery must still paint"
 
 
+def test_mcp_guidance_spends_no_phone_row_or_live_frame() -> None:
+    from local_operator.harness.message_types import (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+    from local_operator.harness.types import NoticeEvent, PeerMessageDeliveredEvent
+
+    marker = SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE
+    text = "[session warning] MCP server 'fixture' is unavailable"
+    quote = Message.user(f"A user can quote {text}", id="quote")
+    warning = CustomMessage(
+        id="mcp-warning", custom_type=marker, attribution="system", details={"text": text}
+    )
+    incident = custom(SESSION_INCIDENT_TYPE, "incident")
+    fold = make_fold()
+    fold.set_peer_cycle_source(None, transcript=None, owner_epoch="owner-epoch")
+    fold.fold_history([quote, warning, incident])
+    assert [row.id for row in fold.projection.transcript] == [quote.id, incident.id]
+    assert fold.projection.transcript[0].kind == "user"
+    assert fold.projection.transcript[1].custom_type == SESSION_INCIDENT_TYPE
+
+    before = fold.projection.to_json()
+    fold.fold_event(
+        PeerMessageDeliveredEvent(
+            message_id="live-warning", body=text, custom_type=marker, sender={}
+        )
+    )
+    assert fold.projection.to_json() == before
+    fold.fold_event(NoticeEvent(text=text, kind="warning"))
+    assert fold.projection.transcript[-1].text == text, "an untyped warning still paints"
+
+
 def test_mobile_invocation_start_sparse_wire_durable_and_live_projection(tmp_path: Any) -> None:
     """Mobile wire, durable rebuild/tail, ``no_reply`` fold, and live ``ProjectionFold``
     all stamp sparse ``invocation_start`` identically without leaking onto plain rows."""

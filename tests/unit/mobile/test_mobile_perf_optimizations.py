@@ -596,14 +596,24 @@ async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> N
         control_key="k",
     )
     entry = SessionEntry(rec)
-    base_rows = [
-        TranscriptEntry(id=f"u-{i}", kind="user", text=f"prompt {i} " + ("a" * 200))
-        for i in range(15)
-    ] + [
-        TranscriptEntry(
-            id="a-live", kind="assistant", text="Start", final=False, text_complete=False
-        )
-    ]
+    marker = "session_mcp_unavailable"
+    base_rows = (
+        [
+            TranscriptEntry(id="old-mcp", kind="notice", text="MCP offline", custom_type=marker),
+            TranscriptEntry(
+                id="incident", kind="notice", text="MCP offline", custom_type="session_incident"
+            ),
+        ]
+        + [
+            TranscriptEntry(id=f"u-{i}", kind="user", text=f"prompt {i} " + ("a" * 200))
+            for i in range(15)
+        ]
+        + [
+            TranscriptEntry(
+                id="a-live", kind="assistant", text="Start", final=False, text_complete=False
+            )
+        ]
+    )
     entry.projection = SessionProjection(
         session_id=sid, pid=50001, version=1, streaming=True, transcript=base_rows
     )
@@ -636,6 +646,8 @@ async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> N
     await resp1.body_iterator.aclose()
     assert seed_raw.startswith("event: projection\n")
     seed_payload = json.loads(seed_raw.split("data: ", 1)[1].strip())
+    assert [row["id"] for row in seed_payload["transcript"]] == [row.id for row in base_rows[1:]]
+    assert entry.projection.transcript[0].id == "old-mcp"
     seed_digest = seed_payload["digest"]
 
     # Reconnect with ?have=<digest>&delta=1 -> unchanged seed, then live append -> delta
@@ -647,7 +659,10 @@ async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> N
     next_rows = list(base_rows[:-1]) + [
         TranscriptEntry(
             id="a-live", kind="assistant", text="Start + tokens", final=False, text_complete=False
-        )
+        ),
+        TranscriptEntry(
+            id="legacy-live-mcp", kind="notice", text="MCP offline", details={"custom_kind": marker}
+        ),
     ]
     entry.projection = SessionProjection(
         session_id=sid, pid=50001, version=2, streaming=True, transcript=next_rows

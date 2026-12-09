@@ -10999,6 +10999,53 @@ async def test_history_projects_out_binding_notice_spam_but_keeps_audit(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path) -> None:
+    from local_operator.harness.message_types import (
+        SESSION_INCIDENT_MESSAGE_TYPE,
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+    from local_operator.harness.types import CustomMessage, HistoryDeltaEvent, Message
+
+    text = "[session warning] MCP server 'fixture' is unavailable"
+    warning = CustomMessage(
+        id="hidden-mcp",
+        custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        attribution="system",
+        details={"text": text},
+    )
+    quote = Message.user(f"I saw this: {text}", id="quoted-warning")
+    incident = CustomMessage(
+        id="incident",
+        custom_type=SESSION_INCIDENT_MESSAGE_TYPE,
+        attribution="system",
+        details={"text": text},
+    )
+    transcript = Transcript(tmp_path / "sessions" / "s1")
+    await transcript.append_message(quote)
+    await transcript.append_message(warning)
+    await transcript.append_custom(SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE, {"text": text})
+    await transcript.append_message(incident)
+    original = transcript.path.read_bytes()
+    bridge = module.DesktopSessionBridge(tmp_path, "s1", str(tmp_path))
+    for open_frame in (False, True):
+        page = await bridge.history(open_frame=open_frame)
+        assert [row["id"] for row in page["entries"]] == [quote.id, incident.id]
+        assert text in json.dumps(page["entries"])
+    assert transcript.path.read_bytes() == original
+
+    event = HistoryDeltaEvent(messages=[warning, quote, incident])
+    bridge._event(event)
+    (frame,) = [frame for frame, _ in bridge.replay]
+    assert [row["id"] for row in frame["payload"]["messages"]] == [quote.id, incident.id]
+    assert event.messages[0] == warning
+    bridge._event(HistoryDeltaEvent(messages=[warning]))
+    assert len(bridge.replay) == 1
+    bridge._event(HistoryDeltaEvent(messages=[warning], reset=True))
+    assert bridge.replay[-1][0]["payload"]["messages"] == []
+    assert bridge.replay[-1][0]["payload"]["reset"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_local_row_answers_its_binding_once(draft_api) -> None:
     """A local row names its team in ``binding`` and nowhere else.
 

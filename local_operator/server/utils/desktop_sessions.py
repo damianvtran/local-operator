@@ -49,6 +49,7 @@ from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 # every existing caller and test stays put; there is ONE definition, in the
 # host-free module (see its docstring).
 from local_operator.harness.rows import visible_transcript_rows  # noqa: F401
+from local_operator.harness.rows import is_internal_mcp_notice
 from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
@@ -3994,10 +3995,29 @@ class DesktopSessionBridge:
             # The facade can synthesize a catch-up delta from the journal in
             # this process, bypassing the owner's already projected event relay.
             payload = InlineUiEvents(sidecars=True).dump(event)
-            if invocation_start_ids:
-                raw_msgs = payload.get("messages")
-                if isinstance(raw_msgs, list):
-                    for msg_row in raw_msgs:
+            raw_msgs = payload.get("messages")
+            if isinstance(raw_msgs, list):
+                # Catch-up can come from an older owner. Filter only the human
+                # wire copy, before observers can count or paint the warning.
+                kept: list[Any] = []
+                hidden_ids: set[str] = set()
+                for row in raw_msgs:
+                    if isinstance(row, dict) and is_internal_mcp_notice(row.get("custom_type")):
+                        hidden_ids.add(str(row.get("id", "")))
+                    else:
+                        kept.append(row)
+                if hidden_ids:
+                    if not kept and not event.reset:
+                        return
+                    payload["messages"] = kept
+                    for fact_name in ("journal_ordinals", "entry_times"):
+                        facts = payload.get(fact_name)
+                        if isinstance(facts, dict):
+                            payload[fact_name] = {
+                                key: val for key, val in facts.items() if key not in hidden_ids
+                            }
+                if invocation_start_ids:
+                    for msg_row in kept:
                         if isinstance(msg_row, dict) and msg_row.get("id") in invocation_start_ids:
                             msg_row["invocation_start"] = True
         else:

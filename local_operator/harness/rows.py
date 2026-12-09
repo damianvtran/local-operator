@@ -580,18 +580,38 @@ def is_binding_notice_row(row: Any) -> bool:
     )
 
 
+def is_internal_mcp_notice(custom_type: Any) -> bool:
+    """Whether a typed notice is MCP availability guidance, not conversation.
+
+    The harness still journals and replays the warning to the agent. Human
+    status/recovery UI reads MCP health independently; don't infer this marker
+    from warning text or from a real tool result.
+    """
+    if not isinstance(custom_type, str):
+        return False
+    from local_operator.harness.message_types import (
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+
+    return custom_type == SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE
+
+
+def is_internal_mcp_notice_row(row: Any) -> bool:
+    """Recognize both journal envelopes that have carried the typed notice."""
+    if not isinstance(row, Mapping) or row.get("type") not in ("message", "custom"):
+        return False
+    payload = row.get("payload")
+    return isinstance(payload, Mapping) and is_internal_mcp_notice(payload.get("custom_type"))
+
+
 def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     """Drop the rows a human transcript must never serve.
 
-    THREE classes, one predicate each: a hidden wake delivery (a patience fire —
-    ``mesh-session-mobility`` §8.2.2 item 4), a hidden tool row (the ``patience``
-    arm's ledger pair — UX round 1, U2), and a diverted ask's result (the ask
-    gate's marker — design ``docs/design/ask-gate.md`` §3 row 5). Filtering at
-    the SOURCE is the point: the desktop client reducer has no filter of its own,
-    so an older build would paint exactly what a current one hides (agent review
-    round 1, R1 / QA round 1, Q1).
+    Hidden wake deliveries, hidden tool rows, diverted ask results and
+    display-internal notices are removed at the source so older clients honor
+    the same visibility rules.
 
-    It lives HERE, beside the three predicates it composes, rather than in the
+    It lives HERE, beside the predicates it composes, rather than in the
     desktop server module that used to own it: a second caller arrived with the
     peer-stored history read (``network/relay.py``'s ``net_session_history``),
     which serves the same journal rows a peer's own ``/history`` serves and must
@@ -606,7 +626,7 @@ def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     """
     out: list[Any] = []
     for row in rows:
-        if is_binding_notice_row(row):
+        if is_binding_notice_row(row) or is_internal_mcp_notice_row(row):
             continue
         payload = row.get("payload") if isinstance(row, Mapping) else None
         if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):

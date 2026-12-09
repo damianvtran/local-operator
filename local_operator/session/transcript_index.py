@@ -248,7 +248,9 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: and persists sparse ``invocation_start`` on split collapsed segments.
 #: Discards v15 caches on rebuild while preserving ``naming`` via
 #: ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 16
+#: 17: derives counts and condensed history without internal MCP availability
+#: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
+TRANSCRIPT_INDEX_VERSION = 17
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -2927,7 +2929,7 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
     reader does, in the same place, so the counts and the page cannot disagree
     about which rows exist.
 
-    THE SHAPE MATTERS AND IS NOT UNIFORM: these two read ``row["payload"]``
+    THE SHAPE MATTERS AND IS NOT UNIFORM: these read ``row["payload"]``
     themselves, so they take the ENVELOPE — while ``is_harness_injection``
     unwraps a payload and takes the PAYLOAD (``open_frame.strip_entry`` passes it
     that way). Handing either one the other's shape matches nothing and fails
@@ -2938,10 +2940,14 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
         is_ask_gate_divert_row,
         is_binding_notice_row,
         is_hidden_tool_row,
+        is_internal_mcp_notice_row,
     )
 
     return (
-        is_hidden_tool_row(entry) or is_ask_gate_divert_row(entry) or is_binding_notice_row(entry)
+        is_hidden_tool_row(entry)
+        or is_ask_gate_divert_row(entry)
+        or is_binding_notice_row(entry)
+        or is_internal_mcp_notice_row(entry)
     )
 
 

@@ -3885,7 +3885,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     whole. Degradation is tiered and lossless for the collapsed view (see
     ``cap_projection_frame``); the retained projection object is untouched.
     """
-    from local_operator.harness.rows import completion_notice
+    from local_operator.harness.rows import completion_notice, is_internal_mcp_notice
     from local_operator.mobile.projection import cap_projection_frame
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
@@ -3899,6 +3899,21 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # taken, which is all the arithmetic needs. A projection with no reference
     # (a durable rebuild) is left as it is.
     advance_received_age(projection)
+    # A relay can attach to a runtime that folded its window before this rule
+    # existed. Put the same display filter on its way out, before frame budgeting
+    # and SSE digesting, without changing the retained upstream projection.
+    visible = [
+        row
+        for row in projection.transcript
+        if row.kind != "notice"
+        or not is_internal_mcp_notice(
+            row.custom_type
+            or (row.details.get("custom_kind") if isinstance(row.details, dict) else None)
+        )
+    ]
+    if len(visible) != len(projection.transcript):
+        projection = copy.copy(projection)
+        projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
     attention = projection.attention
     data["attention"] = attention

@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 16
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 16
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,6 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 16
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +908,8 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+    rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,6 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 16
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1265,7 +1264,8 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+    rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1429,7 +1429,6 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 16
 
     with monkeypatch.context() as v12:
         v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
@@ -1469,7 +1468,8 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
     # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+    rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -4529,7 +4529,8 @@ def test_v15_separates_consecutive_wake_and_job_invocations_and_upgrades_from_v1
 
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V14 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+    rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
 
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
@@ -4791,8 +4792,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """v16 fixes pinned-boundary quiet-group detection (``session_mcp_unavailable`` +
-    6 periodic quiet wakes -> 1 QuietGroup + 1 answering bar), emits sparse
+    """A painted model switch splits the initial wake from the quiet group; agent-only
+    MCP guidance does not paint. The grouped wake pages emit sparse
     ``invocation_start`` on split/wake wire ``CollapsedSegment``s while omitting it on
     ordinary user turns, and cleanly rebuilds v15 caches preserving ``naming``."""
     from local_operator.server.models.desktop_sessions import CollapsedSegment
@@ -4924,6 +4925,16 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
                 "kind": "custom",
                 "custom_type": "session_mcp_unavailable",
                 "details": {"text": "MCP tool unavailable"},
+            },
+        ),
+        _entry_line(
+            "model-switch",
+            t0 + 111.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "session_model_switch",
+                "details": {"text": "Model switched"},
             },
         ),
     ]
@@ -5078,11 +5089,11 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
         ]
     )
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 16
 
     def _assert_wire_shape(page: Any) -> None:
         entry_ids = [e["id"] for e in page.entries]
-        assert "mcp-unavail" in entry_ids
+        assert "mcp-unavail" not in entry_ids
+        assert "model-switch" in entry_ids
         assert "ans-7" in entry_ids
         # Exactly 4 collapsed segments total:
         # 1 plain turn + 1 initial wake + 1 QuietGroup(6 wakes) after pinned notice + 1 answer wake
@@ -5114,7 +5125,7 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
     stream_page = condensed_reader.read_condensed_tail_streaming(sdir, limit_turns=12)
     _assert_wire_shape(stream_page)
 
-    # 2. Stale v15 cache degrades to streaming, flags refresh, and rebuilds to v16 keeping naming.
+    # 2. Stale v15 cache degrades to streaming and rebuilds with naming intact.
     with monkeypatch.context() as v15:
         v15.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 15)
         _build_index_and_companion(tmp_path, sid)
@@ -5142,7 +5153,8 @@ def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
 
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-plain"]["title"] == "Preserved V15 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+    rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
 
     ti._reset_for_tests()
     index_read_model.reset_for_tests()

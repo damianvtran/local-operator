@@ -616,7 +616,7 @@ const WIRE: Record<string, WireToken> = {
 	Bi: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "team_bridge_message" }),
 	X: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "monitor_prompt" }),
 	Q: (id) =>
-		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_mcp_unavailable" }),
+		wireEntry({ id, kind: "notice", text: "t", custom_type: "session_model_switch" }),
 	I: (id) => wireEntry({ id, kind: "notice", text: "t", custom_type: "session_incident" }),
 	M: (id) =>
 		wireEntry({ id, kind: "notice", text: "n", details: { severity: "error" }, terminal: true }),
@@ -624,6 +624,22 @@ const WIRE: Record<string, WireToken> = {
 	O: (id) => wireEntry({ id, kind: "notice", text: "n" }),
 	C: (id) => wireEntry({ id, kind: "compaction", text: "Context" }),
 };
+
+it("keeps only genuine dialogue and notices in older relay frames and history", () => {
+	const marker = "session_mcp_unavailable";
+	const text = "[session warning] MCP server 'fixture' is unavailable";
+	const rows = [
+		wireEntry({ id: "typed", kind: "notice", custom_type: marker, text }),
+		wireEntry({ id: "quote", kind: "user", text }),
+		wireEntry({ id: "legacy", kind: "notice", details: { custom_kind: marker }, text, invocation_start: true }),
+		wireEntry({ id: "incident", kind: "notice", custom_type: "session_incident", text }),
+		wireEntry({ id: "untyped", kind: "notice", text }),
+	];
+	const records = toCondenseRecords(rows);
+	expect(records.map((r) => r.id)).toEqual(["quote", "incident", "untyped"]);
+	expect(records[1]?.invocationStart).toBeUndefined();
+	expect(composeCondensedEntries(rows, { live: false }).entries).toHaveLength(3);
+});
 
 /** The wire rows for one token line, through the mapper. */
 const seqWire = (spec: string): CondenseRecord[] =>
