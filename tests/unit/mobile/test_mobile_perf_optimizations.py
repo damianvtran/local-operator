@@ -28,6 +28,7 @@ import json
 import os
 import time
 import uuid
+from collections.abc import MutableMapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
 import local_operator.agent_avatar as agent_avatar
@@ -274,7 +276,7 @@ async def test_gateway_pins_identity_when_client_omits_accept_encoding_and_forwa
                     (PROOF_HEADER.encode("ascii"), _proof(signing_key).encode("ascii")),
                 ],
             }
-            sent_messages: list[dict[str, Any]] = []
+            sent_messages: list[MutableMapping[str, Any]] = []
             req_consumed = False
             park = asyncio.Event()
 
@@ -286,7 +288,7 @@ async def test_gateway_pins_identity_when_client_omits_accept_encoding_and_forwa
                 await park.wait()
                 return {"type": "http.disconnect"}
 
-            async def send(msg: dict[str, Any]) -> None:
+            async def send(msg: MutableMapping[str, Any]) -> None:
                 sent_messages.append(msg)
                 if msg.get("type") == "http.response.body" and not msg.get("more_body", False):
                     park.set()
@@ -354,7 +356,7 @@ async def test_gateway_pins_identity_when_client_omits_accept_encoding_and_forwa
                 await first_body.wait()
                 return {"type": "http.disconnect"}
 
-            async def sse_send(msg: dict[str, Any]) -> None:
+            async def sse_send(msg: MutableMapping[str, Any]) -> None:
                 if msg["type"] == "http.response.start":
                     sse_start.update(msg)
                 elif msg["type"] == "http.response.body" and msg.get("body"):
@@ -610,11 +612,12 @@ async def test_projection_delta_preserves_last_sent_across_unchanged_seed() -> N
     endpoint = next(
         r.endpoint
         for r in app.routes
-        if getattr(r, "path", "") == "/api/sessions/{session_id:str}/events"
+        if isinstance(r, Route) and r.path == "/api/sessions/{session_id:str}/events"
     )
 
-    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
     from starlette.requests import Request
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
 
     def _req(qs: str) -> Request:
         scope = {
@@ -691,7 +694,7 @@ def test_tail_param_clamping_and_inline_ui_pruning() -> None:
     assert len(sliced["transcript"]) == 20
     assert sliced["transcript"][0]["id"] == "r-40"
     assert sliced["transcript_has_older"] is True
-    assert sliced["transcript_head_pinned"] is False
+    assert "transcript_head_pinned" not in sliced
     assert set(sliced["inline_ui"]["messages"].keys()) == {"r-55"}
     # Original untouched
     assert len(frame["transcript"]) == 60
@@ -962,9 +965,9 @@ def test_remote_session_sse_bypasses_details_lazy(
     monkeypatch.setattr(
         remote_mod,
         "resolve_owner",
-        lambda _root, sid: {"session_id": sid, "owner_device_id": "peer-1"}
-        if sid == remote_sid
-        else None,
+        lambda _root, sid: (
+            {"session_id": sid, "owner_device_id": "peer-1"} if sid == remote_sid else None
+        ),
     )
     monkeypatch.setattr(remote_mod, "RemoteViews", lambda: _FakeRemoteViews())
 
@@ -990,7 +993,7 @@ def test_remote_session_sse_bypasses_details_lazy(
 
         buf = b""
 
-        async def send(msg: dict[str, Any]) -> None:
+        async def send(msg: MutableMapping[str, Any]) -> None:
             nonlocal buf
             if msg["type"] == "http.response.start":
                 assert msg["status"] == 200
@@ -1079,7 +1082,7 @@ def test_sessions_delta_upsert_remove_order_and_omits_unchanged_capabilities() -
 
 @pytest.mark.asyncio
 async def test_suppress_projections_sends_welcome_and_skips_subsequent_broadcasts() -> None:
-    from local_operator.session.runtime.server import _ClientConn, RuntimeServer
+    from local_operator.session.runtime.server import RuntimeServer, _ClientConn
 
     # Verify _projection_recipients excludes suppress_projections=True while keeping
     # normal attach + daemon connections intact.
@@ -1586,9 +1589,7 @@ async def test_notify_list_changed_gated_during_pure_token_streaming(
                 conversation_name="Original",
                 streaming=False,
                 version=12,
-                transcript=[
-                    TranscriptEntry(id="a-1", kind="assistant", text="A" * 11, final=True)
-                ],
+                transcript=[TranscriptEntry(id="a-1", kind="assistant", text="A" * 11, final=True)],
             ).to_json(),
         }
         w.write(json.dumps(done_frame).encode("utf-8") + b"\n")
@@ -1639,10 +1640,11 @@ async def test_sessions_delta_live_sse_stream_end_to_end(
     daemon.table.entries[rec.pid] = entry
     app = build_app(daemon)
     endpoint = next(
-        r.endpoint for r in app.routes if getattr(r, "path", "") == "/api/sessions/events"
+        r.endpoint for r in app.routes if isinstance(r, Route) and r.path == "/api/sessions/events"
     )
-    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
     from starlette.requests import Request
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
 
     scope = {
         "type": "http",
@@ -1674,3 +1676,320 @@ async def test_sessions_delta_live_sse_stream_end_to_end(
     assert len(delta_data["upsert"]) == 1
     assert delta_data["upsert"][0]["conversation_name"] == "Beta"
     assert "capabilities" not in (delta_data.get("fields") or {})
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 remediation regression tests (MAJOR-1..3, MINOR-1..3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prepare_phone_record_suppresses_attach_projections_on_runtime_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1: phone-started sessions suppress AttachClient broadcasts while _dial streams."""
+    from typing import cast
+
+    from local_operator.session.runtime.server import RuntimeServer
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+
+    sid = "beef12340001"
+
+    class _MiniHandle:
+        def __init__(self) -> None:
+            self._projection = SessionProjection(
+                session_id=sid,
+                pid=0,
+                kind="tui",
+                conversation_name="Prepared",
+                cwd=str(tmp_path),
+                model_label="m",
+                version=1,
+            )
+
+        @property
+        def session_projection_seed(self) -> SessionProjection:
+            return self._projection
+
+        def subscribe(self, fn: Any) -> Any:
+            self.repaint = fn
+            return lambda: None
+
+        async def refresh(self) -> None:
+            return None
+
+    handle = _MiniHandle()
+    server = RuntimeServer(cast(Any, handle), kind="tui")
+    server.start()
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=True)
+    try:
+        from local_operator.session.runtime import registry
+
+        record: SessionRecord | None = None
+        for _ in range(50):
+            found = [r for r, state in registry.scan() if state == "live" and r.session_id == sid]
+            if found:
+                record = found[0]
+                break
+            await asyncio.sleep(0.05)
+        assert record is not None
+
+        phone_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        daemon.table.session_subscribers[sid] = {phone_q}
+        await daemon._prepare_phone_record(record)
+        assert record.pid in daemon.table.entries
+        daemon.notify_watch_transition(record.pid, watching=True)
+        for _ in range(50):
+            if server.phone_watchers >= 1:
+                break
+            await asyncio.sleep(0.02)
+        assert server.phone_watchers >= 1
+
+        recipients = server._projection_recipients()
+        kinds = [conn.kind for conn in recipients]
+        assert kinds == ["daemon"]
+        assert any(c.kind == "attach" and c.suppress_projections for c in server._clients.values())
+
+        # Also verify an in-flight _dial task (before ready/writer) suppresses attach projections.
+        daemon.release_phone_view(sid)
+        entry = daemon.table.entries[record.pid]
+        if entry.writer is not None:
+            entry.writer.close()
+        entry.writer = None
+        entry.ready.clear()
+        old_dial = daemon._dial_tasks.pop(record.pid, None)
+        if old_dial is not None:
+            old_dial.cancel()
+        blocker = asyncio.Event()
+
+        async def _wait_in_flight() -> None:
+            await blocker.wait()
+
+        in_flight = asyncio.create_task(_wait_in_flight())
+        daemon._dial_tasks[record.pid] = in_flight
+        try:
+            await daemon._connect_phone(record)
+            assert any(
+                c.kind == "attach" and c.suppress_projections for c in server._clients.values()
+            )
+        finally:
+            blocker.set()
+            await in_flight
+    finally:
+        daemon.table.session_subscribers.pop(sid, None)
+        await daemon.close_phone_views()
+        for task in list(daemon._dial_tasks.values()):
+            task.cancel()
+        if daemon._dial_tasks:
+            await asyncio.gather(*daemon._dial_tasks.values(), return_exceptions=True)
+        server.close()
+
+
+def test_durable_fold_cache_respects_hide_cross_session_toggle_without_invalidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2: toggling hide_cross_session without invalidate_all() never poisons capped fold."""
+    cfg = tmp_path / "cfg"
+    sid = "c0ffeec0ffee"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+
+    tr = Transcript(sdir)
+    asyncio.run(tr.append_message(Message.user("ping peer", id="u-1")))
+    asyncio.run(
+        tr.append_message(
+            Message.assistant(
+                "sending",
+                id="a-1",
+                tool_calls=[
+                    ToolCall(
+                        id="c-send",
+                        name="send",
+                        arguments={"target": "other", "message": "secret"},
+                    )
+                ],
+            )
+        )
+    )
+    asyncio.run(
+        tr.append_message(
+            Message.tool_result(
+                ToolResult(
+                    tool_call_id="c-send",
+                    tool_name="send",
+                    content=[TextContent(text="delivered")],
+                )
+            )
+        )
+    )
+    _durable_fold_cache().invalidate_all()
+
+    hidden = False
+    monkeypatch.setattr("local_operator.cross_session.cross_session_hidden", lambda: hidden)
+    monkeypatch.setattr("local_operator.mobile.projection.cross_session_hidden", lambda: hidden)
+
+    p_shown = _durable_projection(sid)
+    assert p_shown is not None
+    assert any(row.tool_name == "send" for row in p_shown.transcript)
+
+    # Flip hide_cross_session -> True WITHOUT calling invalidate_all()
+    hidden = True
+    p_hidden = _durable_projection(sid)
+    assert p_hidden is not None
+    assert not any(row.tool_name == "send" for row in p_hidden.transcript)
+
+    # Flip back -> False restores the cross-session row
+    hidden = False
+    p_restored = _durable_projection(sid)
+    assert p_restored is not None
+    assert any(row.tool_name == "send" for row in p_restored.transcript)
+
+
+@pytest.mark.asyncio
+async def test_summaries_refreshes_durable_rows_when_monotonic_below_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3: cold and invalidated SessionTable refreshes durable rows when monotonic() < 10s."""
+    cfg = tmp_path / "cfg"
+    sid = "100000000001"
+    sdir = cfg / "sessions" / sid
+    sdir.mkdir(parents=True)
+    await Transcript(sdir).append_message(Message.user("hello", id="u-1"))
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    monkeypatch.setattr(daemon_module.time, "monotonic", lambda: 3.0)
+
+    table = SessionTable()
+    cold_rows = await table.summaries()
+    assert any(r["session_id"] == sid for r in cold_rows)
+
+    # Add a second session, structurally invalidate while monotonic() is still 3.0
+    sid2 = "100000000002"
+    sdir2 = cfg / "sessions" / sid2
+    sdir2.mkdir(parents=True)
+    await Transcript(sdir2).append_message(Message.user("second", id="u-2"))
+    table.invalidate_durable_rows()
+    rebuilt_rows = await table.summaries()
+    ids = {r["session_id"] for r in rebuilt_rows}
+    assert {sid, sid2}.issubset(ids)
+
+
+@pytest.mark.asyncio
+async def test_request_log_records_entry_when_send_raises_on_response_start(
+    tmp_path: Path,
+) -> None:
+    """MINOR-1: if send() raises on http.response.start, the failed request is still logged."""
+    log_path = tmp_path / "requests.log"
+    req_log = RequestLog(log_path)
+
+    async def inner_app(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    wrapped = req_log.middleware(inner_app)
+
+    async def boom_send(msg: MutableMapping[str, Any]) -> None:
+        raise RuntimeError("client disconnected during start")
+
+    async def dummy_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/sessions",
+        "headers": [],
+    }
+    with pytest.raises(RuntimeError, match="client disconnected"):
+        await wrapped(scope, dummy_receive, boom_send)
+    req_log.close()
+
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 1
+    assert lines[0]["path"] == "/api/sessions"
+    assert lines[0]["status"] == 500
+
+
+@pytest.mark.asyncio
+async def test_push_maintenance_runs_tick_then_heartbeat_sequentially_and_isolates_count_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-2: detached push task runs tick -> heartbeat sequentially and catches count errors."""
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    order: list[str] = []
+    done_ev = asyncio.Event()
+
+    async def broken_count() -> None:
+        order.append("count_err")
+        raise RuntimeError("transient attention read failure")
+
+    class _FakeWorker:
+        def tick(self) -> None:
+            order.append("worker_tick")
+
+    class _FakeLane:
+        def heartbeat(self) -> None:
+            order.append("lane_heartbeat")
+            done_ev.set()
+
+    monkeypatch.setattr(daemon, "_maybe_refresh_push_count_on_scan", broken_count)
+    monkeypatch.setattr(daemon, "_maybe_arm_push_lane", lambda: asyncio.sleep(0))
+    worker = _FakeWorker()
+    lane = _FakeLane()
+
+    # Run via detached maintenance helper directly: count error is caught, heartbeat still runs
+    task = asyncio.create_task(daemon._run_push_maintenance(worker, lane))
+    await asyncio.wait_for(task, timeout=2.0)
+    assert order == ["count_err", "lane_heartbeat"]
+
+    # When count succeeds, tick strictly precedes heartbeat
+    order.clear()
+    monkeypatch.setattr(daemon, "_maybe_refresh_push_count_on_scan", lambda: asyncio.sleep(0))
+    task2 = asyncio.create_task(daemon._run_push_maintenance(worker, lane))
+    await asyncio.wait_for(task2, timeout=2.0)
+    assert order == ["worker_tick", "lane_heartbeat"]
+
+
+@pytest.mark.asyncio
+async def test_gzip_middleware_merges_multiple_accept_encoding_headers() -> None:
+    """MINOR-3: multiple Accept-Encoding header lines are joined before negotiation."""
+    payload = json.dumps({"items": ["x" * 200 for _ in range(20)]}).encode("utf-8")
+
+    async def inner_app(scope: Any, receive: Any, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+    mw = daemon_module._GzipMiddleware(inner_app)
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg: MutableMapping[str, Any]) -> None:
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/test",
+        "headers": [
+            (b"accept-encoding", b"br"),
+            (b"accept-encoding", b"gzip"),
+        ],
+    }
+    await mw(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    hdrs = {k.decode().lower(): v.decode() for k, v in start["headers"]}
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert hdrs.get("content-encoding") == "gzip"
+    assert "accept-encoding" in hdrs.get("vary", "").lower()
+    assert gzip.decompress(body) == payload

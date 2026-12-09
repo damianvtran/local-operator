@@ -1116,7 +1116,7 @@ class SessionTable:
         # concurrent list consumers pay one scan, not N. The merged summary list
         # is cached separately because the merge itself walks every live entry.
         self._durable_rows_cache: dict[str, Any] | None = None
-        self._durable_rows_at = 0.0
+        self._durable_rows_at: float | None = None
         self._sessions_dir_mtime_ns: int | None = None
         self._durable_rows_task: asyncio.Task[dict[str, Any]] | None = None
         # The last durable listing that was actually READ, kept SEPARATELY from
@@ -1243,7 +1243,7 @@ class SessionTable:
         archive, temporary reap) where on-disk session membership moved.
         """
         self._durable_rows_cache = None
-        self._durable_rows_at = 0.0
+        self._durable_rows_at = None
         self._sessions_dir_mtime_ns = None
         # ``_durable_rows_last_good`` is deliberately NOT cleared: this method
         # is about the cache being STALE, and a re-read that then fails has to
@@ -1447,11 +1447,17 @@ class SessionTable:
 
         async def _build() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             rows = self._durable_rows_cache
-            # Refresh the expensive 100-dir durable walk only when:
-            # (a) cold / structurally invalidated (`rows is None` and never attempted),
+            # Refresh the expensive 100-dir durable walk when:
+            # (a) cold / structurally invalidated (`_durable_rows_at` is None/<=0,
+            #     or `rows is None` and not backing off a degraded store read),
             # (b) `DURABLE_ROWS_TTL_S` (10 s) has elapsed since the last attempt, or
             # (c) the `sessions/` directory's `st_mtime_ns` moved (session added/removed).
-            needs_durable_refresh = time.monotonic() - self._durable_rows_at >= DURABLE_ROWS_TTL_S
+            needs_durable_refresh = (
+                self._durable_rows_at is None
+                or self._durable_rows_at <= 0.0
+                or (rows is None and not self._durable_listing_degraded)
+                or (time.monotonic() - self._durable_rows_at) >= DURABLE_ROWS_TTL_S
+            )
             if not needs_durable_refresh and self._sessions_dir_mtime_ns is not None:
                 from local_operator.paths import config_dir as _cfg_dir
 
@@ -2986,7 +2992,7 @@ def _durable_projection(
             projection.transcript_head_pinned = state.capped_head_pinned
             projection.transcript_opener_absent = state.capped_opener_absent
             projection.version = 1
-        elif state.render_matches_plain_fold:
+        elif state.render_matches_plain_fold and state.render_hide_cross == hide_cross:
             projection.transcript_opener_absent = False
             projection.transcript_has_older = False
             projection.transcript = fold._cap_tail(list(state.render))
@@ -3046,9 +3052,7 @@ def _durable_projection(
                     status = "parked"
                 elif status in ("interrupted", "gone"):
                     status = "cancelled"
-                parent_id = (
-                    str(record["parent_job_id"]) if record.get("parent_job_id") else None
-                )
+                parent_id = str(record["parent_job_id"]) if record.get("parent_job_id") else None
                 peers = [item for item in by_parent.get(parent_id, []) if item != job_id]
                 ancestors: list[str] = []
                 ancestor_ids: list[str] = []
@@ -3477,10 +3481,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
             None,
         )
     todos_open = sum(
-        1
-        for phase in p.todos
-        for todo in phase.items
-        if todo.status in ("pending", "blocked")
+        1 for phase in p.todos for todo in phase.items if todo.status in ("pending", "blocked")
     )
     return (
         entry.ended,
@@ -4777,9 +4778,7 @@ def _projection_seed_event(frame: dict[str, Any], have: str | None) -> str:
             if key in frame:
                 unchanged[key] = frame[key]
         return _sse("unchanged", unchanged)
-    extra: dict[str, Any] = {
-        key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame
-    }
+    extra: dict[str, Any] = {key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame}
     extra["digest"] = digest
     return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
 
@@ -4790,9 +4789,7 @@ def _projection_live_event(frame: dict[str, Any], have: str | None) -> str:
     if have is None:
         return _sse("projection", frame)
     digest, canonical = _frame_digest_and_canonical(frame, _PROJECTION_CLOCK_FIELDS)
-    extra: dict[str, Any] = {
-        key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame
-    }
+    extra: dict[str, Any] = {key: frame[key] for key in _PROJECTION_CLOCK_FIELDS if key in frame}
     extra["digest"] = digest
     return f"event: projection\ndata: {_splice_json_fields(canonical, extra)}\n\n"
 
@@ -5286,9 +5283,7 @@ class _InlineUiProjectionQueue(_LatestProjectionQueue):
     """A phone viewer that opted in to an overlay on its projection snapshots."""
 
 
-def _latest_projection_frame(
-    queue: "asyncio.Queue[Any]", frame: Any
-) -> dict[str, Any]:
+def _latest_projection_frame(queue: "asyncio.Queue[Any]", frame: Any) -> dict[str, Any]:
     """Drain ``queue`` and return the one frame the phone would have ended on.
 
     Projection frames are FULL snapshots (``SessionProjection``: repaints, never
@@ -5580,8 +5575,11 @@ class MobileDaemon:
         self._start_receipts: StartReceipts | None = None
         # Single-flight background tasks for detached push tick / heartbeat so
         # slow outbound push network calls never stall the 2 s registry scan.
-        self._push_tick_task: asyncio.Task[None] | None = None
-        self._push_heartbeat_task: asyncio.Task[None] | None = None
+        # Single-flight detached push maintenance task (worker tick followed
+        # sequentially by credentials heartbeat) so slow outbound push HTTP
+        # calls never stall the 2 s registry scan loop while preserving ADR
+        # §3.2 literal 3 ordering.
+        self._push_maintenance_task: asyncio.Task[None] | None = None
 
     def transfer_receipts(self) -> TransferReceipts:
         """The one :class:`TransferReceipts` for this daemon's config root.
@@ -6153,24 +6151,16 @@ class MobileDaemon:
             await self._cancel_push_tasks()
 
     async def _cancel_push_tasks(self) -> None:
-        tasks = [
-            task
-            for task in (self._push_tick_task, self._push_heartbeat_task)
-            if task is not None and not task.done()
-        ]
-        for task in tasks:
+        task = self._push_maintenance_task
+        if task is not None and not task.done():
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._push_tick_task = None
-        self._push_heartbeat_task = None
+            await asyncio.gather(task, return_exceptions=True)
+        self._push_maintenance_task = None
 
     async def _run_push_worker_tick(self, push_worker: Any) -> None:
-        await self._maybe_refresh_push_count_on_scan()
         try:
-            await asyncio.wait_for(
-                asyncio.to_thread(push_worker.tick), timeout=PUSH_TICK_TIMEOUT_S
-            )
+            await self._maybe_refresh_push_count_on_scan()
+            await asyncio.wait_for(asyncio.to_thread(push_worker.tick), timeout=PUSH_TICK_TIMEOUT_S)
         except Exception:  # noqa: BLE001 — a push fault must not cost the tick
             logger.warning("push worker tick failed", exc_info=True)
 
@@ -6181,6 +6171,15 @@ class MobileDaemon:
             )
         except Exception:  # noqa: BLE001 — a push fault must not cost the tick
             logger.warning("push heartbeat failed", exc_info=True)
+
+    async def _run_push_maintenance(self, push_worker: Any, push_lane: Any) -> None:
+        if push_worker is not None:
+            await self._run_push_worker_tick(push_worker)
+        # The 15-minute credentials heartbeat (ADR §3.2 literal 3), strictly
+        # after the worker so an emit that just carried the block resets its
+        # clock first.
+        if push_lane is not None:
+            await self._run_push_lane_heartbeat(push_lane)
 
     async def _scan_once(self, *, detach_push: bool = False) -> None:
         if not getattr(self, "_attention_bootstrapped", False):
@@ -6391,25 +6390,15 @@ class MobileDaemon:
         # fault is not a reason to skip anything else the scan does.
         await self._maybe_arm_push_lane()
         push_worker = self.push_worker
-        if push_worker is not None:
-            if detach_push:
-                if self._push_tick_task is None or self._push_tick_task.done():
-                    self._push_tick_task = asyncio.create_task(
-                        self._run_push_worker_tick(push_worker)
-                    )
-            else:
-                await self._run_push_worker_tick(push_worker)
-        # The 15-minute credentials heartbeat (ADR §3.2 literal 3), after the
-        # worker so an emit that just carried the block resets its clock first.
         push_lane = self.push_lane
-        if push_lane is not None:
+        if push_worker is not None or push_lane is not None:
             if detach_push:
-                if self._push_heartbeat_task is None or self._push_heartbeat_task.done():
-                    self._push_heartbeat_task = asyncio.create_task(
-                        self._run_push_lane_heartbeat(push_lane)
+                if self._push_maintenance_task is None or self._push_maintenance_task.done():
+                    self._push_maintenance_task = asyncio.create_task(
+                        self._run_push_maintenance(push_worker, push_lane)
                     )
             else:
-                await self._run_push_lane_heartbeat(push_lane)
+                await self._run_push_maintenance(push_worker, push_lane)
 
     async def _maybe_refresh_push_count_on_scan(self) -> None:
         """Scan-loop gate around :meth:`_refresh_push_count`.
@@ -7015,7 +7004,12 @@ class MobileDaemon:
             or session_id in self._session_starts
         )
 
-    def _schedule_phone_attach(self, record: SessionRecord) -> asyncio.Task[None] | None:
+    def _schedule_phone_attach(
+        self,
+        record: SessionRecord,
+        *,
+        suppress_projections: bool | None = None,
+    ) -> asyncio.Task[None] | None:
         """One real viewer per OPEN phone route, never per adopted runtime.
 
         Modern runtimes count authenticated attach clients for idle residency;
@@ -7039,7 +7033,9 @@ class MobileDaemon:
         if client is not None:
             client.close()
         self._phone_generations[session_id] = generation
-        task = asyncio.create_task(self._connect_phone(record))
+        task = asyncio.create_task(
+            self._connect_phone(record, suppress_projections=suppress_projections)
+        )
         self._phone_attach_tasks[session_id] = task
 
         def finished(done: asyncio.Task[None]) -> None:
@@ -7051,7 +7047,12 @@ class MobileDaemon:
         task.add_done_callback(finished)
         return task
 
-    async def _connect_phone(self, record: SessionRecord) -> None:
+    async def _connect_phone(
+        self,
+        record: SessionRecord,
+        *,
+        suppress_projections: bool | None = None,
+    ) -> None:
         from local_operator.mobile.attach_client import AttachClient
 
         session_id = record.session_id
@@ -7122,14 +7123,19 @@ class MobileDaemon:
                 self.table.notify_list_changed()
             _fan_out(entry, self)
 
-        existing = self.table.entries.get(record.pid)
-        dial_active = (
-            existing is not None
-            and existing.record.control_key == record.control_key
-            and existing.ready.is_set()
-            and existing.writer is not None
-            and not existing.ended
-        )
+        if suppress_projections is None:
+            existing = self.table.entries.get(record.pid)
+            dial_task = self._dial_tasks.get(record.pid)
+            dial_in_flight = (
+                self.dial_registrants and dial_task is not None and not dial_task.done()
+            )
+            dial_active = (
+                existing is not None
+                and existing.record.control_key == record.control_key
+                and not existing.ended
+                and ((existing.ready.is_set() and existing.writer is not None) or dial_in_flight)
+            )
+            suppress_projections = dial_active
         client = AttachClient(
             repaint,
             lambda _reason: None,
@@ -7137,12 +7143,12 @@ class MobileDaemon:
             # ADR 0009: this viewer carries the phone's input (see the control
             # socket's auth frame).
             origin="mobile",
-            # When ``_dial`` already streams live projections for this owner,
-            # suppress duplicate 30 Hz projection traffic on the viewer socket
-            # while keeping residency, ``welcome`` identity verification, and
-            # ``phone_viewer``. When no ``_dial`` socket is active yet, keep
-            # projections enabled so the viewer link relays repaints directly.
-            suppress_projections=dial_active,
+            # When ``_dial`` already streams (or is connecting to stream) live
+            # projections for this owner, suppress duplicate 30 Hz projection
+            # traffic on the viewer socket while keeping residency, ``welcome``
+            # identity verification, and ``phone_viewer``. Standalone viewer
+            # links without ``_dial`` keep projections enabled.
+            suppress_projections=suppress_projections,
             # A PROMPT RAISED FOR A RELAY'S OWN SIGNATURE NAMES THE SESSION IN THE
             # LOG (UX round 6, U3 = design round 6, D3). There is no human at this
             # process's terminal — the person who asked is on the phone, and the
@@ -7303,7 +7309,10 @@ class MobileDaemon:
         await self._cancel_push_tasks()
 
     async def _prepare_phone_record(self, record: SessionRecord) -> None:
-        task = self._schedule_phone_attach(record)
+        # ``_prepare_phone_record`` immediately starts ``_dial`` below and awaits
+        # its readiness, so suppress duplicate live broadcasts on the viewer link
+        # while still receiving ``welcome`` to populate ``table.entries``.
+        task = self._schedule_phone_attach(record, suppress_projections=True)
         if task is not None:
             await task
         entry = self.table.entries[record.pid]
@@ -8949,11 +8958,11 @@ def build_app(daemon: MobileDaemon):
                 # conversation opens meanwhile.
                 daemon.leave_phone_view(session_id)
 
-        temporary_memo: list[Any] = [None, -1.0]
+        temporary_memo: list[Any] = [None, None]
 
         async def _refresh_temporary() -> None:
             now = time.monotonic()
-            if now - temporary_memo[1] <= 5.0:
+            if temporary_memo[1] is not None and now - temporary_memo[1] <= 5.0:
                 return
             from local_operator.paths import config_dir
             from local_operator.session.temporary import RowProjector
@@ -10365,9 +10374,7 @@ def build_app(daemon: MobileDaemon):
             try:
                 state = _durable_fold_cache().load(directory)
             except Exception:  # noqa: BLE001 — unreadable journal is 404, not 500
-                logger.debug(
-                    "entry details: durable fold failed for %s", session_id, exc_info=True
-                )
+                logger.debug("entry details: durable fold failed for %s", session_id, exc_info=True)
                 return True, None
             matched = _match_entry(state.render, entry_id)
             if matched is None:
@@ -11979,6 +11986,7 @@ def build_app(daemon: MobileDaemon):
         if not models.valid_item_id(item_id):
             return JSONResponse({"error": "invalid item id"}, status_code=422)
         try:
+
             def _load_notification_detail() -> dict[str, Any] | None:
                 loaded = inbox.detail(
                     config_dir(),
@@ -13420,9 +13428,7 @@ def build_app(daemon: MobileDaemon):
             return denied
         from local_operator.paths import config_dir
 
-        return await _project_call(
-            mobile_projects.list_payload, config_dir(), etag_request=request
-        )
+        return await _project_call(mobile_projects.list_payload, config_dir(), etag_request=request)
 
     async def api_project_create(request: Request) -> Response:
         """Create one project from ``{name, description?, status?, tags?}``.
@@ -15665,11 +15671,11 @@ class _GzipMiddleware:
             await self.app(scope, receive, send)
             return
         is_head = str(scope.get("method") or "GET").upper() == "HEAD"
-        accept_encoding = ""
-        for name, value in scope.get("headers") or ():
-            if name.lower() == b"accept-encoding":
-                accept_encoding = value.decode("latin-1")
-                break
+        accept_encoding = ", ".join(
+            value.decode("latin-1")
+            for name, value in (scope.get("headers") or ())
+            if name.lower() == b"accept-encoding"
+        )
         wants_gzip = (not is_head) and _accepts_gzip(accept_encoding)
 
         passthrough = False
@@ -15812,11 +15818,7 @@ def _etag_json_response(
         if etag_payload is not None
         else None
     )
-    raw = (
-        hash_raw
-        if etag_payload is None
-        else None
-    )
+    raw = hash_raw if etag_payload is None else None
     if hash_raw is None:
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         hash_raw = raw

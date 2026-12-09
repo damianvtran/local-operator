@@ -272,6 +272,10 @@ class DurableFoldState:
     #: (no peer-cycle display records and no >8 KiB tool-output truncation), so
     #: ``_durable_projection`` can cap ``render`` directly instead of folding twice.
     render_matches_plain_fold: bool = False
+    #: Value of ``cross_session_hidden()`` active when ``render`` was built (or
+    #: ``None`` if a toggle raced the fold); ``_durable_projection`` reuses
+    #: ``render`` only when this matches the current visibility setting.
+    render_hide_cross: bool | None = None
     #: Cached capped fold output for ``_durable_projection``, keyed by
     #: ``(fingerprint, hide_cross_session)`` so warm opens/reconnects avoid
     #: re-running ``ProjectionFold.fold_history`` and roster construction.
@@ -490,12 +494,17 @@ class DurableFoldCache:
                     if isinstance(details, dict):
                         _track_supplement(state.supplements, details)
         if rebuild_render:
+            from local_operator.cross_session import cross_session_hidden
+
+            hide_before = cross_session_hidden()
             state.render = _fold(
                 state.history,
                 state.directory,
                 invocation_start_message_ids=state.invocation_start_ids,
             )
+            hide_after = cross_session_hidden()
             state.render_matches_plain_fold = _render_matches_plain_fold(state.render)
+            state.render_hide_cross = hide_before if hide_before == hide_after else None
             state.capped_key = None
             state.capped_transcript = None
         state.roster_fingerprint = None
@@ -628,12 +637,17 @@ class DurableFoldCache:
         kept_ids = {m.id for m in state.history}
         state.invocation_start_ids = inv_ids & kept_ids
         state.pending_invocation_start = pending_inv
+        from local_operator.cross_session import cross_session_hidden
+
+        hide_before = cross_session_hidden()
         state.render = _fold(
             state.history,
             state.directory,
             invocation_start_message_ids=state.invocation_start_ids,
         )
+        hide_after = cross_session_hidden()
         state.render_matches_plain_fold = _render_matches_plain_fold(state.render)
+        state.render_hide_cross = hide_before if hide_before == hide_after else None
         state.capped_key = None
         state.capped_transcript = None
         state.roster_fingerprint = None

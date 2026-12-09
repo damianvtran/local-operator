@@ -1462,9 +1462,9 @@ def parse_tail_param(raw: str | None) -> int | None:
 def tail_slice_frame(frame: dict[str, Any], *, tail: int | None) -> dict[str, Any]:
     """Slice ``frame['transcript']`` to its newest ``tail`` rows when larger.
 
-    Sets ``transcript_has_older=True`` and ``transcript_head_pinned=False`` (an
-    unpinned seed lets clients paginate cleanly from the oldest tail row without
-    duplicating the opener) and prunes ``inline_ui.messages`` to surviving ids.
+    Sets ``transcript_has_older=True``, omits ``transcript_head_pinned`` (sparse
+    unpinned seed so clients paginate cleanly from the oldest tail row without
+    duplicating the opener), and prunes ``inline_ui.messages`` to surviving ids.
     Never mutates ``frame``.
     """
     if tail is None:
@@ -1476,7 +1476,7 @@ def tail_slice_frame(frame: dict[str, Any], *, tail: int | None) -> dict[str, An
     out = dict(frame)
     out["transcript"] = sliced
     out["transcript_has_older"] = True
-    out["transcript_head_pinned"] = False
+    out.pop("transcript_head_pinned", None)
     inline_ui = out.get("inline_ui")
     if isinstance(inline_ui, dict):
         messages = inline_ui.get("messages")
@@ -1657,9 +1657,7 @@ def build_projection_delta(
         for k, v in curr.items()
         if k not in _PROJECTION_DELTA_TOP_KEYS and (k not in prev or prev[k] != v)
     }
-    remove_meta = [
-        k for k in prev if k not in _PROJECTION_DELTA_TOP_KEYS and k not in curr
-    ]
+    remove_meta = [k for k in prev if k not in _PROJECTION_DELTA_TOP_KEYS and k not in curr]
 
     delta: dict[str, Any] = {
         "session_id": curr.get("session_id", ""),
@@ -1710,14 +1708,10 @@ def build_sessions_delta(
     ]
     remove = [sid for sid in prev_by_id if sid not in curr_by_id]
     prev_order = [
-        row["session_id"]
-        for row in prev_sessions
-        if isinstance(row, dict) and "session_id" in row
+        row["session_id"] for row in prev_sessions if isinstance(row, dict) and "session_id" in row
     ]
     curr_order = [
-        row["session_id"]
-        for row in curr_sessions
-        if isinstance(row, dict) and "session_id" in row
+        row["session_id"] for row in curr_sessions if isinstance(row, dict) and "session_id" in row
     ]
     fields = {
         k: v

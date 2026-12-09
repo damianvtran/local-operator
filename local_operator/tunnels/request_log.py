@@ -231,21 +231,28 @@ class RequestLog:
 
             async def logged_send(message: MutableMapping[str, Any]) -> None:
                 kind_ = message.get("type")
-                entry: dict[str, Any] | None = None
+                status: int | None = None
+                should_log = False
                 if kind_ == "http.response.start":
                     headers = list(message.get("headers") or [])
                     if not any(name.lower() == REQUEST_ID_HEADER for name, _ in headers):
                         headers.append((REQUEST_ID_HEADER, identifier.encode("ascii")))
                         message["headers"] = headers
-                    entry = claim(int(message.get("status", 0)))
+                    status = int(message.get("status", 0))
+                    should_log = True
                 elif kind_ == "websocket.accept":
-                    entry = claim(101)
+                    status = 101
+                    should_log = True
                 elif kind_ == "websocket.close" and not written:
                     # Closed before accepting: the handshake was refused.
-                    entry = claim(403)
+                    status = 403
+                    should_log = True
                 await send(message)
-                if entry is not None:
-                    await persist(entry)
+                # Claim only after ``send`` succeeds: if ``send`` raises on
+                # ``http.response.start``, ``written`` stays False so the
+                # ``except`` / ``finally`` path still records the failed request.
+                if should_log:
+                    await persist(claim(status))
 
             try:
                 await app(scope, receive, logged_send)
