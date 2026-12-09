@@ -153,6 +153,11 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # primary checkout's. `PYTHON` is taken above, hence TEST_PYTHON. The script is
 # stdlib-only, so it is launched with the first of $TEST_PYTHON, .venv and
 # python3 that exists — only so that refusal can print.
+#
+# RESUME=1 continues an interrupted run from its per-test record (same head and
+# selection only; the record path is printed at start). MEMORY_MB=N sets the
+# run_bounded guard ceiling explicitly (0 = off); without it a missing or zero
+# inherited budget defaults to the cgroup's memory.max (see the script).
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	launcher=python3; \
@@ -161,7 +166,9 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 			launcher="$$candidate"; break; \
 		fi; \
 	done; \
-	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence
+	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence \
+		$(if $(filter-out 0,$(RESUME)),--resume) \
+		$(if $(MEMORY_MB),--memory-mb "$(MEMORY_MB)")
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test

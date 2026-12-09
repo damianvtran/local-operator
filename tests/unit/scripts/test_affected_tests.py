@@ -13,6 +13,7 @@ credential helper or ambient config can reach the result.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -502,6 +503,11 @@ class _FakePopen:
     # (exists, mode) of the child's TMPDIR at launch time: it must be a live
     # private dir while the child runs, and gone once main() returns.
     tmp_seen: list[tuple[bool, int]] = []
+    #: The done-ids file's content at launch (None: no resume deselection).
+    done_seen: list[list[str] | None] = []
+    plugin_lines: list[dict[str, Any]] = []
+    summary = "1 passed in 0.0s\n"
+    rc = 0
 
     def __init__(self, argv: list[str], **kwargs: object) -> None:
         type(self).launched.append(list(argv))
@@ -511,10 +517,17 @@ class _FakePopen:
         tmp = env.get("TMPDIR", "")
         exists = bool(tmp) and os.path.isdir(tmp)
         type(self).tmp_seen.append((exists, os.stat(tmp).st_mode & 0o777 if exists else 0))
-        self.stdout = iter(["1 passed in 0.0s\n"])
+        done = env.get(affected_tests.DONE_ENV)
+        type(self).done_seen.append(Path(done).read_text().split() if done else None)
+        # Stand in for the progress plugin the real child loads from the env.
+        record = env.get(affected_tests.RECORD_ENV)
+        if record and type(self).plugin_lines:
+            with open(record, "a", encoding="utf-8") as fh:
+                fh.writelines(json.dumps(line) + "\n" for line in type(self).plugin_lines)
+        self.stdout = iter([type(self).summary])
 
     def wait(self) -> int:
-        return 0
+        return type(self).rc
 
 
 def _main_argv(
@@ -524,30 +537,86 @@ def _main_argv(
     return launched, out
 
 
+#: The selection `_main_run` passes, in order.
+MAIN_PATHS = [
+    "tests/unit/test_alpha.py",
+    "tests/unit/test_alpha_more.py",
+    "tests/unit/test_alphabet.py",
+    "tests/unit/tui/test_widget.py",
+    "tests/unit/test_guard.py",
+]
+
+
+def _fake_proc(
+    root: Path,
+    *,
+    cgroup: str | None = None,
+    limits: dict[str, str] | None = None,
+    available_kb: int | None = 64 * 1024 * 1024,
+) -> tuple[Path, Path]:
+    """A fake /proc and /sys/fs/cgroup: `cgroup` is this process's v2 path,
+    `limits` maps cgroup dirs (relative) to their memory.max content."""
+    proc, cg = root / "proc", root / "cgroup"
+    (proc / "self").mkdir(parents=True, exist_ok=True)
+    cg.mkdir(parents=True, exist_ok=True)
+    if cgroup is not None:
+        (proc / "self" / "cgroup").write_text(f"0::{cgroup}\n")
+    for rel, value in (limits or {}).items():
+        (cg / rel).mkdir(parents=True, exist_ok=True)
+        (cg / rel / "memory.max").write_text(value + "\n")
+    if available_kb is not None:
+        (proc / "meminfo").write_text(
+            f"MemTotal: {available_kb * 2} kB\nMemAvailable: {available_kb} kB\n"
+        )
+    return proc, cg
+
+
+def _use_proc(monkeypatch: pytest.MonkeyPatch, proc_cg: tuple[Path, Path]) -> None:
+    monkeypatch.setattr(affected_tests, "PROC_ROOT", proc_cg[0])
+    monkeypatch.setattr(affected_tests, "CGROUP_ROOT", proc_cg[1])
+
+
+#: #5008's shape: a 6000M systemd scope inside an unlimited slice.
+SCOPE = "/system.slice/lop-heavy-1.scope"
+SCOPE_LIMITS = {"system.slice": "max", SCOPE.lstrip("/"): str(6000 * 1024 * 1024)}
+
+
 def _main_run(
-    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *extra: str
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+    rc: int = 0,
+    head: str = "c" * 40,
+    paths: list[str] | None = None,
+    inherited: str | None = None,
 ) -> tuple[list[list[str]], str, str]:
     _FakePopen.launched = []
     _FakePopen.envs = []
     _FakePopen.tmp_seen = []
+    _FakePopen.done_seen = []
     # Popen is the module-global one, so git must not run under the fake:
-    # pin the head identity instead of letting `_head_identity` shell out.
-    monkeypatch.setattr(affected_tests, "_head_identity", lambda root: "c" * 40)
+    # pin the head identity instead of letting `_head_identity` shell out,
+    # and the record dir instead of `git rev-parse --absolute-git-dir`.
+    monkeypatch.setattr(affected_tests, "_head_identity", lambda root: head)
+    monkeypatch.setattr(affected_tests, "record_dir", lambda root: tree / ".git-records")
+    # No cgroup limit and plenty available unless a test pins its own, so the
+    # memory term never binds by accident on the host running the suite.
+    if affected_tests.PROC_ROOT == Path("/proc"):
+        _use_proc(monkeypatch, _fake_proc(tree / ".fakeproc"))
+    if inherited is None:
+        monkeypatch.delenv(affected_tests.RESOLVED_MEMORY_MB_ENV, raising=False)
+    else:
+        monkeypatch.setenv(affected_tests.RESOLVED_MEMORY_MB_ENV, inherited)
     # The same goes for the interpreter probe (real-path tested below).
     monkeypatch.setattr(affected_tests, "check_interpreter", lambda chosen, root, env: [])
     monkeypatch.delenv("TEST_PYTHON", raising=False)
     monkeypatch.setattr(affected_tests.subprocess, "Popen", _FakePopen)
     monkeypatch.setattr(affected_tests.os, "cpu_count", lambda: 14)
     monkeypatch.delenv(affected_tests.WORKERS_ENV, raising=False)
-    paths = [
-        "tests/unit/test_alpha.py",
-        "tests/unit/test_alpha_more.py",
-        "tests/unit/test_alphabet.py",
-        "tests/unit/tui/test_widget.py",
-        "tests/unit/test_guard.py",
-    ]
-    rc = affected_tests.main(["--root", str(tree), "--evidence", *paths, *extra])
-    assert rc == 0
+    selected = MAIN_PATHS if paths is None else paths
+    got = affected_tests.main(["--root", str(tree), "--evidence", *selected, *extra])
+    assert got == rc
     captured = capsys.readouterr()
     return _FakePopen.launched, captured.out, captured.err
 
@@ -562,7 +631,8 @@ def test_main_evidence_runs_capped(
 ) -> None:
     launched, out = _main_argv(tree, monkeypatch, capsys)
     assert len(launched) == 1 and _width(launched[0]) == "4"
-    assert "- workers: `-n 4` (default cap: min(4, 14 cpus, 5 targets))" in out
+    assert "- workers: `-n 4` (default cap: min(4, 14 cpus, 5 targets, 32 by memory:" in out
+    assert "memory binds" not in out
     assert "chunked" not in out
 
     monkeypatch.setenv(affected_tests.WORKERS_ENV, "2")
@@ -591,6 +661,380 @@ def test_main_chunk_runs_one_invocation_per_target(
 
     launched, _ = _main_argv(tree, monkeypatch, capsys, "--chunk", "--workers", "2")
     assert len(launched) == 5 and all(_width(argv) == "2" for argv in launched)
+
+
+# --- memory budget and width (#5008) ----------------------------------------
+#
+# #5008: 239 targets from a bash call with memory_mb=0 ran `-n 4` with the
+# guard off and the 6000M scope OOM-killed it at ~81%. Every case reads fake
+# cgroup/procfs files through the PROC_ROOT/CGROUP_ROOT seam: no real run.
+
+
+@pytest.mark.parametrize("inherited", [None, "0"])
+def test_no_budget_in_a_6000m_scope_turns_the_guard_on_and_sizes_n3(
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    inherited: str | None,
+) -> None:
+    _use_proc(monkeypatch, _fake_proc(tree / "p", cgroup=SCOPE, limits=SCOPE_LIMITS))
+    env = {} if inherited is None else {affected_tests.RESOLVED_MEMORY_MB_ENV: inherited}
+    budget = affected_tests.resolve_memory_budget(None, env)
+    assert (budget.ceiling_mb, budget.flag) == (5400, 5400)  # 90% of 6000 MiB
+    assert "cgroup memory.max 6000 MiB" in budget.source
+    workers, reason = affected_tests.resolve_workers(
+        239, env={}, cpu_count=8, memory_mb=budget.sizing_mb
+    )
+    assert workers == 3  # #5008 ran -n 4 here
+    assert "3 by memory" in reason and reason.endswith("memory binds")
+
+    # The real main path: run_bounded is handed the ceiling, pytest the width.
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, inherited=inherited)
+    argv = launched[0]
+    assert argv[argv.index("--memory-mb") + 1] == "5400"
+    assert _width(argv) == "3"
+    assert "- memory budget: 5400 MiB (default: 90% of cgroup memory.max 6000 MiB at " in out
+    assert ("inherited budget 0" in out) == (inherited == "0")
+    assert "memory binds" in out
+
+
+def test_the_smallest_finite_ancestor_limit_wins_and_fallbacks_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = {**SCOPE_LIMITS, "system.slice": str(4000 * 1024 * 1024)}
+    _use_proc(monkeypatch, _fake_proc(tmp_path / "a", cgroup=SCOPE, limits=limits))
+    assert affected_tests.cgroup_limit() == (4000, str(tmp_path / "a/cgroup/system.slice"))
+
+    _use_proc(monkeypatch, _fake_proc(tmp_path / "b", cgroup="/", available_kb=8000 * 1024))
+    budget = affected_tests.resolve_memory_budget(None, {})
+    assert budget.ceiling_mb == 6000 and "75% of MemAvailable 8000 MiB" in budget.source
+
+    _use_proc(monkeypatch, _fake_proc(tmp_path / "c", available_kb=None))
+    budget = affected_tests.resolve_memory_budget(None, {})
+    assert budget.ceiling_mb == affected_tests.FALLBACK_BUDGET_MB
+    assert "fallback constant" in budget.source
+    # A budget too small for one worker runs in-process, never negative.
+    assert affected_tests.resolve_workers(50, env={}, cpu_count=8, memory_mb=900)[0] == 0
+
+
+def test_explicit_workers_and_memory_mb_still_win(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _use_proc(monkeypatch, _fake_proc(tree / "p", cgroup=SCOPE, limits=SCOPE_LIMITS))
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, "--workers", "4")
+    assert _width(launched[0]) == "4"
+    assert "- workers: `-n 4` (--workers)" in out
+    # The guard stays on under an explicit width: only the width was chosen.
+    assert launched[0][launched[0].index("--memory-mb") + 1] == "5400"
+
+    monkeypatch.setenv(affected_tests.WORKERS_ENV, "2")
+    assert affected_tests.resolve_workers(239, env=os.environ, cpu_count=8, memory_mb=5400) == (
+        2,
+        f"${affected_tests.WORKERS_ENV}",
+    )
+    monkeypatch.delenv(affected_tests.WORKERS_ENV)
+
+    # An explicit --memory-mb 0 is the caller's opt-out: passed through as is,
+    # disclosed, and the width is still sized by the scope it runs in.
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, "--memory-mb", "0")
+    assert launched[0][launched[0].index("--memory-mb") + 1] == "0"
+    assert "guard OFF (explicit --memory-mb); width sized for 5400 MiB" in out
+    assert _width(launched[0]) == "3"
+
+
+def test_an_inherited_positive_budget_is_never_raised(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _use_proc(monkeypatch, _fake_proc(tree / "p", cgroup=SCOPE, limits=SCOPE_LIMITS))
+    # Below the scope's default: kept, and run_bounded takes it itself.
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, inherited="3000")
+    assert "--memory-mb" not in launched[0]
+    assert "- memory budget: 3000 MiB (inherited, kept)" in out
+    assert _width(launched[0]) == "1"  # (3000 - 500) // 1500
+    # Above it: only ever TIGHTENED, to the scope's default.
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, inherited="8000")
+    assert launched[0][launched[0].index("--memory-mb") + 1] == "5400"
+    assert "tightens inherited 8000 MiB" in out
+    # MemAvailable is a snapshot, never a reason to tighten a granted budget.
+    _use_proc(monkeypatch, _fake_proc(tree / "q", available_kb=1024 * 1024))
+    budget = affected_tests.resolve_memory_budget(
+        None, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"}
+    )
+    assert (budget.ceiling_mb, budget.flag) == (3000, None)
+    # An explicit value above the inherited one is passed through untouched,
+    # for run_bounded to refuse (its rule, test_run_bounded pins it).
+    budget = affected_tests.resolve_memory_budget(
+        9000, {"LOCAL_OPERATOR_RESOLVED_MEMORY_MB": "3000"}
+    )
+    assert budget.flag == 9000
+
+
+# --- the per-test record and --resume ---------------------------------------
+
+
+def _ids(*names: str) -> list[str]:
+    return [f"tests/unit/test_alpha.py::{name}" for name in names]
+
+
+def _seed_record(tree: Path, head: str, lines: list[dict[str, Any]], *, key_head: str = "") -> Path:
+    path = (
+        tree / ".git-records" / f"{(key_head or head)[:12]}-"
+        f"{affected_tests.selection_hash(MAIN_PATHS)}.jsonl"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = {
+        "kind": "attempt",
+        "head": head,
+        "selection": affected_tests.selection_hash(MAIN_PATHS),
+    }
+    path.write_text("".join(json.dumps(line) + "\n" for line in [header, *lines]))
+    return path
+
+
+ALL = _ids("t1", "t2", "t3", "t4", "t5")
+#: An attempt killed after three of five (#5008's shape: no finish line, and
+#: a torn last write).
+KILLED = [
+    {"kind": "collected", "ids": ALL},
+    *({"kind": "done", "nodeid": i, "outcome": "passed"} for i in ALL[:3]),
+]
+
+
+def test_resume_runs_only_the_remainder_and_the_totals_add_up(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _seed_record(tree, "c" * 40, KILLED)
+    with path.open("a") as fh:
+        fh.write('{"kind": "done", "nodeid": "tests/unit/te')  # torn by the kill
+    monkeypatch.setattr(
+        _FakePopen,
+        "plugin_lines",
+        [
+            {"kind": "collected", "ids": ALL[3:]},
+            *({"kind": "done", "nodeid": i, "outcome": "passed"} for i in ALL[3:]),
+        ],
+    )
+    monkeypatch.setattr(_FakePopen, "summary", "2 passed, 3 deselected in 0.1s\n")
+    launched, out, err = _main_run(tree, monkeypatch, capsys, "--resume")
+    assert len(launched) == 1
+    # Only the remainder reaches pytest: the three done ids are deselected.
+    assert _FakePopen.done_seen == [ALL[:3]]
+    assert "resume: 3 done of 5 collected in 1 earlier attempt(s)" in err
+    assert f"- record: `{path}`" in out
+    assert "- completed: 5 of 5 collected (3 from earlier attempts + 2 this attempt)" in out
+    assert "**PASS** — 5 passed" in out
+    assert "INCOMPLETE" not in out
+
+
+def test_a_resumed_verdict_answers_for_the_union(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = [*KILLED[:-1], {"kind": "done", "nodeid": ALL[2], "outcome": "failed"}]
+    _seed_record(tree, "c" * 40, failed)
+    monkeypatch.setattr(
+        _FakePopen,
+        "plugin_lines",
+        [{"kind": "collected", "ids": ALL[3:]}, {"kind": "done", "nodeid": ALL[3]}],
+    )
+    _, out, _ = _main_run(tree, monkeypatch, capsys, "--resume", rc=1)
+    # This attempt's pytest said 0; the earlier failure and the unrun t5 win.
+    assert "**FAIL (rc=1)** — 1 failed, 3 passed" in out
+    assert "- completed: 4 of 5 collected (3 from earlier attempts + 1 this attempt)" in out
+    assert "**INCOMPLETE**: 1 not run; resume with --resume" in out
+
+
+def test_a_complete_record_launches_nothing(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    done = [*KILLED, *({"kind": "done", "nodeid": i, "outcome": "passed"} for i in ALL[3:])]
+    _seed_record(tree, "c" * 40, done)
+    launched, out, err = _main_run(tree, monkeypatch, capsys, "--resume")
+    assert launched == []
+    assert "nothing left to run" in err and "**PASS** — 5 passed" in out
+
+
+@pytest.mark.parametrize(
+    ("case", "expect"),
+    [
+        ("other-head", "stale record not reused (recorded for head dddddddddddd"),
+        ("other-selection", "no record for this head and selection"),
+        ("dirty", "refused, the tree has uncommitted changes"),
+    ],
+)
+def test_a_stale_record_is_not_reused(
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    expect: str,
+) -> None:
+    head = "c" * 40 + ("+worktree" if case == "dirty" else "")
+    if case == "other-head":
+        # Right file name, wrong content: a copied record lends nothing.
+        path = _seed_record(tree, "d" * 40, KILLED, key_head="c" * 40)
+    else:
+        path = _seed_record(tree, head, KILLED)
+    # (MAIN_PATHS[1:], not [:4]: the guard rides along with any selection.)
+    paths = MAIN_PATHS[1:] if case == "other-selection" else None
+    launched, out, err = _main_run(tree, monkeypatch, capsys, "--resume", head=head, paths=paths)
+    assert len(launched) == 1
+    assert _FakePopen.done_seen == [None]  # nothing deselected: everything runs
+    assert expect in err
+    assert "from earlier attempts" not in out
+    if case == "other-head":
+        # A fresh attempt replaced the stale one rather than appending to it.
+        fresh = affected_tests.read_record(path, "c" * 40, path.stem[-16:])
+        assert fresh is not None and fresh.attempts == 1 and fresh.stale == ""
+
+
+def test_a_fresh_run_records_and_names_its_record(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _seed_record(tree, "c" * 40, KILLED)
+    _, out, err = _main_run(tree, monkeypatch, capsys)
+    # Without --resume the old attempt is not reused: the record starts over.
+    assert _FakePopen.done_seen == [None]
+    assert path.read_text().count('"kind": "attempt"') == 1
+    assert "re-run with --resume (make test-affected RESUME=1)" in err
+    env = _FakePopen.envs[0]
+    assert env[affected_tests.RECORD_ENV] == str(path)
+    assert affected_tests.PLUGIN in env["PYTEST_PLUGINS"].split(",")
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(affected_tests.PLUGIN_DIR)
+
+
+# The progress plugin on the real path: a real pytest child, SIGKILLed
+# mid-run (the #5008 shape, minus the 239 targets), then resumed by union.
+_KILLED_ONCE = """\
+import os, signal, pathlib
+
+MARKER = pathlib.Path({marker!r})
+
+def test_a():
+    pass
+
+def test_b():
+    if not MARKER.exists():
+        MARKER.write_text("killed once")
+        os.kill(os.getpid(), signal.SIGKILL)
+
+def test_c():
+    # The plugin's variables are gone before any test runs, so a pytest the
+    # test spawns cannot write into (or deselect by) the outer record.
+    assert "{record_env}" not in os.environ
+    assert "affected_progress" not in os.environ.get("PYTEST_PLUGINS", "")
+
+def test_d():
+    pass
+"""
+
+
+@pytest.mark.parametrize("workers", ["0", "2"])
+def test_the_plugin_record_survives_a_kill_and_resume_runs_the_remainder(
+    tmp_path: Path, workers: str
+) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\n")
+    (root / "test_k.py").write_text(
+        _KILLED_ONCE.format(marker=str(tmp_path / "marker"), record_env=affected_tests.RECORD_ENV)
+    )
+    record = tmp_path / "rec.jsonl"
+    affected_tests.start_attempt(record, "h", "s", 1, resume=False)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "LOP_AFFECTED"))}
+    argv = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-n",
+        workers,
+        "test_k.py",
+    ]
+    child = dict(env)
+    affected_tests.record_env(child, record, None)
+    first = subprocess.run(argv, cwd=root, env=child, capture_output=True, text=True, timeout=120)
+    assert first.returncode != 0, first.stdout
+    state = affected_tests.read_record(record, "h", "s")
+    assert state is not None and state.collected == {f"test_k.py::test_{n}" for n in "abcd"}
+    assert "test_k.py::test_a" in state.done and "test_k.py::test_b" not in state.done
+    assert not state.complete
+
+    done_file = tmp_path / "done"
+    done_file.write_text("".join(f"{i}\n" for i in state.done))
+    affected_tests.start_attempt(record, "h", "s", 1, resume=True)
+    child = dict(env)
+    affected_tests.record_env(child, record, done_file)
+    second = subprocess.run(argv, cwd=root, env=child, capture_output=True, text=True, timeout=120)
+    assert second.returncode == 0, second.stdout + second.stderr
+    final = affected_tests.read_record(record, "h", "s")
+    assert final is not None and final.complete and not final.stale
+    assert set(final.done.values()) == {"passed"}
+    # Completed earlier + remainder collected now = everything collected.
+    assert len(state.done) + final.last[0] == len(final.collected) == 4
+    if workers == "0":
+        # xdist deselects on the workers, so only the in-process summary says so.
+        assert f"{len(state.done)} deselected" in second.stdout
+    else:
+        # A worker killed mid-test is recorded as crashed, not done: it re-ran.
+        assert state.crashed == {"test_k.py::test_b"} and not final.crashed
+
+
+def test_cli_a_killed_evidence_run_resumes_by_union(tmp_path: Path) -> None:
+    """The whole real path: script -> run_bounded -> pytest with the plugin,
+    killed mid-run, then `--resume` runs only the remainder and the evidence
+    adds up. Committed tree, so the head names its content."""
+    marker = tmp_path / "marker"
+    root = _tree(
+        tmp_path / "repo",
+        {
+            # As in this repo: pytest's caches must not dirty the keyed head.
+            ".gitignore": ".venv/\n.pytest_cache/\n__pycache__/\n",
+            "local_operator/__init__.py": "",
+            "tests/unit/test_k.py": _KILLED_ONCE.format(
+                marker=str(marker), record_env=affected_tests.RECORD_ENV
+            ),
+        },
+    )
+    env = _env(tmp_path)
+    for argv in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-qm", "base")):
+        subprocess.run(["git", *argv], cwd=root, env=env, check=True, capture_output=True)
+    _venv(root / ".venv", root)
+
+    def run(*extra: str) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, str(SCRIPT), "--root", str(root), "--no-guards", "--evidence"]
+        return subprocess.run(
+            [*argv, *extra, "tests/unit/test_k.py"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+    first = run()
+    assert first.returncode != 0, first.stdout + first.stderr
+    assert "- completed: 1 of 4 collected" in first.stdout
+    assert "**INCOMPLETE**: 3 not run; resume with --resume" in first.stdout
+    record = next((root / ".git" / "lop-affected" / "main").glob("*.jsonl"))
+    assert f"- record: `{record}`" in first.stdout
+
+    second = run("--resume")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "resume: 1 done of 4 collected in 1 earlier attempt(s)" in second.stderr
+    assert (
+        "- completed: 4 of 4 collected (1 from earlier attempts + 3 this attempt)" in second.stdout
+    )
+    assert "**PASS** — 4 passed" in second.stdout
+    assert "INCOMPLETE" not in second.stdout and "WARNING" not in second.stdout
+    # pytest itself ran only the remainder: the done id was deselected.
+    assert "3 passed, 1 deselected" in second.stderr
+    # The record lives in the git dir: the head it is keyed by stays clean.
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=root, env=env, capture_output=True, text=True
+    )
+    assert status.stdout == ""
 
 
 # --- the child's TMPDIR ------------------------------------------------------
