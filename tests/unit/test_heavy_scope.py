@@ -27,15 +27,24 @@ from typing import Any
 import pytest
 
 from local_operator import heavy_audit, heavy_cli, heavy_lease, heavy_scope
+from tests.unit import heavy_outer_scope
 
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
 ROOT = Path(__file__).resolve().parents[2]
 
-_SCOPE = heavy_scope.probe()
+# The host's answer OUTSIDE any heavy scope: a suite that itself runs in a
+# ``lop-heavy-*`` scope (node2, and slice 3's default) must not skip every
+# real-scope cell as ``nested-in-heavy-scope`` (see ``heavy_outer_scope``).
+_SCOPE = heavy_outer_scope.fresh_probe()
 needs_scope = pytest.mark.skipif(
     not _SCOPE.available, reason=f"no systemd user scope here ({_SCOPE.reason})"
 )
+
+
+@pytest.fixture(autouse=True)
+def _outside_any_outer_heavy_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    heavy_outer_scope.neutralise(monkeypatch)
 
 
 @pytest.fixture
@@ -54,7 +63,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
 
 def _lop(env: dict[str, str], *args: str) -> subprocess.Popen[str]:
     return subprocess.Popen(
-        [sys.executable, "-m", "local_operator.cli", "services", "heavy", "run", *args],
+        heavy_outer_scope.lop_argv("services", "heavy", "run", *args),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -601,7 +610,65 @@ def test_leader_exit_with_lingering_children_keeps_the_slot(env: dict[str, str])
     (row,) = _events("release")
     assert row["held_s"] >= 2.9
     assert row["linger_s"] >= 2.0
-    assert row["contained"] in ("scope", "uncontained")
+    assert row["contained"] == ("scope" if _SCOPE.available else "uncontained")
+    assert _slot_free()
+
+
+# A cgroup as node2's suites see it: the whole pytest run inside a heavy scope.
+_OUTER = "/user.slice/user-1000.slice/user@1000.service/app.slice/lop-heavy-0-4242-1.scope"
+
+
+def test_a_simulated_outer_heavy_scope_is_nested_until_neutralised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Negative control first: the simulation really takes the nested path
+    # (this is the state that made two cells read ``outer-scope``)...
+    monkeypatch.setattr(heavy_scope, "_own_cgroup", lambda path=None: _OUTER)
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "nested-in-heavy-scope", nested=True)
+    # ...and the neutraliser, layered on top of it, gives back exactly the
+    # host's answer outside any scope, without touching the other checks.
+    heavy_outer_scope.neutralise(monkeypatch)
+    assert heavy_scope._probe() == _SCOPE == heavy_scope.probe()
+    assert heavy_outer_scope.strip_outer(_OUTER) == _OUTER.rsplit("/", 1)[0]
+
+
+@pytest.mark.parametrize("hermetic", [True, False])
+def test_lingering_children_inside_a_simulated_outer_scope_assert_the_right_containment(
+    env: dict[str, str], hermetic: bool
+) -> None:
+    # The real CLI, made to believe it runs inside an outer heavy scope. Raw,
+    # it is nested and records ``outer-scope`` (proving the simulation reaches
+    # the child); hermetic, the cell sees what it sees outside any scope, so
+    # the containment assertion above keeps its full strength on node2.
+    proc = subprocess.Popen(
+        heavy_outer_scope.lop_argv(
+            "services",
+            "heavy",
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "sleep 2 & exit 0",
+            simulate_outer=_OUTER,
+            hermetic=hermetic,
+        ),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0, err
+    (row,) = _events("release")
+    assert row["linger_s"] >= 1.0
+    if hermetic:
+        assert row["contained"] == ("scope" if _SCOPE.available else "uncontained")
+    else:
+        assert row["contained"] == "outer-scope"
     assert _slot_free()
 
 

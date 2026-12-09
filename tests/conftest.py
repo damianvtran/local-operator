@@ -115,6 +115,19 @@ _AMBIENT_VARS = (
     # it can only fail verification here, but a cell asserting the queue must
     # not depend on that. Scrubbed; the re-entrancy cells set their own.
     "LOCAL_OPERATOR_HEAVY_LEASE",
+    # The heavy-scope escape hatch (``heavy_scope.SCOPE_ENV``): an inherited
+    # ``off`` would skip the scope in every cell (and ``require`` would refuse
+    # them), silently changing the containment the heavy cells assert. Scrubbed;
+    # the off/require cells set their own.
+    "LOCAL_OPERATOR_HEAVY_SCOPE",
+    # The bash tool's granted memory ceiling (``memory_guard.RESOLVED_MEMORY_MB_ENV``),
+    # which ``heavy_scope.resolve_limits`` reuses as the scope's MemoryMax. A
+    # suite launched through the bash tool or ``run_bounded`` inherits the REAL
+    # machine's grant (e.g. 3926), so a limits cell would assert the operator's
+    # ceiling instead of its own. Nothing else scrubbed it (``run_bounded`` cells
+    # only ``delenv`` it locally), so it is scrubbed here; the inherited-ceiling
+    # cells pass their own mapping or ``setenv``.
+    "LOCAL_OPERATOR_RESOLVED_MEMORY_MB",
     # The SIGINFO sensor's off-switch (``siginfo``): an inherited ``off`` would
     # disable the sensor in every cell, silently waiving what the sensor cells
     # assert. Scrubbed; the sensor-specific cells set it explicitly via

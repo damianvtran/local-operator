@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from local_operator import heavy_audit, heavy_cli, heavy_lease, heavy_scope
+from tests.unit import heavy_outer_scope
 
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
@@ -63,9 +64,16 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     return {**clean, "PYTHONPATH": str(ROOT)}
 
 
+@pytest.fixture(autouse=True)
+def _outside_any_outer_heavy_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A suite run inside a ``lop-heavy-*`` scope (node2) must still see a
+    # fresh scope here and in the ``lop`` children (see ``heavy_outer_scope``).
+    heavy_outer_scope.neutralise(monkeypatch)
+
+
 def _lop(env: dict[str, str], *args: str, **kw: object) -> subprocess.Popen[str]:
     return subprocess.Popen(
-        [sys.executable, "-m", "local_operator.cli", "services", "heavy", *args],
+        heavy_outer_scope.lop_argv("services", "heavy", *args),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
