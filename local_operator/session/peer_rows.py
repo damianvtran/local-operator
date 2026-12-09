@@ -89,6 +89,9 @@ class TeamRestorePull:
 
     listing: tuple[SessionRow, ...]
     claims: tuple[tuple[str, RemoteTeamRestore], ...]
+    # Only genuine catalogue replies can tell an absent VIEW slot from a peer
+    # that never answered. A seeded row can veto but cannot supply this fact.
+    answered: frozenset[str]
     attempted: bool = False
     refused_views: set[tuple[str, str]] = dataclass_field(default_factory=set)
 
@@ -101,7 +104,7 @@ def take_team_restore_pull(root: Path, rows: object) -> TeamRestorePull | None:
     """Each genuine pull authorizes one attempt, even across local watchers."""
     with _TYPED_LOCK:
         pull = _TYPED_PULLS.get(str(root))
-        if pull is None or pull.listing is not rows or pull.attempted:
+        if pull is None or not pull.claims or pull.listing is not rows or pull.attempted:
             return None
         pull.attempted = True
         return pull
@@ -123,25 +126,44 @@ class TeamRestoreView(NamedTuple):
     pull: TeamRestorePull
 
 
-def cached_team_restore_view(root: Path, session_id: str, issuer: str) -> TeamRestoreView | None:
-    """Peek at the existing VIEW-checked slot; a LIST-only or seeded row cannot grant Open."""
+class HeldTeamRestoreView(NamedTuple):
+    view: TeamRestoreView | None = None
+    source: TeamRestoreSource | None = None
+    denied: bool = False
+
+
+def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeamRestoreView:
+    """Peek at exact VIEW evidence; no answer from the issuer is not a denial."""
     key = str(root)
     with _TYPED_LOCK:
         cached, pull = _CACHE.get(key), _TYPED_PULLS.get(key)
-        if (
-            cached is None
-            or pull is None
-            or time.monotonic() - cached[0] >= _TTL_S
-            or (session_id, issuer) in pull.refused_views
+        if cached is None:
+            return HeldTeamRestoreView()
+        if pull is not None and (session_id, issuer) in pull.refused_views:
+            return HeldTeamRestoreView(denied=True)
+        fresh = time.monotonic() - cached[0] < _TTL_S
+        rows = [row for row in cached[1] if row.id == session_id]
+        if (fresh or cached[0] == float("-inf")) and any(
+            row.owner_device != issuer for row in rows
         ):
-            return None
-        rows = [row for row in pull.listing if row.id == session_id]
-        if len(rows) != 1 or rows[0].owner_device != issuer or not rows[0].reachable:
-            return None
-        for sid, typed in pull.claims:
-            if sid == session_id and typed.source.device_id == issuer:
-                return TeamRestoreView(rows[0], typed.source, pull)
-    return None
+            return HeldTeamRestoreView(denied=True)
+        if pull is None or pull.listing is not cached[1]:
+            return HeldTeamRestoreView()
+        source = next(
+            (
+                typed.source
+                for sid, typed in pull.claims
+                if sid == session_id and typed.source.device_id == issuer
+            ),
+            None,
+        )
+        if not fresh or issuer not in pull.answered:
+            # The previous authenticated source can identify a local revocation;
+            # only a fresh VIEW-checked slot can authorize a transcript read.
+            return HeldTeamRestoreView(source=source)
+        if source is None or len(rows) != 1 or not rows[0].reachable:
+            return HeldTeamRestoreView(denied=True)
+        return HeldTeamRestoreView(TeamRestoreView(rows[0], source, pull), source)
 
 
 def refuse_team_restore_view(view: TeamRestoreView) -> None:
@@ -903,7 +925,7 @@ def _read_all(
     # Taken BEFORE the read: the listing describes the owners no earlier than
     # this, which is the conservative side for ``listing_read_at_ms``.
     read_at_ms = _wall_ms()
-    rows, unanswered = _read(root, catalog)
+    rows, unanswered, answered = _read(root, catalog)
     # Only _read's real relay reply can project a typed claim. Include all
     # holders from that same reply, not just those carrying the typed slot.
     typed_rows = (
@@ -927,8 +949,16 @@ def _read_all(
         if cached is None or moment >= cached[0]:
             # A slow older read must not restore provenance after a newer one.
             _CACHE[key] = (moment, rows, unanswered, read_at_ms)
-            if claims:
-                _TYPED_PULLS[key] = TeamRestorePull(rows, claims)
+            previous = _TYPED_PULLS.get(key)
+            # Reachability failure cannot clear an explicit VIEW refusal. A
+            # later genuine answer from that issuer can supersede it as before.
+            refused = (
+                {pair for pair in previous.refused_views if pair[1] not in answered}
+                if previous is not None
+                else set()
+            )
+            if answered or refused:
+                _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
             else:
                 _TYPED_PULLS.pop(key, None)
     return rows, unanswered
@@ -1113,11 +1143,11 @@ def peer_pid_rows(
 
 def _read(
     root: Path | None, catalog: object | None
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]]:
+) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
     """One projection read; only the local relay can attest a typed pull."""
     opened = _open_catalog(root, catalog)
     if opened is None:
-        return (), ()
+        return (), (), frozenset()
     from local_operator.network.projection import RelayPeerCatalog
 
     snapshot = (
@@ -1133,9 +1163,9 @@ def _read(
             raw = opened.rows()  # type: ignore[attr-defined]
         peers = {peer.device_id: peer for peer in facts}
     except Exception:  # noqa: BLE001 - a refused or timed-out relay is no rows
-        return (), ()
+        return (), (), frozenset()
     if not peers:
-        return (), ()
+        return (), (), frozenset()
     # The membership names for the tooltip's device-AND-network clause, read
     # ONCE per listing (this whole read is TTL-cached above). Guarded on
     # ``root`` because a root-less call is a test's injected-catalogue call and
@@ -1245,7 +1275,8 @@ def _read(
         for device_id, facts in peers.items()
         if not facts.reachable and device_id not in answered
     )
-    return tuple(rows), unanswered
+    replied = frozenset(device_id for device_id, facts in peers.items() if facts.reachable)
+    return tuple(rows), unanswered, replied if snapshot is not None else frozenset()
 
 
 def _network_names(root: Path) -> dict[tuple[str, str], str]:

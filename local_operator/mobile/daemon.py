@@ -8004,7 +8004,7 @@ def build_app(daemon: MobileDaemon):
     )
     from local_operator.notifications.team_restore import (
         TeamRestoreOpen,
-        team_restore_open_item,
+        check_team_restore_item,
     )
     from local_operator.paths import config_dir as _relay_config_dir
 
@@ -12057,20 +12057,29 @@ def build_app(daemon: MobileDaemon):
             return denied
         from local_operator.session.peer_rows import refuse_team_restore_view
 
+        # Starlette also maps HEAD to a GET route; it is not a reader action.
+        if request.method != "GET":
+            return Response(status_code=405, headers={"Allow": "GET"})
         item_id = str(request.path_params["item_id"])
         if not _notification_models().valid_item_id(item_id):
             return JSONResponse({"error": "invalid item id"}, status_code=422)
 
-        def unavailable() -> Response:
-            return remote_failure(RemoteSessionError("remote_forbidden", 403))
-
-        async def resolve() -> TeamRestoreOpen | None:
-            return await asyncio.to_thread(team_restore_open_item, relay_root, item_id)
+        def unavailable(*, retryable: bool = False) -> Response:
+            code = (
+                RemoteSessionError("remote_unreachable")
+                if retryable
+                else RemoteSessionError("remote_forbidden", 403)
+            )
+            response = remote_failure(code)
+            response.headers["Cache-Control"] = "no-store"
+            return response
 
         try:
-            target = await resolve()
-            if target is None:
-                return unavailable()
+            target = await asyncio.to_thread(
+                check_team_restore_item, relay_root, item_id, refresh=True
+            )
+            if not isinstance(target, TeamRestoreOpen):
+                return unavailable(retryable=target != "remote_forbidden")
             view = target.view
             response = await serve_history(
                 request,
@@ -12079,17 +12088,19 @@ def build_app(daemon: MobileDaemon):
                 durable_only=True,
                 receipt=target,
             )
-            if view is not None and response.status_code in (403, 404, 503):
+            if view is not None and response.status_code in (403, 404):
                 refuse_team_restore_view(view)
             if response.status_code == 200:
-                current = await resolve()
-                # A new local move or a new conflict during the read vetoes
-                # this page. Never retry another route after a refusal.
+                current = await asyncio.to_thread(check_team_restore_item, relay_root, item_id)
+                if not isinstance(current, TeamRestoreOpen):
+                    return unavailable(retryable=current != "remote_forbidden")
+                # A move, different source or new conflict vetoes the page.
+                # This re-check is always passive, even on expiry mid-read.
                 if (
-                    current is None
-                    or current.issuer != target.issuer
+                    current.issuer != target.issuer
                     or current.session_id != target.session_id
-                    or (current.view is None) != (view is None)
+                    or (current.view.source if current.view is not None else None)
+                    != (view.source if view is not None else None)
                 ):
                     return unavailable()
             response.headers["Cache-Control"] = "no-store"

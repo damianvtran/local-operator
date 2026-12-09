@@ -1482,6 +1482,7 @@ export interface NotificationItem {
 	durable?: boolean;
 	/** Present only for typed receipts. Open must use their receipt-qualified reader. */
 	receipt_open_available?: boolean;
+	receipt_open_status?: "available" | "unverified" | "denied";
 	/** Detail answers only. */
 	body_md?: string;
 	links?: { label: string; url: string }[];

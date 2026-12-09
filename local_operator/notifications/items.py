@@ -1001,14 +1001,20 @@ def detail(
         history = store.history(item_id)
         if issuer is not None:
             from local_operator.notifications.team_restore import (
-                team_restore_open_target,
+                TeamRestoreOpen,
+                check_team_restore_open,
             )
 
             # Detail is a local receipt, not a request for the conversation's
             # anchor, asks or workspace. A same-ID local folder may be unrelated.
             item["body_md"] = str(row.get("body_md") or "")
-            item["receipt_open_available"] = (
-                team_restore_open_target(Path(config_dir), session_id, issuer) is not None
+            checked = check_team_restore_open(Path(config_dir), session_id, issuer)
+            available = isinstance(checked, TeamRestoreOpen)
+            item["receipt_open_available"] = available  # Existing TUI/relay contract.
+            item["receipt_open_status"] = (
+                "available"
+                if available
+                else "denied" if checked == "remote_forbidden" else "unverified"
             )
             return {
                 "item": item,

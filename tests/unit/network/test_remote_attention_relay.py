@@ -848,10 +848,6 @@ async def test_network_team_restore_open_uses_view_on_phone_and_tui(
                             assert payload["item"]["receipt_open_available"] is warm
                             assert payload["anchor"] is None and not payload["asks"]
                             assert "Read-only peer history evidence" not in detail.text
-                        if not warm:
-                            refused = phone.get(history)
-                            assert refused.status_code == 403
-                            assert refused.json()["code"] == "remote_forbidden"
                         assert not control_calls and not requests
                 finally:
                     desktop.close()
@@ -938,6 +934,177 @@ async def test_network_team_restore_open_uses_view_on_phone_and_tui(
 
 
 @pytest.mark.asyncio
+async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Authenticated ASGI over real loopback relays, including the actual 20 s TTL."""
+    from starlette.testclient import TestClient
+
+    from local_operator.harness.types import Message
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.session.transcript import Transcript
+
+    owner, head, _, _ = pair
+    network, link = await asyncio.to_thread(_live_link, pair, monkeypatch)
+    await asyncio.to_thread(_bind_team_restore_head, pair, link, monkeypatch)
+    _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
+    thread = Transcript(_restore_case(owner, SID))
+    await thread.append_message(Message.user("Receipt earliest"))
+    await thread.append_message(Message.user("Receipt tail"))
+    assert _post_restore(owner, SID)
+    rows, _ = await asyncio.to_thread(peer_rows.read_listing, head.root, ttl_s=0)
+    [original] = [row for row in rows if row.id == SID]
+    await asyncio.to_thread(ra.RemoteAttentionWatcher(head.root).observe, rows)
+    inbox = NotificationStore(head.root)
+    [item] = _typed_items(inbox)
+    ordinary = inbox.notify(SID, title="Ordinary", key="ordinary").item_id
+    request.addfinalizer(lambda: _close_inbox_project_reader(head.root))
+    request.addfinalizer(peer_rows.clear_cache)
+    peer_rows.clear_cache()
+
+    control_calls: list[str] = []
+    peer_calls: list[tuple[str, str]] = []
+    revoke_on_listing = False
+    owner_id = owner.identity.device_id
+    head_id = head.identity.device_id
+    control, send = relay.control_request, relay.PeerLink.request
+
+    def observe(self, frame, **kwargs):
+        # The live relays continue membership maintenance during the 22 s wait.
+        # These are the request-caused ops; the adjacent S-7 test counts all ops.
+        if self.server is head and frame.get("op") in {"net_catalog", "net_session_history"}:
+            peer_calls.append((self.device_id, frame["op"]))
+        return send(self, frame, **kwargs)
+
+    def observe_control(record, op, **kwargs):
+        nonlocal revoke_on_listing
+        if record.device_id == head_id:
+            control_calls.append(op)
+            if revoke_on_listing and op == "peer_session_rows":
+                revoke_on_listing = False
+                _set_owner_view(owner, network.network_id, head_id, allowed=False)
+        return control(record, op, **kwargs)
+
+    monkeypatch.setattr(relay.PeerLink, "request", observe)
+    monkeypatch.setattr(relay, "control_request", observe_control)
+
+    def expect_calls(*ops: str, wire_ops: tuple[str, ...] = ()) -> None:
+        assert control_calls == list(ops)
+        assert peer_calls == [(owner_id, op) for op in wire_ops]
+        control_calls.clear()
+        peer_calls.clear()
+
+    def phone_reads() -> None:
+        nonlocal revoke_on_listing
+        path = f"/api/notifications/{item['id']}"
+        history = f"{path}/history"
+        with closing(TestClient(build_app(MobileDaemon(port=0, password="fixture")))) as phone:
+            assert phone.get(path).status_code == phone.get(history).status_code == 401
+            expect_calls()
+            assert (
+                phone.post(
+                    "/login", data={"password": "fixture"}, follow_redirects=False
+                ).status_code
+                == 303
+            )
+            assert (
+                phone.get("/api/sessions").status_code == 200
+            )  # Normal phone list opts out of peers.
+            assert phone.head(history).status_code == 405  # Not a reader action.
+            ordinary_path = f"/api/notifications/{ordinary}"
+            assert "receipt_open_status" not in phone.get(ordinary_path).json()["item"]
+            assert phone.get(f"{ordinary_path}/history").status_code == 403
+
+            def availability(expected: str) -> None:
+                detail = phone.get(path)
+                assert detail.status_code == 200
+                assert detail.json()["item"]["receipt_open_status"] == expected
+                assert "Receipt tail" not in detail.text and "Receipt earliest" not in detail.text
+                expect_calls()
+
+            availability("unverified")
+            assert peer_rows.cached_listing(head.root) is None
+            tail = phone.get(history, params={"limit": 1})
+            assert tail.status_code == 200, tail.text
+            assert tail.headers["Cache-Control"] == "no-store"
+            assert tail.json()["has_more"] is True
+            [entry] = tail.json()["entries"]
+            assert entry["text"] == "Receipt tail"
+            expect_calls(
+                "peer_session_rows",
+                "peer_session_history",
+                wire_ops=("net_catalog", "net_session_history"),
+            )
+            availability("available")
+
+            time.sleep(22)  # No list poll or test clock in the user's reading pause.
+            age = peer_rows.listing_age_s(head.root)
+            assert age is not None and age >= peer_rows.LISTING_TTL_S
+            availability("unverified")
+            cursor = {"before": entry["id"], "limit": 1}
+            earlier = phone.get(history, params=cursor)
+            assert earlier.status_code == 200, earlier.text
+            [older] = earlier.json()["entries"]
+            assert older["id"] != entry["id"] and older["text"] == "Receipt earliest"
+            assert earlier.json()["has_more"] is False
+            expect_calls(
+                "peer_session_rows",
+                "peer_session_history",
+                wire_ops=("net_catalog", "net_session_history"),
+            )
+
+            # The head's eligibility was valid on tap; the owner revoked VIEW
+            # before its metadata reply. Never send a history read on this answer.
+            peer_rows.clear_cache()
+            availability("unverified")
+            revoke_on_listing = True
+            refused = phone.get(history)
+            assert refused.status_code == 403 and refused.json()["code"] == "remote_forbidden"
+            expect_calls("peer_session_rows", wire_ops=("net_catalog",))
+            availability("denied")
+            _set_owner_view(owner, network.network_id, head_id, allowed=True)
+            peer_rows.seed_peer_row(head.root, original)
+            availability("denied")
+            assert phone.get(history).status_code == 403
+            expect_calls()
+            # A later successful real pull, unlike the seed, can restore proof.
+            peer_rows.read_listing(head.root, ttl_s=0)
+            expect_calls("peer_session_rows", wire_ops=("net_catalog",))
+            availability("available")
+
+            # A revocation on the receiving disk is already known, even cold.
+            peer_rows.clear_cache()
+            with net_store.mutate(network.network_id, head.root) as membership:
+                own = membership.member(head_id)
+                assert own is not None and "view" in own.capabilities
+                prior = own.capabilities
+                own.capabilities = [cap for cap in prior if cap != "view"]
+                net_store.save(membership, head.root)
+            try:
+                availability("denied")
+                denied = phone.get(history)
+                assert denied.status_code == 403 and denied.json()["code"] == "remote_forbidden"
+                expect_calls()
+            finally:
+                with net_store.mutate(network.network_id, head.root) as membership:
+                    own = membership.member(head_id)
+                    assert own is not None
+                    own.capabilities = prior
+                    net_store.save(membership, head.root)
+
+            owner.stop()
+            link.close("fixture issuer stopped")
+            peer_rows.clear_cache()  # Cold head process; the receipt and grants persist.
+            for _ in range(2):
+                availability("unverified")
+                lost = phone.get(history, params=cursor)
+                assert lost.status_code == 503 and lost.json()["code"] == "remote_unreachable"
+                expect_calls("peer_session_rows")
+
+    await asyncio.to_thread(phone_reads)
+
+
+@pytest.mark.asyncio
 async def test_network_team_restore_open_refuses_same_id_on_another_holder(
     pair: Devices, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
@@ -993,17 +1160,23 @@ async def test_network_team_restore_open_refuses_same_id_on_another_holder(
         other.identity.device_id,
     }
     assert all(row.remote_team_restore is None for row in rows if row.id == SID)
-    requests = []
-    send = relay.PeerLink.request
+    requests, refreshes = [], []
+    send, send_control = relay.PeerLink.request, relay.control_request
 
     def observe(self, frame, **kwargs):
         if self.server is head and frame.get("op") == "net_session_history":
             requests.append(self.device_id)
         return send(self, frame, **kwargs)
 
-    monkeypatch.setattr(relay.PeerLink, "request", observe)
+    def observe_listing(record, op, **kwargs):
+        if record.device_id == head.identity.device_id and op == "peer_session_rows":
+            refreshes.append(op)
+        return send_control(record, op, **kwargs)
 
-    def refused_phone(*, available_at_detail: bool = False) -> None:
+    monkeypatch.setattr(relay.PeerLink, "request", observe)
+    monkeypatch.setattr(relay, "control_request", observe_listing)
+
+    def refused_phone(*, status_at_detail: str = "denied") -> None:
         with closing(
             TestClient(build_app(MobileDaemon(port=0, password="fixture")), follow_redirects=False)
         ) as phone:
@@ -1011,12 +1184,16 @@ async def test_network_team_restore_open_refuses_same_id_on_another_holder(
             path = f"/api/notifications/{item['id']}"
             detail = phone.get(path)
             assert detail.status_code == 200
-            assert detail.json()["item"]["receipt_open_available"] is available_at_detail
+            assert detail.json()["item"]["receipt_open_status"] == status_at_detail
             answer = phone.get(f"{path}/history", params={"peer": other.identity.device_id})
             assert answer.status_code == 403 and answer.json()["code"] == "remote_forbidden"
             assert "Unrelated B transcript" not in answer.text
 
     await asyncio.to_thread(refused_phone)
+    assert not refreshes and not requests  # Known conflict is not a freshness miss.
+    peer_rows.clear_cache()
+    await asyncio.to_thread(refused_phone, status_at_detail="unverified")
+    assert refreshes == ["peer_session_rows"] and not requests
     app = _app()
     async with app.run_test(size=(80, 24)) as pilot:
         await _settle(pilot)
@@ -1069,7 +1246,7 @@ async def test_network_team_restore_open_refuses_same_id_on_another_holder(
         return control(record, op, **fields)
 
     monkeypatch.setattr(relay, "control_request", revoke_at_control)
-    await asyncio.to_thread(refused_phone, available_at_detail=True)
+    await asyncio.to_thread(refused_phone, status_at_detail="available")
     assert not requests
 
 

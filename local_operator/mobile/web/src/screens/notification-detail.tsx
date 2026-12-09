@@ -16,7 +16,7 @@
  * answering surface on the phone.
  */
 import { contentDir } from "../lib/content-direction";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { getNotification, getNotificationHistory, getNotifications, HttpError, patchNotifications, type TranscriptPage } from "../api";
 import { AsksSheet } from "../components/asks-sheet";
 import { Markdown } from "../components/markdown";
@@ -24,7 +24,7 @@ import { NotificationReceipt } from "../components/notification-receipt";
 import { Button } from "../components/ui/button";
 import { Sheet } from "../components/ui/sheet";
 import { ageText, failureReason, receiptText, sourceName, tokenOf, writeFailureText } from "../lib/notifications";
-import { navigate, navigateUp } from "../router";
+import { claimReceiptReaderEntry, isReceiptReaderEntry, navigate, navigateUp } from "../router";
 import { messageRuntime, retainSessionListStream, useSessions } from "../store";
 import type { NotificationDetail, NotificationsReceipt } from "../types";
 
@@ -55,8 +55,10 @@ export function NotificationDetailScreen({ itemId }: { itemId: string }) {
 	const [history, setHistory] = useState<TranscriptPage | null>(null);
 	const [opening, setOpening] = useState(false);
 	const [openRefused, setOpenRefused] = useState(false);
+	const [historyFailure, setHistoryFailure] = useState<string | null>(null);
 	const historyRequest = useRef<AbortController | null>(null);
-	useEffect(() => () => historyRequest.current?.abort(), []);
+	const openRef = useRef<HTMLButtonElement>(null);
+	const openHintId = useId();
 	const [confirmSession, setConfirmSession] = useState<{ count: number; through: number; observed: { id: string; revision: number }[] } | null>(null);
 	/* `<id>@<revision>` already read by this screen, so a refetch after a write
 	   cannot re-send the read the reader just undid with Mark unread. */
@@ -76,34 +78,59 @@ export function NotificationDetailScreen({ itemId }: { itemId: string }) {
 
 	const detail = load.state === "ready" ? load.detail : null;
 	const item = detail?.item ?? null;
-	const ordinary = item !== null && item.receipt_open_available === undefined;
+	const receiptOpen = openRefused ? "denied" : item?.receipt_open_status ?? (item?.receipt_open_available === undefined
+		? undefined : item.receipt_open_available ? "available" : "denied");
+	const ordinary = item !== null && receiptOpen === undefined;
+	const showOpenHint = receiptOpen === "unverified" && !historyFailure;
 	// Loading a typed receipt does not start a session-list refresh or look up
 	// a potentially unrelated same-ID title. Ordinary notifications still do.
 	useEffect(() => ordinary ? retainSessionListStream() : undefined, [ordinary]);
 	const names = useMemo(() => new Map(ordinary ? sessions.map(row => [row.session_id, row.conversation_name]) : []), [ordinary, sessions]);
 
-	const closeHistory = () => {
+	const resetHistory = useCallback(() => {
 		historyRequest.current?.abort();
 		historyRequest.current = null;
 		setOpening(false);
 		setHistory(null);
+		setHistoryFailure(null);
+	}, []);
+	const closeHistory = () => {
+		resetHistory();
+		if (isReceiptReaderEntry(itemId)) window.history.back();
 	};
+	useEffect(() => {
+		// Pop only clears state. Neither Forward nor a reload may resurrect a
+		// receipt-qualified request from browser history state.
+		window.addEventListener("popstate", resetHistory);
+		return () => {
+			window.removeEventListener("popstate", resetHistory);
+			historyRequest.current?.abort();
+		};
+	}, [resetHistory]);
 	const readHistory = async (before?: string) => {
 		if (historyRequest.current) return;
 		const request = new AbortController();
 		historyRequest.current = request;
 		setOpening(true);
+		setHistoryFailure(null);
 		try {
 			const page = await getNotificationHistory(itemId, before, request.signal);
 			if (request.signal.aborted) return;
+			if (!before) claimReceiptReaderEntry(itemId);
 			setHistory(previous => before && previous ? { ...page, entries: [...page.entries, ...previous.entries] } : page);
 		} catch (error) {
 			if (request.signal.aborted) return;
-			// Retain the detail on refusal, never redirect to the bare-ID reader.
-			setHistory(null);
-			setOpenRefused(true);
-			setReceipt({ text: error instanceof HttpError && error.code.startsWith("remote_")
-				? messageRuntime.t("relay.transcript.older.failed") : failureReason(error), danger: true });
+			if (error instanceof HttpError && (error.code === "remote_forbidden" || error.code === "remote_session_missing")) {
+				// Known refusal removes the reader and its action, not the notice.
+				setOpenRefused(true);
+				closeHistory();
+			} else {
+				// A transport failure doesn't disprove access. Keep the loaded page
+				// and its cursor, so Try again repeats only the user's failed action.
+				setHistoryFailure(before ? messageRuntime.t("relay.transcript.older.failed")
+					: error instanceof HttpError && error.code === "remote_unreachable"
+						? messageRuntime.t("relay.notifications.error.unreachable") : failureReason(error));
+			}
 		} finally {
 			if (historyRequest.current === request) {
 				historyRequest.current = null;
@@ -235,12 +262,22 @@ export function NotificationDetailScreen({ itemId }: { itemId: string }) {
 					</p>
 					{item.dismissed ? <p role="status" className="rounded-md bg-surface px-3 py-2 text-body-sm text-ink-muted">{messageRuntime.t("relay.notifications.detail.dismissed")}</p> : null}
 					<div className="flex flex-col gap-2 pt-1">
-						{/* Absent local flags still mean an older relay, but a typed receipt
-						    never opens the ordinary (unqualified) session screen. */}
-						{detail.session.id ? <Button variant="primary" className="w-full" disabled={opening || (ordinary
-							? item.runtime_live === false && item.durable === false : openRefused || !item.receipt_open_available)}
-							onClick={() => ordinary ? navigate(`/s/${encodeURIComponent(detail.session.id)}`) : void readHistory()}>
-							{messageRuntime.t("relay.notifications.detail.open_conversation")}</Button> : null}
+						{/* Absent receipt flags still mean an ordinary item. A typed receipt
+						    never opens the unqualified session screen. */}
+						{detail.session.id && receiptOpen !== "denied" ? <Button variant="primary" className="w-full"
+							aria-describedby={showOpenHint ? openHintId : undefined}
+							disabled={opening || (ordinary && item.runtime_live === false && item.durable === false)}
+							onClick={event => {
+								if (ordinary) navigate(`/s/${encodeURIComponent(detail.session.id)}`);
+								else { openRef.current = event.currentTarget; void readHistory(); }
+							}}>
+							{historyFailure && !history ? messageRuntime.t("relay.notifications.error.retry")
+								: messageRuntime.t("relay.notifications.detail.open_conversation")}</Button> : null}
+						{showOpenHint ? <p id={openHintId} className="text-body-sm text-ink-muted">
+							{messageRuntime.t("relay.notifications.detail.receipt_open_unverified")}</p> : null}
+						{receiptOpen === "denied" ? <p role="status" className="text-body-sm text-ink-muted">
+							{messageRuntime.t("relay.notifications.detail.receipt_open_denied")}</p> : null}
+						{historyFailure && !history ? <p role="alert" className="text-body-sm text-ink-muted">{historyFailure}</p> : null}
 						<div className="flex gap-2">
 							<Button className="flex-1" disabled={writing} onClick={() => void act(item.read ? "unread" : "read")}>
 								{item.read ? messageRuntime.t("relay.notifications.detail.mark_unread") : messageRuntime.t("relay.notifications.detail.mark_read")}</Button>
@@ -306,11 +343,13 @@ export function NotificationDetailScreen({ itemId }: { itemId: string }) {
 				</div>
 			</Sheet>
 			<AsksSheet open={asksOpen} onClose={() => setAsksOpen(false)} currentSessionId="" />
-			<Sheet open={history !== null} onClose={closeHistory}
+			<Sheet open={history !== null} onClose={closeHistory} returnFocusRef={openRef}
 				title={messageRuntime.t("relay.notifications.detail.open_conversation")}>
 				{history ? <div className="flex flex-col gap-2 p-3" aria-busy={opening}>
 					{history.has_more && history.entries[0] ? <Button variant="ghost" disabled={opening}
-						onClick={() => void readHistory(history.entries[0].id)}>{messageRuntime.t("relay.transcript.older.load")}</Button> : null}
+						onClick={() => void readHistory(history.entries[0].id)}>{historyFailure
+							? messageRuntime.t("relay.notifications.error.retry") : messageRuntime.t("relay.transcript.older.load")}</Button> : null}
+					{historyFailure ? <p role="alert" className="text-body-sm text-ink-muted">{historyFailure}</p> : null}
 					{history.entries.length === 0 ? <p className="text-body-sm text-ink-muted">{messageRuntime.t("relay.chrome.session.empty_title")}</p> : null}
 					{/* Keep the read-only window inert: media, tools and links must not
 					    dispatch to the unqualified session endpoints. */}

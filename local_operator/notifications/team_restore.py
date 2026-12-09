@@ -10,7 +10,7 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.notification_claims import (
     TeamNotAttached,
@@ -336,21 +336,30 @@ def team_restore_reporter(root: Path, source: TeamRestoreSource, self_id: str) -
     return member.name.strip() or member.device_id
 
 
+def _remote_custody(root: Path, session_id: str, issuer: str) -> bool:
+    """A local runtime or conflicting native index vetoes even a metadata refresh."""
+    from local_operator.session.runtime import registry
+
+    if not TeamRestoreCustody.read(root).matches(session_id, issuer, sending=False):
+        return False
+    return not (
+        _native_path(root, registry.run_dir(root), directory=True)
+        and any(
+            rec.session_id == session_id for rec, _ in registry.scan(root, reap=False, strict=True)
+        )
+    )
+
+
 def may_admit_team_restore(root: Path, session_id: str, source: TeamRestoreSource) -> bool:
     """Read the head's native conflicts and live authority inside SQLite."""
     from local_operator.network.projection import self_device_id
-    from local_operator.session.runtime import registry
 
     if not is_team_restore_session_id(session_id):
         return False
     try:
-        if not TeamRestoreCustody.read(root).matches(session_id, source.device_id, sending=False):
-            return False
-        if _native_path(root, registry.run_dir(root), directory=True) and any(
-            rec.session_id == session_id for rec, _ in registry.scan(root, reap=False, strict=True)
-        ):
-            return False
-        return receives_team_restore_from(root, source, self_device_id(root))
+        return _remote_custody(root, session_id, source.device_id) and receives_team_restore_from(
+            root, source, self_device_id(root)
+        )
     except Exception:  # noqa: BLE001 — an unreadable authority grants nothing
         return False
 
@@ -400,44 +409,106 @@ def _moved_here(custody: TeamRestoreCustody, session_id: str, issuer: str, self_
     return True
 
 
-def team_restore_open_target(root: Path, session_id: str, issuer: str) -> TeamRestoreOpen | None:
-    """Resolve this receipt from held facts and native disk only. Never dial here."""
+TeamRestoreOpenCheck = (
+    TeamRestoreOpen | Literal["unverified", "remote_forbidden", "remote_unreachable"]
+)
+
+
+def _has_view_grant(root: Path, source: TeamRestoreSource, self_id: str) -> bool:
+    record = current_team_restore_record(root, source, self_id)
+    own = record.member(self_id) if record is not None else None
+    return (
+        own is not None
+        and "view" in own.capabilities
+        and receives_team_restore_from(root, source, self_id)
+    )
+
+
+def _could_verify_issuer(root: Path, issuer: str, self_id: str) -> bool:
+    """Preflight only: a local grant does not establish membership on the wire."""
+    from local_operator.network import store
+
+    if not self_id or issuer == self_id:
+        return False
+    # list_networks can quarantine damaged files. Detail may only inspect disk.
+    for path in store.networks_dir(root).glob("n_*.json"):
+        if not re.fullmatch(r"n_[a-f0-9]{24}", path.stem):
+            continue
+        try:
+            record = store.load(path.stem, root)
+        except (OSError, ValueError, TypeError):
+            continue
+        if _has_view_grant(root, TeamRestoreSource(issuer, path.stem, record.epoch), self_id):
+            return True
+    return False
+
+
+def check_team_restore_open(root: Path, session_id: str, issuer: str) -> TeamRestoreOpenCheck:
+    """Read only. Cold proof can invite an explicit check, never authorize content."""
     from local_operator.network import store
     from local_operator.network.projection import self_device_id
-    from local_operator.session.peer_rows import cached_team_restore_view
+    from local_operator.session.peer_rows import held_team_restore_view
 
     if not is_team_restore_session_id(session_id):
-        return None
+        return "remote_forbidden"
     try:
         self_id = self_device_id(root)
         if _native_path(root, root / "sessions" / session_id, directory=True):
             if _moved_here(TeamRestoreCustody.read(root), session_id, issuer, self_id):
                 return TeamRestoreOpen(session_id, issuer)
-            return None  # Do not read a colliding local directory or a peer fallback.
-        view = cached_team_restore_view(root, session_id, issuer)
-        if view is not None and store.find_own_relay(root) is not None:
-            record = current_team_restore_record(root, view.source, self_id)
-            own = record.member(self_id) if record is not None else None
-            if (
-                own is not None
-                and "view" in own.capabilities
-                and may_admit_team_restore(root, session_id, view.source)
-            ):
-                return TeamRestoreOpen(session_id, issuer, view)
-    except (OSError, ValueError):
-        pass  # Unreadable custody cannot authorize the action.
-    return None
+            return "remote_forbidden"  # A local collision cannot fall back to a peer.
+        held = held_team_restore_view(root, session_id, issuer)
+        if held.denied or not _remote_custody(root, session_id, issuer):
+            return "remote_forbidden"
+        if held.source is not None:
+            if not _has_view_grant(root, held.source, self_id):
+                return "remote_forbidden"
+        elif not _could_verify_issuer(root, issuer, self_id):
+            return "remote_forbidden"
+        if held.view is not None:
+            if store.find_own_relay(root) is None:
+                return "remote_unreachable"  # A fresh slot does not need a new listing.
+            return TeamRestoreOpen(session_id, issuer, held.view)
+    except Exception:  # noqa: BLE001 — unreadable custody or authority grants nothing
+        return "remote_forbidden"
+    return "unverified"
+
+
+def check_team_restore_item(
+    root: Path, item_id: str, *, refresh: bool = False
+) -> TeamRestoreOpenCheck:
+    """Re-read the durable receipt; only an explicit phone action may refresh."""
+    store = NotificationStore(root)
+    item = store.get(item_id)
+    if item is None:
+        return "remote_forbidden"
+    session_id = str(item.get("session_id") or "")
+    issuer = mirrored_team_restore_issuer(item.get("key"), session_id)
+    if issuer is None:
+        return "remote_forbidden"
+    checked = check_team_restore_open(root, session_id, issuer)
+    if checked != "unverified" or not refresh:
+        return checked
+
+    from local_operator.session.peer_rows import read_listing
+
+    # One existing bounded metadata read, only after the exact persisted item
+    # and local preflight. Nobody here resolves another holder or retries.
+    read_listing(root, ttl_s=0)
+    current = store.get(item_id)
+    if (
+        current is None
+        or current.get("key") != item.get("key")
+        or current.get("session_id") != session_id
+    ):
+        return "remote_forbidden"
+    return check_team_restore_open(root, session_id, issuer)
 
 
 def team_restore_open_item(root: Path, item_id: str) -> TeamRestoreOpen | None:
-    """The action re-reads the durable item; callers cannot provide an owner or session."""
-    item = NotificationStore(root).get(item_id)
-    if item is not None:
-        session_id = str(item.get("session_id") or "")
-        issuer = mirrored_team_restore_issuer(item.get("key"), session_id)
-        if issuer is not None:
-            return team_restore_open_target(root, session_id, issuer)
-    return None
+    """The TUI keeps its existing held-proof-only Open path."""
+    checked = check_team_restore_item(root, item_id)
+    return checked if isinstance(checked, TeamRestoreOpen) else None
 
 
 def write_owner_notice(
