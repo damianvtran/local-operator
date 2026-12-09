@@ -4600,9 +4600,21 @@ def _decode_and_redact_streams(
     """
     from local_operator.tools.result_normalize import clean_terminal_output
 
+    def _scrub_stream(raw: str) -> str:
+        redacted = _redact_tool_text(raw, context)
+        cleaned = clean_terminal_output(redacted)
+        if cleaned != redacted:
+            # Re-run redaction whenever ANSI/CR stripping altered the text so
+            # credentials that were ANSI-adjacent (breaking token boundaries)
+            # or split across ANSI color codes (e.g. `grep --color=always`)
+            # cannot reassemble in plaintext in inline output, background jobs,
+            # or on-disk spill files.
+            cleaned = _redact_tool_text(cleaned, context)
+        return truncate_output(cleaned, _REDACT_STREAM_LIMIT_CHARS)
+
     return (
-        clean_terminal_output(_redact_settled_stream(stdout_chunks.decode(), context)),
-        clean_terminal_output(_redact_settled_stream(stderr_chunks.decode(), context)),
+        _scrub_stream(stdout_chunks.decode()),
+        _scrub_stream(stderr_chunks.decode()),
     )
 
 

@@ -2719,7 +2719,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Override config.warm_audit_clean_max_requests (1..24; default 5). "
+            "Override config.warm_audit_clean_max_requests (1..24; default 4). "
             "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
             "config.warm_audit_max_requests."
         ),

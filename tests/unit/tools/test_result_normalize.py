@@ -177,16 +177,48 @@ def test_clean_terminal_output_strips_ansi_and_collapses_cr_progress_bars() -> N
     assert clean_terminal_output(cleaned) == cleaned
 
 
+def test_clean_terminal_output_preserves_lines_after_unterminated_osc_or_c1() -> None:
+    """Truncated OSC/DCS/APC sequences or stray C1 bytes must never swallow later lines."""
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    truncated_osc = (
+        "ok line 1\n"
+        "\x1b]8;;https://example.com/path truncated\n"
+        "ERROR: build failed on line 42\n"
+    )
+    cleaned_osc = clean_terminal_output(truncated_osc)
+    assert "ok line 1\n" in cleaned_osc
+    assert "ERROR: build failed on line 42\n" in cleaned_osc
+    assert "\x1b" not in cleaned_osc
+
+    stray_c1 = "ok line 1\n\x9dstray c1 byte\nERROR: must survive\n"
+    cleaned_c1 = clean_terminal_output(stray_c1)
+    assert "ok line 1\n" in cleaned_c1
+    assert "ERROR: must survive\n" in cleaned_c1
+
+    # Linear-time safety on pathological unclosed ESC] runs (no catastrophic backtracking).
+    import time
+
+    t0 = time.perf_counter()
+    pathological = "\x1b]" * 50_000
+    res = clean_terminal_output(pathological)
+    assert res == ""
+    assert (time.perf_counter() - t0) < 1.0
+
+
 @pytest.mark.asyncio
 async def test_execute_bash_cleans_terminal_noise_after_credential_redaction(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from local_operator.harness.types import ToolContext
     from local_operator.tools.builtin import execute_bash
+    from local_operator.variables import VariableStore
 
     secret = "sk-ant-bash-ansi-canary-9876543210"
     monkeypatch.setenv("TEST_BASH_ANSI_SECRET", secret)
-    ctx = ToolContext(cwd=str(tmp_path), session_id="ansi-clean-test")
+    store = VariableStore(cwd=str(tmp_path))
+    store.register_redaction(secret)
+    ctx = ToolContext(cwd=str(tmp_path), session_id="ansi-clean-test", variables=store)
     # Secret appears inside an ANSI-colored progress bar; redaction must run BEFORE
     # ANSI/CR stripping so neither the raw secret nor ANSI noise leaks into output.
     cmd = (
@@ -198,3 +230,44 @@ async def test_execute_bash_cleans_terminal_noise_after_credential_redaction(
     assert "10%" not in res.text
     assert "100% done" in res.text
     assert secret not in res.text
+
+
+@pytest.mark.asyncio
+async def test_execute_bash_re_redacts_ansi_adjacent_and_ansi_split_credentials(
+    tmp_path,
+) -> None:
+    """Regression for PR #4998 MAJOR-2: ANSI-adjacent or ANSI-split shape credentials
+    must be redacted after terminal cleaning in both inline output and spill files."""
+    from pathlib import Path
+
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools.builtin import execute_bash
+    from local_operator.variables import VariableStore
+
+    store = VariableStore(cwd=str(tmp_path))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="ansi-split-redact-test", variables=store)
+    ghp_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    akia_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+    # Construct ANSI-adjacent (`\x1b[32mghp_...`) and ANSI-split (`grep --color=always` style)
+    # tokens, plus enough filler to also exercise the oversized spill-file path.
+    cmd = (
+        "python3 -c '"
+        "import sys; "
+        'a = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"; '
+        'b = "AKIA" + "IOSFODNN7EXAMPLE"; '
+        'sys.stdout.write("\\x1b[32m" + a + "\\x1b[0m\\n"); '
+        'sys.stdout.write(a[:4] + "\\x1b[31m" + a[4:12] + "\\x1b[0m" + a[12:] + "\\n"); '
+        'sys.stdout.write("\\x1b[33m" + b + "\\x1b[0m\\n"); '
+        'sys.stdout.write(("x" * 100 + "\\n") * 120)'
+        "'"
+    )
+    res = await execute_bash("tc-ansi-split", {"command": cmd}, None, None, ctx)
+    assert "\x1b" not in res.text
+    assert ghp_tok not in res.text
+    assert akia_tok not in res.text
+    # Check spill file on disk if produced.
+    spill_path = (res.details or {}).get("output_path")
+    if isinstance(spill_path, str) and Path(spill_path).exists():
+        spill_text = Path(spill_path).read_text(encoding="utf-8", errors="replace")
+        assert ghp_tok not in spill_text
+        assert akia_tok not in spill_text

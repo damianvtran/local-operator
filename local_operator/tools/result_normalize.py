@@ -1626,17 +1626,19 @@ def elide_unchanged_snapshot_lines(
 # Terminal output hygiene (ANSI escape stripping + CR progress-bar collapse)
 # ---------------------------------------------------------------------------
 
-# Strip 7-bit/8-bit OSC/DCS/SOS/PM/APC, CSI, charset designators, and lone
-# two-byte ESC sequences without touching printable text, tabs, or ordinary
-# CRLF line endings.
+# Strip properly terminated single-line 7-bit/8-bit OSC/DCS/SOS/PM/APC
+# sequences, 7-bit/8-bit CSI sequences, charset designators, and lone two-byte
+# ESC sequences without touching printable text, tabs, ordinary CRLF line
+# endings, or subsequent lines after a truncated/unterminated sequence or stray
+# UTF-8 C1 character.
 _TERMINAL_ESCAPE_RE: Final = re.compile(
-    r"(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])(?:(?!\x07|\x1b\\|\x9c).)*(?:\x07|\x1b\\|\x9c|$)"
+    r"\x1b[\]PX^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)"
+    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\r\n]*(?:\x07|\x9c|\x1b\\)"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*$"
     r"|\x1b[ -/]+[0-~]"
     r"|\x1b[@-Z\\-_]"
-    r"|\x1b$",
-    re.DOTALL,
+    r"|\x1b$"
 )
 
 
