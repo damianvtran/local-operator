@@ -1132,14 +1132,15 @@ def test_main_removes_a_tmpdir_left_read_only_on_every_exit_path(
 def _default_sigint_spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
     """`subprocess.Popen(*args, **kwargs)` with the child's SIGINT at SIG_DFL.
 
-    WHY: an ignored disposition survives fork/exec, so a worker whose SIGINT is
-    SIG_IGN (inherited from a nohup/background launcher or a `trap '' INT`
-    shell, or left behind by an earlier in-process test on the same xdist
-    worker) hands it to every child. A child the test then stops with SIGINT
-    shrugs it off: the "polite" `sleep` is killed after the grace (main run
-    48297444056, gw2), and a Python child never installs its KeyboardInterrupt
-    handler, so `affected_tests.py` ignores the test's SIGINT and the test
-    times out. Installing a Python handler for the spawn makes SIGINT *caught*
+    Hardening, not the CI cause: an ignored disposition survives fork/exec, so
+    a worker whose SIGINT is SIG_IGN (a nohup/background launcher or a
+    `trap '' INT` shell) hands it to every child, and a child the test then
+    stops with SIGINT shrugs it off. That is a reproduced *sufficient*
+    condition for 'killed after 10s' (and for `affected_tests.py` never
+    installing its KeyboardInterrupt handler, so the script test times out),
+    but per-test snapshots of the CI workers' dispositions showed no leak; the
+    hosted failure was dash losing the SIGINT in its vfork window (see
+    `_polite_child`). Installing a Python handler for the spawn makes SIGINT *caught*
     in the parent, and exec resets a caught signal to SIG_DFL — the same
     mechanism the product relies on (main() installs `_raise_on_signals`
     before it spawns). Chosen over `preexec_fn` (unsafe with threads; workers
@@ -1158,25 +1159,199 @@ def _default_sigint_spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
         signal.signal(signal.SIGINT, signal.SIG_DFL if previous is None else previous)
 
 
-def _session(script: str) -> subprocess.Popen[str]:
+def _session(script: str, **kwargs: Any) -> subprocess.Popen[str]:
     """Spawn `sh -c script` in its own session with a DEFAULT SIGINT."""
-    return _default_sigint_spawn(["sh", "-c", script], start_new_session=True, text=True)
+    return _default_sigint_spawn(["sh", "-c", script], start_new_session=True, text=True, **kwargs)
+
+
+# The polite child is `sleep` ITSELF, never `sh -c "sleep 60"`. WHY: where
+# /bin/sh is dash (Ubuntu CI runners), dash vforks `sleep` instead of exec'ing
+# it, inside `evalcommand`'s INTOFF + `sigblockall()` -> `vfork()` window
+# (dash eval.c:900, jobs.c:961-985 `vforkexec`). A SIGINT landing there,
+# ~200-400 us after Popen returns, is lost: the vforked child drops it
+# (`onsig`: `if (vforked) return;`) and the parent only records `intpending`
+# until `waitforjob` returns, so `sleep` runs out its 60 s and stop_child
+# reports 'killed after 10s' (merge-gate job 148321998986). bash execs a lone
+# command, which is why only dash hosts failed. With no shell there is no
+# window: once Popen returns the group is just `sleep`, with SIGINT at SIG_DFL.
+_POLITE_ARGV = ("sleep", "60")
+_SHELLS = frozenset({"sh", "dash", "bash", "ash", "ksh", "mksh", "zsh", "busybox"})
+
+
+def _proc_signal_state(pid: int | str, *, argv: bool = True) -> str:
+    """`State`/`SigBlk`/`SigIgn`/`SigCgt` from /proc/<pid>/status (plus argv and
+    child pids) for a failure message. Read while the process still exists:
+    once stop_child reaps it there is nothing left to read."""
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() if argv else b""
+        tid = Path(f"/proc/{pid}").resolve().name
+        children = Path(f"/proc/{pid}/task/{tid}/children").read_text().split()
+    except OSError as exc:
+        return f"{pid}: /proc unavailable ({type(exc).__name__})"
+    keep = ("State", "SigBlk", "SigIgn", "SigCgt")
+    fields = " ".join(" ".join(line.split()) for line in lines if line.startswith(keep))
+    args = [part.decode(errors="replace") for part in cmdline.split(b"\0") if part]
+    shown = f" argv={args}" if argv else ""
+    return f"{pid}:{shown} {fields} children={children}"
+
+
+def _polite_child() -> subprocess.Popen[str]:
+    """Spawn the polite child: no shell, its own session, default SIGINT."""
+    return _default_sigint_spawn(list(_POLITE_ARGV), start_new_session=True, text=True)
+
+
+def _signal_snapshot(proc: subprocess.Popen[str]) -> str:
+    """The child's and the worker's signal state, taken before stop_child reaps."""
+    return f"child {_proc_signal_state(proc.pid)}; worker {_proc_signal_state('self', argv=False)}"
+
+
+def _assert_stops_on_sigint(proc: subprocess.Popen[str], spawned: str) -> None:
+    """stop_child(SIGINT, grace=10) must report the polite stop; on failure the
+    message carries the spawn-time /proc snapshot, the worker's state now and
+    the child's argv, so a hosted failure says which side held the signal."""
+    result = affected_tests.stop_child(proc, signal.SIGINT, grace=10)
+    assert result == f"stopped on signal {int(signal.SIGINT)}", (
+        f"{result!r}; child argv={proc.args!r}; at spawn: {spawned}; "
+        f"worker after: {_proc_signal_state('self', argv=False)}"
+    )
+
+
+def test_the_polite_child_is_not_a_shell() -> None:
+    """Structural guard for the dash vfork window: whatever the polite child
+    runs, its argv[0] (and, on Linux, the exec'd image's argv[0]) is no shell."""
+    assert Path(_POLITE_ARGV[0]).name not in _SHELLS
+    proc = _polite_child()
+    spawned = _signal_snapshot(proc)
+    try:
+        assert isinstance(proc.args, list), proc.args
+        assert Path(str(proc.args[0])).name not in _SHELLS, proc.args
+        cmdline = Path(f"/proc/{proc.pid}/cmdline")
+        if cmdline.exists():
+            argv0 = cmdline.read_bytes().split(b"\0")[0].decode()
+            assert Path(argv0).name not in _SHELLS, spawned
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
 
 
 def test_stop_child_stops_a_polite_child_even_when_the_worker_ignores_sigint() -> None:
     """Regression: the polite-child precondition must not depend on what the
-    worker inherited. On the old `_session` this fails deterministically with
+    worker inherited. With a plain Popen this fails deterministically with
     'killed after 10s'."""
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        polite = _session("sleep 60")
+        polite = _polite_child()
     finally:
         signal.signal(signal.SIGINT, previous)
-    assert affected_tests.stop_child(polite, signal.SIGINT, grace=10) == (
-        f"stopped on signal {int(signal.SIGINT)}"
-    )
+    _assert_stops_on_sigint(polite, _signal_snapshot(polite))
     # The worker's own disposition is left exactly as it was.
     assert signal.getsignal(signal.SIGINT) is previous
+
+
+_SIGINT_BIT = 1 << (signal.SIGINT - 1)
+
+
+def _status(pid: int) -> dict[str, str]:
+    lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return {key: value.strip() for key, _, value in (line.partition(":") for line in lines)}
+
+
+def _group(pid: int) -> list[int]:
+    """`pid` and its descendants (the only members of its new session)."""
+    found: list[int] = []
+    queue = [pid]
+    while queue:
+        member = queue.pop()
+        found.append(member)
+        try:
+            queue += [
+                int(c) for c in Path(f"/proc/{member}/task/{member}/children").read_text().split()
+            ]
+        except OSError:
+            pass
+    return found
+
+
+def _freeze_in_a_spawn_window(pid: int, budget: float = 5.0) -> str:
+    """Leave `pid`'s group SIGSTOPped, inside a shell's spawn window if it has one.
+
+    Steps the group with SIGSTOP/SIGCONT until it is frozen with SIGINT in the
+    leader's SigBlk and no `sleep` running yet: dash's `sigblockall()` ->
+    `vfork()` window, where a SIGINT is lost. A child already running `sleep`
+    (no shell) has no such window and is frozen at once. Each step lets the
+    leader run only until its CPU time (/proc/<pid>/schedstat) moves, so the
+    steps are a few microseconds of shell progress: an immediate re-stop
+    never lets it run, and a slower step jumps the window. Returns what it
+    saw, for the failure message."""
+    deadline = time.monotonic() + budget
+    # One fd, re-read with pread: reopening /proc per spin is slow enough to
+    # step the shell straight past its window.
+    schedstat = os.open(f"/proc/{pid}/schedstat", os.O_RDONLY)
+    try:
+        return _step_until_frozen(pid, schedstat, deadline)
+    finally:
+        os.close(schedstat)
+
+
+def _step_until_frozen(pid: int, schedstat: int, deadline: float) -> str:
+    for step in range(1, 1_000_000):
+        os.killpg(pid, signal.SIGSTOP)
+        # Read only a settled group: every member stopped (T), except a parent
+        # parked in vfork() (D), which cannot stop until its now-stopped child
+        # execs - and that parked parent is exactly the window being sought.
+        while not all(_status(m)["State"][:1] in "TD" for m in _group(pid)):
+            assert time.monotonic() < deadline + 5, _proc_signal_state(pid)
+        members = _group(pid)
+        names = [_status(m)["Name"] for m in members]
+        blocked = int(_status(pid)["SigBlk"], 16) & _SIGINT_BIT
+        if "sleep" not in names and blocked:
+            return f"frozen in a spawn window after {step} steps: {names}"
+        if "sleep" in names or time.monotonic() > deadline:
+            return f"frozen outside any spawn window after {step} steps: {names}"
+        ran = os.pread(schedstat, 64, 0).split()[0]  # ns on CPU; not run-queue wait
+        os.killpg(pid, signal.SIGCONT)
+        # Cap the spin: a leader parked in vfork() uses no CPU while its child
+        # does, and that parked state was already checked at this stop.
+        step_end = time.monotonic() + 0.001
+        while os.pread(schedstat, 64, 0).split()[0] == ran and time.monotonic() < step_end:
+            pass
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="gates the freeze on /proc/<pid>/status"
+)
+def test_a_polite_child_frozen_mid_spawn_still_stops_on_sigint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for the dash vfork window, made deterministic: freeze the
+    group where a shell would lose the SIGINT, let stop_child send it there,
+    then resume. With `sh -c "sleep 60"` as the polite child this failed 25/25
+    under dash ('killed after 10s'); a single unguided SIGSTOP failed only
+    4/10, hence the gate. The shell-less polite child stops on the signal."""
+    polite = _polite_child()
+    try:
+        # Freeze first: anything slower (the /proc snapshot) lets a shell
+        # run past its window before the first SIGSTOP.
+        frozen = _freeze_in_a_spawn_window(polite.pid)
+        spawned = _signal_snapshot(polite)
+        real_killpg = os.killpg
+
+        def killpg_then_resume(pgid: int, sig: int) -> None:
+            # stop_child's own SIGINT reaches the frozen group; only then may
+            # it run on, so the signal is the one queued inside the window.
+            real_killpg(pgid, sig)
+            if sig == signal.SIGINT:
+                real_killpg(pgid, signal.SIGCONT)
+
+        monkeypatch.setattr(os, "killpg", killpg_then_resume)
+        _assert_stops_on_sigint(polite, f"{spawned}; {frozen}")
+    finally:
+        monkeypatch.undo()
+        if polite.poll() is None:
+            os.killpg(polite.pid, signal.SIGKILL)
+            polite.wait()
 
 
 def test_default_sigint_spawn_restores_an_unknown_prior_handler_as_sig_dfl(
@@ -1206,19 +1381,29 @@ def test_default_sigint_spawn_restores_an_unknown_prior_handler_as_sig_dfl(
 
 
 def test_stop_child_signals_the_group_then_kills_it_after_the_grace() -> None:
-    polite = _session("sleep 60")
-    assert affected_tests.stop_child(polite, signal.SIGINT, grace=10) == (
-        f"stopped on signal {int(signal.SIGINT)}"
-    )
+    polite = _polite_child()
+    _assert_stops_on_sigint(polite, _signal_snapshot(polite))
     # A group that ignores the signal is SIGKILLed once the grace is spent.
-    stubborn = _session("trap '' INT TERM; sleep 60 & wait")
-    time.sleep(0.2)  # let the trap install
-    started = time.monotonic()
-    assert affected_tests.stop_child(stubborn, signal.SIGINT, grace=0.5) == "killed after 0.5s"
-    assert time.monotonic() - started < 5
-    assert stubborn.returncode == -signal.SIGKILL
-    # Already gone: nothing is signalled (its group id may be reused).
-    assert affected_tests.stop_child(stubborn, signal.SIGINT) == "already exited"
+    # The shell reports `ready` only AFTER its trap is installed: a SIGINT
+    # before that kills sh outright and reads 'stopped on signal 2' (a fixed
+    # sleep merely made that race unlikely).
+    stubborn = _session("trap '' INT TERM; echo ready; sleep 60 & wait", stdout=subprocess.PIPE)
+    try:
+        assert stubborn.stdout is not None
+        assert stubborn.stdout.readline() == "ready\n"
+        started = time.monotonic()
+        result = affected_tests.stop_child(stubborn, signal.SIGINT, grace=0.5)
+        assert result == "killed after 0.5s"
+        assert time.monotonic() - started < 5
+        assert stubborn.returncode == -signal.SIGKILL
+        # Already gone: nothing is signalled (its group id may be reused).
+        assert affected_tests.stop_child(stubborn, signal.SIGINT) == "already exited"
+    finally:
+        if stubborn.poll() is None:
+            os.killpg(stubborn.pid, signal.SIGKILL)
+            stubborn.wait()
+        if stubborn.stdout is not None:
+            stubborn.stdout.close()
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
