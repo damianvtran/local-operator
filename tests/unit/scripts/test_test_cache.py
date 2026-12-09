@@ -4134,22 +4134,34 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
     fx.mkdir(parents=True)
     (fx / "secret.txt").write_text("v1", encoding="utf-8")
 
-    # 1. Clean test using dir_fd-scoped atomic writes inside tmp_path (str, bytes, Path)
-    #    must NOT falsely taint as `repo_write:open` and must see `os.open in os.supports_dir_fd`.
+    # 1. Clean test using dir_fd-scoped atomic writes inside tmp_path (str, bytes, Path,
+    #    and __index__ dir_fd wrapper) must NOT falsely taint as `repo_write:open` and must
+    #    preserve exact 1-for-1 `os.supports_dir_fd` membership (no duplicate `"open"`).
     t_tmp_ok = "tests/unit/test_dirfd_tmp_ok.py"
     (repo / t_tmp_ok).write_text(
         "import os\n"
         "from pathlib import Path\n"
         "\n"
+        "class _FdBox:\n"
+        "    def __init__(self, fd: int) -> None:\n"
+        "        self._fd = fd\n"
+        "    def __index__(self) -> int:\n"
+        "        return self._fd\n"
+        "\n"
         "def test_tmp_dirfd_writes(tmp_path):\n"
         "    assert os.open in os.supports_dir_fd\n"
-        "    assert 'open' in {fn.__name__ for fn in os.supports_dir_fd}\n"
+        "    assert sum(1 for fn in os.supports_dir_fd if fn.__name__ == 'open') == 1\n"
+        "    assert 'open' not in {fn.__name__ for fn in (os.supports_dir_fd - {os.open})}\n"
         "    dfd = os.open(tmp_path, os.O_RDONLY)\n"
         "    try:\n"
         "        for name in ('cwd.json.deadbeef.tmp', b'.guard-sealed', Path('.lock')):\n"
         "            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)\n"
         "            os.write(fd, b'ok')\n"
         "            os.close(fd)\n"
+        "        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL\n"
+        "        fd = os.open('indexed.tmp', flags, 0o600, dir_fd=_FdBox(dfd))\n"
+        "        os.write(fd, b'ok')\n"
+        "        os.close(fd)\n"
         "    finally:\n"
         "        os.close(dfd)\n",
         encoding="utf-8",
@@ -4176,11 +4188,18 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
         encoding="utf-8",
     )
 
-    # 3. Writing inside repo via dir_fd while chdir'd to tmp_path MUST taint via `repo_write:open`.
+    # 3. Writing inside repo via dir_fd (including `__index__` dir_fd) while chdir'd to
+    #    tmp_path MUST taint via `repo_write:open`.
     t_repo_write = "tests/unit/test_dirfd_repo_write.py"
     (repo / t_repo_write).write_text(
         "import os\n"
         "from pathlib import Path\n"
+        "\n"
+        "class _FdBox:\n"
+        "    def __init__(self, fd: int) -> None:\n"
+        "        self._fd = fd\n"
+        "    def __index__(self) -> int:\n"
+        "        return self._fd\n"
         "\n"
         "def test_repo_write_under_chdir(tmp_path, monkeypatch):\n"
         "    fx = Path(__file__).resolve().parents[2] / 'fixtures'\n"
@@ -4191,6 +4210,9 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
         "        fd = os.open('dirty.tmp', flags, 0o600, dir_fd=dfd)\n"
         "        os.close(fd)\n"
         "        os.unlink('dirty.tmp', dir_fd=dfd)\n"
+        "        fd2 = os.open('idx_dirty.tmp', flags, 0o600, dir_fd=_FdBox(dfd))\n"
+        "        os.close(fd2)\n"
+        "        os.unlink('idx_dirty.tmp', dir_fd=dfd)\n"
         "    finally:\n"
         "        os.close(dfd)\n",
         encoding="utf-8",
@@ -4245,6 +4267,7 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
     assert frag_data[t_tmp_ok]["tainted"] is False
     assert frag_data[t_repo_read]["tainted"] is False
     assert "repo_write:open:fixtures/dirty.tmp" in frag_data[t_repo_write]["taint_reasons"]
+    assert "repo_write:open:fixtures/idx_dirty.tmp" in frag_data[t_repo_write]["taint_reasons"]
     assert "audit_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
     assert "repo_write_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
 
@@ -4263,7 +4286,7 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
     assert res_after.hits == (t_tmp_ok,)
     assert res_after.misses == (t_repo_read,)
 
-    # Direct recorder install/uninstall must restore os.open and clean os.supports_dir_fd.
+    # Direct recorder install/uninstall must swap os.open 1-for-1 in os.supports_dir_fd.
     orig_open = os.open
     orig_supports = set(supports_dir_fd)
     rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir", "main")
@@ -4271,6 +4294,9 @@ def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
     try:
         assert os.open is not orig_open
         assert os.open in supports_dir_fd
+        assert orig_open not in supports_dir_fd
+        assert sum(1 for fn in supports_dir_fd if fn.__name__ == "open") == 1
+        assert "open" not in {fn.__name__ for fn in (supports_dir_fd - {os.open})}
     finally:
         rec.uninstall()
     assert os.open is orig_open
@@ -4307,11 +4333,19 @@ def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_p
         "    proc = ctx.Process(target=noop_child)\n"
         "    proc.start()\n"
         "    proc.join(timeout=15)\n"
+        "    assert proc.exitcode == 0\n"
+        "\n"
+        "def do_mp_forkserver() -> None:\n"
+        "    ctx = multiprocessing.get_context('forkserver')\n"
+        "    proc = ctx.Process(target=noop_child)\n"
+        "    proc.start()\n"
+        "    proc.join(timeout=15)\n"
         "    assert proc.exitcode == 0\n",
         encoding="utf-8",
     )
-    # Neither test file mentions pty.fork or multiprocessing (so _SPAWN_RE does NOT trigger);
-    # runtime audit/wrapper hooks MUST catch both and refuse to cache!
+    # None of these test files mention pty.fork or multiprocessing (so _SPAWN_RE does NOT
+    # trigger); runtime audit/wrapper hooks MUST catch forkpty, spawn, AND repeated
+    # forkserver spawns across separate files in the same worker!
     t_pty = "tests/unit/test_indirect_forkpty.py"
     (repo / t_pty).write_text(
         "from local_operator.spawn_helpers import do_forkpty\n"
@@ -4326,8 +4360,23 @@ def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_p
         "    do_mp_spawn()\n",
         encoding="utf-8",
     )
-    assert tc.static_exclusion_reason(repo, t_pty) is None
-    assert tc.static_exclusion_reason(repo, t_mp) is None
+    t_fs1 = "tests/unit/test_indirect_forkserver_1.py"
+    (repo / t_fs1).write_text(
+        "from local_operator.spawn_helpers import do_mp_forkserver\n"
+        "def test_fs1():\n"
+        "    do_mp_forkserver()\n",
+        encoding="utf-8",
+    )
+    t_fs2 = "tests/unit/test_indirect_forkserver_2.py"
+    (repo / t_fs2).write_text(
+        "from local_operator.spawn_helpers import do_mp_forkserver\n"
+        "def test_fs2():\n"
+        "    do_mp_forkserver()\n",
+        encoding="utf-8",
+    )
+    spawn_targets = [t_pty, t_mp, t_fs1, t_fs2]
+    for target in spawn_targets:
+        assert tc.static_exclusion_reason(repo, target) is None
 
     frag_dir = tmp_path / "spawn_frags"
     env = dict(os.environ)
@@ -4344,8 +4393,7 @@ def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_p
             "no:cacheprovider",
             "-p",
             "tests.ci_test_cache",
-            t_pty,
-            t_mp,
+            *spawn_targets,
         ],
         cwd=repo,
         env=env,
@@ -4360,33 +4408,49 @@ def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_p
     frag_data = json.loads(frag_files[0].read_text(encoding="utf-8"))["files"]
     assert "audit:os.forkpty" in frag_data[t_pty]["taint_reasons"]
     assert "audit:_posixsubprocess.fork_exec" in frag_data[t_mp]["taint_reasons"]
+    assert "audit:multiprocessing.forkserver" in frag_data[t_fs1]["taint_reasons"]
+    assert "audit:multiprocessing.forkserver" in frag_data[t_fs2]["taint_reasons"]
 
     cache_path = tmp_path / "spawn_cache.json.gz"
     stats = tc.merge_fragments(repo, cache_path, frag_dir)
     assert stats.cached == 0, stats
-    assert stats.skipped_tainted == 2, stats
-    assert set(tc.filter_targets(repo, cache_path, [t_pty, t_mp]).misses) == {t_pty, t_mp}
+    assert stats.skipped_tainted == len(spawn_targets), stats
+    assert set(tc.filter_targets(repo, cache_path, spawn_targets).misses) == set(spawn_targets)
 
-    # Direct recorder install/uninstall must restore _posixsubprocess.fork_exec cleanly.
+    # Direct recorder install/uninstall must restore fork_exec & ForkServer.connect_to_new_process.
+    import multiprocessing.forkserver as mp_forkserver
+
     orig_fork_exec = _posixsubprocess.fork_exec
+    orig_fs_connect = mp_forkserver.ForkServer.connect_to_new_process
+    orig_fs_mod_connect = mp_forkserver.connect_to_new_process
     rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir_spawn", "main")
     rec.install()
     try:
         assert _posixsubprocess.fork_exec is not orig_fork_exec
+        assert mp_forkserver.ForkServer.connect_to_new_process is not orig_fs_connect
+        assert mp_forkserver.connect_to_new_process != orig_fs_mod_connect
     finally:
         rec.uninstall()
     assert _posixsubprocess.fork_exec is orig_fork_exec
+    assert mp_forkserver.ForkServer.connect_to_new_process is orig_fs_connect
+    assert mp_forkserver.connect_to_new_process == orig_fs_mod_connect
 
 
 def test_rglob_and_os_walk_cache_soundly_with_dir_hash_kind_and_symlink_tracking(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`.rglob(` / `os.walk(` cache via `dir_deps`, and `dir_hash` detects kind & symlink swaps."""
+    """`.rglob(` / `os.walk(` cache via `dir_deps`, covering missing roots & symlink kind flips."""
     repo = _make_mini_repo(tmp_path)
     tree = repo / "fixtures" / "tree"
     (tree / "sub").mkdir(parents=True)
     (tree / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
     (tree / "sibling.txt").write_text("sib1", encoding="utf-8")
+    other = repo / "fixtures" / "other"
+    other.mkdir(parents=True)
+    (other / "target").write_text("hello", encoding="utf-8")
+    if os.name == "posix":
+        (tree / "ext_link").symlink_to("../other/target")
 
     # 1. Pure tmp_path .rglob( and os.walk( tests are cacheable and unaffected by repo tree edits.
     t_tmp_walk = "tests/unit/test_tmp_walk.py"
@@ -4412,25 +4476,66 @@ def test_rglob_and_os_walk_cache_soundly_with_dir_hash_kind_and_symlink_tracking
         encoding="utf-8",
     )
 
-    # 3. Manifest/package walks remain statically excluded.
+    # 3. Missing-root rglob and os.walk tests MUST bind absent dirs via `<missing>` sentinels
+    #    so creating the missing directory invalidates the cache immediately.
+    t_missing_rglob = "tests/unit/test_missing_rglob.py"
+    (repo / t_missing_rglob).write_text(
+        "from pathlib import Path\n"
+        "def test_missing_rglob():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'absent_rglob'\n"
+        "    assert list(root.rglob('*.py')) == []\n",
+        encoding="utf-8",
+    )
+    t_missing_walk = "tests/unit/test_missing_walk.py"
+    (repo / t_missing_walk).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def test_missing_walk():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'absent_walk'\n"
+        "    assert list(os.walk(root)) == []\n",
+        encoding="utf-8",
+    )
+
+    # 4. Manifest/package walks remain statically excluded.
     t_manifest = "tests/unit/test_manifest_walk.py"
     (repo / t_manifest).write_text(
         "def test_m():\n    assert 'walk_packages' != ''\n",
         encoding="utf-8",
     )
 
-    assert tc.static_exclusion_reason(repo, t_tmp_walk) is None
-    assert tc.static_exclusion_reason(repo, t_repo_walk) is None
+    walk_targets = [t_tmp_walk, t_repo_walk, t_missing_rglob, t_missing_walk]
+    for target in walk_targets:
+        assert tc.static_exclusion_reason(repo, target) is None
     assert tc.static_exclusion_reason(repo, t_manifest) == "repo_walk_or_manifest"
 
     cache_path = tmp_path / "walk_cache.json.gz"
-    rc, stats = _run_pytest_record(repo, [t_tmp_walk, t_repo_walk], cache_path, workers="0")
+    rc, stats = _run_pytest_record(repo, walk_targets, cache_path, workers="0")
     assert rc == 0
-    assert stats.cached == 2, stats
-    assert set(tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk]).hits) == {
-        t_tmp_walk,
-        t_repo_walk,
-    }
+    assert stats.cached == len(walk_targets), stats
+    assert set(tc.filter_targets(repo, cache_path, walk_targets).hits) == set(walk_targets)
+
+    # Creating a previously missing walked directory MUST invalidate only that test.
+    absent_rglob = repo / "fixtures" / "absent_rglob"
+    absent_rglob.mkdir()
+    (absent_rglob / "new.py").write_text("X = 1\n", encoding="utf-8")
+    res_mr = tc.filter_targets(repo, cache_path, [t_missing_rglob, t_missing_walk])
+    assert res_mr.misses == (t_missing_rglob,)
+    assert res_mr.hits == (t_missing_walk,)
+    (absent_rglob / "new.py").unlink()
+    absent_rglob.rmdir()
+
+    absent_walk = repo / "fixtures" / "absent_walk"
+    absent_walk.mkdir()
+    res_mw = tc.filter_targets(repo, cache_path, [t_missing_rglob, t_missing_walk])
+    assert res_mw.hits == (t_missing_rglob,)
+    assert res_mw.misses == (t_missing_walk,)
+    absent_walk.rmdir()
+
+    # Creating a regular file where a missing walked dir stood also invalidates (`<not_dir>`).
+    absent_walk.write_text("not a dir", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, [t_missing_walk]).misses == (t_missing_walk,)
+    absent_walk.unlink()
+    assert tc.filter_targets(repo, cache_path, [t_missing_walk]).hits == (t_missing_walk,)
 
     # Editing an unopened sibling file's content does NOT spuriously invalidate dir_hash.
     (tree / "sibling.txt").write_text("sib2", encoding="utf-8")
@@ -4456,15 +4561,38 @@ def test_rglob_and_os_walk_cache_soundly_with_dir_hash_kind_and_symlink_tracking
     sib.mkdir()
     assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
     sib.rmdir()
+    sib.write_text("sib2", encoding="utf-8")
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
 
-    # Swapping a regular file for a symlink AND changing symlink target both alter dir_hash!
+    # Symlink target kind flips (file <-> dir <-> dangling) AND target string changes invalidate!
     if os.name == "posix":
-        h_before = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        # Flipping fixtures/other/target from file -> directory keeps `readlink()` identical
+        # (`../other/target`), yet MUST invalidate `t_repo_walk`!
+        target_path = other / "target"
+        h_file = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        target_path.unlink()
+        target_path.mkdir()
+        h_dir = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_file != h_dir
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+        target_path.rmdir()
+        h_dangling = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_dangling != h_dir
+        assert h_dangling != h_file
+        target_path.write_text("hello", encoding="utf-8")
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
+
+        # Swapping a regular file for a symlink and changing target string both alter dir_hash.
+        sib.unlink()
         sib.symlink_to("sub/a.txt")
         h_link1 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
         assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
         sib.unlink()
         sib.symlink_to("sub/other.txt")
         h_link2 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
-        assert h_before != h_link1
         assert h_link1 != h_link2
+
+        # Unreadable symlink (`os.readlink` raises OSError) MUST fail closed (`dir_hash -> None`).
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "readlink", lambda _p: (_ for _ in ()).throw(OSError("denied")))
+            assert tc._RepoHasher(repo).dir_hash("fixtures/tree") is None
