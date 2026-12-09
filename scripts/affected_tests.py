@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -72,7 +74,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -229,6 +231,47 @@ SERIAL_TARGETS = 3
 #: memory-starved agent can pin the width once (`LOP_AFFECTED_WORKERS=0`)
 #: without threading a flag through `make test-affected`.
 WORKERS_ENV = "LOP_AFFECTED_WORKERS"
+
+# --- the memory budget -------------------------------------------------------
+#
+# WHY: #5008's `make test-affected` ran 239 targets from a bash call with
+# memory_mb=0, so run_bounded inherited budget 0 ("guard off"), the cap above
+# allowed `-n 4`, and the 6000M systemd scope was OOM-killed at ~81% (rc 143)
+# with nothing recorded. A launch with no usable budget now gets a default from
+# the cgroup it actually runs in, passed down as `--memory-mb`, and the width
+# is sized from the same number. run_bounded's own rules stand unchanged: a
+# positive inherited budget can only be tightened (never raised or disabled
+# here), and an explicit `--memory-mb` (incl. 0) is the caller's choice and is
+# passed through untouched. An inherited 0 is the outer bash call's ambient
+# setting, not a choice made for this run, so it gets the default like a
+# missing one; `--memory-mb 0` (MEMORY_MB=0) is the way to opt out.
+
+#: run_bounded's inherited-budget variable (local_operator.memory_guard's
+#: RESOLVED_MEMORY_MB_ENV, spelled here: this script is stdlib-only).
+RESOLVED_MEMORY_MB_ENV = "LOCAL_OPERATOR_RESOLVED_MEMORY_MB"
+#: Per-worker and controller MiB for width sizing. Measured on #5008's 239-target
+#: selection (2026-12-09): `-n 3` cohorts of ~120 targets peaked at 2.67-3.96 GB
+#: for the whole pytest group (<= ~1.32 GB per worker with the controller's
+#: share), and `-n 4` over all 239 exceeded the 6000M scope (> 1.5 GB a
+#: worker). 1500 + 500 sits above the measured max, and gives a 6000M scope
+#: `-n 3`: floor((5400 - 500) / 1500) with the 90% share below.
+PER_WORKER_MB = 1500
+CONTROLLER_MB = 500
+#: Guard ceilings as a share of the detected limit. The cgroup's memory.max is
+#: the kernel's OOM line for the whole scope (this script, run_bounded and page
+#: cache included, which the guard does not price), so the guard fires 10%
+#: below it and run_bounded reports MEMORY LIMIT EXCEEDED instead of the kernel
+#: killing everything. MemAvailable moves with ~25 sessions on the host, so it
+#: gets memory_guard's own share (_MEMORY_SHARE = 0.75).
+CGROUP_SHARE = 0.9
+AVAILABLE_SHARE = 0.75
+#: Neither a finite cgroup limit nor /proc/meminfo (macOS, a cgroup v1 host
+#: without one): 4 GiB, which sizes `-n 2` and is above the measured `-n 2`
+#: peak (~2.6 GB from the cohort shapes above).
+FALLBACK_BUDGET_MB = 4096
+#: Seams for tests: where the cgroup v2 hierarchy and procfs are read from.
+PROC_ROOT = Path("/proc")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 _SUMMARY = re.compile(r"(\d+) (passed|failed|error|errors|skipped|xfailed|xpassed|deselected)")
 
@@ -627,21 +670,171 @@ def wide_directive(wide: Sequence[str]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class MemoryBudget:
+    """The guard ceiling run_bounded enforces and the MiB the width is sized by.
+
+    `flag` is the `--memory-mb` passed to run_bounded; None lets it take the
+    inherited budget itself. `sizing_mb` differs from `ceiling_mb` only for an
+    explicit `--memory-mb 0`: the guard is off by choice, but the scope's
+    memory still bounds how many workers fit in it.
+    """
+
+    ceiling_mb: int
+    sizing_mb: int
+    source: str
+    flag: int | None
+
+    def describe(self) -> str:
+        if self.ceiling_mb == 0:
+            return f"guard OFF ({self.source}); width sized for {self.sizing_mb} MiB"
+        return f"{self.ceiling_mb} MiB ({self.source})"
+
+
+def cgroup_limit(
+    proc_root: Path | None = None, cgroup_root: Path | None = None
+) -> tuple[int, str] | None:
+    """The smallest finite cgroup v2 `memory.max` over this process's cgroup
+    and its ancestors, as (MiB, directory), or None.
+
+    Ancestors count because a parent's limit binds every child (a systemd
+    scope inside a capped slice). The root cgroup has no memory.max; "max"
+    means unlimited. cgroup v1 is not read (falls through to MemAvailable).
+    """
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    cgroup_root = CGROUP_ROOT if cgroup_root is None else cgroup_root
+    try:
+        lines = (proc_root / "self" / "cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    rel = next((line[3:] for line in lines if line.startswith("0::")), None)
+    if rel is None:
+        return None
+    parts = [p for p in rel.strip().split("/") if p and p not in (".", "..")]
+    best: tuple[int, str] | None = None
+    while parts:
+        directory = cgroup_root.joinpath(*parts)
+        try:
+            raw = (directory / "memory.max").read_text().strip()
+        except OSError:
+            raw = ""
+        if raw.isdigit():
+            mib = int(raw) // (1024 * 1024)
+            if best is None or mib < best[0]:
+                best = (mib, str(directory))
+        parts.pop()
+    return best
+
+
+def available_mb(proc_root: Path | None = None) -> int | None:
+    """/proc/meminfo's MemAvailable in MiB, or None."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    try:
+        text = (proc_root / "meminfo").read_text()
+    except OSError:
+        return None
+    found = re.search(r"^MemAvailable:\s+(\d+)\s*kB", text, re.MULTILINE)
+    return int(found.group(1)) // 1024 if found else None
+
+
+def detected_budget() -> tuple[int, str, bool]:
+    """The default ceiling, its honest source, and whether it is a cgroup's."""
+    limit = cgroup_limit()
+    if limit is not None:
+        mib, where = limit
+        share = int(mib * CGROUP_SHARE)
+        return share, f"{CGROUP_SHARE:.0%} of cgroup memory.max {mib} MiB at {where}", True
+    avail = available_mb()
+    if avail is not None:
+        share = int(avail * AVAILABLE_SHARE)
+        return share, f"{AVAILABLE_SHARE:.0%} of MemAvailable {avail} MiB", False
+    return FALLBACK_BUDGET_MB, "fallback constant: no cgroup limit or MemAvailable", False
+
+
+def memory_budget_refusal(explicit_mb: int | None, raw: str | None) -> str | None:
+    """Why run_bounded would refuse this budget, or None when it accepts it.
+
+    A MIRROR of `scripts/run_bounded.py::_memory_budget`'s refusals, not an
+    import of it: that module loads `local_operator` (memory_guard and its
+    imports), and this script must stay stdlib-only so its interpreter refusal
+    can print from a bare `python3`. Refusing here, before the record is
+    truncated or a plan is printed, keeps `--dry-run` from sizing a width for a
+    budget the real run can never get. `test_budget_refusals_match_run_bounded`
+    pins the two rule sets together over a grid of inputs.
+
+    `raw` is the inherited $LOCAL_OPERATOR_RESOLVED_MEMORY_MB (None: unset).
+    """
+    if raw is not None and re.fullmatch(r"[0-9]+", raw) is None:
+        return f"{RESOLVED_MEMORY_MB_ENV} must be nonnegative integer MiB, got {raw!r}"
+    if explicit_mb is not None and explicit_mb < 0:
+        return "--memory-mb must be nonnegative integer MiB"
+    inherited = int(raw) if raw is not None else 0
+    if inherited > 0 and explicit_mb is not None and (explicit_mb == 0 or explicit_mb > inherited):
+        return (
+            f"--memory-mb {explicit_mb} cannot disable or widen inherited {inherited} MiB; "
+            f"choose a positive value no higher than {inherited}, or raise the granting "
+            "caller's ceiling (memory_mb on the outer bash tool call)"
+        )
+    return None
+
+
+def resolve_memory_budget(
+    explicit_mb: int | None, env: Mapping[str, str] | None = None
+) -> MemoryBudget:
+    """Which ceiling the run's guard gets, without overriding anyone's choice.
+
+    0. A budget run_bounded would refuse (`memory_budget_refusal`) raises
+       ValueError: an unparsable inherited value, or an explicit value that
+       disables or widens a positive inherited budget.
+    1. `--memory-mb N` (any accepted N, 0 included): passed through as given.
+    2. A positive inherited budget: kept, and only TIGHTENED, to the cgroup's
+       default when that is lower (the scope will kill before the guard
+       otherwise). MemAvailable never tightens: it is a moment's snapshot.
+    3. Missing or 0 inherited: the detected default, passed as --memory-mb.
+    """
+    env = os.environ if env is None else env
+    raw = env.get(RESOLVED_MEMORY_MB_ENV)
+    refusal = memory_budget_refusal(explicit_mb, raw)
+    if refusal is not None:
+        raise ValueError(refusal)
+    if explicit_mb is not None:
+        sizing = explicit_mb if explicit_mb > 0 else detected_budget()[0]
+        return MemoryBudget(explicit_mb, sizing, "explicit --memory-mb", explicit_mb)
+    detected, source, from_cgroup = detected_budget()
+    inherited = int(raw) if raw is not None else None
+    if inherited:
+        if from_cgroup and detected < inherited:
+            return MemoryBudget(
+                detected, detected, f"{source}; tightens inherited {inherited} MiB", detected
+            )
+        return MemoryBudget(inherited, inherited, "inherited, kept", None)
+    why = (
+        "inherited budget 0 is the outer call's guard-off, not a choice for this run; "
+        "opt out with --memory-mb 0"
+        if inherited == 0
+        else "no inherited budget"
+    )
+    return MemoryBudget(detected, detected, f"default: {source}; {why}", detected)
+
+
 def resolve_workers(
     targets: int,
     *,
     override: int | None = None,
     env: Mapping[str, str] | None = None,
     cpu_count: int | None = None,
+    memory_mb: int | None = None,
 ) -> tuple[int, str]:
     """The xdist worker count for a run, and the term that decided it.
 
     Precedence: `--workers` > `$LOP_AFFECTED_WORKERS` > the default cap
-    `min(MAX_DEFAULT_WORKERS, cpu_count, targets)`, which drops to 0 (`-n0`,
-    in-process) at `SERIAL_TARGETS` or fewer. `targets` counts selection
-    entries (a directory is one entry), so the cap can only err narrow. The
-    reason string goes into the evidence block: a reader must be able to tell
-    a capped run from an operator's explicit choice.
+    `min(MAX_DEFAULT_WORKERS, cpu_count, targets, memory term)`, which drops
+    to 0 (`-n0`, in-process) at `SERIAL_TARGETS` or fewer. The memory term is
+    `floor((memory_mb - CONTROLLER_MB) / PER_WORKER_MB)`, at least 0, when a
+    budget is given. `targets` counts selection entries (a directory is one
+    entry), so the cap can only err narrow. The reason string goes into the
+    evidence block: a reader must be able to tell a capped run from an
+    operator's explicit choice, and which term bound it.
     """
     if override is not None:
         return max(0, override), "--workers"
@@ -657,7 +850,17 @@ def resolve_workers(
         return 0, f"default: <= {SERIAL_TARGETS} targets run in-process"
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
     workers = min(MAX_DEFAULT_WORKERS, cpus, targets)
-    reason = f"default cap: min({MAX_DEFAULT_WORKERS}, {cpus} cpus, {targets} targets)"
+    terms = f"{MAX_DEFAULT_WORKERS}, {cpus} cpus, {targets} targets"
+    binds = ""
+    if memory_mb is not None:
+        by_memory = max(0, (memory_mb - CONTROLLER_MB) // PER_WORKER_MB)
+        terms += (
+            f", {by_memory} by memory: ({memory_mb} - {CONTROLLER_MB}) MiB"
+            f" / {PER_WORKER_MB} MiB a worker"
+        )
+        if by_memory < workers:
+            workers, binds = by_memory, "; memory binds"
+    reason = f"default cap: min({terms}){binds}"
     if raw:
         reason += f"; ignored non-integer ${WORKERS_ENV}={raw!r}"
     return workers, reason
@@ -687,11 +890,25 @@ def pytest_command(targets: Iterable[str], python: str, workers: int | None = No
     ]
 
 
-def bounded_command(command: Sequence[str], python: str, timeout: int) -> list[str]:
+def bounded_command(
+    command: Sequence[str], python: str, timeout: int, memory_mb: int | None = None
+) -> list[str]:
     """Wrap in run_bounded.py so a hung run is group-reaped (command-status:
-    we need pytest's status, and cleanup-required refuses on Darwin)."""
+    we need pytest's status, and cleanup-required refuses on Darwin).
+    `memory_mb` (see `resolve_memory_budget`) becomes `--memory-mb`; None
+    leaves run_bounded on its inherited budget."""
     wrapper = str(Path(__file__).resolve().parent / "run_bounded.py")
-    return [python, wrapper, "--contract=command-status", "--timeout", str(timeout), "--", *command]
+    budget = [] if memory_mb is None else ["--memory-mb", str(memory_mb)]
+    return [
+        python,
+        wrapper,
+        "--contract=command-status",
+        *budget,
+        "--timeout",
+        str(timeout),
+        "--",
+        *command,
+    ]
 
 
 def parse_counts(output: str) -> dict[str, int]:
@@ -754,6 +971,271 @@ def run_chunked(
     return ChunkedResult(rc=rc, counts=counts, invocations=len(codes), failed=failed)
 
 
+# --- the per-test record and --resume ---------------------------------------
+#
+# WHY: #5008's run died at ~81% of 239 targets with no per-test record, so the
+# next attempt had to start from zero inside the same scope that had just
+# killed it. Every --run/--evidence now writes an append-only JSONL record (one
+# line per finished test, see scripts/pytest_plugins/affected_progress.py for
+# why not JUnit XML), keyed by branch, HEAD and a hash of the selection, under
+# the checkout's own git dir (per worktree, never in the tree, so it cannot
+# dirty the head it is keyed by).
+#
+# RESUME IS AN EXPLICIT OPT-IN (`--resume`, `make test-affected RESUME=1`),
+# and even then only a record with the same head SHA and selection hash is
+# reused. Not the default because the key cannot see everything a re-run may be
+# FOR: a rebuilt venv, a changed environment variable, a suspected flake. A
+# silent union would turn a re-run meant to re-check those into a verdict
+# assembled from the old results. A tree with uncommitted changes never
+# resumes: `+worktree` names no content. Resume is BY UNION: ids recorded done
+# are deselected, the rest runs, and the evidence states earlier + this
+# attempt against the collected total. A test whose worker crashed is not done.
+
+RECORD_ENV = "LOP_AFFECTED_RECORD"
+DONE_ENV = "LOP_AFFECTED_DONE"
+PLUGIN_DIR = Path(__file__).resolve().parent / "pytest_plugins"
+PLUGIN = "affected_progress"
+RESUME_HINT = "--resume (make test-affected RESUME=1)"
+_FAILING = ("failed", "error")
+
+
+def selection_hash(targets: Iterable[str]) -> str:
+    """16 hex chars over the sorted selection: order-free, content-exact."""
+    return hashlib.sha256("\n".join(sorted(targets)).encode()).hexdigest()[:16]
+
+
+def record_dir(root: Path) -> Path:
+    """`<git dir>/lop-affected/<branch>`: per worktree, outside the tree.
+
+    Read from the filesystem, not `git rev-parse`: `.git` is a directory in a
+    primary checkout and a `gitdir: <path>` file in a linked worktree, and
+    HEAD names the branch. No subprocess here keeps the record's location
+    independent of anything a run (or a test's Popen fake) does to spawning.
+    Outside a git checkout it falls back to the ignored `.pytest_cache`.
+    """
+    dot_git = root / ".git"
+    git_dir: Path | None = None
+    if dot_git.is_dir():
+        git_dir = dot_git
+    elif dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if text.startswith("gitdir:"):
+            pointed = Path(text[len("gitdir:") :].strip())
+            git_dir = pointed if pointed.is_absolute() else (root / pointed)
+    branch = "detached"
+    if git_dir is not None:
+        try:
+            ref = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        except OSError:
+            ref = ""
+        if ref.startswith("ref: refs/heads/"):
+            branch = ref[len("ref: refs/heads/") :]
+    base = git_dir if git_dir is not None else root / ".pytest_cache"
+    return base / "lop-affected" / re.sub(r"[^A-Za-z0-9._-]+", "-", branch)
+
+
+def record_path(root: Path, head: str, targets: Sequence[str]) -> Path:
+    sha, plus, rest = head.partition("+")
+    return record_dir(root) / f"{sha[:12]}{plus}{rest}-{selection_hash(targets)}.jsonl"
+
+
+@dataclass
+class Record:
+    """What an on-disk record proves, across every attempt in it."""
+
+    attempts: int = 0
+    collected: set[str] = field(default_factory=set)
+    done: dict[str, str] = field(default_factory=dict)
+    crashed: set[str] = field(default_factory=set)
+    #: Ids that crashed and were later re-run to an outcome (id -> outcome).
+    #: Kept apart from `crashed` (which is "not done"): the re-run decides the
+    #: verdict, but the evidence still owes the reader the crash.
+    recovered: dict[str, str] = field(default_factory=dict)
+    internalerror: bool = False
+    #: (collected, done) of the LAST attempt alone.
+    last: tuple[int, int] = (0, 0)
+    #: Non-empty: why this record must not be reused.
+    stale: str = ""
+
+    @property
+    def remainder(self) -> set[str]:
+        return self.collected - set(self.done)
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.collected) and not self.remainder
+
+    def counts(self) -> dict[str, int]:
+        tally: dict[str, int] = {}
+        for outcome in self.done.values():
+            tally[outcome] = tally.get(outcome, 0) + 1
+        return tally
+
+
+def read_record(path: Path, head: str, selection: str) -> Record | None:
+    """Parse `path`, or None when it does not exist.
+
+    Every attempt line must carry this head and selection hash; any other is
+    `stale` (the key is in the file name, but a renamed or hand-copied file
+    must still not lend its results to another tree). A torn last line (the
+    write a kill interrupted) is skipped.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    record = Record()
+    last_collected = last_done = 0
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        kind = entry.get("kind") if isinstance(entry, dict) else None
+        if kind == "attempt":
+            record.attempts += 1
+            last_collected = last_done = 0
+            if entry.get("head") != head or entry.get("selection") != selection:
+                record.stale = (
+                    f"recorded for head {_short(str(entry.get('head')))} selection "
+                    f"{entry.get('selection')}, not {_short(head)} {selection}"
+                )
+        elif kind == "collected":
+            ids = [i for i in entry.get("ids", ()) if isinstance(i, str)]
+            record.collected.update(ids)
+            last_collected += len(ids)
+        elif kind == "done" and isinstance(entry.get("nodeid"), str):
+            outcome = str(entry.get("outcome", "passed"))
+            record.done[entry["nodeid"]] = outcome
+            if entry["nodeid"] in record.crashed:
+                record.crashed.discard(entry["nodeid"])
+                record.recovered[entry["nodeid"]] = outcome
+            last_done += 1
+        elif kind == "crashed" and isinstance(entry.get("nodeid"), str):
+            record.crashed.add(entry["nodeid"])
+            record.recovered.pop(entry["nodeid"], None)
+        elif kind == "internalerror":
+            record.internalerror = True
+    if record.attempts == 0:
+        record.stale = "no attempt header"
+    record.last = (last_collected, last_done)
+    return record
+
+
+def start_attempt(path: Path, head: str, selection: str, targets: int, resume: bool) -> None:
+    """Write the attempt header: truncating for a fresh run, appending on resume."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = {
+        "kind": "attempt",
+        "head": head,
+        "selection": selection,
+        "targets": targets,
+        "resume": resume,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    # A kill can leave the last line torn (no newline); appending straight
+    # after it would fuse this header into that unparsable line.
+    torn = False
+    if resume and path.exists() and path.stat().st_size:
+        with path.open("rb") as tail:
+            tail.seek(-1, os.SEEK_END)
+            torn = tail.read(1) != b"\n"
+    with path.open("a" if resume else "w", encoding="utf-8") as fh:
+        fh.write(("\n" if torn else "") + json.dumps(header, sort_keys=True) + "\n")
+
+
+def record_env(env: dict[str, str], path: Path, done_file: Path | None) -> None:
+    """Load the progress plugin into the child (and its xdist workers) via the
+    environment, so the pasteable pytest argv in the evidence is unchanged."""
+    env[RECORD_ENV] = str(path)
+    plugins = [p for p in env.get("PYTEST_PLUGINS", "").split(",") if p.strip()]
+    env["PYTEST_PLUGINS"] = ",".join([*plugins, PLUGIN] if PLUGIN not in plugins else plugins)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(PLUGIN_DIR), *(p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p)]
+    )
+    if done_file is None:
+        env.pop(DONE_ENV, None)
+    else:
+        env[DONE_ENV] = str(done_file)
+
+
+#: How many earlier-attempt failures a resumed FAIL names before "+N more".
+FAILED_SHOWN = 20
+
+
+def _tally(outcomes: Iterable[str]) -> str:
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome] = counts.get(outcome, 0) + 1
+    if len(counts) == 1:
+        return next(iter(counts))
+    return ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+
+
+def record_lines(record: Record, earlier: Record | None) -> list[str]:
+    """The evidence's honest totals: earlier attempts + this one vs collected.
+
+    `record.last` must be THIS attempt's own (collected, done); a resume that
+    launched nothing passes a view with (0, 0), never the earlier record's.
+    """
+    total, done = len(record.collected), len(record.done)
+    prior = len(earlier.done) if earlier is not None else 0
+    lines = [
+        f"- completed: {done} of {total} collected"
+        # `this attempt` is what this attempt itself recorded, not done - prior:
+        # if a done id were re-run, the two would disagree and the line shows it.
+        + (f" ({prior} from earlier attempts + {record.last[1]} this attempt)" if earlier else "")
+    ]
+    if earlier is not None and earlier.collected:
+        # The union identity the resume rests on: what the earlier attempts
+        # collected must be what they finished plus what this one collected.
+        expected = len(earlier.collected) - prior
+        if record.last[0] != expected or total != len(earlier.collected):
+            lines.append(
+                f"- WARNING: this attempt collected {record.last[0]}, expected the "
+                f"remainder {expected}; collected total moved to {total}"
+            )
+    if record.remainder:
+        lines.append(
+            f"- **INCOMPLETE**: {len(record.remainder)} not run; resume with {RESUME_HINT}"
+        )
+    if not record.collected:
+        lines.append("- **INCOMPLETE**: the record has no collection (the run ended first)")
+    if earlier is not None:
+        # Done ids are deselected on resume, so an earlier failure is never
+        # re-run here: this attempt's pytest output cannot show it. Name it.
+        failing = sorted(i for i, o in earlier.done.items() if o in _FAILING)
+        if failing:
+            shown = ", ".join(f"`{i}`" for i in failing[:FAILED_SHOWN])
+            more = len(failing) - FAILED_SHOWN
+            lines.append(
+                f"- failed in earlier attempts (not re-run): {shown}"
+                + (f" +{more} more" if more > 0 else "")
+            )
+    if record.crashed:
+        lines.append(f"- worker crashes (not done, re-run on resume): {len(record.crashed)}")
+    if record.recovered:
+        # The re-run's outcome is the verdict (a pass may PASS), but a crash
+        # is a fact about this head a reader may need (a flaky OOM, a leak).
+        lines.append(
+            f"- crashed in an earlier attempt: {len(record.recovered)} "
+            f"(re-run: {_tally(record.recovered.values())})"
+        )
+    if record.internalerror:
+        lines.append("- pytest INTERNALERROR recorded")
+    return lines
+
+
+def union_rc(rc: int, record: Record) -> int:
+    """This attempt's status, made to answer for the union it reports: an
+    earlier attempt's failure or a remainder still unrun is not a pass."""
+    if rc not in (0, 5):
+        return rc
+    if any(outcome in _FAILING for outcome in record.done.values()):
+        return 1
+    return 0 if record.complete else 1
+
+
 def evidence_markdown(
     *,
     base: str,
@@ -767,6 +1249,8 @@ def evidence_markdown(
     chunked: ChunkedResult | None = None,
     interpreter: Interpreter | None = None,
     tmp: ChildTmp | None = None,
+    memory: MemoryBudget | None = None,
+    record: tuple[Path, list[str]] | None = None,
 ) -> str:
     verdict = "PASS" if rc == 0 else f"FAIL (rc={rc})"
     tally = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "no pytest summary parsed"
@@ -793,6 +1277,11 @@ def evidence_markdown(
     ]
     if workers is not None:
         lines.append(f"- workers: `-n {workers[0]}` ({workers[1]})")
+    if memory is not None:
+        lines.append(f"- memory budget: {memory.describe()}")
+    if record is not None:
+        lines.append(f"- record: `{_tilde(record[0])}`")
+        lines.extend(record[1])
     if interpreter is not None:
         lines.append(f"- interpreter: {interpreter.describe()}")
     if tmp is not None:
@@ -1249,6 +1738,18 @@ def stop_child(proc: subprocess.Popen[str], signum: int, grace: float = CHILD_ST
         _restore_signals(ignored)
 
 
+def _nonnegative_int(text: str) -> int:
+    """argparse type for MiB: a negative ceiling has no meaning, and run_bounded
+    refuses one, so it is an argument error here rather than a planned run."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
     parser.add_argument("paths", nargs="*", help="explicit repo-relative paths (skips git)")
@@ -1290,8 +1791,36 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         metavar="N",
         help=(
             f"xdist workers for --run/--evidence (0 = in-process); default "
-            f"${WORKERS_ENV}, else min({MAX_DEFAULT_WORKERS}, cpus, targets), "
+            f"${WORKERS_ENV}, else min({MAX_DEFAULT_WORKERS}, cpus, targets, "
+            f"(memory budget - {CONTROLLER_MB}) / {PER_WORKER_MB} MiB), "
             f"0 at <= {SERIAL_TARGETS} targets"
+        ),
+    )
+    parser.add_argument(
+        "--memory-mb",
+        type=_nonnegative_int,
+        default=None,
+        metavar="MIB",
+        help=(
+            "run_bounded guard ceiling for --run/--evidence (0 = guard off); refused, "
+            "as run_bounded refuses it, when it disables or widens a positive "
+            f"${RESOLVED_MEMORY_MB_ENV}; default: that inherited budget (only "
+            f"tightened to the cgroup's), else {CGROUP_SHARE:.0%}% of the cgroup "
+            f"memory.max, else {AVAILABLE_SHARE:.0%}% of MemAvailable, else "
+            f"{FALLBACK_BUDGET_MB}. Also sizes the default width"
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --run/--evidence: print the budget, width, record and command; run nothing",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "continue an interrupted --run/--evidence: reuse the per-test record for "
+            "this exact head and selection, run only what it has not finished"
         ),
     )
     parser.add_argument(
@@ -1379,14 +1908,72 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     print(f"interpreter: {chosen.describe()}", file=stream)
 
+    try:
+        memory = resolve_memory_budget(args.memory_mb, env)
+    except ValueError as exc:
+        # Before the record is touched and before any plan is printed: a
+        # budget run_bounded refuses has no width, record or command to show.
+        print(f"affected_tests: refusing: {exc}", file=sys.stderr)
+        return 2
+    print(f"memory budget: {memory.describe()}", file=stream)
     # A chunk is one target, so the default resolves to `-n0` per chunk; an
     # explicit --workers / env value still applies to each chunk as given.
-    workers = resolve_workers(1 if args.chunk else len(selection.targets), override=args.workers)
+    workers = resolve_workers(
+        1 if args.chunk else len(selection.targets),
+        override=args.workers,
+        env=env,
+        memory_mb=memory.sizing_mb,
+    )
     print(f"workers: -n {workers[0]} ({workers[1]})", file=stream)
+
+    record_head = head if base not in ("guards",) else _head_identity(root)
+    selection_key = selection_hash(selection.targets)
+    path = record_path(root, record_head, selection.targets)
+    earlier: Record | None = None
+    if args.resume:
+        found = read_record(path, record_head, selection_key)
+        if "+" in record_head:
+            print(
+                "resume: refused, the tree has uncommitted changes (a record cannot "
+                "prove the same content); running everything",
+                file=stream,
+            )
+        elif found is None:
+            print("resume: no record for this head and selection; running everything", file=stream)
+        elif found.stale:
+            print(
+                f"resume: stale record not reused ({found.stale}); running everything", file=stream
+            )
+        else:
+            earlier = found
+            then = "nothing left to run" if found.complete else "running the remainder"
+            print(
+                f"resume: {len(found.done)} done of {len(found.collected)} collected in "
+                f"{found.attempts} earlier attempt(s); {then}",
+                file=stream,
+            )
+    print(
+        f"record: {_tilde(path)} (after an interrupted run, re-run with {RESUME_HINT})",
+        file=stream,
+    )
+    if args.dry_run:
+        # Everything above is what a real run resolves and prints; stop before
+        # the record is touched or anything is launched.
+        planned = bounded_command(
+            pytest_command(selection.targets, shown_python, workers[0]),
+            shown_python,
+            args.timeout,
+            memory.flag,
+        )
+        shown = [_tilde(token) for token in planned]
+        print("dry run, not launched: " + " ".join(_display(shown)), file=stream)
+        return 0
 
     def run(targets: Sequence[str]) -> tuple[int, str]:
         proc = subprocess.Popen(
-            bounded_command(pytest_command(targets, python, workers[0]), python, args.timeout),
+            bounded_command(
+                pytest_command(targets, python, workers[0]), python, args.timeout, memory.flag
+            ),
             cwd=root,
             env=env,
             stdout=subprocess.PIPE,
@@ -1418,6 +2005,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         reader.join()
         return rc, "".join(captured)
 
+    if earlier is not None and earlier.complete:
+        # Everything collected is already done: there is nothing to launch,
+        # and the verdict is the record's alone.
+        print("resume: nothing launched; verdict from the record", file=stream)
+        command = pytest_command(selection.targets, shown_python, workers[0])
+        rc = union_rc(0, earlier)
+        # This attempt ran nothing: its own view is (0, 0). Passing `earlier`
+        # as both sides would count its totals twice and trip the union check.
+        summary = record_lines(replace(earlier, last=(0, 0)), earlier)
+        for line in summary:
+            print(f"record {line[2:]}", file=stream)
+        if args.evidence:
+            print(
+                evidence_markdown(
+                    base=base,
+                    head=head,
+                    selection=selection,
+                    command=command,
+                    rc=rc,
+                    counts=earlier.counts(),
+                    wall=0.0,
+                    workers=workers,
+                    interpreter=chosen,
+                    memory=memory,
+                    record=(path, summary),
+                )
+            )
+        return rc
+
+    done_file: Path | None = None
+    if earlier is not None and earlier.done:
+        done_file = path.with_suffix(".done")
+        done_file.write_text("".join(f"{nodeid}\n" for nodeid in sorted(earlier.done)))
+    start_attempt(path, record_head, selection_key, len(selection.targets), earlier is not None)
+    record_env(env, path, done_file)
+
     tmp = make_child_tmp(env)
     if tmp.warning:
         print(f"WARNING: {tmp.warning}", file=sys.stderr)
@@ -1442,6 +2065,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         remove_child_tmp(tmp)
     wall = time.monotonic() - started
     print(f"TMPDIR: {tmp.describe()}", file=stream)
+    final = read_record(path, record_head, selection_key) or Record()
+    if earlier is not None:
+        # A resumed verdict answers for the union, not this attempt alone.
+        rc, counts = union_rc(rc, final), final.counts()
+    summary = record_lines(final, earlier)
+    for line in summary:
+        print(f"record {line[2:]}", file=stream)
     if args.evidence:
         print(
             evidence_markdown(
@@ -1456,6 +2086,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chunked=chunked,
                 interpreter=chosen,
                 tmp=tmp,
+                memory=memory,
+                record=(path, summary),
             )
         )
     return rc
