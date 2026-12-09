@@ -243,7 +243,12 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: consecutive wake/scheduled-task invocations inside ``condensed_projection``.
 #: Discards v14 caches on rebuild while preserving ``naming`` via
 #: ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 15
+#: 16: groups time-proximate sequential invocations (<= 5m gap / <= 15m span),
+#: fixes pinned-boundary quiet-group detection (e.g. ``session_mcp_unavailable``),
+#: and persists sparse ``invocation_start`` on split collapsed segments.
+#: Discards v15 caches on rebuild while preserving ``naming`` via
+#: ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 16
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024

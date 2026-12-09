@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 15
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 16
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 15
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 16
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 15
+    assert ti.TRANSCRIPT_INDEX_VERSION == 16
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +909,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 15
+    assert ti.TRANSCRIPT_INDEX_VERSION == 16
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1265,7 +1265,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1429,7 +1429,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 15
+    assert ti.TRANSCRIPT_INDEX_VERSION == 16
 
     with monkeypatch.context() as v12:
         v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
@@ -1469,7 +1469,7 @@ def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_whi
     # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -4529,7 +4529,7 @@ def test_v15_separates_consecutive_wake_and_job_invocations_and_upgrades_from_v1
 
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V14 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 15
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
 
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
@@ -4785,3 +4785,368 @@ def test_read_history_span_pagination_preserves_invocation_start_across_page_sea
     assert [e["id"] for e in sk2.entries] == ["empty-5", "ans-5"]
     assert "invocation_start" not in sk2.entries[0]
     assert sk2.entries[1].get("invocation_start") is True
+
+
+def test_v16_periodic_wake_grouping_sparse_invocation_start_and_v15_upgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v16 fixes pinned-boundary quiet-group detection (``session_mcp_unavailable`` +
+    6 periodic quiet wakes -> 1 QuietGroup + 1 answering bar), emits sparse
+    ``invocation_start`` on split/wake wire ``CollapsedSegment``s while omitting it on
+    ordinary user turns, and cleanly rebuilds v15 caches preserving ``naming``."""
+    from local_operator.server.models.desktop_sessions import CollapsedSegment
+
+    sid = "sess-v16-wake-grouping"
+    t0 = 1_700_000_000.0
+    lines: list[dict[str, Any]] = [
+        # Turn 0: ordinary user turn (must omit wire `invocation_start`)
+        _entry_line("u-plain", t0, "message", {"role": "user", "content": "Check repo"}),
+        _entry_line(
+            "ac-plain",
+            t0 + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-plain",
+                        "name": "read",
+                        "arguments": {"path": "README.md", "i": "Reading README"},
+                    }
+                ],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "tr-plain",
+            t0 + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-plain",
+                "tool_name": "read",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        ),
+        _entry_line(
+            "ans-plain",
+            t0 + 3.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Repo looks clean."}],
+                "stop_reason": "stop",
+            },
+        ),
+        # Turn 1: user prompt + answer + wake 0 -> pinned notice + 6 periodic wakes + answer wake
+        _entry_line("u-watch", t0 + 100.0, "message", {"role": "user", "content": "Watch feeds"}),
+        _entry_line(
+            "ans-watch",
+            t0 + 101.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Watching."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "att-0",
+            t0 + 105.0,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-0", "opener": "wake"}},
+        ),
+        _entry_line(
+            "wake-0",
+            t0 + 105.5,
+            "message",
+            {"kind": "custom", "custom_type": "wake_prompt", "details": {"text": "Initial wake"}},
+        ),
+        _entry_line(
+            "ac-0",
+            t0 + 106.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-w0",
+                        "name": "bash",
+                        "arguments": {"command": "true", "i": "Bootstrapping"},
+                    }
+                ],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "tr-0",
+            t0 + 108.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-w0",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        ),
+        _entry_line(
+            "ac-nr-0",
+            t0 + 108.5,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "call-nr0", "name": "no_reply", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "nr-0",
+            t0 + 109.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-nr0",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _entry_line(
+            "mcp-unavail",
+            t0 + 110.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "session_mcp_unavailable",
+                "details": {"text": "MCP tool unavailable"},
+            },
+        ),
+    ]
+    for idx in range(1, 7):
+        wt = t0 + idx * 1800.0
+        lines.extend(
+            [
+                _entry_line(
+                    f"att-{idx}",
+                    wt,
+                    "custom",
+                    {
+                        "custom_type": "attention_started",
+                        "details": {"token": f"tok-{idx}", "opener": "wake"},
+                    },
+                ),
+                _entry_line(
+                    f"wake-{idx}",
+                    wt + 0.5,
+                    "message",
+                    {
+                        "kind": "custom",
+                        "custom_type": "wake_prompt",
+                        "details": {"text": f"Periodic wake {idx}"},
+                    },
+                ),
+                _entry_line(
+                    f"ac-{idx}",
+                    wt + 1.0,
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": [],
+                        "tool_calls": [
+                            {
+                                "id": f"call-w{idx}",
+                                "name": "bash",
+                                "arguments": {"command": "true", "i": f"Checking batch {idx}"},
+                            }
+                        ],
+                        "stop_reason": "toolUse",
+                    },
+                ),
+                _entry_line(
+                    f"tr-{idx}",
+                    wt + 4.0,
+                    "message",
+                    {
+                        "role": "tool",
+                        "tool_call_id": f"call-w{idx}",
+                        "tool_name": "bash",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "provider_payload": {"duration_s": 3.0},
+                    },
+                ),
+                _entry_line(
+                    f"ac-nr-{idx}",
+                    wt + 4.5,
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": [],
+                        "tool_calls": [
+                            {"id": f"call-nr{idx}", "name": "no_reply", "arguments": {}}
+                        ],
+                        "stop_reason": "toolUse",
+                    },
+                ),
+                _entry_line(
+                    f"nr-{idx}",
+                    wt + 5.0,
+                    "message",
+                    {
+                        "role": "tool",
+                        "tool_call_id": f"call-nr{idx}",
+                        "tool_name": "no_reply",
+                        "content": [{"type": "text", "text": ""}],
+                    },
+                ),
+            ]
+        )
+    t7 = t0 + 7 * 1800.0
+    lines.extend(
+        [
+            _entry_line(
+                "att-7",
+                t7,
+                "custom",
+                {
+                    "custom_type": "attention_started",
+                    "details": {"token": "tok-7", "opener": "wake"},
+                },
+            ),
+            _entry_line(
+                "wake-7",
+                t7 + 0.5,
+                "message",
+                {
+                    "kind": "custom",
+                    "custom_type": "wake_prompt",
+                    "details": {"text": "Final alert wake"},
+                },
+            ),
+            _entry_line(
+                "ac-7",
+                t7 + 1.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [
+                        {
+                            "id": "call-w7",
+                            "name": "read",
+                            "arguments": {"path": "alert.log", "i": "Reading alert log"},
+                        }
+                    ],
+                    "stop_reason": "toolUse",
+                },
+            ),
+            _entry_line(
+                "tr-7",
+                t7 + 6.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-w7",
+                    "tool_name": "read",
+                    "content": [{"type": "text", "text": "alert"}],
+                    "provider_payload": {"duration_s": 5.0},
+                },
+            ),
+            _entry_line(
+                "ans-7",
+                t7 + 7.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Alert resolved."}],
+                    "stop_reason": "stop",
+                },
+            ),
+            _entry_line(
+                "ca-7",
+                t7 + 7.5,
+                "custom",
+                {
+                    "custom_type": "completion_attention",
+                    "details": {"token": "tok-7", "kind": "closed"},
+                },
+            ),
+        ]
+    )
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert ti.TRANSCRIPT_INDEX_VERSION == 16
+
+    def _assert_wire_shape(page: Any) -> None:
+        entry_ids = [e["id"] for e in page.entries]
+        assert "mcp-unavail" in entry_ids
+        assert "ans-7" in entry_ids
+        # Exactly 4 collapsed segments total:
+        # 1 plain turn + 1 initial wake + 1 QuietGroup(6 wakes) after pinned notice + 1 answer wake
+        assert len(page.collapsed_segments) == 4
+        s_plain, s_w0, s_group, s_ans = page.collapsed_segments
+
+        # Validate wire Pydantic model serialization & sparseness of `invocation_start`
+        dumped_plain = CollapsedSegment.model_validate(s_plain).model_dump()
+        dumped_w0 = CollapsedSegment.model_validate(s_w0).model_dump()
+        dumped_group = CollapsedSegment.model_validate(s_group).model_dump()
+        dumped_ans = CollapsedSegment.model_validate(s_ans).model_dump()
+        assert "invocation_start" not in s_plain
+        assert "invocation_start" not in dumped_plain
+        assert s_w0["invocation_start"] is True
+        assert dumped_w0["invocation_start"] is True
+        assert s_group["invocation_start"] is True
+        assert dumped_group["invocation_start"] is True
+        assert s_group["group"] is not None
+        assert s_group["group"]["family"] == "wake"
+        assert s_group["group"]["count"] == 6
+        assert s_group["worked_seconds"] == pytest.approx(18.0)
+        assert s_ans["invocation_start"] is True
+        assert dumped_ans["invocation_start"] is True
+        assert s_ans["label_kind"] == {"kind": "wake"}
+        assert s_ans["intents"] == ["Reading alert log"]
+        assert s_ans["worked_seconds"] == pytest.approx(5.0)
+
+    # 1. Cold streaming path matches expected v16 grouped shape.
+    stream_page = condensed_reader.read_condensed_tail_streaming(sdir, limit_turns=12)
+    _assert_wire_shape(stream_page)
+
+    # 2. Stale v15 cache degrades to streaming, flags refresh, and rebuilds to v16 keeping naming.
+    with monkeypatch.context() as v15:
+        v15.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 15)
+        _build_index_and_companion(tmp_path, sid)
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 15
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-plain": {
+                "title": "Preserved V15 Title",
+                "state": "ready",
+                "fingerprint": "fp-v15",
+            }
+        },
+    }
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+    _assert_wire_shape(degraded)
+
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-plain"]["title"] == "Preserved V15 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 16
+
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert indexed.needs_index_refresh is False
+    _assert_wire_shape(indexed)

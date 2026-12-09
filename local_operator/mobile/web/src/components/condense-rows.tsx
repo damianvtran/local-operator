@@ -204,14 +204,21 @@ function useLiveElapsed({
 	trackElapsed,
 	reportedStart,
 	reportedWorkedS,
+	baseElapsedS = 0,
 	fallbackS,
 }: {
 	trackElapsed: boolean;
 	reportedStart: number | null;
 	reportedWorkedS: number;
+	/** Prior worked seconds from earlier close invocations lumped into this bar. */
+	baseElapsedS?: number;
 	fallbackS: number;
 }): number {
-	const [clock, setClock] = useState<{ startMs: number; nowMs: number } | null>(null);
+	const [clock, setClock] = useState<{
+		startMs: number;
+		nowMs: number;
+		baseElapsedS: number;
+	} | null>(null);
 
 	useLayoutEffect(() => {
 		if (!trackElapsed) {
@@ -219,43 +226,51 @@ function useLiveElapsed({
 			return;
 		}
 		const now = Date.now();
+		// `reportedWorkedS` covers the whole bar (prior + tail); subtract
+		// `baseElapsedS` so tail elapsed time never double-counts prior lumped
+		// invocations or counts the idle gap between them.
+		const tailWorkedS = Math.max(0, reportedWorkedS - baseElapsedS);
 		const candidateStart =
 			reportedStart !== null
-				? reportedWorkedS > 0
-					? Math.min(reportedStart, now - Math.round(reportedWorkedS * 1000))
+				? tailWorkedS > 0
+					? Math.min(reportedStart, now - Math.round(tailWorkedS * 1000))
 					: reportedStart
-				: now - Math.round(Math.max(reportedWorkedS, fallbackS) * 1000);
+				: now - Math.round(Math.max(tailWorkedS, fallbackS) * 1000);
 		setClock((prev) => {
-			if (prev === null) {
-				return { startMs: candidateStart, nowMs: now };
+			if (prev === null || prev.baseElapsedS !== baseElapsedS) {
+				return { startMs: candidateStart, nowMs: now, baseElapsedS };
 			}
 			let nextStart = prev.startMs;
 			if (reportedStart !== null && reportedStart < nextStart) {
 				nextStart = reportedStart;
 			}
-			if (reportedWorkedS > 0) {
-				const workedStart = now - Math.round(reportedWorkedS * 1000);
+			if (tailWorkedS > 0) {
+				const workedStart = now - Math.round(tailWorkedS * 1000);
 				if (workedStart < nextStart) {
 					nextStart = workedStart;
 				}
 			}
 			if (nextStart === prev.startMs && prev.nowMs === now) return prev;
-			return { startMs: nextStart, nowMs: now };
+			return { startMs: nextStart, nowMs: now, baseElapsedS };
 		});
-	}, [trackElapsed, reportedStart, reportedWorkedS, fallbackS]);
+	}, [trackElapsed, reportedStart, reportedWorkedS, baseElapsedS, fallbackS]);
 
 	useEffect(() => {
 		if (!trackElapsed) return;
 		const timer = window.setInterval(() => {
 			const now = Date.now();
-			setClock((prev) => (prev === null ? prev : { startMs: prev.startMs, nowMs: now }));
+			setClock((prev) =>
+				prev === null
+					? prev
+					: { startMs: prev.startMs, nowMs: now, baseElapsedS: prev.baseElapsedS },
+			);
 		}, 1000);
 		return () => window.clearInterval(timer);
 	}, [trackElapsed]);
 
 	const liveElapsedS =
 		trackElapsed && clock !== null
-			? Math.floor(Math.max(0, clock.nowMs - clock.startMs) / 1000)
+			? Math.floor(clock.baseElapsedS + Math.max(0, clock.nowMs - clock.startMs) / 1000)
 			: 0;
 
 	return liveElapsedS;
@@ -364,6 +379,7 @@ export function TurnBar({
 	const trackElapsed = segment.active && !segment.facts.partial;
 	const reportedStart = segment.facts.activeStartedAtMs;
 	const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
+	const baseElapsedS = segment.facts.activeElapsedBaseS ?? 0;
 	const fallbackS =
 		activeFallbackElapsedS !== null &&
 		Number.isFinite(activeFallbackElapsedS) &&
@@ -371,7 +387,13 @@ export function TurnBar({
 			? activeFallbackElapsedS
 			: 0;
 
-	const liveElapsedS = useLiveElapsed({ trackElapsed, reportedStart, reportedWorkedS, fallbackS });
+	const liveElapsedS = useLiveElapsed({
+		trackElapsed,
+		reportedStart,
+		reportedWorkedS,
+		baseElapsedS,
+		fallbackS,
+	});
 	const showElapsed = trackElapsed && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
 	// Decided at mount and never revisited: toggling the animation class on a span
 	// that is already visible would restart the fade. Only a clock that arrives
@@ -392,13 +414,15 @@ export function TurnBar({
 		active: segment.active,
 		turnActive: segment.turnActive,
 		intents: segment.facts.intents,
+		latestIntent: segment.facts.latestIntent,
 		activeTool: segment.facts.activeTool,
 		actionCount: segment.facts.actions,
 		partial: segment.facts.partial,
 		durationS: segment.facts.durationS,
 		singleFamily: segment.facts.singleFamily,
 		label,
-		group: group ? { count: group.count, spanS: groupSpanS } : null,
+		labelKind: segment.labelKind?.kind ?? null,
+		group: group ? { count: group.count, spanS: groupSpanS, family: group.family } : null,
 		receiptCount: segment.internal?.receipts ?? group?.count ?? null,
 		receiptSender: segment.facts.receiptSender,
 		locale: uiLocale,

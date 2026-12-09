@@ -15,9 +15,11 @@ import {
 	PROCESS_TITLE_MINIMUM_MS,
 	THINKING_GAP_GRACE_MS,
 } from "./components/intent-shimmer";
-import { CalmReceiptBar, LIVE_ELAPSED_THRESHOLD_S } from "./components/condense-rows";
+import { CalmReceiptBar, LIVE_ELAPSED_THRESHOLD_S, TurnBar } from "./components/condense-rows";
 import { Transcript } from "./components/transcript";
 import { WorkingLine } from "./components/working-line";
+import { collapsePlan } from "./lib/condense-plan";
+import { buildRows } from "./lib/condense-rows";
 import { composeCondensedEntries } from "./lib/condense-view";
 import { buildToolGroupHeader, formatCompactDuration } from "./lib/tool-group-header";
 import type { TranscriptEntry } from "./types";
@@ -2054,5 +2056,152 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(bars[1].textContent).not.toContain("Checking morning builds");
 		const elapsed = bars[1].querySelector("[data-tool-group-elapsed]");
 		expect(elapsed?.textContent).toBe("14s");
+	});
+
+	it("respects explicit null latestIntent (R1), renders honest wake-group worked duration without idle span, and adds activeElapsedBaseS cleanly in TurnBar", () => {
+		// 1. R1: explicit `latestIntent: null` suppresses prior lumped wake's intent in paused/running turn,
+		// while omitted `latestIntent: undefined` still falls back to `intents`.
+		const blockedCloseWake = buildToolGroupHeader({
+			active: false,
+			turnActive: true,
+			intents: ["Prior morning wake check"],
+			latestIntent: null,
+			actionCount: 1,
+			durationS: 35,
+			label: "Wake",
+			labelKind: "wake",
+		});
+		expect(blockedCloseWake.text).toBe("Wake · Worked for 35s");
+		expect(blockedCloseWake.text).not.toContain("Prior morning wake check");
+
+		const legacyFallback = buildToolGroupHeader({
+			active: false,
+			turnActive: true,
+			intents: ["Prior morning wake check"],
+			actionCount: 1,
+			durationS: 35,
+		});
+		expect(legacyFallback.text).toBe("Prior morning wake check");
+
+		// 2. Wake QuietGroup displays honest cumulative worked duration (never wall-clock 2h 30m idle span!),
+		// partial wake group omits worked duration, and non-wake peer group honors the `spanS >= 1` guard.
+		const wakeGroupWorked = buildToolGroupHeader({
+			active: false,
+			intents: [],
+			actionCount: 12,
+			durationS: 80,
+			label: "Wake messages",
+			labelKind: "group",
+			group: { count: 6, spanS: 9_000, family: "wake" },
+		});
+		expect(wakeGroupWorked.text).toBe("Wake messages · 6 · Worked for 1m 20s");
+		expect(wakeGroupWorked.text).not.toContain("2h");
+
+		const wakeGroupPartial = buildToolGroupHeader({
+			active: false,
+			intents: [],
+			actionCount: 12,
+			partial: true,
+			durationS: 80,
+			label: "Wake messages",
+			labelKind: "group",
+			group: { count: 6, spanS: 9_000, family: "wake" },
+		});
+		expect(wakeGroupPartial.text).toBe("Wake messages · 6+");
+
+		const peerGroupSubSecondSpan = buildToolGroupHeader({
+			active: false,
+			intents: [],
+			actionCount: 2,
+			label: "Peer messages",
+			labelKind: "group",
+			group: { count: 2, spanS: 0.4, family: "peer" },
+		});
+		expect(peerGroupSubSecondSpan.text).toBe("Peer messages · 2");
+
+		// 3. TurnBar live clock with `activeElapsedBaseS` (prior 35s + 2m idle gap + 12s live tail = 47s,
+		// neither counting the 2m idle gap nor double-counting 35s).
+		vi.useFakeTimers();
+		const t0 = 1_700_000_000_000;
+		const tailStart = t0 + 46_000 + 120_000; // 2m idle gap after prior wake finished
+		vi.setSystemTime(tailStart + 12_000); // 12s into the live tail wake
+		const plan = collapsePlan(
+			buildRows(
+				[
+					{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+					{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Watching.", streaming: false, stopReason: "stop" },
+					{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+					{
+						kind: "tool",
+						id: "call:t1",
+						ts: t0 + 45_000,
+						toolName: "bash",
+						phase: "done",
+						isError: false,
+						stopped: false,
+						neverSent: false,
+						notRunReason: null,
+						durationS: 35,
+						intent: "Prior check",
+					},
+					{
+						kind: "tool",
+						id: "call:z1",
+						ts: t0 + 46_000,
+						toolName: "no_reply",
+						phase: "done",
+						isError: false,
+						stopped: false,
+						neverSent: false,
+						notRunReason: null,
+						durationS: null,
+					},
+					{ kind: "wake", id: "w2", ts: tailStart, text: "Wake 2", invocationStart: true },
+					{
+						kind: "tool",
+						id: "call:t2",
+						ts: tailStart + 1000,
+						startedAt: tailStart,
+						toolName: "read",
+						phase: "running",
+						isError: false,
+						stopped: false,
+						neverSent: false,
+						notRunReason: null,
+						durationS: null,
+						intent: "Reading live status",
+					},
+				],
+				[],
+			),
+			{ live: true, activeTurn: true, activeTurnStartedAtMs: tailStart },
+		);
+		expect(plan.runs[0].segments).toHaveLength(1);
+		const seg = plan.runs[0].segments[0];
+		expect(seg.facts.activeElapsedBaseS).toBe(35);
+		expect(seg.facts.activeStartedAtMs).toBe(tailStart);
+
+		const { container } = render(
+			<TurnBar
+				pid="s1"
+				open={false}
+				onToggle={() => {}}
+				entry={{
+					kind: "turn",
+					key: seg.key,
+					run: plan.runs[0],
+					segment: seg,
+					children: [],
+				}}
+			>
+				{null}
+			</TurnBar>,
+		);
+		expect(container.textContent).toContain("Reading live status");
+		expect(container.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("47s");
+		act(() => {
+			vi.advanceTimersByTime(3_000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("50s");
 	});
 });

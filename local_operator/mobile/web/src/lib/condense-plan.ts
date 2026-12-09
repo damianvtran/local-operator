@@ -1,6 +1,6 @@
 /**
  * THE COLLAPSE PLAN (Tier B), ported from the desktop.
- * Ported from `damianvtran/local-operator-ui` at sourceHash 4c94df740fee5453…:src/renderer/src/features/chat/canonical/turn-collapse-model.ts
+ * Ported from `damianvtran/local-operator-ui` at sourceHash 4dcbdb1e7ab4f651…:src/renderer/src/features/chat/canonical/turn-collapse-model.ts
  *
  * WHAT IT DECIDES: which rows of a settled turn stay on screen and which hide
  * behind ONE bar per contiguous span, what each bar states (duration, action
@@ -862,6 +862,12 @@ export type TurnSummaryFacts = {
 	rawWorkedS: number | null;
 	/** Chronological, case-insensitively deduplicated normalized tool intents. */
 	intents: string[];
+	/**
+	 * Most recent non-empty normalized tool intent in the span (or strictly in
+	 * the live tail invocation when time-proximate invocations were lumped into
+	 * an active bar; `null` when the live tail has not emitted an intent yet).
+	 */
+	latestIntent: string | null;
 	/** Latest in-flight tool in this span (running > composing > queued), or null. */
 	activeTool: ActiveToolFacts | null;
 	/** Number of tool rows currently composing in this span. */
@@ -881,9 +887,27 @@ export type TurnSummaryFacts = {
 	 * Honest epoch-ms start anchor for the active tool-group elapsed clock:
 	 * unified `Math.min` across every non-quiet tool's best start (`startedAt`
 	 * -> `endedAt - durationS` -> `ts - durationS` -> `ts`), falling back to
-	 * earliest row `ts`; `null` when head-cut (`!headLoaded`) or undated.
+	 * earliest row `ts` (scoped to the live tail when close wakes are lumped);
+	 * `null` when head-cut (`!headLoaded`) or undated.
 	 */
 	activeStartedAtMs: number | null;
+	/**
+	 * Prior worked seconds from earlier close invocations lumped into this
+	 * active bar (omitted when settled, unsplit, or zero). Added to live
+	 * elapsed seconds since `activeStartedAtMs` so the live clock reflects
+	 * honest cumulative work without counting idle gaps between close wakes.
+	 */
+	activeElapsedBaseS?: number;
+	/**
+	 * Honest earliest epoch-ms timestamp in the loaded span when `headLoaded`,
+	 * or `null` when head-cut or absent.
+	 */
+	firstTs?: number | null;
+	/**
+	 * Honest latest end epoch-ms timestamp in the loaded span (retained even
+	 * when head-cut because only the head is unloaded), or `null` when absent.
+	 */
+	lastTs?: number | null;
 	/**
 	 * The quiet group this span IS, when it is one (design §5, rev 2): the bar over
 	 * a run of delivery receipts states the family's plural word, the count and the
@@ -1559,6 +1583,19 @@ export function dedupeIntents(
 	return unique;
 }
 
+/**
+ * Most recent non-empty normalized tool intent in `rawIntents`, or `null`.
+ */
+export function latestToolIntent(
+	rawIntents: readonly (string | null | undefined)[],
+): string | null {
+	for (let i = rawIntents.length - 1; i >= 0; i -= 1) {
+		const normalized = normalizeIntent(rawIntents[i]);
+		if (normalized !== null) return normalized;
+	}
+	return null;
+}
+
 function isInFlightToolPhase(
 	phase: string | undefined,
 ): phase is "composing" | "queued" | "running" {
@@ -1604,6 +1641,21 @@ function singleReceiptSenderOf(rows: readonly Row[]): string | null {
 }
 
 /**
+ * Maximum idle gap between consecutive invocations to lump them into one
+ * tool-group bar. Beyond 5 minutes, a live, answering, or non-quiet
+ * invocation separates cleanly so an hours-old wake never inflates a fresh
+ * wake's bar or clock.
+ */
+export const INVOCATION_LUMP_GAP_MS = 5 * 60 * 1000;
+
+/**
+ * Anti-chaining cluster span cap: consecutive close invocations only lump into
+ * the current cluster while the next invocation starts within 15 minutes of
+ * the cluster's first invocation start.
+ */
+export const INVOCATION_LUMP_MAX_SPAN_MS = 15 * 60 * 1000;
+
+/**
  * Tolerance below `activeTurnStartedAtMs` before a timestamp is treated as
  * belonging to a prior invocation rather than minor clock skew.
  */
@@ -1625,21 +1677,60 @@ function factsOf(
 		group?: QuietGroup | null;
 		/** Optional current invocation start floor for defense-in-depth clock clamping. */
 		activeTurnStartedAtMs?: number | null;
+		/**
+		 * Relative index inside `rows` (BEFORE filtering quiet `no_reply` rows)
+		 * where the live tail invocation begins inside a time-proximate lumped
+		 * cluster. Scopes `activeStartedAtMs` and `latestIntent` to the live tail
+		 * while capturing prior invocations' unclamped worked seconds in
+		 * `activeElapsedBaseS`.
+		 */
+		liveInvocationStartOffset?: number;
 	},
 ): TurnSummaryFacts {
+	const tailOffset =
+		typeof options.liveInvocationStartOffset === "number" &&
+		options.liveInvocationStartOffset > 0 &&
+		options.liveInvocationStartOffset < rows.length
+			? options.liveInvocationStartOffset
+			: 0;
+	let spanFirstTs: number | null = null;
+	let spanLastTs: number | null = null;
+	for (const row of rows) {
+		const startMs = recordStartMs(row.record);
+		if (startMs > 0) {
+			spanFirstTs =
+				spanFirstTs === null ? startMs : Math.min(spanFirstTs, startMs);
+		}
+		const endMs = recordEndMs(row.record);
+		if (endMs > 0) {
+			spanLastTs = spanLastTs === null ? endMs : Math.max(spanLastTs, endMs);
+		}
+	}
 	/*
 	 * THE QUIET CALL IS NOT WORK (design §5(e)): it closes the turn, it is not an
 	 * action inside it, so it is subtracted from both the count and the worked
 	 * sum - the same exclusion core's `without_ask_gate_divert` makes for a divert
 	 * (`harness/rows.py`), and the reason `[peer][tool][no_reply]` states `1
 	 * action` and not two. Filtering the rows ONCE keeps the sum a single spelling
-	 * of `workedSeconds`.
+	 * of `workedSeconds` while preserving each row's raw index so `tailOffset`
+	 * never shifts when `no_reply` rows are removed.
 	 */
-	const workRows = rows.filter(
-		(row) => !(row.record.kind === "tool" && isQuietTurnCall(row.record)),
-	);
+	const indexedWorkRows: { row: Row; rawIndex: number }[] = [];
+	for (let rawIndex = 0; rawIndex < rows.length; rawIndex += 1) {
+		const row = rows[rawIndex];
+		if (row.record.kind === "tool" && isQuietTurnCall(row.record)) continue;
+		indexedWorkRows.push({ row, rawIndex });
+	}
+	const workRows = indexedWorkRows.map((entry) => entry.row);
+	const priorWorkRows =
+		tailOffset > 0
+			? indexedWorkRows
+					.filter((entry) => entry.rawIndex < tailOffset)
+					.map((entry) => entry.row)
+			: [];
 	const actions: FoldableAction[] = [];
 	const rawIntents: (string | null | undefined)[] = [];
+	const tailIntents: (string | null | undefined)[] = [];
 	let latestRunning: Extract<CondenseRecord, { kind: "tool" }> | null = null;
 	let latestComposing: Extract<CondenseRecord, { kind: "tool" }> | null = null;
 	let latestQueued: Extract<CondenseRecord, { kind: "tool" }> | null = null;
@@ -1650,7 +1741,10 @@ function factsOf(
 	let familyMixed = false;
 	let earliestToolStart: number | null = null;
 	let earliestRowTs: number | null = null;
-	for (const row of workRows) {
+	let tailEarliestToolStart: number | null = null;
+	let tailEarliestRowTs: number | null = null;
+	for (const { row, rawIndex } of indexedWorkRows) {
+		const inTail = tailOffset === 0 || rawIndex >= tailOffset;
 		if (
 			typeof row.record.ts === "number" &&
 			Number.isFinite(row.record.ts) &&
@@ -1660,6 +1754,12 @@ function factsOf(
 				earliestRowTs === null
 					? row.record.ts
 					: Math.min(earliestRowTs, row.record.ts);
+			if (inTail) {
+				tailEarliestRowTs =
+					tailEarliestRowTs === null
+						? row.record.ts
+						: Math.min(tailEarliestRowTs, row.record.ts);
+			}
 		}
 		if (row.record.kind !== "tool") continue;
 		/*
@@ -1668,48 +1768,22 @@ function factsOf(
 		 * finished start. Per tool, prefer explicit `startedAt`, else derived
 		 * `endedAt - durationS`, else `ts - durationS`, else `ts`.
 		 */
-		let toolStart: number | null = null;
-		if (
-			typeof row.record.startedAt === "number" &&
-			Number.isFinite(row.record.startedAt) &&
-			row.record.startedAt > 0
-		) {
-			toolStart = row.record.startedAt;
-		} else if (
-			typeof row.record.endedAt === "number" &&
-			Number.isFinite(row.record.endedAt) &&
-			row.record.endedAt > 0 &&
-			typeof row.record.durationS === "number" &&
-			Number.isFinite(row.record.durationS) &&
-			row.record.durationS >= 0
-		) {
-			const derivedStart =
-				row.record.endedAt - Math.round(row.record.durationS * 1000);
-			if (derivedStart > 0) toolStart = derivedStart;
-		} else if (
-			typeof row.record.ts === "number" &&
-			Number.isFinite(row.record.ts) &&
-			row.record.ts > 0
-		) {
-			if (
-				typeof row.record.durationS === "number" &&
-				Number.isFinite(row.record.durationS) &&
-				row.record.durationS >= 0
-			) {
-				const derivedFromTs =
-					row.record.ts - Math.round(row.record.durationS * 1000);
-				toolStart = derivedFromTs > 0 ? derivedFromTs : row.record.ts;
-			} else {
-				toolStart = row.record.ts;
-			}
-		}
+		const derivedToolStart = recordStartMs(row.record);
+		const toolStart = derivedToolStart > 0 ? derivedToolStart : null;
 		if (toolStart !== null) {
 			earliestToolStart =
 				earliestToolStart === null
 					? toolStart
 					: Math.min(earliestToolStart, toolStart);
+			if (inTail) {
+				tailEarliestToolStart =
+					tailEarliestToolStart === null
+						? toolStart
+						: Math.min(tailEarliestToolStart, toolStart);
+			}
 		}
 		rawIntents.push(row.record.intent);
+		if (inTail) tailIntents.push(row.record.intent);
 		if (row.record.phase === "running") {
 			latestRunning = row.record;
 		} else if (row.record.phase === "composing") {
@@ -1738,6 +1812,14 @@ function factsOf(
 		}
 	}
 	const worked = workedSeconds(workRows);
+	const priorWorked = tailOffset > 0 ? workedSeconds(priorWorkRows) : null;
+	const activeElapsedBaseS =
+		tailOffset > 0 &&
+		options.headLoaded &&
+		priorWorked !== null &&
+		priorWorked > 0
+			? priorWorked
+			: undefined;
 	const chosenActive = latestRunning ?? latestComposing ?? latestQueued;
 	const activeTool: ActiveToolFacts | null =
 		chosenActive !== null && isInFlightToolPhase(chosenActive.phase)
@@ -1779,6 +1861,10 @@ function factsOf(
 		title: actions.length > 0 ? foldSummary(actions) : null,
 		countUnits: actions.length > 0 ? foldCountSegments(actions) : [],
 		intents: dedupeIntents(rawIntents),
+		latestIntent:
+			tailOffset > 0
+				? latestToolIntent(tailIntents)
+				: latestToolIntent(rawIntents),
 		activeTool,
 		inFlightComposingCount,
 		singleFamily,
@@ -1787,18 +1873,33 @@ function factsOf(
 				? singleReceiptSenderOf(workRows)
 				: null,
 		activeStartedAtMs: (() => {
-			const rawActiveStart = options.headLoaded
-				? (earliestToolStart ?? earliestRowTs)
-				: null;
-			return rawActiveStart !== null &&
+			if (!options.headLoaded) return null;
+			const rawActiveStart =
+				tailOffset > 0
+					? (tailEarliestToolStart ?? tailEarliestRowTs)
+					: (earliestToolStart ?? earliestRowTs);
+			const floor =
 				typeof options.activeTurnStartedAtMs === "number" &&
 				Number.isFinite(options.activeTurnStartedAtMs) &&
-				options.activeTurnStartedAtMs > 0 &&
-				rawActiveStart <
-					options.activeTurnStartedAtMs - INVOCATION_FLOOR_SKEW_MS
-				? options.activeTurnStartedAtMs
+				options.activeTurnStartedAtMs > 0
+					? options.activeTurnStartedAtMs
+					: null;
+			if (rawActiveStart === null) {
+				// Never fall back to a prior lumped wake's timestamp when the live
+				// tail has not stamped its first row yet.
+				return tailOffset > 0 ? floor : null;
+			}
+			return floor !== null && rawActiveStart < floor - INVOCATION_FLOOR_SKEW_MS
+				? floor
 				: rawActiveStart;
 		})(),
+		...(activeElapsedBaseS !== undefined ? { activeElapsedBaseS } : {}),
+		firstTs: options.headLoaded ? spanFirstTs : null,
+		// Head-cutting hides the span's start (`firstTs`), never the loaded tail's
+		// own end timestamp (`spanLastTs`); retaining `lastTs` preserves the
+		// temporal anchor for adjacent separated wake bars while tooltips guard on
+		// `partial`.
+		lastTs: spanLastTs,
 		group: options.group ?? null,
 	};
 }
@@ -2108,6 +2209,13 @@ type SplitSpanItem = {
 	span: SegmentSpan;
 	isSplitPrefix: boolean;
 	isSplitTail: boolean;
+	/**
+	 * Record index (inside `records`) where the last invocation slice begins when
+	 * 2+ time-proximate invocations were lumped into this span. Used when active
+	 * so `factsOf` computes `activeElapsedBaseS` from prior slices and scopes
+	 * `activeStartedAtMs` + `latestIntent` to the live tail.
+	 */
+	liveInvocationFrom?: number;
 	outerAppendable: boolean;
 	outerHasNextRow: boolean;
 };
@@ -2122,6 +2230,50 @@ function isRowInFlight(record: CondenseRecord): boolean {
 	return false;
 }
 
+function recordStartMs(record: CondenseRecord): number {
+	if (record.kind === "tool") {
+		if (
+			typeof record.startedAt === "number" &&
+			Number.isFinite(record.startedAt) &&
+			record.startedAt > 0
+		) {
+			return record.startedAt;
+		}
+		if (
+			typeof record.endedAt === "number" &&
+			Number.isFinite(record.endedAt) &&
+			record.endedAt > 0 &&
+			typeof record.durationS === "number" &&
+			Number.isFinite(record.durationS) &&
+			record.durationS >= 0
+		) {
+			const derived = record.endedAt - Math.round(record.durationS * 1000);
+			if (derived > 0) return derived;
+		}
+		if (
+			typeof record.ts === "number" &&
+			Number.isFinite(record.ts) &&
+			record.ts > 0
+		) {
+			if (
+				typeof record.durationS === "number" &&
+				Number.isFinite(record.durationS) &&
+				record.durationS >= 0
+			) {
+				const derived = record.ts - Math.round(record.durationS * 1000);
+				if (derived > 0) return derived;
+			}
+			return record.ts;
+		}
+		return 0;
+	}
+	return typeof record.ts === "number" &&
+		Number.isFinite(record.ts) &&
+		record.ts > 0
+		? record.ts
+		: 0;
+}
+
 function recordEndMs(record: CondenseRecord): number {
 	if (
 		record.kind === "tool" &&
@@ -2131,9 +2283,76 @@ function recordEndMs(record: CondenseRecord): number {
 	) {
 		return record.endedAt;
 	}
-	return typeof record.ts === "number" && Number.isFinite(record.ts)
+	return typeof record.ts === "number" &&
+		Number.isFinite(record.ts) &&
+		record.ts > 0
 		? record.ts
 		: 0;
+}
+
+/**
+ * Whether two consecutive invocation slices are close enough in wall-clock time
+ * to lump into one bar. Fails closed when timestamps are missing, synthetic
+ * `0`, or jump backward beyond `INVOCATION_FLOOR_SKEW_MS`, and caps cluster
+ * span at `INVOCATION_LUMP_MAX_SPAN_MS` so sequential wakes cannot chain
+ * indefinitely.
+ */
+function areInvocationsClose(
+	prevEndMs: number,
+	nextStartMs: number,
+	clusterFirstStartMs: number,
+): boolean {
+	if (
+		!Number.isFinite(prevEndMs) ||
+		!Number.isFinite(nextStartMs) ||
+		prevEndMs <= 0 ||
+		nextStartMs <= 0
+	) {
+		return false;
+	}
+	if (nextStartMs < prevEndMs - INVOCATION_FLOOR_SKEW_MS) {
+		return false;
+	}
+	if (
+		Number.isFinite(clusterFirstStartMs) &&
+		clusterFirstStartMs > 0 &&
+		nextStartMs < clusterFirstStartMs - INVOCATION_FLOOR_SKEW_MS
+	) {
+		return false;
+	}
+	const idleGapMs = Math.max(0, nextStartMs - prevEndMs);
+	const totalSpanMs =
+		Number.isFinite(clusterFirstStartMs) && clusterFirstStartMs > 0
+			? Math.max(0, nextStartMs - clusterFirstStartMs)
+			: idleGapMs;
+	return (
+		idleGapMs <= INVOCATION_LUMP_GAP_MS &&
+		totalSpanMs <= INVOCATION_LUMP_MAX_SPAN_MS
+	);
+}
+
+function spanStartMs(
+	records: readonly CondenseRecord[],
+	span: SegmentSpan,
+): number {
+	let earliest = 0;
+	for (let i = span.from; i <= span.to; i += 1) {
+		const ms = recordStartMs(records[i]);
+		if (ms > 0 && (earliest === 0 || ms < earliest)) earliest = ms;
+	}
+	return earliest;
+}
+
+function spanEndMs(
+	records: readonly CondenseRecord[],
+	span: SegmentSpan,
+): number {
+	let latest = 0;
+	for (let i = span.from; i <= span.to; i += 1) {
+		const ms = recordEndMs(records[i]);
+		if (ms > latest) latest = ms;
+	}
+	return latest;
 }
 
 function hasSubstantiveContent(
@@ -2199,9 +2418,24 @@ function stepBackAcrossAdjacentTriggers(
 }
 
 /**
- * Separate a newer active/answering invocation from prior settled wake, peer,
- * monitor, or scheduled-task invocations that sit inside the same raw hidden
- * stretch (port of Desktop `turn-collapse-model.ts::splitSpansForInvocations`).
+ * 3-stage invocation grouping and separation over `partitionRun` spans
+ * (port of Desktop `turn-collapse-model.ts::splitSpansForInvocations`, leaving
+ * `partitionRun`, `violationsOf`, and `quietGroupsOf` intact):
+ *
+ * - Stage 1: Extract atomic invocation slices from quiet boundaries,
+ *   `invocationStart` markers, and (only when no structural cut exists) the
+ *   legacy `activeTurnStartedAtMs` fallback, coalescing non-substantive slices
+ *   so phantom `no_reply` bars never form.
+ * - Stage 2: Lump consecutive slices that are close in wall-clock time
+ *   (`idleGapMs <= INVOCATION_LUMP_GAP_MS` AND cluster span
+ *   `<= INVOCATION_LUMP_MAX_SPAN_MS`) into one bar while preserving multi-
+ *   cluster settled `QuietGroup` prefixes (D2 guard) and recording
+ *   `liveInvocationFrom` so active clocks and intents stay honest.
+ * - Stage 3: Across time-separated clusters (`> 5m` apart or `> 15m` cluster
+ *   span), fold settled quiet stretches into one `QuietGroup` bar and split
+ *   live, answered, terminated, or non-quiet tails cleanly behind their
+ *   settled prefix (folding any `QuietGroup` prefix with pinned-boundary
+ *   `openedAtSpanStart: true, closedAtSpanEnd: true` parity).
  */
 function splitSpansForInvocations(
 	records: readonly CondenseRecord[],
@@ -2216,6 +2450,12 @@ function splitSpansForInvocations(
 	},
 ): SplitSpanItem[] {
 	const result: SplitSpanItem[] = [];
+	const validActiveTurnStart =
+		context.activeTurnStartedAtMs !== null &&
+		Number.isFinite(context.activeTurnStartedAtMs) &&
+		context.activeTurnStartedAtMs > 0
+			? context.activeTurnStartedAtMs
+			: null;
 	const spanHasInFlight = (span: SegmentSpan): boolean => {
 		for (let i = span.from; i <= span.to; i += 1) {
 			const rec = records[i];
@@ -2230,50 +2470,63 @@ function splitSpansForInvocations(
 		}
 		return false;
 	};
+	const spanFormsQuietGroup = (subSpan: SegmentSpan): boolean =>
+		quietGroupOfSegment(records, subSpan, {
+			openedAtSpanStart: true,
+			closedAtSpanEnd: true,
+		}) !== null;
 
 	for (const span of spans) {
 		const outerAppendable =
 			span.to === records.length - 1 && context.isNewestRun;
 		const outerHasNextRow = span.to + 1 < records.length;
 
-		// 1. Structural boundaries inside (span.from .. span.to].
-		let qSplit = -1;
-		for (let i = span.to - 1; i >= span.from; i -= 1) {
+		// Stage 1: collect structural cuts inside (span.from .. span.to].
+		const quietCuts: number[] = [];
+		const cutSet = new Set<number>();
+		for (let i = span.from; i <= span.to - 1; i += 1) {
 			if (isQuietTurnClose(records[i])) {
-				qSplit = i + 1;
-				break;
+				const cut = i + 1;
+				quietCuts.push(cut);
+				cutSet.add(cut);
 			}
 		}
-		let invSplit = -1;
-		for (let i = span.to; i >= span.from + 1; i -= 1) {
+		const invIndices: number[] = [];
+		for (let i = span.from + 1; i <= span.to; i += 1) {
 			if (records[i].invocationStart === true) {
-				invSplit = i;
-				break;
+				invIndices.push(i);
 			}
 		}
-		if (invSplit > span.from) {
-			const minIdx = qSplit > span.from ? qSplit : span.from;
-			invSplit = stepBackAcrossAdjacentTriggers(
+		const lastInvIndex =
+			invIndices.length > 0 ? invIndices[invIndices.length - 1] : -1;
+		for (const invIdx of invIndices) {
+			let prevQuietCutOrSpanFrom = span.from;
+			for (let q = quietCuts.length - 1; q >= 0; q -= 1) {
+				if (quietCuts[q] <= invIdx) {
+					prevQuietCutOrSpanFrom = quietCuts[q];
+					break;
+				}
+			}
+			const stepped = stepBackAcrossAdjacentTriggers(
 				records,
-				invSplit,
-				minIdx,
-				context.activeTurnStartedAtMs,
+				invIdx,
+				prevQuietCutOrSpanFrom,
+				invIdx === lastInvIndex ? validActiveTurnStart : null,
 			);
-			if (invSplit <= span.from) invSplit = -1;
+			if (stepped > span.from) {
+				cutSet.add(stepped);
+			}
 		}
-		let boundary = Math.max(qSplit, invSplit);
 
-		// 2. Legacy/old-core live fallback when no structural marker exists.
+		// Legacy/old-core live fallback when no structural cut exists.
 		if (
-			boundary === -1 &&
+			cutSet.size === 0 &&
 			context.isNewestRun &&
 			context.anchored &&
-			context.activeTurnStartedAtMs !== null &&
-			Number.isFinite(context.activeTurnStartedAtMs) &&
-			context.activeTurnStartedAtMs > 0 &&
+			validActiveTurnStart !== null &&
 			(span.to === records.length - 1 || spanHasInFlight(span))
 		) {
-			const floorMs = context.activeTurnStartedAtMs - INVOCATION_FLOOR_SKEW_MS;
+			const floorMs = validActiveTurnStart - INVOCATION_FLOOR_SKEW_MS;
 			let hasPrior = false;
 			let hasLive = false;
 			for (let i = span.from; i <= span.to; i += 1) {
@@ -2283,7 +2536,11 @@ function splitSpansForInvocations(
 				} else {
 					const endMs = recordEndMs(rec);
 					if (endMs > 0 && endMs < floorMs) hasPrior = true;
-					if (endMs > 0 && endMs >= floorMs) hasLive = true;
+					const tsMs =
+						typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0
+							? rec.ts
+							: 0;
+					if (tsMs >= floorMs) hasLive = true;
 				}
 			}
 			if (hasPrior && hasLive) {
@@ -2293,8 +2550,11 @@ function splitSpansForInvocations(
 					for (let k = b; k <= span.to; k += 1) {
 						const rec = records[k];
 						if (isRowInFlight(rec)) continue;
-						const endMs = recordEndMs(rec);
-						if (endMs > 0 && endMs < floorMs) {
+						const tsMs =
+							typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0
+								? rec.ts
+								: 0;
+						if (tsMs > 0 && tsMs < floorMs) {
 							allLive = false;
 							break;
 						}
@@ -2323,135 +2583,264 @@ function splitSpansForInvocations(
 						}
 					}
 				}
-				if (candidate > span.from) boundary = candidate;
+				if (candidate > span.from) cutSet.add(candidate);
 			}
 		}
 
-		// 3. Split decision: require substantive content on BOTH sides, and split
-		// only when the tail is live/gate-parked, answered, terminated, or
-		// represents distinct non-quiet work after a structural boundary so
-		// settled quiet groups stay intact.
-		if (
-			boundary > span.from &&
-			hasSubstantiveContent(records, span.from, boundary - 1) &&
-			hasSubstantiveContent(records, boundary, span.to)
-		) {
-			const tailSpan: SegmentSpan = { from: boundary, to: span.to };
-			const tailInLiveRegion =
-				context.anchored && span.to >= Math.max(context.liveFrom, boundary);
+		const sortedCuts = [...cutSet]
+			.filter((b) => b > span.from && b <= span.to)
+			.sort((a, b) => a - b);
+		if (sortedCuts.length === 0) {
+			result.push({
+				span,
+				isSplitPrefix: false,
+				isSplitTail: false,
+				outerAppendable,
+				outerHasNextRow,
+			});
+			continue;
+		}
+
+		// Build raw slices and coalesce non-substantive slices forward (leading)
+		// or backward (trailing/middle) so phantom `no_reply` bars never form.
+		const rawSlices: SegmentSpan[] = [];
+		let sliceFrom = span.from;
+		for (const cut of sortedCuts) {
+			rawSlices.push({ from: sliceFrom, to: cut - 1 });
+			sliceFrom = cut;
+		}
+		rawSlices.push({ from: sliceFrom, to: span.to });
+
+		const slices: SegmentSpan[] = [];
+		let pendingLeadingFrom: number | null = null;
+		for (const rawSlice of rawSlices) {
+			if (!hasSubstantiveContent(records, rawSlice.from, rawSlice.to)) {
+				if (slices.length > 0) {
+					slices[slices.length - 1].to = rawSlice.to;
+				} else if (pendingLeadingFrom === null) {
+					pendingLeadingFrom = rawSlice.from;
+				}
+				continue;
+			}
+			const mergedFrom =
+				pendingLeadingFrom !== null ? pendingLeadingFrom : rawSlice.from;
+			pendingLeadingFrom = null;
+			slices.push({ from: mergedFrom, to: rawSlice.to });
+		}
+		if (slices.length <= 1) {
+			result.push({
+				span,
+				isSplitPrefix: false,
+				isSplitTail: false,
+				outerAppendable,
+				outerHasNextRow,
+			});
+			continue;
+		}
+
+		// Shared tail-separation predicates used in Stage 2 (D2 guard) and Stage 3.
+		const followedByVisibleAssistant =
+			span.to + 1 < records.length &&
+			records[span.to + 1].kind === "assistant" &&
+			paintsSomething(records[span.to + 1]);
+		const followedByTerminalMarker =
+			span.to + 1 < records.length && isTerminalMarker(records[span.to + 1]);
+		const tailClosesQuietly = isQuietTurnClose(records[span.to]);
+		const isTailSliceLive = (subSpan: SegmentSpan): boolean => {
+			const inLiveRegion =
+				context.anchored && span.to >= Math.max(context.liveFrom, subSpan.from);
 			// Keep invocation separation active while parked on an Approval/Ask gate
 			// (`live: true`, `activeBlocked: true`): `activeBlocked` suppresses
 			// shimmer/clock presentation (`activeHere`), never invocation identity.
-			const tailIsLiveInvocation =
+			return (
 				context.isNewestRun &&
-				tailInLiveRegion &&
-				(spanHasInFlight(tailSpan) ||
+				inLiveRegion &&
+				(spanHasInFlight(subSpan) ||
 					((context.live || context.activeTurn) &&
-						span.to === records.length - 1));
-			const followedByVisibleAssistant =
-				span.to + 1 < records.length &&
-				records[span.to + 1].kind === "assistant" &&
-				paintsSomething(records[span.to + 1]);
-			const followedByTerminalMarker =
-				span.to + 1 < records.length &&
-				isTerminalMarker(records[span.to + 1]);
-			const tailClosesQuietly = isQuietTurnClose(records[span.to]);
-			let tailHasNonQuietToolWork = false;
-			for (let i = boundary; i <= span.to; i += 1) {
-				if (
-					records[i].kind === "tool" &&
-					!isQuietTurnCall(records[i])
-				) {
-					tailHasNonQuietToolWork = true;
-					break;
+						span.to === records.length - 1))
+			);
+		};
+		const spanHasNonQuietToolWork = (subSpan: SegmentSpan): boolean => {
+			for (let i = subSpan.from; i <= subSpan.to; i += 1) {
+				const rec = records[i];
+				if (rec.kind === "tool" && !isQuietTurnCall(rec)) {
+					return true;
 				}
 			}
-			const structuralBoundary = boundary === qSplit || boundary === invSplit;
+			return false;
+		};
+
+		// Stage 2: merge time-proximate slices left-to-right into clusters.
+		const sliceStartMsFor = (
+			slice: SegmentSpan,
+			isLastSlice: boolean,
+		): number => {
+			const start = spanStartMs(records, slice);
+			if (start > 0) return start;
 			if (
-				tailIsLiveInvocation ||
-				followedByVisibleAssistant ||
-				followedByTerminalMarker ||
-				(structuralBoundary && tailHasNonQuietToolWork && !tailClosesQuietly)
+				isLastSlice &&
+				context.isNewestRun &&
+				context.anchored &&
+				validActiveTurnStart !== null &&
+				(slice.to === records.length - 1 || spanHasInFlight(slice))
 			) {
-				// Iteratively split earlier substantive `invocationStart` boundaries
-				// inside a non-quiet prefix so 3+ consecutive hidden/non-quiet wakes
-				// stay individual past-tense bars, while stopping whenever the
-				// remaining prefix forms a settled `QuietGroup`.
-				const prefixPieces: SplitSpanItem[] = [];
-				let curTo = boundary - 1;
-				while (curTo > span.from) {
-					if (
-						quietGroupOfSegment(
-							records,
-							{ from: span.from, to: curTo },
-							{ closedAtSpanEnd: true },
-						) !== null
-					) {
-						break;
-					}
-					let earlierInv = -1;
-					for (let i = curTo; i >= span.from + 1; i -= 1) {
-						if (records[i].invocationStart === true) {
-							earlierInv = i;
-							break;
-						}
-					}
-					if (earlierInv <= span.from) break;
-					let earlierQ = -1;
-					for (let i = earlierInv - 1; i >= span.from; i -= 1) {
-						if (isQuietTurnClose(records[i])) {
-							earlierQ = i + 1;
-							break;
-						}
-					}
-					const minIdx = earlierQ > span.from ? earlierQ : span.from;
-					earlierInv = stepBackAcrossAdjacentTriggers(
-						records,
-						earlierInv,
-						minIdx,
-						null,
-					);
-					if (
-						earlierInv <= span.from ||
-						!hasSubstantiveContent(records, span.from, earlierInv - 1) ||
-						!hasSubstantiveContent(records, earlierInv, curTo)
-					) {
-						break;
-					}
-					prefixPieces.push({
-						span: { from: earlierInv, to: curTo },
-						isSplitPrefix: true,
-						isSplitTail: true,
-						outerAppendable,
-						outerHasNextRow,
-					});
-					curTo = earlierInv - 1;
-				}
-				prefixPieces.push({
-					span: { from: span.from, to: curTo },
-					isSplitPrefix: true,
+				return validActiveTurnStart;
+			}
+			return 0;
+		};
+
+		type InvocationCluster = {
+			span: SegmentSpan;
+			firstStartMs: number;
+			lastSliceFrom: number;
+		};
+		const clusters: InvocationCluster[] = [];
+		let current: InvocationCluster = {
+			span: { from: slices[0].from, to: slices[0].to },
+			firstStartMs: sliceStartMsFor(slices[0], false),
+			lastSliceFrom: slices[0].from,
+		};
+		for (let k = 1; k < slices.length; k += 1) {
+			const nextSlice = slices[k];
+			const isLastSlice = k === slices.length - 1;
+			const prevEndMs = spanEndMs(records, current.span);
+			const nextStartMs = sliceStartMsFor(nextSlice, isLastSlice);
+			const preserveSettledQuietPrefix =
+				isLastSlice &&
+				clusters.length >= 1 &&
+				(isTailSliceLive(nextSlice) ||
+					followedByVisibleAssistant ||
+					followedByTerminalMarker ||
+					(spanHasNonQuietToolWork(nextSlice) && !tailClosesQuietly)) &&
+				spanFormsQuietGroup({ from: span.from, to: current.span.to });
+			if (
+				!preserveSettledQuietPrefix &&
+				areInvocationsClose(prevEndMs, nextStartMs, current.firstStartMs)
+			) {
+				current.span.to = nextSlice.to;
+				current.lastSliceFrom = nextSlice.from;
+			} else {
+				clusters.push(current);
+				current = {
+					span: { from: nextSlice.from, to: nextSlice.to },
+					firstStartMs: nextStartMs,
+					lastSliceFrom: nextSlice.from,
+				};
+			}
+		}
+		clusters.push(current);
+
+		if (clusters.length === 1) {
+			const only = clusters[0];
+			result.push({
+				span,
+				isSplitPrefix: false,
+				isSplitTail: false,
+				...(only.lastSliceFrom > span.from
+					? { liveInvocationFrom: only.lastSliceFrom }
+					: {}),
+				outerAppendable,
+				outerHasNextRow,
+			});
+			continue;
+		}
+
+		// Stage 3: QuietGroup folding vs separation across time-separated clusters.
+		const tail = clusters[clusters.length - 1];
+		const tailSpan = tail.span;
+		const tailIsLiveInvocation = isTailSliceLive(tailSpan);
+		const tailHasNonQuietToolWork = spanHasNonQuietToolWork(tailSpan);
+
+		// Stage 3a: settled quiet stretch.
+		if (
+			!tailIsLiveInvocation &&
+			!followedByVisibleAssistant &&
+			!followedByTerminalMarker &&
+			(!tailHasNonQuietToolWork || tailClosesQuietly)
+		) {
+			if (spanFormsQuietGroup(span)) {
+				result.push({
+					span,
+					isSplitPrefix: false,
 					isSplitTail: false,
 					outerAppendable,
 					outerHasNextRow,
 				});
-				prefixPieces.reverse();
-				result.push(...prefixPieces);
+			} else {
+				for (let k = 0; k < clusters.length - 1; k += 1) {
+					result.push({
+						span: clusters[k].span,
+						isSplitPrefix: true,
+						isSplitTail: k > 0,
+						outerAppendable,
+						outerHasNextRow,
+					});
+				}
 				result.push({
 					span: tailSpan,
 					isSplitPrefix: false,
 					isSplitTail: true,
+					...(tail.lastSliceFrom > tailSpan.from
+						? { liveInvocationFrom: tail.lastSliceFrom }
+						: {}),
 					outerAppendable: false,
 					outerHasNextRow,
 				});
-				continue;
 			}
+			continue;
 		}
 
+		// Stage 3b: separated tail (live, answered, terminated, or non-quiet >5m
+		// after prior work). Fold settled prefix when it forms a QuietGroup.
+		const prefixCount = clusters.length - 1;
+		const prefixSpan: SegmentSpan = {
+			from: span.from,
+			to: clusters[prefixCount - 1].span.to,
+		};
+		if (prefixCount === 1 || spanFormsQuietGroup(prefixSpan)) {
+			result.push({
+				span: prefixSpan,
+				isSplitPrefix: true,
+				isSplitTail: false,
+				outerAppendable,
+				outerHasNextRow,
+			});
+		} else {
+			let idx = 0;
+			while (idx < prefixCount) {
+				let bestEnd = idx;
+				for (let end = prefixCount - 1; end > idx; end -= 1) {
+					if (
+						spanFormsQuietGroup({
+							from: clusters[idx].span.from,
+							to: clusters[end].span.to,
+						})
+					) {
+						bestEnd = end;
+						break;
+					}
+				}
+				result.push({
+					span: {
+						from: clusters[idx].span.from,
+						to: clusters[bestEnd].span.to,
+					},
+					isSplitPrefix: true,
+					isSplitTail: idx > 0,
+					outerAppendable,
+					outerHasNextRow,
+				});
+				idx = bestEnd + 1;
+			}
+		}
 		result.push({
-			span,
+			span: tailSpan,
 			isSplitPrefix: false,
-			isSplitTail: false,
-			outerAppendable,
+			isSplitTail: true,
+			...(tail.lastSliceFrom > tailSpan.from
+				? { liveInvocationFrom: tail.lastSliceFrom }
+				: {}),
+			outerAppendable: false,
 			outerHasNextRow,
 		});
 	}
@@ -2758,6 +3147,7 @@ function planRun(
 				span,
 				isSplitPrefix,
 				isSplitTail,
+				liveInvocationFrom,
 				outerAppendable,
 				outerHasNextRow,
 			}: SplitSpanItem,
@@ -2784,8 +3174,8 @@ function planRun(
 				spanHeadLoaded: headLoaded,
 				open:
 					!isSplitPrefix && span.to === records.length - 1 && isTailRun,
-				closedAtSpanEnd: isSplitPrefix,
-				openedAtSpanStart: isSplitTail,
+				closedAtSpanEnd: true,
+				openedAtSpanStart: true,
 			});
 			const appendable = isSplitPrefix
 				? !isSplitTail && outerAppendable
@@ -2861,6 +3251,12 @@ function planRun(
 				headLoaded,
 				group,
 				activeTurnStartedAtMs: activeHere ? activeTurnStartedAtMs : null,
+				liveInvocationStartOffset:
+					activeHere &&
+					liveInvocationFrom !== undefined &&
+					liveInvocationFrom > span.from
+						? liveInvocationFrom - span.from
+						: undefined,
 			});
 			const isLoneOpeningReceipt =
 				!hasToolRow &&
