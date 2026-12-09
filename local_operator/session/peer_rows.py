@@ -48,6 +48,11 @@ from pathlib import Path
 from time import time as _wall_time
 from typing import Any, NamedTuple
 
+from local_operator.notification_claims import (
+    NoticeClaim,
+    TeamNotAttached,
+    is_team_not_attached_key,
+)
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
 from local_operator.session.catalog import live_state_from_flags
 
@@ -576,6 +581,7 @@ class RemoteNotice(NamedTuple):
     #: the session, for a forwarded ask's body. ``""`` is no label (the plain
     #: "runs on <device>" body). Display-only.
     started_by_agent_on: str = ""
+    team_restore: TeamNotAttached | None = None
 
 
 def _carry_silent(
@@ -631,6 +637,10 @@ def notice_edges(
         for claim in reversed(row.remote_notices or ()):
             if not claim or not claim[0]:
                 continue
+            content = claim[3]
+            typed = isinstance(content, TeamNotAttached)
+            if typed != is_team_not_attached_key(claim[0]):
+                continue
             key = (device_id, row.id, claim[0])
             current[key] = int(claim[1])
             fresh[key] = RemoteNotice(
@@ -640,7 +650,8 @@ def notice_edges(
                 key=claim[0],
                 revision=int(claim[1]),
                 priority=claim[2] or "normal",
-                title=claim[3],
+                title=content if isinstance(content, str) else "",
+                team_restore=content if isinstance(content, TeamNotAttached) else None,
                 name=_chosen_name(row),
                 # A 4-tuple (a parse older than ``at``) has no time: 0.
                 at_ms=int(claim[4]) if len(claim) > 4 else 0,
@@ -653,8 +664,12 @@ def notice_edges(
 
 
 def _attested_notices(
-    peer_row: Any, owner_device: str = "", bound_nodes: frozenset[str] = frozenset()
-) -> tuple[tuple[str, int, str, str, int], ...] | None:
+    peer_row: Any,
+    owner_device: str = "",
+    bound_nodes: frozenset[str] = frozenset(),
+    *,
+    viewer_device: str = "",
+) -> tuple[NoticeClaim, ...] | None:
     """The row's forwarded notices, minus ``notify`` items it may not raise here.
 
     THE ORIGIN RE-APPLIES THE OWNER'S DEFAULT-DENY (operator rule, 2026-11-14:
@@ -686,15 +701,30 @@ def _attested_notices(
     from local_operator.notifications.remote_attention import (
         ASK_NOTICE_PREFIX,
         origin_is_operator_started,
+        team_restore_origin_matches,
     )
 
     origin = getattr(peer_row, "origin", None)
-    if origin_is_operator_started(origin):
-        return notices
-    if owner_device in bound_nodes and _started_on_owner(origin, owner_device):
-        return notices
+    ordinary = origin_is_operator_started(origin) or (
+        owner_device in bound_nodes and _started_on_owner(origin, owner_device)
+    )
+    typed = team_restore_origin_matches(
+        origin,
+        getattr(peer_row, "placement", None),
+        source_device=viewer_device,
+        owner_device=owner_device,
+    )
+    # The relay already refused issuers without a live grant. A binding or
+    # ordinary notice/ask exemption is still not a typed origin attestation.
     return tuple(
-        claim for claim in notices if claim and str(claim[0]).startswith(ASK_NOTICE_PREFIX)
+        claim
+        for claim in notices
+        if claim
+        and (
+            typed
+            if isinstance(claim[3], TeamNotAttached)
+            else ordinary or str(claim[0]).startswith(ASK_NOTICE_PREFIX)
+        )
     )
 
 
@@ -1019,6 +1049,7 @@ def _read(
     # is a routing ambiguity the reader must see, not silently collapse. Within
     # that key the first non-stored row wins, then a stored fallback if necessary.
     seen: set[tuple[str, str]] = set()
+    viewer_device: str | None = None
     # The relay can answer with a stored fallback before a live row for the
     # same device/id (for example through two shared network memberships). The
     # previous first-wins pass kept that fallback and painted an executing
@@ -1037,6 +1068,17 @@ def _read(
             # the session lives and must not guess a heading for it.
             continue
         seen.add((device_id, session_id))
+        if (
+            viewer_device is None
+            and root is not None
+            and any(
+                isinstance(claim[3], TeamNotAttached)
+                for claim in getattr(peer_row, "notices", ()) or ()
+            )
+        ):
+            from local_operator.network.projection import self_device_id
+
+            viewer_device = self_device_id(root)
         rows.append(
             SessionRow(
                 session_id,
@@ -1091,7 +1133,9 @@ def _read(
                 # catalogue double or an older parse has neither attribute, which
                 # is no claim.
                 remote_attention=getattr(peer_row, "attention", None),
-                remote_notices=_attested_notices(peer_row, facts.device_id, bound_nodes),
+                remote_notices=_attested_notices(
+                    peer_row, facts.device_id, bound_nodes, viewer_device=viewer_device or ""
+                ),
                 remote_attention_unknown=bool(getattr(peer_row, "attention_unknown", False)),
                 pending_queued=bool(getattr(peer_row, "pending_queued", False)),
                 remote_asks_unknown=bool(getattr(peer_row, "asks_unknown", False)),

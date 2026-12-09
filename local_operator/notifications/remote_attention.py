@@ -119,6 +119,13 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.atomic_files import atomic_write_text
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KIND,
+    TeamNotAttached,
+    is_team_not_attached_item_key,
+    is_team_not_attached_key,
+    team_not_attached,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -574,6 +581,29 @@ def notice_target(
     return operator_device_id, False, True
 
 
+def team_restore_origin_matches(
+    origin: Any, placement: Any, *, source_device: str, owner_device: str
+) -> bool:
+    """Only the original authenticated peer-create relationship, never a move.
+
+    Check this at BOTH ends. The caller supplies the actual link viewer on the
+    owner, or the local identity and re-addressed peer on the recipient. A
+    node-local operator binding can collect ordinary notices, not this one.
+    """
+    return bool(
+        source_device
+        and owner_device
+        and source_device != owner_device
+        and isinstance(origin, dict)
+        and origin.get("kind") == "user"
+        and origin.get(STARTED_BY_FIELD) == OPERATOR_STARTED
+        and origin.get("source_device") == source_device
+        and origin.get("source_session_id") == ""
+        and getattr(placement, "mode", None) == "peer"
+        and getattr(placement, "home_device", None) == owner_device
+    )
+
+
 def stamp_rows_for_viewer(
     root: Path,
     rows: Sequence[dict[str, Any]],
@@ -581,6 +611,7 @@ def stamp_rows_for_viewer(
     *,
     operator_viewer: bool = False,
     self_device_id: str = "",
+    team_restore_viewer: bool = False,
 ) -> None:
     """Add ``attention``/``notices`` to the rows whose ORIGIN is the viewer. In place.
 
@@ -724,19 +755,35 @@ def stamp_rows_for_viewer(
         if store is not None and is_non_agent_session(
             Path(root), session_id, row.get("origin"), started_here=session_id in via_operator
         ):
-            notices += _newest_notices(store, session_id)
+            typed = False
+            if team_restore_viewer:
+                from local_operator.session.placement import SessionPlacement
+
+                typed = team_restore_origin_matches(
+                    row.get("origin"),
+                    SessionPlacement.from_json(row.get("placement")),
+                    source_device=viewer_device_id,
+                    owner_device=self_device_id,
+                ) and is_non_agent_session(
+                    Path(root), session_id, row.get("origin"), started_here=True
+                )
+            notices += _newest_notices(store, session_id, include_team_restore=typed)
         if notices:
             row["notices"] = notices[:NOTICES_ON_WIRE]
 
 
-def _newest_notices(store: Any, session_id: str) -> list[dict[str, Any]]:
+def _newest_notices(
+    store: Any, session_id: str, *, include_team_restore: bool = False
+) -> list[dict[str, Any]]:
     """The newest unread, forwardable items of ``session_id``, as wire blocks.
 
     At most :data:`NOTICES_ON_WIRE`, newest content first (the store's
     ``updated_at DESC`` order), so a reader that cuts the list keeps the newest.
     """
     try:
-        items, _cursor = store.list_items(state="unread", session_id=session_id, limit=_NOTICE_SCAN)
+        items = store.remote_notice_candidates(
+            session_id, _NOTICE_SCAN, include_team_restore=include_team_restore
+        )
     except Exception:  # noqa: BLE001
         logger.debug("remote attention: inbox read failed for %s", session_id, exc_info=True)
         return []
@@ -745,21 +792,34 @@ def _newest_notices(store: Any, session_id: str) -> list[dict[str, Any]]:
         key = str(item.get("key") or "")
         if key.startswith(NOT_FORWARDED_PREFIXES):
             continue
-        out.append(
-            {
-                # A keyless item is its own topic on the owner (every write is a new
-                # row), so its id stands in for the key — the same "one row per
-                # owner item" on the origin.
-                "key": key or str(item.get("id") or ""),
-                "revision": int(item.get("revision") or 1),
-                "priority": str(item.get("priority") or "normal"),
-                "title": str(item.get("title") or ""),
-                # The item's OWN time (ms, this device's clock), so the origin
-                # can refuse a backfill and keep the original timestamp rather
-                # than stamping the sync moment (module doc, "NO BACKFILL").
-                "at": int(item.get("updated_at") or 0),
-            }
-        )
+        block = {
+            # A keyless item is its own topic on the owner (every write is a new
+            # row), so its id stands in for the key — the same "one row per
+            # owner item" on the origin.
+            "key": key or str(item.get("id") or ""),
+            "revision": int(item.get("revision") or 1),
+            "priority": str(item.get("priority") or "normal"),
+            # The item's OWN time, so the origin can refuse a backfill.
+            "at": int(item.get("updated_at") or 0),
+        }
+        if is_team_not_attached_key(key):
+            # The namespace alone proves nothing: older ordinary writers could
+            # use it. Only the system producer sets the typed metadata at rev 1.
+            if (
+                not include_team_restore
+                or not is_team_not_attached_item_key(key)
+                or block["revision"] != 1
+            ):
+                continue
+            claim = team_not_attached(
+                item.get("team_restore_code"), item.get("team_restore_team_id")
+            )
+            if claim is None:
+                continue
+            block.update(kind=TEAM_NOT_ATTACHED_KIND, code=claim.code, team_id=claim.team_id)
+        else:
+            block["title"] = str(item.get("title") or "")
+        out.append(block)
         if len(out) >= NOTICES_ON_WIRE:
             break
     return out
@@ -1087,7 +1147,7 @@ def raise_notice_item(
     write. A deliverable ``high`` write is handed to the item ladder off-thread
     (``deliver``), so it banners exactly once machine-wide.
     """
-    if not session_id or not device_id or not key or not title:
+    if not session_id or not device_id or not key or not title or is_team_not_attached_key(key):
         return None
     try:
         if not _inbox_reads_here():
@@ -1133,6 +1193,48 @@ def raise_notice_item(
         return str(result.action)
     except Exception:  # noqa: BLE001
         logger.warning("remote attention: could not raise notice for %s", session_id, exc_info=True)
+        return None
+
+
+def _raise_team_restore_notice(
+    root: Path,
+    *,
+    session_id: str,
+    device_id: str,
+    key: str,
+    revision: int,
+    priority: str,
+    claim: TeamNotAttached,
+    name: str,
+    at_ms: int,
+) -> str | None:
+    """Mirror an attested typed edge, rendering ONLY on the receiving device."""
+    if not device_id or not session_id or not is_team_not_attached_item_key(key):
+        return "skipped"
+    try:
+        if not _inbox_reads_here():
+            return "skipped"
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.notifications.team_restore import render_notice
+
+        title, body = render_notice(root, claim)
+        result = NotificationStore(root).mirror_team_restore_notice(
+            session_id,
+            key=notice_key(device_id, session_id, key),
+            revision=revision,
+            title=title,
+            body_md=body,
+            priority=priority,
+            session_title=name,
+            at_ms=at_ms,
+        )
+        if result is None:
+            return "unchanged"
+        if priority == "high":
+            _deliver_async(root, result, session_id=session_id, title=title, body=body)
+        return str(result.action)
+    except Exception:  # noqa: BLE001 — another existing-notice poll can retry the item
+        logger.warning("remote attention: typed notice write failed", exc_info=True)
         return None
 
 
@@ -1265,6 +1367,21 @@ class RemoteAttentionWatcher:
                     # above retires it once a fresh listing drops it, and
                     # ``raise_notice_item``'s revision check keeps one row per
                     # ask across watchers and restarts.
+                    continue
+                if notice.team_restore is not None:
+                    outcome = _raise_team_restore_notice(
+                        self.root,
+                        session_id=notice.session_id,
+                        device_id=notice.device_id,
+                        key=notice.key,
+                        revision=notice.revision,
+                        priority=notice.priority,
+                        claim=notice.team_restore,
+                        name=notice.name,
+                        at_ms=notice.at_ms,
+                    )
+                    if outcome is None:
+                        self._notice.pop((notice.device_id, notice.session_id, notice.key), None)
                     continue
                 raise_notice_item(
                     self.root,

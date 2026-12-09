@@ -426,6 +426,7 @@ if TYPE_CHECKING:
         PendingMovedTeam,
         TeamIdentityRefused,
     )
+    from local_operator.notifications.team_restore import TeamRestoreRefusal
 
     # Type-only: the contract itself is built by the host that installs it
     # (``exec_startup`` / ``sdk._build_session``), and the session holds the
@@ -5513,6 +5514,10 @@ class Session:
         #: replaces it, a detach drops it), never by the miss itself — see
         #: :meth:`_persist_attachment`.
         self._unresolved_team: str = ""
+        self._unresolved_team_notice: TeamRestoreRefusal | None = None
+        self._team_restore_updates: deque[TeamRestoreRefusal | None] = deque()
+        self._team_restore_write_task: asyncio.Task[Any] | None = None
+        self._team_restore_reset_owed = False
         self._unresolved_agent: str = ""
         # A failed definition read can be retried by local admission only. Keep
         # the refusal after a completed miss so provider-side restore cannot try
@@ -8764,6 +8769,7 @@ class Session:
                 await stack.aclose()
                 raise
             self._tg_stack = stack
+        self._start_team_restore_updates()
         self._handle_missed_wakes()
         await self._wake.pump()
         # The same re-arm for monitors: adopted rows whose first check lands
@@ -10723,6 +10729,11 @@ class Session:
         # is deliberately not stored (see ``SessionAttachment``).
         self._persist_attachment()
         self.refresh_frontend_state()
+        if authority is not None:
+            # Only an actual admission of the bound team ends the episode.
+            # Clearing the hint, refusing a reattach, or dismissing the inbox
+            # item is not evidence that team authority ever returned.
+            self._queue_team_restore_update(None)
         return replaced or None
 
     def _team_manager_name(self) -> str:
@@ -10991,9 +11002,89 @@ class Session:
             self._unresolved_team = ""
             self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
+            self._unresolved_team_notice = None
         else:
             self._unresolved_agent = ""
             self._standalone_agent_recovery = None
+
+    def _remember_team_restore_refusal(self, name: str, cause: str) -> None:
+        from local_operator.notifications.team_restore import TeamRestoreRefusal
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is not None:
+            try:
+                self._unresolved_team_notice = TeamRestoreRefusal.capture(directory, name, cause)
+            except Exception:  # noqa: BLE001 — observations must not change restore/admission
+                self._unresolved_team_notice = None
+                logger.debug("could not capture team restore notice evidence", exc_info=True)
+
+    def _queue_team_restore_update(self, refusal: TeamRestoreRefusal | None) -> None:
+        # A human's fork also records a provenance parent. The worker uses
+        # the persisted origin/lineage to distinguish it from a resumed child.
+        if (
+            self._job_id is not None
+            or self._parent_session_id
+            or self._parent_session_ref is not None
+        ):
+            return
+        updates = self._team_restore_updates
+        if not updates or updates[-1] != refusal:
+            updates.append(refusal)
+        self._start_team_restore_updates()
+
+    def _start_team_restore_updates(self) -> None:
+        if not self._team_restore_updates:
+            return
+        if self._team_restore_write_task is not None and not self._team_restore_write_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return  # A synchronous construction starts the queue at async_init.
+        self._team_restore_write_task = self._spawn_background(self._write_team_restore_updates())
+
+    async def _write_team_restore_updates(self) -> None:
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.notifications.team_restore import write_owner_notice
+
+        updates = self._team_restore_updates
+        while updates:
+            refusal = updates[0]
+            # Preserve observation order even if a successful reattach is
+            # immediately followed by a detach/loss while SQLite is busy. The
+            # worker acts on captured evidence, not the latest live team slot.
+            try:
+                if refusal is None:
+                    self._team_restore_reset_owed = True
+                    await asyncio.to_thread(
+                        NotificationStore(self._config_dir).clear_team_restore_refusal,
+                        self.session_id,
+                    )
+                    self._team_restore_reset_owed = False
+                elif await asyncio.to_thread(
+                    write_owner_notice,
+                    self._config_dir,
+                    self.session_id,
+                    refusal,
+                    session_title=self.conversation_name,
+                    after_reattach=self._team_restore_reset_owed,
+                ):
+                    self._team_restore_reset_owed = False
+                    logger.info("unattended team restore notice recorded")
+            except (
+                Exception
+            ):  # noqa: BLE001 — never turn a notice failure into an admission failure
+                # A failed reset still applies atomically with the next refusal
+                # write. Both store operations already have a bounded lock retry.
+                logger.warning("unattended team restore notice write failed", exc_info=True)
+            updates.popleft()
+
+    async def _flush_team_restore_updates(self) -> None:
+        task = self._team_restore_write_task
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+        if self._team_restore_updates:
+            await self._write_team_restore_updates()
 
     def _restore_attachment(self) -> None:
         """Re-attach the team/agent/goal this session was carrying when it closed.
@@ -11092,6 +11183,7 @@ class Session:
             # the per-turn notice, because it is the one cause the re-resolve
             # loop can never cure on its own — only an explicit attach can.
             self._unresolved_team_reason = "authority"
+            self._remember_team_restore_refusal(stored.team, "team_authority_missing")
             # The carried hint is not safe display text. Use the same vetted
             # copy as a bound restore refusal; the model notice stays separate.
             refusal = TeamIdentityRefused(stored.team, restore_reason="team_authority_missing")
@@ -11113,6 +11205,8 @@ class Session:
                 # fallback while an installed definition was skipped as corrupt.
                 self._unresolved_agent = stored.agent
                 self._unresolved_team = stored.team
+                if stored.team:
+                    self._remember_team_restore_refusal(stored.team, "profile_registry_unavailable")
                 if stored.agent and not stored.team:
                     self._standalone_agent_recovery = "pending"
                 self.attachment_restore_notice = str(error)
@@ -11206,6 +11300,8 @@ class Session:
                 team = restore_bound(directory, stored.team, self.team_registry)
                 self.attach_team(team, _verified_bound=True)
             except TeamIdentityRefused as refusal:
+                from local_operator.notifications.team_restore import refusal_cause
+
                 copy = _team_restore_copy(refusal)
                 notice = (
                     render_resolved(copy) if copy is not None else _generic_team_restore_notice()
@@ -11221,6 +11317,7 @@ class Session:
                     # grants nothing; a RECORD that does not match still raises
                     # below, exactly as before.
                     self._unresolved_team = stored.team
+                    self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
                     if self.team_registry is not None and self._pending_moved_team is None:
                         root = getattr(self.team_registry, "config_dir", None)
                         if root is not None:
@@ -11237,6 +11334,7 @@ class Session:
                     refusal.args = (notice,)
                     raise
                 self._unresolved_team = stored.team
+                self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
                 local_wait = refusal.pending_local_instructions
                 if local_wait is not None and self._pending_local_instructions is None:
                     self._pending_local_instructions = local_wait
@@ -11493,6 +11591,10 @@ class Session:
                 isinstance(error, TeamIdentityRefused) and isinstance(error.__cause__, transient)
             ):
                 self._bound_team_generation_seen = applied
+            if isinstance(error, TeamIdentityRefused):
+                from local_operator.notifications.team_restore import refusal_cause
+
+                self._remember_team_restore_refusal(pending.team, refusal_cause(error))
             # Existing owner admission still returns AttachmentUnavailable. No
             # name-only fallback, grandfathering or sync request from this path.
             logger.debug("bound attachment still unavailable at admission", exc_info=True)
@@ -25950,6 +26052,24 @@ class Session:
             presented.extend(held.answered)
         for message in (*initial, *presented):
             self._note_run_input(message)
+        # Use actual opening inputs, not _run_triggers: the latter also tracks
+        # mid-turn steering and already-answered rows that did not open a run.
+        opening = (*initial, *held.unanswered)
+        unattended_team_opening = (
+            opened_body is None
+            and any(
+                getattr(message, "custom_type", None)
+                in (
+                    WAKE_PROMPT_MESSAGE_TYPE,
+                    MONITOR_PROMPT_MESSAGE_TYPE,
+                    PEER_MESSAGE_MESSAGE_TYPE,
+                )
+                for message in opening
+            )
+            and not any(
+                isinstance(message, Message) and message.role == "user" for message in opening
+            )
+        )
         # Cleared at the head of EVERY turn, alongside the outcome, so a cause
         # noted for a previous turn cannot label this one: the end event that
         # consumes it is emitted from THIS turn's finally, and a stale cause
@@ -26002,6 +26122,7 @@ class Session:
                 drain_steering_on_open=drain_steering_on_open,
                 opened_body=opened_body,
                 pending_attention_started=pending_attention_started,
+                unattended_team_opening=unattended_team_opening,
             )
             await self._settle_quiet_request()
             logically_settled = self._held_end is not None
@@ -26873,6 +26994,7 @@ class Session:
         opened_body: Any = None,
         pending_attention_started: tuple[str, dict[str, Any]] | None = None,
         opener: str | None = None,
+        unattended_team_opening: bool = False,
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -27204,6 +27326,15 @@ class Session:
             # system-block assembly twice per turn.
             self._adopt_stored_attachment()
             self._reresolve_unresolved_attachment()
+            # Decide only after existing restore retries, and never wait for
+            # inbox/SQLite work on the dispatch path.
+            if (
+                unattended_team_opening
+                and self._unresolved_team
+                and self.active_team is None
+                and self._unresolved_team_notice is not None
+            ):
+                self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
@@ -46712,6 +46843,9 @@ class Session:
             # switch made moments before quitting is exactly the write that
             # must still land for the next `--resume` to honour it.
             await self._flush_selected_model()
+            # A one-shot wake can finish before its off-thread inbox write.
+            # Join it before cancelling background tasks on graceful shutdown.
+            await self._flush_team_restore_updates()
             # Fold any still-parked journal notice back into the live context
             # before the durability flush reads it. The transcript write
             # already happened at park time, so `--resume` is correct either

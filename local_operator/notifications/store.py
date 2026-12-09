@@ -54,6 +54,7 @@ from typing import Any, Literal, TypeVar
 
 # THE CONTENTION SET IS SHARED, NOT RESTATED: ``session/attention.py`` records
 # the drift two hand-written lists produced (review round 1, MINOR-1 there).
+from local_operator.notification_claims import TEAM_NOT_ATTACHED_KEY_PREFIX
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,7 @@ SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
     "remote-notice:",
     "remote-done:",
     "remote:",
+    TEAM_NOT_ATTACHED_KEY_PREFIX,
 )
 _HOUR_MS = 3600 * 1000
 
@@ -483,6 +485,9 @@ CLEANUP_KEY_PREFIXES: tuple[str, ...] = ("remote-done:", "remote-notice:")
 _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("read_surface", "ALTER TABLE items ADD COLUMN read_surface TEXT"),
     ("delivered_at", "ALTER TABLE items ADD COLUMN delivered_at INTEGER"),
+    # Ordinary or pre-upgrade rows (even with the reserved key) have no claim.
+    ("team_restore_code", "ALTER TABLE items ADD COLUMN team_restore_code TEXT"),
+    ("team_restore_team_id", "ALTER TABLE items ADD COLUMN team_restore_team_id TEXT"),
 )
 
 _SCHEMA = (
@@ -513,7 +518,9 @@ _SCHEMA = (
       dismissed_via TEXT,
       delivered_rev INTEGER NOT NULL DEFAULT 0,
       delivered_by  TEXT,
-      delivered_at  INTEGER
+      delivered_at  INTEGER,
+      team_restore_code TEXT,
+      team_restore_team_id TEXT
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS items_key ON items(session_id, key) WHERE key <> ''",
@@ -1318,6 +1325,114 @@ class NotificationStore:
 
         return self._write(body, "notify_once")
 
+    def record_team_restore_refusal(
+        self,
+        session_id: str,
+        *,
+        cause: str,
+        code: Literal["changed", "unverified"],
+        team_id: str,
+        title: str,
+        body_md: str,
+        session_title: str = "",
+        after_reattach: bool = False,
+    ) -> NotifyOutcome | None:
+        """Persist the current refusal and its system-owned inbox item together.
+
+        Reading, dismissal or retention must not re-arm the same episode.
+        Only a different observed cause or a successful reattach does. A
+        refused write records neither the receipt nor the item.
+        """
+        receipt = f"team-restore-refusal:{session_id}"
+
+        def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
+            prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
+            if not after_reattach and prior is not None and prior[0] == cause:
+                return None
+            key = TEAM_NOT_ATTACHED_KEY_PREFIX + new_item_id()
+            if conn.execute(
+                "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
+            ).fetchone():
+                # As with an item-id collision, retry on the next opening;
+                # never certify an old ordinary writer's colliding row.
+                raise NotifyRefused("key_collision", "team restore notice key collision")
+            result = self._prepare_notify(
+                session_id,
+                key=key,
+                title=title,
+                body_md=body_md,
+                session_title=session_title,
+            )(conn)
+            if team_id:
+                conn.execute(
+                    "UPDATE items SET team_restore_code=?, team_restore_team_id=? WHERE id=?",
+                    (code, team_id, result.item_id),
+                )
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (receipt, cause))
+            return result
+
+        return self._write(write, "team_restore_refusal")
+
+    def clear_team_restore_refusal(self, session_id: str) -> None:
+        """Re-arm only after a real attachment; don't create/open a writer for a miss."""
+        receipt = f"team-restore-refusal:{session_id}"
+        if self._read(
+            lambda conn: self._has_once_receipt(conn, receipt), False, "team_restore_refusal"
+        ):
+            self._write(
+                lambda conn: conn.execute("DELETE FROM meta WHERE k=?", (receipt,)),
+                "team_restore_reattached",
+            )
+
+    def mirror_team_restore_notice(
+        self,
+        session_id: str,
+        *,
+        key: str,
+        revision: int,
+        title: str,
+        body_md: str,
+        priority: str,
+        session_title: str,
+        at_ms: int,
+    ) -> NotifyOutcome | None:
+        """A scoped owner revision is admitted once, even after local retention.
+
+        The check and receipt are in the write transaction: two watchers can
+        race, and the localized text/name is not the owner's episode identity.
+        """
+        if len(key) > KEY_MAX:
+            return None  # Never let an owner key collide through truncation.
+        receipt = "team-restore-mirror:" + hashlib.sha256(key.encode()).hexdigest()
+
+        def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
+            prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
+            if prior is not None and int(prior[0]) >= revision:
+                return None
+            if (
+                prior is None
+                and conn.execute(
+                    "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
+                ).fetchone()
+            ):
+                return None  # Never adopt an older ordinary writer's colliding row.
+            result = self._prepare_notify(
+                session_id,
+                key=key,
+                title=title,
+                body_md=body_md,
+                priority=priority,
+                session_title=session_title,
+                anchor_id=f"rev:{revision}",
+                episode=f"rev:{revision}",
+                # A future remote date must not drive this store's pruning or quota.
+                now=min(at_ms, now_ms()),
+            )(conn)
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (receipt, revision))
+            return result
+
+        return self._write(write, "mirror_team_restore_notice")
+
     def notify(
         self,
         session_id: str,
@@ -1591,6 +1706,33 @@ class NotificationStore:
         return body
 
     # -- reads --------------------------------------------------------------
+
+    def remote_notice_candidates(
+        self, session_id: str, limit: int, *, include_team_restore: bool
+    ) -> list[dict[str, Any]]:
+        """One bounded unread scan, without typed rows taking legacy page slots."""
+        condition = "substr(key, 1, ?) != ?"
+        if include_team_restore:
+            condition += " OR (team_restore_code IS NOT NULL AND revision=1)"
+
+        def read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, key, revision, priority, title, updated_at, team_restore_team_id, "
+                    "team_restore_code FROM items WHERE session_id=? AND dismissed_at IS NULL "
+                    f"AND read_rev < revision AND ({condition}) "
+                    "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    (
+                        session_id,
+                        len(TEAM_NOT_ATTACHED_KEY_PREFIX),
+                        TEAM_NOT_ATTACHED_KEY_PREFIX,
+                        limit,
+                    ),
+                )
+            ]
+
+        return self._read(read, [], "remote_notice_candidates")
 
     def list_items(
         self,

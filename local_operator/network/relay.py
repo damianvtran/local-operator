@@ -10814,6 +10814,7 @@ class RelayServer:
                 str(link.device_id or ""),
                 operator_viewer=is_operator_link(self.root, link),
                 self_device_id=str(self.identity.device_id or ""),
+                team_restore_viewer=wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities,
             )
         return rows
 
@@ -18558,6 +18559,73 @@ class RelayServer:
             "record": row,
         }
 
+    def _filter_team_restore_claims(self, link: PeerLink, rows: Sequence[dict[str, Any]]) -> None:
+        """A read-only issuer can't turn catalogue data into an inbox write."""
+        from local_operator.notification_claims import (
+            TEAM_NOT_ATTACHED_KIND,
+            is_team_not_attached_key,
+        )
+
+        def team_restore(claim: Any) -> bool:
+            return isinstance(claim, dict) and (
+                claim.get("kind") == TEAM_NOT_ATTACHED_KIND
+                or (isinstance(key := claim.get("key"), str) and is_team_not_attached_key(key))
+            )
+
+        candidates = [
+            (row, notices)
+            for row in rows
+            if isinstance(notices := row.get("notices"), list) and any(map(team_restore, notices))
+        ]
+        if not candidates:
+            return
+        from local_operator.network.types import OP_CAPABILITY
+        from local_operator.notifications.remote_attention import (
+            team_restore_origin_matches,
+        )
+        from local_operator.session.placement import SessionPlacement
+
+        try:
+            may_issue = (
+                wire.REMOTE_ATTENTION_V1 in link.capabilities
+                and wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities
+                # The RECEIVER's current member grant, never the issuer's
+                # advertised role. Reuse the peer-create capability boundary.
+                and OP_CAPABILITY["net_session_create"] in link.role_capabilities()
+            )
+            # Snapshot local ownership once per reply, not per notice/row.
+            # Ordinary catalogue replies pay neither read.
+            local_ids = self.store_view.local_session_ids() if may_issue else set()
+            tombstones = self.store_view.session_tombstones() if may_issue else {}
+        except Exception:  # noqa: BLE001 — unreadable ownership evidence grants nothing
+            may_issue = False
+            local_ids, tombstones = set(), {}
+        for row, notices in candidates:
+            session_id = row.get("session_id")
+            try:
+                if (
+                    may_issue
+                    and isinstance(session_id, str)
+                    and re.fullmatch(r"[a-f0-9]{12}", session_id) is not None
+                    and session_id not in local_ids
+                    and session_id not in tombstones
+                    and team_restore_origin_matches(
+                        row.get("origin"),
+                        SessionPlacement.from_json(row.get("placement")),
+                        source_device=self.identity.device_id,
+                        owner_device=link.device_id,
+                    )
+                    and self.store_view.replica_owner(session_id) in ("", link.device_id)
+                ):
+                    continue
+            except Exception:  # noqa: BLE001 — an unreadable replica cannot prove ownership
+                pass
+            ordinary = [claim for claim in notices if not team_restore(claim)]
+            if ordinary:
+                row["notices"] = ordinary
+            else:
+                row.pop("notices", None)
+
     def _peer_catalog_rows_for(self, device_id: str, session_id: str) -> list[dict[str, Any]]:
         """``device_id``'s catalogue rows for ``session_id`` alone (0 or 1).
 
@@ -18629,6 +18697,7 @@ class RelayServer:
                 item["locality"] = "remote"
                 item["peer"] = block
                 rows.append(item)
+            self._filter_team_restore_claims(link, rows)
             return rows
         return []
 
@@ -18796,13 +18865,16 @@ class RelayServer:
                     search = detail.get("search")
                     if search in ("names", "content"):
                         block["search"] = search
+                reply_rows = []
                 for row in detail.get("sessions") or ():
                     if not isinstance(row, dict):
                         continue
                     item = dict(row)
                     item["locality"] = "remote"
                     item["peer"] = block
-                    sessions.append(item)
+                    reply_rows.append(item)
+                self._filter_team_restore_claims(link, reply_rows)
+                sessions.extend(reply_rows)
         return peers, sessions
 
     def _ctl_peer_session_rows(self, frame: dict[str, Any]) -> dict[str, Any]:
