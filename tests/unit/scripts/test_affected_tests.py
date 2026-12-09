@@ -48,6 +48,8 @@ def _no_real_heavy_run(
     monkeypatch.setenv("LOP_AFFECTED_LOP", str(missing))
     monkeypatch.delenv("LOCAL_OPERATOR_HEAVY_LEASE", raising=False)
     monkeypatch.delenv("LOCAL_OPERATOR_HEAVY_SCOPE", raising=False)
+    # A child script must read the /proc a test hands it, never one leaked in.
+    monkeypatch.delenv("LOP_AFFECTED_PROC_ROOT", raising=False)
 
 
 def _tree(root: Path, files: dict[str, str]) -> Path:
@@ -527,6 +529,8 @@ class _FakePopen:
     kwargs_seen: list[dict[str, object]] = []
     summary = "1 passed in 0.0s\n"
     rc = 0
+    #: The launched process's pid (heavy run's, when wrapped).
+    pid = 4242
 
     def __init__(self, argv: list[str], **kwargs: object) -> None:
         type(self).launched.append(list(argv))
@@ -1238,7 +1242,10 @@ def test_cli_a_killed_evidence_run_resumes_by_union(tmp_path: Path) -> None:
         "- completed: 4 of 4 collected (1 from earlier attempts + 3 this attempt)" in second.stdout
     )
     assert "**PASS** — 4 passed" in second.stdout
-    assert "INCOMPLETE" not in second.stdout and "WARNING" not in second.stdout
+    # The union WARNING only: the host's own budget may warn (inside a small
+    # scope, a budget under one worker's need does), and that is not this test.
+    union = "WARNING: this attempt collected"
+    assert "INCOMPLETE" not in second.stdout and union not in second.stdout
     # pytest itself ran only the remainder: the done id was deselected.
     assert "3 passed, 1 deselected" in second.stderr
 
@@ -1250,7 +1257,7 @@ def test_cli_a_killed_evidence_run_resumes_by_union(tmp_path: Path) -> None:
         third.stdout
     )
     assert "**PASS** — 4 passed" in third.stdout
-    assert "WARNING" not in third.stdout + third.stderr
+    assert union not in third.stdout + third.stderr
     assert "running the remainder" not in third.stderr and "nothing left to run" in third.stderr
     # The record lives in the git dir: the head it is keyed by stays clean.
     status = subprocess.run(
@@ -2167,7 +2174,9 @@ if ":" in marker:
     except (OSError, ValueError):
         fd_open = False
 with open(os.environ["FAKE_LOP_LOG"], "a") as log:
-    log.write(json.dumps({{"argv": argv, "lease_fd_open": fd_open}}) + "\\n")
+    record = {{"argv": argv, "lease_fd_open": fd_open}}
+    record["pythonpath"] = os.environ.get("PYTHONPATH")
+    log.write(json.dumps(record) + "\\n")
 if argv[:3] == ["services", "heavy", "run"] and "--help" in argv:
     sys.exit(int(os.environ.get("FAKE_LOP_HELP_RC", "0")))
 if argv[:4] == ["services", "heavy", "run", "--"]:
@@ -2201,6 +2210,11 @@ def _after(argv: list[str], flag: str) -> str:
     return argv[argv.index(flag) + 1]
 
 
+def _bounded_at(argv: list[str]) -> int:
+    """Where run_bounded.py sits in a launched argv."""
+    return next(i for i, token in enumerate(argv) if Path(token).name == "run_bounded.py")
+
+
 def test_heavy_run_goes_outside_run_bounded_and_carries_the_budget(
     tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2209,10 +2223,23 @@ def test_heavy_run_goes_outside_run_bounded_and_carries_the_budget(
     # An inherited budget kept as-is used to be left implicit (no --memory-mb):
     # under heavy run it is passed explicitly, so the scope's MemoryMax (read
     # from run_bounded's argv) is exactly the budget that sized -n.
+    # The caller points the primary .venv at a worktree (PYTHONPATH=<it>):
+    # `lop` must not import that tree, the payload must (m2).
+    monkeypatch.setenv("PYTHONPATH", str(tree))
+    monkeypatch.setenv("PYTHONUSERBASE", str(tree / "userbase"))
     launched, out, err = _main_run(tree, monkeypatch, capsys, inherited="3926")
     argv = launched[0]
     assert argv[:5] == [str(lop), "services", "heavy", "run", "--"]
-    assert Path(argv[6]).name == "run_bounded.py" and argv[7] == "--contract=command-status"
+    at = _bounded_at(argv)
+    assert Path(argv[5]).name == "env" and at == 9, argv
+    plugin_dir = str(affected_tests.PLUGIN_DIR)
+    assert argv[6:8] == [
+        f"PYTHONPATH={plugin_dir}{os.pathsep}{tree}",
+        f"PYTHONUSERBASE={tree / 'userbase'}",
+    ]
+    assert argv[at + 1] == "--contract=command-status"
+    lop_env = _FakePopen.envs[0]
+    assert "PYTHONPATH" not in lop_env and "PYTHONUSERBASE" not in lop_env
     assert _after(argv, "--memory-mb") == "3926"
     assert _width(argv) == "2"  # (3926 - 500) // 1500
     # run_bounded's own `--` still separates pytest from the guard.
@@ -2455,14 +2482,16 @@ def test_make_takes_heavy_0_from_the_command_line_only() -> None:
     assert "--no-heavy-run" not in recipe
 
 
-def _committed_alpha_tree(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+def _committed_alpha_tree(
+    tmp_path: Path, test_body: str = "def test_x():\n    pass\n"
+) -> tuple[Path, dict[str, str]]:
     root = _tree(
         tmp_path / "repo",
         {
             ".gitignore": ".venv/\n.pytest_cache/\n__pycache__/\n",
             "local_operator/__init__.py": "",
             "local_operator/alpha.py": "X = 1\n",
-            "tests/unit/test_alpha.py": "def test_x():\n    pass\n",
+            "tests/unit/test_alpha.py": test_body,
         },
     )
     env = _env(tmp_path)
@@ -2481,6 +2510,13 @@ def test_cli_runs_under_a_fake_lop_on_path_with_the_inherited_fd(tmp_path: Path)
     log = tmp_path / "lop.log"
     env.pop(affected_tests.HEAVY_LOP_ENV, None)
     env.update(PATH=f"{lop.parent}{os.pathsep}{env['PATH']}", FAKE_LOP_LOG=str(log))
+    # Hermetic inside a `lop-heavy-*` scope (where the suite now runs by
+    # default): the script reads a /proc whose cgroup is no heavy scope, so
+    # it does not take "already inside" and skip the very `lop` under test.
+    # The fd table stays the real one: the lease fd check reads it.
+    env[affected_tests.PROC_ROOT_ENV] = str(_proc_with_real_fds(tmp_path / "p", "/app.slice/x"))
+    # The worktree convention (PYTHONPATH=<tree>): kept from `lop`, handed on.
+    env["PYTHONPATH"] = str(root)
     lock = os.open(tmp_path / "slot-0.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         env[affected_tests.HEAVY_LEASE_ENV] = f"0:{lock}"
@@ -2501,8 +2537,14 @@ def test_cli_runs_under_a_fake_lop_on_path_with_the_inherited_fd(tmp_path: Path)
     assert [c["argv"] for c in calls[:1]] == [["services", "heavy", "run", "--help"]]
     run = calls[1]["argv"]
     assert run[:4] == ["services", "heavy", "run", "--"]
-    assert Path(run[5]).name == "run_bounded.py" and _after(run, "--memory-mb") == "1024"
+    assert Path(run[4]).name == "env"
+    assert f"PYTHONPATH={affected_tests.PLUGIN_DIR}{os.pathsep}{root}" in run[: _bounded_at(run)]
+    assert _after(run, "--memory-mb") == "1024"
     assert calls[1]["lease_fd_open"] is True
+    # Neither the probe nor the run's `lop` saw the worktree's PYTHONPATH.
+    assert [c["pythonpath"] for c in calls] == [None, None]
+    # ...yet the payload's pytest loaded the progress plugin through it.
+    assert "- completed: 1 of 1 collected" in result.stdout
     assert "sharing heavy-job slot 0 the caller already holds" in result.stdout
     if affected_tests.own_cgroup():
         assert f"- pytest cgroup: `{affected_tests.own_cgroup()}` memory.max " in result.stdout
@@ -2524,11 +2566,14 @@ def test_real_heavy_run_with_an_isolated_lease_dir(tmp_path: Path) -> None:
     lop = _real_heavy_lop()
     if lop is None:
         pytest.skip("no installed `lop` with `services heavy run` outside this checkout")
-    if affected_tests.heavy_scope_of(affected_tests.own_cgroup()):
-        pytest.skip("already inside a lop-heavy scope: the script does not wrap there")
     root, env = _committed_alpha_tree(tmp_path)
     config = tmp_path / "lop-config"
     env.update({affected_tests.HEAVY_LOP_ENV: lop, "LOCAL_OPERATOR_CONFIG_DIR": str(config)})
+    # Inside a `lop-heavy-*` scope (the suite's default now) the script must
+    # still wrap, so it reads a /proc that is not in one; heavy run itself
+    # then sees the real outer scope and declines to nest a second (the
+    # "not under a heavy run scope" branch below), which is its contract.
+    env[affected_tests.PROC_ROOT_ENV] = str(_proc_with_real_fds(tmp_path / "p", "/app.slice/x"))
     env.pop(affected_tests.HEAVY_LEASE_ENV, None)
     env.pop(affected_tests.RESOLVED_MEMORY_MB_ENV, None)
     result = _script(root, env, "--evidence", "--memory-mb", "1024", "tests/unit/test_alpha.py")
@@ -2541,5 +2586,298 @@ def test_real_heavy_run_with_an_isolated_lease_dir(tmp_path: Path) -> None:
     if release[0].get("contained") == "scope":
         assert release[0]["memory_max_mb"] == 1024
         assert ".scope` memory.max 1073741824 (1024 MiB), inside a heavy run scope" in result.stdout
+    elif affected_tests.heavy_scope_of(affected_tests.own_cgroup()):
+        # Nested: pytest ran in the OUTER scope, and the evidence names it.
+        outer = affected_tests.own_cgroup()
+        assert f"- pytest cgroup: `{outer}` memory.max " in result.stdout
+        assert "inside a heavy run scope" in result.stdout
     else:
         assert "not under a heavy run scope" in result.stdout
+
+
+# --- #5024 Wave 1 remediation ----------------------------------------------
+#
+# Each test below fails on 56b6e2e2c (the head Wave 1 reviewed), except the
+# last, which pins the plugin behaviour the F2 diagnosis rests on.
+
+
+def test_find_lop_skips_relative_path_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1: a relative PATH entry names another directory at launch (cwd=root)
+    than at the check (our cwd), so it is never a candidate."""
+    root = tmp_path / "wt"
+    root.mkdir()
+    _fake_lop(tmp_path / "bin")
+    installed = _fake_lop(tmp_path / "installed")
+    monkeypatch.chdir(tmp_path)
+    for relative in ("bin", ""):  # "" is POSIX for "."
+        env = {"PATH": os.pathsep.join([relative, str(installed.parent)])}
+        assert affected_tests.find_lop(env, root) == (str(installed), "")
+    lop, why = affected_tests.find_lop({"PATH": "bin"}, root)
+    assert lop is None and why == "no `lop` CLI on PATH"
+
+
+def test_lop_never_inherits_interpreter_injection_but_the_payload_does() -> None:
+    """m2, as a unit: what `lop` runs with, and what the payload gets back."""
+    env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": "/wt", "PYTHONHOME": "/h", "KEEP": "1"}
+    assert affected_tests.lop_env(env) == {"PATH": "/usr/bin:/bin", "KEEP": "1"}
+    wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop", "services", "heavy", "run", "--"))
+    prefix, launch_env = affected_tests.launch_argv(wrapped, env)
+    assert prefix[:5] == list(wrapped.prefix) and Path(prefix[5]).name == "env"
+    assert prefix[6:] == ["PYTHONPATH=/wt", "PYTHONHOME=/h"]
+    assert launch_env == affected_tests.lop_env(env)
+    # Nothing to hand back: no `env` hop at all.
+    assert affected_tests.launch_argv(wrapped, {"PATH": "/bin"})[0] == list(wrapped.prefix)
+    # Not wrapped: the payload is the direct child and keeps everything.
+    plain = affected_tests.HeavyPlan(line="x")
+    assert affected_tests.launch_argv(plain, env) == ([], env)
+
+
+def test_the_heavy_cli_probe_runs_without_the_callers_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(affected_tests, "PROC_ROOT", tmp_path / "noproc")
+    monkeypatch.setenv(affected_tests.HEAVY_LOP_ENV, str(_fake_lop(tmp_path / "bin")))
+    seen: list[dict[str, str]] = []
+
+    def probe(lop: str, env: Any) -> str:
+        seen.append(dict(env))
+        return ""
+
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    plan = affected_tests.plan_heavy_run(env, tmp_path, opt_out=False, probe=probe)
+    assert plan.wrapped and seen and "PYTHONPATH" not in seen[0]
+
+
+def test_wrapped_without_any_cgroup_report_says_no_scope_evidence() -> None:
+    """m3: Darwin / no cgroup v2 under heavy run: no line may imply a ceiling."""
+    wrapped = affected_tests.HeavyPlan(line="x", prefix=("lop",))
+    line = affected_tests.containment_line(wrapped, [], {}, 0)
+    assert line.endswith("; no scope evidence; sampled guard only"), line
+    plain = affected_tests.containment_line(affected_tests.HeavyPlan(line="x"), [], {}, 0)
+    assert "no scope evidence" not in plain
+
+
+#: heavy run's release row for a scope the kernel OOM-killed, as node-2's
+#: trail recorded it in #5024's probe (pid swapped for the fake Popen's).
+_OOM_ROW = {
+    "event": "release",
+    "slot": 0,
+    "held_s": 167.193,
+    "exit": 143,
+    "pid": _FakePopen.pid,
+    "label": "python",
+    "memory_max_mb": 600,
+    "memory_source": "run_bounded+inherited",
+    "unit": "lop-heavy-0-4242-1796843333511.scope",
+    "result": "oom-kill",
+    "contained": "scope",
+    "oom_kills": 1,
+}
+_OOM_LINE = (
+    "the heavy-run scope lop-heavy-0-4242-1796843333511.scope was killed at its memory "
+    "limit of 600 MiB (kernel oom-kill); raise MEMORY_MB or narrow the selection"
+)
+
+
+def _trail(config: Path, *rows: dict[str, Any]) -> None:
+    path = config / "run" / "heavy-jobs" / "heavy-lease.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"torn half of an older row"\n')
+        fh.writelines(json.dumps(row) + "\n" for row in rows)
+
+
+@pytest.mark.parametrize("case", ["oom", "other-pid", "before-launch", "no-row", "clean-exit"])
+def test_a_scope_oom_kill_is_named_from_heavy_runs_release_row(
+    case: str,
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """F3: an OOM-killed scope leaves no pytest output; heavy run's release
+    row for OUR launch (pid, after the launch) says what happened."""
+    config = tree / "cfg"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    _wrap_with(monkeypatch, _fake_lop(tree / "bin"))
+    later = time.time() + 5  # heavy run writes it after the launch
+    row = {**_OOM_ROW, "ts": later}
+    if case == "other-pid":
+        row["pid"] = 999_999  # another holder's OOM, same trail
+    elif case == "before-launch":
+        row["ts"] = time.time() - 3600  # our pid, reused: an old run's row
+    elif case == "clean-exit":
+        row.update(result="success", oom_kills=0, exit=0)
+    if case != "no-row":
+        _trail(config, {"event": "take", "pid": _FakePopen.pid, "ts": later}, row)
+    rc = 0 if case == "clean-exit" else 143
+    monkeypatch.setattr(_FakePopen, "rc", rc)
+    monkeypatch.setattr(_FakePopen, "summary", "" if rc else "1 passed in 0.0s\n")
+    _, out, err = _main_run(tree, monkeypatch, capsys, rc=rc)
+    if case == "oom":
+        assert _OOM_LINE in err and f"- {_OOM_LINE}" in out
+        assert "**FAIL (rc=143)** — no pytest summary parsed" in out
+    elif case == "clean-exit":
+        assert "oom-kill" not in out + err and "outcome unknown" not in out + err
+    else:
+        assert "oom-kill" not in out + err
+        unknown = (
+            f"- heavy-run scope outcome unknown: no release row for heavy run pid "
+            f"{_FakePopen.pid} in {config}/run/heavy-jobs/heavy-lease.jsonl"
+        )
+        assert unknown in out, out
+
+
+def test_an_unwrapped_kill_never_reads_the_lease_trail(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tree / "cfg"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    _trail(config, {**_OOM_ROW, "ts": time.time() + 5})
+    monkeypatch.setattr(_FakePopen, "rc", 143)
+    monkeypatch.setattr(_FakePopen, "summary", "")
+    _, out, err = _main_run(tree, monkeypatch, capsys, rc=143)
+    assert "heavy-run scope" not in out + err
+
+
+@pytest.mark.parametrize(
+    ("budget", "warned"), [("600", True), ("1999", True), ("2000", False), ("0", False)]
+)
+def test_a_budget_below_one_workers_need_is_warned_not_refused(
+    budget: str,
+    warned: bool,
+    tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """F4: #5024's probe inherited 600 MiB, ran `-n 0` and was OOM-killed
+    with no word that the budget, not the code, was short."""
+    launched, out, err = _main_run(tree, monkeypatch, capsys, "--memory-mb", budget)
+    assert len(launched) == 1  # never refused
+    need = affected_tests.PER_WORKER_MB + affected_tests.CONTROLLER_MB
+    warning = (
+        f"WARNING: memory budget {budget} MiB is below one worker's measured need of "
+        f"{need} MiB ({affected_tests.PER_WORKER_MB} MiB a worker + "
+        f"{affected_tests.CONTROLLER_MB} MiB controller)"
+    )
+    assert (warning in err) is warned and (f"- {warning}" in out) is warned
+
+
+def test_a_record_without_collection_never_reads_of_0() -> None:
+    """F2 wording: done lines with no `collected` on record (the run ended
+    first, or lost it): the total is unknown, never "of 0 collected"."""
+    record = affected_tests.Record(attempts=1, done={f"t{i}": "passed" for i in range(721)})
+    lines = affected_tests.record_lines(record, None)
+    assert lines[0] == (
+        "- completed: 721 done; collected total unknown (run ended before collection "
+        "was recorded)"
+    )
+    assert not any("of 0 collected" in line for line in lines)
+    assert "- **INCOMPLETE**: the record has no collection (the run ended first)" in lines
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX")
+def test_a_record_another_run_holds_is_refused_before_it_is_touched(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F2's cause: a second run of one head and selection truncated the
+    record the first was still appending to (its `collected` line went)."""
+    path = _seed_record(tree, "c" * 40, KILLED)
+    before = path.read_text()
+    fd, why = affected_tests.claim_record(path)
+    assert fd is not None and fd >= 0 and why == ""
+    try:
+        launched, _, err = _main_run(tree, monkeypatch, capsys, rc=2)
+        assert launched == [] and path.read_text() == before
+        assert f"another run of this head and selection (pid {os.getpid()})" in err
+        # A dry run plans only: never refused, never claims.
+        _main_run(tree, monkeypatch, capsys, "--dry-run")
+    finally:
+        os.close(fd)
+    # Released (as a killed holder's would be, by the kernel): runs again.
+    launched, _, _ = _main_run(tree, monkeypatch, capsys)
+    assert len(launched) == 1
+    # ...and main() released its own claim on return.
+    again, _ = affected_tests.claim_record(path)
+    assert again is not None and again >= 0
+    os.close(again)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX")
+def test_two_concurrent_cli_runs_never_mix_their_records(tmp_path: Path) -> None:
+    """F2 on the real path: run A holds its record while its test runs; run
+    B of the same head and selection is refused, and A's totals stay A's."""
+    gate = tmp_path / "gate"
+    body = (
+        "import os, time\n\n\ndef test_x():\n"
+        "    deadline = time.time() + 120\n"
+        f"    while not os.path.exists({str(gate)!r}) and time.time() < deadline:\n"
+        "        time.sleep(0.05)\n"
+    )
+    root, env = _committed_alpha_tree(tmp_path, body)
+    cmd = [sys.executable, str(SCRIPT), "--root", str(root), "--no-guards", "--evidence"]
+    cmd += ["--no-heavy-run", "tests/unit/test_alpha.py"]
+
+    def spawn() -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+
+    first = spawn()
+    second: subprocess.Popen[str] | None = None
+    try:
+        records = root / ".git" / "lop-affected" / "main"
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and first.poll() is None:
+            if any('"collected"' in p.read_text() for p in records.glob("*.jsonl")):
+                break
+            time.sleep(0.05)
+        assert first.poll() is None, first.communicate()
+        second = spawn()
+        try:
+            # Refused at once. The pre-fix script instead truncated A's
+            # record and waited on the gate too.
+            second.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        gate.touch()
+    assert second is not None
+    out_b, err_b = second.communicate(timeout=120)
+    out_a, err_a = first.communicate(timeout=120)
+    assert second.returncode == 2, out_b + err_b
+    assert "another run of this head and selection" in err_b
+    assert first.returncode == 0, out_a + err_a
+    assert "- completed: 1 of 1 collected" in out_a
+
+
+@pytest.mark.parametrize("workers", ["0", "1"])
+def test_the_plugin_records_the_collected_total_before_any_result(
+    tmp_path: Path, workers: str
+) -> None:
+    """Both modes write `collected` at collection finish, ahead of every
+    `done`: in-process (`-n 0`) and xdist (`-n 1`). So a record with done
+    lines and no `collected` was truncated by another run, not unrecorded."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\n")
+    (root / "test_c.py").write_text("def test_a():\n    pass\n\n\ndef test_b():\n    pass\n")
+    record = tmp_path / "rec.jsonl"
+    affected_tests.start_attempt(record, "h", "s", 1, resume=False)
+    child = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "LOP_AFFECTED"))}
+    affected_tests.record_env(child, record, None)
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", workers],
+        cwd=root,
+        env=child,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    kinds = [json.loads(line)["kind"] for line in record.read_text().splitlines()]
+    assert kinds[:2] == ["attempt", "collected"], kinds
+    assert kinds.count("collected") == 1 and kinds.count("done") == 2
+    parsed = affected_tests.read_record(record, "h", "s")
+    assert parsed is not None and parsed.last == (2, 2)
