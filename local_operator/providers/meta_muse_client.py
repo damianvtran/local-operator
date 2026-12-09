@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
+import uuid
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -62,6 +63,32 @@ def tool_aliases(request: ChatRequest) -> dict[str, str]:
         occupied.add(alias)
         mapping[name] = alias
     return mapping
+
+
+def muse_prompt_cache_key(lineage: str | None) -> str | None:
+    """Meta's ``prompt_cache_key`` for one cache lineage, or ``None`` without one.
+
+    WHY the key is sent at all: Meta's prompt cache is keyed. Measured live on
+    api.meta.ai/v1 (2026-12-09, muse-ember-1.1, identical 4.2K-token prefix):
+    with no key ``cached_tokens`` was 0 on 5/5 repeats; with a stable key it was
+    4084/4198 from the second request on, and 94-99% of each turn of a growing
+    multi-turn ``input`` was cached. The key also selects the backend -- the
+    same prefix under a different key is cold -- so it must be ONE value per
+    lineage (session, or a fork's parent), never per request. Meta's own Muse
+    Code client sends ``prompt_cache_key`` the same way (one per session), so
+    this is the subscription route's own contract, not a PAYG-only field.
+
+    WHY a digest rather than the lineage itself: the lineage is the transcript
+    directory name (``configure``'s ``_cache_lineage_id``), a local session
+    label we never send to a third party verbatim -- the same rule
+    ``_codex_affinity_headers`` follows. A UUIDv5 under a fixed namespace is
+    opaque, fits Meta's ``[A-Za-z0-9._:-]{1,64}`` key grammar, and is stable
+    across retries, resumes, model switches and fresh client instances, which
+    is exactly the stability the backend affinity needs.
+    """
+    if not lineage or not lineage.strip():
+        return None
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"local-operator:meta-muse-cache:{lineage}"))
 
 
 def _rename_items(value: Any, mapping: dict[str, str]) -> None:
@@ -241,8 +268,19 @@ class MetaMuseClient(OpenAICompatClient):
             )
         body = super()._build_responses_body(request, endpoint=endpoint, scope=scope)
         body.pop("tool_choice", None)
+        # Retention stays stripped: Muse Code never sends it, so its effect on
+        # the subscription route is unverified (PAYG accepts "24h"; that is not
+        # evidence about this endpoint's subscription contract).
         body.pop("prompt_cache_retention", None)
+        # Set (or replace) the key OUTSIDE the base builder's
+        # ``supports_prompt_cache`` gate: Meta caches every Muse model once a key
+        # is present, and a discovered row with no cache-read price must not
+        # silently fall back to the measured 0% hit rate. See
+        # ``muse_prompt_cache_key`` for the evidence and the digest.
         body.pop("prompt_cache_key", None)
+        cache_key = muse_prompt_cache_key(request.prompt_cache_key)
+        if cache_key is not None:
+            body["prompt_cache_key"] = cache_key
         body["store"] = False
         body["include"] = ["reasoning.encrypted_content"]
         if request.tool_choice == "none":

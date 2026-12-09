@@ -117,6 +117,17 @@ remains the explicit browser-opening gesture.
   tools or unsupported `tool_choice` are sent. A no-tools call removes tools;
   required-tool mode is explicitly refused. Wire-safe names are mapped back
   to original harness tool names without collisions.
+- Each request carries `prompt_cache_key`: an opaque UUIDv5 of the session's
+  cache lineage (never the local session label), one value per session and
+  shared by its forks and asides, as Muse Code itself sends one key per
+  session. Meta's prompt cache is keyed: measured on 2026-12-09 against the
+  public API with `muse-ember-1.1`, an identical 4.2K-token prefix read 0
+  cached tokens on 5/5 repeats without a key and ~97% with a stable one, and the
+  same prefix under a different key was cold. `prompt_cache_retention` is
+  still not sent, because Muse Code does not send it and its effect on the
+  subscription route is unverified. Reported `cached_tokens`
+  (`input_tokens_details.cached_tokens`) become the call's cache-read tokens
+  and are priced at the cached-input rate in the API-equivalent cost.
 
 ## Sources
 

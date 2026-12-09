@@ -4278,6 +4278,19 @@ class OpenAICompatClient:
         conv_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"local-operator:grok-cache:{key}"))
         return {"x-grok-conv-id": conv_id}
 
+    @staticmethod
+    def _is_radient_route(request: ChatRequest, url: str) -> bool:
+        """Whether this request is served by Radient's own agent-server.
+
+        The same gate as ``_radient_correlation_headers``: the provider id
+        (covering a base-url override such as a local stub) or the actual host
+        (a custom OpenAI-compatible provider pointed at the hub).
+        """
+        return (
+            request.model.provider in {"radient", "radient-key"}
+            or httpx.URL(url).host == "api.radienthq.com"
+        )
+
     def _radient_correlation_headers(self, request: ChatRequest, url: str) -> dict[str, str]:
         """The Radient client-correlation headers for one chat call (PR-3).
 
@@ -4319,10 +4332,7 @@ class OpenAICompatClient:
         this module's top would drag it onto the hot import path of every
         provider build for a header only Radient calls need.
         """
-        if (
-            request.model.provider not in {"radient", "radient-key"}
-            and httpx.URL(url).host != "api.radienthq.com"
-        ):
+        if not self._is_radient_route(request, url):
             return {}
         from local_operator.clients.radient import (
             _correlation_headers,
@@ -4618,7 +4628,25 @@ class OpenAICompatClient:
             body["service_tier"] = fast.value
         if request.stop_sequences:
             body["stop"] = list(request.stop_sequences)
-        if request.model.supports_prompt_cache and request.prompt_cache_key and not direct_deepseek:
+        if (
+            (
+                request.model.supports_prompt_cache
+                or self._is_radient_route(request, wire_endpoint or endpoint)
+            )
+            and request.prompt_cache_key
+            and not direct_deepseek
+        ):
+            # Radient is exempt from the listing-price gate. ``supports_prompt_cache``
+            # is derived from a listed cache-READ price, and Radient lists none for
+            # several ids that DO cache: ``meta/muse-ember-1.1:free`` quotes 0.0,
+            # ``radient-key``'s ``auto`` and any unlisted id resolve to a template
+            # row with the flag False. Agent-server serves Muse models straight
+            # from Meta and forwards this key, and Meta's cache is KEYED (measured
+            # 2026-12-09: 0 cached tokens without a key vs ~97% with one), so
+            # dropping it there silently costs ~35x on input. It is Radient's own
+            # server, which also uses the key for affinity, so the field is never
+            # unknown to the receiver.
+            #
             # OpenRouter provider sticky routing expires after 10 minutes of
             # inactivity (https://openrouter.ai/docs/guides/best-practices/prompt-caching).
             # After expiry the next request can land on a different upstream
@@ -5142,6 +5170,11 @@ class OpenAICompatClient:
                 # forcing 24h can override ZDR's in-memory default or be unsupported
                 # on older/unknown models. Leave custom gateways' contract untouched.
                 body["prompt_cache_retention"] = "24h"
+        elif request.prompt_cache_key and self._is_radient_route(request, actual_endpoint):
+            # The key alone, exempt from the listing-price gate for the reason in
+            # ``_build_body``'s matching branch. Retention is NOT extended here:
+            # it stays tied to a listed cache price, as before.
+            body["prompt_cache_key"] = request.prompt_cache_key
         if openrouter_responses:
             # Mirror Chat Completions' OpenRouter ``provider`` routing block:
             # deepcopy caller preferences so neither side mutates the other,

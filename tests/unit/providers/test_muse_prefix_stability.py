@@ -383,7 +383,10 @@ async def test_none_safety_dialect_omits_tools_on_actual_wire():
         assert "tools" not in none and "tool_choice" not in none
         assert none["store"] is False
         assert none["include"] == ["reasoning.encrypted_content"]
-        assert "prompt_cache_key" not in none and "prompt_cache_retention" not in none
+        # The aside keeps the lineage's key (one backend per session, as Muse
+        # Code does); retention stays unsent on the subscription route.
+        assert none["prompt_cache_key"] == normal["prompt_cache_key"]
+        assert "prompt_cache_retention" not in none and "prompt_cache_retention" not in normal
         equal(encoded(normal["instructions"]), encoded(none["instructions"]))
         equal(encoded(normal["input"]), encoded(none["input"]))
         # Safety intentionally wins over tools-prefix reuse on a side channel.
