@@ -194,6 +194,12 @@ HOLD_CODES = (
     # Round 3 (S-13): every screener failed on THIS message while the account
     # screened others; terminal and Discard-only (``hold_release``).
     "screening_failed",
+    # Human message edit (client design §5): a revision of a message that was
+    # held for review or rejected waits for the owner (``edit_review``, a review
+    # code, never answer-cached); a subject an edit replaced reads
+    # ``hold_superseded`` and is never delivered or re-screened.
+    "edit_review",
+    "hold_superseded",
     # A8 privacy pass (``privacy_pass.PRIVACY_HOLD_CODES``; default OFF). Local
     # holds only: never a transport reject, never answer-cached, never a B4b
     # release. ``privacy_proof_missing`` is the native fence refusing an allow
@@ -2143,6 +2149,11 @@ class _Prepared:
     #: screening is reachable again, so this pass screens it once first; its
     #: outcome is settled by :func:`_settle_rescreen`, not by the review exit.
     rescreen_release: Envelope | None = None
+    #: Human message edit (client design §5.4): this item is a REVISION of a message
+    #: that was held for review or rejected here, so a ``deliver`` answer becomes
+    #: the ``edit_review`` hold. Read from the connector's ``edit_review`` item key
+    #: (single screens only: the batch pass never carries an edit).
+    edit_review: bool = False
 
 
 #: Set (per synchronous prepare) by :func:`_consume_owner_release` when a Deliver
@@ -2547,7 +2558,15 @@ def _screen_prepare_steps(
     # :func:`_conclude_parsed`. A body the check fires on is therefore never
     # served from a receipt: it falls through to a fresh screen, where the
     # forced ``model_hold`` applies.
-    if snapshot.default_model is not None and not _envelope_opaque_payload(envelope):
+    # A forced edit review never consumes the CONTENT-keyed receipt cache: a
+    # cached allow for these bytes (the same text sent fresh elsewhere) is not
+    # the person's word on an edit of a held or refused message, and adopting it
+    # would deliver the revision with no review at all.
+    if (
+        snapshot.default_model is not None
+        and not _envelope_opaque_payload(envelope)
+        and item.get("edit_review") is not True
+    ):
         # ONE atomic native consumption (A2/A3): owner generation, current
         # published policy, receipt epoch and creator generation all verified
         # inside a single transaction; the live object is re-read LAST.
@@ -2780,6 +2799,7 @@ def _screen_prepare_steps(
         fingerprint,
         _screening_provider(config_dir, snapshot),
         _conversation_of(item),
+        edit_review=item.get("edit_review") is True,
     )
 
 
@@ -2806,6 +2826,8 @@ def _prepared_for_spend(
     fingerprint: str,
     _canonical_provider: str,
     conversation_id: str,
+    *,
+    edit_review: bool = False,
 ) -> _Prepared:
     message_id = envelope.message_id
     # 8b. IMMUTABLE INPUT PROOF (R8/Q3): every canonical field of this
@@ -2857,6 +2879,7 @@ def _prepared_for_spend(
         # (round 1 S-3/M2: they keyed on two different rules for one message).
         sender_account_id=envelope.sender_account,
         conversation_id=conversation_id,
+        edit_review=edit_review,
     )
 
 
@@ -4610,6 +4633,31 @@ def _conclude_parsed(
                 screener_reason=reason,
                 rendered_template_sha256=answer_rendered_sha,
             ).set_private_reason(reason)
+    if disposition == "deliver" and prepared.edit_review:
+        # HUMAN MESSAGE EDIT (client design §5.4): the revision of a message that
+        # was held for review or refused here. The screener's allow is recorded
+        # on the decision row (``screener_verdict``) for the owner, but the
+        # message waits for the person's word: reject -> edit -> allow is the
+        # probe loop a review exists to stop. NOT written to the answer cache: it
+        # is a fact about this message's history, not its bytes, so the same text
+        # sent fresh is screened on its own. No receipt is committed, so the
+        # owner's Deliver (``_consume_owner_release``) writes the only allow.
+        from local_operator.team_bridge.hold_release import EDIT_REVIEW_HOLD
+
+        _commit_hold(store, owner, message_id, attempt_id, fingerprint, epoch, EDIT_REVIEW_HOLD)
+        _record_review_decision(
+            store,
+            owner,
+            prepared,
+            EDIT_REVIEW_HOLD,
+            actual_model=actual_model,
+            served_provider=served_provider,
+            served_hop=served_hop,
+            screener_preferred=screener_preferred,
+            screener_verdict="deliver",
+            screener_reason=reason,
+        )
+        return ScreenResult("hold", hold_code=EDIT_REVIEW_HOLD).set_private_reason(reason)
     # 12b. Final admission fence (R6/Q15): the receipt may only be admitted
     #      while THIS call still owns the account turn — a successor that
     #      took over mid-callback must never inherit our outcome.
@@ -4744,6 +4792,24 @@ def _consume_owner_release(
     from local_operator.team_bridge import hold_release as hr
 
     release = store.owner_release(owner, envelope.message_id)
+    if store.edit_supersession(owner, envelope.message_id) is not None:
+        # HUMAN MESSAGE EDIT (client design §5.8): an edit replaced this subject's
+        # pending review. A signed word on the OLD bytes — even one queued before
+        # the edit and consumed after it — must not deliver them: the person is
+        # now reviewing the new version. Checked first, setting-independent, and
+        # without writing a hold row back (the supersession is the terminal
+        # record; the connector retires the ref on this code).
+        if release is not None:
+            import time as _time
+
+            hr.log_release(hr.HOLD_SUPERSEDED)
+            store.set_owner_release_outcome(
+                owner,
+                envelope.message_id,
+                f"refused:{hr.HOLD_SUPERSEDED}",
+                now=_time.time(),
+            )
+        return ScreenResult("hold", hold_code=hr.HOLD_SUPERSEDED)
     if release is None:
         return None
     deliver = release.get("word") == "deliver"

@@ -7,5 +7,6 @@
   "cli.team_bridge_hold.delivered.title": "Messages des agents : vous avez transmis un message retenu",
   "cli.team_bridge_hold.delivered.body": "Vous avez permis à votre agent de lire le message retenu.",
   "cli.team_bridge_hold.discarded.title": "Messages des agents : vous avez écarté un message retenu",
-  "cli.team_bridge_hold.discarded.body": "Vous avez écarté le message retenu. L’expéditeur a été informé qu’il n’a pas été transmis."
+  "cli.team_bridge_hold.discarded.body": "Vous avez écarté le message retenu. L’expéditeur a été informé qu’il n’a pas été transmis.",
+  "cli.team_bridge_hold.superseded.body": "Ce message a été modifié. Examinez plutôt la nouvelle version."
 }

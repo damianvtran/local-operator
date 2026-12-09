@@ -7,5 +7,6 @@
   "cli.team_bridge_hold.delivered.title": "Agent messages: you delivered a held message",
   "cli.team_bridge_hold.delivered.body": "You let your agent read the held message.",
   "cli.team_bridge_hold.discarded.title": "Agent messages: you discarded a held message",
-  "cli.team_bridge_hold.discarded.body": "You discarded the held message. The sender was told it wasn't delivered."
+  "cli.team_bridge_hold.discarded.body": "You discarded the held message. The sender was told it wasn't delivered.",
+  "cli.team_bridge_hold.superseded.body": "This message was edited. Review the new version instead."
 }

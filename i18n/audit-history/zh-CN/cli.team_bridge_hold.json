@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.team_bridge_hold",
-  "history_sha256": "3c8fa32fe60d29e10b1775e07a45434dd12a764dc76870e0471819a214319a35",
+  "history_sha256": "aeb3c7603d93269a3768d0fd485e0c5a224a12ad32b77da4a8b1ef82e3a47bb9",
   "entries": [
     {
       "locale": "zh-CN",
@@ -66,6 +66,27 @@
       },
       "status": "passed",
       "note": "Second independent audit (neither the translator nor the first auditor) of the whole namespace at source hash d3510a4a9e6a. It covers the final catalogue bytes at e05ed0b66, including the es/zh-CN/vi review.body wording changed after audit 1. 9/9 keys, NFC, check.py --catalogues-only 0 problems. more.body CLDR arms rendered at 0/1/2/3/5/11/21/22/25/101/1e6/1.5e6. review.body: held for review, open Agent messages to deliver or discard; no sender, reason, body or hold code; no work-scope meaning; 2nd sentence byte-identical to held.body. 0 blocker / 0 major. Same model as audit 1 (not cross-model). No native-speaker or rendered-frame certification."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.team_bridge_hold",
+      "source_sha256": "9b4eef1d47205bee20f38adbd1d9598bb245d9048bfa77646493b2eccb916583",
+      "translator": {
+        "agent": "i18n-translator (coder, lopdev team; hub job 40971cb4a449)",
+        "session": "40971cb4a449",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team task subagent)",
+        "session": "8af59531e54f",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent consolidated audit (not the translator) of the whole namespace at source hash 9b4eef1d4720: 10/10 keys, NFC, no bidi/zero-width controls, no placeholders (check.py --catalogues-only 0 problems). The 9 pre-existing keys are byte-identical to the twice-audited d3510a4a9e6a rows; the only new key is superseded.body (409 hold_superseded refusal on Deliver/Discard of a held message the sender edited). Rendered through cli_team_bridge_hold.superseded_body().envelope(locale=...). zh-CN: translator's '此消息已被编辑，请改为审核新版本。' used 审核, which this product reserves for content moderation (已被内容审核拒绝, 审核服务) while every owner-review string in this namespace uses 审阅: major terminology defect, fixed in place by the auditor to '这条消息已被编辑，请改为审阅新版本。' (also 这条消息 to match the neighbours' 这条暂扣消息). 编辑 matches tui.community.edited. 0 unresolved blocker/major. Translator and auditor are the same model (anthropic/claude-opus-5-5), so this is not cross-model; single independent pass, no second audit. No native-speaker or rendered-frame certification."
     }
   ]
 }

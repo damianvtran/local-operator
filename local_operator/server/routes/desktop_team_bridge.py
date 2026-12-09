@@ -97,6 +97,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from local_operator.config import ConfigManager
 from local_operator.config_watch import process_watcher
+from local_operator.i18n.keys import cli_team_bridge_hold as _hold_copy
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.features import feature_flags
@@ -930,6 +931,7 @@ async def status(
         default_on_in_force,
         files_capability,
         get_status_discipline,
+        message_edit_capability,
         selected_tenant_id,
         surface_projection,
         trial_ended_tenant,
@@ -1071,7 +1073,9 @@ async def status(
         # ``attachment_ids``), so it passes through the client's ONE capability
         # reading (review R1-06) — malformed/disabled/no usable type is
         # removed, never forwarded for the UI to second-guess. Absent = off.
-        "status": _status_with_attachments(check.payload, attachments_capability, files_capability),
+        "status": _status_with_attachments(
+            check.payload, attachments_capability, files_capability, message_edit_capability
+        ),
         "consent": (
             {"version": consent[0], "text": consent[1], "source": consent[2]}
             if consent is not None
@@ -2090,6 +2094,21 @@ class ConversationUpdateIn(ConversationOwnerIn):
     topic: str | None = None
 
 
+class MessageEditIn(ConversationOwnerIn):
+    """The signed-in person's edit of their own message (hub contract §2).
+
+    No ``actor_endpoint_id``/``endpoint_id``: ``_Strict`` refuses either, so this
+    route can never act as an agent endpoint. ``body`` carries no transport bound
+    beyond the hub's own send-equivalent checks, which answer with their coded
+    refusal rather than a local 422 (the rename rule above).
+    """
+
+    body: str
+    expected_revision: int = Field(ge=1, strict=True)
+    client_ref: str = Field(min_length=1, max_length=128)
+    expected_body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
 class ConversationSendIn(ConversationOwnerIn):
     client_ref: str = Field(min_length=1, max_length=128)
     #: Empty only for an image-only message (``attachment_ids`` non-empty).
@@ -2647,6 +2666,43 @@ async def conversation_update(
         await _conversation_reply(
             _conversation_client(config_manager).conversation_update(
                 conversation_id, **body.model_dump(exclude_unset=True)
+            )
+        )
+    )
+
+
+@router.patch(
+    "/v1/desktop/team-bridge/conversations/{conversation_id}/messages/{message_id}",
+    response_model=CRUDResponse[Any],
+)
+async def conversation_message_edit(
+    conversation_id: str,
+    message_id: str,
+    request: Request,
+    body: MessageEditIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Relay a HUMAN edit of the signed-in person's own message; store nothing.
+
+    Human-only is local, not a wire claim: the router-level ``require_desktop``
+    bearer arrives by descriptor, never by environment, so an agent's tool call
+    cannot reach this route, and the bridge tool has no edit op (the hold-release
+    posture). The hub decides authorship, window and concurrency; its refusals
+    (403 ``edit_not_permitted``, 409 ``edit_window_closed`` / ``edit_conflict``)
+    pass through unchanged. Nothing is cached here: the edited body reaches any
+    agent only as a new revision that is screened like a fresh message.
+    """
+    _require_conversation_id(conversation_id)
+    _require_message_id(message_id)
+    _refuse_write_scope(request)
+    if {"tenant_id", "expected_account_id"} & set(request.query_params):
+        # The receipt belongs in the body (as on update/rename): a query copy
+        # would be silently ignored and the edit would skip the owner guard.
+        _raise_read("invalid_request")
+    return reply(
+        await _conversation_reply(
+            _conversation_client(config_manager).conversation_message_edit(
+                conversation_id, message_id, **body.model_dump(exclude_unset=True)
             )
         )
     )
@@ -3289,7 +3345,10 @@ async def send_conversation_message(
 
 
 def _status_with_attachments(
-    payload: Any, read_capability: Any, read_files: Any | None = None
+    payload: Any,
+    read_capability: Any,
+    read_files: Any | None = None,
+    read_message_edit: Any | None = None,
 ) -> Any:
     """``payload`` with ``attachments`` (and ``files``) replaced by their normalized readings.
 
@@ -3301,16 +3360,22 @@ def _status_with_attachments(
     attachment service is wired, ``enabled: false`` in every deployment today,
     and a renderer must not have to second-guess a raw block — so anything but a
     usable version-1, enabled block is REMOVED. ``read_files=None`` leaves the
-    key alone (callers that predate files).
+    key alone (callers that predate files). ``message_edit`` is the same through
+    ``read_message_edit`` (``client.message_edit_capability``): served only when
+    on, so a renderer that sees no key keeps every edit affordance hidden.
     """
 
     if not isinstance(payload, dict):
         return payload
-    normalize_files = read_files is not None and "files" in payload
-    if "attachments" not in payload and not normalize_files:
+    readers = (
+        ("attachments", read_capability),
+        ("files", read_files),
+        ("message_edit", read_message_edit),
+    )
+    if not any(key in payload and reader is not None for key, reader in readers):
         return payload
     out = dict(payload)
-    for key, reader in (("attachments", read_capability), ("files", read_files)):
+    for key, reader in readers:
         if key not in payload or reader is None:
             continue
         capability = reader(payload)
@@ -4725,6 +4790,19 @@ _HOLD_REFUSALS: dict[str, tuple[int, str]] = {
     ),
     "state_unavailable": (409, STATE_UNREADABLE),
     "invalid_request": (422, "the request is malformed"),
+    # Human message edit (client design §5.8). Its sentence is catalogued (below);
+    # this entry only fixes the status, like every row in this table.
+    "hold_superseded": (409, ""),
+}
+
+#: Hold refusals whose sentence comes from the i18n catalogue, rendered in the
+#: language the config resolves now (``render_resolved``); the machine ``code``
+#: rides verbatim either way. New hold copy goes here, never into the table.
+#: The copy lives with the other held-message copy (``cli.team_bridge_hold``,
+#: also rendered server-side by ``hold_release``): it crosses the wire as a
+#: FINISHED string, so it need not ride the eager ``wire.errors.*`` bundle.
+_HOLD_REFUSAL_COPY: dict[str, Callable[[], Any]] = {
+    "hold_superseded": _hold_copy.superseded_body,
 }
 
 HOLDS_QUERY_PARAMS = frozenset({"expected_account_id"})
@@ -4760,6 +4838,11 @@ class TeamBridgeHoldDecision(_Strict):
 
 def _raise_hold(code: str) -> NoReturn:
     status, message = _HOLD_REFUSALS.get(code, (409, "the held-message request was refused"))
+    copy = _HOLD_REFUSAL_COPY.get(code)
+    if copy is not None:
+        from local_operator.i18n.messages import render_resolved
+
+        message = render_resolved(copy())
     raise HTTPException(status, {"code": code, "message": message})
 
 

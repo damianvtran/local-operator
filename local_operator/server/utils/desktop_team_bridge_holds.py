@@ -150,6 +150,8 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
         seq: int | None = None
         conversation_id = ""
         thread_root_id: str | None = None
+        edit_of: str | None = None
+        revision: int | None = None
         prefix = f"{CONVERSATION_FEED_TYPE}:{CONVERSATION_FEED_KIND}="
         if stored.startswith(prefix):
             ref = parse_conversation_ref_value(stored[len(prefix) :])
@@ -160,11 +162,14 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
                 # root that is not a ``bcmsg_`` id, so a damaged tag reads as
                 # an unparsed ref here, never as a malformed root.
                 thread_root_id = ref.thread_root_id
+                edit_of, revision = ref.edit_of, ref.revision
         prior = rows.get(bare)
         if prior is not None and float(prior["created_at"]) <= float(row["created_at"]):
             prior["seq"] = prior["seq"] if prior["seq"] is not None else seq
             prior["conversation_id"] = prior["conversation_id"] or conversation_id
             prior["thread_root_id"] = prior["thread_root_id"] or thread_root_id
+            if prior["edit_of"] is None and edit_of is not None:
+                prior["edit_of"], prior["revision"] = edit_of, revision
             continue
         rows[bare] = {
             "message_id": bare,
@@ -173,6 +178,10 @@ def _conversation_rows(store: Store, owner: Any) -> dict[str, dict[str, Any]]:
             "seq": seq if seq is not None else (prior["seq"] if prior is not None else None),
             "thread_root_id": thread_root_id
             or (prior["thread_root_id"] if prior is not None else None),
+            "edit_of": edit_of or (prior["edit_of"] if prior is not None else None),
+            "revision": (
+                revision if edit_of else (prior["revision"] if prior is not None else None)
+            ),
             "hold_code": str(row["hold_code"]),
             "created_at": float(row["created_at"]),
         }
@@ -199,6 +208,8 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
     review_on = hr.review_enabled(config_dir)
     work_scope_on = hr.enabled(config_dir)
     decisions = {str(d["message_id"]): d for d in store.work_scope_decisions(owner)}
+    # An edit replaced these subjects' reviews; the revision is listed instead.
+    superseded = store.edit_supersessions(owner)
     items: list[dict[str, Any]] = []
     # Oldest hold first, the bare id breaking ties: two holds written in the
     # same instant must not swap places between refreshes (a list that reorders
@@ -207,6 +218,8 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
         _conversation_rows(store, owner).items(),
         key=lambda kv: (kv[1]["created_at"], kv[0]),
     ):
+        if bare in superseded:
+            continue
         code = row["hold_code"]
         decision = decisions.get(bare)
         eligible = bool(
@@ -327,6 +340,14 @@ def list_holds(config_dir: Path, owner: Any, *, now: float | None = None) -> dic
                 ),
                 "deliver_until": _iso(deliver_until),
                 "decision": _decision_view(release),
+                # Additive, on a REVISION's row only (human message edit): the
+                # original it revises and its number, so the renderer can join
+                # the original's sender and say "edited". Ids and an int only.
+                **(
+                    {"edit_of": row["edit_of"], "revision": row["revision"]}
+                    if row.get("edit_of")
+                    else {}
+                ),
             }
         )
     history = _hold_history(
@@ -487,6 +508,11 @@ def decide(
         raise HoldRefused(409, "hold_not_releasable")
     store = Store(config_dir)
     now = time.time() if now is None else float(now)
+    if store.edit_supersession(owner, message_id) is not None:
+        # Human message edit (client design §5.8): the sender changed this
+        # message, and the review moved to the new version. Nothing is signed for
+        # the old bytes — not even an idempotent replay of an earlier word.
+        raise HoldRefused(409, hr.HOLD_SUPERSEDED)
     existing = store.owner_release(owner, message_id)
     if existing is not None:
         if hr.is_batch_release(existing) and not hr.verify_row(

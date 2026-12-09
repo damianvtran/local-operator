@@ -70,6 +70,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -2390,6 +2391,76 @@ def agent_file_reads_capability(api_payload: Any) -> dict[str, Any] | None:
     return {**capability, "agent_read": True}
 
 
+#: The only ``status.message_edit`` version this client speaks (hub contract §9,
+#: docs/proposals/team-bridge-message-edit-hub.md). Another version reads as off.
+MESSAGE_EDIT_VERSION = 1
+#: The opt-in feed event (hub §6). Sent as ``accept=`` on the events poll ONLY when
+#: the capability reads on: shipped clients refuse a whole events page over one
+#: unknown ``type``, so the hub emits this type to callers that asked for it alone.
+MESSAGE_EDITED_EVENT = "message_edited"
+
+
+def message_edit_capability(payload: Any) -> dict[str, Any] | None:
+    """The hub's ``message_edit`` block, or ``None`` = human message edit is dark.
+
+    Same reading rule as :func:`files_capability`: every edit surface stays
+    hidden, the events poll never sends ``accept=message_edited`` and the PATCH is
+    never offered unless this returns a block. On only for ``version`` the exact
+    int 1 (a JSON ``true`` is an int subclass and must not pass), ``enabled`` the
+    literal ``True`` and ``window_seconds`` a positive int. ``revisions_read`` and
+    ``human_session_required`` are carried only when literally ``True``: a
+    truthy non-boolean is a malformed block, never a grant. The window is the
+    hub's to enforce (409 ``edit_window_closed``); surfaces only use it to hide
+    the action, so it is never hardcoded here.
+    """
+
+    if not isinstance(payload, Mapping):
+        return None
+    block = payload.get("message_edit")
+    if not isinstance(block, Mapping):
+        return None
+    version = block.get("version")
+    if type(version) is not int or version != MESSAGE_EDIT_VERSION:
+        return None
+    if block.get("enabled") is not True:
+        return None
+    window = block.get("window_seconds")
+    if type(window) is not int or window <= 0:
+        return None
+    out: dict[str, Any] = {
+        "version": MESSAGE_EDIT_VERSION,
+        "enabled": True,
+        "window_seconds": window,
+    }
+    for key in ("revisions_read", "human_session_required"):
+        if block.get(key) is True:
+            out[key] = True
+    return out
+
+
+# Per-hub-origin memo of the last status answer's ``message_edit`` reading,
+# primed by every status read this process already makes (``status``), the same
+# way ``screening_observation.note_hub_status`` primes its gate. The feed poll
+# reads it instead of asking the hub on every long poll. Absent = not yet known.
+_MESSAGE_EDIT_LOCK = threading.Lock()
+_MESSAGE_EDIT_SUPPORT: dict[str, bool] = {}
+
+
+def note_message_edit_status(base_url: str, payload: Any) -> None:
+    """Record whether ``payload`` reads ``message_edit`` as on for this hub origin."""
+
+    supported = message_edit_capability(payload) is not None
+    with _MESSAGE_EDIT_LOCK:
+        _MESSAGE_EDIT_SUPPORT[_observation.hub_origin(base_url)] = supported
+
+
+def message_edit_advertised(base_url: str) -> bool | None:
+    """The memo for this origin: ``True``/``False`` from the last status, ``None`` unknown."""
+
+    with _MESSAGE_EDIT_LOCK:
+        return _MESSAGE_EDIT_SUPPORT.get(_observation.hub_origin(base_url))
+
+
 #: An EDGE refusal: the request never reached agent-server (2026-11-04). The
 #: AWS WAF in front of ``api.radienthq.com`` (radient-infra
 #: ``pulumi/radient_infra/waf.py``, managed rule ``GenericLFI_Body``) answers a
@@ -3515,6 +3586,7 @@ class TeamBridgeClient:
         # block's hub gate (screening_observation.py): no read is ever added
         # for it, and the payload is returned untouched.
         _observation.note_hub_status(self.base_url, payload)
+        note_message_edit_status(self.base_url, payload)
         return payload
 
     async def settings(self, *, tenant_id: str | None = None) -> dict[str, Any]:
@@ -3748,6 +3820,7 @@ class TeamBridgeClient:
         after: int | None = None,
         access: OAuthAccess | None = None,
         wait: int | None = None,
+        accept: Sequence[str] | None = None,
     ) -> dict[str, Any] | None:
         """The §6.7 delivery substrate: ONE read; ``None`` = the 204 timeout.
 
@@ -3772,12 +3845,18 @@ class TeamBridgeClient:
         is a real position (a fresh endpoint's), and an absent ``after`` is
         the hub's "no cursor" arm, which answers a resync at the CURRENT head
         and so skips the first message ever delivered.
+
+        ``accept`` names opt-in event types (``message_edited``, hub §6). Absent
+        or empty sends no ``accept`` at all, which is the pre-edit wire: the
+        caller (``pull.events``) passes it only when the capability reads on.
         """
 
         pinned = access or await self.current_access()
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if after is not None:
             params["after"] = int(after)
+        if accept:
+            params["accept"] = ",".join(accept)
         timeout = REQUEST_TIMEOUT_S
         if wait is not None:
             params["wait"] = int(wait)
@@ -5024,6 +5103,48 @@ class TeamBridgeClient:
             "PATCH",
             f"/messaging/conversations/{conversation_id}",
             body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+        )
+
+    async def conversation_message_edit(
+        self,
+        conversation_id: str,
+        message_id: str,
+        *,
+        body: str,
+        expected_revision: int,
+        client_ref: str,
+        expected_body_sha256: str | None = None,
+        tenant_id: str | None = None,
+        access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Edit the signed-in PERSON's own message (hub §2). Human-only by construction.
+
+        There is deliberately no ``actor_endpoint_id``/``endpoint_id`` parameter:
+        no caller can make this act as an agent endpoint, and agent messages stay
+        immutable. The bridge tool has no edit op and the only local caller is the
+        desktop route behind ``require_desktop`` (the same posture as hold
+        release). The hub decides authorship, window and concurrency; every
+        refusal (403 ``edit_not_permitted``, 409 ``edit_window_closed`` /
+        ``edit_conflict``) passes through unchanged as ``BridgeRefusal``, and the
+        body is not normalized here so the hub's send-equivalent checks see the
+        exact bytes.
+        """
+        payload: dict[str, Any] = {
+            "body": body,
+            "expected_revision": expected_revision,
+            "client_ref": client_ref,
+        }
+        if expected_body_sha256 is not None:
+            payload["expected_body_sha256"] = expected_body_sha256
+        if tenant_id is not None:
+            payload["tenant_id"] = tenant_id
+        return await self._send(
+            "PATCH",
+            f"/messaging/conversations/{conversation_id}/messages/{message_id}",
+            body=payload,
             access=access,
             expected_account_id=expected_account_id,
         )

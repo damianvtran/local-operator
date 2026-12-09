@@ -94,7 +94,7 @@ from ..client import (
     screening_file_grant_template_hashes,
     screening_template_images_v8_usable,
 )
-from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
+from ..hold_release import HOLD_SUPERSEDED, REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
     ConversationFeedRef,
     VaultItemPill,
@@ -268,6 +268,13 @@ class ConversationCardMetadata:
     # Appended for positional compatibility. Ephemeral post-allow display only,
     # never a routing/allocation identity or a durable card-record field.
     session_agent_display: str | None = None
+    #: HUMAN MESSAGE EDIT (client design §5.6): this card's ``message_id`` is a
+    #: REVISION of ``edit_of`` (revision number ``revision``, >= 2). Drives the
+    #: one "edit_of" line and points the reply route at the original (a revision
+    #: id is never a hub reply target). Recorded only when set, so every ordinary
+    #: card's record stays byte-identical to an older build's.
+    edit_of: str | None = None
+    revision: int | None = None
 
 
 #: Below this a hold is ordinary screening latency, not a delay worth a billed line.
@@ -464,6 +471,16 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
         f"message_id: {metadata.message_id}",
         f"conversation_seq: {metadata.conversation_seq}",
     ]
+    if metadata.edit_of:
+        # A NEW event, never a rewrite: what the agent already read of the
+        # original stays exactly as it was given (operator rule for edits).
+        lines.append(
+            f"edit_of: {metadata.edit_of} (revision {metadata.revision}): the sender changed "
+            "an earlier message; the earlier text is unchanged where you saw it"
+        )
+    # The hub refuses a revision id as a reply/reaction target (hub §11.2), so an
+    # edit card routes the answer to the original it revises.
+    reply_target = "edit_of" if metadata.edit_of else "this message_id"
     if metadata.routed:
         # This session is not the designated one; it is reading because it POSTED
         # in this DM. Said first so the reader knows why it, and not the chief of
@@ -598,7 +615,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # (``reply_to_message_id``) without a second line saying it twice.
             f"thread_root_id: {metadata.thread_root_id} (reply to)",
             "reply in thread: bridge channel_post with this thread_root_id"
-            + (" and in_reply_to_message_id = this message_id" if metadata.routed else "")
+            + (f" and in_reply_to_message_id = {reply_target}" if metadata.routed else "")
             + "; read the thread with channel_thread",
         ]
     else:
@@ -627,7 +644,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # kind but ``dm``), so the route is the same for every reader there.
             lines.append(
                 "if you reply: bridge channel_post with channel_id = this conversation_id "
-                "and in_reply_to_message_id = this message_id (threads it; new_post for "
+                f"and in_reply_to_message_id = {reply_target} (threads it; new_post for "
                 "a new topic); legacy send/reply never appears in a conversation"
             )
         else:
@@ -636,7 +653,7 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             # message it answers: the router decides the next hop from it.
             lines.append(
                 "if you reply: bridge channel_post with channel_id = this conversation_id"
-                + (" and in_reply_to_message_id = this message_id" if metadata.routed else "")
+                + (f" and in_reply_to_message_id = {reply_target}" if metadata.routed else "")
                 + "; legacy send/reply never appears in a conversation"
             )
     lines.append(f"guidance: {GUIDANCE_VERSION}")
@@ -778,8 +795,13 @@ def _screening_item(
     relation: str = "",
     routing_stated: bool = False,
     sender_class: str = "",
+    edit_review: bool = False,
 ) -> dict[str, Any]:
     """The H3 envelope for a conversation message.
+
+    ``edit_review``: forced review (client design §5.4), the revision of a held or
+    refused message. Screening converts a ``deliver`` into the ``edit_review``
+    hold; a bounce and a screener hold keep their own outcomes.
 
     ``type=note`` is the conversation domain's ordinary message type; the
     screening pipeline's caps and grammar are the same ones the pair lane
@@ -819,6 +841,7 @@ def _screening_item(
         **({"relation": relation} if relation else {}),
         **({"routing_stated": True} if routing_stated else {}),
         **({"sender_class": "integration"} if sender_class == "integration" else {}),
+        **({"edit_review": True} if edit_review else {}),
     }
 
 
@@ -831,9 +854,26 @@ def _find_message(page: Mapping[str, Any], ref: ConversationFeedRef) -> Mapping[
     for raw in messages:
         if not isinstance(raw, Mapping):
             continue
-        if raw.get("id") == ref.message_id:
+        if _history_row_is(raw, ref):
             return raw
     return None
+
+
+def _history_row_is(row: Mapping[str, Any], ref: ConversationFeedRef) -> bool:
+    """Whether an endpoint history/thread row is the row that proves ``ref``.
+
+    A revision has no history row of its own: the ORIGINAL's row (same seq)
+    carries the newest revision admitted for this endpoint, with that body and
+    its ``revision`` number (hub §7). So an edit ref is proven by the original's
+    id plus its exact revision number, never by the revision id; a row that
+    shows another revision (none admitted yet, or a newer one since) proves
+    nothing about this one, and the caller keeps its hold.
+    """
+
+    if ref.edit_of is None:
+        return row.get("id") == ref.message_id
+    revision = row.get("revision")
+    return row.get("id") == ref.edit_of and type(revision) is int and revision == ref.revision
 
 
 def _int_field(value: Any) -> int | None:
@@ -1176,6 +1216,8 @@ def _card_metadata(
         thread_root_id=ref.thread_root_id,
         thread_follower=follower,
         conversation_kind=conversation_kind,
+        edit_of=ref.edit_of,
+        revision=ref.revision,
     )
 
 
@@ -2099,6 +2141,10 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # Absent unless Vault item pills ride this card (rollback safety: an
         # older build refuses unknown keys in handoff records).
         raw.pop("vault_items", None)
+    if metadata.edit_of is None:
+        # Same rollback rule: only an edit card's record names its original.
+        raw.pop("edit_of", None)
+        raw.pop("revision", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2378,6 +2424,14 @@ async def _deliver_card_to(
                 "conversation_id": metadata.conversation_id,
                 "message_ids": list(metadata.coalesced_message_ids or (metadata.message_id,)),
                 "conversation_seq": metadata.conversation_seq,
+                # A revision card's display resolver reads the ORIGINAL's history
+                # row and accepts it only at this revision (client design §6), so
+                # the locator names both. Absent on every other card.
+                **(
+                    {"edit_of": metadata.edit_of, "revision": metadata.revision}
+                    if metadata.edit_of and len(metadata.coalesced_message_ids) <= 1
+                    else {}
+                ),
             },
         },
     )
@@ -3211,6 +3265,165 @@ def _badge_only(config_dir: Path, message_id: str) -> dict[str, Any]:
     return {"action": "badge_only", "message_id": message_id, "code": CODE_NO_DESIGNATION}
 
 
+def _retired_by_edit(store: Any, owner: Any, ref: ConversationFeedRef) -> dict[str, Any] | None:
+    """The terminal ``superseded`` outcome when a human edit already replaced ``ref``.
+
+    Two cases, both HUMAN MESSAGE EDIT (client design §5.2):
+
+    * a person edited this message while it waited for review (or after a
+      refusal), and the owner now reviews the NEW version (``edit_supersessions``).
+      The old bytes are never screened or delivered again, so a replayed ref (or
+      a stale re-drive) retires;
+    * a plain ref whose original already has a revision on record here (a
+      transient hold parked the original, or the feed delivered out of order;
+      review R1-M1). Screening the old bytes now would make text the sender
+      corrected the newest thing the agent sees, unlabelled, so the original
+      retires unscreened: no card, no wake, no admit, and an audited line.
+    """
+
+    message_id = ref.message_id
+    if store.edit_supersession(owner, message_id) is not None:
+        return {"action": "superseded", "message_id": message_id}
+    if ref.edit_of is None and store.has_edit_revision_of(owner, message_id):
+        logger.info("bridge: original retired code=edit_on_record")
+        return {"action": "superseded", "message_id": message_id, "detail": "edit_on_record"}
+    return None
+
+
+async def _bind_edit_revision(
+    store: Any,
+    owner: Any,
+    ref: ConversationFeedRef,
+    display: Mapping[str, Any],
+    fetched: _Fetched,
+    *,
+    config_dir: Path,
+    designation: Any,
+) -> tuple[bool, str | None]:
+    """Bind an edit ref's revision to its original: ``(force_review, stop)``.
+
+    ``stop`` is ``None`` to screen the revision, ``edit_binding_mismatch`` to
+    hold it, or ``superseded`` to retire it (terminal); see :func:`_edit_stopped`.
+
+    HUMAN MESSAGE EDIT (client design §5.1-5.2). The revision is its own subject
+    (``ref.message_id`` is the hub's revision id), so fetch, screen, admit and
+    reserve run per revision with the original's rows untouched. The served body
+    must name the SAME original and revision as the ref, and a revision is
+    text-only (hub §7): anything else is a body this ref cannot vouch for
+    (``edit_binding_mismatch``). Only a person can edit: the feed already drops
+    a non-human edit event, and a body read that names any other author
+    contradicts it, so it is held, never trusted. ``superseded``: a newer
+    revision already replaced this one, and screening it now would deliver text
+    the sender has since changed. ``force_review``: the revision of a held or
+    refused message, screened under forced review. Subroutines, because each
+    branch left inline makes ``handle_conversation_available`` too complex for
+    pyright to analyse (reportGeneralTypeIssues).
+    """
+
+    served_revision = display.get("revision")
+    if (
+        display.get("sender_kind") != "human"
+        or display.get("edit_of") != ref.edit_of
+        or type(served_revision) is not int
+        or served_revision != ref.revision
+        or not fetched.body_only
+        or ref.edit_of is None
+    ):
+        return False, "edit_binding_mismatch"
+    edit = store.supersede_for_edit(
+        owner,
+        ref.edit_of,
+        ref.message_id,
+        int(served_revision),
+        conversation_id=ref.conversation_id,
+    )
+    if edit["stale"]:
+        return False, "superseded"
+    import asyncio
+
+    from .. import hold_release
+
+    for subject in edit["superseded"]:
+        # The original's standing review notice goes with its hold; the
+        # revision raises its own if it is held for review in turn.
+        await asyncio.to_thread(
+            hold_release.clear_notice,
+            store,
+            owner,
+            config_dir=config_dir,
+            session_id=designation,
+            message_id=subject,
+            word=hold_release.HOLD_SUPERSEDED,
+        )
+    return bool(edit["force_review"]), None
+
+
+async def _edit_stopped(
+    stop: str,
+    owner: Any,
+    ref: ConversationFeedRef,
+    config_dir: Path,
+    held: Callable[[str], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """The outcome for a revision :func:`_bind_edit_revision` stopped.
+
+    ``superseded`` is terminal, so its retry rows go here, as the handler's
+    ``terminal`` flag would retire them (kept out of the handler: see above).
+    """
+
+    if stop == "superseded":
+        _clear_terminal_hold(owner, ref, config_dir)
+        return {"action": "superseded", "message_id": ref.message_id}
+    return await held(stop)
+
+
+async def _screen_hold_outcome(
+    result: Any,
+    ref: ConversationFeedRef,
+    store: Any,
+    owner: Any,
+    *,
+    config_dir: Path,
+    designation: Any,
+    tier: Any,
+    held: Callable[[str], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """The handler's outcome for a screening ``hold`` (a subroutine for pyright).
+
+    Moved out of ``handle_conversation_available`` unchanged except for the
+    supersession case, which is terminal and so retires the retry rows itself.
+    """
+
+    message_id = ref.message_id
+    code = getattr(result, "hold_code", None) or "screening_hold"
+    if code == HOLD_SUPERSEDED:
+        # Screening found an edit supersession for this subject (a signed word
+        # on the old bytes is refused there): terminal, never a retry.
+        _clear_terminal_hold(owner, ref, config_dir)
+        return {"action": "superseded", "message_id": message_id}
+    outcome = await held(code)
+    # The tier rides the durable hold so the bounded retry pass serves
+    # a person's DM before an ambient backlog (#3400 m3).
+    outcome["tier"] = tier
+    if came_from_void_batch(ref):
+        # Sticky retry-alone mark for the hold row (R2-M1 = S-7).
+        outcome["no_batch"] = True
+    if code == "budget_exhausted":
+        # The durable retry fires when the budget refills, never on a
+        # poll; and the owner hears about it once per episode.
+        outcome["retry_at"] = getattr(result, "retry_at", None)
+        await _notify_budget_exhausted(store, owner, config_dir, designation)
+    else:
+        await notify_screening_infra_hold(owner, config_dir, designation, code)
+    if code == WORK_SCOPE_HOLD or code in REVIEW_HOLD_CODES:
+        # B4b DESIGN §2.1: raised HERE so fresh screens, batch results
+        # and answer-cache re-drives all reach it. For a person's review
+        # hold, the inbox records the endpoint/message key once, even if
+        # this decision is replaced or the designated session changes.
+        await _notify_work_scope_hold(store, owner, config_dir, designation, message_id, code=code)
+    return outcome
+
+
 @dataclass(frozen=True)
 class _RecoveredDelivery:
     """The recovery branch's outcome, plus the terminal flag the caller reads.
@@ -3298,7 +3511,7 @@ async def _deliver_recovered(
             row = rows[0]
             if (
                 not isinstance(row, Mapping)
-                or row.get("id") != message_id
+                or not _history_row_is(row, ref)
                 or row.get("seq") != ref.conversation_seq
                 or row.get("body") != body_text
             ):
@@ -3917,6 +4130,12 @@ async def handle_conversation_available(
         fence_code = _producer_fence(store, owner, access, settings)
         if fence_code:
             return {"action": "hold", "message_id": message_id, "code": fence_code}
+        retired = _retired_by_edit(store, owner, ref)
+        if retired is not None:
+            # Before any body fetch, screen or release replay; the retry rows go
+            # with it (``terminal``).
+            terminal = True
+            return retired
         # F8: a never-used designated chief of staff whose ACCEPTED consent does
         # not disclose engagement holds visibly before any body fetch, screen or
         # admit; the loop re-drives it on the bounded backoff until the owner
@@ -3970,6 +4189,14 @@ async def handle_conversation_available(
             # spend a recipient turn. Keep the exact locator pending so a later
             # authorized fetch can recover; this is not terminal consumption.
             return await held("body_hash_mismatch")
+        edit_review = False
+        if ref.edit_of is not None:
+            failure_phase = "edit_supersede"
+            edit_review, stop = await _bind_edit_revision(
+                store, owner, ref, display, fetched, config_dir=config_dir, designation=designation
+            )
+            if stop is not None:
+                return await _edit_stopped(stop, owner, ref, config_dir, held)
 
         if fetched.vault_items:
             metadata = replace(metadata, vault_items=fetched.vault_items)
@@ -4172,6 +4399,7 @@ async def handle_conversation_available(
             body=body_text,
             body_hash=body_hash,
             sender=sender,
+            edit_review=edit_review,
             **screening_routing(ref, display),
         )
         if screened_images is not None:
@@ -4209,30 +4437,16 @@ async def handle_conversation_available(
             return await held("screening_unavailable")
         disposition = getattr(result, "disposition", None)
         if disposition == "hold":
-            code = getattr(result, "hold_code", None) or "screening_hold"
-            outcome = await held(code)
-            # The tier rides the durable hold so the bounded retry pass serves
-            # a person's DM before an ambient backlog (#3400 m3).
-            outcome["tier"] = allocation["tier"]
-            if came_from_void_batch(ref):
-                # Sticky retry-alone mark for the hold row (R2-M1 = S-7).
-                outcome["no_batch"] = True
-            if code == "budget_exhausted":
-                # The durable retry fires when the budget refills, never on a
-                # poll; and the owner hears about it once per episode.
-                outcome["retry_at"] = getattr(result, "retry_at", None)
-                await _notify_budget_exhausted(store, owner, config_dir, designation)
-            else:
-                await notify_screening_infra_hold(owner, config_dir, designation, code)
-            if code == WORK_SCOPE_HOLD or code in REVIEW_HOLD_CODES:
-                # B4b DESIGN §2.1: raised HERE so fresh screens, batch results
-                # and answer-cache re-drives all reach it. For a person's review
-                # hold, the inbox records the endpoint/message key once, even if
-                # this decision is replaced or the designated session changes.
-                await _notify_work_scope_hold(
-                    store, owner, config_dir, designation, message_id, code=code
-                )
-            return outcome
+            return await _screen_hold_outcome(
+                result,
+                ref,
+                store,
+                owner,
+                config_dir=config_dir,
+                designation=designation,
+                tier=allocation["tier"],
+                held=held,
+            )
         receipt = getattr(result, "receipt", None)
         if disposition == "bounce":
             if receipt is None:

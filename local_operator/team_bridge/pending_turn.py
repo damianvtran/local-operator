@@ -116,6 +116,10 @@ class FetchedBody:
     #: ``None`` when an older hub omits it. It selects the frame's channel
     #: participation line and is never inferred from a label.
     conversation_kind: str | None = None
+    #: HUMAN MESSAGE EDIT: the original this reserved REVISION edits and its
+    #: number, from the same body read; ``None`` for every ordinary message.
+    edit_of: str | None = None
+    revision: int | None = None
 
 
 class _FrameAnchor:
@@ -418,7 +422,12 @@ class PendingTurn:
         reservation_id = f"{row['conversation_id']}/{row['message_id']}"
         return PendingBody(
             reservation_id=reservation_id,
-            source=_source_ref(row, conversation_kind=fetched.conversation_kind),
+            source=_source_ref(
+                row,
+                conversation_kind=fetched.conversation_kind,
+                edit_of=fetched.edit_of,
+                revision=fetched.revision,
+            ),
             conversation_label=fetched.conversation_label,
             sender_label=fetched.sender_label,
             sender_kind=_closed_sender_kind(fetched.sender_kind),
@@ -1363,7 +1372,13 @@ def _closed_sender_kind(value: Any) -> str:
     return value if isinstance(value, str) and value in SENDER_KINDS else "unknown"
 
 
-def _source_ref(row: dict[str, Any], *, conversation_kind: Any = None) -> Any:
+def _source_ref(
+    row: dict[str, Any],
+    *,
+    conversation_kind: Any = None,
+    edit_of: Any = None,
+    revision: Any = None,
+) -> Any:
     """Rebuild the frame's source locator from the reservation row.
 
     The row carries the ids, the sequence and the mention flag precisely so a
@@ -1373,6 +1388,7 @@ def _source_ref(row: dict[str, Any], *, conversation_kind: Any = None) -> Any:
     """
 
     from .body_frame import ConversationBodyFrame
+    from .types import is_conversation_message_id
 
     mention = row["mention"]
     # ``sender_kind`` is NOT a column on the reservation: the row is
@@ -1392,5 +1408,16 @@ def _source_ref(row: dict[str, Any], *, conversation_kind: Any = None) -> Any:
         # whole frame, the same posture as ``_closed_sender_kind``.
         conversation_kind=(
             conversation_kind if conversation_kind in ("dm", "group", "channel") else None
+        ),
+        # Only a well-formed pair reaches the frame; anything else renders as an
+        # ordinary message (the card already carried the edit line).
+        **(
+            {"edit_of": edit_of, "revision": revision}
+            if isinstance(edit_of, str)
+            and is_conversation_message_id(edit_of)
+            and type(revision) is int
+            and revision >= 2
+            and edit_of != str(row["message_id"])
+            else {}
         ),
     ).validated()

@@ -26045,6 +26045,10 @@ class Session:
         # fixture) decides whether the frame carries the channel participation
         # rule; absent on an older hub, which keeps the pre-rule frame.
         conversation_kind = fetched.get("conversation_kind")
+        # A human EDIT's revision body names its original and number (hub §7);
+        # the frame validates the pair, so only the raw types are checked here.
+        edit_of = fetched.get("edit_of")
+        revision = fetched.get("revision")
         return FetchedBody(
             body=body,
             body_sha256=body_hash,
@@ -26052,6 +26056,8 @@ class Session:
             sender_label=sender if isinstance(sender, str) else "",
             sender_kind=kind if isinstance(kind, str) else "unknown",
             conversation_kind=conversation_kind if isinstance(conversation_kind, str) else None,
+            edit_of=edit_of if isinstance(edit_of, str) else None,
+            revision=revision if type(revision) is int else None,
         )
 
     def _pending_body_followup_row(

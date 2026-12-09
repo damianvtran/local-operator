@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.team_bridge_hold",
-  "history_sha256": "13a803689f6aaf5c32ffcce02b000d984fd438d1540beaa217658135124c88d4",
+  "history_sha256": "7658ef1dc3a24cd9ad552191e0b0d17bef69cc5c1731ed3353c696f48f99c448",
   "entries": [
     {
       "locale": "ur",
@@ -66,6 +66,27 @@
       },
       "status": "passed",
       "note": "Second independent audit (neither the translator nor the first auditor) of the whole namespace at source hash d3510a4a9e6a. It covers the final catalogue bytes at e05ed0b66, including the es/zh-CN/vi review.body wording changed after audit 1. 9/9 keys, NFC, check.py --catalogues-only 0 problems. more.body CLDR arms rendered at 0/1/2/3/5/11/21/22/25/101/1e6/1.5e6. review.body: held for review, open Agent messages to deliver or discard; no sender, reason, body or hold code; no work-scope meaning; 2nd sentence byte-identical to held.body. 0 blocker / 0 major. Same model as audit 1 (not cross-model). No native-speaker or rendered-frame certification."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.team_bridge_hold",
+      "source_sha256": "9b4eef1d47205bee20f38adbd1d9598bb245d9048bfa77646493b2eccb916583",
+      "translator": {
+        "agent": "i18n-translator (coder, lopdev team; hub job 40971cb4a449)",
+        "session": "40971cb4a449",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team task subagent)",
+        "session": "8af59531e54f",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-08",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent consolidated audit (not the translator) of the whole namespace at source hash 9b4eef1d4720: 10/10 keys, NFC, no bidi/zero-width controls, no placeholders (check.py --catalogues-only 0 problems). The 9 pre-existing keys are byte-identical to the twice-audited d3510a4a9e6a rows; the only new key is superseded.body (409 hold_superseded refusal on Deliver/Discard of a held message the sender edited). Rendered through cli_team_bridge_hold.superseded_body().envelope(locale=...). ur: 'اس پیغام میں ترمیم ہو چکی ہے۔ اس کے بجائے نئے ورژن کا جائزہ لیں۔' Passed: 'جائزہ' matches the namespace's review term, 'ترمیم' matches tui.community.edited, 'ورژن' matches catalogue usage, '۔' full stops as neighbours, no manual RLM/LRM/FSI/PDI. 0 findings. Translator and auditor are the same model (anthropic/claude-opus-5-5), so this is not cross-model; single independent pass, no second audit. No native-speaker or rendered-frame certification."
     }
   ]
 }

@@ -124,6 +124,18 @@ SCREENING_FAILED_HOLD = "screening_failed"
 #: class #4358 removed.
 WRITE_ONCE_CONFLICT_HOLD = "write_once_conflict"
 
+#: A person EDITED a message whose original (or an earlier revision) was held for
+#: the owner's review or rejected here (client design §5.4). The screener may
+#: well allow the new text, but reject -> edit -> allow is exactly the probe loop
+#: a review exists to stop, so the revision waits for the same person's word. A
+#: fact about this message's HISTORY, never its bytes: it is never answer-cached.
+EDIT_REVIEW_HOLD = "edit_review"
+
+#: The subject's pending review was SUPERSEDED by an edit (``edit_supersessions``):
+#: its hold is gone and any signed release still queued for it is refused. Never a
+#: review code: there is nothing left to decide on the old bytes.
+HOLD_SUPERSEDED = "hold_superseded"
+
 REVIEW_HOLD_CODES = frozenset(
     {
         "model_hold",
@@ -132,6 +144,7 @@ REVIEW_HOLD_CODES = frozenset(
         "bounce_without_category",
         SCREENING_FAILED_HOLD,
         WRITE_ONCE_CONFLICT_HOLD,
+        EDIT_REVIEW_HOLD,
     }
 )
 #: Review codes whose only word is Discard. Enforced where a Deliver could be

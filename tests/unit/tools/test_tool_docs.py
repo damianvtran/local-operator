@@ -509,7 +509,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # to keep rename and upstream file guidance under the 8 KiB cap. The wire
     # omits the duplicate tool heading to keep the start context cap unchanged.
     # Canonical renderer: 8,099 chars; no other ledger entry changes.
-    "bridge": 1978,
+    # 1978 -> 2002 (+24, human message edit, PR #4986 review R1-m2): an agent shown
+    # `edit_state: pending` must find what it means where it reads the row, so
+    # channel_history defines `edited`/`edited_at`/`revision`/`latest_revision`/
+    # `edit_state` and channel_thread points at them. Paid for under the 8 KiB cap
+    # by tightening channel_history's null-body prose, channel_thread's field list
+    # and shared_history's `not_shared` sentence (same facts, fewer words).
+    # Measured by this test's own print; no other ledger entry changes.
+    "bridge": 2002,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds

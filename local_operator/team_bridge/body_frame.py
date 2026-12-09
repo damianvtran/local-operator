@@ -156,6 +156,12 @@ class ConversationBodyFrame:
     #: row, which is contentless). Decides only whether the channel
     #: participation line rides the frame; ``None`` = the hub did not say.
     conversation_kind: str | None = None
+    #: HUMAN MESSAGE EDIT: ``message_id`` is a REVISION of ``edit_of`` (number
+    #: ``revision``, >= 2), from the endpoint-addressed body read. Both or
+    #: neither; rendered as two trusted header lines so the agent knows this is a
+    #: new event about an earlier message, never a rewrite of what it read.
+    edit_of: str | None = None
+    revision: int | None = None
 
     def validated(self) -> "ConversationBodyFrame":
         """Refuse an incomplete or malformed source. No field is inferred."""
@@ -197,6 +203,17 @@ class ConversationBodyFrame:
             # Closed like ``sender_kind``: it selects trusted-head text, so a
             # value outside the hub's enum is refused rather than guessed at.
             raise BodyFrameRefused("source_conversation_kind_invalid")
+        if (self.edit_of is None) != (self.revision is None):
+            raise BodyFrameRefused("source_edit_invalid")
+        if self.edit_of is not None and (
+            not is_conversation_message_id(self.edit_of)
+            or self.edit_of == self.message_id
+            or type(self.revision) is not int
+            or self.revision < 2
+        ):
+            # Same closed-pattern rule as the ids above: both lines are rendered
+            # into the trusted section.
+            raise BodyFrameRefused("source_edit_invalid")
         return self
 
 
@@ -370,6 +387,11 @@ def build_body_frame(
         f"tenant_id: {source.tenant_id}",
         f"conversation_id: {source.conversation_id}",
         f"message_id: {source.message_id}",
+        *(
+            [f"edit_of: {source.edit_of}", f"revision: {source.revision}"]
+            if source.edit_of is not None
+            else []
+        ),
         f"sender_kind: {source.sender_kind}",
         mention_line,
         f"conversation_seq: {source.conversation_seq}",

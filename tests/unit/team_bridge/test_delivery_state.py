@@ -112,6 +112,7 @@ _SCREENING_UNAVAILABLE = {
     "body_unavailable",
     "body_hash_mismatch",
     "mismatched_id",
+    "edit_binding_mismatch",
     "sender_malformed",
     "attachments_malformed",
     "envelope_missing",
@@ -176,6 +177,10 @@ _AWAITING_REVIEW = {
     "reply_truncated",
     "bounce_without_category",
     "work_scope_hold",
+    # human message edit: a revision of a held/rejected message waits for the
+    # owner, and a subject an edit replaced is terminal (never re-screened)
+    "edit_review",
+    "hold_superseded",
     # content this build can never screen
     "size_exceeded",
     "invalid_content",
