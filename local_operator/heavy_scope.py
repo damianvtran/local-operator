@@ -66,6 +66,7 @@ from __future__ import annotations
 import os
 import re
 import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -161,13 +162,30 @@ SCOPE_START_TIMEOUT_S = 30.0
 #: The hold loop's poll: how fast a vanished cgroup frees the slot.
 POLL_S = 0.1
 
-#: memory.peak sampling cadence. systemd 252 has no MemoryPeak
-#: property, and the cgroup (with its counters) is removed the moment the
-#: scope stops, so the peak exists only as long as the cgroup does. The
-#: architect note's 2 s missed it entirely on a 64 MiB scope that hit its
-#: ceiling in ~0.3 s (measured: peak recorded 3 MB, 3/3 runs), so
-#: sample every poll: two small reads of kernel counters per 100 ms.
+#: memory.peak sampling cadence while the run is live. A sampled value is only
+#: a LOWER BOUND on the peak: the kernel can OOM-kill the payload between two
+#: reads (hosted CI recorded 3.2 MiB for a run killed at its 64 MiB ceiling),
+#: and systemd removes the cgroup, counters and all, the moment the scope
+#: stops. The peak the audit row calls a peak is instead the kernel's own
+#: ``memory.peak`` read once ``cgroup.events`` says the cgroup is empty (no
+#: process left to charge it, so the high-water mark is final) and before
+#: systemd removes it; the tracker wakes on that transition (EPOLLPRI on
+#: ``cgroup.events``) rather than waiting for the next poll, which is what
+#: wins the race with systemd's rmdir. See :meth:`_ScopeTracker.memory_peak`.
 SAMPLE_EVERY_S = POLL_S
+
+#: ``peak_source`` values on the audit row. ``kernel``: ``memory.peak`` read
+#: after the cgroup emptied (final). ``systemd``: the unit's own MemoryPeak
+#: property (systemd >= 255), read while the failed unit is still loaded,
+#: before ``reset-failed``. ``sampled``: neither was available, so only the
+#: highest polled value exists; it is recorded as ``memory_sampled_max_bytes``
+#: and never as ``memory_peak_bytes``.
+PEAK_KERNEL = "kernel"
+PEAK_SYSTEMD = "systemd"
+PEAK_SAMPLED = "sampled"
+
+#: systemd's "no value" for a uint64 property (``[not set]`` is the text form).
+_UINT64_UNSET = 2**64 - 1
 
 #: How long to wait for systemd to settle a scope whose cgroup is already gone.
 RESULT_SETTLE_S = 3.0
@@ -498,6 +516,23 @@ def scope_argv(unit: str, limits: Limits, report_fd: int, argv: Sequence[str]) -
 
 # -- trackers -------------------------------------------------------------------
 
+#: The scope cgroup's files read for the memory figures (see SAMPLE_EVERY_S).
+_CGROUP_COUNTERS = ("cgroup.events", "memory.events", "memory.peak")
+
+
+def _counter(text: str | None, key: str | None) -> int | None:
+    """The integer under ``key`` in a ``key value`` cgroup file, or the whole file's (``None``)."""
+    if text is None:
+        return None
+    if key is None:
+        value = text.strip()
+    else:
+        value = next(
+            (v for k, _, v in (line.partition(" ") for line in text.splitlines()) if k == key),
+            "",
+        ).strip()
+    return int(value) if value.isascii() and value.isdigit() else None
+
 
 class _ScopeTracker:
     """The run is over when the scope's cgroup directory is gone."""
@@ -507,16 +542,131 @@ class _ScopeTracker:
     def __init__(self, unit: str, cgroup_dir: Path):
         self.unit = unit
         self.cgroup_dir = cgroup_dir
-        self.peak: int | None = None
+        #: Highest ``memory.peak`` read while processes were still in the
+        #: cgroup: a lower bound, never reported as the peak.
+        self.sampled_max: int | None = None
+        #: ``memory.peak`` read after ``cgroup.events`` said ``populated 0``.
+        self.final_peak: int | None = None
+        #: ``memory.events`` ``oom_kill`` from that same final read; None when
+        #: there was no final read (a live count could still grow).
+        self.oom_kills: int | None = None
+        #: The unit's MemoryPeak property, if this systemd records one.
+        self.unit_peak: int | None = None
+        self._fds: dict[str, int] = {}
+        self._epoll: Any = None
+        self._open()
+
+    def _open(self) -> None:
+        """Open the counters once and wake on ``cgroup.events`` changes.
+
+        The descriptors are opened up front because the read that matters
+        races systemd: between the cgroup emptying and systemd removing it
+        there are milliseconds, and a ``pread`` on an open descriptor skips
+        the path walk and open. (They do NOT outlive the cgroup: kernfs
+        answers ENODEV once it is removed.)
+
+        kernfs signals a ``cgroup.events`` change as EPOLLPRI, which
+        ``selectors`` cannot register (a kernfs file is always EPOLLIN-ready),
+        so this uses ``select.epoll`` directly; it has no FD_SETSIZE ceiling.
+        Without it (not Linux; a plain directory in tests, which epoll refuses
+        with EPERM) the hold loop polls, and only a poll that lands in the
+        empty-but-present window yields a final peak.
+        """
+        for name in _CGROUP_COUNTERS:
+            try:
+                self._fds[name] = os.open(self.cgroup_dir / name, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError:
+                pass
+        events_fd = self._fds.get("cgroup.events")
+        if events_fd is None or not hasattr(select, "epoll"):
+            return
+        try:
+            epoll = select.epoll()
+        except OSError:
+            return
+        try:
+            epoll.register(events_fd, select.EPOLLPRI | select.EPOLLERR)
+        except OSError:
+            epoll.close()
+            return
+        self._epoll = epoll
+
+    def _close(self) -> None:
+        """Drop the watch and the descriptors (a removed cgroup's would wake every poll)."""
+        if self._epoll is not None:
+            self._epoll.close()
+            self._epoll = None
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+
+    def _read(self, name: str) -> str | None:
+        fd = self._fds.get(name)
+        try:
+            if fd is not None:
+                # Through the watched descriptor this also re-arms EPOLLPRI.
+                return os.pread(fd, 4096, 0).decode(errors="replace")
+            return (self.cgroup_dir / name).read_text()
+        except OSError:
+            if fd is not None:
+                self._close()  # ENODEV: the cgroup is gone
+            return None
 
     def present(self) -> bool:
         return self.cgroup_dir.exists()
 
-    def sample(self) -> None:
+    def wait(self, timeout: float) -> bool:
+        """Block up to ``timeout`` for a cgroup change; False when there is no watch.
+
+        On a change, read the counters AT ONCE: the gap between the cgroup
+        emptying and systemd removing it is the only time the final
+        ``memory.peak`` can be read.
+        """
+        if self._epoll is None:
+            return False
         try:
-            self.peak = max(self.peak or 0, int((self.cgroup_dir / "memory.peak").read_text()))
-        except (OSError, ValueError):
-            pass
+            ready = self._epoll.poll(timeout)
+        except OSError:
+            self._close()
+            return False
+        if ready:
+            self.sample()
+        return True
+
+    def sample(self) -> None:
+        """Read ``memory.peak``; final when the cgroup was already empty before the read."""
+        if self.final_peak is not None:
+            return
+        populated = _counter(self._read("cgroup.events"), "populated")
+        if populated == 0:
+            # Empty: nothing is left to charge the cgroup, so what is read
+            # from here on is final. memory.events BEFORE memory.peak: removal
+            # is permanent, so a peak that was read always has its oom_kill
+            # count beside it.
+            oom_kills = _counter(self._read("memory.events"), "oom_kill")
+            peak = _counter(self._read("memory.peak"), None)
+            if peak is not None:
+                self.final_peak, self.oom_kills = peak, oom_kills
+                self._close()
+            return
+        peak = _counter(self._read("memory.peak"), None)
+        if peak is not None:
+            self.sampled_max = max(self.sampled_max or 0, peak)
+
+    def memory_peak(self) -> tuple[int | None, str | None]:
+        """``(bytes, peak_source)``; the source says whether it is a peak at all.
+
+        Only ``kernel`` and ``systemd`` values are peaks. ``sampled`` is the
+        highest value polled while the run was live, a lower bound (see
+        :data:`SAMPLE_EVERY_S`).
+        """
+        if self.final_peak is not None:
+            return self.final_peak, PEAK_KERNEL
+        if self.unit_peak is not None:
+            return self.unit_peak, PEAK_SYSTEMD
+        if self.sampled_max is not None:
+            return self.sampled_max, PEAK_SAMPLED
+        return None, None
 
     def signal(self, signum: int) -> None:
         # Every process in the scope, not only the leader's group: a setsid'd
@@ -557,14 +707,20 @@ class _ScopeTracker:
             if state in ("failed", "inactive") or time.monotonic() >= deadline:
                 break
             time.sleep(POLL_S)
+        # A failed unit is still loaded here: take systemd's own MemoryPeak
+        # (systemd >= 255; 252 omits the property) before reset-failed unloads it.
+        raw_peak = fields.get("MemoryPeak", "")
+        if raw_peak.isascii() and raw_peak.isdigit() and int(raw_peak) < _UINT64_UNSET:
+            self.unit_peak = int(raw_peak)
         if state == "failed":
             _run_quiet(["systemctl", "--user", "reset-failed", self.unit])
+        self._close()
         return fields.get("Result") or "unknown"
 
     def _show(self) -> dict[str, str] | None:
         code, text = _run_quiet(
             ["systemctl", "--user", "show", self.unit]
-            + ["-p", "Result", "-p", "LoadState", "-p", "ActiveState"]
+            + ["-p", "Result", "-p", "LoadState", "-p", "ActiveState", "-p", "MemoryPeak"]
         )
         if code != 0:
             return None
@@ -582,7 +738,7 @@ class _GroupTracker:
 
     def __init__(self, pgid: int):
         self.pgid = pgid
-        self.peak: int | None = None
+        self.oom_kills: int | None = None
 
     def present(self) -> bool:
         if not hasattr(os, "killpg"):
@@ -599,7 +755,14 @@ class _GroupTracker:
         return True
 
     def sample(self) -> None:
-        """No cgroup to read: the peak is not knowable here (left None)."""
+        """No cgroup to read: the peak is not knowable here."""
+
+    def wait(self, timeout: float) -> bool:
+        """Nothing to wake on: the hold loop sleeps instead."""
+        return False
+
+    def memory_peak(self) -> tuple[int | None, str | None]:
+        return None, None
 
     def signal(self, signum: int) -> None:
         if not hasattr(os, "killpg"):
@@ -639,19 +802,22 @@ def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]
 
     Reads to EOF: the write end closes either on a successful exec (it is
     close-on-exec by then) or when the process exits, whichever comes first.
+    ``selectors``, not ``select.select``: a long-lived ``lop`` (or an xdist
+    worker) can hold descriptors above FD_SETSIZE, where select() raises.
     """
     deadline = time.monotonic() + timeout
     data = b""
     eof = False
-    while not eof:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
-        if ready:
-            chunk = os.read(fd, 4096)
-            eof = not chunk
-            data += chunk
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while not eof:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if selector.select(min(remaining, 0.5)):
+                chunk = os.read(fd, 4096)
+                eof = not chunk
+                data += chunk
     timed_out = not eof
     cgroup: str | None = None
     errno: int | None = None
@@ -1009,7 +1175,7 @@ def _hold(
             code = proc.poll()
             if code is not None:
                 leader, leader_at = code, now
-                next_sample = now  # catch the peak before a fast teardown
+                next_sample = now  # sample at once: a fast teardown may follow
         present = tracker.present()
         if present and now >= next_sample:
             tracker.sample()
@@ -1046,7 +1212,10 @@ def _hold(
                 killed_at = now
         elif now - killed_at >= KILL_WAIT_S:
             break  # gave up: released below with teardown unproven
-        sleep(POLL_S)
+        # Wake early when the scope's cgroup changes (it emptied: read the
+        # final memory.peak before systemd removes it); otherwise one poll.
+        if not tracker.wait(POLL_S):
+            sleep(POLL_S)
     if leader is None:
         # Only reachable after a kill whose wait ran out with the leader alive
         # (unkillable, D state): never block the release on it forever.
@@ -1077,13 +1246,21 @@ def _hold(
     else:
         result, returncode = verdict, leader_code if leader_code is not None else 0
     overridden = result != verdict
+    peak, peak_source = tracker.memory_peak()
+    sampled = peak_source == PEAK_SAMPLED
     audit: dict[str, Any] = {
         "result": result,
         # The raw evidence behind a holder-decided result, kept beside it.
         "systemd_result": verdict if overridden and tracker.contained == "scope" else None,
         "leader_exit": leader_code if overridden else None,
         "contained": tracker.contained,
-        "memory_peak_bytes": tracker.peak,
+        # A polled maximum is a lower bound, so it never sits under the
+        # peak's name: exactly one of these two is set, and peak_source says
+        # where the figure came from (see SAMPLE_EVERY_S).
+        "memory_peak_bytes": None if sampled else peak,
+        "memory_sampled_max_bytes": peak if sampled else None,
+        "peak_source": peak_source,
+        "oom_kills": tracker.oom_kills,
         "linger_s": round(end - leader_at, 3) if leader_at is not None else None,
         "runtime_max_s": limits.runtime_max_s,
         "overrun": overrun or None,

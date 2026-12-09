@@ -1442,8 +1442,9 @@ class Lease:
         so the trail reads the same whichever path held the slot.
 
         ``extra`` adds fields to the ``release`` row (``heavy run``'s scope
-        evidence: unit, result, memory peak, linger, containment, whether
-        teardown was proven — see :mod:`local_operator.heavy_scope`). They are
+        evidence: unit, result, memory peak or sampled maximum with its
+        ``peak_source``, linger, containment, whether teardown was proven —
+        see :mod:`local_operator.heavy_scope`). They are
         appended as new top-level keys so existing readers, which look up the
         fields they know and render the rest generically
         (:func:`heavy_audit.describe`), keep working; a key that collides with

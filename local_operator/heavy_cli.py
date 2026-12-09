@@ -278,8 +278,9 @@ def run_command(
     # ancestor's slot.
     lease: heavy_lease.Lease | heavy_lease.InheritedLease | None = None
     exit_code: list[int] = []
-    #: heavy_scope's evidence for the release audit row (unit, result, peak,
-    #: linger, containment, teardown_proven); empty when nothing was spawned.
+    #: heavy_scope's evidence for the release audit row (unit, result, memory
+    #: peak or sampled maximum with peak_source, linger, containment,
+    #: teardown_proven); empty when nothing was spawned.
     evidence: dict[str, Any] = {}
     try:
         off = _queue_off_line()

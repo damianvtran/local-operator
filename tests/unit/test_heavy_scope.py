@@ -426,9 +426,167 @@ def test_lease_is_held_until_a_fake_cgroup_directory_is_gone(
     assert outcome.returncode == 0
     assert outcome.audit["teardown_proven"] is True
     assert outcome.audit["result"] == "collected"
-    assert outcome.audit["memory_peak_bytes"] == 123456
+    # No cgroup.events ever said the cgroup was empty, so 123456 was only ever
+    # a live sample: a lower bound, never filed under the peak's name.
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] == 123456
+    assert outcome.audit["peak_source"] == "sampled"
+    assert outcome.audit["oom_kills"] is None
     assert outcome.audit["linger_s"] >= 0.8
     assert not any("kill" in argv for argv in calls)
+
+
+def _hold_fake_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], show: str
+) -> heavy_scope.Outcome:
+    """``_hold`` over a fake cgroup dir holding ``files``, removed after 0.3 s."""
+    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (0, show))
+    cgroup = tmp_path / "lop-heavy-0-1-3.scope"
+    cgroup.mkdir()
+    for name, text in files.items():
+        (cgroup / name).write_text(text)
+    threading.Timer(0.3, cgroup.rename, args=(tmp_path / "gone",)).start()
+    leader = subprocess.Popen(["true"])
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-3.scope", cgroup)
+    return heavy_scope._hold(
+        leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
+    )
+
+
+def test_memory_peak_read_after_the_cgroup_emptied_is_the_kernels_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "memory.peak": "67108864\n",
+        "cgroup.events": "populated 0\nfrozen 0\n",
+        "memory.events": "low 0\nhigh 0\nmax 9\noom 1\noom_kill 1\noom_group_kill 0\n",
+    }
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    assert outcome.audit["peak_source"] == "kernel"
+    assert outcome.audit["memory_peak_bytes"] == 67108864
+    assert outcome.audit["memory_sampled_max_bytes"] is None
+    assert outcome.audit["oom_kills"] == 1
+
+
+def test_a_populated_cgroup_only_ever_yields_a_sampled_maximum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Still populated at every read (the kernel killed it between polls and
+    # systemd removed the cgroup before the empty state was seen).
+    files = {
+        "memory.peak": "3391488\n",
+        "cgroup.events": "populated 1\nfrozen 0\n",
+        "memory.events": "oom_kill 0\n",
+    }
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    assert outcome.audit["peak_source"] == "sampled"
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] == 3391488
+    # A live oom_kill count could still grow, so none is recorded.
+    assert outcome.audit["oom_kills"] is None
+
+
+def test_a_cgroup_without_memory_peak_records_no_peak_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"cgroup.events": "populated 0\n"}  # kernel < 5.19: no memory.peak
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    assert outcome.audit["peak_source"] is None
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] is None
+
+
+@pytest.mark.parametrize(
+    ("memory_peak", "source", "expected"),
+    [
+        ("67100000", "systemd", 67100000),
+        ("[not set]", "sampled", None),
+        (str(2**64 - 1), "sampled", None),
+    ],
+    ids=["recorded", "not-set", "uint64-max"],
+)
+def test_systemds_memory_peak_is_taken_before_reset_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_peak: str,
+    source: str,
+    expected: int | None,
+) -> None:
+    show = f"Result=oom-kill\nLoadState=loaded\nActiveState=failed\nMemoryPeak={memory_peak}\n"
+    files = {"memory.peak": "3391488\n", "cgroup.events": "populated 1\n"}
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, show)
+    assert outcome.audit["result"] == "oom-kill"
+    assert outcome.audit["peak_source"] == source
+    assert outcome.audit["memory_peak_bytes"] == expected
+    assert outcome.audit["memory_sampled_max_bytes"] == (None if expected else 3391488)
+
+
+# -- the trampoline's report pipe ------------------------------------------------------
+
+
+def test_report_is_read_to_eof_when_the_exec_closes_the_pipe() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"S/user.slice/lop-heavy-0-1-2.scope\n")
+        os.close(write_fd)  # what a successful exec does (close-on-exec)
+        started = time.monotonic()
+        assert heavy_scope._read_report(read_fd, 5.0) == (
+            "/user.slice/lop-heavy-0-1-2.scope",
+            None,
+            False,
+        )
+        assert time.monotonic() - started < 1.0
+    finally:
+        os.close(read_fd)
+
+
+def test_report_with_an_exec_errno_is_read_to_eof() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\nE2\n")
+        os.close(write_fd)
+        assert heavy_scope._read_report(read_fd, 5.0) == ("/x/lop-heavy-0-1-2.scope", 2, False)
+    finally:
+        os.close(read_fd)
+
+
+def test_report_times_out_when_nothing_is_written_and_the_pipe_stays_open() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        started = time.monotonic()
+        assert heavy_scope._read_report(read_fd, 0.3) == (None, None, True)
+        assert 0.3 <= time.monotonic() - started < 2.0
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_report_is_read_from_a_descriptor_above_fd_setsize() -> None:
+    # select() raised ValueError at this descriptor; the selector has no such ceiling.
+    import fcntl
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 2048:
+        # A soft limit of 1024 is common; raising it toward the hard limit is
+        # unprivileged, and it is restored below.
+        if hard != resource.RLIM_INFINITY and hard <= 2048:
+            pytest.skip(f"RLIMIT_NOFILE hard limit {hard} leaves no descriptor above 1024")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    try:
+        read_fd, write_fd = os.pipe()
+        # F_DUPFD: the lowest FREE descriptor >= 1500 (dup2 would close one in use).
+        high = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1500)
+        os.close(read_fd)
+        assert high >= 1500
+        try:
+            os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\n")
+            os.close(write_fd)
+            assert heavy_scope._read_report(high, 5.0) == ("/x/lop-heavy-0-1-2.scope", None, False)
+        finally:
+            os.close(high)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_a_cgroup_that_never_goes_is_killed_then_released_unproven(
@@ -707,7 +865,13 @@ def test_real_scope_happy_path_records_its_evidence(env: dict[str, str]) -> None
     assert row["exit"] == 7
     assert row["contained"] == "scope" and row["teardown_proven"] is True
     assert row["unit"].startswith("lop-heavy-0-") and row["result"] in ("collected", "exit-code")
-    assert row["memory_peak_bytes"] > 0 and row["memory_max_mb"] > 0
+    assert row["memory_max_mb"] > 0
+    # Exactly one figure, named for what it is (see heavy_scope.SAMPLE_EVERY_S).
+    if row["peak_source"] == "kernel":
+        assert row["memory_peak_bytes"] > 0 and "memory_sampled_max_bytes" not in row
+    else:
+        assert row["peak_source"] == "sampled", row
+        assert row["memory_sampled_max_bytes"] > 0 and "memory_peak_bytes" not in row
     assert "uncontained" not in err
     assert _slot_free()
 
@@ -773,10 +937,21 @@ def test_real_scope_memory_ceiling_ends_in_oom_kill() -> None:
     assert elapsed < 30
     assert outcome.returncode == 128 + signal.SIGKILL
     assert outcome.audit["result"] == "oom-kill"
-    # Sampled every poll, so the ceiling it hit is on record (systemd 252 has
-    # no MemoryPeak property; the cgroup's counter dies with the scope).
-    assert 32 * 1024 * 1024 < outcome.audit["memory_peak_bytes"] <= 64 * 1024 * 1024
     assert outcome.audit["teardown_proven"] is True
+    source = outcome.audit["peak_source"]
+    if source in ("kernel", "systemd"):
+        # The kernel's own high-water mark: the ceiling it was killed at.
+        assert 32 * 1024 * 1024 < outcome.audit["memory_peak_bytes"] <= 64 * 1024 * 1024
+        assert outcome.audit["memory_sampled_max_bytes"] is None
+    else:
+        # Only polls were seen: a lower bound (hosted CI once recorded 3.2 MiB),
+        # so it must be labelled as such and is held to no floor.
+        assert source == "sampled", outcome.audit
+        assert outcome.audit["memory_peak_bytes"] is None
+        assert 0 < outcome.audit["memory_sampled_max_bytes"] <= 64 * 1024 * 1024
+    if source == "kernel":
+        # memory.events was read with the final peak, after the kill.
+        assert outcome.audit["oom_kills"] >= 1
 
 
 @needs_scope
