@@ -145,23 +145,9 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # .github/workflows/full-suite.yml), so this is the targeted run a PR records
 # under `## Targeted test evidence`. Same merge-base rule as check-changed;
 # the selection rules and the always-on guard list live in the script.
-#
-# The pytest interpreter is $TEST_PYTHON, else this checkout's own .venv; the
-# script refuses (exit 2, printing the uv commands that build it) when it is
-# missing, too old, lacks pytest/xdist, or imports another checkout's
-# local_operator. Every worktree owns its venv (AGENTS.md): no fallback to the
-# primary checkout's. `PYTHON` is taken above, hence TEST_PYTHON. The script is
-# stdlib-only, so it is launched with the first of $TEST_PYTHON, .venv and
-# python3 that exists — only so that refusal can print.
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
-	launcher=python3; \
-	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
-		if [ -n "$$candidate" ] && command -v "$$candidate" >/dev/null 2>&1; then \
-			launcher="$$candidate"; break; \
-		fi; \
-	done; \
-	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence
+	.venv/bin/python scripts/affected_tests.py --since "$$base" --python .venv/bin/python --evidence
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test
