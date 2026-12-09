@@ -11,7 +11,10 @@ them). These three verbs give a shell, a script or an operator the same queue:
 * ``wait``   blocks until a slot is FREE and returns WITHOUT taking it, for a
   caller that only needs to know the machine is quiet;
 * ``run``    takes a slot, runs one command as a child holding it, and frees it
-  when the command exits (normally, on SIGINT/SIGTERM/SIGHUP, or killed);
+  once the run is provably over -- not merely when its leader exits: inside a
+  systemd user scope until the scope's cgroup is gone, else until its process
+  group is empty (:mod:`local_operator.heavy_scope`) -- normally, on
+  SIGINT/SIGTERM/SIGHUP, or killed;
 * ``status`` prints the ``lop services status`` row plus one line per holder.
 
 CONSTRAINTS. Locking semantics belong to ``heavy_lease`` and are reused, never
@@ -40,9 +43,9 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Sequence, TextIO
+from typing import Any, Callable, Sequence, TextIO, cast
 
-from local_operator import bounded_contract, heavy_audit, heavy_lease
+from local_operator import bounded_contract, heavy_audit, heavy_lease, heavy_scope
 
 #: ``EX_TEMPFAIL`` from sysexits.h: "try again later" is exactly what a full queue
 #: means, and it is distinct from the 1/2 a failing command usually returns.
@@ -191,8 +194,21 @@ def run_command(
     out: TextIO | None = None,
     start_by: float | None = None,
     clock: Callable[[], float] = time.time,
+    require_scope: bool = False,
+    runtime_max: int | None = None,
 ) -> int:
-    """Run ``argv`` holding a heavy-job slot; release it when the child exits.
+    """Run ``argv`` holding a heavy-job slot; release it once the run is provably over.
+
+    "Over" is decided by :mod:`local_operator.heavy_scope`, not by the
+    leader's exit: with a systemd user scope the slot is held until the
+    scope's cgroup is gone (MemoryMax/RuntimeMaxSec bound the run); without
+    one, until the child's process group is empty, disclosed as uncontained.
+    ``require_scope`` (``--require-scope``, or ``LOCAL_OPERATOR_HEAVY_SCOPE=
+    require``) refuses with :data:`heavy_scope.EXIT_NO_SCOPE` (69) before
+    queueing when no scope is possible. ``runtime_max`` (``--runtime-max``,
+    whole seconds, already range-checked by the parser) is the scope's
+    RuntimeMaxSec and wins over any other source; a run stopped at it exits
+    :data:`heavy_scope.EXIT_RUNTIME_EXCEEDED` (80).
 
     ``start_by`` (epoch seconds, ``--start-by``) is the latest the child may be
     spawned. It is checked AFTER the queue wait and immediately before
@@ -225,7 +241,11 @@ def run_command(
     the residual a self-backgrounded child already has (``heavy_lease``'s
     module docstring), not a second queue.
     """
-    out = out if out is not None else sys.stderr
+    # The one narrowing of `out` for this function. typeshed types
+    # `sys.stderr` as `TextIO | MaybeNone` (an Any), and an assignment of a
+    # partly-Any value narrows back to the declared `TextIO | None`; the cast
+    # keeps `out` a plain TextIO for heavy_scope's IO[str] parameters.
+    out = out if out is not None else cast(TextIO, sys.stderr)
     if not argv:
         # Refused before queueing: a slot taken for nothing would make every
         # other heavy job on the machine wait for it.
@@ -235,21 +255,21 @@ def run_command(
         print(tr("cli.services_heavy")(copy.no_command()), file=out)
         return 2
     received: list[int] = []
-    child: list[subprocess.Popen[bytes]] = []
-
-    #: Signals that arrived while no child existed yet, so nothing was forwarded.
-    unforwarded: list[int] = []
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        # Record only. heavy_scope's hold loop is the ONE path that forwards
+        # each recorded signal to the run (the whole scope or the process
+        # group), within one poll; signalling the leader's group here as well
+        # delivered one Ctrl-C to the leader twice. Before a child exists the
+        # record alone cancels: acquire() aborts on it, and heavy_scope.run
+        # never starts a payload once it is set.
         received.append(signum)
-        if not child:
-            unforwarded.append(signum)
-            return
-        try:
-            os.killpg(child[0].pid, signum)
-        except OSError:
-            pass  # already gone; the wait below returns on its own
 
+    # Refused before queueing, like a missing command: a slot taken for a run
+    # that will not start would make every other heavy job wait for nothing.
+    refused = heavy_scope.refuse_if_required(require_scope, out)
+    if refused is not None:
+        return refused
     previous = {sig: signal.signal(sig, _on_signal) for sig in _FORWARDED}
     # An InheritedLease when this `run` sits inside another leased command (see
     # heavy_lease.HEAVY_LEASE_INHERITED_ENV): acquire() returns it at once
@@ -258,6 +278,11 @@ def run_command(
     # ancestor's slot.
     lease: heavy_lease.Lease | heavy_lease.InheritedLease | None = None
     exit_code: list[int] = []
+    #: heavy_scope's evidence for the release audit row (unit, result, memory
+    #: peak or sampled maximum with peak_source — ``none``, never a missing
+    #: key, when no figure exists — linger, containment, teardown_proven);
+    #: empty when nothing was spawned.
+    evidence: dict[str, Any] = {}
     try:
         off = _queue_off_line()
         if off is not None:
@@ -355,41 +380,41 @@ def run_command(
         # inherited is cleared rather than handed to a child that lacks the fd.
         child_env = dict(os.environ)
         heavy_lease.export_marker(child_env, lease if fd is not None else None)
-        try:
-            proc = subprocess.Popen(
-                list(argv),
-                stdin=stdin,
-                pass_fds=inherited,
-                start_new_session=True,
-                env=child_env,
-            )
-        except OSError as exc:
-            # The shell's own codes: 127 "not found", 126 "found, not runnable".
-            print(f"{argv[0]}: {exc.strerror}", file=out)  # i18n: ignore OS error text
-            return 127 if isinstance(exc, FileNotFoundError) else 126
-        child.append(proc)
-        # A signal handled after Popen returned but before the append above saw
-        # no child and was only recorded; forward it now so the child is never
-        # left running with the slot held. Python runs handlers between
-        # bytecodes on this thread, so each signal lands in exactly one of the
-        # two paths. (Blocking signals with pthread_sigmask instead would not
-        # work: the child inherits the mask and would ignore what we forward.)
-        for signum in unforwarded:
-            try:
-                os.killpg(proc.pid, signum)
-            except OSError:
-                pass
-        if lease is not None:
-            lease.note_pgid(proc.pid)
-        # PEP 475: the handler runs inside wait() and wait() resumes, so the
-        # child's real exit status is what comes back after a forwarded signal.
-        exit_code.append(_exit_code(proc.wait()))
-        return exit_code[0]
+
+        def _on_spawn(proc: subprocess.Popen[bytes]) -> None:
+            # Signals are not forwarded here: a signal that arrived before or
+            # during the spawn stays in `received`, and heavy_scope's hold
+            # loop forwards it on its first poll (or, when the scope never
+            # started, nothing is spawned at all).
+            if lease is not None:
+                lease.note_pgid(proc.pid)
+
+        # Returns only once the run is provably over (scope cgroup absent) or
+        # as far as provable without a scope (process group empty), so the
+        # `finally` below can no longer free the slot while a child the leader
+        # left behind keeps working. The leader's real exit status comes back,
+        # also after a forwarded signal.
+        outcome = heavy_scope.run(
+            argv,
+            slot=lease.slot if isinstance(lease, heavy_lease.Lease) else None,
+            env=child_env,
+            stdin=stdin,
+            pass_fds=inherited,
+            received=received,
+            on_spawn=_on_spawn,
+            out=out,
+            limits=heavy_scope.resolve_limits(argv, child_env, runtime_max=runtime_max),
+            require=require_scope or heavy_scope.mode() == "require",
+        )
+        evidence.update(outcome.audit)
+        if outcome.ran:
+            exit_code.append(outcome.returncode)
+        return outcome.returncode
     finally:
         if lease is not None:
             # The child's code goes into the audit trail's release line; None
             # when the child never ran (spawn failure, signal before Popen).
-            lease.release(exit_code=exit_code[0] if exit_code else None)
+            lease.release(exit_code=exit_code[0] if exit_code else None, extra=evidence)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 

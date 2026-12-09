@@ -14,5 +14,12 @@
   "cli.services_heavy.audit_row": "kiểm toán tác vụ nặng: gần nhất {record}, {age} trước (nhật ký: {path})",
   "cli.services_heavy.start_by": "Thời điểm muộn nhất để lệnh bắt đầu: số giây epoch hoặc ISO-8601 có độ lệch hoặc Z (ví dụ 2026-11-19T08:05:00Z). Được kiểm tra sau khi chờ hàng đợi, ngay trước khi lệnh bắt đầu; nếu đã quá hạn, lệnh không chạy và mã thoát là 79",
   "cli.services_heavy.late_start": "bắt đầu trễ: hạn start-by {start_by} đã qua (hiện tại {now}, trễ {late} giây); lệnh không được bắt đầu",
-  "cli.services_heavy.not_start_by": "{value} không phải số giây epoch hay thời điểm ISO-8601 có độ lệch hoặc Z"
+  "cli.services_heavy.not_start_by": "{value} không phải số giây epoch hay thời điểm ISO-8601 có độ lệch hoặc Z",
+  "cli.services_heavy.require_scope": "Từ chối chạy (mã thoát 69) trừ khi lệnh có thể chạy trong một scope người dùng systemd có giới hạn bộ nhớ và thời gian chạy riêng; tương đương {env_name}=require",
+  "cli.services_heavy.uncontained": "uncontained: {reason}; lần chạy này không có giới hạn bộ nhớ hay thời gian chạy của systemd, và khe vẫn bị giữ cho đến khi nhóm tiến trình của nó trống",
+  "cli.services_heavy.scope_required": "đã từ chối: yêu cầu chạy cách ly (--require-scope hoặc {env_name}=require) nhưng không có scope người dùng systemd nào khả dụng ({reason}); lệnh không được bắt đầu",
+  "cli.services_heavy.runtime_max": "Thời gian chạy tối đa của lệnh, tính bằng số giây nguyên từ {low} đến {high} (mặc định {default}, hoặc --timeout của run_bounded.py được bao bọc cộng với thời gian ân hạn của nó); quá thời gian này, systemd sẽ dừng lần chạy và mã thoát là {code}",
+  "cli.services_heavy.not_runtime_max": "{value} không phải là số giây nguyên từ {low} đến {high}",
+  "cli.services_heavy.runtime_exceeded": "stopped: lần chạy đã vượt quá giới hạn thời gian chạy {limit} giây (mã thoát {code}); hãy tăng giới hạn bằng --runtime-max SECONDS, hoặc bằng --timeout trên run_bounded.py mà nó bao bọc",
+  "cli.services_heavy.teardown_unproven": "teardown unproven: một phần của lần chạy vẫn còn tồn tại {wait} giây sau SIGKILL; khe vẫn được giải phóng (mã thoát {code})"
 }

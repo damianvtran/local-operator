@@ -1,0 +1,1455 @@
+"""``local_operator/heavy_scope.py``: hold the heavy lease until the run is provably over.
+
+Why these cells exist: ``lop services heavy run`` used to release the slot when
+the payload's LEADER exited, so ``sh -c 'work & exit 0'`` freed the machine's
+only heavy slot while the work went on (node-2: 5 of 9 cohort runs still had a
+live scope after the payload returned). The cells prove the hold on the real
+path: a real systemd user scope where this host has one (skipped cleanly
+elsewhere, e.g. CI runners with no user bus), and the process-group fallback
+by fault injection everywhere. Real-scope cells drive ``heavy_scope`` (or a
+``lop`` subprocess on an ISOLATED config dir), never the node's own heavy
+slot, and each stays a few seconds long.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator import heavy_audit, heavy_cli, heavy_lease, heavy_scope
+from tests.unit import heavy_outer_scope
+
+pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# The host's answer OUTSIDE any heavy scope: a suite that itself runs in a
+# ``lop-heavy-*`` scope (node2, and slice 3's default) must not skip every
+# real-scope cell as ``nested-in-heavy-scope`` (see ``heavy_outer_scope``).
+_SCOPE = heavy_outer_scope.fresh_probe()
+needs_scope = pytest.mark.skipif(
+    not _SCOPE.available, reason=f"no systemd user scope here ({_SCOPE.reason})"
+)
+
+
+@pytest.fixture(autouse=True)
+def _outside_any_outer_heavy_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    heavy_outer_scope.neutralise(monkeypatch)
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    monkeypatch.setenv(heavy_lease.HEAVY_JOBS_SLOTS_ENV, "1")
+    monkeypatch.setenv("LOP_I18N", "0")
+    # Never run under (or require) an outer lease/scope switch from the caller.
+    monkeypatch.delenv(heavy_lease.HEAVY_LEASE_INHERITED_ENV, raising=False)
+    monkeypatch.delenv(heavy_scope.SCOPE_ENV, raising=False)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    return {**clean, "PYTHONPATH": str(ROOT)}
+
+
+def _lop(env: dict[str, str], *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        heavy_outer_scope.lop_argv("services", "heavy", "run", *args),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def _reap(proc: subprocess.Popen) -> None:  # type: ignore[type-arg]
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    proc.wait(timeout=10)
+
+
+def _wait_for(condition, timeout: float = 15.0) -> None:  # type: ignore[no-untyped-def]
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition never became true"
+        time.sleep(0.02)
+
+
+def _dead(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] == "Z"
+
+
+def _slot_free() -> bool:
+    lease = heavy_lease.try_acquire(heavy_lease.lease_dir(), 1)
+    if lease is None:
+        return False
+    lease.release()
+    return True
+
+
+def _events(event: str) -> list[dict[str, Any]]:
+    path = heavy_audit.audit_path(heavy_lease.lease_dir())
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [row for row in rows if row.get("event") == event]
+
+
+#: Every ``peak_source`` a real scope may record (heavy_scope.PEAK_*), with
+#: ``none`` for "no figure". Which one a host produces depends on its systemd
+#: and kernel: this host's systemd 252 never yields ``systemd``, hosted CI's
+#: (>= 255) can, so a real-scope cell must accept all of them. None is NOT a
+#: source: an absent peak is recorded explicitly, never as a missing key.
+_PEAK_SOURCES = (
+    heavy_scope.PEAK_KERNEL,
+    heavy_scope.PEAK_SYSTEMD,
+    heavy_scope.PEAK_SAMPLED,
+    heavy_scope.PEAK_NONE,
+)
+
+
+def _assert_peak_evidence(
+    row: dict[str, Any],
+    *,
+    nulls_dropped: bool,
+    peak_floor: int = 0,
+    ceiling: int | None = None,
+) -> str | None:
+    """Assert the row records exactly the figure its ``peak_source`` guarantees.
+
+    ``kernel``/``systemd`` are true peaks: ``memory_peak_bytes`` is set and
+    above ``peak_floor``. ``sampled`` is a polled lower bound: it sits only
+    under ``memory_sampled_max_bytes`` and is held to no floor (hosted CI once
+    recorded 3.2 MiB for a 64 MiB OOM). ``none`` means neither figure.
+    ``ceiling`` bounds whichever figure exists.
+
+    ``nulls_dropped``: an audit-log row omits None fields, so "unset" is an
+    absent key there; ``Outcome.audit`` always carries every key, so "unset"
+    is a present None. Each shape is held to its own form, but ``peak_source``
+    is PRESENT and enumerated in both: a missing key fails. Returns the source.
+    """
+
+    def unset(key: str) -> bool:
+        return key not in row if nulls_dropped else key in row and row[key] is None
+
+    assert "peak_source" in row, row
+    source = row["peak_source"]
+    assert source in _PEAK_SOURCES, row
+    if source in (heavy_scope.PEAK_KERNEL, heavy_scope.PEAK_SYSTEMD):
+        figure = row.get("memory_peak_bytes")
+        assert isinstance(figure, int) and figure > peak_floor, row
+        assert unset("memory_sampled_max_bytes"), row
+    elif source == heavy_scope.PEAK_SAMPLED:
+        figure = row.get("memory_sampled_max_bytes")
+        assert isinstance(figure, int) and figure > 0, row
+        assert unset("memory_peak_bytes"), row
+    else:
+        figure = None
+        assert unset("memory_peak_bytes") and unset("memory_sampled_max_bytes"), row
+    if figure is not None and ceiling is not None:
+        assert figure <= ceiling, row
+    return source
+
+
+_MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize("nulls_dropped", [True, False], ids=["audit-row", "outcome-audit"])
+@pytest.mark.parametrize(
+    ("source", "peak", "sampled"),
+    [
+        ("kernel", 60 * _MIB, None),
+        ("systemd", 60 * _MIB, None),
+        ("sampled", None, 3 * _MIB),
+        ("none", None, None),
+    ],
+    ids=["kernel", "systemd", "sampled", "none"],
+)
+def test_peak_evidence_helper_accepts_each_documented_source(
+    source: str, peak: int | None, sampled: int | None, nulls_dropped: bool
+) -> None:
+    # Fake rows, so the systemd branch (systemd >= 255, hosted CI only) is
+    # exercised on every host. The sampled row is far below the floor: a
+    # lower bound is never held to it.
+    full = {"peak_source": source, "memory_peak_bytes": peak, "memory_sampled_max_bytes": sampled}
+    row = {k: v for k, v in full.items() if v is not None} if nulls_dropped else full
+    got = _assert_peak_evidence(
+        row, nulls_dropped=nulls_dropped, peak_floor=32 * _MIB, ceiling=64 * _MIB
+    )
+    assert got == source
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # systemd/kernel are peaks: a missing, floor-low or over-ceiling figure fails.
+        {"peak_source": "systemd", "memory_sampled_max_bytes": 60 * _MIB},
+        {"peak_source": "systemd", "memory_peak_bytes": 3 * _MIB},
+        {"peak_source": "kernel", "memory_peak_bytes": 65 * _MIB},
+        # Exactly one figure, never both.
+        {"peak_source": "systemd", "memory_peak_bytes": 60 * _MIB, "memory_sampled_max_bytes": 1},
+        {"peak_source": "sampled", "memory_peak_bytes": 60 * _MIB},
+        {"peak_source": "sampled", "memory_sampled_max_bytes": 0},
+        # peak_source is always present: a missing key fails, figure or not
+        # (the second is the pre-`none` shape of an absent peak).
+        {"memory_peak_bytes": 60 * _MIB},
+        {},
+        # `none` means no figure; an undocumented source is refused.
+        {"peak_source": "none", "memory_peak_bytes": 60 * _MIB},
+        {"peak_source": "none", "memory_sampled_max_bytes": 1},
+        {"peak_source": "estimated", "memory_peak_bytes": 60 * _MIB},
+        # An audit-log row drops None fields: a stored null is a shape error.
+        {
+            "peak_source": "systemd",
+            "memory_peak_bytes": 60 * _MIB,
+            "memory_sampled_max_bytes": None,
+        },
+    ],
+)
+def test_peak_evidence_helper_rejects_rows_its_source_does_not_allow(row: dict[str, Any]) -> None:
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(row, nulls_dropped=True, peak_floor=32 * _MIB, ceiling=64 * _MIB)
+
+
+def test_peak_evidence_helper_requires_every_key_on_an_outcome_audit() -> None:
+    # Outcome.audit always carries both figures and the source, None or not.
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(
+            {"peak_source": "systemd", "memory_peak_bytes": 1}, nulls_dropped=False
+        )
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence({"memory_peak_bytes": None}, nulls_dropped=False)
+    # An absent peak is `none`, never a None source (the shape before `none`).
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(
+            {"peak_source": None, "memory_peak_bytes": None, "memory_sampled_max_bytes": None},
+            nulls_dropped=False,
+        )
+
+
+def _run(argv: list[str], **kw: Any) -> tuple[heavy_scope.Outcome, float, str]:
+    """``heavy_scope.run`` directly (no lease): outcome, wall seconds, stderr text."""
+    out = io.StringIO()
+    received: list[int] = kw.pop("received", [])
+    started = time.monotonic()
+    outcome = heavy_scope.run(
+        argv,
+        slot=kw.pop("slot", None),
+        env=kw.pop("env", dict(os.environ)),
+        stdin=subprocess.DEVNULL,
+        pass_fds=kw.pop("pass_fds", ()),
+        received=received,
+        on_spawn=kw.pop("on_spawn", lambda proc: None),
+        out=out,
+        **kw,
+    )
+    return outcome, time.monotonic() - started, out.getvalue()
+
+
+def _limits(memory_mb: int | None = 256, runtime_s: int = 60) -> heavy_scope.Limits:
+    return heavy_scope.Limits(
+        memory_max_mb=memory_mb, runtime_max_s=runtime_s, memory_source="test"
+    )
+
+
+NO_SCOPE = heavy_scope.Probe(False, "no-systemd-run")
+DARWIN = heavy_scope.Probe(False, "platform-darwin")
+
+
+# -- naming, argv, limits (pure) ---------------------------------------------------
+
+
+def test_unit_name_is_built_from_integers_only() -> None:
+    assert heavy_scope.unit_name(0, 4242, 1796800000.123) == "lop-heavy-0-4242-1796800000123.scope"
+    assert heavy_scope.unit_name(None, 7, 1.5) == "lop-heavy-n-7-1500.scope"
+
+
+def test_caller_strings_only_ever_follow_the_separator() -> None:
+    # A hostile payload shaped like systemd-run options must stay payload.
+    hostile = ["--unit=evil.scope", "-p", "MemoryMax=infinity", "--", "$(reboot)"]
+    argv = heavy_scope.scope_argv("lop-heavy-0-1-2.scope", _limits(6800, 3600), 9, hostile)
+    separator = argv.index("--")
+    options = argv[:separator]
+    assert options == [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--unit=lop-heavy-0-1-2.scope",
+        "-p",
+        "MemoryMax=6800M",
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        "RuntimeMaxSec=3600",
+        "-p",
+        f"TimeoutStopSec={heavy_scope.SCOPE_STOP_TIMEOUT_S}",
+    ]
+    # After `--`: the fixed trampoline, the report fd, then the payload verbatim.
+    assert argv[separator + 1 : separator + 5] == [sys.executable, "-I", "-S", "-c"]
+    assert argv[separator + 6] == "9"
+    assert argv[separator + 7 :] == hostile
+
+
+def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
+    argv = heavy_scope.scope_argv("u.scope", _limits(None), 3, ["true"])
+    assert "MemoryMax=infinity" in argv and "MemorySwapMax=0" in argv
+
+
+@pytest.mark.parametrize(
+    ("argv", "inherited", "expected"),
+    [
+        (["make", "test"], None, (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default")),
+        (
+            [".venv/bin/python", "scripts/run_bounded.py", "--memory-mb", "6800", "--", "pytest"],
+            None,
+            (6800, "run_bounded"),
+        ),
+        (
+            ["python", "/x/run_bounded.py", "--memory-mb=8000", "--", "pytest"],
+            None,
+            (8000, "run_bounded"),
+        ),
+        (["make", "test"], "3926", (3926, "inherited")),
+        # An explicit flag may tighten, never widen or disable, an inherited ceiling.
+        (
+            ["python", "run_bounded.py", "--memory-mb", "2400", "--", "x"],
+            "3926",
+            (2400, "run_bounded+inherited"),
+        ),
+        (
+            ["python", "run_bounded.py", "--memory-mb", "9000", "--", "x"],
+            "3926",
+            (3926, "run_bounded+inherited"),
+        ),
+        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], "3926", (3926, "inherited")),
+        # Deliberately disabled with no inherited ceiling: no MemoryMax.
+        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], None, (None, "run_bounded")),
+        # The payload's own flags after run_bounded's `--` are not the runner's.
+        (
+            ["python", "run_bounded.py", "--", "tool", "--memory-mb", "1"],
+            None,
+            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default"),
+        ),
+    ],
+)
+def test_memory_max_reuses_the_callers_ceiling(
+    argv: list[str], inherited: str | None, expected: tuple[int | None, str]
+) -> None:
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
+    limits = heavy_scope.resolve_limits(argv, environ)
+    assert (limits.memory_max_mb, limits.memory_source) == expected
+
+
+def test_runtime_max_default_is_two_hours() -> None:
+    limits = heavy_scope.resolve_limits(["make", "test"], {})
+    assert limits.runtime_max_s == heavy_scope.DEFAULT_RUNTIME_MAX_S == 7200
+
+
+def test_runtime_max_follows_an_explicit_run_bounded_timeout_in_either_direction() -> None:
+    # F3 / disposition 2: the caller's own bound wins, also when it is SHORTER
+    # than the default (it used to be max(3600, ...), which could only raise).
+    short = heavy_scope.resolve_limits(
+        ["python", "run_bounded.py", "--timeout", "600", "--", "x"], {}
+    )
+    assert short.runtime_max_s == 600 + int(heavy_scope.RUN_BOUNDED_DEFAULT_GRACE_S) + (
+        heavy_scope.RUN_BOUNDED_MARGIN_S
+    )
+    long = heavy_scope.resolve_limits(
+        ["python", "run_bounded.py", "--timeout", "9000", "--grace", "20", "--", "x"], {}
+    )
+    assert long.runtime_max_s == 9000 + 20 + heavy_scope.RUN_BOUNDED_MARGIN_S
+
+
+@pytest.mark.parametrize("explicit", [5, 100_000])
+def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> None:
+    argv = ["python", "run_bounded.py", "--timeout", "600", "--", "x"]
+    limits = heavy_scope.resolve_limits(argv, {}, runtime_max=explicit)
+    assert limits.runtime_max_s == explicit
+    assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
+
+
+def _main_exit(monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[int, list[list[str]]]:
+    """``lop services heavy run <args>`` through the real ``cli.main``, in-process.
+
+    Every ``subprocess.Popen`` is recorded (and still delegated) so a cell can
+    prove what was or was not spawned; returns the exit code and those argvs.
+    """
+    from local_operator import cli
+
+    spawned: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(argv: Any, *a: Any, **kw: Any) -> Any:
+        spawned.append([str(part) for part in (argv if isinstance(argv, list) else [argv])])
+        return real_popen(argv, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(sys, "argv", ["lop", "services", "heavy", "run", *args])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    return int(exited.value.code or 0), spawned
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "0",
+        "-1",
+        "1.5",
+        "1e3",
+        "inf",
+        "nan",
+        "",
+        "abc",
+        "604801",
+        "5; reboot",
+        # int() accepted every one of these (review R2-2): whitespace, a sign,
+        # digit-group underscores, non-ASCII decimal digits, leading zeros.
+        " 5",
+        "5 ",
+        "5\n",
+        "+5",
+        "5_000",
+        "\uff15",  # fullwidth 5
+        "\u0665",  # Arabic-Indic 5
+        "007",
+    ],
+)
+def test_runtime_max_rejects_anything_but_a_whole_number_in_range(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str
+) -> None:
+    with pytest.raises(ValueError):
+        heavy_scope.parse_runtime_max(text)
+    # And on the real CLI path: a usage error before the queue, so neither
+    # systemd-run nor the payload is ever spawned and no slot is taken.
+    marker = tmp_path / "ran"
+    code, spawned = _main_exit(monkeypatch, "--runtime-max", text, "--", "touch", str(marker))
+    assert code == 2
+    assert not [argv for argv in spawned if "systemd-run" in argv[0]], spawned
+    assert not marker.exists()
+    assert _events("take") == []
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="LANG is the OS locale source only on Linux"
+)
+@pytest.mark.parametrize(
+    "flag, value, french",
+    [
+        (
+            "--runtime-max",
+            "1.5",
+            "'1.5' n’est pas un nombre entier de secondes compris entre 1 et 604800",
+        ),
+        (
+            "--start-by",
+            "soon",
+            "'soon' n’est ni un nombre de secondes epoch ni une heure ISO-8601",
+        ),
+    ],
+)
+def test_cli_type_errors_render_in_the_users_locale(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+    value: str,
+    french: str,
+) -> None:
+    # Review R2-1: these errors are raised inside parse_args, before startup
+    # activates the process locale, so tr() painted English for a French user.
+    # They must use the help-locale render, like _positive_seconds.
+    monkeypatch.delenv("LOP_I18N", raising=False)
+    monkeypatch.delenv("LOP_LANG", raising=False)
+    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LANG", "fr_FR.UTF-8")
+    code, _ = _main_exit(monkeypatch, flag, value, "--", "true")
+    assert code == 2
+    assert french in capsys.readouterr().err
+
+
+def test_runtime_max_accepts_the_range_ends() -> None:
+    assert heavy_scope.parse_runtime_max("1") == heavy_scope.RUNTIME_MAX_MIN_S
+    assert heavy_scope.parse_runtime_max("604800") == heavy_scope.RUNTIME_MAX_MAX_S
+
+
+def test_exit_codes_are_distinct_and_clear_of_shell_conventions() -> None:
+    codes = {
+        heavy_scope.EXIT_NO_SCOPE,
+        heavy_scope.EXIT_RUNTIME_EXCEEDED,
+        heavy_scope.EXIT_BACKSTOP_KILLED,
+        heavy_scope.EXIT_TEARDOWN_UNPROVEN,
+        heavy_cli.EXIT_TIMED_OUT,
+        heavy_cli.EXIT_LATE_START,
+    }
+    assert len(codes) == 6
+    assert not codes & {0, 1, 2, 124, 125, 126, 127, 137, 143}
+    assert max(codes) < 124
+
+
+# -- release audit extra ---------------------------------------------------------------
+
+
+def test_release_extra_adds_fields_but_never_overrides_core_ones(env: dict[str, str]) -> None:
+    lease = heavy_lease.try_acquire(heavy_lease.lease_dir(), 1, command="pytest")
+    assert lease is not None
+    lease.release(
+        exit_code=-9,
+        extra={
+            "unit": "lop-heavy-0-1-2.scope",
+            "teardown_proven": True,
+            "exit": 0,
+            "slot": 99,
+            "pid": 1,
+            "linger_s": None,
+        },
+    )
+    (row,) = _events("release")
+    assert row["exit"] == 137 and row["slot"] == 0 and row["pid"] == os.getpid()
+    assert row["unit"] == "lop-heavy-0-1-2.scope" and row["teardown_proven"] is True
+    assert "linger_s" not in row  # None is dropped, as for every audit field
+    # The status renderer still reads it (unknown keys render generically).
+    assert "teardown_proven=True" in heavy_audit.describe(row)
+
+
+# -- the hold loop, with a fake cgroup directory -----------------------------------------
+
+
+def test_lease_is_held_until_a_fake_cgroup_directory_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        heavy_scope,
+        "_run_quiet",
+        lambda argv, timeout=0: (calls.append(list(argv)), (0, "LoadState=not-found\n"))[1],
+    )
+    cgroup = tmp_path / "lop-heavy-0-1-2.scope"
+    cgroup.mkdir()
+    (cgroup / "memory.peak").write_text("123456\n")
+    leader = subprocess.Popen(["true"])
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-2.scope", cgroup)
+    _remove_after_first_sample(monkeypatch, tracker, after=1.0)
+    started = time.monotonic()
+    outcome = heavy_scope._hold(
+        leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.9  # the leader exited at once; the cgroup decided
+    assert outcome.returncode == 0
+    assert outcome.audit["teardown_proven"] is True
+    assert outcome.audit["result"] == "collected"
+    # No cgroup.events ever said the cgroup was empty, so 123456 was only ever
+    # a live sample: a lower bound, never filed under the peak's name.
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] == 123456
+    assert outcome.audit["peak_source"] == "sampled"
+    assert outcome.audit["oom_kills"] is None
+    assert outcome.audit["linger_s"] >= 0.8
+    assert not any("kill" in argv for argv in calls)
+
+
+def _remove_after_first_sample(
+    monkeypatch: pytest.MonkeyPatch, tracker: heavy_scope._ScopeTracker, *, after: float
+) -> list[int]:
+    """Remove the fake cgroup ``after`` seconds past the hold loop's FIRST sample.
+
+    Event-driven, not wall-clock from test start: a timer armed before the
+    leader spawned and the tracker opened its files could fire first on a
+    loaded xdist worker, and then nothing is ever sampled. Arming it from
+    inside the first ``sample()`` makes what is read independent of
+    scheduling speed; a slow worker only delays the removal. Returns the
+    number of counter descriptors open at that first sample.
+    """
+    real = tracker.sample
+    open_at_first: list[int] = []
+
+    def sample() -> None:
+        if not open_at_first:
+            open_at_first.append(len(tracker._fds))
+            real()
+            gone = tracker.cgroup_dir.with_name("gone")
+            threading.Timer(after, tracker.cgroup_dir.rename, args=(gone,)).start()
+            return
+        real()
+
+    monkeypatch.setattr(tracker, "sample", sample)
+    return open_at_first
+
+
+def _hold_fake_cgroup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    show: str,
+    *,
+    code: int = 0,
+) -> heavy_scope.Outcome:
+    """``_hold`` over a fake cgroup dir holding ``files``, removed 0.3 s after the first sample."""
+    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (code, show))
+    cgroup = tmp_path / "lop-heavy-0-1-3.scope"
+    cgroup.mkdir()
+    for name, text in files.items():
+        (cgroup / name).write_text(text)
+    leader = subprocess.Popen(["true"])
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-3.scope", cgroup)
+    _remove_after_first_sample(monkeypatch, tracker, after=0.3)
+    return heavy_scope._hold(
+        leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
+    )
+
+
+def test_memory_peak_read_after_the_cgroup_emptied_is_the_kernels_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "memory.peak": "67108864\n",
+        "cgroup.events": "populated 0\nfrozen 0\n",
+        "memory.events": "low 0\nhigh 0\nmax 9\noom 1\noom_kill 1\noom_group_kill 0\n",
+    }
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    assert outcome.audit["peak_source"] == "kernel"
+    assert outcome.audit["memory_peak_bytes"] == 67108864
+    assert outcome.audit["memory_sampled_max_bytes"] is None
+    assert outcome.audit["oom_kills"] == 1
+
+
+def test_a_populated_cgroup_only_ever_yields_a_sampled_maximum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Still populated at every read (the kernel killed it between polls and
+    # systemd removed the cgroup before the empty state was seen).
+    files = {
+        "memory.peak": "3391488\n",
+        "cgroup.events": "populated 1\nfrozen 0\n",
+        "memory.events": "oom_kill 0\n",
+    }
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    assert outcome.audit["peak_source"] == "sampled"
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] == 3391488
+    # A live oom_kill count could still grow, so none is recorded.
+    assert outcome.audit["oom_kills"] is None
+
+
+def _status(env: dict[str, str]) -> str:
+    """A real ``lop services heavy status`` on the isolated config: its stdout+stderr."""
+    proc = subprocess.run(
+        heavy_outer_scope.lop_argv("services", "heavy", "status"),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("epoll", [True, False], ids=["epoll", "no-epoll"])
+def test_a_cgroup_without_memory_peak_records_no_peak_at_all(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, epoll: bool
+) -> None:
+    if not epoll:
+        # The seam test_counter_descriptors_… uses: no watch, sampling only.
+        def no_epoll() -> Any:
+            raise OSError(24, "Too many open files")
+
+        monkeypatch.setattr(heavy_scope.select, "epoll", no_epoll)
+    files = {"cgroup.events": "populated 0\n"}  # kernel < 5.19: no memory.peak
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, "LoadState=not-found\n")
+    # Absent is stated, not implied: `none`, never None (which the audit log
+    # would drop) and never a zero figure.
+    assert outcome.audit["peak_source"] == heavy_scope.PEAK_NONE == "none"
+    assert outcome.audit["memory_peak_bytes"] is None
+    assert outcome.audit["memory_sampled_max_bytes"] is None
+    # Through the real lease's release row and a real `heavy status`.
+    lease = heavy_lease.try_acquire(heavy_lease.lease_dir(), 1, command="pytest")
+    assert lease is not None
+    lease.release(exit_code=outcome.returncode, extra=outcome.audit)
+    (row,) = _events("release")
+    assert _assert_peak_evidence(row, nulls_dropped=True) == "none"
+    assert "memory_peak_bytes" not in row and "memory_sampled_max_bytes" not in row
+    assert "peak_source=none" in heavy_audit.describe(row)
+    assert "peak_source=none" in _status(env)
+
+
+def test_a_real_heavy_run_with_no_peak_figure_says_peak_source_none(env: dict[str, str]) -> None:
+    # The process-group fallback has no cgroup, so no figure of any kind: the
+    # release row and `heavy status` must still name the source, as `none`.
+    proc = _lop({**env, heavy_scope.SCOPE_ENV: "off"}, "--", "true")
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0, err
+    (row,) = _events("release")
+    assert row["contained"] == "uncontained" and row["uncontained_reason"] == "off-by-env"
+    assert _assert_peak_evidence(row, nulls_dropped=True) == "none"
+    (line,) = [ln for ln in _status(env).splitlines() if " release " in f" {ln} "]
+    assert "peak_source=none" in line, line
+    assert "memory_peak_bytes" not in line and "memory_sampled_max_bytes" not in line
+
+
+@pytest.mark.parametrize(
+    ("memory_peak", "source", "expected"),
+    [
+        ("67100000", "systemd", 67100000),
+        ("[not set]", "sampled", None),
+        (str(2**64 - 1), "sampled", None),
+    ],
+    ids=["recorded", "not-set", "uint64-max"],
+)
+def test_systemds_memory_peak_is_taken_before_reset_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    memory_peak: str,
+    source: str,
+    expected: int | None,
+) -> None:
+    show = f"Result=oom-kill\nLoadState=loaded\nActiveState=failed\nMemoryPeak={memory_peak}\n"
+    files = {"memory.peak": "3391488\n", "cgroup.events": "populated 1\n"}
+    outcome = _hold_fake_cgroup(tmp_path, monkeypatch, files, show)
+    assert outcome.audit["result"] == "oom-kill"
+    assert outcome.audit["peak_source"] == source
+    assert outcome.audit["memory_peak_bytes"] == expected
+    assert outcome.audit["memory_sampled_max_bytes"] == (None if expected else 3391488)
+
+
+def _open_fds() -> set[str]:
+    return set(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc/self/fd")
+@pytest.mark.parametrize(
+    ("code", "show", "result"),
+    [(0, "LoadState=not-found\n", "collected"), (1, "", "unknown")],
+    ids=["collected", "unknown"],
+)
+def test_counter_descriptors_are_closed_on_every_result_path_without_epoll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, show: str, result: str
+) -> None:
+    # No watch (epoll creation fails), and still populated at every read, so
+    # the final-peak path never closes them: only result() can. Its early
+    # ``collected``/``unknown`` returns once skipped that close.
+    def no_epoll() -> Any:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(heavy_scope.select, "epoll", no_epoll)
+    cgroup = tmp_path / "lop-heavy-0-1-4.scope"
+    cgroup.mkdir()
+    files = {"memory.peak": "4096\n", "cgroup.events": "populated 1\n", "memory.events": ""}
+    for name, text in files.items():
+        (cgroup / name).write_text(text)
+    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (code, show))
+    leader = subprocess.Popen(["true"])
+    leader.wait()  # its own descriptors are gone before the baseline is taken
+    before = _open_fds()
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-4.scope", cgroup)
+    assert tracker._epoll is None and len(tracker._fds) == 3  # the leak's precondition
+    opened = _remove_after_first_sample(monkeypatch, tracker, after=0.0)
+    outcome = heavy_scope._hold(
+        leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
+    )
+    assert opened == [3] and outcome.audit["result"] == result
+    assert outcome.audit["peak_source"] == "sampled"
+    assert _open_fds() - before == set()
+
+
+# -- the trampoline's report pipe ------------------------------------------------------
+
+
+def test_report_is_read_to_eof_when_the_exec_closes_the_pipe() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"S/user.slice/lop-heavy-0-1-2.scope\n")
+        os.close(write_fd)  # what a successful exec does (close-on-exec)
+        started = time.monotonic()
+        assert heavy_scope._read_report(read_fd, 5.0) == (
+            "/user.slice/lop-heavy-0-1-2.scope",
+            None,
+            False,
+        )
+        assert time.monotonic() - started < 1.0
+    finally:
+        os.close(read_fd)
+
+
+def test_report_with_an_exec_errno_is_read_to_eof() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\nE2\n")
+        os.close(write_fd)
+        assert heavy_scope._read_report(read_fd, 5.0) == ("/x/lop-heavy-0-1-2.scope", 2, False)
+    finally:
+        os.close(read_fd)
+
+
+def test_report_times_out_when_nothing_is_written_and_the_pipe_stays_open() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        started = time.monotonic()
+        assert heavy_scope._read_report(read_fd, 0.3) == (None, None, True)
+        assert 0.3 <= time.monotonic() - started < 2.0
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_report_is_read_from_a_descriptor_above_fd_setsize() -> None:
+    # select() raised ValueError at this descriptor; the selector has no such ceiling.
+    import fcntl
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 2048:
+        # A soft limit of 1024 is common; raising it toward the hard limit is
+        # unprivileged, and it is restored below.
+        if hard != resource.RLIM_INFINITY and hard <= 2048:
+            pytest.skip(f"RLIMIT_NOFILE hard limit {hard} leaves no descriptor above 1024")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    try:
+        read_fd, write_fd = os.pipe()
+        # F_DUPFD: the lowest FREE descriptor >= 1500 (dup2 would close one in use).
+        high = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1500)
+        os.close(read_fd)
+        assert high >= 1500
+        try:
+            os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\n")
+            os.close(write_fd)
+            assert heavy_scope._read_report(high, 5.0) == ("/x/lop-heavy-0-1-2.scope", None, False)
+        finally:
+            os.close(high)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_a_cgroup_that_never_goes_is_killed_then_released_unproven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        heavy_scope, "_run_quiet", lambda argv, timeout=0: (calls.append(list(argv)), (0, ""))[1]
+    )
+    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.3)
+    monkeypatch.setattr(heavy_scope, "KILL_WAIT_S", 0.3)
+    cgroup = tmp_path / "stuck.scope"
+    cgroup.mkdir()
+    leader = subprocess.Popen(["true"])
+    outcome = heavy_scope._hold(
+        leader,
+        heavy_scope._ScopeTracker("stuck.scope", cgroup),
+        _limits(runtime_s=0),
+        [],
+        bounded=True,
+        clock=time.monotonic,
+        sleep=time.sleep,
+    )
+    assert outcome.audit["overrun"] is True and outcome.audit["killed"] is True
+    # It could not prove the run ended, so it never says so, and the exit
+    # status is the give-up's own, never the leader's 0.
+    assert outcome.audit["teardown_proven"] is False
+    assert outcome.audit["result"] == "teardown-unproven"
+    assert outcome.audit["leader_exit"] == 0
+    assert outcome.returncode == heavy_scope.EXIT_TEARDOWN_UNPROVEN
+    assert ["systemctl", "--user", "kill", "--signal=SIGKILL", "stuck.scope"] in calls
+    # F2b: a give-up never leaves the (possibly failed) unit loaded.
+    assert ["systemctl", "--user", "reset-failed", "stuck.scope"] in calls
+
+
+# -- fallback (no scope), by fault injection --------------------------------------------
+
+
+def test_no_disclosure_line_when_no_slot_is_held() -> None:
+    # Queue off / unsupported platform: no slot, so "the slot is held until
+    # the group is empty" would be false; the group wait still applies.
+    outcome, elapsed, err = _run(["sh", "-c", "sleep 1 & exit 0"], scope_probe=NO_SCOPE)
+    assert err == "" and elapsed >= 0.9
+    assert outcome.audit["contained"] == "uncontained"
+
+
+def test_without_killpg_only_the_leader_is_awaited(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows has no process groups: degrade to the old leader-only wait
+    # instead of raising AttributeError mid-run.
+    tracker = heavy_scope._GroupTracker(os.getpid())
+    monkeypatch.delattr(os, "killpg")
+    assert tracker.present() is False
+    tracker.signal(signal.SIGTERM)  # a no-op, never an AttributeError
+
+
+def test_without_a_scope_the_hold_waits_for_the_whole_process_group() -> None:
+    outcome, elapsed, err = _run(
+        ["sh", "-c", "sleep 1.5 & exit 0"], slot=0, scope_probe=NO_SCOPE, limits=_limits()
+    )
+    assert outcome.returncode == 0 and outcome.ran
+    assert elapsed >= 1.4  # the background sleep, not the leader, decided
+    assert outcome.audit["contained"] == "uncontained"
+    assert outcome.audit["uncontained_reason"] == "no-systemd-run"
+    assert outcome.audit["group_empty"] is True
+    # An empty group is not a certificate (a setsid'd child leaves it).
+    assert outcome.audit["teardown_proven"] is False
+    assert "uncontained: no-systemd-run" in err
+
+
+def test_without_a_scope_a_lingering_group_is_killed_past_its_bound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.5)
+    pid_file = tmp_path / "pid"
+    outcome, elapsed, _ = _run(
+        ["sh", "-c", f"sleep 30 & echo $! > {pid_file}; exit 0"],
+        scope_probe=NO_SCOPE,
+        limits=_limits(runtime_s=0),
+    )
+    assert elapsed < 10
+    assert outcome.audit["overrun"] is True and outcome.audit["group_empty"] is True
+    # The leader's 0 would read as success: the backstop's own code instead.
+    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
+    assert outcome.audit["result"] == "backstop-killed" and outcome.audit["leader_exit"] == 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+
+def test_a_scope_that_fails_to_start_degrades_and_runs_the_payload_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # systemd-run exiting 1 before the trampoline ran: the payload never ran.
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "exit 1"])
+    marker = tmp_path / "ran"
+    outcome, _, err = _run(
+        ["sh", "-c", f"echo x >> {marker}"],
+        slot=0,
+        scope_probe=heavy_scope.Probe(True),
+        limits=_limits(),
+    )
+    assert outcome.returncode == 0
+    assert marker.read_text() == "x\n"
+    assert outcome.audit["uncontained_reason"] == "scope-start-failed"
+    assert "uncontained: scope-start-failed" in err
+
+
+def test_a_scope_that_fails_to_start_under_require_refuses_without_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "exit 1"])
+    marker = tmp_path / "ran"
+    outcome, _, err = _run(
+        ["touch", str(marker)], scope_probe=heavy_scope.Probe(True), limits=_limits(), require=True
+    )
+    assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and not outcome.ran
+    assert not marker.exists()
+    assert "refused:" in err
+
+
+@pytest.mark.parametrize("how", ["flag", "env"])
+def test_require_scope_exits_69_before_taking_a_slot(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, how: str
+) -> None:
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: NO_SCOPE)
+    if how == "env":
+        monkeypatch.setenv(heavy_scope.SCOPE_ENV, "require")
+    marker = tmp_path / "ran"
+    out = io.StringIO()
+    rc = heavy_cli.run_command(["touch", str(marker)], 5, out=out, require_scope=how == "flag")
+    assert rc == heavy_scope.EXIT_NO_SCOPE == 69
+    assert not marker.exists()
+    assert "no-systemd-run" in out.getvalue()
+    assert _events("take") == []  # refused before queueing
+
+
+def test_off_with_a_setsid_escape_releases_promptly_and_says_unproven(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    # Moved here from test_heavy_cli: a descendant that leaves the process
+    # group still holds a duplicate of the lock fd; the explicit LOCK_UN frees
+    # the slot for every duplicate. Without a scope that escape is
+    # unobservable, which the audit row must admit.
+    pid_file = tmp_path / "escaped.pid"
+    proc = _lop(
+        {**env, heavy_scope.SCOPE_ENV: "off"},
+        "--",
+        "sh",
+        "-c",
+        f"setsid sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}",
+    )
+    _, err = proc.communicate(timeout=60)
+    escaped = int(pid_file.read_text())
+    try:
+        assert proc.returncode == 0, err
+        assert "uncontained: off-by-env" in err
+        (row,) = _events("release")
+        assert row["contained"] == "uncontained" and row["teardown_proven"] is False
+        assert row["uncontained_reason"] == "off-by-env"
+        assert _slot_free()
+    finally:
+        os.kill(escaped, signal.SIGKILL)
+
+
+# -- the defect, through the real CLI (fails on main) --------------------------------------
+
+
+def test_leader_exit_with_lingering_children_keeps_the_slot(env: dict[str, str]) -> None:
+    # On main the slot was free as soon as `sh` exited, ~3 s before the work did.
+    proc = _lop(env, "--", "sh", "-c", "sleep 3 & exit 0")
+    try:
+        _wait_for(lambda: bool(_events("take")))
+        time.sleep(1.5)  # the leader is long gone; its child is still sleeping
+        held_meanwhile = not _slot_free()
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0, err
+    assert held_meanwhile
+    (row,) = _events("release")
+    assert row["held_s"] >= 2.9
+    assert row["linger_s"] >= 2.0
+    assert row["contained"] == ("scope" if _SCOPE.available else "uncontained")
+    assert _slot_free()
+
+
+# A cgroup as node2's suites see it: the whole pytest run inside a heavy scope.
+_OUTER = "/user.slice/user-1000.slice/user@1000.service/app.slice/lop-heavy-0-4242-1.scope"
+
+
+def test_a_simulated_outer_heavy_scope_is_nested_until_neutralised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Negative control first: the simulation really takes the nested path
+    # (this is the state that made two cells read ``outer-scope``)...
+    monkeypatch.setattr(heavy_scope, "_own_cgroup", lambda path=None: _OUTER)
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "nested-in-heavy-scope", nested=True)
+    # ...and the neutraliser, layered on top of it, gives back exactly the
+    # host's answer outside any scope, without touching the other checks.
+    heavy_outer_scope.neutralise(monkeypatch)
+    assert heavy_scope._probe() == _SCOPE == heavy_scope.probe()
+    assert heavy_outer_scope.strip_outer(_OUTER) == _OUTER.rsplit("/", 1)[0]
+
+
+@pytest.mark.parametrize("hermetic", [True, False])
+def test_lingering_children_inside_a_simulated_outer_scope_assert_the_right_containment(
+    env: dict[str, str], hermetic: bool
+) -> None:
+    # The real CLI, made to believe it runs inside an outer heavy scope. Raw,
+    # it is nested and records ``outer-scope`` (proving the simulation reaches
+    # the child); hermetic, the cell sees what it sees outside any scope, so
+    # the containment assertion above keeps its full strength on node2.
+    proc = subprocess.Popen(
+        heavy_outer_scope.lop_argv(
+            "services",
+            "heavy",
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "sleep 2 & exit 0",
+            simulate_outer=_OUTER,
+            hermetic=hermetic,
+        ),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0, err
+    (row,) = _events("release")
+    assert row["linger_s"] >= 1.0
+    if hermetic:
+        assert row["contained"] == ("scope" if _SCOPE.available else "uncontained")
+    else:
+        assert row["contained"] == "outer-scope"
+    assert _slot_free()
+
+
+def test_a_killed_holder_never_leaks_the_slot(env: dict[str, str]) -> None:
+    # The holder dies without running release(); the payload keeps the lock
+    # fd, so the slot stays held exactly while the run lives, and the next
+    # take reclaims the stale record (heavy_lease's existing stale path).
+    proc = _lop(env, "--", "sleep", "3")
+    try:
+        _wait_for(lambda: any(h.pgid for h in heavy_lease.read_holders(heavy_lease.lease_dir())))
+        os.kill(proc.pid, signal.SIGKILL)  # the lop process only, not its payload
+        proc.wait(timeout=10)
+        assert not _slot_free()
+        _wait_for(_slot_free, timeout=20)
+    finally:
+        _reap(proc)
+    assert _events("stale-reclaim")
+
+
+# -- real systemd scope (this host; skipped where there is no user session) ---------------
+
+
+@needs_scope
+def test_real_scope_happy_path_records_its_evidence(env: dict[str, str]) -> None:
+    env["MARK"] = "yes"  # the environment reaches the payload through the scope
+    proc = _lop(
+        env,
+        "--",
+        "sh",
+        "-c",
+        'test "$MARK" = yes && grep -q lop-heavy- /proc/self/cgroup && exit 7',
+    )
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 7, err
+    row = _events("release")[-1]
+    assert row["exit"] == 7
+    assert row["contained"] == "scope" and row["teardown_proven"] is True
+    assert row["unit"].startswith("lop-heavy-0-") and row["result"] in ("collected", "exit-code")
+    assert row["memory_max_mb"] > 0
+    # Exactly one figure, named for what it is (see heavy_scope.SAMPLE_EVERY_S).
+    # None fields are dropped from the row, so "no source" (the cgroup was gone
+    # before the tracker could read it) is an absent key, and then neither figure.
+    _assert_peak_evidence(row, nulls_dropped=True)
+    assert "uncontained" not in err
+    assert _slot_free()
+
+
+@needs_scope
+@pytest.mark.parametrize(
+    "payload",
+    [["sleep", "30"], ["sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0"]],
+    ids=["leader-runs", "leader-exited-0"],
+)
+def test_real_scope_runtime_overrun_is_stopped_by_systemd(payload: list[str]) -> None:
+    # The leader's own status would be 143, or 0 when only its leftover was
+    # stopped: neither may reach the caller as the run's result.
+    outcome, elapsed, err = _run(payload, limits=_limits(runtime_s=2))
+    assert elapsed < 15
+    assert outcome.returncode == heavy_scope.EXIT_RUNTIME_EXCEEDED == 80
+    assert outcome.audit["result"] == "runtime-exceeded"
+    assert outcome.audit["systemd_result"] == "timeout"
+    assert outcome.audit["leader_exit"] in (0, 128 + signal.SIGTERM)
+    assert outcome.audit["teardown_proven"] is True
+    assert "runtime limit of 2s" in err and "--runtime-max" in err and "--timeout" in err
+
+
+@needs_scope
+def test_real_scope_that_ignores_sigterm_is_killed_before_the_slot_is_released(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # TERM is ignored by the shell AND its sleep (an ignored disposition is
+    # inherited), so systemd's RuntimeMaxSec stop cannot finish within the
+    # shortened hold grace: the holder's own backstop kills the scope.
+    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 1.0)
+    lease = heavy_lease.try_acquire(heavy_lease.lease_dir(), 1, command="pytest")
+    assert lease is not None
+    fd = lease.fileno()
+    assert fd is not None
+    outcome, elapsed, _ = _run(
+        ["sh", "-c", "trap '' TERM; sleep 30"],
+        slot=lease.slot,
+        pass_fds=(fd,),
+        limits=_limits(runtime_s=1),
+    )
+    assert elapsed < 15
+    # The scope is gone BEFORE the slot is given back (heavy_cli releases in
+    # its `finally`, after heavy_scope.run returned).
+    _, state = heavy_scope._run_quiet(
+        ["systemctl", "--user", "show", outcome.audit["unit"], "-p", "ActiveState"]
+    )
+    assert "ActiveState=active" not in state
+    assert not _slot_free()  # still ours until we release
+    lease.release(exit_code=outcome.returncode, extra=outcome.audit)
+    row = _events("release")[-1]
+    assert row["overrun"] is True and row["killed"] is True
+    assert row["teardown_proven"] is True
+    assert row["exit"] == heavy_scope.EXIT_BACKSTOP_KILLED
+    assert row["result"] == "backstop-killed"
+    assert _slot_free()
+
+
+@needs_scope
+def test_real_scope_memory_ceiling_ends_in_oom_kill() -> None:
+    allocate = "b = bytearray(200 * 1024 * 1024)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
+    outcome, elapsed, _ = _run([sys.executable, "-c", allocate], limits=_limits(memory_mb=64))
+    assert elapsed < 30
+    assert outcome.returncode == 128 + signal.SIGKILL
+    assert outcome.audit["result"] == "oom-kill"
+    assert outcome.audit["teardown_proven"] is True
+    # A true peak (kernel or systemd's MemoryPeak) is the ceiling it was killed
+    # at, so it must exceed half of it; a sampled figure is only a lower bound
+    # (hosted CI once recorded 3.2 MiB), labelled as such and held to no floor.
+    source = _assert_peak_evidence(
+        outcome.audit, nulls_dropped=False, peak_floor=32 * _MIB, ceiling=64 * _MIB
+    )
+    if source == heavy_scope.PEAK_KERNEL:
+        # memory.events was read with the final peak, after the kill.
+        assert outcome.audit["oom_kills"] >= 1
+
+
+@needs_scope
+def test_real_scope_sigterm_to_heavy_run_tears_down_even_a_setsid_escape(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    pid_file = tmp_path / "escaped.pid"
+    proc = _lop(
+        env, "--", "sh", "-c", f"setsid sleep 60 >/dev/null 2>&1 & echo $! > {pid_file}; sleep 60"
+    )
+    try:
+        _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+        escaped = int(pid_file.read_text())
+        started = time.monotonic()
+        os.kill(proc.pid, signal.SIGTERM)
+        _, err = proc.communicate(timeout=60)
+        elapsed = time.monotonic() - started
+    finally:
+        _reap(proc)
+    assert proc.returncode == 128 + signal.SIGTERM, err
+    assert elapsed < heavy_scope.SIGNAL_GRACE_S + 5
+    # The setsid'd sleep left the process group but not the scope's cgroup.
+    # (Dead, possibly a zombie until a subreaper above us, e.g. run_bounded,
+    # collects it.)
+    assert _dead(escaped)
+    row = _events("release")[-1]
+    assert row["teardown_proven"] is True and row["contained"] == "scope"
+    assert _slot_free()
+
+
+# -- round-1 remediation: one signal path, cancelled starts, quiet darwin, env=off ----------
+
+#: Counts every SIGINT it receives; writes the count once a second delivery
+#: had a full second to land.
+_COUNT_SIGINT = """
+import signal, sys, time
+seen = []
+signal.signal(signal.SIGINT, lambda s, f: seen.append(s))
+open(sys.argv[1], "w").write("ready")
+deadline = time.time() + 30
+while not seen and time.time() < deadline:
+    time.sleep(0.01)
+time.sleep(1.5)
+open(sys.argv[2], "w").write(str(len(seen)))
+"""
+
+
+@pytest.mark.parametrize(
+    "how",
+    [pytest.param("scope", marks=needs_scope), "off"],
+)
+def test_one_sigint_reaches_the_payload_exactly_once(
+    env: dict[str, str], tmp_path: Path, how: str
+) -> None:
+    # F1: heavy_cli's handler signalled the leader's group AND the hold loop
+    # signalled the whole scope, so one Ctrl-C arrived twice (main: once).
+    ready, count = tmp_path / "ready", tmp_path / "count"
+    run_env = {**env, heavy_scope.SCOPE_ENV: "off"} if how == "off" else env
+    proc = _lop(run_env, "--", sys.executable, "-c", _COUNT_SIGINT, str(ready), str(count))
+    try:
+        _wait_for(ready.exists)
+        os.kill(proc.pid, signal.SIGINT)
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert count.read_text() == "1", err
+    row = _events("release")[-1]
+    assert row["contained"] == ("scope" if how == "scope" else "uncontained")
+    assert _slot_free()
+
+
+def test_a_signal_during_a_failed_scope_start_never_spawns_the_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2a (injected start failure): SIGTERM lands while systemd-run starts and
+    # the scope never starts. It used to fall back and run the cancelled
+    # payload uncontained.
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "sleep 0.2; exit 1"])
+    marker = tmp_path / "ran"
+    received: list[int] = []
+    outcome, _, err = _run(
+        ["touch", str(marker)],
+        slot=0,
+        received=received,
+        on_spawn=lambda proc: received.append(signal.SIGTERM),
+        scope_probe=heavy_scope.Probe(True),
+        limits=_limits(),
+    )
+    assert outcome.returncode == 128 + signal.SIGTERM and not outcome.ran
+    assert not marker.exists()
+    assert outcome.audit["contained"] == "not-started"
+    assert outcome.audit["result"] == "cancelled"
+    assert "uncontained" not in err
+
+
+def test_a_signal_before_anything_spawned_returns_at_once() -> None:
+    spawned: list[object] = []
+    outcome, _, _ = _run(
+        ["true"], received=[signal.SIGINT], on_spawn=spawned.append, scope_probe=NO_SCOPE
+    )
+    assert outcome.returncode == 128 + signal.SIGINT and not outcome.ran
+    assert spawned == []
+
+
+@needs_scope
+def test_real_scope_a_signal_during_start_is_delivered_inside_the_scope(
+    tmp_path: Path,
+) -> None:
+    # F2a on the real path: the signal lands right after systemd-run is
+    # spawned. Nothing kills systemd-run mid-start any more, so the scope
+    # starts, the hold loop forwards the signal into it, and nothing ever runs
+    # uncontained.
+    received: list[int] = []
+    outcome, elapsed, err = _run(
+        ["sleep", "30"],
+        slot=0,
+        received=received,
+        on_spawn=lambda proc: received.append(signal.SIGTERM),
+        limits=_limits(),
+    )
+    assert elapsed < 10
+    assert outcome.returncode == 128 + signal.SIGTERM
+    assert outcome.audit["contained"] == "scope" and outcome.audit["teardown_proven"] is True
+    assert "uncontained" not in err
+
+
+@needs_scope
+def test_real_scope_a_failed_start_leaves_no_failed_unit_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # F2b: the scope starts but its process dies (here: OOM inside the scope,
+    # before the trampoline could report) -> the unit ends FAILED and stayed
+    # loaded. The start-failed path now clears it.
+    units: list[str] = []
+    real_argv = heavy_scope.scope_argv
+
+    def oom_before_report(unit: str, limits: heavy_scope.Limits, fd: int, argv: Any) -> list[str]:
+        units.append(unit)
+        full = real_argv(unit, limits, fd, argv)
+        return full[: full.index("--") + 1] + [
+            "python3",
+            "-c",
+            "b = bytearray(64 * 1024 * 1024)",
+        ]
+
+    monkeypatch.setattr(heavy_scope, "scope_argv", oom_before_report)
+    outcome, _, err = _run(
+        ["true"],
+        scope_probe=heavy_scope.Probe(True),
+        limits=_limits(memory_mb=8),
+        require=True,
+    )
+    assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and "scope-start-failed" in err
+    (unit,) = units
+    _, state = heavy_scope._run_quiet(["systemctl", "--user", "show", unit, "-p", "LoadState"])
+    assert state.strip() == "LoadState=not-found"
+
+
+def test_darwin_prints_nothing_new_and_records_why(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Disposition 1: uncontained is macOS's normal state, so stderr stays as
+    # before; the audit row and `heavy status` carry the reason instead.
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: DARWIN)
+    out = io.StringIO()
+    rc = heavy_cli.run_command(["sh", "-c", "exit 3"], 5, out=out)
+    assert rc == 3
+    assert out.getvalue() == ""
+    row = _events("release")[-1]
+    assert row["contained"] == "uncontained"
+    assert row["uncontained_reason"] == "platform-darwin"
+    status = io.StringIO()
+    heavy_cli.status_command(out=status)
+    assert "uncontained_reason=platform-darwin" in status.getvalue()
+
+
+def test_darwin_backstop_kill_is_silent_but_honest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.3)
+    outcome, _, err = _run(
+        ["sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0"],
+        slot=0,
+        scope_probe=DARWIN,
+        limits=_limits(runtime_s=0),
+    )
+    assert err == ""
+    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
+
+
+def test_darwin_require_scope_still_refuses_with_the_reason(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: DARWIN)
+    out = io.StringIO()
+    marker = tmp_path / "ran"
+    rc = heavy_cli.run_command(["touch", str(marker)], 5, out=out, require_scope=True)
+    assert rc == heavy_scope.EXIT_NO_SCOPE
+    assert "platform-darwin" in out.getvalue() and not marker.exists()
+
+
+def test_linux_without_a_user_session_still_discloses() -> None:
+    _, _, err = _run(["true"], slot=0, scope_probe=heavy_scope.Probe(False, "user-session-offline"))
+    assert "uncontained: user-session-offline" in err
+
+
+def test_env_off_is_disclosed_on_every_run_even_without_a_slot() -> None:
+    # Disposition 3: with no slot (queue off, or nested under a lease) the
+    # other reasons stay quiet; `off` never does.
+    outcome, _, err = _run(["true"], slot=None, env={**os.environ, heavy_scope.SCOPE_ENV: "off"})
+    assert "uncontained: off-by-env" in err
+    assert outcome.audit["uncontained_reason"] == "off-by-env"
+
+
+def test_env_off_with_require_scope_still_refuses(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(heavy_scope.SCOPE_ENV, "off")
+    out = io.StringIO()
+    marker = tmp_path / "ran"
+    rc = heavy_cli.run_command(["touch", str(marker)], 5, out=out, require_scope=True)
+    assert rc == heavy_scope.EXIT_NO_SCOPE
+    assert "off-by-env" in out.getvalue() and not marker.exists()
+    assert _events("take") == []
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "604801", "abc"])
+def test_cli_rejects_a_bad_runtime_max_before_queueing(
+    env: dict[str, str], tmp_path: Path, value: str
+) -> None:
+    marker = tmp_path / "ran"
+    proc = _lop(env, "--runtime-max", value, "--", "touch", str(marker))
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 2, err
+    assert "is not a whole number of seconds from 1 to 604800" in err
+    assert not marker.exists()
+    assert _events("take") == []
+
+
+@needs_scope
+def test_real_cli_runtime_max_stops_the_run_with_its_own_code(env: dict[str, str]) -> None:
+    # End to end: --runtime-max 2 reaches RuntimeMaxSec, systemd stops the
+    # leftover the leader left behind, and the run exits 80 (not the leader's
+    # 0) with the limit and the way to raise it on stderr and the audit row.
+    proc = _lop(env, "--runtime-max", "2", "--", "sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0")
+    started = time.monotonic()
+    _, err = proc.communicate(timeout=60)
+    assert time.monotonic() - started < 15
+    assert proc.returncode == heavy_scope.EXIT_RUNTIME_EXCEEDED, err
+    assert "stopped: the run exceeded its runtime limit of 2s" in err
+    row = _events("release")[-1]
+    assert row["result"] == "runtime-exceeded" and row["exit"] == 80
+    assert row["runtime_max_s"] == 2 and row["leader_exit"] == 0
+    assert row["teardown_proven"] is True
+    assert _slot_free()

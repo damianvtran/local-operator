@@ -569,6 +569,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "this machine's serialization evidence: a copy on another device would describe "
         "slots that device never held.",
     ),
+    "local_operator/heavy_scope.py": (
+        1,
+        "``UNIT_PREFIX`` ('lop-heavy-') is the systemd transient unit-name prefix of "
+        "every heavy-job scope (``lop-heavy-<slot>-<pid>-<ms>.scope``) and what the "
+        "nested-scope check matches in /proc/self/cgroup. It names a unit in the "
+        "user's systemd manager, never a file, and is never an entry of a session "
+        "directory, so no session copy carries it.",
+    ),
     "local_operator/notifications/sound.py": (
         2,
         "``THROTTLE_FILE`` ('notification-sound.last') and ``RECEIPT_FILE`` "
