@@ -17,5 +17,9 @@
   "cli.services_heavy.not_start_by": "{value} نہ epoch سیکنڈز ہے اور نہ آفسیٹ یا Z والا ISO-8601 وقت",
   "cli.services_heavy.require_scope": "چلانے سے انکار کریں (ایگزٹ اسٹیٹس 69) جب تک کمانڈ اپنی میموری اور رن ٹائم حدوں والے systemd یوزر scope میں نہ چل سکے؛ {env_name}=require کے برابر",
   "cli.services_heavy.uncontained": "uncontained: {reason}؛ اس رن پر systemd کی کوئی میموری یا رن ٹائم حد نہیں، اور سلاٹ تب تک تھاما رہے گا جب تک اس کا پروسیس گروپ خالی نہ ہو جائے",
-  "cli.services_heavy.scope_required": "مسترد: محدود رن لازمی ہے (--require-scope یا {env_name}=require) لیکن کوئی systemd یوزر scope دستیاب نہیں ({reason})؛ کمانڈ شروع نہیں ہوئی"
+  "cli.services_heavy.scope_required": "مسترد: محدود رن لازمی ہے (--require-scope یا {env_name}=require) لیکن کوئی systemd یوزر scope دستیاب نہیں ({reason})؛ کمانڈ شروع نہیں ہوئی",
+  "cli.services_heavy.runtime_max": "کمانڈ زیادہ سے زیادہ کتنی دیر چل سکتی ہے، {low} سے {high} تک پورے سیکنڈوں میں (ڈیفالٹ {default}، یا ریپ کیے گئے run_bounded.py کا --timeout اور اس کی رعایتی مہلت)؛ اس کے بعد systemd رن روک دیتا ہے اور ایگزٹ اسٹیٹس {code} ہوتا ہے",
+  "cli.services_heavy.not_runtime_max": "{value} {low} سے {high} تک سیکنڈوں کا پورا عدد نہیں ہے",
+  "cli.services_heavy.runtime_exceeded": "stopped: رن اپنی {limit} سیکنڈ کی رن ٹائم حد سے تجاوز کر گیا (ایگزٹ اسٹیٹس {code})؛ اسے --runtime-max SECONDS سے بڑھائیں، یا جس run_bounded.py کو یہ ریپ کرتا ہے اس پر --timeout سے",
+  "cli.services_heavy.teardown_unproven": "teardown unproven: SIGKILL کے {wait} سیکنڈ بعد بھی رن کا کچھ حصہ موجود تھا؛ سلاٹ پھر بھی چھوڑ دیا گیا ہے (ایگزٹ اسٹیٹس {code})"
 }

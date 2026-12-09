@@ -17,5 +17,9 @@
   "cli.services_heavy.not_start_by": "{value} не является ни секундами epoch, ни временем ISO-8601 со смещением или Z",
   "cli.services_heavy.require_scope": "Отказаться от запуска (код выхода 69), если команду нельзя выполнить в пользовательском scope-юните systemd с собственными лимитами памяти и времени выполнения; то же, что {env_name}=require",
   "cli.services_heavy.uncontained": "uncontained: {reason}; у этого запуска нет лимитов памяти и времени выполнения systemd, а слот остаётся занятым, пока его группа процессов не опустеет",
-  "cli.services_heavy.scope_required": "отказано: требуется изолированный запуск (--require-scope или {env_name}=require), но пользовательский scope-юнит systemd недоступен ({reason}); команда не запущена"
+  "cli.services_heavy.scope_required": "отказано: требуется изолированный запуск (--require-scope или {env_name}=require), но пользовательский scope-юнит systemd недоступен ({reason}); команда не запущена",
+  "cli.services_heavy.runtime_max": "Максимальное время выполнения команды, в целых секундах от {low} до {high} (по умолчанию {default} или --timeout обёрнутого run_bounded.py плюс его запас); по истечении этого времени systemd останавливает запуск, код выхода {code}",
+  "cli.services_heavy.not_runtime_max": "{value} не является целым числом секунд от {low} до {high}",
+  "cli.services_heavy.runtime_exceeded": "stopped: запуск превысил лимит времени выполнения {limit} с (код выхода {code}); увеличьте его через --runtime-max SECONDS или через --timeout у обёрнутого им run_bounded.py",
+  "cli.services_heavy.teardown_unproven": "teardown unproven: часть запуска всё ещё существовала через {wait} с после SIGKILL; слот всё равно освобождён (код выхода {code})"
 }

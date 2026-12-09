@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.services_heavy",
-  "history_sha256": "b46c5d3a1987301dfa0b4603a066bea4b018fb6440222a68c2ab1a77a222d4f5",
+  "history_sha256": "b04df5a80d6213cace8e74675b526188711c717e38e456479943e04374c552fc",
   "entries": [
     {
       "locale": "ur",
@@ -127,6 +127,27 @@
       },
       "status": "passed",
       "note": "Independent i18n audit for feat/heavy-scope-hold-until-absent at head a9797f10c, 2026-12-09. Target ur/cli.services_heavy target_sha256 a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8 (19 keys). The 3 new keys require_scope, uncontained, scope_required were read against the current en text and en .context.json notes: meaning preserved (refuse with exit status 69 unless a systemd user scope with memory/runtime limits is possible; equivalent env setting; uncontained disclosure that no systemd limit applies and the slot is held until the process group is empty; refusal with command not started); placeholders identical and in the same order ({env_name}; {reason}; {env_name} then {reason}); literal tokens kept untranslated: 'uncontained' as the first word, systemd, scope, --require-scope, =require, 69. Arabic semicolon ؛ in prose, ASCII ':' after the leading label as in late_start; no manual bidi controls (style guide: renderer applies FSI/PDI isolation), Latin runs (systemd, scope, --require-scope, {env_name}=require, {reason}, 69) byte-identical. Terms match: سلاٹ (slot), ایگزٹ اسٹیٹس (as start_by), 'کمانڈ شروع نہیں ہوئی' (as late_start); محدود رن for 'contained run'. NFC; no Cc/Cf, NBSP or bidi controls (U+202F only where the fr style guide requires it). The 16 previously audited keys differ from origin/main only by the JSON separator comma. Translator and auditor are the same model family (disclosed). No native-speaker review claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "3722da03721b776133339fbe6c6c614d524a94c23f262b9eff604505720728be",
+      "context_sha256": "737ca0f51f97378ea8a90ded60d1450ae1b05d72e3f1db0e69bce1253366b4eb",
+      "target_sha256": "9f344ddfcbf785d0694b37ff8f2ffabef9dc52dd84537a3054acd12de1710520",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session 342505c46333; did not author the English source (commit be06b501e)",
+        "session": "342505c46333",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head be06b501e): 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven appended to the 19-key namespace; the 19 previously audited values are byte-identical to the prior target (sha256 a2f90483f2ec2b21829c07627e65877419d301821b0b090faed3c7f732a2eee8) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and ur must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/ur.md. Placeholders preserved in order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Kept literal: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' (context sidecar calls both literal state words kept first; same treatment as 'uncontained'). Choices: سلاٹ, ایگزٹ اسٹیٹس, رن ٹائم حد, رن as in require_scope/uncontained; ریپ (wrap), رعایتی مہلت (grace); respectful imperative بڑھائیں; {limit}/{wait} سیکنڈ as late_start; Urdu ؛ and ، in prose; no manual bidi controls (style guide RTL & bidi). No rendered, pseudo or native audit claimed."
     }
   ]
 }

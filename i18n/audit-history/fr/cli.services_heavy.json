@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "cli.services_heavy",
-  "history_sha256": "0859b838afdcf91a076bd63a3e5f09d2eb9e0c26bd604d2c0a82c721614e8bd0",
+  "history_sha256": "9fe6aa1357498ae90c2c4b6603a60a3c8dcceebafbce2cc8e8a2438261f1cd1d",
   "entries": [
     {
       "locale": "fr",
@@ -127,6 +127,27 @@
       },
       "status": "passed",
       "note": "Independent i18n audit for feat/heavy-scope-hold-until-absent at head a9797f10c, 2026-12-09. Target fr/cli.services_heavy target_sha256 3ef198caf0d82332332abe54e6a142e93bfd9cd5a2580c99c07eda7297e7ba59 (19 keys). The 3 new keys require_scope, uncontained, scope_required were read against the current en text and en .context.json notes: meaning preserved (refuse with exit status 69 unless a systemd user scope with memory/runtime limits is possible; equivalent env setting; uncontained disclosure that no systemd limit applies and the slot is held until the process group is empty; refusal with command not started); placeholders identical and in the same order ({env_name}; {reason}; {env_name} then {reason}); literal tokens kept untranslated: 'uncontained' as the first word, systemd, scope, --require-scope, =require, 69. U+202F before every prose ':' and ';' (5 sites, incl. after the literal 'uncontained' and 'refusé'), none inside the flag/=require/{reason}; apostrophes U+2019 only. Terms match the namespace: emplacement (slot), code de sortie (as start_by), 'commande non démarrée' (as late_start), infinitive help register; 'scope' kept Latin as the systemd unit type, exécution confinée for 'contained run'. NFC; no Cc/Cf, NBSP or bidi controls (U+202F only where the fr style guide requires it). The 16 previously audited keys differ from origin/main only by the JSON separator comma. Translator and auditor are the same model family (disclosed). No native-speaker review claimed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "3722da03721b776133339fbe6c6c614d524a94c23f262b9eff604505720728be",
+      "context_sha256": "737ca0f51f97378ea8a90ded60d1450ae1b05d72e3f1db0e69bce1253366b4eb",
+      "target_sha256": "ee5065ea474308f8960f99edacf7f5a00a2a2d61cd3280458f96025ca5692278",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session 342505c46333; did not author the English source (commit be06b501e)",
+        "session": "342505c46333",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head be06b501e): 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven appended to the 19-key namespace; the 19 previously audited values are byte-identical to the prior target (sha256 3ef198caf0d82332332abe54e6a142e93bfd9cd5a2580c99c07eda7297e7ba59) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and fr must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/fr.md. Placeholders preserved in order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Kept literal: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' (context sidecar calls both literal state words kept first; same treatment as 'uncontained'). Choices: emplacement (slot), code de sortie, «durée d’exécution»/«limite de durée» as in require_scope/uncontained; «run_bounded.py encapsulé», «délai de grâce»; vous-imperative «augmentez-la» as in the namespace; «{limit} s»/«{wait} s» with an ordinary space as late_start «{late} s»; U+202F before every prose : and ; (incl. after the literal state words); typographic apostrophes U+2019. No rendered, pseudo or native audit claimed."
     }
   ]
 }
