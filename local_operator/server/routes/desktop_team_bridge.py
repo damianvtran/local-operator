@@ -5467,12 +5467,14 @@ async def list_decisions(
     )
 
 
-# -- Desktop Vault metadata proxy (S-10) -------------------------------------
+# -- Desktop Vault metadata proxy (S-10, RFC v2 §3.2.6 / §3.5) ---------------
 #
 # Four authenticated metadata-only endpoints for the desktop renderer's Vault
-# pills, Vault picker, and entitlement status. NEVER expose reveal or item-write
-# endpoints here: secret plaintext stays out of the desktop backend, and human
-# reveals happen in the signed-in Radient Console. Every route pins
+# pills, Vault picker, and entitlement status, plus ONE monotone-reducing
+# emergency card-freeze proxy (``POST .../freeze-card``). NEVER expose reveal,
+# unfreeze, cancel, ephemeral-key, or item-write endpoints here: secret
+# plaintext and raw PAN/CVC stay out of the desktop backend, and human reveals
+# happen in the signed-in Radient Console. Every route pins
 # ``Depends(require_desktop)`` explicitly and validates path/query parameters
 # against strict regexes before touching ``VaultClient`` (imported
 # function-locally to preserve boot time).
@@ -5590,8 +5592,127 @@ async def desktop_vault_status(
 
 
 _VAULT_SECRET_RESPONSE_FIELDS: frozenset[str] = frozenset(
-    {"value", "username", "mac_key", "value_mac_key", "sealed"}
+    {
+        "value",
+        "username",
+        "mac_key",
+        "value_mac_key",
+        "sealed",
+        "number",
+        "pan",
+        "cvc",
+        "cvv",
+        "card_id",
+        "stripe_account_id",
+        "stripe_issuing_card_id",
+        "stripe_connect_account_id",
+        "stripe_cardholder_id",
+        "billing_address",
+        "cardholder_name",
+        "ephemeral_key_secret",
+    }
 )
+
+#: Closed 11-field payment-card pill metadata allowlist (RFC v2 §3.2.6, R-7).
+#: Raw Stripe IDs (``ic_...``, ``acct_...``, ``ich_...``), billing PII, and
+#: cardholder data are strictly excluded at this proxy boundary.
+_VAULT_PAYMENT_CARD_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "brand",
+        "last4",
+        "exp_month",
+        "exp_year",
+        "currency",
+        "card_status",
+        "single_use",
+        "spending_limit_minor",
+        "spending_interval",
+        "spending_remaining_minor",
+        "allowed_sites_label",
+    }
+)
+
+#: Vault-level non-disclosing states where ``payment_card`` MUST be omitted
+#: completely so card kind and details stay undisclosed (RFC v2 §3.2.6).
+_VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES: frozenset[str] = frozenset(
+    {"no_access", "not_found", "frozen", "vault_frozen", "paused"}
+)
+
+#: Closed response fields for ``POST /v1/desktop/vault/items/{v}/{i}/freeze-card``.
+_VAULT_CARD_FREEZE_RESPONSE_FIELDS: frozenset[str] = frozenset(
+    {"card_status", "frozen_at", "state", "kind", "name", "payment_card"}
+)
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _normalize_payment_card_metadata(raw: Any) -> dict[str, Any] | None:
+    """Project strictly the closed 11-field ``payment_card`` allowlist (RFC v2 §3.2.6).
+
+    Strips every unknown key (including raw Stripe IDs ``ic_...``, ``acct_...``,
+    ``ich_...`` and any PAN/CVC fields) and enforces field types. Omits
+    ``spending_remaining_minor`` when ``single_use`` is true or
+    ``spending_interval == "per_authorization"`` per RFC v2 §3.2.6.
+    """
+
+    if not isinstance(raw, Mapping):
+        return None
+    normalized: dict[str, Any] = {}
+    for key in _VAULT_PAYMENT_CARD_ALLOWED_FIELDS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key == "brand":
+            if isinstance(value, str) and value.strip():
+                normalized[key] = value.strip()
+        elif key == "last4":
+            if isinstance(value, str) and len(value) == 4 and value.isascii() and value.isdigit():
+                normalized[key] = value
+        elif key == "exp_month":
+            if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 12:
+                normalized[key] = value
+        elif key == "exp_year":
+            if isinstance(value, int) and not isinstance(value, bool) and 2000 <= value <= 2199:
+                normalized[key] = value
+        elif key == "currency":
+            if (
+                isinstance(value, str)
+                and len(value.strip()) == 3
+                and value.strip().isascii()
+                and value.strip().isalpha()
+            ):
+                normalized[key] = value.strip().lower()
+        elif key == "card_status":
+            if isinstance(value, str) and value.strip():
+                normalized[key] = value.strip().lower()
+        elif key == "single_use":
+            if isinstance(value, bool):
+                normalized[key] = value
+        elif key in ("spending_limit_minor", "spending_remaining_minor"):
+            if value is None or _is_non_negative_int(value):
+                normalized[key] = value
+        elif key == "spending_interval":
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, str) and value.strip():
+                normalized[key] = value.strip().lower()
+        elif key == "allowed_sites_label":
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, str):
+                cleaned_sites = value.strip()
+                normalized[key] = cleaned_sites if cleaned_sites else None
+
+    if normalized.get("single_use") is True or (
+        normalized.get("spending_interval") == "per_authorization"
+    ):
+        normalized.pop("spending_remaining_minor", None)
+
+    if not any(v is not None for v in normalized.values()):
+        return None
+    return normalized
 
 
 def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -5599,15 +5720,71 @@ def _normalize_vault_item_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
 
     Agent-shared Gen 2 items classify ``name`` as secret and return ``name: null``
     (or omit ``name``) alongside ``origin: "agent"``. Normalize missing/blank
-    ``name`` cleanly to ``None`` and strip any unexpected secret fields so the
-    desktop metadata proxy can never fail or leak plaintext.
+    ``name`` cleanly to ``None``, strip any unexpected secret/Stripe/PII fields,
+    and enforce the closed 11-field ``payment_card`` allowlist (omitting
+    ``payment_card`` entirely on non-disclosing ``state``/``availability``
+    values or non-card items).
     """
 
-    cleaned = {k: v for k, v in item.items() if k not in _VAULT_SECRET_RESPONSE_FIELDS}
+    cleaned = {
+        k: v
+        for k, v in item.items()
+        if k not in _VAULT_SECRET_RESPONSE_FIELDS
+        and not (isinstance(k, str) and k.startswith("stripe_"))
+    }
     raw_name = cleaned.get("name")
     if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip()):
         cleaned["name"] = None
+
+    raw_state = cleaned.get("state")
+    state_str = raw_state.strip().lower() if isinstance(raw_state, str) else ""
+    raw_availability = cleaned.get("availability")
+    availability_str = raw_availability.strip().lower() if isinstance(raw_availability, str) else ""
+    if (
+        state_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
+        or availability_str in _VAULT_PAYMENT_CARD_NON_DISCLOSING_STATES
+        or cleaned.get("kind") != "payment_card"
+    ):
+        cleaned.pop("payment_card", None)
+    elif "payment_card" in cleaned:
+        card = _normalize_payment_card_metadata(cleaned["payment_card"])
+        if card is None:
+            cleaned.pop("payment_card", None)
+        else:
+            cleaned["payment_card"] = card
+
     return cleaned
+
+
+def _normalize_vault_card_freeze_response(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip Stripe IDs/secrets and keep only closed fields from a card-freeze reply."""
+
+    closed: dict[str, Any] = {}
+    for key in _VAULT_CARD_FREEZE_RESPONSE_FIELDS:
+        if key not in result or key == "payment_card":
+            continue
+        value = result[key]
+        if key == "name":
+            closed[key] = value.strip() if isinstance(value, str) and value.strip() else None
+        elif key == "card_status":
+            if isinstance(value, str) and value.strip():
+                closed[key] = value.strip().lower()
+        elif key in ("frozen_at", "state", "kind"):
+            if value is None or (isinstance(value, str) and value.strip()):
+                closed[key] = value.strip() if isinstance(value, str) else None
+
+    if "payment_card" in result:
+        card = _normalize_payment_card_metadata(result["payment_card"])
+        if card is not None:
+            closed["payment_card"] = card
+
+    if "card_status" not in closed:
+        nested = closed.get("payment_card")
+        nested_status = nested.get("card_status") if isinstance(nested, Mapping) else None
+        closed["card_status"] = (
+            nested_status if isinstance(nested_status, str) and nested_status else "frozen"
+        )
+    return closed
 
 
 @router.get(
@@ -5632,6 +5809,36 @@ async def desktop_vault_item_status(
     )
     if isinstance(result, Mapping):
         result = _normalize_vault_item_metadata(result)
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/vault/items/{vault_id}/{item_id}/freeze-card",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_freeze_card(
+    vault_id: str,
+    item_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Monotone-reducing emergency freeze for one Vault virtual card (RFC v2 §3.5).
+
+    Proxies ``POST /v1/vaults/{vault_id}/cards/{item_id}/freeze`` using the
+    signed-in person's bearer. No MFA step-up (strictly reduces spend authority),
+    and strictly strips any raw Stripe identifiers from the response.
+    """
+
+    if request.query_params:
+        _vault_bad_request("unexpected query parameter")
+    if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
+        _vault_bad_request("invalid vault_id or item_id")
+    result = await _desktop_vault_call(
+        config_manager, lambda client: client.freeze_card(vault_id=vault_id, item_id=item_id)
+    )
+    if isinstance(result, Mapping):
+        result = _normalize_vault_card_freeze_response(result)
     return reply(result)
 
 

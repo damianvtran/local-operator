@@ -97,6 +97,33 @@ class FakeVaultClient:
             "next_cursor": None,
         }
 
+    def freeze_card(self, *, vault_id: str, item_id: str) -> dict[str, Any]:
+        self.calls.append(("freeze_card", {"vault_id": vault_id, "item_id": item_id}))
+        if self.error is not None:
+            raise self.error
+        return {
+            "card_status": "frozen",
+            "frozen_at": "2026-12-09T01:00:00Z",
+            "stripe_issuing_card_id": "ic_1QsecretStripeId12345",
+            "stripe_connect_account_id": "acct_1QsecretConnect123",
+            "payment_card": {
+                "brand": "visa",
+                "last4": "4242",
+                "exp_month": 12,
+                "exp_year": 2028,
+                "currency": "usd",
+                "card_status": "frozen",
+                "single_use": False,
+                "spending_limit_minor": 50000,
+                "spending_interval": "monthly",
+                "spending_remaining_minor": 34200,
+                "allowed_sites_label": "vercel.com",
+                "card_id": "ic_nested_must_strip",
+                "number": "4111111111114242",
+                "cvc": "999",
+            },
+        }
+
 
 class FakeConversationClient:
     def __init__(self) -> None:
@@ -263,16 +290,19 @@ def test_desktop_vault_proxy_never_exposes_reveal_or_write_routes() -> None:
         for route in routes.router.routes
         if isinstance(route, APIRoute) and route.path.startswith("/v1/desktop/vault/")
     ]
-    paths = {route.path for route in vault_routes}
-    assert paths == {
-        "/v1/desktop/vault/status",
-        "/v1/desktop/vault/items/{vault_id}/{item_id}/status",
-        "/v1/desktop/vault/vaults",
-        "/v1/desktop/vault/vaults/{vault_id}/items",
+    methods_by_path = {route.path: route.methods for route in vault_routes}
+    assert methods_by_path == {
+        "/v1/desktop/vault/status": {"GET"},
+        "/v1/desktop/vault/items/{vault_id}/{item_id}/status": {"GET"},
+        "/v1/desktop/vault/items/{vault_id}/{item_id}/freeze-card": {"POST"},
+        "/v1/desktop/vault/vaults": {"GET"},
+        "/v1/desktop/vault/vaults/{vault_id}/items": {"GET"},
     }
     for route in vault_routes:
-        assert route.methods == {"GET"}
         assert "reveal" not in route.path
+        assert "unfreeze" not in route.path
+        assert "cancel" not in route.path
+        assert "ephemeral" not in route.path
 
 
 @pytest.mark.asyncio
@@ -395,6 +425,8 @@ async def test_desktop_vault_proxy_all_four_routes_work_on_real_async_loop(
             return _StubResp({"vaults": [{"id": VLT, "name": "Ops"}], "next_cursor": None})
         if url.endswith(f"/vaults/{VLT}/items"):
             return _StubResp({"items": [{"id": VIT, "name": "Deploy"}], "next_cursor": None})
+        if method == "POST" and url.endswith(f"/vaults/{VLT}/cards/{VIT}/freeze"):
+            return _StubResp({"card_status": "frozen"})
         raise AssertionError(f"unexpected upstream request {method} {url}")
 
     async def _fake_resolve_oauth(_store: Any, _base: str, **_kw: Any) -> Any:
@@ -413,7 +445,12 @@ async def test_desktop_vault_proxy_all_four_routes_work_on_real_async_loop(
         for path in paths:
             res = await http.get(path, headers=AUTH)
             assert res.status_code == 200, (path, res.status_code, res.text)
-    assert len(recorded_urls) == 4
+        freeze_res = await http.post(
+            f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card", headers=AUTH
+        )
+        assert freeze_res.status_code == 200, freeze_res.text
+        assert freeze_res.json()["result"]["card_status"] == "frozen"
+    assert len(recorded_urls) == 5
 
 
 @pytest.mark.asyncio
@@ -471,3 +508,315 @@ async def test_desktop_vault_proxy_tolerates_null_or_omitted_name_on_agent_share
         assert "sealed" not in items[1]
         assert items[2]["name"] is None
         assert items[3]["name"] == "Human Named"
+
+
+@pytest.mark.asyncio
+async def test_desktop_vault_payment_card_closed_11_field_allowlist_and_stripping(
+    desktop_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RFC v2 §3.2.6 (R-7): strictly project the closed 11-field payment_card allowlist
+    and strip all Stripe IDs, PAN/CVC, and billing PII on both status and list_items."""
+
+    app, vault_client, _conv = desktop_app
+    expected_11_keys = {
+        "brand",
+        "last4",
+        "exp_month",
+        "exp_year",
+        "currency",
+        "card_status",
+        "single_use",
+        "spending_limit_minor",
+        "spending_interval",
+        "spending_remaining_minor",
+        "allowed_sites_label",
+    }
+
+    raw_card = {
+        "brand": "visa",
+        "last4": "4242",
+        "exp_month": 12,
+        "exp_year": 2028,
+        "currency": "USD",
+        "card_status": "active",
+        "single_use": False,
+        "spending_limit_minor": 50000,
+        "spending_interval": "monthly",
+        "spending_remaining_minor": 34200,
+        "allowed_sites_label": "vercel.com, aws.amazon.com",
+        # Must ALL be stripped:
+        "stripe_issuing_card_id": "ic_1Qsecret12345678",
+        "card_id": "ic_1Qsecret12345678",
+        "stripe_connect_account_id": "acct_1Qsecret12345678",
+        "stripe_account_id": "acct_1Qsecret12345678",
+        "stripe_cardholder_id": "ich_1Qsecret12345678",
+        "number": "4111111111114242",
+        "cvc": "123",
+        "billing_address": {"line1": "123 Secret St"},
+        "cardholder_name": "Jane Doe",
+        "ephemeral_key_secret": "ek_live_secret",
+    }
+
+    monkeypatch.setattr(
+        vault_client,
+        "item_status",
+        lambda *, vault_id, item_id: {
+            "state": "available",
+            "name": "Cloud Infra Card",
+            "kind": "payment_card",
+            "scope": "manual",
+            "expires_at": None,
+            "stripe_issuing_card_id": "ic_outer_must_strip",
+            "card_id": "ic_outer_card_id_must_strip",
+            "stripe_account_id": "acct_outer_must_strip",
+            "stripe_custom_key": "stripe_prefix_must_strip",
+            "billing_address": {"line1": "123 Outer Secret St"},
+            "cardholder_name": "Outer Cardholder",
+            "payment_card": dict(raw_card),
+        },
+    )
+    monkeypatch.setattr(
+        vault_client,
+        "list_items",
+        lambda *, vault_id, cursor=None, limit=None: {
+            "items": [
+                {
+                    "id": VIT,
+                    "vault_id": vault_id,
+                    "name": "Single-use Checkout",
+                    "kind": "payment_card",
+                    "availability": "available",
+                    "payment_card": {
+                        **raw_card,
+                        "single_use": True,
+                        "spending_interval": "all_time",
+                        "spending_remaining_minor": 4900,
+                    },
+                },
+                {
+                    "id": "vit_" + "2" * 24,
+                    "vault_id": vault_id,
+                    "name": "Per-Tx Card",
+                    "kind": "payment_card",
+                    "availability": "available",
+                    "payment_card": {
+                        **raw_card,
+                        "single_use": False,
+                        "spending_interval": "per_authorization",
+                        "spending_remaining_minor": 1000,
+                    },
+                },
+                {
+                    "id": "vit_" + "3" * 24,
+                    "vault_id": vault_id,
+                    "name": "Regular Login",
+                    "kind": "login",
+                    "availability": "available",
+                    "payment_card": dict(raw_card),  # stripped because kind != payment_card
+                },
+            ],
+            "next_cursor": None,
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        r_status = await http.get(f"/v1/desktop/vault/items/{VLT}/{VIT}/status", headers=AUTH)
+        assert r_status.status_code == 200, r_status.text
+        res = r_status.json()["result"]
+        for forbidden_outer in (
+            "stripe_issuing_card_id",
+            "card_id",
+            "stripe_account_id",
+            "stripe_custom_key",
+            "billing_address",
+            "cardholder_name",
+        ):
+            assert forbidden_outer not in res, forbidden_outer
+        card = res["payment_card"]
+        assert set(card.keys()) == expected_11_keys
+        assert card == {
+            "brand": "visa",
+            "last4": "4242",
+            "exp_month": 12,
+            "exp_year": 2028,
+            "currency": "usd",
+            "card_status": "active",
+            "single_use": False,
+            "spending_limit_minor": 50000,
+            "spending_interval": "monthly",
+            "spending_remaining_minor": 34200,
+            "allowed_sites_label": "vercel.com, aws.amazon.com",
+        }
+
+        r_list = await http.get(f"/v1/desktop/vault/vaults/{VLT}/items", headers=AUTH)
+        assert r_list.status_code == 200, r_list.text
+        items = r_list.json()["result"]["items"]
+        # single_use omits spending_remaining_minor (RFC v2 §3.2.6)
+        assert "spending_remaining_minor" not in items[0]["payment_card"]
+        assert "stripe_issuing_card_id" not in items[0]["payment_card"]
+        # per_authorization omits spending_remaining_minor (RFC v2 §3.2.6)
+        assert "spending_remaining_minor" not in items[1]["payment_card"]
+        # non-payment_card items never carry payment_card
+        assert "payment_card" not in items[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["no_access", "not_found", "frozen", "vault_frozen", "paused"])
+async def test_desktop_vault_omits_payment_card_on_non_disclosing_states(
+    desktop_app, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """RFC v2 §3.2.6: payment_card is omitted completely on no_access/not_found/vault_frozen."""
+
+    app, vault_client, _conv = desktop_app
+    monkeypatch.setattr(
+        vault_client,
+        "item_status",
+        lambda *, vault_id, item_id: {
+            "state": state,
+            "kind": "payment_card",
+            "payment_card": {
+                "brand": "visa",
+                "last4": "4242",
+                "exp_month": 12,
+                "exp_year": 2028,
+                "currency": "usd",
+                "card_status": "active",
+                "single_use": False,
+            },
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        res = await http.get(f"/v1/desktop/vault/items/{VLT}/{VIT}/status", headers=AUTH)
+        assert res.status_code == 200, res.text
+        assert "payment_card" not in res.json()["result"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_vault_freeze_card_route_happy_auth_validation_and_error(
+    desktop_app,
+) -> None:
+    """RFC v2 §3.5: POST /v1/desktop/vault/items/{v}/{i}/freeze-card enforces auth,
+    strict ID regexes, strips Stripe IDs/PAN/CVC, and forwards upstream errors."""
+
+    app, vault_client, _conv = desktop_app
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        # 1. Auth required
+        unauth = await http.post(f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card")
+        assert unauth.status_code in (401, 403)
+        wrong = await http.post(
+            f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card",
+            headers={"Authorization": "Bearer wrong"},
+        )
+        assert wrong.status_code in (401, 403)
+
+        # 2. Malformed IDs and stray query params refused before calling VaultClient
+        for bad_path in (
+            f"/v1/desktop/vault/items/vlt_{'A' * 24}/{VIT}/freeze-card",
+            f"/v1/desktop/vault/items/{VLT}/vit_short/freeze-card",
+            f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card?extra=1",
+        ):
+            bad = await http.post(bad_path, headers=AUTH)
+            assert bad.status_code in (400, 404), (bad_path, bad.status_code)
+        assert vault_client.calls == []
+
+        # 3. Happy path strips Stripe IDs and PAN/CVC from top-level and nested payment_card
+        ok = await http.post(f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card", headers=AUTH)
+        assert ok.status_code == 200, ok.text
+        body = ok.json()["result"]
+        assert body["card_status"] == "frozen"
+        assert body["frozen_at"] == "2026-12-09T01:00:00Z"
+        assert "stripe_issuing_card_id" not in body
+        assert "stripe_connect_account_id" not in body
+        assert body["payment_card"]["card_status"] == "frozen"
+        assert body["payment_card"]["last4"] == "4242"
+        assert "card_id" not in body["payment_card"]
+        assert "number" not in body["payment_card"]
+        assert "cvc" not in body["payment_card"]
+        assert vault_client.calls == [("freeze_card", {"vault_id": VLT, "item_id": VIT})]
+
+        # 4. Upstream error forwards cleanly
+        vault_client.error = APIError(
+            "Card is permanently canceled",
+            status_code=409,
+            code="card_canceled",
+        )
+        err = await http.post(f"/v1/desktop/vault/items/{VLT}/{VIT}/freeze-card", headers=AUTH)
+        assert err.status_code == 409
+        assert err.json()["detail"]["code"] == "card_canceled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "availability", ["no_access", "not_found", "frozen", "vault_frozen", "paused"]
+)
+async def test_desktop_vault_list_items_omits_payment_card_on_non_disclosing_availability(
+    desktop_app, monkeypatch: pytest.MonkeyPatch, availability: str
+) -> None:
+    """MAJOR-3: list_items rows report state via `availability`; non-disclosing
+    availability values MUST strip `payment_card` and top-level Stripe/PII keys."""
+
+    app, vault_client, _conv = desktop_app
+    monkeypatch.setattr(
+        vault_client,
+        "list_items",
+        lambda *, vault_id, cursor=None, limit=None: {
+            "items": [
+                {
+                    "id": VIT,
+                    "vault_id": vault_id,
+                    "name": "Hidden Card",
+                    "kind": "payment_card",
+                    "availability": availability,
+                    "card_id": "ic_strip_from_list",
+                    "stripe_account_id": "acct_strip_from_list",
+                    "billing_address": {"line1": "Secret"},
+                    "cardholder_name": "Jane",
+                    "payment_card": {
+                        "brand": "visa",
+                        "last4": "4242",
+                        "exp_month": 12,
+                        "exp_year": 2028,
+                        "currency": "usd",
+                        "card_status": "active",
+                        "single_use": False,
+                    },
+                }
+            ],
+            "next_cursor": None,
+        },
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        res = await http.get(f"/v1/desktop/vault/vaults/{VLT}/items", headers=AUTH)
+        assert res.status_code == 200, res.text
+        item = res.json()["result"]["items"][0]
+        assert "payment_card" not in item
+        for forbidden in ("card_id", "stripe_account_id", "billing_address", "cardholder_name"):
+            assert forbidden not in item
+
+
+def test_normalize_payment_card_metadata_returns_none_when_all_retained_values_are_null() -> None:
+    """MINOR-2: all-null optional allowlisted fields normalize to None rather than truthy dict."""
+
+    assert routes._normalize_payment_card_metadata({"allowed_sites_label": None}) is None
+    assert (
+        routes._normalize_payment_card_metadata(
+            {
+                "spending_limit_minor": None,
+                "spending_interval": None,
+                "spending_remaining_minor": None,
+                "allowed_sites_label": "   ",
+            }
+        )
+        is None
+    )
+    normalized = routes._normalize_vault_item_metadata(
+        {
+            "state": "available",
+            "kind": "payment_card",
+            "name": "Partial Card",
+            "payment_card": {"allowed_sites_label": None},
+        }
+    )
+    assert "payment_card" not in normalized

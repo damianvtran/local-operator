@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import (
@@ -68,10 +68,32 @@ LOCAL_STOPPED = (
     "This device has stopped sending Vault requests (local stop). Ask the user to "
     "re-enable or re-enroll this device before retrying."
 )
+#: Hard refusal for ``kind == "payment_card"`` (RFC v2 R-3): virtual payment cards
+#: never resolve into ``VariableStore`` or shell environment variables.
+PAYMENT_CARD_RESOLVE_REFUSED = (
+    "Virtual payment cards (kind='payment_card') cannot be resolved with "
+    '`secret(op="vault_resolve")` into session credentials or shell variables. '
+    "Use the virtual card checkout flow instead, or ask the user to open the "
+    "card in Radient Console."
+)
+
+#: Vault Authority Gen 2 kind code for ``payment_card`` (RFC v2 §3.1).
+_PAYMENT_CARD_KIND_CODE = 6
 
 _CONSOLE_ITEM_PATH = re.compile(
-    r"/dashboard/vaults/(vlt_[0-9A-Za-z_-]+)/items/(vit_[0-9A-Za-z_-]+)/?$"
+    r"^/dashboard/vaults/(vlt_[0-9A-Za-z_-]+)/items/(vit_[0-9A-Za-z_-]+)/?$"
 )
+_CONSOLE_CARD_PATH = re.compile(
+    r"^/dashboard/vault-cards/(vlt_[0-9A-Za-z_-]+)/(vit_[0-9A-Za-z_-]+)(?:/.*)?$"
+)
+
+
+def is_payment_card_kind(raw: Any) -> bool:
+    """True when ``raw`` names ``payment_card`` (any case/whitespace or Gen 2 code 6)."""
+
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw == _PAYMENT_CARD_KIND_CODE
+    return isinstance(raw, str) and raw.strip().lower() == "payment_card"
 
 
 class VaultAgentRefusal(Exception):
@@ -88,6 +110,7 @@ class Resolved:
     username: str | None
     expires_at: str | None
     name: str | None = None
+    kind: str | None = None
 
 
 def parse_reference(vault_id: str | None, item_id: str | None) -> tuple[str, str]:
@@ -109,8 +132,20 @@ def parse_reference(vault_id: str | None, item_id: str | None) -> tuple[str, str
             # but a foreign host is a provenance signal: the link did not come
             # from the console, so the model should ask rather than follow it.
             parts = urlsplit(text)
-            match = _CONSOLE_ITEM_PATH.search(parts.path)
-            if f"{parts.scheme}://{parts.netloc}" != CONSOLE_ORIGIN or not match:
+            origin = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+            decoded_path = unquote(parts.path)
+            if origin == CONSOLE_ORIGIN.lower() and (
+                decoded_path.lower().startswith("/dashboard/vault-cards/")
+                or _CONSOLE_CARD_PATH.fullmatch(decoded_path)
+            ):
+                # R-3: Console virtual card links (/dashboard/vault-cards/...) are
+                # never resolvable via vault_resolve; refuse before any HTTP call.
+                raise VaultAgentRefusal(
+                    "payment_card_resolve_refused",
+                    PAYMENT_CARD_RESOLVE_REFUSED,
+                )
+            match = _CONSOLE_ITEM_PATH.fullmatch(parts.path)
+            if origin != CONSOLE_ORIGIN.lower() or not match:
                 raise VaultAgentRefusal(
                     "invalid_reference",
                     f"Only a console item link from {CONSOLE_ORIGIN} is accepted. Ask the "
@@ -170,6 +205,13 @@ def refusal_for(
     """
 
     status, code, details = _code(exc)
+    if code in ("payment_card_resolve_refused", "payment_card_not_resolvable") or (
+        code in ("vault_denied", "unsupported_item_kind")
+        and (
+            is_payment_card_kind(details.get("kind")) or is_payment_card_kind(details.get("reason"))
+        )
+    ):
+        return VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
     if code == "endpoint_revoked":
         # Clear cached grant only — never permanently overwrite enrollment.json
         # to state="revoked" from an unsigned HTTP 409 without a signed
@@ -634,6 +676,11 @@ def _resolve_item_v2(
             ) from None
         raise refusal_for(config_dir, exc, operation="resolve") from None
 
+    # R-3: Explicitly refuse payment_card BEFORE signature/HPKE unpacking so a
+    # misbehaving relay or future server can never unpack card material here.
+    if is_payment_card_kind(body.get("kind")):
+        raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
+
     # 4. CRITICAL (Spec §1.3 #3): Verify Authority Ed25519 signature over
     #    ctx || result_digest BEFORE calling HPKE decrypt!
     try:
@@ -667,6 +714,8 @@ def _resolve_item_v2(
             "protocol_error",
             "Radient Vault sealed resolve kind did not match the signed envelope.",
         )
+    if is_payment_card_kind(header.kind) or is_payment_card_kind(inner.kind):
+        raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
     if not inner.value.strip():
         raise VaultAgentRefusal("protocol_error", "Radient Vault returned no value for that item.")
     # Trust ONLY authenticated inner.expires_at_unix (0 => durable item, None);
@@ -677,6 +726,7 @@ def _resolve_item_v2(
         username=inner.username if inner.username else None,
         expires_at=expires_at,
         name=inner.name,
+        kind=inner.kind,
     )
 
 
@@ -840,6 +890,16 @@ def resolve_item(
         raise
     except Exception as exc:  # noqa: BLE001 - classified
         raise refusal_for(config_dir, exc) from None
+    mint_kind = answer.get("kind")
+    if is_payment_card_kind(mint_kind):
+        raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
+    if mint_kind is not None and (
+        not isinstance(mint_kind, str) or mint_kind not in wire.ITEM_KIND_CODES
+    ):
+        raise VaultAgentRefusal(
+            "protocol_error",
+            "Radient Vault returned an unsupported item kind.",
+        )
     challenge_id, authority_id, ledger = _validated_mint(answer, tenant_id=gate.tenant_id)
 
     timestamp = int(clock())
@@ -874,6 +934,16 @@ def resolve_item(
         )
     except Exception as exc:  # noqa: BLE001 - classified; never retried (single-use challenge)
         raise refusal_for(config_dir, exc) from None
+    raw_kind = body.get("kind")
+    if is_payment_card_kind(raw_kind):
+        raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
+    if raw_kind is not None and (
+        not isinstance(raw_kind, str) or raw_kind not in wire.ITEM_KIND_CODES
+    ):
+        raise VaultAgentRefusal(
+            "protocol_error",
+            "Radient Vault returned an unsupported item kind.",
+        )
     value = body.get("value")
     if not isinstance(value, str) or not value.strip():
         raise VaultAgentRefusal("protocol_error", "Radient Vault returned no value for that item.")
@@ -883,6 +953,7 @@ def resolve_item(
         value=value,
         username=username if isinstance(username, str) and username else None,
         expires_at=expires_at if isinstance(expires_at, str) else None,
+        kind=raw_kind if isinstance(raw_kind, str) and raw_kind else None,
     )
 
 

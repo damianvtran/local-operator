@@ -615,3 +615,112 @@ def test_parse_reference_accepts_a_console_item_link() -> None:
         parse_reference("vlt_x", "vit_y/../../admin")
     with pytest.raises(VaultAgentRefusal):
         parse_reference(None, "vit_y")
+
+
+@pytest.mark.parametrize(
+    "card_url",
+    [
+        f"https://console.radienthq.com/dashboard/vault-cards/{VAULT}/{ITEM}",
+        f"https://Console.RadientHQ.com/dashboard/vault-cards/{VAULT}/{ITEM}",
+        f"https://console.radienthq.com/dashboard/VAULT-CARDS/{VAULT}/{ITEM}",
+        f"https://console.radienthq.com/dashboard/vault%2dcards/{VAULT}/{ITEM}",
+        f"https://console.radienthq.com/dashboard/vault-cards/{VAULT}/{ITEM}/transactions",
+        (
+            f"https://console.radienthq.com/dashboard/vault-cards/{VAULT}/{ITEM}"
+            f"/dashboard/vaults/{VAULT}/items/{ITEM}"
+        ),
+    ],
+)
+def test_parse_reference_refuses_console_payment_card_link_before_http(card_url: str) -> None:
+    """RFC v2 R-3 / MINOR-1: anchored card URL matching catches mixed-case, encoded,
+    subpath, and path-suffix smuggling links before any HTTP call."""
+    with pytest.raises(VaultAgentRefusal) as info:
+        parse_reference(None, card_url)
+    assert info.value.code == "payment_card_resolve_refused"
+    assert "checkout" in str(info.value).lower()
+
+
+@pytest.mark.parametrize("raw_kind", ["payment_card", "PAYMENT_CARD", " payment_card ", 6])
+def test_resolve_refuses_payment_card_kind_variants_on_mint_resolve_and_upstream_errors(
+    config_dir, open_gate, raw_kind
+) -> None:
+    """RFC v2 R-3 / MAJOR-2: case/whitespace/int-6 payment_card variants are refused
+    everywhere (mint, resolve, refusal_for)."""
+    from local_operator.clients._http import APIError
+    from local_operator.vault_agent.resolve import refusal_for
+
+    # 1. Mint answer advertising payment_card stops before route 15.
+    mint_card = mint_answer()
+    mint_card["kind"] = raw_kind
+    t_mint = Transport(answers=[(200, mint_card)])
+    with pytest.raises(VaultAgentRefusal) as info_mint:
+        _resolve(config_dir, t_mint)
+    assert info_mint.value.code == "payment_card_resolve_refused"
+    assert len(t_mint.calls) == 1  # refused before route 15
+
+    # 2. Resolve body with payment_card variant is refused and never leaks value.
+    t_body = Transport(
+        answers=[
+            (200, mint_answer()),
+            (200, {"kind": raw_kind, "value": '{"card_id":"ic_should_not_leak"}'}),
+        ]
+    )
+    with pytest.raises(VaultAgentRefusal) as info_body:
+        _resolve(config_dir, t_body)
+    assert info_body.value.code == "payment_card_resolve_refused"
+    assert "ic_should_not_leak" not in str(info_body.value)
+
+    # 3. Upstream typed refusals map cleanly to payment_card_resolve_refused.
+    for err in (
+        APIError("refused", status_code=403, code="payment_card_resolve_refused"),
+        APIError("refused", status_code=403, code="payment_card_not_resolvable"),
+        APIError("denied", status_code=403, code="vault_denied", details={"kind": raw_kind}),
+        APIError(
+            "unsupported",
+            status_code=400,
+            code="unsupported_item_kind",
+            details={"reason": raw_kind},
+        ),
+    ):
+        mapped = refusal_for(config_dir, err)
+        assert mapped.code == "payment_card_resolve_refused"
+        assert "checkout" in str(mapped).lower()
+
+
+def test_gen1_resolve_fails_closed_on_unknown_non_none_kind(config_dir, open_gate) -> None:
+    """MAJOR-2: Gen 1 resolve fails closed when server returns an unrecognized item kind."""
+    t_unknown_resolve = Transport(
+        answers=[
+            (200, mint_answer()),
+            (200, {"kind": "unknown_future_kind", "value": "secret-val"}),
+        ]
+    )
+    with pytest.raises(VaultAgentRefusal) as info:
+        _resolve(config_dir, t_unknown_resolve)
+    assert info.value.code == "protocol_error"
+
+    mint_unknown = mint_answer()
+    mint_unknown["kind"] = 99
+    t_unknown_mint = Transport(answers=[(200, mint_unknown)])
+    with pytest.raises(VaultAgentRefusal) as info_mint:
+        _resolve(config_dir, t_unknown_mint)
+    assert info_mint.value.code == "protocol_error"
+    assert len(t_unknown_mint.calls) == 1
+
+
+def test_vault_client_freeze_card_hits_monotone_freeze_route_and_validates_ids() -> None:
+    transport = Transport(answers=[(200, {"card_status": "frozen"})])
+    client = make_client(transport)
+    out = client.freeze_card(vault_id=VAULT, item_id=ITEM)
+    assert out == {"card_status": "frozen"}
+    assert len(transport.calls) == 1
+    call = transport.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"].endswith(f"/v1/vaults/{VAULT}/cards/{ITEM}/freeze")
+    assert call["allow_redirects"] is False
+
+    with pytest.raises(ValueError):
+        client.freeze_card(vault_id="bad", item_id=ITEM)
+    with pytest.raises(ValueError):
+        client.freeze_card(vault_id=VAULT, item_id="vit_../evil")
+    assert len(transport.calls) == 1
