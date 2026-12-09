@@ -110,6 +110,120 @@ def _events(event: str) -> list[dict[str, Any]]:
     return [row for row in rows if row.get("event") == event]
 
 
+#: Every ``peak_source`` a real scope may record (heavy_scope.PEAK_*), plus
+#: None for "no source". Which one a host produces depends on its systemd and
+#: kernel: this host's systemd 252 never yields ``systemd``, hosted CI's
+#: (>= 255) can, so a real-scope cell must accept all of them.
+_PEAK_SOURCES = (heavy_scope.PEAK_KERNEL, heavy_scope.PEAK_SYSTEMD, heavy_scope.PEAK_SAMPLED, None)
+
+
+def _assert_peak_evidence(
+    row: dict[str, Any],
+    *,
+    nulls_dropped: bool,
+    peak_floor: int = 0,
+    ceiling: int | None = None,
+) -> str | None:
+    """Assert the row records exactly the figure its ``peak_source`` guarantees.
+
+    ``kernel``/``systemd`` are true peaks: ``memory_peak_bytes`` is set and
+    above ``peak_floor``. ``sampled`` is a polled lower bound: it sits only
+    under ``memory_sampled_max_bytes`` and is held to no floor (hosted CI once
+    recorded 3.2 MiB for a 64 MiB OOM). No source means neither figure.
+    ``ceiling`` bounds whichever figure exists.
+
+    ``nulls_dropped``: an audit-log row omits None fields, so "unset" is an
+    absent key there; ``Outcome.audit`` always carries every key, so "unset"
+    is a present None. Each shape is held to its own form. Returns the source.
+    """
+
+    def unset(key: str) -> bool:
+        return key not in row if nulls_dropped else key in row and row[key] is None
+
+    source = row.get("peak_source") if nulls_dropped else row["peak_source"]
+    assert source in _PEAK_SOURCES, row
+    if source in (heavy_scope.PEAK_KERNEL, heavy_scope.PEAK_SYSTEMD):
+        figure = row.get("memory_peak_bytes")
+        assert isinstance(figure, int) and figure > peak_floor, row
+        assert unset("memory_sampled_max_bytes"), row
+    elif source == heavy_scope.PEAK_SAMPLED:
+        figure = row.get("memory_sampled_max_bytes")
+        assert isinstance(figure, int) and figure > 0, row
+        assert unset("memory_peak_bytes"), row
+    else:
+        figure = None
+        assert unset("peak_source"), row
+        assert unset("memory_peak_bytes") and unset("memory_sampled_max_bytes"), row
+    if figure is not None and ceiling is not None:
+        assert figure <= ceiling, row
+    return source
+
+
+_MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize("nulls_dropped", [True, False], ids=["audit-row", "outcome-audit"])
+@pytest.mark.parametrize(
+    ("source", "peak", "sampled"),
+    [
+        ("kernel", 60 * _MIB, None),
+        ("systemd", 60 * _MIB, None),
+        ("sampled", None, 3 * _MIB),
+        (None, None, None),
+    ],
+    ids=["kernel", "systemd", "sampled", "absent"],
+)
+def test_peak_evidence_helper_accepts_each_documented_source(
+    source: str | None, peak: int | None, sampled: int | None, nulls_dropped: bool
+) -> None:
+    # Fake rows, so the systemd branch (systemd >= 255, hosted CI only) is
+    # exercised on every host. The sampled row is far below the floor: a
+    # lower bound is never held to it.
+    full = {"peak_source": source, "memory_peak_bytes": peak, "memory_sampled_max_bytes": sampled}
+    row = {k: v for k, v in full.items() if v is not None} if nulls_dropped else full
+    got = _assert_peak_evidence(
+        row, nulls_dropped=nulls_dropped, peak_floor=32 * _MIB, ceiling=64 * _MIB
+    )
+    assert got == source
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # systemd/kernel are peaks: a missing, floor-low or over-ceiling figure fails.
+        {"peak_source": "systemd", "memory_sampled_max_bytes": 60 * _MIB},
+        {"peak_source": "systemd", "memory_peak_bytes": 3 * _MIB},
+        {"peak_source": "kernel", "memory_peak_bytes": 65 * _MIB},
+        # Exactly one figure, never both.
+        {"peak_source": "systemd", "memory_peak_bytes": 60 * _MIB, "memory_sampled_max_bytes": 1},
+        {"peak_source": "sampled", "memory_peak_bytes": 60 * _MIB},
+        {"peak_source": "sampled", "memory_sampled_max_bytes": 0},
+        # No source means no figure; an undocumented source is refused.
+        {"memory_peak_bytes": 60 * _MIB},
+        {"peak_source": "estimated", "memory_peak_bytes": 60 * _MIB},
+        # An audit-log row drops None fields: a stored null is a shape error.
+        {
+            "peak_source": "systemd",
+            "memory_peak_bytes": 60 * _MIB,
+            "memory_sampled_max_bytes": None,
+        },
+    ],
+)
+def test_peak_evidence_helper_rejects_rows_its_source_does_not_allow(row: dict[str, Any]) -> None:
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(row, nulls_dropped=True, peak_floor=32 * _MIB, ceiling=64 * _MIB)
+
+
+def test_peak_evidence_helper_requires_every_key_on_an_outcome_audit() -> None:
+    # Outcome.audit always carries both figures and the source, None or not.
+    with pytest.raises(AssertionError):
+        _assert_peak_evidence(
+            {"peak_source": "systemd", "memory_peak_bytes": 1}, nulls_dropped=False
+        )
+    with pytest.raises(KeyError):
+        _assert_peak_evidence({"memory_peak_bytes": None}, nulls_dropped=False)
+
+
 def _run(argv: list[str], **kw: Any) -> tuple[heavy_scope.Outcome, float, str]:
     """``heavy_scope.run`` directly (no lease): outcome, wall seconds, stderr text."""
     out = io.StringIO()
@@ -414,9 +528,9 @@ def test_lease_is_held_until_a_fake_cgroup_directory_is_gone(
     cgroup = tmp_path / "lop-heavy-0-1-2.scope"
     cgroup.mkdir()
     (cgroup / "memory.peak").write_text("123456\n")
-    threading.Timer(1.0, cgroup.rename, args=(tmp_path / "gone",)).start()
     leader = subprocess.Popen(["true"])
     tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-2.scope", cgroup)
+    _remove_after_first_sample(monkeypatch, tracker, after=1.0)
     started = time.monotonic()
     outcome = heavy_scope._hold(
         leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
@@ -436,18 +550,51 @@ def test_lease_is_held_until_a_fake_cgroup_directory_is_gone(
     assert not any("kill" in argv for argv in calls)
 
 
+def _remove_after_first_sample(
+    monkeypatch: pytest.MonkeyPatch, tracker: heavy_scope._ScopeTracker, *, after: float
+) -> list[int]:
+    """Remove the fake cgroup ``after`` seconds past the hold loop's FIRST sample.
+
+    Event-driven, not wall-clock from test start: a timer armed before the
+    leader spawned and the tracker opened its files could fire first on a
+    loaded xdist worker, and then nothing is ever sampled. Arming it from
+    inside the first ``sample()`` makes what is read independent of
+    scheduling speed; a slow worker only delays the removal. Returns the
+    number of counter descriptors open at that first sample.
+    """
+    real = tracker.sample
+    open_at_first: list[int] = []
+
+    def sample() -> None:
+        if not open_at_first:
+            open_at_first.append(len(tracker._fds))
+            real()
+            gone = tracker.cgroup_dir.with_name("gone")
+            threading.Timer(after, tracker.cgroup_dir.rename, args=(gone,)).start()
+            return
+        real()
+
+    monkeypatch.setattr(tracker, "sample", sample)
+    return open_at_first
+
+
 def _hold_fake_cgroup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], show: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    show: str,
+    *,
+    code: int = 0,
 ) -> heavy_scope.Outcome:
-    """``_hold`` over a fake cgroup dir holding ``files``, removed after 0.3 s."""
-    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (0, show))
+    """``_hold`` over a fake cgroup dir holding ``files``, removed 0.3 s after the first sample."""
+    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (code, show))
     cgroup = tmp_path / "lop-heavy-0-1-3.scope"
     cgroup.mkdir()
     for name, text in files.items():
         (cgroup / name).write_text(text)
-    threading.Timer(0.3, cgroup.rename, args=(tmp_path / "gone",)).start()
     leader = subprocess.Popen(["true"])
     tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-3.scope", cgroup)
+    _remove_after_first_sample(monkeypatch, tracker, after=0.3)
     return heavy_scope._hold(
         leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
     )
@@ -519,6 +666,46 @@ def test_systemds_memory_peak_is_taken_before_reset_failed(
     assert outcome.audit["peak_source"] == source
     assert outcome.audit["memory_peak_bytes"] == expected
     assert outcome.audit["memory_sampled_max_bytes"] == (None if expected else 3391488)
+
+
+def _open_fds() -> set[str]:
+    return set(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc/self/fd")
+@pytest.mark.parametrize(
+    ("code", "show", "result"),
+    [(0, "LoadState=not-found\n", "collected"), (1, "", "unknown")],
+    ids=["collected", "unknown"],
+)
+def test_counter_descriptors_are_closed_on_every_result_path_without_epoll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, show: str, result: str
+) -> None:
+    # No watch (epoll creation fails), and still populated at every read, so
+    # the final-peak path never closes them: only result() can. Its early
+    # ``collected``/``unknown`` returns once skipped that close.
+    def no_epoll() -> Any:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(heavy_scope.select, "epoll", no_epoll)
+    cgroup = tmp_path / "lop-heavy-0-1-4.scope"
+    cgroup.mkdir()
+    files = {"memory.peak": "4096\n", "cgroup.events": "populated 1\n", "memory.events": ""}
+    for name, text in files.items():
+        (cgroup / name).write_text(text)
+    monkeypatch.setattr(heavy_scope, "_run_quiet", lambda argv, timeout=0: (code, show))
+    leader = subprocess.Popen(["true"])
+    leader.wait()  # its own descriptors are gone before the baseline is taken
+    before = _open_fds()
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-4.scope", cgroup)
+    assert tracker._epoll is None and len(tracker._fds) == 3  # the leak's precondition
+    opened = _remove_after_first_sample(monkeypatch, tracker, after=0.0)
+    outcome = heavy_scope._hold(
+        leader, tracker, _limits(), [], bounded=True, clock=time.monotonic, sleep=time.sleep
+    )
+    assert opened == [3] and outcome.audit["result"] == result
+    assert outcome.audit["peak_source"] == "sampled"
+    assert _open_fds() - before == set()
 
 
 # -- the trampoline's report pipe ------------------------------------------------------
@@ -867,11 +1054,9 @@ def test_real_scope_happy_path_records_its_evidence(env: dict[str, str]) -> None
     assert row["unit"].startswith("lop-heavy-0-") and row["result"] in ("collected", "exit-code")
     assert row["memory_max_mb"] > 0
     # Exactly one figure, named for what it is (see heavy_scope.SAMPLE_EVERY_S).
-    if row["peak_source"] == "kernel":
-        assert row["memory_peak_bytes"] > 0 and "memory_sampled_max_bytes" not in row
-    else:
-        assert row["peak_source"] == "sampled", row
-        assert row["memory_sampled_max_bytes"] > 0 and "memory_peak_bytes" not in row
+    # None fields are dropped from the row, so "no source" (the cgroup was gone
+    # before the tracker could read it) is an absent key, and then neither figure.
+    _assert_peak_evidence(row, nulls_dropped=True)
     assert "uncontained" not in err
     assert _slot_free()
 
@@ -938,18 +1123,13 @@ def test_real_scope_memory_ceiling_ends_in_oom_kill() -> None:
     assert outcome.returncode == 128 + signal.SIGKILL
     assert outcome.audit["result"] == "oom-kill"
     assert outcome.audit["teardown_proven"] is True
-    source = outcome.audit["peak_source"]
-    if source in ("kernel", "systemd"):
-        # The kernel's own high-water mark: the ceiling it was killed at.
-        assert 32 * 1024 * 1024 < outcome.audit["memory_peak_bytes"] <= 64 * 1024 * 1024
-        assert outcome.audit["memory_sampled_max_bytes"] is None
-    else:
-        # Only polls were seen: a lower bound (hosted CI once recorded 3.2 MiB),
-        # so it must be labelled as such and is held to no floor.
-        assert source == "sampled", outcome.audit
-        assert outcome.audit["memory_peak_bytes"] is None
-        assert 0 < outcome.audit["memory_sampled_max_bytes"] <= 64 * 1024 * 1024
-    if source == "kernel":
+    # A true peak (kernel or systemd's MemoryPeak) is the ceiling it was killed
+    # at, so it must exceed half of it; a sampled figure is only a lower bound
+    # (hosted CI once recorded 3.2 MiB), labelled as such and held to no floor.
+    source = _assert_peak_evidence(
+        outcome.audit, nulls_dropped=False, peak_floor=32 * _MIB, ceiling=64 * _MIB
+    )
+    if source == heavy_scope.PEAK_KERNEL:
         # memory.events was read with the final peak, after the kill.
         assert outcome.audit["oom_kills"] >= 1
 

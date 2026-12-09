@@ -695,7 +695,18 @@ class _ScopeTracker:
         ``deactivating``); a ``reset-failed`` then is a no-op and the failed
         unit stayed loaded (seen once on the SIGTERM cell), so the state is
         re-read for up to :data:`RESULT_SETTLE_S` until it is final.
+
+        This is the tracker's last use, so it closes the counter descriptors
+        on EVERY path: the ``unknown``/``collected`` returns are the common
+        ones (a successful scope), and without the watch (no epoll, or a
+        plain directory) nothing else ever closes them.
         """
+        try:
+            return self._settle()
+        finally:
+            self._close()
+
+    def _settle(self) -> str:
         deadline = time.monotonic() + RESULT_SETTLE_S
         while True:
             fields = self._show()
@@ -714,7 +725,6 @@ class _ScopeTracker:
             self.unit_peak = int(raw_peak)
         if state == "failed":
             _run_quiet(["systemctl", "--user", "reset-failed", self.unit])
-        self._close()
         return fields.get("Result") or "unknown"
 
     def _show(self) -> dict[str, str] | None:
