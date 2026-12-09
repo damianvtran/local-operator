@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -981,6 +982,31 @@ async def test_boot_typing_sends_prompt() -> None:
         assert len(transcript.blocks()) == 1
 
 
+async def _await_pilot_condition(
+    pilot: Any,
+    predicate: Callable[[], bool],
+    *,
+    timeout_s: float = 10.0,
+    what: str = "condition",
+) -> None:
+    """Poll ``pilot.pause`` up to ``timeout_s`` until ``predicate()`` holds.
+
+    Checks once after a zero-delay ``pilot.pause()`` so fast in-process state
+    pays zero timer wait, then backs off to timed 20 ms pauses so external OS
+    subprocesses (``/bin/sh`` in bang-mode) and threaded boot workers cannot
+    burn through a fixed turn count in a few milliseconds under CI CPU load.
+    """
+    deadline = time.monotonic() + timeout_s
+    await pilot.pause()
+    if predicate():
+        return
+    while time.monotonic() < deadline:
+        await pilot.pause(0.02)
+        if predicate():
+            return
+    raise AssertionError(f"timed out after {timeout_s:.1f}s waiting for {what}")
+
+
 async def _await_session(app: Any, pilot: Any) -> None:
     """Pause until the boot task has actually built the session.
 
@@ -1006,12 +1032,19 @@ async def _await_session(app: Any, pilot: Any) -> None:
     return could also let the case PASS. The ceiling stays a deadlock guard:
     on a healthy runner this returns in a handful of pauses.
     """
-    for _ in range(200):
+    workers = [w for w in app.workers if w.group == "session"]
+    if workers:
+        await asyncio.wait_for(app.workers.wait_for_complete(workers), 30.0)
+    if getattr(app, "_session", None) is not None:
         await pilot.pause()
+        return
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        await pilot.pause(0.02)
         if getattr(app, "_session", None) is not None:
             return
     raise AssertionError(
-        "the boot worker never built a session within 200 pilot pauses "
+        "the boot worker never built a session within 10.0s "
         "(app._session is still None); a command sent now would be refused "
         "with 'session is still starting', so this is a TIMEOUT waiting for "
         "boot, not the refusal test failing"
@@ -3580,6 +3613,7 @@ async def test_shell_mode_submit_runs_the_command_not_a_prompt() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3588,12 +3622,11 @@ async def test_shell_mode_submit_runs_the_command_not_a_prompt() -> None:
         for key in "echo bang-mode-ok":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        # The worker has to actually spawn /bin/sh; a couple of pauses is
-        # not a bound, so wait for the card to settle.
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        # The worker has to actually spawn /bin/sh; wait on wall time rather
+        # than a zero-delay turn count so CI CPU load cannot outrun the shell.
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="bang-mode command persistence"
+        )
         assert session.prompts == []
         assert editor.shell_mode is False
         assert editor.text == ""
@@ -3625,6 +3658,7 @@ async def test_a_recalled_bang_line_still_runs_as_a_command() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3633,20 +3667,20 @@ async def test_a_recalled_bang_line_still_runs_as_a_command() -> None:
         for key in "echo first":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="first bang command persistence"
+        )
         assert len(session.shell_records) == 1
         await pilot.press("up")
         await pilot.pause()
         assert editor.shell_mode is False
         assert editor.text == "! echo first"
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if len(session.shell_records) >= 2:
-                break
+        await _await_pilot_condition(
+            pilot,
+            lambda: len(session.shell_records) >= 2,
+            what="recalled bang command persistence",
+        )
         assert session.prompts == []
         assert [command for command, _ in session.shell_records] == [
             "echo first",
@@ -3688,11 +3722,7 @@ async def test_esc_aborts_a_running_shell_command() -> None:
         # pause bets adoption takes one tick — it is the first app's
         # import-and-construct cost on a fresh interpreter. Wait on the
         # condition instead.
-        for _ in range(200):
-            if app._session is not None:
-                break
-            await pilot.pause(0.02)
-        assert app._session is not None, "the session was never adopted"
+        await await_session_boot(app)
         editor = app.query_one(Editor)
         editor.focus()
         await pilot.pause()
@@ -3702,18 +3732,21 @@ async def test_esc_aborts_a_running_shell_command() -> None:
         await pilot.press("enter")
         # Wait until the card is on screen and still running — the whole
         # point of this test is the in-flight state, not the settled one.
-        card = None
-        for _ in range(200):
-            await pilot.pause()
+        card: ToolCard | None = None
+
+        def _running_card_ready() -> bool:
+            nonlocal card
             cards = [
                 block
                 for block in app.query_one(TranscriptView).blocks()
                 if isinstance(block, ToolCard)
             ]
-            if cards:
+            if cards and cards[0]._state == "running":
                 card = cards[0]
-                if card._state == "running":
-                    break
+                return True
+            return False
+
+        await _await_pilot_condition(pilot, _running_card_ready, what="running shell card")
         assert card is not None
         assert card._state == "running"
         await pilot.press("escape")
@@ -3738,10 +3771,9 @@ async def test_esc_aborts_a_running_shell_command() -> None:
             ), "ownership was cleared without persisting the interrupted result"
         else:
             assert app._shell_card is card
-        for _ in range(200):
-            await pilot.pause()
-            if app._shell_card is None:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: app._shell_card is None, what="aborted shell card release"
+        )
         assert app._shell_card is None
         assert session.shell_records
         command, result = session.shell_records[0]
@@ -3758,6 +3790,7 @@ async def test_a_failing_command_marks_the_card_failed_and_persists_it_so() -> N
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3765,10 +3798,9 @@ async def test_a_failing_command_marks_the_card_failed_and_persists_it_so() -> N
         for key in "exit 3":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="failed command persistence"
+        )
         assert session.shell_records, "the failed command must still be persisted"
         command, result = session.shell_records[0]
         assert command == "exit 3"
@@ -3785,6 +3817,7 @@ async def test_a_signal_killed_command_marks_the_card_failed() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3792,10 +3825,9 @@ async def test_a_signal_killed_command_marks_the_card_failed() -> None:
         for key in "kill -9 $$":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="signal-killed command persistence"
+        )
         assert session.shell_records
         command, result = session.shell_records[0]
         assert command == "kill -9 $$"
@@ -3812,6 +3844,7 @@ async def test_a_bang_card_settles_open() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3819,10 +3852,9 @@ async def test_a_bang_card_settles_open() -> None:
         for key in "echo open-me":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="bang card settle persistence"
+        )
         cards = [b for b in app.query_one(TranscriptView).blocks() if isinstance(b, ToolCard)]
         assert cards
         assert cards[-1]._state == "success"
@@ -3905,6 +3937,7 @@ async def test_a_bang_card_says_who_ran_it() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3912,10 +3945,9 @@ async def test_a_bang_card_says_who_ran_it() -> None:
         for key in "echo attribution":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="bang attribution command persistence"
+        )
         cards = [b for b in app.query_one(TranscriptView).blocks() if isinstance(b, ToolCard)]
         assert cards
         assert cards[-1].user_run is True
@@ -3986,6 +4018,7 @@ async def test_a_failing_bang_card_settles_open_too() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -3993,10 +4026,9 @@ async def test_a_failing_bang_card_settles_open_too() -> None:
         for key in "exit 3":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="failing bang card persistence"
+        )
         cards = [b for b in app.query_one(TranscriptView).blocks() if isinstance(b, ToolCard)]
         assert cards
         assert cards[-1]._state == "error"
@@ -4182,6 +4214,7 @@ async def test_a_user_collapse_after_settle_is_final() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -4189,10 +4222,9 @@ async def test_a_user_collapse_after_settle_is_final() -> None:
         for key in "echo hi":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="bang collapse command persistence"
+        )
         cards = [b for b in app.query_one(TranscriptView).blocks() if isinstance(b, ToolCard)]
         assert cards and cards[-1].expanded is True
         cards[-1].toggle_expanded()
@@ -4211,6 +4243,7 @@ async def test_a_refused_second_command_comes_back_in_shell_mode() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -4218,10 +4251,9 @@ async def test_a_refused_second_command_comes_back_in_shell_mode() -> None:
         for key in "sleep 30":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if app._shell_card is not None:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: app._shell_card is not None, what="in-flight shell card"
+        )
         assert app._shell_card is not None
 
         await pilot.press("!")
@@ -4235,10 +4267,9 @@ async def test_a_refused_second_command_comes_back_in_shell_mode() -> None:
         assert editor.placeholder == SHELL_PLACEHOLDER
         await pilot.press("escape")  # leave the mode
         await pilot.press("escape")  # abort the running command
-        for _ in range(200):
-            await pilot.pause()
-            if session.shell_records:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: bool(session.shell_records), what="aborted shell command persistence"
+        )
         # The aborted first command persists; the refused second did not run.
         assert [c for c, _ in session.shell_records] == ["sleep 30"]
 
@@ -4264,6 +4295,7 @@ async def test_reload_aborts_and_settles_shell_before_disposing_its_session() ->
     first.dispose = dispose  # type: ignore[method-assign]
     app = OperatorApp(lambda: _factory(first))
     async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
         await pilot.pause()
         editor = app.query_one(Editor)
         editor.focus()
@@ -4271,10 +4303,9 @@ async def test_reload_aborts_and_settles_shell_before_disposing_its_session() ->
         for key in "sleep 30":
             await pilot.press("space" if key == " " else key)
         await pilot.press("enter")
-        for _ in range(200):
-            await pilot.pause()
-            if app._shell_card is not None:
-                break
+        await _await_pilot_condition(
+            pilot, lambda: app._shell_card is not None, what="shell card before reload"
+        )
         assert app._shell_card is not None
 
         app._session_factory = lambda: _factory(second)  # type: ignore[assignment]
@@ -14119,6 +14150,7 @@ async def test_a_bang_command_carries_the_conversation_title_to_its_tools() -> N
     app = OperatorApp(lambda: _factory(session))
     with patch("local_operator.tools.builtin.execute_bash", fake_execute_bash):
         async with app.run_test(size=(80, 24)) as pilot:
+            await await_session_boot(app)
             await pilot.pause()
             editor = app.query_one(Editor)
             editor.focus()
@@ -14126,10 +14158,7 @@ async def test_a_bang_command_carries_the_conversation_title_to_its_tools() -> N
             for key in "echo hi":
                 await pilot.press("space" if key == " " else key)
             await pilot.press("enter")
-            for _ in range(200):
-                await pilot.pause()
-                if seen:
-                    break
+            await _await_pilot_condition(pilot, lambda: bool(seen), what="bang tool context")
 
     assert seen, "the bang command never reached a tool"
     context = seen[-1]
