@@ -50,6 +50,29 @@ class AccountRemoval(BaseModel):
     id: int
 
 
+class AccountSelection(BaseModel):
+    id: int
+    selected: bool
+
+
+class StoredAccountStatus(BaseModel):
+    id: int
+    provider: str
+    type: str
+    identity_label: str
+    source: str
+    state: str
+    expires_at: int | float | None
+    # None means this provider has no explicit per-account selector.
+    selected: bool | None = None
+
+
+class AuthStatus(BaseModel):
+    accounts: list[StoredAccountStatus]
+    radient_login: Any
+    tunnel_remedy: Any
+
+
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: str
@@ -181,6 +204,8 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
                 503,
                 w.store_unreadable().envelope(),
             )
+        from local_operator.providers.login_catalog import picker_description
+
         vertex = stored_route_suggestion("google-vertex", host.store)
         rows = []
         for view_row in view:
@@ -192,7 +217,11 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
             methods = [
                 {
                     "id": method.id,
-                    "label": method.name,
+                    "label": (
+                        picker_description(method.id)
+                        if method.id == "google-ai-ultra"
+                        else method.name
+                    ),
                     "kind": method.login_kind,
                     # Registry-declared flavours already carry distinct ids
                     # (`openai-device`, `zai-oauth`), so their chooser key is
@@ -301,10 +330,14 @@ async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
         controller.close()
 
 
-@router.get("/v1/auth/status", response_model=CRUDResponse)
+@router.get(
+    "/v1/auth/status", response_model=CRUDResponse[AuthStatus], response_model_exclude_unset=True
+)
 async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
     accounts = []
-    for row in host.store.list_credentials():
+    rows = host.store.list_credentials()
+    selected = AuthStore.google_ai_ultra_account(rows)
+    for row in rows:
         if get_provider_definition(row.provider) is None:
             # MCP registrations/grants have their own server-scoped lifecycle;
             # a DCR-only row is not a signed-in model-provider account.
@@ -322,11 +355,21 @@ async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
                 "type": row.credential_type,
                 "identity_label": credential_identity(row) or "Stored credential",
                 "source": "oauth" if row.credential_type == "oauth" else "api_key",
+                **(
+                    {"selected": selected is not None and row.id == selected.id}
+                    if row.provider == "google-ai-ultra"
+                    else {}
+                ),
                 "state": (
-                    "refresh_due"
-                    if isinstance(row.data.get("expires"), (int, float))
-                    and row.data["expires"] <= time.time() * 1000
-                    else "configured"
+                    "sign_in_required"
+                    if row.provider == "google-ai-ultra"
+                    and AuthStore._grant_dead_at(row.data) is not None
+                    else (
+                        "refresh_due"
+                        if isinstance(row.data.get("expires"), (int, float))
+                        and row.data["expires"] <= time.time() * 1000
+                        else "configured"
+                    )
                 ),
                 "expires_at": (
                     row.data.get("expires")
@@ -355,6 +398,14 @@ async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
     return _reply(
         {"accounts": accounts, "radient_login": tunnel["login"], "tunnel_remedy": tunnel["remedy"]}
     )
+
+
+@router.post("/v1/auth/accounts/{account_id}/select", response_model=CRUDResponse[AccountSelection])
+async def select_account(account_id: int, host: DesktopAuth = Depends(get_desktop_auth)):
+    """Select a stored Google AI Ultra OAuth row for subsequent requests."""
+    if not host.store.select_google_ai_ultra_account(account_id):
+        raise HTTPException(404, w.account_not_found().envelope())
+    return _reply({"id": account_id, "selected": True})
 
 
 @router.delete("/v1/auth/accounts/{account_id}", response_model=CRUDResponse[AccountRemoval])

@@ -39,14 +39,18 @@ def constructors(source: str | None = None):
 # These are additions after the frozen extraction, not extra legacy sentences.
 # Enumerate their owners and exact constructor inventory: filtering by namespace
 # alone would silently hide a new, uncatalogued constructor in an old route.
-BEDROCK_CONSTRUCTORS = {"_bedrock_refusal": 1, "bedrock_sso_login": 1}
+POST_EXTRACTION_CONSTRUCTORS = {
+    "_bedrock_refusal": 1,
+    "bedrock_sso_login": 1,
+    "select_account": 1,
+}
 
 
 def legacy_constructors(source: str | None = None):
     source = (ROOT / PATH).read_text() if source is None else source
     tree = ast.parse(source)
     excluded = set()
-    for owner, expected in BEDROCK_CONSTRUCTORS.items():
+    for owner, expected in POST_EXTRACTION_CONSTRUCTORS.items():
         functions = [
             node
             for node in tree.body
@@ -129,6 +133,25 @@ def test_bedrock_sso_service_refusal_is_not_a_legacy_constructor():
         "params": {"error": OPAQUE},
         "text": OPAQUE,
     }
+
+
+def test_select_account_refusal_is_not_a_legacy_constructor():
+    from local_operator.i18n.keys import wire_errors_auth as w
+
+    tree = ast.parse((ROOT / PATH).read_text())
+    route = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "select_account"
+    )
+    (call,) = constructors(ast.unparse(route))
+    assert isinstance(call.args[0], ast.Constant) and call.args[0].value == 404
+    payload = eval(
+        compile(ast.Expression(call.args[1]), "<select-account-refusal>", "eval"),
+        {**vars(auth)},
+    )
+    assert payload == w.account_not_found().envelope()
+    assert payload["code"] == "wire.errors.auth.account_not_found"
 
 
 def test_full_sentence_status_and_params_match_base():

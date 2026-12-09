@@ -585,6 +585,9 @@ _AMBIENT_VARS = (
     "GOOGLE_VERTEX_TOKEN_URI",
     "GOOGLE_VERTEX_OAUTH_TOKEN_URI",
     "GOOGLE_VERTEX_ALLOW_CUSTOM_TOKEN_URI",
+    # Connect with Gemini uses a distinct Desktop registration and binding.
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_ID",
+    "LOP_GOOGLE_AI_ULTRA_OAUTH_CLIENT_SECRET",
     "XAI_API_KEY",
     # Amazon Bedrock (``providers/bedrock``). The bearer token is a live
     # credential; ``LOP_BEDROCK_AUTH`` is an ESCAPE HATCH that forces the auth

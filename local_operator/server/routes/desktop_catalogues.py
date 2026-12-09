@@ -21,8 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.providers.usage import (
-    META_MUSE_USAGE_NOTES,
+    PASSIVE_USAGE_PROVIDERS,
     RESET_CONSUME_OUTCOMES,
+    passive_usage_note,
     usage_report_state,
 )
 from local_operator.server.desktop import require_desktop
@@ -530,6 +531,9 @@ class UsageReports(BaseModel):
     reports: list[dict[str, Any]]
     source: Literal["cached", "live"]
     fetched_at: int
+    # For an unscoped census that includes Ultra, whether any other login can
+    # query a quota API. A cache miss for that login does not mean it is absent.
+    probe_available: bool | None = None
 
 
 class Report(BaseModel):
@@ -739,17 +743,9 @@ def _usage_result(reports: list[Any], *, live: bool) -> dict[str, Any]:
     rows = []
     for report in reports:
         row = dataclasses.asdict(report)
-        # Arbitrary provider notes are not a safe public error vocabulary.
-        # Muse's fixed local provenance is essential to interpreting its
-        # passive meters, so retain only its known constants, never a
-        # provider-supplied string (even one labelled as Muse).
-        row["notes"] = (
-            report.notes
-            if report.provider == "meta-muse"
-            and isinstance(report.notes, str)
-            and report.notes in META_MUSE_USAGE_NOTES
-            else None
-        )
+        # Only known local copy can distinguish a passive reading from a
+        # usable balance without disclosing an upstream error or identity.
+        row["notes"] = passive_usage_note(report)
         row["age_ms"] = max(0, now - report.fetched_at) if report.fetched_at > 0 else None
         row["state"] = usage_report_state(report)
         rows.append(row)
@@ -774,7 +770,13 @@ async def usage(
             if live
             else controller.cached_usage_reports(provider)
         )
-        return reply(_usage_result(reports, live=live))
+        result = _usage_result(reports, live=live)
+        if provider is None and any(row.provider == "google-ai-ultra" for row in reports):
+            result["probe_available"] = any(
+                target not in PASSIVE_USAGE_PROVIDERS
+                for target in controller.usage_reportable_providers()
+            )
+        return reply(result)
     finally:
         controller.close()
 

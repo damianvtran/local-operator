@@ -221,6 +221,24 @@ BILLING_LINKS: dict[str, BillingLink] = {
             "aistudio.google.com/billing is not discriminating"
         ),
     ),
+    "google-ai-ultra": BillingLink(
+        kind="subscription",
+        url="https://one.google.com/settings",
+        dashboard="Google One settings",
+        # Checked 2026-12-08 with curl -I: redirects 302 to Google sign-in
+        # (accounts.google.com/ServiceLogin?continue=https://one.google.com/settings),
+        # while a bogus sibling (/settings-bogus-xyz) answers 404. Kept
+        # verified=False because no signed-in subscription management screen was
+        # exercised. Subscription-only provider: never route to Gemini API or
+        # Vertex AI PAYG billing.
+        verified=False,
+        note=(
+            "2026-12-08: one.google.com/settings returned 302 to Google sign-in while "
+            "bogus sibling /settings-bogus-xyz returned 404 (unverified behind sign-in); "
+            "public plan overview https://one.google.com/about/google-ai-plans/ answered "
+            "200 with 404 on bogus sibling"
+        ),
+    ),
     "google-vertex": BillingLink(
         kind="balance",
         url="https://console.cloud.google.com/billing",

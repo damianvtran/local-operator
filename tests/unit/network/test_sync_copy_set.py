@@ -333,6 +333,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "of the public system trust store, rewritten by ``prepare_home`` for every run, "
         "so it must not travel with a session.",
     ),
+    "local_operator/providers/google_ai_ultra_credentials.py": (
+        1,
+        "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
+        "provider credential store, not a file name. None of these keys travel with sessions.",
+    ),
     "local_operator/providers/clients.py": (
         2,
         "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "

@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Google से साइन इन करें",
+  "providers.google_ai_ultra.oauth.client_not_configured": "यह Local Operator बिल्ड Google AI Ultra साइन-इन के लिए कॉन्फ़िगर नहीं है।",
+  "providers.google_ai_ultra.oauth.client_changed": "यह Google AI Ultra साइन-इन किसी दूसरे OAuth क्लाइंट का है। फिर से साइन इन करें।",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google, Google AI Ultra साइन-इन पूरा नहीं कर सका। फिर कोशिश करें।",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra इस Google खाते के लिए उपलब्ध नहीं है। खाते और उसके सब्सक्रिप्शन की जाँच करें।",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "इस Google खाते ने थर्ड-पार्टी ऐप्स के लिए अपना Google AI Ultra कोटा पूरा कर लिया है। आप Antigravity में जारी रख सकते हैं: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra अनुरोध पूरा नहीं कर सका (HTTP {status})।",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra ने उत्तर पूरा होने से पहले ही समाप्त कर दिया।",
+  "providers.google_ai_ultra.accounts.select_help": "ID से सहेजा गया Google AI Ultra खाता चुनें। ID देखने के लिए lop login-status चलाएँ।",
+  "providers.google_ai_ultra.accounts.remove_help": "केवल इस ID वाला सहेजा गया Google AI Ultra खाता हटाएँ।",
+  "providers.google_ai_ultra.accounts.actions": "Google AI Ultra खाते बदलने के लिए /accounts select ID उपयोग करें, या किसी एक से साइन आउट करने के लिए /accounts remove ID उपयोग करें।",
+  "providers.google_ai_ultra.accounts.selected": "चयनित",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google ने रिपोर्ट किया कि यह खाता अपने मासिक कोटे तक पहुँच गया था। मौजूदा कोटा और रीसेट समय अज्ञात हैं।",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google कोटा पूरा होने से पहले शेष कोटा उपलब्ध नहीं कराता।",
+  "providers.google_ai_ultra.usage.monthly_allowance": "मासिक कोटा"
+}

@@ -77,6 +77,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -223,6 +224,7 @@ FetcherKind = Literal[
     "zai-quota",
     "radient-balance",
     "meta-muse-observation",
+    "google-ai-ultra-observation",
 ]
 
 #: Provider id (canonical) -> ``(oauth_fetcher, api_key_fetcher)``.
@@ -252,6 +254,10 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
     # Register it here so enumeration, shared caching and every surface use
     # the same report; probing inference for quota would spend the allowance.
     "meta-muse": ("meta-muse-observation", None),
+    # Google AI Ultra's OAuth row owns passive allowance observations recorded
+    # from normal inference rather than a public quota API. Register it here so
+    # enumeration, usage_kinds, and dispatch stay in lockstep without probing Google.
+    "google-ai-ultra": ("google-ai-ultra-observation", None),
     "openrouter": (None, "openrouter"),
     "anthropic": ("anthropic-oauth", None),
     "openai": ("openai-oauth", None),
@@ -271,6 +277,11 @@ _FETCHERS: dict[str, tuple[FetcherKind | None, FetcherKind | None]] = {
     "zai": ("zai-quota", "zai-quota"),
     "zai-oauth": ("zai-quota", "zai-quota"),
 }
+
+#: Providers whose usage reports project passive observations stored on their
+#: auth row rather than polling a live quota endpoint. Callers consult this set
+#: to skip network refreshes and avoid claiming a live probe exists.
+PASSIVE_USAGE_PROVIDERS: frozenset[str] = frozenset({"meta-muse", "google-ai-ultra"})
 
 #: Providers with a quota source (live or passive), for callers that only need the question
 #: "does this provider report usage?" answered without importing every fetcher.
@@ -2908,8 +2919,15 @@ async def fetch_usage(
             # account whose 7-day window reports fine, this is why.
             return report
     oauth_kind, api_kind = routes
-    if access_token and oauth_kind is not None:
-        return await _run_fetcher(client, oauth_kind, access_token, account_id, creds=oauth_creds)
+    # Passive observation routes project the stored OAuth row without touching
+    # the network, so an OAuth row with no active bearer token still yields its
+    # passive report when ``oauth_creds`` is supplied.
+    if oauth_kind is not None and (
+        access_token or (oauth_creds is not None and provider in PASSIVE_USAGE_PROVIDERS)
+    ):
+        return await _run_fetcher(
+            client, oauth_kind, access_token or "", account_id, creds=oauth_creds
+        )
     if api_key and api_kind is not None:
         return await _run_fetcher(client, api_kind, api_key, account_id)
     return None
@@ -2921,6 +2939,72 @@ async def fetch_usage(
 META_MUSE_ALLOWANCE_NOTE = (
     "Stale sign-in allowance; current usage unknown; refresh does not query Muse."
 )
+
+
+def google_ai_ultra_observation(credential: Mapping[str, Any]) -> tuple[int, int | None] | None:
+    """Return a current-timing or historical observation, never a guessed reset."""
+    raw = credential.get("allowance_observation")
+    if not isinstance(raw, dict):
+        return None
+    observed = raw.get("observed_at")
+    resets = raw.get("resets_at")
+    now = int(time.time() * 1000)
+    if type(observed) is not int or not 0 < observed <= now:
+        return None
+    if type(resets) is int:
+        return (observed, resets) if resets > now else None
+    return observed, None
+
+
+def google_ai_ultra_usage_report(credential: Mapping[str, Any]) -> UsageReport:
+    from local_operator.i18n.keys import providers_google_ai_ultra as k
+    from local_operator.i18n.messages import render_resolved
+
+    report = UsageReport(provider="google-ai-ultra", fetched_at=0)
+    observed = google_ai_ultra_observation(credential)
+    if observed is None:
+        report.notes = render_resolved(k.usage_allowance_unknown())
+        return report
+    report.fetched_at, resets = observed
+    if resets is None:
+        # Unbounded history is not a current quota verdict: do not paint a
+        # perpetually exhausted meter when Google supplied no reset timing.
+        report.notes = render_resolved(k.usage_exhaustion_observed())
+    else:
+        report.limits = [
+            UsageLimit(
+                id="google-ai-ultra:monthly",
+                label=render_resolved(k.usage_monthly_allowance()),
+                amount=UsageAmount(used_fraction=1.0, unit="percent"),
+                window="monthly",
+                status="exhausted",
+                shared=True,
+                resets_at_ms=resets,
+            )
+        ]
+    return report
+
+
+def passive_usage_note(report: UsageReport) -> str | None:
+    """Allowlist only local explanatory copy, no provider prose or identity."""
+    # Cached provider data is not necessarily the annotated string. Keep the
+    # pre-Ultra guard so malformed values never reach the hash-based allowlist.
+    if not isinstance(report.notes, str):
+        return None
+    if report.provider == "meta-muse" and report.notes in META_MUSE_USAGE_NOTES:
+        return report.notes
+    if report.provider == "google-ai-ultra":
+        from local_operator.i18n.keys import providers_google_ai_ultra as k
+        from local_operator.i18n.messages import render_resolved
+
+        if report.notes in (
+            render_resolved(k.usage_allowance_unknown()),
+            render_resolved(k.usage_exhaustion_observed()),
+        ):
+            return report.notes
+    return None
+
+
 META_MUSE_PASSIVE_NOTE = "Last response allowance; refresh does not query Muse."
 META_MUSE_STALE_NOTE = (
     "Stale response allowance; current usage unknown; refresh does not query Muse."
@@ -3023,6 +3107,8 @@ async def _run_fetcher(
     """One fetcher by kind. Split out so the credential choice above stays legible."""
     if kind == "meta-muse-observation":
         return meta_muse_usage_report(creds)
+    if kind == "google-ai-ultra-observation":
+        return google_ai_ultra_usage_report(creds or {})
     if kind == "openrouter":
         return await fetch_openrouter(client, secret)
     if kind == "anthropic-oauth":

@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Sign in with Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "This Local Operator build isn't configured for Google AI Ultra sign-in.",
+  "providers.google_ai_ultra.oauth.client_changed": "This Google AI Ultra sign-in belongs to a different OAuth client. Sign in again.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google couldn't complete Google AI Ultra sign-in. Try again.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra isn't available for this Google Account. Check the account and its subscription.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "This Google Account has reached its Google AI Ultra allowance for third-party apps. You can continue in Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra couldn't complete the request (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra ended the response before it was complete.",
+  "providers.google_ai_ultra.accounts.select_help": "Select a stored Google AI Ultra account by ID. Find IDs with lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Remove only the stored Google AI Ultra account with this ID.",
+  "providers.google_ai_ultra.accounts.actions": "Use /accounts select ID to switch Google AI Ultra accounts, or /accounts remove ID to sign out of one.",
+  "providers.google_ai_ultra.accounts.selected": "selected",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google reported that this account reached its monthly allowance. The current allowance and reset time are unknown.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google does not provide a remaining allowance before it is reached.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Monthly allowance"
+}

@@ -145,7 +145,50 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CRUDResponse"
+                  "$ref": "#/components/schemas/CRUDResponse_AuthStatus_"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/accounts/{account_id}/select": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Select Account",
+        "description": "Select a stored Google AI Ultra OAuth row for subsequent requests.",
+        "operationId": "select_account_v1_auth_accounts__account_id__select_post",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Account Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CRUDResponse_AccountSelection_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -10493,6 +10536,112 @@
         ],
         "title": "AccountRemoval"
       },
+      "AccountSelection": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "selected": {
+            "type": "boolean",
+            "title": "Selected"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "selected"
+        ],
+        "title": "AccountSelection"
+      },
+      "AuthStatus": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/StoredAccountStatus"
+            },
+            "type": "array",
+            "title": "Accounts"
+          },
+          "radient_login": {
+            "title": "Radient Login"
+          },
+          "tunnel_remedy": {
+            "title": "Tunnel Remedy"
+          }
+        },
+        "type": "object",
+        "required": [
+          "accounts",
+          "radient_login",
+          "tunnel_remedy"
+        ],
+        "title": "AuthStatus"
+      },
+      "StoredAccountStatus": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "identity_label": {
+            "type": "string",
+            "title": "Identity Label"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "selected": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "provider",
+          "type",
+          "identity_label",
+          "source",
+          "state",
+          "expires_at"
+        ],
+        "title": "StoredAccountStatus"
+      },
       "ActionType": {
         "type": "string",
         "enum": [
@@ -12450,6 +12599,62 @@
           "message"
         ],
         "title": "CRUDResponse[AccountRemoval]"
+      },
+      "CRUDResponse_AccountSelection_": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountSelection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "CRUDResponse[AccountSelection]"
+      },
+      "CRUDResponse_AuthStatus_": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "CRUDResponse[AuthStatus]"
       },
       "CRUDResponse_AgentExecutionHistoryResult_": {
         "properties": {

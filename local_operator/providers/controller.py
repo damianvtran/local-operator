@@ -786,6 +786,11 @@ class ProviderController:
         """Every active stored credential (StoredCredential rows)."""
         return self.auth_store.list_credentials()
 
+    def change_google_ai_ultra_account(self, credential_id: int, *, remove: bool) -> bool:
+        method = "remove_google_ai_ultra_account" if remove else "select_google_ai_ultra_account"
+        change = getattr(self.auth_store, method, None)
+        return bool(change(credential_id)) if callable(change) else False
+
     def has_any_credential(self, provider: str) -> bool:
         """Whether ``provider`` (or its storage id) has a stored credential."""
         storage = credential_provider_id(provider)
@@ -1238,21 +1243,27 @@ class ProviderController:
         if not cache.read_only_available():
             if cache._db_path.exists():
                 return ReadOnlyUsageSnapshot(unavailable=True)
-            # Muse's durable source is auth metadata, not the derived usage
-            # cache. It remains reportable before that cache has ever existed.
-            if provider is None or self._storage_id(provider) == "meta-muse":
-                try:
-                    reports = self._muse_usage_reports()
-                except Exception:  # noqa: BLE001 — unreadable metadata is unavailable
-                    return ReadOnlyUsageSnapshot(unavailable=True)
-                return ReadOnlyUsageSnapshot(
-                    reports=[
-                        self._without_identity(report, keep_ref=keep_refs) for report in reports
-                    ],
-                    may_be_stale=bool(getattr(store, "read_only_sidecar_present", lambda: False)()),
-                    cached_at=max((report.fetched_at for report in reports), default=None),
-                )
-            return ReadOnlyUsageSnapshot()
+            # Passive reports have no derived usage-cache row. Read them even
+            # on a first run on which usage.db has never existed.
+            from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+            targets = [self._storage_id(provider)] if provider else sorted(PASSIVE_USAGE_PROVIDERS)
+            try:
+                reports = [
+                    report
+                    for target in targets
+                    if target in PASSIVE_USAGE_PROVIDERS
+                    for report in self._passive_usage_reports(target)
+                ]
+            except Exception:  # noqa: BLE001 — unreadable metadata is unavailable
+                return ReadOnlyUsageSnapshot(unavailable=True)
+            return ReadOnlyUsageSnapshot(
+                reports=[self._without_identity(report, keep_ref=keep_refs) for report in reports],
+                may_be_stale=bool(
+                    reports and getattr(store, "read_only_sidecar_present", lambda: False)()
+                ),
+                cached_at=max((report.fetched_at for report in reports), default=None),
+            )
 
         may_be_stale = cache.read_only_sidecar_present() or bool(
             getattr(store, "read_only_sidecar_present", lambda: False)()
@@ -1263,11 +1274,13 @@ class ProviderController:
             if provider is not None
             else self._persisted_providers(store)
         )
+        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
         out: list[UsageReport] = []
         for storage in providers:
-            if storage == "meta-muse":
+            if storage in PASSIVE_USAGE_PROVIDERS:
                 try:
-                    out.extend(self._muse_usage_reports())
+                    out.extend(self._passive_usage_reports(storage))
                 except Exception:  # noqa: BLE001 — unreadable metadata is unavailable
                     return ReadOnlyUsageSnapshot(unavailable=True)
                 continue
@@ -1329,15 +1342,9 @@ class ProviderController:
         alone names a position, not an account). Everything else -- and every
         row with nothing spendable -- still crosses the tunnel ref-free.
         """
-        from local_operator.providers.usage import META_MUSE_USAGE_NOTES
+        from local_operator.providers.usage import passive_usage_note
 
-        # Fixed Muse provenance is safe and distinguishes unknown quota from
-        # an unlimited account. Never retain arbitrary provider/error notes.
-        notes = (
-            report.notes
-            if report.provider == "meta-muse" and report.notes in META_MUSE_USAGE_NOTES
-            else None
-        )
+        notes = passive_usage_note(report)
         # ``credential_ref`` is an identity by another name -- a stable pointer at
         # ONE stored login -- so it is stripped with the label it stands in for,
         # unless the caller is the phone projection (see ``keep_ref``).
@@ -2041,7 +2048,9 @@ class ProviderController:
         Synchronous and cheap (one indexed SQLite read), safe to call from an
         interval callback.
         """
-        if provider == "meta-muse":
+        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+        if self._storage_id(provider) in PASSIVE_USAGE_PROVIDERS:
             # Every read projects local receipt metadata. There is nothing for
             # a prefetch worker to warm, even when the receipt itself is stale:
             # it must wait for ordinary inference, not purchase a quota probe.
@@ -2065,16 +2074,20 @@ class ProviderController:
         never crosses the network — so it is safe to call synchronously on the
         keystroke that opens the panel.
         """
+        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
         cache = self._usage_cache_store()
-        if cache is None:
-            return []
         targets = (
-            [provider] if provider else self._dedupe_targets(self.usage_reportable_providers())
+            [self._storage_id(provider)]
+            if provider
+            else self._dedupe_targets(self.usage_reportable_providers())
         )
         reports: list[UsageReport] = []
         for target in targets:
-            if target == "meta-muse":
-                reports.extend(self._muse_usage_reports())
+            if target in PASSIVE_USAGE_PROVIDERS:
+                reports.extend(self._passive_usage_reports(target))
+                continue
+            if cache is None:
                 continue
             key = self._usage_cache_key(target)
             try:
@@ -2852,6 +2865,23 @@ class ProviderController:
             reports.append(report)
         return reports
 
+    def _passive_usage_reports(self, provider: str) -> list[UsageReport]:
+        if provider == "meta-muse":
+            return self._muse_usage_reports()
+        if provider != "google-ai-ultra":
+            return []
+        from local_operator.providers.auth_store import AuthStore, credential_identity
+        from local_operator.providers.usage import google_ai_ultra_usage_report
+
+        reports = []
+        for row in self.auth_store.list_credentials(provider):
+            if row.credential_type == "oauth" and row.disabled_cause is None:
+                report = google_ai_ultra_usage_report(row.data)
+                report.identity = credential_identity(row)
+                report.credential_invalid = AuthStore._grant_dead_at(row.data) is not None
+                reports.append(report)
+        return reports
+
     async def _fetch_provider_cached(
         self,
         client: httpx.AsyncClient,
@@ -2867,8 +2897,10 @@ class ProviderController:
         stale value while that one refreshes. That lease is the coordination;
         no in-process future map is needed on top of it.
         """
-        if provider == "meta-muse":
-            return self._muse_usage_reports()
+        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+        if provider in PASSIVE_USAGE_PROVIDERS:
+            return self._passive_usage_reports(provider)
         cache = self._usage_cache_store()
         key = ""
         if cache is not None:
@@ -4105,6 +4137,10 @@ class ProviderController:
         current.
         """
         credential_id = credential_provider_id(provider)
+        if credential_id == "google-ai-ultra":
+            # The five-model plan catalogue is public/static; this read must
+            # not apply, renew or even disclose a selected account's grant.
+            return None, False, None
         # Do not introduce a new keyword on old hosts unless the caller needs
         # the read-only contract; the real AuthStore supports both shapes.
         kwargs = {"read_only": True} if read_only else {}

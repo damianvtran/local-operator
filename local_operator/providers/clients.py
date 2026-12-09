@@ -9888,6 +9888,10 @@ def client_for_spec(
                 anthropic_subagent_cache_ttl_1h_min_context_tokens
             ),
         )
+    if wire == "google-ai-ultra":
+        from local_operator.providers.google_ai_ultra_client import GoogleAIUltraClient
+
+        return GoogleAIUltraClient(http_client=http_client)
     if wire == "google":
         is_vertex = spec.provider == "google-vertex"
         default_base = VERTEX_API_URL if is_vertex else GOOGLE_API_URL

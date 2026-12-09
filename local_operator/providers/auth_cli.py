@@ -1315,6 +1315,23 @@ def _sign_in_required_state(reason: str | None) -> str:
     return render_resolved(k.status_sign_in_required())
 
 
+def change_google_ai_ultra_account(
+    auth_store: "AuthStore", provider: str | None, account: int, *, remove: bool
+) -> int:
+    from local_operator.i18n.keys import wire_errors_auth
+    from local_operator.i18n.messages import render_resolved
+
+    change = (
+        auth_store.remove_google_ai_ultra_account
+        if remove
+        else auth_store.select_google_ai_ultra_account
+    )
+    if provider != "google-ai-ultra" or not change(account):
+        print(render_resolved(wire_errors_auth.account_not_found()), file=sys.stderr)
+        return 1
+    return list_logins(auth_store)
+
+
 def format_logins(
     auth_store: "AuthStore",
     config_dir: "Path | None" = None,
@@ -1350,6 +1367,11 @@ def format_logins(
         lines.append("Stored credentials:")
         now_ms = int(time.time() * 1000)
         listed: list[tuple[Any, str, str]] = []
+        from local_operator.i18n.keys import providers_google_ai_ultra
+        from local_operator.i18n.messages import render_resolved
+        from local_operator.providers.auth_store import AuthStore
+
+        selected = AuthStore.google_ai_ultra_account(rows)
         for row in rows:
             # The ONE label derivation (``credential_identity`` -> row.data
             # email/account_id/org_name): a row whose payload carries no
@@ -1368,6 +1390,8 @@ def format_logins(
                 if auth_store.grant_is_dead(row.id):
                     state = _sign_in_required_state(auth_store.grant_dead_reason(row.id))
                 detail = f"oauth, {state}"
+                if selected is not None and row.id == selected.id:
+                    detail += f", {render_resolved(providers_google_ai_ultra.accounts_selected())}"
             else:
                 source = row.data.get("source") or "stored"
                 detail = f"api_key ({source})"
@@ -1401,13 +1425,16 @@ def format_logins(
         # (PR2a): the file is no longer a credential source, and
         # ``stored_login_key_names`` is the one callable that reads those names.
         from local_operator.providers.bedrock.connection import REF_PATTERN
+        from local_operator.providers.google_ai_ultra_credentials import (
+            REF_PATTERN as ULTRA_REF,
+        )
 
         for key in stored_login_key_names(config_dir):
             # A Bedrock sealed ref (BEDROCK_SECRET_<hex>) is an internal handle
             # behind a connection row already listed above, not a key the user
             # set; printing it only invites someone to export or delete it
             # (#4270 QA Q6).
-            if REF_PATTERN.fullmatch(key):
+            if REF_PATTERN.fullmatch(key) or ULTRA_REF.fullmatch(key):
                 continue
             lines.append(f"  secret store  {key}=<set>")
             found = True

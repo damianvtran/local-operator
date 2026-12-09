@@ -32,6 +32,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from local_operator.i18n.keys import providers_google_ai_ultra
+from local_operator.i18n.text import register_refresh, tr
 from local_operator.providers.registry import (
     ProviderDefinition,
     is_decision_only,
@@ -216,6 +218,7 @@ PICKER_LABELS: dict[str, str] = {
     "zai": "Z.AI key",
     "zai-oauth": "Z.AI plan",
     "google": "Google AI",
+    "google-ai-ultra": "Google AI Ultra",
     "google-vertex": "Vertex AI",
     "google-vertex-key": "Vertex API key",
     "google-vertex-sa": "Vertex SA JSON",
@@ -238,6 +241,22 @@ PICKER_LABELS: dict[str, str] = {
 #: The widest a PICKER label may be, in cells (see :data:`PICKER_LABELS`). The
 #: longest shipped entry is 14; the budget leaves the arrow and gutter room.
 PICKER_LABEL_BUDGET = 16
+
+
+_t_ultra = tr("providers.google_ai_ultra")
+
+
+def _refresh_ultra_copy() -> None:
+    # Follow the process's active locale via tr() rather than reading config:
+    # locale-move refreshers run inside set_active_locale() even before callers
+    # isolate config roots (e.g. pre-root SDK spec guards).
+    description = _t_ultra(providers_google_ai_ultra.login_description())
+    DESCRIPTIONS["google-ai-ultra"] = description
+    PICKER_DESCRIPTIONS["google-ai-ultra"] = description
+
+
+_refresh_ultra_copy()
+register_refresh(_refresh_ultra_copy)
 
 
 def picker_label(provider_id: str, fallback: str = "") -> str:

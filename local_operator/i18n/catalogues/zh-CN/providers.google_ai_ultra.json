@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "使用Google登录",
+  "providers.google_ai_ultra.oauth.client_not_configured": "此Local Operator构建未配置Google AI Ultra登录。",
+  "providers.google_ai_ultra.oauth.client_changed": "此Google AI Ultra登录属于另一个OAuth客户端。请重新登录。",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google未能完成Google AI Ultra登录。请重试。",
+  "providers.google_ai_ultra.inference.plan_unavailable": "此Google账户不可用Google AI Ultra。请检查该账户及其订阅。",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "此Google账户已达到第三方应用的Google AI Ultra额度。你可以在Antigravity中继续使用：{url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra未能完成请求（HTTP {status}）。",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra在完成前就结束了响应。",
+  "providers.google_ai_ultra.accounts.select_help": "按ID选择一个已存储的Google AI Ultra账户。使用lop login-status查看ID。",
+  "providers.google_ai_ultra.accounts.remove_help": "仅移除与此ID对应的已存储Google AI Ultra账户。",
+  "providers.google_ai_ultra.accounts.actions": "使用/accounts select ID切换Google AI Ultra账户，或使用/accounts remove ID退出单个账户。",
+  "providers.google_ai_ultra.accounts.selected": "已选择",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google曾报告此账户已达到月度额度。当前额度和重置时间未知。",
+  "providers.google_ai_ultra.usage.allowance_unknown": "在达到额度前，Google不会提供剩余额度。",
+  "providers.google_ai_ultra.usage.monthly_allowance": "月度额度"
+}

@@ -403,6 +403,13 @@ async def list_models(
                     entries.append(
                         ModelEntry(id=row.id, name=info.name, provider="bedrock", info=info)
                     )
+            elif provider_id == "google-ai-ultra":
+                from local_operator.model.registry import google_ai_ultra_models
+
+                entries.extend(
+                    ModelEntry(id=row.id, name=row.name, provider=provider_id, info=row)
+                    for row in google_ai_ultra_models.values()
+                )
             elif provider_id == "google-vertex":
                 # Share Vertex AI's live publisher listing + models.dev price
                 # enrichment with the TUI/desktop picker so newly released

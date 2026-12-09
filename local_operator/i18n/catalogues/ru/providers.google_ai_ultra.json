@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Войти через Google",
+  "providers.google_ai_ultra.oauth.client_not_configured": "Эта сборка Local Operator не настроена для входа в Google AI Ultra.",
+  "providers.google_ai_ultra.oauth.client_changed": "Этот вход в Google AI Ultra относится к другому клиенту OAuth. Войдите снова.",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google не удалось завершить вход в Google AI Ultra. Повторите попытку.",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra недоступен для этой учётной записи Google. Проверьте учётную запись и её подписку.",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "Эта учётная запись Google достигла лимита Google AI Ultra для сторонних приложений. Вы можете продолжить в Antigravity: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra не удалось выполнить запрос (HTTP {status}).",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra завершил ответ, не доведя его до конца.",
+  "providers.google_ai_ultra.accounts.select_help": "Выбрать сохранённую учётную запись Google AI Ultra по ID. Узнайте ID командой lop login-status.",
+  "providers.google_ai_ultra.accounts.remove_help": "Удалить только сохранённую учётную запись Google AI Ultra с этим ID.",
+  "providers.google_ai_ultra.accounts.actions": "Используйте /accounts select ID, чтобы переключить учётную запись Google AI Ultra, или /accounts remove ID, чтобы выйти из одной из них.",
+  "providers.google_ai_ultra.accounts.selected": "выбрана",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google сообщил, что эта учётная запись достигла месячного лимита. Текущий лимит и время сброса неизвестны.",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google не сообщает оставшийся лимит, пока он не исчерпан.",
+  "providers.google_ai_ultra.usage.monthly_allowance": "Месячный лимит"
+}

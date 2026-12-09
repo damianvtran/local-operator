@@ -15382,7 +15382,7 @@ def _phone_usage_projection(
     """
     import math
 
-    from local_operator.providers.usage import usage_report_state
+    from local_operator.providers.usage import passive_usage_note, usage_report_state
 
     def finite(value: Any) -> float | None:
         # Invalid numeric data is unavailable, never a fake zero or JSON NaN.
@@ -15506,6 +15506,7 @@ def _phone_usage_projection(
                 # it rather than shipping a second id->name map to the SPA.
                 "provider_name": _provider_display_name(provider),
                 "limits": limits,
+                **({"notes": passive_usage_note(report)} if provider == "google-ai-ultra" else {}),
                 "unavailable": report.usage_unavailable,
                 "fetched_at": report.fetched_at,
                 # Login-order numbering; no email or hashed id crosses the

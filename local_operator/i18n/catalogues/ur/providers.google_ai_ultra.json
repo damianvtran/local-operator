@@ -1,0 +1,17 @@
+{
+  "providers.google_ai_ultra.login.description": "Google کے ساتھ سائن ان کریں",
+  "providers.google_ai_ultra.oauth.client_not_configured": "یہ Local Operator بلڈ Google AI Ultra سائن ان کے لیے کنفیگر نہیں ہے۔",
+  "providers.google_ai_ultra.oauth.client_changed": "یہ Google AI Ultra سائن ان کسی مختلف OAuth کلائنٹ سے تعلق رکھتا ہے۔ دوبارہ سائن ان کریں۔",
+  "providers.google_ai_ultra.oauth.exchange_failed": "Google اس Google AI Ultra سائن ان کو مکمل نہیں کر سکا۔ دوبارہ کوشش کریں۔",
+  "providers.google_ai_ultra.inference.plan_unavailable": "Google AI Ultra اس Google اکاؤنٹ کے لیے دستیاب نہیں ہے۔ اکاؤنٹ اور اس کی سبسکرپشن چیک کریں۔",
+  "providers.google_ai_ultra.inference.allowance_exhausted": "یہ Google اکاؤنٹ تھرڈ پارٹی ایپس کے لیے اپنے Google AI Ultra الاؤنس تک پہنچ گیا ہے۔ آپ Antigravity میں جاری رکھ سکتے ہیں: {url}",
+  "providers.google_ai_ultra.inference.request_failed": "Google AI Ultra درخواست مکمل نہیں کر سکا (HTTP {status})۔",
+  "providers.google_ai_ultra.inference.stream_incomplete": "Google AI Ultra نے جواب مکمل ہونے سے پہلے ہی ختم کر دیا۔",
+  "providers.google_ai_ultra.accounts.select_help": "ID کے ذریعے محفوظ شدہ Google AI Ultra اکاؤنٹ منتخب کریں۔ lop login-status سے IDs معلوم کریں۔",
+  "providers.google_ai_ultra.accounts.remove_help": "صرف اس ID والا محفوظ شدہ Google AI Ultra اکاؤنٹ ہٹائیں۔",
+  "providers.google_ai_ultra.accounts.actions": "Google AI Ultra اکاؤنٹس بدلنے کے لیے /accounts select ID استعمال کریں، یا کسی ایک سے سائن آؤٹ کرنے کے لیے /accounts remove ID استعمال کریں۔",
+  "providers.google_ai_ultra.accounts.selected": "منتخب",
+  "providers.google_ai_ultra.usage.exhaustion_observed": "Google نے رپورٹ کیا کہ یہ اکاؤنٹ اپنے ماہانہ الاؤنس تک پہنچ گیا تھا۔ موجودہ الاؤنس اور ری سیٹ کا وقت نامعلوم ہیں۔",
+  "providers.google_ai_ultra.usage.allowance_unknown": "Google اس کے پورا ہونے سے پہلے باقی الاؤنس فراہم نہیں کرتا۔",
+  "providers.google_ai_ultra.usage.monthly_allowance": "ماہانہ الاؤنس"
+}

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 import pytest
 from rich.cells import cell_len
 from rich.style import Style
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Container
 
@@ -2918,6 +2919,48 @@ def test_unknown_muse_explanation_survives_compaction_without_inventing_numbers(
     assert "%" not in text
     assert body.notes
     assert rows[1].style == Style(color=theme_mod.semantic_color("fg"))
+
+
+@pytest.mark.asyncio
+async def test_open_ultra_panel_turns_unknown_at_the_provider_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.providers.usage import google_ai_ultra_usage_report
+
+    reset = 1_700_000_000_000
+    monkeypatch.setattr("time.time", lambda: (reset - 1) / 1000)
+    ultra = google_ai_ultra_usage_report(
+        {
+            "allowance_observation": {"observed_at": reset - 50_000, "resets_at": reset},
+        }
+    )
+    other = _report(_percent("other:window", "5 hour", 45, resets_at_ms=reset))
+    app = _PanelHost()
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.query_one(UsagePanel)
+        panel.set_clock(reset - 1)
+        panel.show_reports([ultra, other])
+        panel._refresh_passive_clock()
+        await pilot.pause()
+        before = panel.content
+        assert isinstance(before, Text) and "100% used" in before.plain
+        assert "resets in 1m" in before.plain
+        assert "2 windows · 1 exhausted" in before.plain
+
+        panel.set_clock(reset)
+        panel._refresh_passive_clock()
+        await pilot.pause()
+        after = panel.content
+        assert isinstance(after, Text) and "100%" not in after.plain
+        assert "Google does not provide a remaining allowance" in after.plain
+        assert "45%" in after.plain and "1 window" in after.plain
+        assert "exhausted" not in after.plain
+
+        panel.set_clock(reset + 1)
+        panel._refresh_passive_clock()
+        assert panel.content is after  # No churn once the same verdict is gone.
+        assert not app.refresh_requests
+    assert ultra.limits[0].resets_at_ms == reset  # Shared cache is untouched.
 
 
 def test_other_provider_notes_remain_decorative() -> None:
