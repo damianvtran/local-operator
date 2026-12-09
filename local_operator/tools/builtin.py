@@ -46,6 +46,7 @@ import codecs
 import contextlib
 import difflib
 import fnmatch
+import hashlib
 import heapq
 import json
 import logging
@@ -2310,6 +2311,7 @@ def _image(
     mime_type: str,
     *,
     details: dict[str, Any] | None = None,
+    source_sha256: str | None = None,
 ) -> ToolResult:
     """Build an image result: a one-line caption FOLLOWED BY the image block.
 
@@ -2327,7 +2329,11 @@ def _image(
         tool_name=tool_name,
         content=[
             TextContent(text=caption),
-            ImageContent(data=base64.b64encode(payload).decode("ascii"), mime_type=mime_type),
+            ImageContent(
+                data=base64.b64encode(payload).decode("ascii"),
+                mime_type=mime_type,
+                source_sha256=source_sha256,
+            ),
         ],
         details=details,
     )
@@ -4592,9 +4598,23 @@ def _decode_and_redact_streams(
     credential. Recorded rather than locked: a mutex here would serialise the
     pass this change exists to move off the loop.
     """
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    def _scrub_stream(raw: str) -> str:
+        redacted = _redact_tool_text(raw, context)
+        cleaned = clean_terminal_output(redacted)
+        if cleaned != redacted:
+            # Re-run redaction whenever ANSI/CR stripping altered the text so
+            # credentials that were ANSI-adjacent (breaking token boundaries)
+            # or split across ANSI color codes (e.g. `grep --color=always`)
+            # cannot reassemble in plaintext in inline output, background jobs,
+            # or on-disk spill files.
+            cleaned = _redact_tool_text(cleaned, context)
+        return truncate_output(cleaned, _REDACT_STREAM_LIMIT_CHARS)
+
     return (
-        _redact_settled_stream(stdout_chunks.decode(), context),
-        _redact_settled_stream(stderr_chunks.decode(), context),
+        _scrub_stream(stdout_chunks.decode()),
+        _scrub_stream(stderr_chunks.decode()),
     )
 
 
@@ -10940,6 +10960,7 @@ async def _read_path(
             payload,
             wire_mime,
             details={"path": str(path), "mime_type": wire_mime},
+            source_sha256=hashlib.sha256(data).hexdigest(),
         )
 
     if b"\x00" in data[:_BINARY_PEEK_BYTES]:

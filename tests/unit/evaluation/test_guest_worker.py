@@ -321,8 +321,9 @@ class TestConfigAndSurface:
             "grep",
             "bash",
             "eval",
+            "todo",
         )
-        assert "todo" not in GUEST_WORKER_NATIVE_TOOLS
+        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -354,7 +355,6 @@ class TestConfigAndSurface:
             "notify",
             "ask",
             "ask_withdraw",
-            "todo",
         }
         assert not (surface_with_ask & excluded)
 
@@ -415,7 +415,7 @@ class TestConfigAndSurface:
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
         assert "task, jobs, wait" not in prompt
-        assert "todo" not in prompt.lower()
+        assert "todo" in prompt.lower()
 
 
 class TestGuestWorkerExecution:
@@ -3514,9 +3514,9 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_defaults.warm_audit_rounds == 1
-        assert cfg_defaults.warm_audit_only_on_caveats is True
-        assert cfg_defaults.warm_audit_max_requests == 8
-        assert cfg_defaults.warm_audit_clean_max_requests == 5
+        assert cfg_defaults.warm_audit_only_on_caveats is False
+        assert cfg_defaults.warm_audit_max_requests == 6
+        assert cfg_defaults.warm_audit_clean_max_requests == 4
 
         for bad_rounds in (-1, 3, True, False):
             with pytest.raises(ValidationError):
@@ -3610,7 +3610,7 @@ class TestMatchedEvaluationHooks:
                     "2",
                     "--warm-audit-clean-max-requests",
                     "3",
-                    "--no-warm-audit-only-on-caveats",
+                    "--warm-audit-only-on-caveats",
                 ]
             )
             == 0
@@ -3620,8 +3620,8 @@ class TestMatchedEvaluationHooks:
             main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
         )
         assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
-        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [5, 5, 5, 3]
-        assert [c.warm_audit_only_on_caveats for c in seen_configs] == [True, True, True, False]
+        assert [c.warm_audit_clean_max_requests for c in seen_configs] == [4, 4, 4, 3]
+        assert [c.warm_audit_only_on_caveats for c in seen_configs] == [False, False, False, True]
 
     @pytest.mark.asyncio
     async def test_warm_completion_audit_runs_in_same_session_with_caveats(
@@ -4370,7 +4370,7 @@ class TestMatchedEvaluationHooks:
 
             return _on_prompt
 
-        # Case 0: Default caveat-only mode skips warm audit completely on a clean draft.
+        # Case 0: Explicit caveat-only mode skips warm audit completely on a clean draft.
         fake_skip = FakeSession(
             on_prompt=_make_handler("Verified every persisted deliverable; all requirements pass.")
         )
@@ -4382,9 +4382,10 @@ class TestMatchedEvaluationHooks:
 
         out_skip = await run_guest_worker(
             _base_config(
-                tmp_path / "warm_default_skip_clean",
+                tmp_path / "warm_caveat_only_skip_clean",
                 verifier_rounds=0,
                 warm_audit_rounds=2,
+                warm_audit_only_on_caveats=True,
                 wall_s=600.0,
                 max_usd=2.0,
             ),
@@ -4395,7 +4396,7 @@ class TestMatchedEvaluationHooks:
         assert out_skip["warm_audit_rounds_completed"] == 0
         assert len(fake_skip.prompts) == 1
 
-        # Case A: With warm_audit_only_on_caveats=False, a clean Round 1 exits at 1 round.
+        # Case A: Default (warm_audit_only_on_caveats=False) runs Round 1 and exits at 1 round.
         fake_clean = FakeSession(
             on_prompt=_make_handler("Verified every persisted deliverable; all requirements pass.")
         )
@@ -4410,7 +4411,6 @@ class TestMatchedEvaluationHooks:
                 tmp_path / "warm2_clean",
                 verifier_rounds=0,
                 warm_audit_rounds=2,
-                warm_audit_only_on_caveats=False,
                 wall_s=600.0,
                 max_usd=2.0,
             ),
@@ -4834,14 +4834,16 @@ class TestMatchedEvaluationHooks:
         assert persisted["events_file"] == "events.jsonl.gz"
         assert (out_dir / "events.jsonl.gz").exists()
 
-    def test_kickoff_prompt_keeps_lean_native_desktop_and_incremental_script_guidance(
+    def test_kickoff_prompt_keeps_lean_native_desktop_and_batching_guidance(
         self, tmp_path: Path
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert "Prefer direct native file/shell/Python tools" in kickoff
-        assert "save and update a script file via `write`/`edit`" in kickoff
+        assert "Combine independent shell/Python checks into one call" in kickoff
+        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" in kickoff
         assert "Verify every requirement on the final saved state" in kickoff
+        assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
 
     @pytest.mark.asyncio

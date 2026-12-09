@@ -498,17 +498,16 @@ def build_warm_completion_audit_prompt(
         lines.extend(
             [
                 (
-                    "1. Verify persisted deliverables directly: run ONE compact read-only "
-                    "compound check of actual saved outputs (exact requested paths/in-place "
-                    f"updates, formats/values/errors, live app/browser state{visual_clause}) "
-                    "against EVERY requirement — skip re-reading items already verified "
-                    "verbatim after your final edit."
+                    "1. Fast exit if already verified: if you ALREADY ran a direct check of "
+                    "every requested deliverable and constraint after your final edit/action "
+                    "and every requirement passed, reply concisely now with no tool calls."
                 ),
                 (
-                    "2. If every requirement passes, stop immediately and reply concisely "
-                    "(no extra GUI tours or re-reads). Take further tool calls ONLY to fix "
-                    "a real unmet requirement, stale output, visual defect/overlap, "
-                    "unpersisted state, or wrong filename and re-verify."
+                    "2. Otherwise verify & fix now: run ONE compact compound check of actual "
+                    "saved outputs (exact requested paths/in-place updates, formats/values/errors, "
+                    f"live app/browser state{visual_clause}) against EVERY requirement; fix any "
+                    "unmet item, stale output, visual defect/overlap, unpersisted state, or "
+                    "wrong filename and re-verify instead of caveating it."
                 ),
             ]
         )

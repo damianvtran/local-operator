@@ -328,17 +328,15 @@ class TestBuildWarmCompletionAuditPrompt:
         assert (caveat_line in prompt) is bool(caveat_signals)
         assert ("screenshot" in prompt.lower()) is has_visual_surface
         assert "in-place updates" in prompt
-        assert "no tool calls" not in prompt
         if caveat_signals:
             assert "ONE compound check" in prompt
             assert "Fix, do not caveat" in prompt
-            assert "skip re-reading items already verified verbatim" not in prompt
+            assert "no tool calls" not in prompt
+            assert "Fast exit if already verified" not in prompt
         else:
-            assert "ONE compact read-only compound check" in prompt
-            assert "Verify persisted deliverables directly" in prompt
-            assert "skip re-reading items already verified verbatim after your final edit" in prompt
-            assert "stop immediately and reply concisely" in prompt
-            assert "no extra GUI tours or re-reads" in prompt
+            assert "Fast exit if already verified" in prompt
+            assert "reply concisely now with no tool calls" in prompt
+            assert "ONE compact compound check" in prompt
             assert "visual defect/overlap" in prompt
         # Strictly benchmark- and app-agnostic.
         lowered = prompt.lower()
@@ -420,9 +418,9 @@ class TestAutonomousSystemPromptGuidance:
             "system.md",
             {"has_ask": False, "no_ask": True, "has_workspace": True, "no_workspace": False},
         )
-        assert "**Finish autonomously and economically.**" in autonomous_workspace
+        assert "**Finish autonomously.**" in autonomous_workspace
         assert "Update existing target files in place" in autonomous_workspace
-        assert "edit script files incrementally" in autonomous_workspace
+        assert "edit script files incrementally" not in autonomous_workspace
         assert "`sleep` loops" in autonomous_workspace
         assert "Parallelize independent reads/checks" not in autonomous_workspace
 
@@ -432,8 +430,8 @@ class TestAutonomousSystemPromptGuidance:
             "system.md",
             {"has_ask": False, "no_ask": True, "has_workspace": False, "no_workspace": True},
         )
-        assert "**Finish autonomously and economically.**" in autonomous_mcp_only
-        assert "edit script files incrementally" not in autonomous_mcp_only
+        assert "**Finish autonomously.**" in autonomous_mcp_only
+        assert "`sleep` loops" not in autonomous_mcp_only
 
         # Interactive sessions (has_ask=True) omit the no_ask bullet so context stays
         # byte-identical.
@@ -441,4 +439,4 @@ class TestAutonomousSystemPromptGuidance:
             "system.md",
             {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
         )
-        assert "**Finish autonomously and economically.**" not in interactive
+        assert "**Finish autonomously.**" not in interactive

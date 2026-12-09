@@ -11,10 +11,9 @@ Key properties:
   hints, or evaluator dependencies.
 * **Native + GUI hybrid surface.** Pins ``SessionSpec.tools`` to the native
   local execution surface (``read``, ``write``, ``edit``, ``glob``, ``grep``,
-  ``bash``, ``eval``) plus the declared ``desktop`` MCP tools from
+  ``bash``, ``eval``, ``todo``) plus the declared ``desktop`` MCP tools from
   :mod:`local_operator.evaluation.desktop_mcp`, excluding host-only,
-  delegation/polling, multi-agent-catalog, headless-overhead (``todo``), and
-  interactive-only tools.
+  delegation/polling, multi-agent-catalog, and interactive-only tools.
 * **Spend & wall-time guardrails.** Enforces ``wall_s`` via soft wrap-up
   steering, ``session.abort``, and bounded teardown timeouts, and optional
   ``max_usd`` via :class:`CappedAllowance` + ``RequestAdmission``.
@@ -147,10 +146,10 @@ from local_operator.tools.shell_env import (
 #: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, ``ask_withdraw``, and ``todo`` (pruned on autonomous single-task
-#: headless runs to avoid wasted checklist turns and turn-1 schema tokens).
-#: Persistent daemons use ``mcp__desktop_start_service`` and long commands run
-#: synchronously via ``bash(timeout=...)``.
+#: ``ask``, and ``ask_withdraw``. Retaining ``todo`` lets multi-step planning
+#: models track discrete requirements across complex workflows without hurting
+#: models that omit it. Persistent daemons use ``mcp__desktop_start_service``
+#: and long commands run synchronously via ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -159,6 +158,7 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "grep",
     "bash",
     "eval",
+    "todo",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -382,9 +382,9 @@ class GuestWorkerConfig(BaseModel):
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=1, ge=0, le=2)
     warm_audit_rounds: int = Field(default=1, ge=0, le=2)
-    warm_audit_only_on_caveats: bool = True
-    warm_audit_max_requests: int = Field(default=8, ge=1, le=24)
-    warm_audit_clean_max_requests: int = Field(default=5, ge=1, le=24)
+    warm_audit_only_on_caveats: bool = False
+    warm_audit_max_requests: int = Field(default=6, ge=1, le=24)
+    warm_audit_clean_max_requests: int = Field(default=4, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
@@ -804,8 +804,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your native local tools (read, write, edit, glob, grep, bash, eval) "
-            "for direct file, shell, and Python work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
+            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -834,11 +834,10 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             (
                 "Prefer direct native file/shell/Python tools whenever they are faster and "
                 "more reliable than GUI driving, and use the desktop tools whenever GUI state "
-                "or visual interaction is needed. For multi-line code or iterative scripts, "
-                "save and update a script file via `write`/`edit` rather than re-emitting long "
-                "inline shell heredocs, and inspect only the specific files or views needed. "
-                "Verify every requirement on the final saved state before giving your final "
-                "answer."
+                "or visual interaction is needed. Combine independent shell/Python checks into "
+                f"one call and batch contiguous GUI steps in one `{actions_tool}` call rather "
+                "than one action per turn. Verify every requirement on the final saved state "
+                "before giving your final answer."
             ),
         ]
     )
@@ -2720,7 +2719,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Override config.warm_audit_clean_max_requests (1..24; default 5). "
+            "Override config.warm_audit_clean_max_requests (1..24; default 4). "
             "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
             "config.warm_audit_max_requests."
         ),
@@ -2730,7 +2729,7 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Override config.warm_audit_only_on_caveats (default True): when enabled, "
+            "Override config.warm_audit_only_on_caveats (default False): when enabled, "
             "skip warm audits on clean drafts and trigger only when the draft admits "
             "a genuine unresolved defect or unverified deliverable."
         ),
