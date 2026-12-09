@@ -959,6 +959,7 @@ def _pilot_receipt_lines(verb: str, payload: dict[str, Any]) -> list[str]:
             mailbox_receipt_lines,
             prompt_fallback_line,
             queued_behind_turn_lines,
+            queued_receipt_lines,
         )
 
         outcome = str(payload.get("outcome") or "")
@@ -966,6 +967,10 @@ def _pilot_receipt_lines(verb: str, payload: dict[str, Any]) -> list[str]:
         if outcome in ("delivered", "duplicate"):
             # A MAILBOX delivery (``--send --mailbox``, the ``send peer=`` path).
             lines.extend(mailbox_receipt_lines(payload))
+        elif outcome == "queued_for_peer":
+            # NOT delivered yet: held on this device for a peer that is not
+            # answering, delivered when it does (``network/mailqueue.py``).
+            lines.extend(queued_receipt_lines(payload))
         elif outcome == "queued" and payload.get("code") == "queued_behind_turn":
             # NOT delivered: parked behind the owner's running turn (PR #3827 A1).
             lines.extend(queued_behind_turn_lines(session_id, peer))

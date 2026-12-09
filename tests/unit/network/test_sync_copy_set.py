@@ -1442,6 +1442,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "relay-owned record keyed by session id (design note §5.4), deliberately "
         "outside ``sessions/`` and never copied",
     ),
+    "local_operator/network/mailqueue.py": (
+        2,
+        "``QUEUE_DIRNAME`` ('mailqueue') and ``FLUSHER_MARKER`` ('.flusher'): the mesh "
+        "send queue's directory under ``network/`` and its relay-instance marker — "
+        "local-only derived metadata, referenced only inside mailqueue.py, outside "
+        "``sessions/``, and named by nothing in sync, the wire, mobility or the relay; "
+        "never copied",
+    ),
     "local_operator/network/readiness.py": (
         1,
         "``not_on_path`` is a failure-CODE value (the tooling row's state for a tool "

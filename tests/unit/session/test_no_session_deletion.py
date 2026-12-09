@@ -1760,6 +1760,41 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Sweeps terminal queue records past the TTL out of <config>/network/queue/ "
         "(the glob's own move-*.json matches); the directory is a sibling of sessions/",
     ),
+    # -- the mesh send queue (PR #4956): every op via a no-follow directory fd --
+    # ``network/mailqueue.py`` opens ``<config>/network/mailqueue`` and each
+    # ``<device>`` directory with O_DIRECTORY|O_NOFOLLOW (a symlink is refused, so
+    # no fd here can be a directory under sessions/) and names entries relative
+    # to that fd only.
+    (
+        "local_operator/network/mailqueue.py::_unlink_record",
+        "os.unlink",
+        "regular `peer-<hex>.json` only, via a no-follow directory fd under "
+        "`<config>/network/mailqueue/<safe device>/`; cannot reach `sessions/` "
+        "(lstat-checked regular file, name matched against peer-<32 hex>.json; a link "
+        "or directory with that name is skipped, never followed)",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_write_file",
+        "os.rename",
+        "renames this call's own O_EXCL dot-stage onto one `peer-<hex>.json` record or "
+        "the `.flusher` marker, both names relative to the same no-follow directory fd "
+        "under `<config>/network/mailqueue/`; cannot reach `sessions/`",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_write_file",
+        "os.unlink",
+        "removes only this call's own O_EXCL `.<name>.<random>.tmp` stage, relative to "
+        "the no-follow directory fd under `<config>/network/mailqueue/`, on the failure "
+        "path; cannot reach `sessions/`",
+    ),
+    (
+        "local_operator/network/mailqueue.py::_sweep_stages",
+        "os.unlink",
+        "removes a crashed write's `.peer-<32 hex>.json.<16 hex>.tmp` stage (exact name "
+        "match, lstat-checked regular file; a link or directory is skipped) relative to "
+        "the no-follow device directory fd under `<config>/network/mailqueue/`, while "
+        "holding that directory's flock; cannot reach `sessions/` (PR #4956 W2-n1)",
+    ),
     # -- the onboarding runner's OWN temp dirs -------------------------------
     # Every target below is a `tempfile.mkdtemp` directory this code created
     # moments earlier — a random name under the system temp, held only as long as
