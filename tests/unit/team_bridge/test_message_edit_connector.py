@@ -91,6 +91,10 @@ class EditHub:
         self.messages: dict[str, dict[str, Any]] = {MESSAGE_ID: {"body": BODY}}
         self.admits: list[dict[str, Any]] = []
         self.body_calls: list[str] = []
+        #: The next admit is RECORDED by the hub but its response never arrives.
+        self.lose_next_admit = False
+        #: Endpoint history rows (``/messages``); ``None`` = the base double's page.
+        self.history: list[dict[str, Any]] | None = None
 
     def edit(self, revision_id: str, text: str, revision: int, **served: Any) -> None:
         self.messages[revision_id] = {
@@ -141,7 +145,17 @@ class EditWire(tcd.FakeWire):
                 "files_hash": kwargs.get("files_hash"),
             }
         )
+        if self.hub.lose_next_admit:
+            self.hub.lose_next_admit = False
+            raise TimeoutError("synthetic lost admit response")
         return {"ok": True}
+
+    async def conversation_messages(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+        if self.hub.history is None:
+            return await super().conversation_messages(conversation_id, **kwargs)
+        assert conversation_id == CONVERSATION_ID
+        assert kwargs["endpoint_id"] == self.endpoint
+        return {"messages": [dict(row) for row in self.hub.history]}
 
 
 def _ref(message_id: str = MESSAGE_ID, *, revision: int | None = None) -> ConversationFeedRef:
@@ -400,7 +414,11 @@ def test_edit_card_labelled_and_original_card_untouched(rig, monkeypatch) -> Non
     # The original's reservation (its admitted rev-1 bytes) is unchanged, and
     # replaying the original posts no second card.
     assert store.body_reservation(owner, CONVERSATION_ID, MESSAGE_ID) == original_reservation
-    assert run(_ref())["action"] == "duplicate" and len(wakes) == 2
+    # Once a revision is on record the original's ref retires before any other
+    # path (review R1-M1), so a replay is ``superseded`` rather than ``duplicate``:
+    # terminal either way, and no second card.
+    assert run(_ref())["action"] == "superseded" and len(wakes) == 2
+    assert store.body_reservation(owner, CONVERSATION_ID, MESSAGE_ID) == original_reservation
 
 
 def test_an_older_revision_after_a_newer_one_is_superseded(rig, monkeypatch) -> None:  # noqa: F811
@@ -543,10 +561,160 @@ def test_transient_hold_original_not_superseded(rig, monkeypatch) -> None:  # no
     assert "edit_review" not in screened[-1]
     assert store.edit_supersession(owner, MESSAGE_ID) is None
     assert store.screening_hold(owner, MESSAGE_ID)["hold_code"] == "screening_unavailable"
-    # The original still screens on its own bytes later, as its own card.
-    assert run(_ref())["action"] == "delivered"
-    assert [a["message_id"] for a in hub.admits] == [REV2, MESSAGE_ID]
-    assert len(wakes) == 2
+    # The original's re-drive retires it unscreened: the old text never arrives
+    # AFTER its edit (review R1-M1). No body read, screen, admit, card or wake,
+    # and its retry rows go with it.
+    calls = (runner.calls, len(screened), list(hub.body_calls))
+    out = run(_ref())
+    assert out == {"action": "superseded", "message_id": MESSAGE_ID, "detail": "edit_on_record"}
+    assert (runner.calls, len(screened), hub.body_calls) == calls
+    assert [a["message_id"] for a in hub.admits] == [REV2]
+    assert len(wakes) == 1 and f"edit_of: {MESSAGE_ID} (revision 2)" in wakes[0]
+    assert _hold_keys_naming(config_dir, MESSAGE_ID) == []
+    assert _rows(config_dir, "screening_receipts", MESSAGE_ID) == []
+
+
+def test_original_arriving_after_its_edit_is_retired_unscreened(
+    rig, monkeypatch  # noqa: F811
+) -> None:
+    """Out of order, with no hold at all: the revision lands first, then the original."""
+
+    config_dir, store, owner = rig
+    hub = EditHub()
+    runner = Runner(DELIVER)
+    wakes, screened, run = _spine(monkeypatch, config_dir, owner, runner, hub)
+
+    hub.edit(REV2, EDITED, 2)
+    assert run(_ref(REV2, revision=2))["action"] == "delivered"
+    assert len(screened) == 1 and hub.body_calls == [REV2]
+
+    out = run(_ref())
+    assert (out["action"], out["detail"]) == ("superseded", "edit_on_record")
+    assert len(screened) == 1 and hub.body_calls == [REV2]  # the old bytes never read
+    assert [a["message_id"] for a in hub.admits] == [REV2] and len(wakes) == 1
+    assert _rows(config_dir, "screening_receipts", MESSAGE_ID) == []
+    # The loop treats it as terminal, so no retry row is kept for it.
+    from local_operator.team_bridge.connector import loop as loop_mod
+
+    assert out["action"] in loop_mod._TERMINAL_REDRIVE_ACTIONS
+    # Another message (no revision on record) still takes the ordinary path.
+    hub.messages["bcmsg_other001"] = {"body": BODY}
+    assert not store.has_edit_revision_of(owner, "bcmsg_other001")
+
+
+def test_an_edit_body_read_naming_a_non_human_author_holds(rig, monkeypatch) -> None:  # noqa: F811
+    """QA Q-1: the feed says ``human``; a ``/body`` that says otherwise is not trusted."""
+
+    config_dir, store, owner = rig
+    hub = EditHub()
+    runner = Runner(DELIVER)
+    wakes, screened, run = _spine(monkeypatch, config_dir, owner, runner, hub)
+
+    # The QA repro: a well-formed ``agent`` body read reached screening and admit.
+    hub.edit(REV2, EDITED, 2, sender_kind="agent")
+    out = run(_ref(REV2, revision=2))
+    assert (out["action"], out["code"]) == ("hold", "edit_binding_mismatch")
+    # Every other non-human word holds too (some already at the card's sender check).
+    for kind in ("app", "unknown", "", None):
+        hub.edit(REV2, EDITED, 2, sender_kind=kind)
+        assert run(_ref(REV2, revision=2))["action"] == "hold", kind
+
+    assert screened == [] and runner.calls == 0
+    assert hub.admits == [] and wakes == []
+    assert store.edit_revision(owner, REV2) is None  # never bound, never reserved
+    assert _rows(config_dir, "body_reservations", REV2) == []
+
+
+def test_an_edit_keeps_a_locally_discarded_originals_parked_rows(api) -> None:  # noqa: F811
+    """Review R1-m3: a settled (local Discard) review is not "pending"; its rows stay listed."""
+
+    from tests.unit.team_bridge.test_hold_release import (
+        EIGHT_DAYS_S,
+        HOLDS,
+        LOCAL_TERMINAL,
+        NEW_WORK,
+        _age_decision,
+        _listed,
+        _receipt_body,
+    )
+
+    config_dir, store, owner, call = api
+    _screen(config_dir, owner, Runner(NEW_WORK))
+    _age_decision(config_dir, EIGHT_DAYS_S)
+    (item,) = _listed(call)
+    out = call("POST", f"{HOLDS}/{MESSAGE_ID}/discard", json=_receipt_body(item["discard_receipt"]))
+    assert out.status_code == 200, out.text
+    assert store.owner_release(owner, MESSAGE_ID)["outcome"] == LOCAL_TERMINAL
+    parked = _hold_keys_naming(config_dir, MESSAGE_ID)
+    assert parked
+
+    edit = store.supersede_for_edit(owner, MESSAGE_ID, REV2, 2, conversation_id=CONVERSATION_ID)
+
+    # The revision is still forced into review; the settled original is left alone.
+    assert edit == {"stale": False, "force_review": True, "superseded": ()}
+    assert store.edit_supersession(owner, MESSAGE_ID) is None
+    assert _hold_keys_naming(config_dir, MESSAGE_ID) == parked
+    assert store.owner_release(owner, MESSAGE_ID)["outcome"] == LOCAL_TERMINAL
+    (after,) = _listed(call)
+    assert after["message_id"] == MESSAGE_ID
+    assert after["decision"]["outcome"] == LOCAL_TERMINAL
+    # A re-drive of the same revision keeps the forced review.
+    again = store.supersede_for_edit(owner, MESSAGE_ID, REV2, 2, conversation_id=CONVERSATION_ID)
+    assert again == {"stale": False, "force_review": True, "superseded": ()}
+
+
+def test_a_revisions_lost_admit_recovers_from_the_originals_history_row(
+    rig, monkeypatch  # noqa: F811
+) -> None:
+    """Review R1-m4: the hub records a revision's admit on the ORIGINAL's row (hub §7)."""
+
+    config_dir, store, owner = rig
+    hub = EditHub()
+    runner = Runner(DOUBT)
+    wakes, _screened, run = _spine(monkeypatch, config_dir, owner, runner, hub)
+    _held_original(config_dir, store, owner, wakes, run, runner)
+    runner.reply = DELIVER
+    hub.edit(REV2, EDITED, 2)
+    assert run(_ref(REV2, revision=2))["code"] == hr.EDIT_REVIEW_HOLD
+    _decide(config_dir, owner, "deliver", body=EDITED, message_id=REV2)
+
+    # The hub records the person's allow, but its response is lost.
+    hub.lose_next_admit = True
+    assert run(_ref(REV2, revision=2))["action"] == "hold"
+    assert [a["message_id"] for a in hub.admits] == [REV2] and wakes == []
+
+    def row(**over: Any) -> dict[str, Any]:
+        base = {
+            "id": MESSAGE_ID,
+            "seq": 1,
+            "conversation_id": CONVERSATION_ID,
+            "body": EDITED,
+            "body_hash": _sha(EDITED),
+            "edited": True,
+            "revision": 2,
+            "latest_revision": 2,
+            "edit_state": "current",
+        }
+        return {**base, **over}
+
+    # Rows that do not prove THIS revision never settle it.
+    for wrong in (
+        row(id=REV2),  # a revision id is never a history row
+        row(revision=None, body=None),  # nothing admitted yet
+        row(revision=3, latest_revision=3),  # another revision's body
+        row(revision=True),
+    ):
+        hub.history = [wrong]
+        out = run(_ref(REV2, revision=2))
+        assert out["action"] == "hold", wrong
+        assert len(hub.admits) == 1 and wakes == []
+
+    hub.history = [row()]
+    delivered = run(_ref(REV2, revision=2))
+    assert delivered["action"] == "delivered", delivered
+    assert len(hub.admits) == 1  # recovered, never re-posted
+    assert len(wakes) == 1 and f"edit_of: {MESSAGE_ID} (revision 2)" in wakes[0]
+    assert store.owner_release(owner, REV2)["outcome"] == "admitted"
 
 
 # -- receipt invalidation ---------------------------------------------------------------

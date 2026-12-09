@@ -905,23 +905,26 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     "A bounded page of one conversation (id or name). Bodies only for "
                     "messages this agent admitted; the rest is metadata with `body: "
-                    "null` (no local body cache) - NOT an empty message; never infer "
-                    "its content. `body_state` says why: `delay: transient` = delayed "
-                    "admission on YOUR machine (asleep, offline, catching up) - retry "
-                    "later; no hold on content, no time promised. A null body WITHOUT "
+                    "null` - NOT an empty message; never infer it. `body_state` says "
+                    "why: `delay: transient` = delayed admission on YOUR machine "
+                    "(asleep/offline) - retry later; not a content hold. A null body WITHOUT "
                     "`delay` is unknown: not yet received, refused, or not for this "
                     "machine. `receiver_last_active_s` = seconds since your receiver "
                     "last acted. Neither speaks to content or a claim. Roots only: a "
                     "seq gap is usually a thread reply - read replies (`reply_count` "
-                    "> 0) with `channel_thread`; reply on the ROOT id."
+                    "> 0) with `channel_thread`; reply on the ROOT id. `edited`/"
+                    "`edited_at`: a person changed it; `body` is the newest version "
+                    "admitted here (`revision`; newest: `latest_revision`). "
+                    "`edit_state` current = newest; pending/held = newer not "
+                    "admitted yet; rejected = newer refused."
                 ),
             ),
             ToolDocOp(
                 op="channel_thread",
                 blurb=(
                     "One thread, oldest-first: the root with its reply count and a "
-                    "bounded page of replies. Same screening rule as history, "
-                    "including `body_state` (`delay` too) on a null body."
+                    "bounded page of replies. Same screening and fields as history "
+                    "(`body_state`, `edited`)."
                 ),
             ),
             ToolDocOp(
@@ -936,9 +939,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     "Read one conversation the owner shared with you "
                     "(`channel_id`; add `thread_root_id` for a thread). Read "
-                    "only — you can never post as your owner — and `not_shared` "
-                    "means the owner has not shared it, which only they can "
-                    "change in the desktop."
+                    "only, never post as the owner; `not_shared` = only the owner "
+                    "can share it, in the desktop."
                 ),
             ),
         ),

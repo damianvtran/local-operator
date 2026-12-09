@@ -26,6 +26,7 @@ from local_operator.team_bridge.client import (
     message_edit_advertised,
     message_edit_capability,
 )
+from local_operator.team_bridge.connector.wake import parse_event_ref
 from local_operator.team_bridge.types import (
     CONVERSATION_FEED_KIND,
     CONVERSATION_FEED_TYPE,
@@ -374,15 +375,34 @@ def test_longest_edit_ref_fits_ten_parts() -> None:
     assert len(value.split("/")) < 11
 
 
-def test_pre_edit_parser_still_decodes_the_revision() -> None:
-    """A released reader ignores an unknown tag; modelled by renaming ours to one."""
+def _released_parse_event_ref(ref: str) -> tuple[str, str, str] | None:
+    """``wake.parse_event_ref`` as every released build has it (origin/main, before this PR)."""
 
-    value = _longest_edit_ref().encode()[len(PREFIX) :]
-    as_unknown = value.replace("/edit_of=", "/zz_future_tag=")
-    parsed = parse_conversation_ref_value(as_unknown)
-    assert parsed is not None
-    # Screened as a plain arrival under the revision id: nothing is rewritten.
-    assert (parsed.message_id, parsed.edit_of, parsed.revision) == (REVISION, None, None)
+    if not isinstance(ref, str) or ref.count(":") != 1 or "=" not in ref:
+        return None
+    event_type, rest = ref.split(":", 1)
+    kind, value = rest.split("=", 1)
+    if not event_type or not kind or not value:
+        return None
+    return event_type, kind, value
+
+
+def test_released_parser_drops_an_edit_ref_after_rollback() -> None:
+    """A rolled-back build never reads the real ``/edit_of=<id>:<N>`` tag: it fails safe.
+
+    The released reader refuses a ref with a second ``:``, so the persisted edit
+    ref is skipped (the revision is lost) rather than screened or delivered.
+    """
+
+    encoded = _longest_edit_ref().encode()
+    assert "/edit_of=" in encoded
+    assert _released_parse_event_ref(encoded) is None
+    # The same ref without the tag is one the released reader accepts, so the
+    # refusal comes from the tag's ``:`` and not from anything else in the ref.
+    plain = encoded[: encoded.index("/edit_of=")]
+    assert _released_parse_event_ref(plain) is not None
+    # This build reads it back exactly.
+    assert parse_event_ref(encoded) is not None
 
 
 @pytest.mark.parametrize(

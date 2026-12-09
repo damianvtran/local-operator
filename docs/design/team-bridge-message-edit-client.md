@@ -163,11 +163,13 @@ with a migration test.
 - `client.events` (`client.py:3230-3295`): add an `accept: Sequence[str] | None`
   keyword that sends `accept=message_edited`. `pull.events` (`pull.py:600-641`)
   passes it only when the cached status reads `message_edit_capability` as on.
-- **Rollback behaviour, accepted:** an older build reading a persisted edit ref
-  ignores the unknown tag (`types.py:1232-1237`). It screens the revision as a
-  plain arrival, and the card has no "edit of" line. It is screened, it is a
-  new event and nothing is rewritten. Only the label is lost. Older builds never
-  send `accept`, so no new edit refs arrive after a rollback.
+- **Rollback behaviour, accepted:** an older build does not read a persisted
+  edit ref at all. Its `wake.parse_event_ref` refuses any ref with more than one
+  `:`, and the `/edit_of=<id>:<N>` tag adds a second one, so the feed planner
+  skips the ref and an edit hold row goes down the pair lane, where it backs
+  off or retires. The revision is lost; nothing unscreened is delivered and
+  nothing is rewritten, so this fails safe. Older builds never send `accept`,
+  so no new edit refs arrive after a rollback.
 
 ## 5. Connector: re-screen, label, supersede, force review (slice S3)
 

@@ -172,7 +172,6 @@ _RETRY_ALONE_HOLD_CODES = frozenset(
 #: retires it on a terminal outcome by this code. In ``screening.HOLD_CODES``.
 STALE_CLAIM_REDRIVE_CODE = "stale_claim_retry"
 
-
 #: Re-drive outcomes after which nothing is owed for the row — the actions the
 #: spines actually return (review n3): handed off (``delivered``, and the
 #: conversation recovery card's ``delivered_unadmitted``), refused for good
@@ -181,6 +180,13 @@ STALE_CLAIM_REDRIVE_CODE = "stale_claim_retry"
 #: went out (``duplicate``: a reservation exists and the card-owed marker was
 #: cleared, review m6). ``retry_due_holds`` deletes the row on each of these
 #: (PR #3063 review B1/M2).
+_TERMINAL_REDRIVE_ACTIONS = frozenset(
+    # ``superseded``: a human edit replaced this subject (or a newer revision
+    # replaced this one); it is never screened or delivered again.
+    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate", "superseded"}
+)
+
+
 def _newest_revisions_only(
     refs: tuple[ConversationFeedRef, ...],
 ) -> tuple[list[ConversationFeedRef], list[ConversationFeedRef]]:
@@ -208,12 +214,6 @@ def _newest_revisions_only(
             kept.append(ref)
     return kept, stale
 
-
-_TERMINAL_REDRIVE_ACTIONS = frozenset(
-    # ``superseded``: a human edit replaced this subject (or a newer revision
-    # replaced this one); it is never screened or delivered again.
-    {"delivered", "delivered_unadmitted", "bounce", "rejected", "duplicate", "superseded"}
-)
 
 #: Slack past the lease expiry before the parked message comes due, so the
 #: re-drive's claim lands strictly after ``expires_at`` (``claim`` refuses a

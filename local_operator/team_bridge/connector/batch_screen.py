@@ -123,7 +123,9 @@ def take_result(ref: ConversationFeedRef, body_hash: str) -> Any:
     """
 
     state = _ACTIVE.get()
-    if state is None:
+    if state is None or ref.edit_of is not None:
+        # An edit is never batch-screened (``prescreen_conversation_refs`` skips
+        # it), so no batch verdict may ever stand in for its forced review.
         return None
     entry = state.results.pop((ref.conversation_id, ref.message_id), None)
     if entry is None or entry[0] != body_hash:

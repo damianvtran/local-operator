@@ -12516,8 +12516,11 @@ class Store:
         hold rows (bare and composite) go, and any signed release still unconsumed
         for it reads ``refused:hold_superseded``. Its receipt, decision and
         release rows are never modified. A transient hold (screening could not
-        run, delivery pending) is left alone: no person was deciding, and the
-        original still screens on its own bytes.
+        run, delivery pending) is left alone: no person was deciding (the
+        connector retires that original unscreened once this binding exists). A
+        review the person already settled (a terminal ``owner_releases``
+        outcome, e.g. a parked local Discard) keeps its rows and outcome and
+        writes no supersession, but still forces the revision's review.
 
         Returns ``{"stale", "force_review", "superseded"}``. ``force_review`` is
         True when any subject in the chain is (or already was) superseded, so a
@@ -12604,6 +12607,21 @@ class Store:
                     if code == hr.WORK_SCOPE_HOLD or code in hr.REVIEW_HOLD_CODES:
                         prior_code = code
                         break
+                if prior_code is not None:
+                    decided = conn.execute(
+                        "SELECT 1 FROM owner_releases WHERE owner_key = ? AND message_id = ? "
+                        "AND creator_generation = ? AND outcome != 'pending' "
+                        "AND outcome NOT LIKE 'refused:%' LIMIT 1",
+                        (key, subject, generation),
+                    ).fetchone()
+                    if decided is not None:
+                        # The person already settled this review (a local Discard
+                        # parks its hold rows and keeps them for the list and
+                        # history views). Nothing is pending to supersede, so its
+                        # rows and outcome stand; the edit still follows a message
+                        # a person reviewed, so it keeps its forced review.
+                        force_review = True
+                        continue
                 if prior_code is None:
                     receipt = conn.execute(
                         "SELECT verdict FROM screening_receipts WHERE owner_key = ? "
@@ -12657,6 +12675,17 @@ class Store:
                 (_owner_key(owner), owner.enrollment_generation),
             )
         }
+
+    def has_edit_revision_of(self, owner: OwnerSnapshot, original_id: str) -> bool:
+        """True when any revision of ``original_id`` is on record under the live generation."""
+
+        return bool(
+            self._work_scope_rows(
+                "SELECT 1 FROM edit_revisions WHERE owner_key = ? AND edit_of = ? "
+                "AND creator_generation = ? LIMIT 1",
+                (_owner_key(owner), original_id, owner.enrollment_generation),
+            )
+        )
 
     def edit_revision(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
         """``{edit_of, revision, …}`` when ``message_id`` is a known revision subject."""

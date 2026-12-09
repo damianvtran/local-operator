@@ -1131,8 +1131,11 @@ class ConversationFeedRef:
     #: write-once rows are never touched. ``edit_of`` is the ORIGINAL message id
     #: and ``revision`` the revision number (>= 2). Both or neither. Persisted as
     #: ONE tag ``/edit_of=<bcmsg_X>:<N>`` so the longest ref stays within the
-    #: released readers' part cap; an older reader ignores the tag and screens
-    #: the revision as a plain arrival (only the label is lost).
+    #: released readers' part cap. A released build does NOT read it: its
+    #: ``wake.parse_event_ref`` refuses any ref with a second ``:``, so after a
+    #: rollback a persisted edit ref is dropped (the feed planner skips it, its
+    #: retry row goes down the pair lane and backs off or retires). That fails
+    #: safe: the revision is lost, nothing unscreened is delivered.
     edit_of: str | None = None
     revision: int | None = None
 
