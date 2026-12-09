@@ -22,6 +22,7 @@ import sys
 import sysconfig
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1128,26 +1129,38 @@ def test_main_removes_a_tmpdir_left_read_only_on_every_exit_path(
 # --- stopping the child before the cleanup -----------------------------------
 
 
-def _session(script: str) -> subprocess.Popen[str]:
-    """Spawn `sh -c script` in its own session with a DEFAULT SIGINT.
+def _default_sigint_spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+    """`subprocess.Popen(*args, **kwargs)` with the child's SIGINT at SIG_DFL.
 
     WHY: an ignored disposition survives fork/exec, so a worker whose SIGINT is
-    SIG_IGN (inherited from a nohup/background launcher, or left behind by an
-    earlier in-process test on the same xdist worker) hands it to `sh` and
-    `sleep`, and the "polite" child then shrugs off stop_child's SIGINT and is
-    killed after the grace (main run 48297444056, gw2). Installing a Python
-    handler for the spawn makes SIGINT *caught* in the parent, and exec resets
-    a caught signal to SIG_DFL — the same mechanism the product relies on
-    (main() installs `_raise_on_signals` before it spawns). Chosen over
-    `preexec_fn` (not thread-safe; workers carry leaked threads) and over an
-    exec shim (it would reset SIGINT only after Popen returns, a window in
-    which the test's SIGINT is silently discarded)."""
+    SIG_IGN (inherited from a nohup/background launcher or a `trap '' INT`
+    shell, or left behind by an earlier in-process test on the same xdist
+    worker) hands it to every child. A child the test then stops with SIGINT
+    shrugs it off: the "polite" `sleep` is killed after the grace (main run
+    48297444056, gw2), and a Python child never installs its KeyboardInterrupt
+    handler, so `affected_tests.py` ignores the test's SIGINT and the test
+    times out. Installing a Python handler for the spawn makes SIGINT *caught*
+    in the parent, and exec resets a caught signal to SIG_DFL — the same
+    mechanism the product relies on (main() installs `_raise_on_signals`
+    before it spawns). Chosen over `preexec_fn` (unsafe with threads; workers
+    carry leaked threads) and over an exec shim (it would reset SIGINT only
+    after Popen returns, a window in which the test's SIGINT is silently
+    discarded).
+
+    Main thread only: `signal.signal` raises ValueError on any other thread.
+    The worker's own disposition is restored afterwards; a prior handler of
+    `None` (set outside Python, unrepresentable here) is restored as SIG_DFL
+    rather than leaving `default_int_handler` installed."""
     previous = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        return subprocess.Popen(["sh", "-c", script], start_new_session=True, text=True)
+        return subprocess.Popen(*args, **kwargs)
     finally:
-        if previous is not None:  # None: installed outside Python; leave ours
-            signal.signal(signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.SIG_DFL if previous is None else previous)
+
+
+def _session(script: str) -> subprocess.Popen[str]:
+    """Spawn `sh -c script` in its own session with a DEFAULT SIGINT."""
+    return _default_sigint_spawn(["sh", "-c", script], start_new_session=True, text=True)
 
 
 def test_stop_child_stops_a_polite_child_even_when_the_worker_ignores_sigint() -> None:
@@ -1164,6 +1177,32 @@ def test_stop_child_stops_a_polite_child_even_when_the_worker_ignores_sigint() -
     )
     # The worker's own disposition is left exactly as it was.
     assert signal.getsignal(signal.SIGINT) is previous
+
+
+def test_default_sigint_spawn_restores_an_unknown_prior_handler_as_sig_dfl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prior handler of None (installed outside Python) cannot be put back;
+    SIG_DFL is the honest fallback, not the helper's own default_int_handler."""
+    real = signal.signal
+    calls: list[object] = []
+
+    def first_returns_none(signum: int, handler: Any) -> Any:
+        previous = real(signum, handler)
+        calls.append(handler)
+        return None if len(calls) == 1 else previous
+
+    saved = signal.getsignal(signal.SIGINT)
+    monkeypatch.setattr(signal, "signal", first_returns_none)
+    try:
+        proc = _default_sigint_spawn(["true"])
+        proc.wait()
+        assert calls == [signal.default_int_handler, signal.SIG_DFL]
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
+    finally:
+        monkeypatch.undo()
+        if saved is not None:
+            signal.signal(signal.SIGINT, saved)
 
 
 def test_stop_child_signals_the_group_then_kills_it_after_the_grace() -> None:
@@ -1208,23 +1247,31 @@ def test_a_signal_to_the_script_alone_stops_pytest_before_removing_the_tmpdir(
     _venv(root / ".venv", root)
     env = _env(tmp_path)
     env.pop("TEST_PYTHON", None)
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--root",
-            str(root),
-            "--no-guards",
-            "--run",
-            "tests/unit/test_slow.py",
-        ],
-        cwd=root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,  # so the signal below reaches the script alone
-    )
+    # The SIGINT case only means anything if the script can receive it: on a
+    # worker that ignores SIGINT a plain Popen hands the script SIG_IGN too and
+    # this test times out. Spawn from a deliberately SIGINT-ignoring worker so
+    # that regression is caught however pytest itself was launched.
+    worker = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc = _default_sigint_spawn(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--root",
+                str(root),
+                "--no-guards",
+                "--run",
+                "tests/unit/test_slow.py",
+            ],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,  # so the signal below reaches the script alone
+        )
+    finally:
+        signal.signal(signal.SIGINT, worker)
     try:
         deadline = time.monotonic() + 120
         while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
