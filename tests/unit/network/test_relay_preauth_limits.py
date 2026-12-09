@@ -304,30 +304,95 @@ def test_a_member_whose_first_byte_is_late_but_inside_the_deadline_still_links(
     assert not _refusals(server_a, "first_byte_timeout")
 
 
+def _drain_rate_bucket_over_sockets(
+    server: relay.RelayServer,
+    host: str,
+    port: int,
+    *,
+    source: str = "127.0.0.1",
+    timeout_s: float = 10.0,
+) -> None:
+    """Drain ``source``'s pre-auth rate bucket via real TCP sockets until throttled.
+
+    Sending a single huge unpaced burst queues more than ``max_handshakes_per_source``
+    sockets at once, so ``handshake_source_cap`` (checked BEFORE the rate bucket and
+    costing zero tokens) swallows the tail without draining tokens. Pacing batches at
+    ``<= cap`` and half-closing (``SHUT_WR``) until the server closes each socket keeps
+    the accept and handshake threads synchronized so every admitted connection spends
+    a real token until ``handshake_source_rate`` fires.
+    """
+    cap = max(1, server.settings.max_handshakes_per_source)
+    burst = int(relay.PREAUTH_RATE_BURST)
+    deadline = time.monotonic() + timeout_s
+    attempts = 0
+    while not _refusals(server, "handshake_source_rate") and time.monotonic() < deadline:
+        batch = min(cap, max(1, burst - attempts)) if attempts < burst else 1
+        socks = [_connect(host, port, source=source) for _ in range(batch)]
+        try:
+            for sock in socks:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            _closed_by_server(socks, within_s=2.0)
+        finally:
+            for sock in socks:
+                sock.close()
+        attempts += batch
+        net_fixtures.wait_for(
+            lambda: server._preauth.inflight(source) == 0,  # noqa: SLF001
+            timeout_s=2.0,
+        )
+
+
+@pytest.mark.parametrize("lone_relay", [{"first_byte_timeout_s": 5.0}], indirect=True)
+def test_churn_from_one_source_is_rate_limited_on_loopback(lone_relay: Any) -> None:
+    """Single-source loopback twin (runs on macOS too): draining the burst causes
+    subsequent idle probes from that source to be dropped immediately at accept."""
+    server, host, port = lone_relay
+    with server._preauth._lock:  # noqa: SLF001
+        server._preauth.rate_per_s = 0.05  # noqa: SLF001
+    _drain_rate_bucket_over_sockets(server, host, port)
+    assert _refusals(
+        server, "handshake_source_rate"
+    ), "a connect/close churn past the burst was never throttled"
+    assert net_fixtures.wait_for(lambda: _slots_idle(server), timeout_s=5.0)
+    churned = _connect(host, port)
+    try:
+        closed = _closed_by_server([churned], within_s=1.5)
+        assert 0 in closed, "the churning source was not throttled"
+        assert server._preauth.inflight("127.0.0.1") == 0  # noqa: SLF001
+    finally:
+        churned.close()
+
+
 @needs_second_source
+@pytest.mark.parametrize("lone_relay", [{"first_byte_timeout_s": 5.0}], indirect=True)
 def test_churn_from_one_source_is_rate_limited_and_another_source_is_not(
     lone_relay: Any,
 ) -> None:
     server, host, port = lone_relay
-    burst = int(relay.PREAUTH_RATE_BURST)
-    for _ in range(burst * 3):
-        _connect(host, port).close()
-    assert net_fixtures.wait_for(
-        lambda: bool(_refusals(server, "handshake_source_rate")), timeout_s=5.0
+    # Keep the real burst (20), monotonic clock, accept thread, and loopback
+    # sockets, but slow refill to 1 token / 20 s: the default 2/s rate refills
+    # a full token in 500 ms, which routinely loses to CI scheduling pauses
+    # between draining the bucket and opening `churned` (the exact 2/s refill
+    # math is pinned deterministically in
+    # `test_the_rate_bucket_throttles_churn_and_refills_at_its_rate`).
+    with server._preauth._lock:  # noqa: SLF001
+        server._preauth.rate_per_s = 0.05  # noqa: SLF001
+    _drain_rate_bucket_over_sockets(server, host, port)
+    assert _refusals(
+        server, "handshake_source_rate"
     ), "a connect/close churn past the burst was never throttled"
-    # ``wait_for`` above can take >= 0.5 s under CI load, long enough for
-    # ``PREAUTH_RATE_PER_S`` (2/s) to refill >= 1 token before the probe connects.
-    # Re-drain the bucket immediately before opening ``churned`` and ``other`` so
-    # ``churned`` is queued while the bucket is empty (< 1 token), while ``other``
-    # on ``SECOND_SOURCE`` stays well inside the default 2 s first-byte window.
-    for _ in range(burst + 5):
-        _connect(host, port).close()
+    # Wait until every in-flight handshake slot is released so `churned` can
+    # ONLY be dropped by `handshake_source_rate` (never `handshake_source_cap`).
+    assert net_fixtures.wait_for(lambda: _slots_idle(server), timeout_s=5.0)
     # The churned source is still throttled (an idle probe is dropped at accept,
-    # not held for the first-byte window) while a fresh source is held.
+    # not held for the 5 s first-byte window) while a fresh source is held.
     churned = _connect(host, port)
     other = _connect(host, port, source=SECOND_SOURCE)
     try:
-        closed = _closed_by_server([churned, other], within_s=0.5)
+        closed = _closed_by_server([churned, other], within_s=1.5)
         assert 0 in closed, "the churning source was not throttled"
         assert 1 not in closed, "another source was throttled by someone else's churn"
     finally:
@@ -632,22 +697,24 @@ def test_a_socket_setup_failure_closes_the_socket_with_a_throttled_diagnostic(
 
 
 @pytest.mark.parametrize(
-    "lone_relay", [{"first_byte_timeout_s": 1.0, "handshake_timeout_s": 1.5}], indirect=True
+    "lone_relay", [{"first_byte_timeout_s": 1.2, "handshake_timeout_s": 1.8}], indirect=True
 )
 def test_a_late_first_byte_spends_the_handshake_budget_rather_than_starting_a_new_one(
     lone_relay: Any,
 ) -> None:
-    """S2: one byte at ~0.9 s then silence is closed at the 1.5 s handshake deadline
-    taken at accept — not at 0.9 + 1.5 = 2.4 s as when the deadline started late."""
+    """S2: one byte at ~0.65 s then silence is closed at the 1.8 s handshake deadline
+    taken at accept — not at 0.65 + 1.8 = 2.45 s as when the deadline started late
+    (with 550 ms margin before the 1.2 s first-byte timeout under CI scheduling jitter)."""
     server, host, port = lone_relay
     started = time.monotonic()
     sock = _connect(host, port)
     try:
-        time.sleep(0.9)
+        time.sleep(0.65)
         sock.sendall(b"\x00")
         assert _closed_by_server([sock], within_s=4.0) == {0}
         elapsed = time.monotonic() - started
-        assert 1.3 <= elapsed < 2.05, f"held for {elapsed:.2f}s"
+        assert not _refusals(server, "first_byte_timeout")
+        assert 1.5 <= elapsed < 2.25, f"held for {elapsed:.2f}s"
     finally:
         sock.close()
 
