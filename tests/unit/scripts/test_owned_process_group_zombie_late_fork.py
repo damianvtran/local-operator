@@ -202,14 +202,23 @@ def test_resample_enoent_while_censuses_list_the_member_refuses(monkeypatch):
 
 
 def test_late_change_persisting_every_cycle_refuses(monkeypatch):
-    world = zworld(monkeypatch, [[LEADER, MEMBER], [LEADER, MEMBER], [LEADER, MEMBER, LATE]] * 3)
+    world = zworld(
+        monkeypatch,
+        [[LEADER, MEMBER], [LEADER, MEMBER], [LEADER, MEMBER, LATE]] * owned._SAMPLE_CYCLES,
+    )
     world.kernel.rows[LATE] = (LEADER, LEADER, LEADER, "300")
     world.kernel.corpses.add(LATE)
     verdict = world.refresh(terminal=True)
     assert verdict.status == "REFUSED", verdict
     assert "changed after the corpse-only sample" in verdict.reason, verdict
-    assert world.calls == 9
-    assert [row["cycle"] for row in world.cap.probe["sample_retries"]] == [0, 1]
+    # The synthetic clock never nears the deadline, so the termination cap ends
+    # it: every cycle ran, and only the newest discarded rows are kept.
+    assert world.calls == 3 * owned._SAMPLE_CYCLES
+    last = owned._SAMPLE_CYCLES - 1
+    kept = list(range(last - owned._SAMPLE_RETRY_ROWS, last))
+    assert [row["cycle"] for row in world.cap.probe["sample_retries"]] == kept
+    assert world.cap.probe["sample_cycles"]["used"] == owned._SAMPLE_CYCLES
+    assert world.cap.probe["sample_cycles"]["retries"] == last
     failure = world.cap.probe["sample_failure"]
     assert failure["phase"] == "post-sample-census" and failure["late"] == [LATE]
 
@@ -257,17 +266,24 @@ def test_census_three_failure_with_a_reaped_leader_is_pin_lost(monkeypatch):
 
 
 def _late_every_cycle(monkeypatch):
-    world = zworld(monkeypatch, [[LEADER, MEMBER], [LEADER, MEMBER], [LEADER, MEMBER, LATE]] * 3)
+    world = zworld(
+        monkeypatch,
+        [[LEADER, MEMBER], [LEADER, MEMBER], [LEADER, MEMBER, LATE]] * owned._SAMPLE_CYCLES,
+    )
     world.kernel.rows[LATE] = (LEADER, LEADER, LEADER, "300")
     world.kernel.corpses.add(LATE)
     return world
+
+
+#: The last cycle's census 3 (1-based call number) under `_late_every_cycle`.
+LAST_CENSUS_THREE = 3 * owned._SAMPLE_CYCLES
 
 
 def test_late_refusal_with_a_reaped_leader_is_pin_lost(monkeypatch):
     # S2: the last cycle's census 3 still shows a late pid, and by then the
     # leader's number hosts a foreign birth. The refusal is loss, not unproven.
     world = _late_every_cycle(monkeypatch)
-    _on_call(world, 9, lambda: _foreign_leader(world))
+    _on_call(world, LAST_CENSUS_THREE, lambda: _foreign_leader(world))
     verdict = world.refresh(terminal=True)
     assert verdict.reason == "PinLost:reservation lost after the corpse-only sample", verdict
     assert verdict.refusal_class == "pin_lost", verdict
@@ -276,7 +292,11 @@ def test_late_refusal_with_a_reaped_leader_is_pin_lost(monkeypatch):
 def test_late_refusal_with_an_unreadable_leader_stays_unknown(monkeypatch):
     # S2 stays fail-closed: an unreadable witness is doubt, never loss.
     world = _late_every_cycle(monkeypatch)
-    _on_call(world, 9, lambda: world.errors.__setitem__(LEADER, PermissionError(13, "synthetic")))
+    _on_call(
+        world,
+        LAST_CENSUS_THREE,
+        lambda: world.errors.__setitem__(LEADER, PermissionError(13, "synthetic")),
+    )
     verdict = world.refresh(terminal=True)
     assert verdict.reason == "Unknown:group changed after the corpse-only sample", verdict
     assert verdict.refusal_class == "unproven", verdict
