@@ -95,20 +95,24 @@ class SettingEdit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     value: Any
     base: dict[str, list[str]] | None = None
-    #: The operator's explicit yes to FIRST turning Keenable on. Absent or false
-    #: means a change that would activate it is refused with a 409 carrying the
-    #: full disclosure (`keenable_confirmation_required`) and nothing is saved;
-    #: the client shows that text and retries with `true` only after a yes.
-    #: Additive and optional: an older client never sends it and is simply
-    #: asked to confirm, and an older server ignores nothing it relied on.
-    confirm_keenable: bool = False
+    #: The operator's explicit yes to FIRST turning Keenable on, as the opaque
+    #: `confirmation` token the 409 carried. Absent means a change that would
+    #: activate it is refused with that 409 (full disclosure plus token) and
+    #: nothing is saved. The token is bound to this operation, the normalized
+    #: value and the provider/exclusion state it was issued for; the server
+    #: checks it inside the config write lock, and a token that no longer matches
+    #: gets a fresh 409 (`stale: true`) instead of a save. A client sends it only
+    #: after the operator confirms, and only the token from the 409 it showed.
+    #: Additive and optional: an older client never sends it and is simply asked
+    #: to confirm.
+    keenable_confirmation: str | None = None
 
 
 class SettingReset(BaseModel):
     """Optional body of ``POST /v1/settings/{key}/reset`` (see ``SettingEdit``)."""
 
     model_config = ConfigDict(extra="forbid")
-    confirm_keenable: bool = False
+    keenable_confirmation: str | None = None
 
 
 class SettingView(BaseModel):
@@ -389,8 +393,10 @@ def _keenable_confirmation_required(
     """The 409 that carries the FULL disclosure before anything is saved.
 
     ``text`` is the whole localized notice; ``code`` is the stable token a client
-    switches on (never the prose). The client shows the text, and only an
-    explicit yes retries with ``confirm_keenable: true``.
+    switches on (never the prose); ``confirmation`` is the token for exactly this
+    operation, value and state, and ``stale`` is true when the client sent one
+    that no longer matches. The client shows the text, and only an explicit yes
+    retries with ``keenable_confirmation`` set to that token.
     """
     from local_operator.web_search.providers import keenable_selection_message
 
@@ -398,6 +404,8 @@ def _keenable_confirmation_required(
         code=error.code,
         locale=resolve_language(manager.get_config().values.get("language", "auto")),
     )
+    body["confirmation"] = error.token
+    body["stale"] = error.stale
     return HTTPException(409, body)
 
 
@@ -418,10 +426,15 @@ async def edit_setting(
             if setting.kind is settings_io.Kind.CASCADE:
                 _write_cascade(manager, edit)
             elif setting.empty_unsets and edit.value == "":
-                settings_io.reset_setting(manager, setting, confirm_keenable=edit.confirm_keenable)
+                settings_io.reset_setting(
+                    manager, setting, keenable_confirmation=edit.keenable_confirmation
+                )
             else:
                 settings_io.write_setting(
-                    manager, setting, edit.value, confirm_keenable=edit.confirm_keenable
+                    manager,
+                    setting,
+                    edit.value,
+                    keenable_confirmation=edit.keenable_confirmation,
                 )
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
@@ -480,12 +493,12 @@ async def reset_setting(
     manager: ConfigManager = Depends(get_config_manager),
 ):
     setting = _setting(key)
-    confirm_keenable = bool(body and body.confirm_keenable)
+    confirmation = body.keenable_confirmation if body else None
 
     def _apply_reset() -> tuple[SettingView, bool]:
         before = _bridge_identity(manager, key)
         try:
-            settings_io.reset_setting(manager, setting, confirm_keenable=confirm_keenable)
+            settings_io.reset_setting(manager, setting, keenable_confirmation=confirmation)
         except settings_io.ConfigUnreadableError:
             raise HTTPException(409, _we.config_unreadable().envelope())
         except settings_io.KeenableActivationUnconfirmed as error:

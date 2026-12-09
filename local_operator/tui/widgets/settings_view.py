@@ -2641,8 +2641,8 @@ class SettingsView(Vertical):
             self._gated(
                 owner,
                 resetting=True,
-                commit=lambda confirmed: settings_io.reset_setting(
-                    self._manager, owner, confirm_keenable=confirmed
+                commit=lambda confirmation: settings_io.reset_setting(
+                    self._manager, owner, keenable_confirmation=confirmation
                 ),
                 landed=_choice_reset_landed,
             )
@@ -2719,21 +2719,21 @@ class SettingsView(Vertical):
         self._gated(
             setting,
             resetting=True,
-            commit=lambda confirmed: settings_io.reset_setting(
-                self._manager, setting, confirm_keenable=confirmed
+            commit=lambda confirmation: settings_io.reset_setting(
+                self._manager, setting, keenable_confirmation=confirmation
             ),
             landed=_reset_landed,
         )
 
-    def _keenable_activation_notice(
+    def _keenable_activation_request(
         self,
         setting: settings_io.Setting,
         *,
         value: Any = None,
         resetting: bool = False,
-    ) -> str:
-        """The Keenable notice when this page write or reset would first activate it."""
-        return settings_io.keenable_activation_notice(
+    ) -> settings_io.KeenableActivationRequest | None:
+        """The disclosure and its bound token when this write or reset would first activate Keenable."""
+        return settings_io.keenable_activation_request(
             self._manager.get_config().values,
             setting,
             value=value,
@@ -2744,7 +2744,7 @@ class SettingsView(Vertical):
         self,
         setting: settings_io.Setting,
         *,
-        commit: Callable[[bool], None],
+        commit: Callable[[str | None], None],
         landed: Callable[[], None],
         value: Any = None,
         resetting: bool = False,
@@ -2755,39 +2755,45 @@ class SettingsView(Vertical):
         Returns True only when the change landed right now. A change that first
         turns Keenable on is NOT saved here: the full disclosure card is shown
         and nothing is written until the operator confirms it (cancel leaves
-        Settings exactly as it was). ``commit(confirmed)`` is the one write;
+        Settings exactly as it was). ``commit(confirmation)`` is the one write;
         ``landed()`` runs the page's own follow-ups once it is stored, and
         ``after_confirm()`` the caller's tail when that happened after a card.
 
-        The prediction here is from this page's snapshot. The library decides
-        again under the config lock against the state it is about to commit, so a
-        sibling setting changed in between raises
-        :class:`~local_operator.settings_io.KeenableActivationUnconfirmed`, and
-        the card is shown for that fresh state instead of saving silently.
+        A yes is bound, not a flag: it is the token issued for this operation,
+        this normalized value and the provider/exclusion state the card was
+        shown for, and the library checks it again under the config lock. If
+        anything moved after the card was shown (a sibling setting, another
+        process, the proposed value), the library raises
+        :class:`~local_operator.settings_io.KeenableActivationUnconfirmed` with
+        a fresh token and the card is shown again for that state instead of
+        saving.
         """
 
-        def attempt(confirmed: bool) -> bool:
+        def attempt(confirmation: str | None) -> bool:
             try:
-                stored = self._save(lambda: commit(confirmed))
+                stored = self._save(lambda: commit(confirmation))
             except settings_io.KeenableActivationUnconfirmed as refusal:
-                self._ask_keenable(refusal.notice, resume)
+                # Bound NOW: `refusal` is unbound when this block ends, and the
+                # card's answer arrives later.
+                fresh = refusal.token
+                self._ask_keenable(refusal.notice, lambda confirmed: resume(confirmed, fresh))
                 return False
             if stored:
                 landed()
             return stored
 
-        def resume(confirmed: bool) -> None:
+        def resume(confirmed: bool, confirmation: str) -> None:
             if not confirmed:
                 self._keenable_cancelled()
                 return
-            if attempt(True) and after_confirm is not None:
+            if attempt(confirmation) and after_confirm is not None:
                 after_confirm()
 
-        notice = self._keenable_activation_notice(setting, value=value, resetting=resetting)
-        if notice:
-            self._ask_keenable(notice, resume)
+        request = self._keenable_activation_request(setting, value=value, resetting=resetting)
+        if request is not None:
+            self._ask_keenable(request.notice, lambda confirmed: resume(confirmed, request.token))
             return False
-        return attempt(False)
+        return attempt(None)
 
     def _ask_keenable(self, notice: str, resume: Callable[[bool], None]) -> None:
         """Show the full disclosure; ``resume(True)`` only after an explicit confirm."""
@@ -2902,8 +2908,8 @@ class SettingsView(Vertical):
         return self._gated(
             setting,
             value=value,
-            commit=lambda confirmed: settings_io.write_setting(
-                self._manager, setting, value, confirm_keenable=confirmed
+            commit=lambda confirmation: settings_io.write_setting(
+                self._manager, setting, value, keenable_confirmation=confirmation
             ),
             landed=landed,
             after_confirm=after_confirm,
@@ -3588,8 +3594,8 @@ class SettingsView(Vertical):
             self._gated(
                 setting,
                 resetting=True,
-                commit=lambda confirmed: settings_io.reset_setting(
-                    self._manager, setting, confirm_keenable=confirmed
+                commit=lambda confirmation: settings_io.reset_setting(
+                    self._manager, setting, keenable_confirmation=confirmation
                 ),
                 landed=_unset_landed,
             )

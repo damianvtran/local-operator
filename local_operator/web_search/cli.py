@@ -6,7 +6,7 @@ import argparse
 import getpass
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from local_operator.config import ConfigManager
 from local_operator.i18n.cli_help import help_text
@@ -349,6 +349,11 @@ def _print_landing(
 
 
 async def _test_search(args: argparse.Namespace) -> int:
+    from local_operator.web_search.providers import (
+        PROVIDER_OPT_IN_REQUIRED,
+        ProviderRefusedError,
+        provider_refusal,
+    )
     from local_operator.web_search.service import WebSearchService, load_search_settings
 
     manager, config_dir = _stack()
@@ -360,7 +365,24 @@ async def _test_search(args: argparse.Namespace) -> int:
             forced_provider=args.provider,
         )
     except Exception as error:
-        print(f"error: {error}")
+        # The human boundary. A ProviderRefusedError's text is MODEL-FACING English
+        # with a stable code; a person at the terminal gets the same refusal from the
+        # whole-message catalogue entry in their language. Machine-readable behaviour
+        # is unchanged: the exit status is the same and the model-facing text on the
+        # service is untouched.
+        if isinstance(error, ProviderRefusedError) and error.code == PROVIDER_OPT_IN_REQUIRED:
+            from local_operator.i18n.resolve import resolve_language
+
+            print(
+                provider_refusal(
+                    cast("SearchProviderId", error.provider_id),
+                    service.settings,
+                    config_dir,
+                    locale=resolve_language(),
+                )
+            )
+        else:
+            print(f"error: {error}")
         return 1
     if args.json:
         print(json.dumps(response.model_dump(mode="json"), indent=2))
