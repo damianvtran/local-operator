@@ -5575,6 +5575,15 @@ async def _construct_child_session(
                 if not effective_include_resources_catalog
                 else {}
             )
+            effective_include_absence_notes = bool(
+                effective_include_resources_catalog
+                or any(tool.name == "ask" for tool in current_tools)
+            )
+            setattr(
+                system_blocks_provider,
+                "include_absence_notes",
+                effective_include_absence_notes,
+            )
             return build_system_blocks(
                 current_tools,
                 "\n\n".join(filter(None, (knowledge, mcp_cat))),
@@ -5633,8 +5642,15 @@ async def _construct_child_session(
                 channel=CHANNEL_HUB,
                 host_has_browser=host_has_browser,
                 host_has_console=host_has_console,
+                include_absence_notes=effective_include_absence_notes,
                 **resource_catalog_kwargs,
             )
+
+        setattr(
+            system_blocks_provider,
+            "include_absence_notes",
+            bool(effective_include_resources_catalog or any(tool.name == "ask" for tool in tools)),
+        )
 
     setattr(system_blocks_provider, "append_only_state", True)
     # Same ``build_system_blocks`` composition as a main session, so a child

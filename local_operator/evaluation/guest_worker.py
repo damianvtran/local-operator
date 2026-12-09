@@ -832,12 +832,11 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines.extend(
         [
             (
-                "Prefer direct native file/shell/Python tools whenever they are faster and "
-                "more reliable than GUI driving, and use the desktop tools whenever GUI state "
-                "or visual interaction is needed. Combine independent shell/Python checks into "
-                f"one call and batch contiguous GUI steps in one `{actions_tool}` call rather "
-                "than one action per turn. Verify every requirement on the final saved state "
-                "before giving your final answer."
+                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+                "`read`, `edit`) whenever they are faster and more reliable than GUI driving, "
+                "and use the desktop tools whenever GUI state or visual interaction is needed. "
+                "Combine independent shell/Python checks into one call, and verify every "
+                "requirement on the final saved state before giving your final answer."
             ),
         ]
     )
@@ -1230,6 +1229,82 @@ def _is_transient_upstream_error(event_or_error: AgentEndEvent | str | None) -> 
     if _OTHER_NON_TRANSIENT_4XX_RE.search(err) is not None:
         return False
     return any(marker in lowered for marker in _TRANSIENT_UPSTREAM_ERROR_MARKERS)
+
+
+def _collect_verifier_touched_paths(
+    session: Any,
+    *,
+    event_paths: Sequence[str],
+    secrets: Sequence[str],
+    max_paths: int = 24,
+) -> tuple[str, ...]:
+    """Return a deterministic, scrubbed manifest of files written/edited by the worker.
+
+    Combines successful ``write``/``edit`` calls from ``session._context.messages``
+    (preferring the canonical resolved ``details["path"]`` over raw ``args["path"]``
+    so relative-path writes never emit duplicate bullets) with successful
+    ``ToolExecutionEndEvent`` paths, deduplicating by recency and retaining the
+    newest ``max_paths`` unique paths so late or Round-2 repair deliverables are
+    never evicted by earlier scratch writes.
+    """
+    if max_paths <= 0:
+        return ()
+    ordered: dict[str, None] = {}
+
+    def _add(raw_path: Any) -> None:
+        if not isinstance(raw_path, str):
+            return
+        collapsed = " ".join(raw_path.replace("\r", " ").replace("\n", " ").split())
+        cleaned = scrub_secrets(collapsed, secrets).strip()
+        if not cleaned:
+            return
+        ordered.pop(cleaned, None)
+        ordered[cleaned] = None
+
+    ctx = getattr(session, "_context", None)
+    messages = getattr(ctx, "messages", None) or ()
+    tool_results: dict[str, Any] = {}
+    for msg in messages:
+        if getattr(msg, "role", None) == "tool" and getattr(msg, "tool_call_id", None):
+            tool_results[str(msg.tool_call_id)] = msg
+    for msg in messages:
+        if getattr(msg, "role", None) != "assistant":
+            continue
+        for call in getattr(msg, "tool_calls", None) or ():
+            if getattr(call, "name", None) not in {"write", "edit"}:
+                continue
+            res = tool_results.get(str(getattr(call, "id", "")))
+            if res is None or getattr(res, "is_error", False):
+                continue
+            payload = getattr(res, "provider_payload", None)
+            details = payload.get("details") if isinstance(payload, Mapping) else None
+            canonical_path = details.get("path") if isinstance(details, Mapping) else None
+            if isinstance(canonical_path, str) and canonical_path.strip():
+                _add(canonical_path)
+            else:
+                args = getattr(call, "arguments", None)
+                if isinstance(args, Mapping):
+                    _add(args.get("path"))
+
+    for path_item in event_paths:
+        _add(path_item)
+
+    paths = list(ordered.keys())
+    return tuple(paths[-max_paths:])
+
+
+def _compose_verifier_observation(
+    obs_summary: str | None,
+    touched_paths: Sequence[str],
+) -> str | None:
+    """Append the deterministic touched-paths manifest to ``obs_summary``."""
+    parts: list[str] = []
+    if obs_summary and obs_summary.strip():
+        parts.append(obs_summary.strip())
+    if touched_paths:
+        listing = "\n".join(f"- {path}" for path in touched_paths)
+        parts.append(f"Modified/created paths (worker session):\n{listing}")
+    return "\n\n".join(parts) if parts else None
 
 
 def _capture_bounded_screenshot(
@@ -1970,6 +2045,8 @@ async def run_guest_worker(
             if hasattr(session, "set_economic_compaction_enabled"):
                 session.set_economic_compaction_enabled(False)
 
+            touched_event_paths: list[str] = []
+
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
                 nonlocal executed_tool_calls
@@ -1996,6 +2073,18 @@ async def run_guest_worker(
                     or getattr(event, "type", None) == "tool_execution_end"
                 ):
                     executed_tool_calls += 1
+                    tool_name = getattr(event, "tool_name", None)
+                    result = getattr(event, "result", None)
+                    if (
+                        tool_name in {"write", "edit"}
+                        and not getattr(event, "is_error", False)
+                        and result is not None
+                        and not getattr(result, "is_error", False)
+                    ):
+                        details = getattr(result, "details", None)
+                        raw_path = details.get("path") if isinstance(details, Mapping) else None
+                        if isinstance(raw_path, str) and raw_path.strip():
+                            touched_event_paths.append(raw_path.strip())
                 elif (
                     isinstance(event, CompactionEndEvent)
                     or getattr(event, "type", None) == "compaction_end"
@@ -2392,6 +2481,12 @@ async def run_guest_worker(
                     _, screen_img, obs_summary = await _capture_bounded_screenshot_async(
                         capture_fn, timeout_s=teardown_timeout_s
                     )
+                    touched_paths = _collect_verifier_touched_paths(
+                        session,
+                        event_paths=touched_event_paths,
+                        secrets=secrets,
+                    )
+                    verifier_observation = _compose_verifier_observation(obs_summary, touched_paths)
                     evidence_items: tuple[VerifierEvidenceItem, ...] = (
                         (VerifierEvidenceItem("frame:final_screen", screen_img),)
                         if screen_img is not None
@@ -2423,7 +2518,7 @@ async def run_guest_worker(
                         session.verify_completion(
                             request=config.instruction,
                             claim=final_text,
-                            observation=obs_summary,
+                            observation=verifier_observation,
                             typed_evidence=typed_evidence,
                             host_tools=[inspector_tool],
                             limits=VerifierLimits(

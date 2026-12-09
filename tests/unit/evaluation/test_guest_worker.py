@@ -4839,12 +4839,249 @@ class TestMatchedEvaluationHooks:
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Prefer direct native file/shell/Python tools" in kickoff
+        assert "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`" in kickoff
         assert "Combine independent shell/Python checks into one call" in kickoff
-        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" in kickoff
-        assert "Verify every requirement on the final saved state" in kickoff
+        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" not in kickoff
+        assert "verify every requirement on the final saved state" in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
+
+    @pytest.mark.asyncio
+    async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cold verifier receives a deterministic, secret-scrubbed manifest of
+        written/edited paths in ``observation`` (excluding failed tool calls)
+        so it knows where deliverables live even after trailing GUI steps."""
+        monkeypatch.setenv("TOUCHED_SECRET_TOKEN", "s3cr3t-tok-999")
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="w1",
+                    tool_name="write",
+                    result=ToolResult(
+                        tool_call_id="w1",
+                        tool_name="write",
+                        content=[TextContent(text="Created report.csv")],
+                        details={"path": "/home/user/report.csv"},
+                    ),
+                )
+            )
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="e-err",
+                    tool_name="edit",
+                    result=ToolResult(
+                        tool_call_id="e-err",
+                        tool_name="edit",
+                        content=[TextContent(text="failed")],
+                        details={"path": "/home/user/errored_skip.txt"},
+                        is_error=True,
+                    ),
+                )
+            )
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="e2",
+                    tool_name="edit",
+                    result=ToolResult(
+                        tool_call_id="e2",
+                        tool_name="edit",
+                        content=[TextContent(text="Edited")],
+                        details={"path": "/home/user/s3cr3t-tok-999/out.docx"},
+                    ),
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: VerifierVerdict(
+                status="PASS", findings="All good.", ended_by="verdict"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "touched_manifest",
+            verifier_rounds=1,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert len(fake.verify_calls) == 1
+        obs = fake.verify_calls[0].get("observation") or ""
+        assert "Modified/created paths (worker session):" in obs
+        assert "- /home/user/report.csv" in obs
+        assert "errored_skip.txt" not in obs
+        assert "s3cr3t-tok-999" not in obs
+        assert "/out.docx" in obs
+
+    def test_collect_verifier_touched_paths_dedups_relative_keeps_newest_and_ignores_event_errors(
+        self,
+    ) -> None:
+        """Regression for PR #5014 MAJOR-2: canonical ``details['path']`` wins
+        over raw relative ``args['path']`` (zero duplicate bullets), recency cap
+        keeps the newest ``max_paths`` deliverables (including late repair
+        writes), and embedded newlines are collapsed onto one line."""
+        from types import SimpleNamespace
+
+        from local_operator.evaluation.guest_worker import (
+            _collect_verifier_touched_paths,
+        )
+        from local_operator.harness.types import ToolCall
+
+        messages: list[Message] = []
+        # Relative write + relative edit resolving to the SAME canonical path.
+        for idx, rel in enumerate(("rel_report.csv", "./rel_report.csv"), start=1):
+            tc_id = f"tc-rel-{idx}"
+            messages.append(
+                Message(
+                    role="assistant",
+                    content=[],
+                    tool_calls=[
+                        ToolCall(
+                            id=tc_id,
+                            name="write" if idx == 1 else "edit",
+                            arguments={"path": rel},
+                        )
+                    ],
+                )
+            )
+            messages.append(
+                Message(
+                    role="tool",
+                    tool_call_id=tc_id,
+                    tool_name="write" if idx == 1 else "edit",
+                    content=[TextContent(text="ok")],
+                    provider_payload={"details": {"path": "/work/rel_report.csv"}},
+                )
+            )
+        # 25 early scratch writes + 1 final repair deliverable past max_paths=24.
+        for idx in range(25):
+            tc_id = f"tc-s-{idx}"
+            p = f"/work/scratch_{idx:02d}.txt"
+            messages.append(
+                Message(
+                    role="assistant",
+                    content=[],
+                    tool_calls=[ToolCall(id=tc_id, name="write", arguments={"path": p})],
+                )
+            )
+            messages.append(
+                Message(
+                    role="tool",
+                    tool_call_id=tc_id,
+                    tool_name="write",
+                    content=[TextContent(text="ok")],
+                    provider_payload={"details": {"path": p}},
+                )
+            )
+        # Late repair write with embedded newline + fallback args-only write.
+        messages.append(
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    ToolCall(
+                        id="tc-fallback",
+                        name="write",
+                        arguments={"path": "/work/fallback_only.txt"},
+                    ),
+                    ToolCall(
+                        id="tc-final",
+                        name="write",
+                        arguments={"path": "/work/FINAL_REPAIR_DELIVERABLE.pdf"},
+                    ),
+                ],
+            )
+        )
+        messages.append(
+            Message(
+                role="tool",
+                tool_call_id="tc-fallback",
+                tool_name="write",
+                content=[TextContent(text="ok")],
+            )
+        )
+        messages.append(
+            Message(
+                role="tool",
+                tool_call_id="tc-final",
+                tool_name="write",
+                content=[TextContent(text="ok")],
+                provider_payload={"details": {"path": "/work/FINAL_REPAIR\nDELIVERABLE.pdf"}},
+            )
+        )
+
+        fake_sess = SimpleNamespace(_context=SimpleNamespace(messages=messages))
+        collected = _collect_verifier_touched_paths(
+            fake_sess,
+            event_paths=["/work/rel_report.csv"],
+            secrets=(),
+            max_paths=24,
+        )
+        assert len(collected) == 24
+        assert collected.count("/work/rel_report.csv") == 1
+        assert "rel_report.csv" not in collected
+        assert "./rel_report.csv" not in collected
+        assert "/work/fallback_only.txt" in collected
+        assert "/work/FINAL_REPAIR DELIVERABLE.pdf" in collected
+        assert all("\n" not in item and "\r" not in item for item in collected)
+        # Oldest scratch entry was evicted to make room for newer deliverables.
+        assert "/work/scratch_00.txt" not in collected
+
+    @pytest.mark.asyncio
+    async def test_verifier_observation_skips_tool_event_marked_is_error_even_if_result_false(
+        self, tmp_path: Path
+    ) -> None:
+        """``ToolExecutionEndEvent.is_error=True`` excludes a failed path even if
+        ``result.is_error`` is False."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            ev = ToolExecutionEndEvent(
+                tool_call_id="e-ev-err",
+                tool_name="edit",
+                result=ToolResult(
+                    tool_call_id="e-ev-err",
+                    tool_name="edit",
+                    content=[TextContent(text="ok")],
+                    details={"path": "/home/user/event_err_only.txt"},
+                    is_error=False,
+                ),
+                is_error=True,
+            )
+            sess.emit_event(ev)
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: VerifierVerdict(
+                status="PASS", findings="All good.", ended_by="verdict"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "ev_err", verifier_rounds=1, warm_audit_rounds=0)
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        obs = fake.verify_calls[0].get("observation") or ""
+        assert "event_err_only.txt" not in obs
 
     @pytest.mark.asyncio
     async def test_events_archive_strips_inline_base64_images_to_prevent_bloat(

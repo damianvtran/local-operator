@@ -249,7 +249,7 @@ from local_operator.harness.wake import (
 from local_operator.i18n.keys import session_attachment as _attach_copy
 from local_operator.i18n.keys import tui_notices as _nt
 from local_operator.i18n.messages import Msg, render_resolved
-from local_operator.imaging import perceptual_screens_similar, rebound_oversize_image
+from local_operator.imaging import rebound_oversize_image
 from local_operator.incidents import (
     DELIBERATE_CUT_OFF_CAUSE,
     format_cut_off_notice,
@@ -3593,31 +3593,12 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "identical pixels to previous frame already in context]"
 )
 
-#: Wire-projection notice replacing a newly arrived captured image whose bytes
-#: differ from the prior pixel-bearing frame on the same stream (e.g. a ticking
-#: desktop clock or blinking caret) but whose clock-masked perceptual thumbnail
-#: is visually unchanged within threshold. Canonical pixels remain intact.
-PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
-    "[Image elided on stream '{stream_id}': screen visually unchanged from prior frame "
-    "(MAD={mad:.2f}); prior frame remains current.]"
-)
-
 #: Wire-projection notice replacing a repeated ``read`` image of the exact same
 #: file path whose raw pre-compression bytes (``source_sha256``) match an
 #: unpruned pixel-bearing copy already live in the current wire epoch.
 DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE = (
     "[Unchanged image read '{path}' — identical pixels to prior read already in context]"
 )
-
-
-def _captured_block_raw_bytes(block: ImageContent) -> bytes | None:
-    """Decode an ``ImageContent`` block's base64 payload to raw image bytes."""
-    if not block.data:
-        return None
-    try:
-        return base64.b64decode(block.data, validate=True)
-    except Exception:  # noqa: BLE001 — malformed base64 falls back to sending verbatim
-        return None
 
 
 def _fit_frames_to_budget(
@@ -6440,9 +6421,9 @@ class Session:
         #: the exact ratio computed by :meth:`_stale_flush_cache_ratio` without
         #: blocking the event loop or leaking across route switches.
         self._route_cache_ratio_cache: tuple[Any, float | None] | None = None
-        #: Wire-epoch elisions of newly arrived consecutive duplicate (byte-exact
-        #: or perceptually unchanged) captured frames: ``(message_id, content_index)
-        #: -> (producer_scope, stream_id, anchor_message_id[, notice_text])``.
+        #: Wire-epoch elisions of newly arrived consecutive byte-exact duplicate
+        #: captured frames and image reads: ``(message_id, content_index) ->
+        #: (producer_scope, stream_id, anchor_message_id[, notice_text])``.
         #: Frozen across subsequent turns of the current wire epoch so the
         #: already-sent prefix stays byte-identical (zero cache breaks), and
         #: cleared on compaction commit so canonical images in durable history
@@ -7418,11 +7399,13 @@ class Session:
 
     @staticmethod
     def _wire_image_stream(msg: Message, blk: ImageContent) -> tuple[str, str, bool] | None:
-        """Return ``(producer_scope, stream_id, allow_perceptual)`` or ``None``.
+        """Return ``(producer_scope, stream_id, is_captured_frame)`` or ``None``.
 
-        Covers both harness-stamped ``captured_frame`` images (eligible for
-        exact-SHA and perceptual wire elision) and ``read`` tool images carrying
-        ``source_sha256`` + ``details.path`` (exact-SHA wire elision only).
+        Covers both harness-stamped ``captured_frame`` images and ``read`` tool
+        images carrying ``source_sha256`` + ``details.path``. Both use lossless
+        exact pre-compression ``source_sha256`` matching on the wire so UI bar
+        changes (browser/sheet tabs, window title dirty markers, menu/status
+        bars) and subtle low-contrast selection highlights are never elided.
         """
         if blk.captured_frame is not None:
             return (
@@ -7446,7 +7429,7 @@ class Session:
     def _elide_duplicate_captured_frames(
         self, messages: list[Message], *, read_only: bool = False
     ) -> list[Message]:
-        """Replace newly arrived consecutive unchanged images in wire projection.
+        """Replace newly arrived consecutive byte-identical images in wire projection.
 
         Considers non-error ``role == "tool"`` image blocks in the not-yet-sent
         tail (at or after the newest assistant message — never mutating an
@@ -7454,13 +7437,16 @@ class Session:
 
         1. Harness-stamped ``captured_frame`` provenance, matching the most
            recent still-present (unpruned) pixel-bearing frame on the same
-           ``(producer_scope, stream_id)`` by exact pre-compression
-           ``source_sha256`` OR by clock-masked perceptual similarity
-           (:func:`perceptual_screens_similar`, requiring matching dimensions).
+           ``(producer_scope, stream_id)`` strictly by exact pre-compression
+           ``source_sha256``.
         2. Built-in ``read`` tool images carrying ``source_sha256`` and
            ``provider_payload["details"]["path"]`` (``("builtin:read", path)``),
-           matching ONLY by exact ``source_sha256`` (never perceptual, so even a
-           single-pixel edit on disk sends full pixels).
+           matching strictly by exact ``source_sha256``.
+
+        Exact pre-compression SHA matching guarantees zero false elisions: top
+        and bottom chrome (browser tabs, window title dirty flags, menu bars,
+        spreadsheet sheet tabs, status bars, dialog buttons) and low-contrast
+        active/selection highlights always ship full pixels.
 
         In both cases, ONLY the wire projection becomes a concise text notice;
         canonical pixels stay intact in ``_context.messages`` and the durable
@@ -7501,25 +7487,12 @@ class Session:
                 sent_end = idx
                 break
 
-        # Which ``(producer_scope, stream_id)`` streams (and exact-SHA pairs for
-        # ``builtin:read``) currently carry at least one unpruned, non-elided
-        # pixel-bearing frame in this wire epoch.
-        live_pixel_streams: set[tuple[str, str]] = set()
-        live_pixel_shas: set[tuple[tuple[str, str], str]] = set()
-        if active_elisions:
-            for msg in messages:
-                for pos, blk in enumerate(msg.content):
-                    if isinstance(blk, ImageContent) and (msg.id, pos) not in active_elisions:
-                        stream_info = _wire_image_stream(msg, blk)
-                        if stream_info is not None:
-                            skey = (stream_info[0], stream_info[1])
-                            live_pixel_streams.add(skey)
-                            if blk.source_sha256:
-                                live_pixel_shas.add((skey, blk.source_sha256))
-
+        # Forward-only tracking of unpruned, non-elided pixel-bearing frames
+        # already emitted earlier in this pass so a frozen elision can only
+        # anchor to a prior pixel-bearing message, never a future one.
         seen_pixel_msg_ids: set[str] = set()
+        seen_pixel_shas: set[tuple[tuple[str, str], str]] = set()
         latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
-        raw_cache: dict[int, bytes | None] = {}
         out: list[Message] = []
         any_changed = False
         invalidate: Any = None
@@ -7536,7 +7509,7 @@ class Session:
                     if new_content is not None:
                         new_content.append(block)
                     continue
-                producer_scope, stream_id, allow_perceptual = stream_info
+                producer_scope, stream_id, is_captured_frame = stream_info
                 stream_key = (producer_scope, stream_id)
                 sha = block.source_sha256
                 key = (message.id, pos)
@@ -7544,13 +7517,8 @@ class Session:
                 frozen = active_elisions.get(key) if message.id else None
                 if frozen is not None:
                     anchor_id = frozen[2]
-                    still_live = (
-                        (anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams)
-                        if allow_perceptual
-                        else (
-                            anchor_id in seen_pixel_msg_ids
-                            or (sha is not None and (stream_key, sha) in live_pixel_shas)
-                        )
+                    still_live = anchor_id in seen_pixel_msg_ids or (
+                        sha is not None and (stream_key, sha) in seen_pixel_shas
                     )
                     if still_live:
                         if new_content is None:
@@ -7560,7 +7528,7 @@ class Session:
                             if len(frozen) >= 4
                             else (
                                 DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
-                                if allow_perceptual
+                                if is_captured_frame
                                 else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                             )
                         )
@@ -7573,6 +7541,7 @@ class Session:
                             and message.id
                             and anchor_id not in seen_pixel_msg_ids
                             and stream_key in latest_pixel_frame
+                            and latest_pixel_frame[stream_key][0] == sha
                         ):
                             active_elisions[key] = (
                                 producer_scope,
@@ -7581,8 +7550,8 @@ class Session:
                                 notice_text,
                             )
                         continue
-                    # Anchor disappeared and no matching pixel-bearing frame on
-                    # this stream survives in the epoch: drop the stale elision
+                    # Anchor disappeared and no matching prior pixel-bearing frame
+                    # on this stream survives in the epoch: drop the stale elision
                     # and rematerialize canonical pixels.
                     active_elisions.pop(key, None)
 
@@ -7593,34 +7562,13 @@ class Session:
                     and not message.is_error
                     and prior is not None
                 ):
-                    prior_sha, prior_msg_id, prior_block = prior
-                    elided_notice: str | None = None
+                    prior_sha, prior_msg_id, _prior_block = prior
                     if sha is not None and prior_sha is not None and prior_sha == sha:
                         elided_notice = (
                             DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
-                            if allow_perceptual
+                            if is_captured_frame
                             else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
-                    elif allow_perceptual:
-                        prior_id = id(prior_block)
-                        if prior_id not in raw_cache:
-                            raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
-                        prev_raw = raw_cache[prior_id]
-                        if prev_raw is not None:
-                            cur_id = id(block)
-                            if cur_id not in raw_cache:
-                                raw_cache[cur_id] = _captured_block_raw_bytes(block)
-                            cur_raw = raw_cache[cur_id]
-                            if cur_raw is not None:
-                                similar, mad = perceptual_screens_similar(prev_raw, cur_raw)
-                                if similar:
-                                    elided_notice = (
-                                        PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
-                                            stream_id=stream_id,
-                                            mad=mad,
-                                        )
-                                    )
-                    if elided_notice is not None:
                         if new_content is None:
                             new_content = list(message.content[:pos])
                         new_content.append(TextContent(text=elided_notice))
@@ -7637,9 +7585,8 @@ class Session:
                     new_content.append(block)
                 if message.id:
                     seen_pixel_msg_ids.add(message.id)
-                live_pixel_streams.add(stream_key)
                 if sha is not None:
-                    live_pixel_shas.add((stream_key, sha))
+                    seen_pixel_shas.add((stream_key, sha))
                 latest_pixel_frame[stream_key] = (sha, message.id, block)
 
             if new_content is not None:
@@ -8993,6 +8940,16 @@ class Session:
         no inventory to reconcile and is passed through untouched rather than
         having block 1 overwritten with a section it never had.
         """
+        raw_include_absence_notes = getattr(
+            self._system_blocks_provider, "include_absence_notes", None
+        )
+        include_absence_notes = (
+            bool(raw_include_absence_notes)
+            if raw_include_absence_notes is not None
+            else bool(
+                self._include_resources_catalog or any(tool.name == "ask" for tool in self._tools)
+            )
+        )
         rendered = render_tool_inventory_block(
             self._tools,
             # The SAME host probes the frozen head block was built with, when the
@@ -9007,9 +8964,7 @@ class Session:
             host_has_browser=getattr(self._system_blocks_provider, "host_has_browser", None),
             host_has_console=getattr(self._system_blocks_provider, "host_has_console", None),
             deferred=self.deferred_tool_names(),
-            include_absence_notes=bool(
-                getattr(self._system_blocks_provider, "include_absence_notes", True)
-            ),
+            include_absence_notes=include_absence_notes,
         )
         for index, block in enumerate(blocks):
             if block.startswith(TOOL_INVENTORY_HEADING):

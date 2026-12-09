@@ -1827,11 +1827,11 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
     from local_operator.compaction import pruning as pruning_mod
 
     expected = {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 48,
-        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 55_000,
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 16,
-        "STALE_TOOL_READ_IMAGES_KEEP": 6,
+        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
+        "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
     for name, value in expected.items():
         assert getattr(pruning_mod, name) == value
@@ -1942,15 +1942,17 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
         assert any(isinstance(b, ImageContent) for b in survivor.content)
 
     # Regression for mixed desktop-capture + unstamped read-image loops: once
-    # unstamped reads cross STALE_TOOL_READ_IMAGES_TRIGGER (16, keeping 6),
+    # unstamped reads cross STALE_TOOL_READ_IMAGES_TRIGGER (48, keeping 8),
     # their excess images contribute to freed_image_tokens instead of inflating
     # surviving_rewrite_tokens, allowing stale_frames_economic to fire cleanly.
     from local_operator.compaction.pruning import stale_flush_reason
 
-    mixed_long_reads = [_frame(f"/docs/slide-{i}.png") for i in range(24)]
-    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(36)]
+    mixed_long_reads = [
+        _frame(f"/docs/slide-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)
+    ]
+    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(30)]
     mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
-    # 18 excess reads (24 - 6) + 34 stale captures (36 - 2) = 52 >= 48 frames.
+    # 40 excess reads (48 - 8) + 28 stale captures (30 - 2) = 68 >= 64 frames.
     assert (
         stale_flush_reason(
             mixed_long,
