@@ -48,6 +48,7 @@ subprocess wrapper:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -688,8 +689,7 @@ async def _run_cli(
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout)
     except (asyncio.TimeoutError, TimeoutError):
-        process.kill()
-        await process.wait()
+        await _kill_and_wait(process)
         raise
     return (
         int(process.returncode or 0),
@@ -703,8 +703,15 @@ async def _reap(process: asyncio.subprocess.Process, *, grace: float = 5.0) -> N
     try:
         await asyncio.wait_for(process.wait(), grace)
     except (asyncio.TimeoutError, TimeoutError):
+        await _kill_and_wait(process)
+
+
+async def _kill_and_wait(process: asyncio.subprocess.Process) -> None:
+    # The child can exit between the deadline and the signal. Still wait for it,
+    # and let unexpected signal or wait failures propagate.
+    with contextlib.suppress(ProcessLookupError):
         process.kill()
-        await process.wait()
+    await process.wait()
 
 
 def _describe_child_exit(status: int) -> str:
