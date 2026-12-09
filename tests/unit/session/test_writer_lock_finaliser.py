@@ -369,3 +369,62 @@ def test_a_finaliser_with_the_guard_free_releases_before_del_returns(
     assert list(compression._DEFERRED_RELEASES) == []
     assert compression._WRITERS == {}
     assert not _kernel_lock_busy(directory)
+
+
+@pytest.mark.asyncio
+async def test_session_dispose_releases_writer_lock_before_gc(
+    tmp_path: Path, private_guard: threading.Lock
+) -> None:
+    """``Session.dispose()`` closes its transcript LAST, without waiting for GC.
+
+    A disposed ``Session`` holds internal reference cycles, so relying on
+    ``Transcript.__del__`` leaves ``.transcript.lock`` open until cyclic GC
+    runs (blocking compression and leaking an fd). Final dispose hooks must
+    still be able to append before the lock is released, and reading the
+    transcript or calling ``close()`` again afterward remains safe.
+    """
+    from local_operator.harness.types import ModelSpec
+    from local_operator.session.session import Session
+
+    def _empty_stream(_req: Any, _sig: Any) -> Any:
+        async def _gen() -> Any:
+            if False:  # pragma: no cover - makes this an async generator
+                yield
+
+        return _gen()
+
+    directory = tmp_path / "sessions" / "dispose000001"
+    transcript = Transcript(directory)
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=_empty_stream,
+        tools=[],
+        transcript=transcript,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+
+    hook_saw_lock_held: list[bool] = []
+
+    async def final_append() -> None:
+        hook_saw_lock_held.append(compression.writer_holders(directory) == 1)
+        await session._transcript.append_custom("dispose_marker", {"ok": True})
+
+    session.add_dispose_hook(final_append, last=True)
+
+    assert compression.writer_holders(directory) == 1
+    assert _kernel_lock_busy(directory)
+
+    # Keep strong references to both ``session`` and ``transcript`` across
+    # disposal so ``Transcript.__del__`` cannot run.
+    await session.dispose()
+
+    assert hook_saw_lock_held == [True]
+    assert compression.writer_holders(directory) == 0
+    assert not _kernel_lock_busy(directory)
+    # Idempotent close and post-dispose reads continue to work.
+    session.transcript.close()
+    assert any(
+        entry.payload.get("custom_type") == "dispose_marker"
+        for entry in session.transcript.entries()
+    )

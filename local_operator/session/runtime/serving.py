@@ -1893,6 +1893,16 @@ class ServingSessionHandle(SessionHandle):
         from local_operator.network.credentials import effective as _effective
 
         self._remove_access_listener = _effective.add_listener(self._on_access_receipt)
+        # Unsubscribe and reap handle-owned background work automatically if the
+        # underlying session is disposed directly without going through
+        # ``ServingSessionHandle.dispose()``: otherwise ``effective._listeners``
+        # and the supplements sweep task retain strong references to this handle
+        # (and through it the disposed ``Session`` and ``Transcript``).
+        add_dispose_hook = getattr(self._session, "add_dispose_hook", None)
+        if callable(add_dispose_hook):
+            add_dispose_hook(self.close_access_listener)
+            add_dispose_hook(self.close_secret_registration)
+            add_dispose_hook(self._supplements.cancel)
         # Last, so a handle that could not be fully built never leaves a live
         # registration behind (see :meth:`_register_secret_session`). The call
         # is synchronous and can stall the loop for up to ``STARTUP_TIMEOUT_S``
@@ -2401,6 +2411,21 @@ class ServingSessionHandle(SessionHandle):
         if self._unsubscribe_config_watch is not None:
             return
         self._unsubscribe_config_watch = watcher.subscribe(self._on_config_change)
+        # Unsubscribe if the session is disposed directly without going through
+        # ``ServingSessionHandle.dispose()``, matching the access listener above.
+        add_dispose_hook = getattr(self._session, "add_dispose_hook", None)
+        if callable(add_dispose_hook):
+            add_dispose_hook(self._close_config_watch)
+
+    def _close_config_watch(self) -> None:
+        """Detach the config watcher subscription. Idempotent and non-raising."""
+        unsubscribe = self._unsubscribe_config_watch
+        self._unsubscribe_config_watch = None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:  # noqa: BLE001 — teardown must not fail on an unsubscribe
+                logger.debug("config watcher unsubscribe failed", exc_info=True)
 
     def _on_config_change(self, change: Any) -> None:
         """Move the gate to the mode on disk; the next DECISION sees it.
@@ -2758,9 +2783,7 @@ class ServingSessionHandle(SessionHandle):
         self.close_secret_registration()
         if self._goal_loop is not None:
             await self._goal_loop.cancel()
-        if self._unsubscribe_config_watch is not None:
-            self._unsubscribe_config_watch()
-            self._unsubscribe_config_watch = None
+        self._close_config_watch()
         drain = self._prompt_drain_task
         if drain is not None and not drain.done():
             drain.cancel()
