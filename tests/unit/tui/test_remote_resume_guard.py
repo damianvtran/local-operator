@@ -20,8 +20,10 @@ is in every other TUI test.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -31,6 +33,10 @@ from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by im
     _pair,
     devices,
 )
+from tests.unit.tui.conftest import BOOT_DEADLOCK_GUARD_S, await_session_boot
+
+if TYPE_CHECKING:
+    from local_operator.tui.app import OperatorApp
 
 REMOTE_ID = "8dbb1d07f3a3"
 
@@ -94,6 +100,15 @@ def _notices(app: Any) -> list[str]:
     ]
 
 
+async def _notices_after_session_transition(app: OperatorApp) -> list[str]:
+    # The sidebar starts one worker; /resume's ID resolver can start a second
+    # before it exits. Re-read the group after each join, not just once at dispatch.
+    async with asyncio.timeout(BOOT_DEADLOCK_GUARD_S):
+        while workers := [worker for worker in app.workers if worker.group == "session"]:
+            await asyncio.gather(*(worker.wait() for worker in workers))
+    return _notices(app)
+
+
 @pytest.mark.asyncio
 async def test_resume_of_a_peers_session_names_the_device_and_mints_nothing(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
@@ -139,16 +154,12 @@ async def test_resume_of_a_peers_session_names_the_device_and_mints_nothing(
         # it reaches any of its own logic (`_resume_factory is None` answers
         # "resume requires a resume-capable launcher" and returns).
         app = OperatorApp(lambda: _factory(FakeSession()), resume_factory=_resume_factory)
-        async with app.run_test(size=(100, 30)) as pilot:
-            for _ in range(40):
-                await pilot.pause()
-                if app._session is not None:
-                    break
+        async with app.run_test(size=(100, 30)):
+            await await_session_boot(app)
             app._run_slash_command(f"/resume {REMOTE_ID}")
-            await pilot.pause()
-            await pilot.pause()
+            shown = " ".join(await _notices_after_session_transition(app))
+            assert app._session is not None and app._session.session_id == REMOTE_ID
 
-            shown = " ".join(_notices(app))
             assert (
                 server_b.identity.name in shown
             ), f"the guard did not name the owning device: {shown!r}"
@@ -222,15 +233,11 @@ async def test_the_guard_speaks_without_the_sidebar_ever_having_polled(
             return _factory(FakeSession())
 
         app = OperatorApp(lambda: _factory(FakeSession()), resume_factory=_resume_factory)
-        async with app.run_test(size=(100, 30)) as pilot:
-            for _ in range(40):
-                await pilot.pause()
-                if app._session is not None:
-                    break
+        async with app.run_test(size=(100, 30)):
+            await await_session_boot(app)
             app._run_slash_command(f"/resume {REMOTE_ID}")
-            await pilot.pause()
-            await pilot.pause()
-            shown = " ".join(_notices(app))
+            shown = " ".join(await _notices_after_session_transition(app))
+            assert app._session is not None and app._session.session_id == REMOTE_ID
             assert server_b.identity.name in shown, (
                 "the guard was silent on a cold cache — which is the U20 defect, "
                 f"byte-for-byte: {shown!r}"
@@ -249,8 +256,9 @@ async def test_the_guard_speaks_without_the_sidebar_ever_having_polled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold_open", [False, True], ids=["ordinary", "held-open"])
 async def test_picking_a_peer_row_from_the_sidebar_names_the_device_not_the_local_store(
-    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, hold_open: bool
 ) -> None:
     """UX round 5, U27: the LIST PICK asks the same guard ``/resume`` asks.
 
@@ -271,10 +279,10 @@ async def test_picking_a_peer_row_from_the_sidebar_names_the_device_not_the_loca
     exactly that message: the act the round measured, through the handler the app
     wires it to.
 
-    TWO ASSERTIONS CARRY THE FINDING, and the second is the one a fix that merely
-    added a sentence would fail: the peer's name reaches the transcript, AND
-    nothing was started — the navigation must not run at all, because a
-    navigation that runs prints the local store's sentence over the guard's.
+    The peer's name reaches the transcript and its viewer is adopted, without
+    local navigation printing the store's failure over the guard. Holding open
+    makes the premature read from release run 48321406344 reproducible without
+    needing a loaded runner: a dispatched pick does not mean adoption is done.
     """
     server_a, server_b, _host_a, _port_a = peer_pair
     record, _host, _port = _pair(peer_pair, monkeypatch, role="drive")
@@ -293,9 +301,21 @@ async def test_picking_a_peer_row_from_the_sidebar_names_the_device_not_the_loca
         # sidebar's own read, through the production producer and a live relay.
         assert [row.id for row in peer_session_rows(server_a.root)] == [REMOTE_ID]
 
+        from local_operator.session import remote_open
         from local_operator.tui.app import OperatorApp
         from local_operator.tui.widgets.session_sidebar import SessionSidebar
         from tests.unit.tui.test_app_pilot import FakeSession, _factory
+
+        open_entered, release_open = asyncio.Event(), asyncio.Event()
+        if hold_open:
+            real_open = remote_open.open_remote_viewer
+
+            async def open_after_release(*args: Any, **kwargs: Any) -> Any:
+                open_entered.set()
+                await release_open.wait()
+                return await real_open(*args, **kwargs)
+
+            monkeypatch.setattr(remote_open, "open_remote_viewer", open_after_release)
 
         launched: list[str | None] = []
 
@@ -304,31 +324,61 @@ async def test_picking_a_peer_row_from_the_sidebar_names_the_device_not_the_loca
             return _factory(FakeSession())
 
         app = OperatorApp(lambda: _factory(FakeSession()), resume_factory=_resume_factory)
-        async with app.run_test(size=(100, 30)) as pilot:
-            for _ in range(40):
-                await pilot.pause()
-                if app._session is not None:
-                    break
-            app.post_message(SessionSidebar.Selected(REMOTE_ID))
-            await pilot.pause()
-            await pilot.pause()
+        async with app.run_test(size=(100, 30)):
+            await await_session_boot(app)
+            boot_session = app._session
+            assert boot_session is not None and boot_session.session_id != REMOTE_ID
+            named_notice = f"opened {REMOTE_ID} on {server_b.identity.name}"
+            local_select = Mock(wraps=app._sidebar_navigation.select)
+            monkeypatch.setattr(app._sidebar_navigation, "select", local_select)
+            dispatched, join_or_read_done = asyncio.Event(), asyncio.Event()
+            read_notices: asyncio.Task[list[str]] | None = None
+            try:
+                assert app.post_message(SessionSidebar.Selected(REMOTE_ID))
+                # A callback on the same Textual queue is a dispatch barrier, not
+                # an adoption barrier: Selected only schedules the session worker.
+                assert app.call_later(dispatched.set)
+                await asyncio.wait_for(dispatched.wait(), BOOT_DEADLOCK_GUARD_S)
+                if hold_open:
+                    await asyncio.wait_for(open_entered.wait(), BOOT_DEADLOCK_GUARD_S)
+                    (worker,) = [worker for worker in app.workers if worker.group == "session"]
+                    real_wait = worker.wait
 
-            shown = " ".join(_notices(app))
-            assert server_b.identity.name in shown, (
-                "the pick did not name the device holding the session: " f"{shown!r}"
-            )
-            assert REMOTE_ID in shown, shown
-            # SLICE V: the guard now OPENS the session on the peer rather than
-            # announcing it (mesh build plan §0 finding 2) — the device is still
-            # named, and the assertions below (no local factory, no local
-            # directory) are the ones that pin "nothing was minted here".
-            assert f"opened {REMOTE_ID} on" in shown, shown
+                    async def observe_join() -> Any:
+                        join_or_read_done.set()
+                        return await real_wait()
+
+                    monkeypatch.setattr(worker, "wait", observe_join)
+
+                read_notices = asyncio.create_task(_notices_after_session_transition(app))
+                if hold_open:
+                    # Wait until the reader actually joins the held worker OR
+                    # returns early. Even a reader yielding to Textual first can
+                    # only win by returning the transcript before adoption.
+                    read_notices.add_done_callback(lambda _: join_or_read_done.set())
+                    await asyncio.wait_for(join_or_read_done.wait(), BOOT_DEADLOCK_GUARD_S)
+                    assert (
+                        not read_notices.done()
+                    ), f"the reader returned before the remote open: {read_notices.result()!r}"
+                    assert named_notice not in _notices(app)
+                    assert app._session is boot_session
+            finally:
+                release_open.set()
+                if read_notices is not None:
+                    await read_notices
+
+            assert read_notices is not None
+            notices = read_notices.result()
+            shown = " ".join(notices)
+            assert named_notice in notices, f"the pick did not name the owning device: {shown!r}"
+            assert app._session is not None and app._session.session_id == REMOTE_ID
             # THE LOCAL STORE'S SENTENCE IS THE DEFECT, so its absence is the
             # assertion — on the pick path it was the whole answer.
             assert "no longer available" not in shown, shown
             assert "Could not open conversation" not in shown, shown
-            # AND NOTHING WAS STARTED. A navigation would have printed the local
-            # failure above and left the app mid-transition.
+            # Even a navigation that finished and cleared its request before
+            # the read would still have called the local selector.
+            local_select.assert_not_called()
             assert (
                 app._sidebar_navigation.requested_id == ""
             ), "the pick started a navigation for a session this device does not have"
