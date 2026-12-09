@@ -65,9 +65,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -920,46 +923,115 @@ def remove_child_tmp(tmp: ChildTmp) -> None:
     """Remove a private dir (never an inherited one) and record the outcome."""
     if not tmp.private:
         return
-    try:
-        shutil.rmtree(tmp.path)
-    except FileNotFoundError:
+    if not os.path.lexists(tmp.path):
         tmp.outcome = "already gone"
+        return
+    try:
+        rmtree_owner_writable(tmp.path)
     except OSError as exc:
         tmp.outcome = f"NOT removed ({exc.strerror or exc})"
     else:
         tmp.outcome = "removed"
 
 
+# WHY a retrying rmtree: tests may leave read-only directories behind (the
+# always-run guard tests/unit/team_bridge/test_responder_jail.py leaves a 0500
+# one), and a plain `shutil.rmtree` then fails with EACCES on the first entry
+# inside it and leaked the whole private dir on every Linux run. This mirrors
+# `_pytest.pathlib.rm_rf`: on a PermissionError add the owner's rwx bits and
+# retry, once per (operation, path). Two constraints keep it safe:
+#   * only directories INSIDE the dir we created are ever chmodded, and each
+#     is lstat'd first, so a symlink (to anywhere) is never chmodded or
+#     followed; `shutil.rmtree` itself unlinks symlinks without following.
+#   * a second failure on the same path re-raises: no unbounded retry loop.
+
+
+def rmtree_owner_writable(top: str) -> None:
+    """`shutil.rmtree(top)`, restoring owner write bits inside `top` as needed."""
+    top_abs = os.path.abspath(top)
+    retried: set[tuple[str, str]] = set()
+
+    def inside(path: str) -> bool:
+        candidate = os.path.abspath(path)
+        return candidate == top_abs or candidate.startswith(top_abs + os.sep)
+
+    def make_owner_rwx(path: str) -> bool:
+        if not inside(path):
+            return False
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            return False
+        if not stat.S_ISDIR(mode):
+            return False
+        os.chmod(path, stat.S_IMODE(mode) | stat.S_IRWXU)
+        return True
+
+    def on_error(func: Callable[..., object], path: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        key = (getattr(func, "__name__", repr(func)), os.path.abspath(path))
+        if not isinstance(exc, PermissionError) or key in retried:
+            raise exc
+        retried.add(key)
+        if func in (os.unlink, os.remove, os.rmdir):
+            # Removing an entry needs write+search on the directory holding it.
+            if not make_owner_rwx(os.path.dirname(path)):
+                raise exc
+            func(path)
+        else:
+            # Opening or listing `path` itself was refused (a 0000 or 0300
+            # dir): make it readable and remove it here, so the parent's
+            # rmdir that follows finds it gone.
+            if not make_owner_rwx(path):
+                raise exc
+            remove(path)
+
+    def remove(path: str) -> None:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=on_error)
+        else:  # the Makefile may launch this with an older python3
+            shutil.rmtree(path, onerror=lambda f, p, info: on_error(f, p, info[1]))
+
+    remove(top)
+
+
 # --- the child's interpreter ------------------------------------------------
 #
-# WHY: `make test-affected` used to hard-code `.venv/bin/python`, which a fresh
-# `.worktrees/<name>` checkout does not have, and the delivery rules forbid
-# symlinking a venv across paths. The fallback is the PRIMARY checkout's venv
-# (`<git-common-dir>/..`) driven with PYTHONPATH=<root> — and that is only
-# sound if the worktree's `local_operator` is the one actually imported, which
-# an editable install of the primary checkout could otherwise shadow. So the
-# chosen interpreter is probed and a foreign import refuses (exit 2): green
-# evidence for code that never ran is worse than no evidence. A differing
-# `uv.lock` is only disclosed, not refused (a dependency bump is often fine to
-# test against the old set, and the reader can judge).
+# WHY: AGENTS.md: "Every feature worktree owns its own venv". An editable
+# install resolves `local_operator` through a finder holding ONE hard-coded
+# source root, so another checkout's venv runs pytest against this tree while
+# every real child process (spawned with `-P`, no PYTHONPATH) imports the OTHER
+# tree — measured: 3 failures in test_ambient_env_isolation from exactly that.
+# Injecting PYTHONPATH would only hide it from the parent and defeat
+# tests/tree_identity.py. So there is no fallback chain: `--python`, then
+# `$TEST_PYTHON`, then `<root>/.venv`, and an interpreter that is missing, too
+# old, lacks pytest/xdist, or imports `local_operator` from anywhere but
+# `<root>` is refused with exit 2 and the commands that build the right one.
+# Green evidence for code that never ran is worse than no evidence.
 
 TEST_PYTHON_ENV = "TEST_PYTHON"
 _VENV_PYTHON = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+#: Imported by the probe: the run needs both (`-n` is always passed).
+_REQUIRED_MODULES = ("pytest", "xdist")
 
 
 @dataclass
 class Interpreter:
     path: str
     source: str
+    #: False only for the default `<root>/.venv` when it does not exist yet: a
+    #: listing still shows the command, a run refuses.
+    present: bool = True
     imported_from: str = ""
-    lock: str = ""
+    version: str = ""
 
     def describe(self) -> str:
         line = f"`{_tilde(self.path)}` ({self.source})"
+        if self.version:
+            line += f", Python {self.version}"
         if self.imported_from:
             line += f"; `local_operator` from `{_tilde(self.imported_from)}`"
-        if self.lock:
-            line += f"; uv.lock: {self.lock}"
         return line
 
 
@@ -967,76 +1039,82 @@ def _venv_python(checkout: Path) -> Path:
     return checkout.joinpath(".venv", *_VENV_PYTHON)
 
 
-def _primary_checkout(root: Path) -> Path | None:
-    """The checkout owning `root`'s git common dir (itself, for a primary)."""
-    common = _git_out(root, "rev-parse", "--git-common-dir")
-    if not common:
-        return None
-    return (root / common).resolve().parent
+def _executable(name: str) -> str | None:
+    """`name` as a runnable interpreter path (PATH lookup for a bare name)."""
+    return shutil.which(name)
 
 
 def resolve_interpreter(
     root: Path, explicit: str | None, env: Mapping[str, str]
 ) -> Interpreter | str:
-    """The pytest interpreter, or an error message.
-
-    Order: `--python`, `$TEST_PYTHON`, `<root>/.venv`, the primary checkout's
-    `.venv`, then this interpreter (the old default, still probed). An
-    explicitly named interpreter that does not exist is an error, never a
-    silent fall-through to a different one.
-    """
+    """The pytest interpreter, or an error message for a named one that is
+    not executable (never a silent fall-through to a different one)."""
     if explicit:
-        return Interpreter(explicit, "--python")
+        found = _executable(explicit)
+        if found is None:
+            return f"--python {explicit!r} is not an executable interpreter"
+        return Interpreter(os.path.abspath(found), "--python")
     named = env.get(TEST_PYTHON_ENV, "").strip()
     if named:
-        found = shutil.which(named)
+        found = _executable(named)
         if found is None:
             return f"${TEST_PYTHON_ENV}={named!r} is not an executable interpreter"
-        return Interpreter(found, f"${TEST_PYTHON_ENV}")
+        return Interpreter(os.path.abspath(found), f"${TEST_PYTHON_ENV}")
     own = _venv_python(root)
-    if os.access(own, os.X_OK):
-        return Interpreter(str(own), "this checkout's .venv")
-    primary = _primary_checkout(root)
-    if primary is not None and primary != root:
-        shared = _venv_python(primary)
-        if os.access(shared, os.X_OK):
-            return Interpreter(str(shared), f"primary checkout's .venv, no .venv in {_tilde(root)}")
-    return Interpreter(sys.executable, "the interpreter running this script; no .venv found")
+    return Interpreter(str(own), "this checkout's .venv", present=os.access(own, os.X_OK))
 
 
-def _venv_checkout(python: str) -> Path | None:
-    """The checkout whose `.venv` holds `python` (unresolved: venv pythons
-    are symlinks to the base interpreter)."""
-    for parent in Path(os.path.abspath(python)).parents:
-        if parent.name == ".venv":
-            return parent.parent
-    return None
+_REQUIRES_PYTHON = re.compile(r'^\s*requires-python\s*=\s*["\']\s*>=\s*(\d+)\.(\d+)', re.MULTILINE)
 
 
-def lock_disclosure(root: Path, python: str) -> str:
-    checkout = _venv_checkout(python)
-    if checkout is None:
-        return "not compared (interpreter is not in a checkout's .venv)"
-    if checkout.resolve() == root.resolve():
-        return "this checkout's own"
+def required_python(root: Path) -> tuple[int, int] | None:
+    """pyproject's `requires-python = ">=X.Y"` floor. A regex, not tomllib:
+    this script must still run (and print its refusal) on a python3 < 3.11."""
     try:
-        same = (root / "uv.lock").read_bytes() == (checkout / "uv.lock").read_bytes()
-    except OSError as exc:
-        return f"not compared ({exc.strerror or exc})"
-    if same:
-        return f"identical to {_tilde(checkout)}"
-    return f"**DIFFERS** from {_tilde(checkout)} (dependencies may not match this tree)"
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    found = _REQUIRES_PYTHON.search(text)
+    return (int(found.group(1)), int(found.group(2))) if found else None
 
 
-_PROBE = "import local_operator; print(local_operator.__file__)"
+#: Measured 2026-12-09 on Linux: one `uv venv` + `uv pip install -e ".[all,dev]"`
+#: into a fresh copy of the tree, warm uv cache: 6.7 s wall, 233 MB (tmpfs, so
+#: copied, not hard-linked from the cache).
+SETUP_COST = "about 7 s and 230 MB on a warm uv cache"
 
 
-def probe_local_operator(python: str, root: Path, env: Mapping[str, str]) -> tuple[int, str]:
-    """Where `python` imports `local_operator` from, as the child would
-    (same env, cwd=root): (rc, last stdout line or the error text)."""
+def setup_command(root: Path) -> str:
+    """One line, pasteable from anywhere, that builds `<root>`'s own venv."""
+    floor = required_python(root)
+    version = f"{floor[0]}.{floor[1]}" if floor else "3"
+    return (
+        f"cd {_display([_tilde(root)])[0]} && uv venv --python {version} .venv && "
+        'uv pip install -e ".[all,dev]" --python .venv/bin/python'
+    )
+
+
+#: Version first and WITHOUT `-P`: `-P` is 3.11+, and an older python3 must be
+#: refused for its version, not for an "unknown option".
+_VERSION_PROBE = "import sys; print('%d.%d.%d' % tuple(sys.version_info[:3]))"
+#: The identity half is tests/tree_identity.py's probe (`-P`, find_spec, no
+#: application code), run with the child's own environment.
+_IDENTITY_PROBE = (
+    "import importlib.util as u\n"
+    "s = u.find_spec('local_operator')\n"
+    "print('origin=' + (s.origin if s and s.origin else ''))\n"
+    f"for m in {_REQUIRED_MODULES!r}:\n"
+    "    try:\n"
+    "        __import__(m)\n"
+    "    except Exception as e:\n"
+    "        print('missing=%s (%s)' % (m, type(e).__name__))\n"
+)
+
+
+def _probe(argv: Sequence[str], root: Path, env: Mapping[str, str]) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
-            [python, "-c", _PROBE],
+            list(argv),
             cwd=root,
             env=dict(env),
             capture_output=True,
@@ -1045,19 +1123,130 @@ def probe_local_operator(python: str, root: Path, env: Mapping[str, str]) -> tup
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return 1, str(exc)
-    lines = proc.stdout.strip().splitlines()
-    if proc.returncode == 0 and lines:
-        return 0, lines[-1]
-    return proc.returncode or 1, (proc.stderr.strip().splitlines() or ["no output"])[-1]
+        return 1, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr
 
 
-def _under(path: str, root: Path) -> bool:
+def check_interpreter(chosen: Interpreter, root: Path, env: Mapping[str, str]) -> list[str]:
+    """Why `chosen` cannot run this checkout's tests (empty: it can). Fills in
+    its version and import origin for the evidence."""
+    if not chosen.present:
+        return [f"{_tilde(chosen.path)} does not exist"]
+    python = chosen.path
+    rc, out, err = _probe([python, "-c", _VERSION_PROBE], root, env)
+    found = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", out.strip())
+    if rc != 0 or not found:
+        return [f"could not report its version ({(err.strip().splitlines() or ['no output'])[-1]})"]
+    chosen.version = out.strip()
+    floor = required_python(root)
+    if floor and (int(found.group(1)), int(found.group(2))) < floor:
+        return [f"is Python {chosen.version}; pyproject.toml requires >={floor[0]}.{floor[1]}"]
+    rc, out, err = _probe([python, "-P", "-c", _IDENTITY_PROBE], root, env)
+    if rc != 0:
+        return [f"probe failed ({(err.strip().splitlines() or ['no output'])[-1]})"]
+    problems: list[str] = []
+    origin = ""
+    for line in out.splitlines():
+        if line.startswith("origin="):
+            origin = line[len("origin=") :]
+        elif line.startswith("missing="):
+            problems.append(f"cannot import {line[len('missing=') :]}")
+    wanted = (root / "local_operator").resolve()
+    seen = Path(origin).resolve().parent if origin else None
+    if seen != wanted:
+        where = _tilde(origin) if origin else "nowhere (not installed)"
+        problems.insert(0, f"imports `local_operator` from {where}, not from {_tilde(wanted)}")
+    chosen.imported_from = origin
+    return problems
+
+
+# --- stopping the child -----------------------------------------------------
+#
+# WHY: a signal that reaches only this script (`kill -INT <pid>`, a closing
+# terminal) used to unwind straight into the TMPDIR removal while run_bounded
+# and pytest kept running in the dir being deleted. Now any exception or
+# signal first forwards a signal to the child's process group, waits a bounded
+# time, SIGKILLs the group, and only then lets the cleanup run.
+
+_CAN_SIGNAL_GROUPS = hasattr(os, "killpg")
+
+#: The wait between the forwarded signal and SIGKILL. Derived, not guessed:
+#: run_bounded answers a forwarded signal by forwarding it to pytest's group,
+#: then SIGTERM, `--grace` (its DEFAULT_GRACE_SECONDS, 10 s) and SIGKILL, all
+#: within `grace + 2 * _CLEANUP_PROOF_SECONDS` (3.0 s) = 16 s. Killing
+#: run_bounded sooner would orphan pytest's group, which only it can reap.
+CHILD_STOP_SECONDS = 20.0
+
+#: Signals that unwind a run (SIGINT already raises KeyboardInterrupt).
+_UNWIND_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+class _Signalled(BaseException):
+    """Raised by our handler so `finally` blocks run on SIGTERM/SIGHUP (the
+    default disposition would kill this process and skip them)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _raise_signalled(signum: int, _frame: object) -> None:
+    raise _Signalled(signum)
+
+
+def _raise_on_signals() -> dict[int, object]:
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    return {sig: signal.signal(sig, _raise_signalled) for sig in _UNWIND_SIGNALS}
+
+
+def _restore_signals(previous: Mapping[int, object]) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)  # type: ignore[arg-type]
+
+
+def _stop_signal(exc: BaseException) -> int:
+    if isinstance(exc, _Signalled):
+        return exc.signum
+    if isinstance(exc, KeyboardInterrupt):
+        return signal.SIGINT
+    return signal.SIGTERM
+
+
+def stop_child(proc: subprocess.Popen[str], signum: int, grace: float = CHILD_STOP_SECONDS) -> str:
+    """Signal `proc`'s group, wait up to `grace`, then SIGKILL the group.
+
+    Only while `proc` is unreaped: until we reap the leader its pid (= the
+    group id) cannot be reused, so the group signalled is still ours. Repeat
+    signals are ignored for this bounded window — a second Ctrl-C must not
+    unwind into the cleanup with the child still running."""
+    if proc.poll() is not None:
+        return "already exited"
+    ignored: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        ignored = {
+            sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, *_UNWIND_SIGNALS)
+        }
     try:
-        Path(path).resolve().relative_to(root.resolve())
-    except ValueError:
-        return False
-    return True
+        send = (lambda sig: os.killpg(proc.pid, sig)) if _CAN_SIGNAL_GROUPS else proc.send_signal
+        try:
+            send(signum)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=grace)
+            return f"stopped on signal {signum}"
+        except subprocess.TimeoutExpired:
+            try:
+                send(signal.SIGKILL if _CAN_SIGNAL_GROUPS else signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            return f"killed after {grace:g}s"
+    finally:
+        _restore_signals(ignored)
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -1087,8 +1276,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--python",
         default=None,
         help=(
-            f"interpreter for pytest (default: ${TEST_PYTHON_ENV}, else <root>/.venv, "
-            "else the primary checkout's .venv, else this one)"
+            f"interpreter for pytest (default: ${TEST_PYTHON_ENV}, else <root>/.venv; "
+            "it must import this checkout's local_operator)"
         ),
     )
     parser.add_argument(
@@ -1176,27 +1365,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("nothing selected; nothing to run", file=stream)
         return 0
 
-    # The worktree's own sources first, whichever venv runs them; the probe
-    # below proves that is what the child will import (see the WHY above
-    # `TEST_PYTHON_ENV`).
-    inherited_path = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(root) + (os.pathsep + inherited_path if inherited_path else "")
-    probe_rc, imported = probe_local_operator(python, root, env)
-    if probe_rc != 0 or not _under(imported, root):
-        found = (
-            f"imports `local_operator` from {_tilde(imported)}"
-            if probe_rc == 0
-            else (f"cannot import `local_operator` ({imported})")
-        )
+    problems = check_interpreter(chosen, root, env)
+    if problems:
         print(
-            f"affected_tests: refusing: {_tilde(python)} ({chosen.source}) {found}, "
-            f"not from {_tilde(root)}; set ${TEST_PYTHON_ENV} or --python to an "
-            "interpreter that imports this checkout",
+            f"affected_tests: refusing: {_tilde(python)} ({chosen.source}): "
+            + "; ".join(problems)
+            + ".\nEvery worktree runs its tests in its own venv (AGENTS.md). Build it with "
+            + f"({SETUP_COST}):\n  "
+            + setup_command(root)
+            + f"\nor point ${TEST_PYTHON_ENV} / --python at an interpreter installed from it.",
             file=sys.stderr,
         )
         return 2
-    chosen.imported_from = imported
-    chosen.lock = lock_disclosure(root, python)
     print(f"interpreter: {chosen.describe()}", file=stream)
 
     # A chunk is one target, so the default resolves to `-n0` per chunk; an
@@ -1212,19 +1392,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            # Its own group, so a stop can signal run_bounded's group as a
+            # whole and a terminal Ctrl-C reaches it once, through us.
+            start_new_session=_CAN_SIGNAL_GROUPS,
         )
         captured: list[str] = []
         assert proc.stdout is not None
-        for line in proc.stdout:
-            captured.append(line)
-            stream.write(line)
-        return proc.wait(), "".join(captured)
+        out = proc.stdout
+
+        def pump() -> None:
+            for line in out:
+                captured.append(line)
+                stream.write(line)
+
+        # Read on a thread so the main thread can be interrupted in wait()
+        # and still keep the pipe drained while the child shuts down.
+        reader = threading.Thread(target=pump, name="affected-tests-output", daemon=True)
+        reader.start()
+        try:
+            rc = proc.wait()
+        except BaseException as exc:
+            stop_child(proc, _stop_signal(exc))
+            reader.join(timeout=5)
+            raise
+        reader.join()
+        return rc, "".join(captured)
 
     tmp = make_child_tmp(env)
     if tmp.warning:
         print(f"WARNING: {tmp.warning}", file=sys.stderr)
     started = time.monotonic()
     chunked: ChunkedResult | None = None
+    previous = _raise_on_signals()
     try:
         if args.chunk:
             chunked = run_chunked(selection.targets, lambda target: run([target]))
@@ -1235,8 +1434,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             counts = parse_counts(output)
             command = pytest_command(selection.targets, shown_python, workers[0])
     finally:
-        # Also on a failure or Ctrl-C: a leaked /tmp/lt-* dir per run adds up
-        # on a host ~25 sessions share.
+        _restore_signals(previous)
+        # Also on a failure, Ctrl-C or SIGTERM/SIGHUP — and only AFTER
+        # `run` has stopped the child (above): a leaked /tmp/lt-* dir per run
+        # adds up on a host ~25 sessions share, and removing it under a live
+        # pytest breaks that run's teardown.
         remove_child_tmp(tmp)
     wall = time.monotonic() - started
     print(f"TMPDIR: {tmp.describe()}", file=stream)
@@ -1260,4 +1462,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except _Signalled as stopped:
+        # The child is stopped and the TMPDIR removed by now; exit the way a
+        # signalled process reports it, without a traceback.
+        raise SystemExit(128 + stopped.signum) from None
+    except KeyboardInterrupt:
+        raise SystemExit(128 + signal.SIGINT) from None

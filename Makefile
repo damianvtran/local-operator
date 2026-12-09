@@ -146,17 +146,17 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # under `## Targeted test evidence`. Same merge-base rule as check-changed;
 # the selection rules and the always-on guard list live in the script.
 #
-# The pytest interpreter is NOT pinned here: the script resolves $TEST_PYTHON,
-# then ./.venv, then the primary checkout's .venv (a `.worktrees/<name>` has no
-# venv of its own and must never symlink one), refuses unless it imports this
-# checkout's local_operator, and names the choice in the evidence. `PYTHON` is
-# taken above, hence TEST_PYTHON. The script is stdlib-only, so it is launched
-# with the first interpreter of that same chain that exists (python3 last).
+# The pytest interpreter is $TEST_PYTHON, else this checkout's own .venv; the
+# script refuses (exit 2, printing the uv commands that build it) when it is
+# missing, too old, lacks pytest/xdist, or imports another checkout's
+# local_operator. Every worktree owns its venv (AGENTS.md): no fallback to the
+# primary checkout's. `PYTHON` is taken above, hence TEST_PYTHON. The script is
+# stdlib-only, so it is launched with the first of $TEST_PYTHON, .venv and
+# python3 that exists — only so that refusal can print.
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
-	common="$$(git rev-parse --git-common-dir 2>/dev/null)"; \
 	launcher=python3; \
-	for candidate in "$$TEST_PYTHON" .venv/bin/python "$$common/../.venv/bin/python"; do \
+	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
 		if [ -n "$$candidate" ] && command -v "$$candidate" >/dev/null 2>&1; then \
 			launcher="$$candidate"; break; \
 		fi; \
