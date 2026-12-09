@@ -982,3 +982,30 @@ async def test_phone_usage_reads_without_refresh_or_disclosing_google_identity(s
         assert not cache.exists()
     finally:
         controller.close()
+
+
+def test_login_catalog_refreshes_on_active_locale_without_reading_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Locale switches refresh login catalog copy from the active locale, never config."""
+    from local_operator.i18n import resolve, text
+    from local_operator.providers import login_catalog
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("login_catalog refresh must not resolve configured language")
+
+    monkeypatch.setattr(resolve, "resolve_language", forbidden)
+    monkeypatch.setattr(resolve, "config_value", forbidden)
+
+    previous = text.active_locale()
+    try:
+        text.set_active_locale("en")
+        text.set_active_locale("fr")
+        assert login_catalog.DESCRIPTIONS[PROVIDER] == "Se connecter avec Google"
+        assert login_catalog.PICKER_DESCRIPTIONS[PROVIDER] == "Se connecter avec Google"
+
+        text.set_active_locale("en")
+        assert login_catalog.DESCRIPTIONS[PROVIDER] == "Sign in with Google"
+        assert login_catalog.PICKER_DESCRIPTIONS[PROVIDER] == "Sign in with Google"
+    finally:
+        text.set_active_locale(previous)

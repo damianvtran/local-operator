@@ -1795,7 +1795,13 @@ _PROVIDER_TRANSPORTS: dict[str, _Transport] = {
 #: Providers that carry a ``base_url`` for inference (so wire clients know
 #: where to post) yet expose no uniform ``/models`` GET listing endpoint.
 #: Kept as a named constant derived into :data:`NO_LISTING_PROVIDERS`.
-_UNLISTABLE_PROVIDERS: frozenset[str] = frozenset()
+_UNLISTABLE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        # Google AI Ultra uses a fixed subscription model catalogue over the
+        # Interactions wire and exposes no /models GET listing endpoint.
+        "google-ai-ultra",
+    }
+)
 
 
 def _build_transports() -> dict[str, _Transport | None]:

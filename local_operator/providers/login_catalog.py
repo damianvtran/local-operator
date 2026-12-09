@@ -33,8 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from local_operator.i18n.keys import providers_google_ai_ultra
-from local_operator.i18n.messages import render_resolved
-from local_operator.i18n.text import register_refresh
+from local_operator.i18n.text import register_refresh, tr
 from local_operator.providers.registry import (
     ProviderDefinition,
     is_decision_only,
@@ -244,9 +243,14 @@ PICKER_LABELS: dict[str, str] = {
 PICKER_LABEL_BUDGET = 16
 
 
+_t_ultra = tr("providers.google_ai_ultra")
+
+
 def _refresh_ultra_copy() -> None:
-    # Use the same short, localized sign-in label in all provider catalogs.
-    description = render_resolved(providers_google_ai_ultra.login_description())
+    # Follow the process's active locale via tr() rather than reading config:
+    # locale-move refreshers run inside set_active_locale() even before callers
+    # isolate config roots (e.g. pre-root SDK spec guards).
+    description = _t_ultra(providers_google_ai_ultra.login_description())
     DESCRIPTIONS["google-ai-ultra"] = description
     PICKER_DESCRIPTIONS["google-ai-ultra"] = description
 
