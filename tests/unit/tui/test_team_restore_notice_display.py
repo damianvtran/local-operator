@@ -20,7 +20,7 @@ from local_operator.tui.widgets.notifications_view import _InboxText
 
 _LRI, _RLI, _PDI = "\u2066", "\u2067", "\u2069"
 _STAMP = "2026-12-09 17:43:32 UTC"
-_TEAM = "lopdev"
+_TEAM = "42-ops"  # A leading digit and hyphen can reorder in the Urdu prose.
 _COMMAND = f"/team {_TEAM}"
 _NOTICES = (
     copy.team_definition_changed_here(team=_TEAM, updated_at=_STAMP),
@@ -65,7 +65,7 @@ def test_resume_wraps_raw_then_isolates_whole_tokens_that_fit(notice: Msg, width
     _fit_isolates(lines, width)
     paint = "\n".join(lines)
     assert "".join(strip_display_controls(paint).split()) == "".join(raw.split())
-    for atom in (_COMMAND, notice.params.get("updated_at")):
+    for atom in (_TEAM, _COMMAND, notice.params.get("updated_at")):
         if atom and cell_len(atom) <= width:
             assert paint.count(f"{_LRI}{atom}{_PDI}") == 1
     if width == 8:
@@ -87,7 +87,8 @@ def test_inbox_uses_the_exact_owned_copy_and_does_not_paint_partial_atoms() -> N
     wide = notifications_render.row_line(
         row, chrome + start + len(_STAMP) + 1, selected=False, cursor=True
     )
-    assert f"{_RLI}{raw[:start].rstrip()}{_PDI}…" in short.plain
+    before_stamp = raw[:start].rstrip().replace(_TEAM, f"{_LRI}{_TEAM}{_PDI}", 1)
+    assert f"{_RLI}{before_stamp}{_PDI}…" in short.plain
     assert f"{_LRI}{_STAMP}{_PDI}{_PDI}…" in wide.plain
     _fit_isolates([short.plain], chrome + start + 6)
     _fit_isolates([wide.plain], chrome + start + len(_STAMP) + 1)
@@ -159,14 +160,17 @@ def test_english_fallback_from_an_urdu_preference_stays_unprojected(monkeypatch)
     assert strip_display_controls(plain) == plain
 
 
+@pytest.mark.parametrize("notice", _NOTICES, ids=["dated", "authority"])
 @pytest.mark.asyncio
-async def test_inbox_selection_uses_offsets_in_the_unprojected_text() -> None:
+async def test_inbox_selection_uses_offsets_in_the_unprojected_text(notice: Msg) -> None:
     class Inbox(App):
         def compose(self):
             yield _InboxText()
 
-    raw = _render(_NOTICES[1])
+    raw = _render(notice)
     row = _owner_row(raw)
+    title = notifications_render.row_line(row, 80, selected=False, cursor=True).plain
+    assert title.count(f"{_LRI}{_TEAM}{_PDI}") == 1
     detail = notifications_render.detail_text(
         {"item": {**row, "body_md": raw}}, row, 80, position=(1, 1)
     )
@@ -174,12 +178,14 @@ async def test_inbox_selection_uses_offsets_in_the_unprojected_text() -> None:
         label = pilot.app.query_one(_InboxText)
         label.update(detail)
         await pilot.pause()
-        for y, painted in enumerate(detail.plain.splitlines()):
-            if f"{_LRI}{_COMMAND}{_PDI}" not in painted:
+        for atom in (_TEAM, _COMMAND, notice.params.get("updated_at")):
+            if not atom:
                 continue
-            x = strip_display_controls(painted).index(_COMMAND)
-            selection = Selection.from_offsets(Offset(x, y), Offset(x + len(_COMMAND), y))
-            assert label.get_selection(selection) == (_COMMAND, "\n")
-            break
-        else:
-            pytest.fail("the owner command was not in the rendered inbox body")
+            island = f"{_LRI}{atom}{_PDI}"
+            assert island in detail.plain, atom
+            for y, painted in enumerate(detail.plain.splitlines()):
+                prefix, found, _ = painted.partition(island)
+                if found:
+                    x = len(strip_display_controls(prefix))
+                    selection = Selection.from_offsets(Offset(x, y), Offset(x + len(atom), y))
+                    assert label.get_selection(selection) == (atom, "\n")

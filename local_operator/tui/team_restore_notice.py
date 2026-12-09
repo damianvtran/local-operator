@@ -109,7 +109,10 @@ def _match_urdu(text: str, *, abbreviated: bool = False) -> RestoreNoticeDisplay
         if record.source_locale == "ur" and text == expected:
             spans = technical_literal_spans(record, atoms)
             if len(spans) == len(atoms):
-                return RestoreNoticeDisplay(record, spans)
+                # Names like 42-ops reorder in Urdu prose. Only isolate the
+                # first slot here: the other team name stays inside /team.
+                team_span = TechnicalSpan(len(prefix), len(prefix) + len(team), team)
+                return RestoreNoticeDisplay(record, (team_span, *spans))
     return None
 
 
