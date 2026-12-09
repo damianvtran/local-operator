@@ -1024,7 +1024,7 @@ jobs:
             test-artifacts/tui-proof/**/*.svg
             test-artifacts/tui-proof/**/*.geometry.json
             test-artifacts/tui-proof/manifest.json
-            test-artifacts/quiet-proof/*.json
+            test-artifacts/quiet-proof/**/*.json
             test-artifacts/process-proof/*.json
           retention-days: 7
           if-no-files-found: ignore
