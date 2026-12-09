@@ -5414,6 +5414,25 @@ SETTINGS: tuple[Setting, ...] = (
             _t(_ws.bash_heavy_jobs_enabled_choice_false_description()),
         ),
     ),
+    # ``path`` mirrors ``heavy_scope.BASH_SCOPE_ENABLED_PATH`` (pinned by
+    # ``test_heavy_jobs_scope_row_shares_the_consumer_path``). The node-wide,
+    # no-restart off switch for the bash tool's kernel memory scope on heavy
+    # calls; LIVE like its section (a fresh ConfigManager per heavy call). The
+    # LOCAL_OPERATOR_HEAVY_SCOPE env switch cannot do this: a running runtime's
+    # environment is fixed at start.
+    Setting(
+        key="bash.heavy_jobs.scope",
+        path=("bash", "heavy_jobs", "scope"),
+        section="heavy_jobs",
+        label=_t(_ws.bash_heavy_jobs_scope_label()),
+        kind=Kind.BOOL,
+        default=True,
+        help=(_t(_ws.bash_heavy_jobs_scope_help())),
+        choices=_bool_choices(
+            _t(_ws.bash_heavy_jobs_scope_choice_true_description()),
+            _t(_ws.bash_heavy_jobs_scope_choice_false_description()),
+        ),
+    ),
     # -- query_budget -------------------------------------------------------
     # ``path`` mirrors ``query_budget.QUERY_BUDGET_*_PATH`` in
     # ``tools/query_budget.py``; the three are pinned together by

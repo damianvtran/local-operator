@@ -1453,3 +1453,114 @@ def test_real_cli_runtime_max_stops_the_run_with_its_own_code(env: dict[str, str
     assert row["runtime_max_s"] == 2 and row["leader_exit"] == 0
     assert row["teardown_proven"] is True
     assert _slot_free()
+
+
+# -- the bash tool's verdict (heavy_scope.verdict) --------------------------------------
+#
+# The bash tool reads ONE verdict when its shell exits. It must never wait on
+# leftovers that outlive the shell (they stay capped in the scope for the
+# stray-scope check), and it must unload the call's own failed unit at once.
+
+
+def _verdict_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str] | None,
+    shows: list[str],
+) -> list[list[str]]:
+    """A fake cgroup root (``files`` or no cgroup dir at all) and a scripted systemctl."""
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", tmp_path)
+    if files is not None:
+        cgroup = tmp_path / "app.slice" / "lop-heavy-0-1-3.scope"
+        cgroup.mkdir(parents=True)
+        for name, text in files.items():
+            (cgroup / name).write_text(text)
+    calls: list[list[str]] = []
+
+    def run_quiet(argv: Any, timeout: float = 0) -> tuple[int, str]:
+        calls.append(list(argv))
+        if "show" in argv:
+            return 0, shows[min(len([c for c in calls if "show" in c]), len(shows)) - 1]
+        return 0, ""
+
+    monkeypatch.setattr(heavy_scope, "_run_quiet", run_quiet)
+    return calls
+
+
+def test_verdict_does_not_wait_on_a_still_populated_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 0\n"}
+    calls = _verdict_fixture(
+        tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=active\nResult=success\n"]
+    )
+    started = time.monotonic()
+    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    assert time.monotonic() - started < 1.0  # never RESULT_SETTLE_S
+    assert found.scope_result == heavy_scope.SCOPE_POPULATED and found.populated
+    assert not [c for c in calls if "reset-failed" in c]
+
+
+def test_verdict_reports_a_kill_in_a_populated_scope_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 2\n"}
+    _verdict_fixture(tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=active\n"])
+    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    assert found.oom_killed and found.oom_kills == 2
+
+
+def test_verdict_resets_the_calls_own_failed_and_empty_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _verdict_fixture(
+        tmp_path, monkeypatch, None, ["LoadState=loaded\nActiveState=failed\nResult=oom-kill\n"]
+    )
+    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    assert found.scope_result == "oom-kill"
+    assert ["systemctl", "--user", "reset-failed", "lop-heavy-0-1-3.scope"] in calls
+
+
+def test_verdict_settles_a_scope_systemd_is_already_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Measured on systemd 252: after a kernel OOM kill systemd stops the scope,
+    # the shell exits on that SIGTERM while the rest is still being killed. The
+    # unit is about to be empty, so it is settled and unloaded, not left behind.
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 1\n"}
+    shows = [
+        "LoadState=loaded\nActiveState=deactivating\nResult=oom-kill\n",
+        "LoadState=loaded\nActiveState=failed\nResult=oom-kill\n",
+    ]
+    calls = _verdict_fixture(tmp_path, monkeypatch, files, shows)
+    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    assert found.scope_result == "oom-kill" and found.oom_kills == 1
+    assert ["systemctl", "--user", "reset-failed", "lop-heavy-0-1-3.scope"] in calls
+
+
+def test_verdict_names_the_runtime_max_backstop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _verdict_fixture(
+        tmp_path, monkeypatch, None, ["LoadState=loaded\nActiveState=failed\nResult=timeout\n"]
+    )
+    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    assert found.scope_result == heavy_scope.SCOPE_RUNTIME_MAX
+
+
+def test_restore_prefix_unsets_added_and_restores_rewritten_variables() -> None:
+    command_env = {"PATH": "/bin", "INVOCATION_ID": "orig", "XDG_RUNTIME_DIR": "/run/user/1"}
+    assert heavy_scope.restore_env_prefix(command_env, "/usr/bin/env") == [
+        "/usr/bin/env",
+        "-u",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "-u",
+        "LC_CTYPE",
+        "INVOCATION_ID=orig",
+    ]
+    launcher = heavy_scope.launcher_environment(
+        command_env, {"XDG_RUNTIME_DIR": "/run/user/9", "DBUS_SESSION_BUS_ADDRESS": "unix:x"}
+    )
+    # The command's own bus value wins; only a missing one is added.
+    assert launcher["XDG_RUNTIME_DIR"] == "/run/user/1"
+    assert launcher["DBUS_SESSION_BUS_ADDRESS"] == "unix:x"

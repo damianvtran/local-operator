@@ -1474,6 +1474,10 @@ export type MessageParams = {
   "wire.settings.bash_heavy_jobs_enabled.choice.true.description": undefined;
   "wire.settings.bash_heavy_jobs_enabled.help": undefined;
   "wire.settings.bash_heavy_jobs_enabled.label": undefined;
+  "wire.settings.bash_heavy_jobs_scope.choice.false.description": undefined;
+  "wire.settings.bash_heavy_jobs_scope.choice.true.description": undefined;
+  "wire.settings.bash_heavy_jobs_scope.help": undefined;
+  "wire.settings.bash_heavy_jobs_scope.label": undefined;
   "wire.settings.bash_memory_enabled.choice.false.description": undefined;
   "wire.settings.bash_memory_enabled.choice.true.description": undefined;
   "wire.settings.bash_memory_enabled.help": undefined;

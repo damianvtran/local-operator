@@ -81,6 +81,27 @@
     "tone": "plain",
     "note": "On/off switch for the queue. Same wording as the section title is intentional."
   },
+  "wire.settings.bash_heavy_jobs_scope.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short lowercase fragment shown beside the 'off' choice: only the harness's periodic (sampled) memory check remains."
+  },
+  "wire.settings.bash_heavy_jobs_scope.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short lowercase fragment shown beside the 'on' choice: the operating system kernel enforces the memory limit."
+  },
+  "wire.settings.bash_heavy_jobs_scope.help": {
+    "role": "settings row help",
+    "tone": "plain, precise",
+    "note": "'bash tool' is the product's shell-command tool; keep 'bash' untranslated. 'kernel' = the operating system kernel. Only Linux hosts have this limit."
+  },
+  "wire.settings.bash_heavy_jobs_scope.label": {
+    "role": "settings row label",
+    "tone": "plain",
+    "maxCells": 29,
+    "note": "On/off switch for the per-command kernel memory limit on heavy jobs; 29 cells is the settings page's label budget."
+  },
   "wire.settings.desktop_remote_files_cache_bytes.help": {
     "role": "settings row help text",
     "tone": "plain",

@@ -70,6 +70,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -848,6 +849,222 @@ def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]
     if cgroup is not None and errno is None:
         timed_out = False  # started; a slow exec is still the payload's own time
     return cgroup, errno, timed_out
+
+
+# -- the bash tool's heavy calls ------------------------------------------------
+#
+# The bash tool contains its HEAVY calls with the same scope ``heavy run`` uses
+# (probe, mode, unit_name, scope_argv, the trampoline, the tracker), but not
+# ``run``/``_hold``: the bash tool already owns its process (pid == pgid == sid
+# survive ``systemd-run --scope``'s exec, so its memory guard, group reaper,
+# timeout/abort kill and lease watcher are unchanged) and releases its slot when
+# the shell exits. It needs only the start confirmation and, once the shell has
+# exited, systemd's verdict on the scope.
+
+#: ``scope_result`` when the shell exited but its scope still holds processes
+#: (a ``cmd &`` leftover). They stay capped in the scope; the stray-scope check
+#: (``UNIT_PREFIX``) is what sees them later, so nothing waits for them here.
+SCOPE_POPULATED = "populated"
+
+#: ``scope_result`` for systemd's ``Result=timeout`` on a bash scope: the only
+#: timeout a scope carries is RuntimeMaxSec (the 7-day backstop), so the row
+#: names the backstop rather than a generic ``timeout``.
+SCOPE_RUNTIME_MAX = "runtime-max"
+
+#: systemd's Result for a kernel OOM kill inside the unit, and what
+#: ``scope_result`` says whenever ``memory.events`` counted one.
+SCOPE_OOM_KILL = "oom-kill"
+
+#: ``bash.heavy_jobs.scope`` (LIVE, read on every heavy bash call; default on):
+#: the operator's node-wide, no-restart switch for the bash tool's scope. Off,
+#: a heavy call still takes the slot but runs unscoped (``off-by-config``).
+#: :data:`SCOPE_ENV` (``off``) also still works, but only for runtimes started
+#: with it, since a running process's environment cannot be changed from
+#: outside. Neither touches ``heavy run`` beyond what :data:`SCOPE_ENV` already
+#: did, nor any non-heavy call. ``settings_io`` pins its row to this path.
+BASH_SCOPE_ENABLED_PATH: tuple[str, ...] = ("bash", "heavy_jobs", "scope")
+BASH_SCOPE_ENABLED_DEFAULT = True
+OFF_BY_CONFIG = "off-by-config"
+
+#: ``uncontained_reason`` values only the bash path records.
+MEMORY_CAP_OFF = "memory-cap-off"
+OUTER_SCOPE = "outer-scope"
+SCOPE_START_FAILED = "scope-start-failed"
+SCOPE_START_TIMEOUT = "scope-start-timeout"
+
+#: Variables the LAUNCHER (``systemd-run`` and the trampoline's interpreter)
+#: needs or rewrites, which the command must never see changed:
+#: ``XDG_RUNTIME_DIR``/``DBUS_SESSION_BUS_ADDRESS`` locate the user bus (the
+#: allowlist env policy drops them, and ``systemd-run`` then fails "Failed to
+#: connect to bus"); ``INVOCATION_ID`` is overwritten by ``systemd-run`` with
+#: the scope's own id; ``LC_CTYPE`` is set to ``C.UTF-8`` by the interpreter's
+#: PEP 538 locale coercion when the locale is C/POSIX (both measured on
+#: systemd 252 / CPython 3.14, each rewritten IN PLACE, so restoring the value
+#: restores the byte order too). See :func:`restore_env_prefix`.
+BUS_ENV = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+_REWRITTEN_ENV = ("INVOCATION_ID", "LC_CTYPE")
+
+_UNIT_STAMP_LOCK = threading.Lock()
+_LAST_UNIT_MS = [0]
+
+
+def bash_scope_enabled() -> bool:
+    """``bash.heavy_jobs.scope``, read LIVE (a fresh ConfigManager per call).
+
+    A broken ``config.yml`` or a non-boolean value means the default (on), the
+    same rule ``heavy_lease.configured_settings`` applies to its own switch.
+    """
+    enabled: Any = BASH_SCOPE_ENABLED_DEFAULT
+    try:
+        from local_operator.config import ConfigManager
+        from local_operator.paths import config_dir
+
+        enabled = ConfigManager(config_dir()).get_nested_value(BASH_SCOPE_ENABLED_PATH, enabled)
+    except Exception:  # noqa: BLE001 - config trouble must never block a command
+        pass
+    return enabled if isinstance(enabled, bool) else BASH_SCOPE_ENABLED_DEFAULT
+
+
+def bash_unit_name(slot: int | None, pid: int | None = None) -> str:
+    """:func:`unit_name` with a per-process strictly increasing millisecond stamp.
+
+    Two heavy bash calls from one runtime in the same millisecond (a fan-out
+    of subagents shares the pid) would otherwise ask systemd for the same unit
+    name, and the second ``systemd-run`` fails. The stamp is passed as
+    ``(ms + 0.5) / 1000`` so ``unit_name``'s ``int(now * 1000)`` floors back to
+    exactly ``ms`` despite binary float rounding.
+    """
+    with _UNIT_STAMP_LOCK:
+        ms = max(int(time.time() * 1000), _LAST_UNIT_MS[0] + 1)
+        _LAST_UNIT_MS[0] = ms
+    return unit_name(slot, os.getpid() if pid is None else pid, (ms + 0.5) / 1000)
+
+
+def launcher_environment(
+    command_env: Mapping[str, str], source: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The environment ``systemd-run`` starts with: the command's own plus the bus vars.
+
+    Only bus variables the command's env LACKS are added, from ``source`` (the
+    runtime's own environment); one the command already has keeps its value.
+    """
+    source = os.environ if source is None else source
+    env = dict(command_env)
+    for name in BUS_ENV:
+        if name not in env and name in source:
+            env[name] = source[name]
+    return env
+
+
+def restore_env_prefix(command_env: Mapping[str, str], env_path: str) -> list[str]:
+    """``env -u NAME … NAME=VALUE …``: undo what the launcher did to the environment.
+
+    Runs between the trampoline and the command, so the command's environment
+    is byte-identical to an unscoped spawn of ``command_env``: a variable the
+    launcher added is unset, one it rewrote is set back to the command's own
+    value. Only the fixed :data:`BUS_ENV` / :data:`_REWRITTEN_ENV` names can
+    appear, and only rewritten ones carry a value (a run id and a locale name,
+    never a credential: no secret ever reaches an argv here).
+    """
+    prefix = [env_path]
+    for name in (*BUS_ENV, *_REWRITTEN_ENV):
+        if name not in command_env:
+            prefix += ["-u", name]
+    for name in _REWRITTEN_ENV:
+        if name in command_env:
+            prefix.append(f"{name}={command_env[name]}")
+    return prefix
+
+
+def read_report(fd: int, timeout: float | None = None) -> tuple[str | None, int | None, bool]:
+    """Public :func:`_read_report`: ``(cgroup or None, exec errno or None, timed_out)``.
+
+    ``timeout`` defaults to :data:`SCOPE_START_TIMEOUT_S`, read at call time.
+    """
+    return _read_report(fd, SCOPE_START_TIMEOUT_S if timeout is None else timeout)
+
+
+def reset_failed(unit: str) -> None:
+    """Unload ``unit`` if it ended failed (a no-op when systemd never created it)."""
+    _run_quiet(["systemctl", "--user", "reset-failed", unit])
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """How a bash call's scope ended, read once its shell has exited."""
+
+    #: systemd's Result (``oom-kill``, ``signal`` …), ``collected`` for a
+    #: successful scope already garbage-collected, :data:`SCOPE_RUNTIME_MAX`,
+    #: :data:`SCOPE_POPULATED`, or ``unknown``.
+    scope_result: str
+    #: ``memory.events`` ``oom_kill`` when it was readable, else None.
+    oom_kills: int | None = None
+    #: Processes were still in the scope when the shell exited.
+    populated: bool = False
+    memory_peak_bytes: int | None = None
+    peak_source: str = PEAK_NONE
+
+    @property
+    def oom_killed(self) -> bool:
+        return self.scope_result == SCOPE_OOM_KILL
+
+
+def _stopping(tracker: _ScopeTracker) -> bool:
+    """Whether systemd has already begun stopping (or failed) the unit: one ``show``."""
+    fields = tracker._show()
+    return fields is not None and fields.get("ActiveState") in ("deactivating", "failed")
+
+
+def verdict(unit: str, cgroup: str | Path) -> Verdict:
+    """The scope's end, without waiting on anything the call does not own.
+
+    ``cgroup`` is what the trampoline reported (``/user.slice/…/unit``) or an
+    absolute path. Still POPULATED (leftovers outlived the shell): read
+    ``memory.events`` ``oom_kill`` once and return; the leftovers stay capped in
+    the scope, so there is no 3 s settle and no ``reset-failed`` here. EMPTY or
+    already removed: systemd's verdict through :meth:`_ScopeTracker.result`,
+    which settles a still-deactivating unit and ``reset-failed``\\ s a failed
+    one at once (so an ``oom-kill`` unit never piles up). A kernel OOM kill
+    seen in ``memory.events`` names the result even where systemd's record is
+    only ``collected`` (an older systemd does not fail a scope for it).
+    """
+    path = Path(cgroup)
+    if not str(cgroup).startswith(str(_CGROUP_ROOT)):
+        path = _CGROUP_ROOT / str(cgroup).lstrip("/")
+    tracker = _ScopeTracker(unit, path)
+    try:
+        if tracker.present():
+            populated = _counter(tracker._read("cgroup.events"), "populated")
+            if populated and _stopping(tracker):
+                # systemd is already tearing the scope down (its OOMPolicy
+                # stop after a kernel kill, measured on 252: the shell exits on
+                # the SIGTERM a moment before the rest), so it is about to be
+                # empty: settle it below and unload the failed unit, rather
+                # than leave it to the stray-scope check. Its kill count is
+                # read now: the cgroup may be gone by the time it settles.
+                populated = 0
+                tracker.oom_kills = _counter(tracker._read("memory.events"), "oom_kill")
+                tracker.sample()
+            if populated:
+                oom_kills = _counter(tracker._read("memory.events"), "oom_kill")
+                peak = _counter(tracker._read("memory.peak"), None)
+                return Verdict(
+                    SCOPE_OOM_KILL if oom_kills else SCOPE_POPULATED,
+                    oom_kills=oom_kills,
+                    populated=True,
+                    # A live cgroup's memory.peak can still grow: a lower bound.
+                    memory_peak_bytes=peak,
+                    peak_source=PEAK_SAMPLED if peak is not None else PEAK_NONE,
+                )
+            tracker.sample()  # empty but present: the final peak and oom_kill
+        raw = tracker.result()
+    finally:
+        tracker._close()
+    result = SCOPE_RUNTIME_MAX if raw == "timeout" else raw
+    if tracker.oom_kills and result in ("collected", "unknown", "success"):
+        result = SCOPE_OOM_KILL
+    peak, source = tracker.memory_peak()
+    return Verdict(result, oom_kills=tracker.oom_kills, memory_peak_bytes=peak, peak_source=source)
 
 
 def run(
