@@ -37210,6 +37210,13 @@ def _resumed_line(
     it really did run.
     """
     line = f"- {label} ({from_id}): resumed as job {new_job_id}"
+    # A TEAMLESS resume (its team is not attached on this session) is said on
+    # the receipt itself: the parent must not read the child's next result as
+    # work done under that team's brief.
+    teamless_of = getattr(comms, "teamless_from", None)
+    teamless = teamless_of(new_job_id) if callable(teamless_of) and new_job_id else ""
+    if teamless:
+        line += f" teamless (without team {teamless}'s brief; its team is not attached here)"
     model, owns = _row_model(comms, new_job_id) if new_job_id else ("", None)
     if not model:
         return line
@@ -38873,6 +38880,8 @@ def _hub_list(
                 # rendered line) so the mobile/desktop projection can show
                 # WHO stopped a child without re-deriving it from prose.
                 "ended_by": row.ended_by,
+                # The team a teamless resume runs without (``""`` otherwise).
+                "teamless_from": getattr(row, "teamless_from", ""),
                 # The served/pinned pair behind the rendered model clause.
                 **_model_detail(comms, row.job_id),
             }
@@ -38918,6 +38927,13 @@ def _hub_roster_lines(rows: list[Any], comms: Any = None) -> list[str]:
         if row.resumable and row.session_id:
             extras += f", transcript {row.session_id}"
         lines.append(f"- {row.label} ({row.job_id}): {row.status}{age}{idle} — {extras}")
+        # Reduced row-shaped hosts predate the field (see the getattr reads below).
+        teamless = getattr(row, "teamless_from", "")
+        if teamless:
+            lines.append(
+                f"    resumed teamless: runs without team {teamless}'s brief "
+                "(its team is not attached here)"
+            )
         # The model clause: always for a live row (what answers it NOW), and
         # for a settled row only when it ended on something other than its
         # pin — a long roster of completed children must not pay a line each

@@ -528,6 +528,11 @@ class ChildInfo:
     #: so an old record reads honestly rather than inventing an attribution.
     ended_by: str = ""
     cancel_reason: str = ""
+    #: The team this child's LATEST run went without: set when it was resumed
+    #: TEAMLESS under a detached parent (``resolve_launch_target``), ``""``
+    #: otherwise. The listing says so, so the parent does not read the child's
+    #: work as done under its team's rules.
+    teamless_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -709,6 +714,10 @@ class _ChildRecord:
     team_name: str = ""
     team_lineage: tuple[str, ...] = ()
     depth: int = 0
+    #: The team this attempt runs WITHOUT, when it was resumed teamless under a
+    #: detached parent (see ``ChildInfo.teamless_from``). The birth facts above
+    #: are kept as they were, so a resume after re-attach re-enters that team.
+    teamless_from: str = ""
     #: The child's transcript directory. Set at attach; the whole basis of
     #: resume, and the reason a record outlives the job row.
     session_dir: Path | None = None
@@ -1345,6 +1354,7 @@ class RosterPass:
             ),
             ended_by=record.ended_by,
             cancel_reason=record.cancel_reason,
+            teamless_from=record.teamless_from,
         )
 
     def roster(self) -> list[ChildInfo]:
@@ -1599,6 +1609,7 @@ class SubagentComms:
         team_name: str = "",
         team_lineage: tuple[str, ...] = (),
         depth: int = 0,
+        teamless_from: str = "",
     ) -> None:
         """Note a child that has been registered but may not have started.
 
@@ -1638,9 +1649,14 @@ class SubagentComms:
             existing.effort = effort
             existing.model_selector = model_selector
             existing.model_selection_source = model_selection_source
-            existing.team_name = team_name
-            existing.team_lineage = tuple(team_lineage)
-            existing.depth = depth
+            existing.teamless_from = teamless_from
+            if not teamless_from:
+                existing.team_name = team_name
+                existing.team_lineage = tuple(team_lineage)
+                existing.depth = depth
+            # A TEAMLESS resume leaves the birth facts the continuation fold in
+            # ``attach`` already carried over: they are what a resume after the
+            # operator re-attaches re-enters (see ``_ChildRecord.teamless_from``).
             existing.job_ref = self.job(job_id)
             self._notify_change()
             return
@@ -1658,6 +1674,7 @@ class SubagentComms:
             team_name=team_name,
             team_lineage=tuple(team_lineage),
             depth=depth,
+            teamless_from=teamless_from,
         )
         self._records[job_id].job_ref = self.job(job_id)
         self._evict_overflow()
@@ -2438,6 +2455,8 @@ class SubagentComms:
                     "team_name": record.team_name,
                     "team_lineage": list(record.team_lineage),
                     "depth": record.depth,
+                    # Only when set, so every other row's shape is unchanged.
+                    **({"teamless_from": record.teamless_from} if record.teamless_from else {}),
                     # Read off the retained row when there is one, because the
                     # runner keeps that label current (a provider fallback
                     # rewrites it); the restored copy covers a row that did
@@ -2561,6 +2580,7 @@ class SubagentComms:
                 restricted=bool(row.get("restricted")),
                 # Missing on a pre-BEN-7 sidecar: "unknown", see the field.
                 team_name=str(row.get("team_name") or ""),
+                teamless_from=str(row.get("teamless_from") or ""),
                 team_lineage=tuple(str(item) for item in row.get("team_lineage") or () if item),
                 depth=(
                     row["depth"]
@@ -2748,6 +2768,11 @@ class SubagentComms:
     def label_of(self, job_id: str) -> str:
         record = self._record(job_id)
         return record.label if record is not None else job_id
+
+    def teamless_from(self, job_id: str) -> str:
+        """The team ``job_id``'s run goes without (a teamless resume), or ``""``."""
+        record = self._record(job_id)
+        return record.teamless_from if record is not None else ""
 
     def last_model_label(self, job_id: str) -> str:
         """The model a child last ran on, or ``""`` when nothing recorded it.

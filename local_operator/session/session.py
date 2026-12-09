@@ -5422,6 +5422,11 @@ class Session:
         self._team_lineage: tuple[str, ...] | None = None
         #: Hops below the top session: 0 here, stamped on every child.
         self._delegation_depth: int = 0
+        #: The team NOT attached above this CHILD, stamped by
+        #: ``harness.subagent._build_child_session`` when it was built under a
+        #: detached session; ``""`` otherwise. Keeps its own team launches
+        #: paused and its resumes teamless (``subagent.detached_team_name``).
+        self._detached_team: str = ""
         #: User-facing copy explaining why a stored attachment did NOT come
         #: back ("" when it did, or when there was none). Set by
         #: :meth:`_restore_attachment` for a team or profile that failed to
