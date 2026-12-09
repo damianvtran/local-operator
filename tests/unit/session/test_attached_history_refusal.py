@@ -26,6 +26,14 @@ an oversized or reset session on the same build reported itself as a version
 problem — the one symptom that cannot be acted on. These cells drive the real
 ``_load_frontend_history`` on a remote placement (and prove the local
 placement's honest full replay still runs unchanged).
+
+CHANGED 2026-12-07 (remote peek clip): the SIZE verdict is now raised as
+``DisplayHistoryTooLargeError`` (a ``ConnectionError`` subclass, same text), so
+``lop network sessions --peek`` can serve a live tail from the owner's bounded
+journal read instead of refusing the whole window for one large row. The
+viewer itself still refuses exactly as before — it cannot paint a page it was
+not sent — and the other two verdicts keep the plain type, so nothing routes
+a reset or an old peer to the journal fallback.
 """
 
 from __future__ import annotations
@@ -37,7 +45,7 @@ from typing import Literal
 import pytest
 
 from local_operator.harness.types import Message
-from local_operator.session.attached import AttachedSession
+from local_operator.session.attached import AttachedSession, DisplayHistoryTooLargeError
 from local_operator.session.frontend_state import (
     FrontendModelSpec,
     FrontendSessionState,
@@ -171,6 +179,9 @@ async def test_a_size_verdict_names_the_size_and_never_the_build(
     with pytest.raises(ConnectionError) as raised:
         await viewer._load_frontend_history(_frontend(_page()))  # noqa: SLF001
 
+    # The verdict is TYPED (2026-12-07): the pilot peek routes on the type,
+    # never on this localized sentence, to its bounded journal read.
+    assert type(raised.value) is DisplayHistoryTooLargeError
     message = str(raised.value)
     assert "too old" not in message, message
     assert "update" not in message, message
@@ -206,6 +217,7 @@ async def test_a_missing_window_still_names_the_build(tmp_path: Path) -> None:
     with pytest.raises(ConnectionError) as raised:
         await viewer._load_frontend_history(_frontend(None))  # noqa: SLF001
 
+    assert not isinstance(raised.value, DisplayHistoryTooLargeError)
     message = str(raised.value)
     assert "too old" in message and "update it" in message, message
     assert "too large" not in message, message
@@ -232,6 +244,7 @@ async def test_a_reset_page_names_the_resync_and_no_other_verdict(
     with pytest.raises(ConnectionError) as raised:
         await viewer._load_frontend_history(_frontend(_page(status="reset")))  # noqa: SLF001
 
+    assert not isinstance(raised.value, DisplayHistoryTooLargeError)
     message = str(raised.value)
     assert message == (
         "this conversation's history changed on the device that holds it; "

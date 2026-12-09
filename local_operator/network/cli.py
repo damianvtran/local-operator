@@ -8901,6 +8901,16 @@ async def _pilot_act(
             # engage returns its real error at once" has to hold for all of them.
             raise MeshRefusal(exc.code, exc.sentence) from exc
         except (TimeoutError, ConnectionError) as exc:
+            if verb == "peek" and not fallback and _display_page_too_large(exc):
+                # A SIZE VERDICT IS NOT A DEAD DIAL. The owner answered on this
+                # build; its display page (whose budget covers a whole message
+                # group, so one long or large newest turn sinks it) was refused
+                # for size. A plain
+                # live tail is then served by the owner's journal read, which
+                # clips each row — see ``_pilot_peek_journal_fallback``. Not
+                # taken when the journal read already said it is unavailable
+                # (``fallback``): the size verdict is then the only answer.
+                raise _PeekDisplayTooLarge(exc) from exc
             # ONE HANDLER, THREE RUNGS, ASKED IN THIS ORDER. A runtime that was
             # REACHED and is merely busy comes first: two of its three shapes are
             # ``ConnectionError``s and one is also a ``TimeoutError``, so either
@@ -8945,6 +8955,29 @@ async def _pilot_act(
             # driving acts, because the rows come from the same synced display
             # window an attached terminal paints.
             payload, lines = await _pilot_peek(viewer, session_id, device, steps)
+            if not fallback and payload["steps"] < steps and _viewer_holds_older(viewer):
+                # A SHORT WINDOW WITH OLDER HISTORY BEHIND IT (review round 1,
+                # F1): the display page stops at the first older message group
+                # that does not fit its budget (``history_window`` breaks rather
+                # than escalating once a newer group is selected), so a 700 KB
+                # turn behind its reply left ``--steps 2`` with one row and no
+                # word of the other. The display window's owner semantics are
+                # the desktop stream's and stay as they are; the pilot asks the
+                # owner's journal for the window instead — the same view-checked
+                # ``net_session_peek`` the size verdict falls back to, with a
+                # distinct reason so a script can tell the two apart.
+                served = await _pilot_peek_journal_fallback(
+                    None,
+                    session_id=session_id,
+                    peer=peer,
+                    owner=device_id or peer,
+                    device=device,
+                    steps=steps,
+                    config_dir=config_dir,
+                    reason="display_window_short",
+                )
+                if served is not None:
+                    payload, lines = served
             if fallback:
                 # DEGRADED, AND SAID SO: the caller asked for a journal window
                 # the owner cannot serve, so this is the live-display tail with
@@ -8963,6 +8996,19 @@ async def _pilot_act(
             payload, lines = await _pilot_steer(viewer, session_id, device, text)
         else:
             payload, lines = await _pilot_slash(viewer, session_id, device, text)
+    except _PeekDisplayTooLarge as signal:
+        served = await _pilot_peek_journal_fallback(
+            signal.verdict,
+            session_id=session_id,
+            peer=peer,
+            owner=device_id or peer,
+            device=device,
+            steps=steps,
+            config_dir=config_dir,
+        )
+        if served is None:  # pragma: no cover — a verdict refuses rather than return None
+            raise signal.verdict from None
+        payload, lines = served
     finally:
         # The viewer goes away and the PEER keeps its runtime: closing a viewer
         # never stops the owner (the product's own rule, and the reason a moved
@@ -9577,6 +9623,107 @@ async def _pilot_slash(
     return payload, [f"{session_id} on {peer}: /{command} — {said or 'no receipt'}"]
 
 
+class _PeekDisplayTooLarge(Exception):
+    """Internal signal: a peek's display bind got the owner's SIZE verdict.
+
+    Raised from inside the bind's error handler so the one ``try``/``finally``
+    that disposes the viewer also routes the fallback; never escapes
+    ``_pilot_act``.
+    """
+
+    def __init__(self, verdict: BaseException) -> None:
+        super().__init__(str(verdict))
+        self.verdict = verdict
+
+
+def _display_page_too_large(exc: BaseException) -> bool:
+    """Whether a bind failure is (or wraps) the owner's display SIZE verdict.
+
+    The bind's retry loop may re-raise the last attempt's error chained under a
+    plain ``ConnectionError`` (``AttachedSession._bind_under_lock``), so the
+    cause chain is walked, bounded, rather than only the outer type checked.
+
+    ONLY ``__cause__`` (review round 1, F2): the retry loop chains with an
+    explicit ``from``. ``__context__`` is set for ANY error raised while a
+    size verdict was being handled — a refusal that merely happened during
+    that handling is not the verdict, and must stay the refusal it is.
+    """
+    from local_operator.session.attached import DisplayHistoryTooLargeError
+
+    seen: BaseException | None = exc
+    for _ in range(8):
+        if seen is None:
+            return False
+        if isinstance(seen, DisplayHistoryTooLargeError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+async def _pilot_peek_journal_fallback(
+    verdict: BaseException | None,
+    *,
+    session_id: str,
+    peer: str,
+    owner: str,
+    device: str,
+    steps: int,
+    config_dir: Path,
+    reason: str = "display_too_large",
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Serve a LIVE plain tail from the owner's journal after a display SIZE verdict.
+
+    Also serves the window the display page fell SHORT of (``reason``
+    ``display_window_short``, ``verdict`` ``None``): the page held fewer rows
+    than asked because an older group did not fit it. An owner too old for the
+    journal read then returns ``None`` and the caller keeps the display rows,
+    whose ``has_older`` already says more history exists — fewer rows, said so,
+    rather than a refusal of rows that were read.
+
+    WHY (repro 2026-12-07, Mac -> lop-remote-node-2): ``--peek <id> --steps 2``
+    of a live session whose newest history exceeded one display page failed
+    as "the dial ... produced no session" — the page budget covers a whole
+    message group, so one long or large newest turn refused every row — while
+    ``--digest`` against the same session worked. The display read stays
+    first because it names each reply's serving model, which the journal read
+    does not; only its size verdict lands here.
+
+    WHAT IT READS: the SAME ``net_session_peek`` every journal window uses,
+    with ``steps`` (no new op, the same ``view`` capability, the same owner
+    readers). Each step body is clipped head-and-tail by ``comms._clip`` with
+    a visible ``[… N chars elided …]`` marker, and the owner fits the reply
+    under ``network.peek.SESSION_PEEK_REPLY_BUDGET_BYTES`` — fewer steps, said
+    so, rather than a refusal. The note says the source changed.
+
+    AN OWNER (or relay) TOO OLD FOR THE JOURNAL READ keeps today's refusal: the
+    size verdict is then the only true answer, in its own words.
+    """
+    import asyncio
+
+    from local_operator.i18n.keys import session_remote_peek as _srp
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.network.types import MeshRefusal
+
+    answer, _unsupported = await asyncio.to_thread(
+        _peek_journal_call, owner, session_id, {"steps": steps}
+    )
+    if answer is None:
+        if verdict is None:
+            return None
+        code, sentence = await asyncio.to_thread(
+            _pilot_dial_refusal, session_id, peer, verdict, config_dir, verb="peek", device=device
+        )
+        raise MeshRefusal(code, sentence) from verdict
+    payload, lines = _peek_journal_receipt(answer, session_id, device)
+    note = render_resolved(_srp.journal_fallback())
+    payload["note"] = note
+    # A machine-readable reason beside the prose, distinct from ``fallback``
+    # (which means the OPPOSITE degradation: journal asked, display served).
+    payload["display_fallback"] = reason
+    lines.insert(0, f"note: {note}")
+    return payload, lines
+
+
 async def _pilot_peek(
     viewer: Any,
     session_id: str,
@@ -9619,6 +9766,7 @@ async def _pilot_peek(
         ) from exc
     readable = [row for row in rows if str(getattr(row, "text", "") or "").strip()]
     shown = readable[-steps:]
+    older = _viewer_holds_older(viewer)
     served = [_peek_served_model(row) for row in shown]
     payload: dict[str, Any] = {
         "ok": True,
@@ -9637,10 +9785,10 @@ async def _pilot_peek(
             for row, model in zip(shown, served)
         ],
         # WHETHER THIS IS THE WHOLE CONVERSATION, SAID HONESTLY: true when the
-        # window holds more than the slice shows. It says nothing about rows
-        # older than the window itself — those were never loaded here, and a
-        # claim about them would be a claim this side cannot support.
-        "has_older": len(readable) > len(shown),
+        # window holds more than the slice shows, OR when the owner's window
+        # names older history it did not load (review round 1, F1: a short
+        # window reported ``false`` while a 700 KB turn sat just behind it).
+        "has_older": len(readable) > len(shown) or older,
     }
     if not shown:
         return payload, [
@@ -9649,7 +9797,11 @@ async def _pilot_peek(
         ]
     lines = [
         f"{session_id} on {peer} — the newest {len(shown)} step(s)"
-        + (" (older steps are loaded here too)" if payload["has_older"] else "")
+        + (
+            " (older steps are loaded here too)"
+            if len(readable) > len(shown)
+            else " (older steps exist on that device)" if older else ""
+        )
         + ":"
     ]
     for index, (row, model) in enumerate(zip(shown, served), start=1):
@@ -9659,6 +9811,19 @@ async def _pilot_peek(
             f"{_clip(str(getattr(row, 'text', '') or ''))}"
         )
     return payload, lines
+
+
+def _viewer_holds_older(viewer: Any) -> bool:
+    """Whether the owner's display window names history older than it loaded.
+
+    ``history_before_token`` is the viewer's own paging cursor: ``None`` once
+    every older row (context and pre-compaction) is loaded or none exists. A
+    viewer without the attribute (an older test double) holds nothing older.
+    """
+    try:
+        return bool(getattr(viewer, "history_before_token", None))
+    except Exception:  # noqa: BLE001 — a property that cannot answer claims nothing
+        return False
 
 
 #: Longest serving label ``--peek`` will print. Real ``provider/model-id`` pairs

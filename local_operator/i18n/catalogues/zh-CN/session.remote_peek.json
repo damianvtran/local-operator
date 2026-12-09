@@ -1,3 +1,5 @@
 {
-  "session.remote_peek.display_too_large": "试试用 `head=20` 查看开头几步，或用 `digest` 查看简短摘要。\n最新的历史记录超出了显示页或运行时套接字的限制。\n显示页上限：{bytes} 字节或 {messages} 条消息。\n如需查看原始历史记录，请在承载该对话的设备上打开它。"
+  "session.remote_peek.display_too_large": "试试用 `head=20` 查看开头几步，或用 `digest` 查看简短摘要。\n最新的历史记录超出了显示页或运行时套接字的限制。\n显示页上限：{bytes} 字节或 {messages} 条消息。\n如需查看原始历史记录，请在承载该对话的设备上打开它。",
+  "session.remote_peek.journal_fallback": "实时显示页过大，无法发送，因此这些步骤改为从承载该对话的设备的日志中读取。过长的步骤已被截断；如需查看完整步骤，请在该设备上打开对话。",
+  "session.remote_peek.window_trimmed": "已显示 {shown} 个步骤（共请求 {requested} 个）。其余步骤超出了回复大小上限（{limit} 字节）。"
 }
