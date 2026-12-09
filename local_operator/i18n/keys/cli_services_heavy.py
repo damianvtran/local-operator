@@ -52,6 +52,10 @@ def no_events(*, path: str) -> Msg:
     return Msg("cli.services_heavy.no_events", {"path": path})
 
 
+def not_runtime_max(*, value: str, low: str, high: str) -> Msg:
+    return Msg("cli.services_heavy.not_runtime_max", {"value": value, "low": low, "high": high})
+
+
 def not_start_by(*, value: str) -> Msg:
     return Msg("cli.services_heavy.not_start_by", {"value": value})
 
@@ -64,6 +68,17 @@ def run() -> Msg:
     return Msg("cli.services_heavy.run", {})
 
 
+def runtime_exceeded(*, limit: str, code: str) -> Msg:
+    return Msg("cli.services_heavy.runtime_exceeded", {"limit": limit, "code": code})
+
+
+def runtime_max(*, low: str, high: str, default: str, code: str) -> Msg:
+    return Msg(
+        "cli.services_heavy.runtime_max",
+        {"low": low, "high": high, "default": default, "code": code},
+    )
+
+
 def scope_required(*, env_name: str, reason: str) -> Msg:
     return Msg("cli.services_heavy.scope_required", {"env_name": env_name, "reason": reason})
 
@@ -74,6 +89,10 @@ def start_by() -> Msg:
 
 def status() -> Msg:
     return Msg("cli.services_heavy.status", {})
+
+
+def teardown_unproven(*, wait: str, code: str) -> Msg:
+    return Msg("cli.services_heavy.teardown_unproven", {"wait": wait, "code": code})
 
 
 def timeout(*, wait_seconds: str, env_name: str) -> Msg:

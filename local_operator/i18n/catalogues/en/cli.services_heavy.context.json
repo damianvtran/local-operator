@@ -93,5 +93,25 @@
     "role": "lop CLI refusal",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "Printed when a contained run was required but impossible; the command was NOT started and nothing was queued. '--require-scope', 'require', 'systemd' and {env_name} stay literal; {reason} is a technical identifier, untranslated."
+  },
+  "cli.services_heavy.runtime_max": {
+    "role": "lop CLI option help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for `run --runtime-max SECONDS`. 'systemd', 'run_bounded.py' and '--timeout' stay literal. {low}, {high}, {default} are whole numbers of seconds and {code} is an exit status number, all formatted by code. An explicit value wins over the default and over run_bounded's --timeout, in either direction."
+  },
+  "cli.services_heavy.not_runtime_max": {
+    "role": "lop CLI usage error",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "argparse error for a bad --runtime-max value; the command is not run (exit 2). {value} is the operator's input as typed (quoted by code); {low} and {high} are numbers."
+  },
+  "cli.services_heavy.runtime_exceeded": {
+    "role": "lop CLI warning",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed to stderr when systemd (or lop's own backstop) stopped the run at its runtime limit. 'stopped:' is the literal state word; keep it first. {limit} is a number and the trailing 's' is the seconds unit. '--runtime-max SECONDS', '--timeout' and 'run_bounded.py' stay literal. {code} is the exit status number."
+  },
+  "cli.services_heavy.teardown_unproven": {
+    "role": "lop CLI warning",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed to stderr when lop killed the run but could not confirm it ended before freeing the slot. 'teardown unproven:' is the literal state name also written to the audit log; keep it first. 'SIGKILL' stays literal. {wait} is a number of seconds and the trailing 's' is the unit. {code} is the exit status number."
   }
 }

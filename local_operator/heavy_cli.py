@@ -43,7 +43,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Sequence, TextIO
+from typing import Any, Callable, Sequence, TextIO, cast
 
 from local_operator import bounded_contract, heavy_audit, heavy_lease, heavy_scope
 
@@ -195,6 +195,7 @@ def run_command(
     start_by: float | None = None,
     clock: Callable[[], float] = time.time,
     require_scope: bool = False,
+    runtime_max: int | None = None,
 ) -> int:
     """Run ``argv`` holding a heavy-job slot; release it once the run is provably over.
 
@@ -204,7 +205,10 @@ def run_command(
     one, until the child's process group is empty, disclosed as uncontained.
     ``require_scope`` (``--require-scope``, or ``LOCAL_OPERATOR_HEAVY_SCOPE=
     require``) refuses with :data:`heavy_scope.EXIT_NO_SCOPE` (69) before
-    queueing when no scope is possible.
+    queueing when no scope is possible. ``runtime_max`` (``--runtime-max``,
+    whole seconds, already range-checked by the parser) is the scope's
+    RuntimeMaxSec and wins over any other source; a run stopped at it exits
+    :data:`heavy_scope.EXIT_RUNTIME_EXCEEDED` (80).
 
     ``start_by`` (epoch seconds, ``--start-by``) is the latest the child may be
     spawned. It is checked AFTER the queue wait and immediately before
@@ -237,7 +241,11 @@ def run_command(
     the residual a self-backgrounded child already has (``heavy_lease``'s
     module docstring), not a second queue.
     """
-    out = out if out is not None else sys.stderr
+    # The one narrowing of `out` for this function. typeshed types
+    # `sys.stderr` as `TextIO | MaybeNone` (an Any), and an assignment of a
+    # partly-Any value narrows back to the declared `TextIO | None`; the cast
+    # keeps `out` a plain TextIO for heavy_scope's IO[str] parameters.
+    out = out if out is not None else cast(TextIO, sys.stderr)
     if not argv:
         # Refused before queueing: a slot taken for nothing would make every
         # other heavy job on the machine wait for it.
@@ -247,27 +255,19 @@ def run_command(
         print(tr("cli.services_heavy")(copy.no_command()), file=out)
         return 2
     received: list[int] = []
-    child: list[subprocess.Popen[bytes]] = []
-
-    #: Signals that arrived while no child existed yet, so nothing was forwarded.
-    unforwarded: list[int] = []
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        # Record only. heavy_scope's hold loop is the ONE path that forwards
+        # each recorded signal to the run (the whole scope or the process
+        # group), within one poll; signalling the leader's group here as well
+        # delivered one Ctrl-C to the leader twice. Before a child exists the
+        # record alone cancels: acquire() aborts on it, and heavy_scope.run
+        # never starts a payload once it is set.
         received.append(signum)
-        if not child:
-            unforwarded.append(signum)
-            return
-        try:
-            os.killpg(child[0].pid, signum)
-        except OSError:
-            pass  # already gone; the wait below returns on its own
 
     # Refused before queueing, like a missing command: a slot taken for a run
     # that will not start would make every other heavy job wait for nothing.
-    # The narrowed stream, typed for the calls below (pyright does not narrow
-    # `out` itself: it is reassigned and captured by the closures here).
-    sink: TextIO = out if out is not None else sys.stderr
-    refused = heavy_scope.refuse_if_required(require_scope, sink)
+    refused = heavy_scope.refuse_if_required(require_scope, out)
     if refused is not None:
         return refused
     previous = {sig: signal.signal(sig, _on_signal) for sig in _FORWARDED}
@@ -380,21 +380,10 @@ def run_command(
         heavy_lease.export_marker(child_env, lease if fd is not None else None)
 
         def _on_spawn(proc: subprocess.Popen[bytes]) -> None:
-            # Replaces, not appends: a scope that failed to start is followed
-            # by an uncontained spawn, and signals must reach the live one.
-            child[:] = [proc]
-            # A signal handled after Popen returned but before this ran saw no
-            # child and was only recorded; forward it now so the child is
-            # never left running with the slot held. Python runs handlers
-            # between bytecodes on this thread, so each signal lands in exactly
-            # one of the two paths. (Blocking signals with pthread_sigmask
-            # instead would not work: the child inherits the mask and would
-            # ignore what we forward.)
-            for signum in unforwarded:
-                try:
-                    os.killpg(proc.pid, signum)
-                except OSError:
-                    pass
+            # Signals are not forwarded here: a signal that arrived before or
+            # during the spawn stays in `received`, and heavy_scope's hold
+            # loop forwards it on its first poll (or, when the scope never
+            # started, nothing is spawned at all).
             if lease is not None:
                 lease.note_pgid(proc.pid)
 
@@ -411,7 +400,8 @@ def run_command(
             pass_fds=inherited,
             received=received,
             on_spawn=_on_spawn,
-            out=sink,
+            out=out,
+            limits=heavy_scope.resolve_limits(argv, child_env, runtime_max=runtime_max),
             require=require_scope or heavy_scope.mode() == "require",
         )
         evidence.update(outcome.audit)

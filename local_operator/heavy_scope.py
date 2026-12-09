@@ -31,8 +31,10 @@ Without a scope (macOS, CI runners and containers with no user bus,
 the payload runs as before in its own process group and the hold waits for
 the GROUP to empty, not just the leader. That is all that is provable there:
 a ``setsid`` escape leaves the group, so an empty group is recorded as
-``group_empty`` and never as ``teardown_proven``, and the run is disclosed as
-``contained=uncontained`` with its reason on stderr and in the audit row.
+``group_empty`` and never as ``teardown_proven``, and the audit row records
+``contained=uncontained`` with its reason. stderr says so only where a scope
+was expected (Linux without a usable user session, a failed start, and every
+``off`` run); on macOS, where uncontained is normal, nothing new is printed.
 ``--require-scope`` / ``LOCAL_OPERATOR_HEAVY_SCOPE=require`` refuse with
 :data:`EXIT_NO_SCOPE` instead of degrading.
 
@@ -74,8 +76,11 @@ from typing import IO, Any, Callable, Mapping, Sequence
 from local_operator import heavy_lease
 
 #: ``LOCAL_OPERATOR_HEAVY_SCOPE``: ``require`` refuses to run uncontained
-#: (exit :data:`EXIT_NO_SCOPE`); ``off`` skips the scope on purpose (an escape
-#: hatch, disclosed like any other uncontained run). Anything else is the
+#: (exit :data:`EXIT_NO_SCOPE`); ``off`` skips the scope on purpose, for
+#: diagnosing the scope itself. ``off`` is disclosed on stderr on EVERY run and
+#: recorded as ``uncontained_reason=off-by-env``; it removes the memory
+#: ceiling, so it is never a way around a memory refusal. ``require`` and
+#: ``--require-scope`` still refuse (69) under ``off``. Anything else is the
 #: default: contain when possible, otherwise disclose and degrade.
 SCOPE_ENV = "LOCAL_OPERATOR_HEAVY_SCOPE"
 
@@ -84,15 +89,41 @@ SCOPE_ENV = "LOCAL_OPERATOR_HEAVY_SCOPE"
 #: a full queue and the 79 of a late start.
 EXIT_NO_SCOPE = 69
 
+#: The run hit its RuntimeMaxSec and systemd stopped it (unit Result=timeout).
+#: Returned instead of the leader's own status, which after systemd's SIGTERM
+#: is 143, or 0 when the leader had already exited and only its leftovers
+#: were stopped: neither says "your run was cut off". 80-82 sit above the
+#: late-start 79 and below run_bounded's 124 (timeout(1)) and the 128+N signal
+#: range (137 SIGKILL, 143 SIGTERM), so no shell or runner convention collides.
+#: Audit ``result=runtime-exceeded``; stderr names the limit and how to raise it.
+EXIT_RUNTIME_EXCEEDED = 80
+
+#: systemd had NOT ended the run by RuntimeMaxSec + :data:`HOLD_GRACE_S` (or,
+#: without a scope, a lingering group outlived its bound), so the holder's own
+#: backstop SIGKILLed it and the run then ended. Audit ``result=backstop-killed``.
+EXIT_BACKSTOP_KILLED = 81
+
+#: The holder SIGKILLed the run and it was STILL present :data:`KILL_WAIT_S`
+#: later; the slot is released anyway (never held forever on an unkillable
+#: process) and the run's end is unproven. Audit ``result=teardown-unproven``.
+EXIT_TEARDOWN_UNPROVEN = 82
+
 #: MemoryMax when the caller stated no ceiling at all. 6000 MiB is the ceiling
 #: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
 #: hit oom-kill at 6000M, which is the point of a ceiling).
 DEFAULT_MEMORY_MAX_MB = 6000
 
-#: RuntimeMaxSec when the caller states no longer ``run_bounded --timeout``.
-#: Measured lease hold times (n=1246): p99 861 s, max 2938 s, so an hour sits
-#: above every observed run (a 35-minute default would have killed one).
-DEFAULT_RUNTIME_MAX_S = 3600
+#: RuntimeMaxSec when the caller states neither ``--runtime-max`` nor a
+#: run_bounded ``--timeout``. Measured lease hold times (n=1246): p99 861 s,
+#: max 2938 s; two hours keeps more than 2x headroom over the observed max
+#: (programme disposition 2) while still ending a wedged run the same day.
+DEFAULT_RUNTIME_MAX_S = 7200
+
+#: Accepted ``--runtime-max`` values, in seconds: at least one second, at most
+#: a week. Checked before the value reaches the systemd-run argv, so a typo or
+#: a hostile value is a usage error (exit 2), never a malformed unit property.
+RUNTIME_MAX_MIN_S = 1
+RUNTIME_MAX_MAX_S = 7 * 24 * 3600
 
 #: Slack above a run_bounded ``--timeout`` + ``--grace``: the runner's own
 #: SIGTERM/SIGKILL and its cleanup census must finish before systemd's bound.
@@ -136,6 +167,14 @@ SAMPLE_EVERY_S = POLL_S
 
 #: How long to wait for systemd to settle a scope whose cgroup is already gone.
 RESULT_SETTLE_S = 3.0
+
+#: ``uncontained_reason`` (and the disclosure) when ``LOCAL_OPERATOR_HEAVY_SCOPE=off``.
+OFF_BY_ENV = "off-by-env"
+
+#: Audit ``result`` values for an end the holder decided (see the EXIT_* codes).
+RESULT_RUNTIME_EXCEEDED = "runtime-exceeded"
+RESULT_BACKSTOP_KILLED = "backstop-killed"
+RESULT_TEARDOWN_UNPROVEN = "teardown-unproven"
 
 #: Every heavy scope's unit-name prefix (slice 4's stray-scope check keys on it).
 UNIT_PREFIX = "lop-heavy-"
@@ -207,7 +246,20 @@ def _nonnegative_float(text: str | None) -> float | None:
     return value if value >= 0 and value == value and value != float("inf") else None
 
 
-def resolve_limits(argv: Sequence[str], environ: Mapping[str, str] | None = None) -> Limits:
+def parse_runtime_max(text: str) -> int:
+    """``--runtime-max`` as whole seconds in the accepted range, else ``ValueError``."""
+    value = int(str(text).strip(), 10)  # ValueError for "1.5", "1e3", "", "inf"
+    if not RUNTIME_MAX_MIN_S <= value <= RUNTIME_MAX_MAX_S:
+        raise ValueError(text)
+    return value
+
+
+def resolve_limits(
+    argv: Sequence[str],
+    environ: Mapping[str, str] | None = None,
+    *,
+    runtime_max: int | None = None,
+) -> Limits:
     """MemoryMax/RuntimeMaxSec for ``argv``, from the ceilings the caller already states.
 
     Callers already bound heavy payloads with ``scripts/run_bounded.py
@@ -220,9 +272,11 @@ def resolve_limits(argv: Sequence[str], environ: Mapping[str, str] | None = None
     in a shell string (``sh -c '…run_bounded…'``, a driver script) is not
     parsed: that caller gets the default.
 
-    RuntimeMaxSec is :data:`DEFAULT_RUNTIME_MAX_S`, raised (never lowered) to
-    fit a run_bounded ``--timeout`` + ``--grace`` + margin, so the scope never
-    kills a run its own runner would still allow.
+    RuntimeMaxSec: an explicit caller bound always wins, in either direction.
+    ``runtime_max`` (``heavy run --runtime-max``) first; else a run_bounded
+    ``--timeout`` + ``--grace`` + margin, so the scope never kills a run its
+    own runner would still allow, and a short runner timeout gets a short
+    scope; else :data:`DEFAULT_RUNTIME_MAX_S`.
     """
     from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
 
@@ -247,10 +301,13 @@ def resolve_limits(argv: Sequence[str], environ: Mapping[str, str] | None = None
         memory, source = DEFAULT_MEMORY_MAX_MB, "default"
     runtime = DEFAULT_RUNTIME_MAX_S
     timeout = _nonnegative_float(_option(runner_args, "--timeout")) if runner_args else None
-    if timeout:
+    if runtime_max is not None:
+        # Re-checked for a programmatic caller; the CLI already refused it (2).
+        runtime = parse_runtime_max(str(runtime_max))
+    elif timeout:
         grace = _nonnegative_float(_option(runner_args or [], "--grace"))
         grace = RUN_BOUNDED_DEFAULT_GRACE_S if grace is None else grace
-        runtime = max(runtime, int(timeout + grace + RUN_BOUNDED_MARGIN_S + 0.999))
+        runtime = int(timeout + grace + RUN_BOUNDED_MARGIN_S + 0.999)
     return Limits(memory_max_mb=memory, runtime_max_s=runtime, memory_source=source)
 
 
@@ -456,6 +513,10 @@ class _ScopeTracker:
         _run_quiet(["systemctl", "--user", "kill", "--signal=SIGKILL", self.unit])
         _run_quiet(["systemctl", "--user", "stop", self.unit])
 
+    def forget(self) -> None:
+        """Unload the unit if it ended failed, so a give-up leaves no failed unit behind."""
+        _run_quiet(["systemctl", "--user", "reset-failed", self.unit])
+
     def result(self) -> str:
         """systemd's verdict, read while the unit may still be loaded.
 
@@ -537,6 +598,9 @@ class _GroupTracker:
     def kill(self) -> None:
         self.signal(signal.SIGKILL)
 
+    def forget(self) -> None:
+        """No unit to unload."""
+
     def result(self) -> str:
         return "group-empty"
 
@@ -609,10 +673,13 @@ def run(
     """Run ``argv`` contained when possible; return once the run is provably over.
 
     ``received`` is the caller's live list of signals delivered to ``heavy
-    run``; the hold loop forwards the first one to the whole scope and kills
-    what is left after :data:`SIGNAL_GRACE_S`. ``on_spawn`` is called with
-    each process as soon as it exists so the caller can forward signals to it
-    and record its group on the lease.
+    run``, which only RECORDS them: the hold loop here is the one path that
+    forwards each of them, once, to the whole run (the scope, or the process
+    group), and kills what is left after :data:`SIGNAL_GRACE_S`. A second
+    path (the caller's handler signalling the leader's group as well) made
+    one Ctrl-C reach the leader twice. ``on_spawn`` is called with each
+    process as soon as it exists so the caller can record its group on the
+    lease.
 
     The caller is expected to have refused ``require`` already (before taking
     a slot); here ``require`` only covers a scope that passed the probe but
@@ -624,9 +691,12 @@ def run(
         "memory_max_mb": limits.memory_max_mb,
         "memory_source": limits.memory_source,
     }
+    if received:
+        # Cancelled after the caller's last check, before anything spawned.
+        return Outcome(128 + received[0], False, {**base, "result": "cancelled"})
     reason = found.reason
     if mode(env) == "off":
-        found, reason = Probe(False, "disabled-by-env"), "disabled-by-env"
+        found, reason = Probe(False, OFF_BY_ENV), OFF_BY_ENV
     if found.available:
         outcome = _run_scoped(
             argv,
@@ -643,19 +713,26 @@ def run(
         )
         if isinstance(outcome, Outcome):
             outcome.audit = {**base, **outcome.audit}
+            _report_end(out, outcome, limits)
             return outcome
+        if received:
+            # Cancelled while the scope was starting, and it never started:
+            # the payload never ran, and the operator asked for it NOT to,
+            # so it is not started uncontained now either.
+            cancelled = {
+                **base,
+                "contained": "not-started",
+                "result": "cancelled",
+                "start_failure": outcome,
+            }
+            return Outcome(128 + received[0], False, cancelled)
         # The scope never started, so the payload never ran: degrading is safe.
         reason = outcome
         if require:
             _disclose_refusal(out, reason)
             refused = {**base, "contained": "refused", "uncontained_reason": reason}
             return Outcome(EXIT_NO_SCOPE, False, refused)
-    if not found.nested and slot is not None:
-        # Only with a slot actually held: the line promises the slot is held
-        # until the group is empty, which is false with the queue off or an
-        # unsupported platform (those print their own "heavy jobs:" line, and
-        # their run takes no slot to hold). The audit row is not written
-        # either then (no Lease), so nothing is hidden that was recorded.
+    if _discloses(found, reason, slot):
         _disclose_uncontained(out, reason)
     outcome = _run_group(
         argv,
@@ -677,7 +754,57 @@ def run(
         "contained": "outer-scope" if found.nested else "uncontained",
         "uncontained_reason": None if found.nested else reason,
     }
+    if not _expected_uncontained(reason):
+        _report_end(out, outcome, limits)
     return outcome
+
+
+def _expected_uncontained(reason: str) -> bool:
+    """A platform with no systemd at all (macOS): uncontained is its normal state.
+
+    Programme disposition 1: such a run prints nothing it did not print
+    before this module existed. The audit row still records
+    ``uncontained_reason=platform-darwin`` (``heavy status`` shows it).
+    """
+    return reason.startswith("platform-")
+
+
+def _discloses(found: Probe, reason: str, slot: int | None) -> bool:
+    """Whether ``uncontained: <reason>`` goes to stderr for this run.
+
+    Only where containment was expected and is missing. ``off`` by env:
+    always, on every run, so a forgotten export never goes unnoticed. A
+    platform without systemd (macOS): never (see :func:`_expected_uncontained`).
+    Nested in an outer heavy scope: never, it IS contained. Otherwise (Linux
+    without a usable user session, a scope that failed to start) only with a
+    slot actually held: the line promises the slot is held until the group is
+    empty, which is false with the queue off (that run prints its own "heavy
+    jobs:" line and takes no slot, and no audit row is written either).
+    """
+    if reason == OFF_BY_ENV:
+        return True
+    if found.nested or _expected_uncontained(reason):
+        return False
+    return slot is not None
+
+
+def _report_end(out: IO[str], outcome: Outcome, limits: Limits) -> None:
+    """One stderr line when the holder, not the payload, decided how the run ended.
+
+    A runtime stop or a kill must be unmistakable from the exit status alone
+    AND from the terminal: say which limit was hit and how to raise it.
+    """
+    from local_operator.i18n.keys import cli_services_heavy as copy
+    from local_operator.i18n.text import tr
+
+    result = outcome.audit.get("result")
+    if result in (RESULT_RUNTIME_EXCEEDED, RESULT_BACKSTOP_KILLED):
+        line = copy.runtime_exceeded(limit=str(limits.runtime_max_s), code=str(outcome.returncode))
+    elif result == RESULT_TEARDOWN_UNPROVEN:
+        line = copy.teardown_unproven(wait=f"{KILL_WAIT_S:g}", code=str(outcome.returncode))
+    else:
+        return
+    print(tr("cli.services_heavy")(line), file=out, flush=True)
 
 
 def _disclose_uncontained(out: IO[str], reason: str) -> None:
@@ -709,7 +836,7 @@ def refuse_if_required(
     if not (require or mode(environ) == "require"):
         return None
     if mode(environ) == "off":
-        reason = "disabled-by-env"
+        reason = OFF_BY_ENV
     else:
         found = probe()
         if found.available or found.nested:
@@ -769,6 +896,10 @@ def _run_scoped(
             except OSError:
                 pass
         proc.wait()
+        # A scope systemd registered but whose process died before reporting
+        # ends as a FAILED unit that stays loaded (and piles up across runs);
+        # clear it. A no-op when systemd never created the unit.
+        _run_quiet(["systemctl", "--user", "reset-failed", unit])
         return "scope-start-timeout" if timed_out else "scope-start-failed"
     if not cgroup or not cgroup.endswith("/" + unit):
         # Started, but not in the scope we asked for: nothing about its cgroup
@@ -839,11 +970,20 @@ def _hold(
     before); only the LINGER after the leader exits is bounded, by the same
     span measured from spawn but never less than HOLD_GRACE_S after the
     leader's exit, and then the group is SIGKILLed.
+
+    The exit status is the leader's own, EXCEPT when the holder or systemd
+    decided the end: a RuntimeMaxSec stop (:data:`EXIT_RUNTIME_EXCEEDED`), the
+    holder's backstop kill (:data:`EXIT_BACKSTOP_KILLED`), or a run still
+    present after that kill (:data:`EXIT_TEARDOWN_UNPROVEN`). The leader's
+    status then reads as an ordinary 143, or 0 when only its leftovers were
+    stopped, so it is kept on the audit row as ``leader_exit`` instead.
     """
     started = clock()
     span = limits.runtime_max_s + HOLD_GRACE_S
     leader: int | None = None
     leader_at: float | None = None
+    #: How many of ``received`` were forwarded: each signal exactly once.
+    forwarded = 0
     signalled_at: float | None = None
     killed_at: float | None = None
     overrun = False
@@ -862,9 +1002,17 @@ def _hold(
             next_sample = now + SAMPLE_EVERY_S
         if leader is not None and not present:
             break
-        if received and signalled_at is None:
-            tracker.signal(received[0])
-            signalled_at = now
+        if len(received) > forwarded:
+            # The ONE forwarding path: heavy_cli's handler only records. Each
+            # signal heavy run receives reaches the run once (the whole scope,
+            # setsid'd children included, or the process group), as one Ctrl-C
+            # did before this module; a second press is forwarded too.
+            batch = list(received[forwarded:])
+            forwarded += len(batch)
+            for signum in batch:
+                tracker.signal(signum)
+            if signalled_at is None:
+                signalled_at = now
         if killed_at is None:
             if signalled_at is not None and now - signalled_at >= SIGNAL_GRACE_S:
                 tracker.kill()
@@ -894,8 +1042,32 @@ def _hold(
             leader = None
         leader_at = clock()
     end = clock()
+    # systemd's verdict (settles for up to RESULT_SETTLE_S and clears a failed
+    # unit); read on give-up too, then unload whatever is left of the unit so
+    # a give-up never leaves a failed lop-heavy-* unit loaded.
+    verdict = tracker.result()
+    gave_up = present or leader is None
+    if gave_up:
+        tracker.forget()
+    # Precedence: an unproven end outranks everything (nothing about the run is
+    # certain); then our own backstop kill; then systemd's RuntimeMaxSec stop
+    # (Result=timeout, unless the operator's signal started that stop). Each
+    # replaces the leader's status, which would read as success or a SIGTERM.
+    leader_code = heavy_lease.shell_exit_code(leader) if leader is not None else None
+    if gave_up:
+        result, returncode = RESULT_TEARDOWN_UNPROVEN, EXIT_TEARDOWN_UNPROVEN
+    elif overrun:
+        result, returncode = RESULT_BACKSTOP_KILLED, EXIT_BACKSTOP_KILLED
+    elif verdict == "timeout" and signalled_at is None and isinstance(tracker, _ScopeTracker):
+        result, returncode = RESULT_RUNTIME_EXCEEDED, EXIT_RUNTIME_EXCEEDED
+    else:
+        result, returncode = verdict, leader_code if leader_code is not None else 0
+    overridden = result != verdict
     audit: dict[str, Any] = {
-        "result": tracker.result() if not present else "still-present",
+        "result": result,
+        # The raw evidence behind a holder-decided result, kept beside it.
+        "systemd_result": verdict if overridden and tracker.contained == "scope" else None,
+        "leader_exit": leader_code if overridden else None,
         "contained": tracker.contained,
         "memory_peak_bytes": tracker.peak,
         "linger_s": round(end - leader_at, 3) if leader_at is not None else None,
@@ -909,8 +1081,4 @@ def _hold(
         # An empty group is not a certificate: a setsid'd descendant left it.
         audit["teardown_proven"] = False
         audit["group_empty"] = not present
-    # An unkillable leader (never reaped) is reported as killed, the code the
-    # kill above asked for; the audit says teardown was not proven.
-    code = heavy_lease.shell_exit_code(leader) if leader is not None else None
-    returncode = code if code is not None else 128 + signal.SIGKILL
     return Outcome(returncode, True, audit)

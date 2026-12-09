@@ -12,6 +12,7 @@ Every cell uses an isolated config dir, one slot, and short bounds.
 from __future__ import annotations
 
 import io
+import json
 import os
 import signal
 import subprocess
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from local_operator import heavy_audit, heavy_cli, heavy_lease
+from local_operator import heavy_audit, heavy_cli, heavy_lease, heavy_scope
 
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
@@ -254,6 +255,16 @@ def test_sigterm_releases_the_slot_and_ends_the_child(env: dict[str, str]) -> No
     assert _slot_free()
     with pytest.raises(ProcessLookupError):
         os.killpg(child_group, 0)
+    # The SIGTERM lands while the scope may still be starting (the holder
+    # record names the group as soon as systemd-run is spawned). It must be
+    # delivered INSIDE the scope, never by falling back to an uncontained
+    # spawn of the cancelled payload (round-1 F2a).
+    path = heavy_audit.audit_path(heavy_lease.lease_dir())
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    # The run's own release row (the probe in _slot_free() writes a bare one).
+    (row,) = [r for r in rows if r["event"] == "release" and "contained" in r]
+    expected = "scope" if heavy_scope.probe().available else "uncontained"
+    assert row["contained"] == expected
 
 
 def test_run_times_out_without_running(env: dict[str, str], tmp_path: Path) -> None:

@@ -190,6 +190,30 @@ def _start_by_time(text: str) -> float:
         ) from None
 
 
+def _runtime_max_seconds(text: str) -> int:
+    """argparse ``type`` for ``lop services heavy run --runtime-max``.
+
+    Whole seconds in ``heavy_scope``'s accepted range, checked HERE so nothing
+    but a validated integer ever reaches the systemd-run argv; anything else
+    (``1.5``, ``0``, ``-1``, ``inf``, ``1e9``, text) is a usage error, exit 2.
+    """
+    from local_operator import heavy_scope
+    from local_operator.i18n.keys import cli_services_heavy as _shv_copy
+
+    try:
+        return heavy_scope.parse_runtime_max(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            tr("cli.services_heavy")(
+                _shv_copy.not_runtime_max(
+                    value=repr(text),
+                    low=str(heavy_scope.RUNTIME_MAX_MIN_S),
+                    high=str(heavy_scope.RUNTIME_MAX_MAX_S),
+                )
+            )
+        ) from None
+
+
 #: RFC §3.1 render point for this slice's copy (the exec verb's help text and
 #: the exec refusals this module prints).
 _t = tr("wire.exec")
@@ -270,6 +294,27 @@ def _add_services_heavy_parser(
         help=_shv.require_scope(env_name="LOCAL_OPERATOR_HEAVY_SCOPE").envelope(locale=help_locale)[
             "text"
         ],
+    )
+    # The scope's RuntimeMaxSec for this run; wins over the default and over a
+    # wrapped run_bounded --timeout, in either direction (heavy_scope.resolve_limits).
+    from local_operator.heavy_scope import (
+        DEFAULT_RUNTIME_MAX_S,
+        EXIT_RUNTIME_EXCEEDED,
+        RUNTIME_MAX_MAX_S,
+        RUNTIME_MAX_MIN_S,
+    )
+
+    run.add_argument(
+        "--runtime-max",
+        type=_runtime_max_seconds,
+        default=None,
+        metavar="SECONDS",
+        help=_shv.runtime_max(
+            low=str(RUNTIME_MAX_MIN_S),
+            high=str(RUNTIME_MAX_MAX_S),
+            default=str(DEFAULT_RUNTIME_MAX_S),
+            code=str(EXIT_RUNTIME_EXCEEDED),
+        ).envelope(locale=help_locale)["text"],
     )
     # REMAINDER after `--`: the wrapped command's own flags (`pytest -x`) must
     # reach it untouched instead of being parsed as lop's.
@@ -20367,6 +20412,7 @@ def main() -> int:
                         getattr(args, "timeout", None),
                         start_by=getattr(args, "start_by", None),
                         require_scope=bool(getattr(args, "require_scope", False)),
+                        runtime_max=getattr(args, "runtime_max", None),
                     )
                 if heavy == "status":
                     return heavy_cli.status_command()

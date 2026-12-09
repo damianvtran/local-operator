@@ -127,6 +127,7 @@ def _limits(memory_mb: int | None = 256, runtime_s: int = 60) -> heavy_scope.Lim
 
 
 NO_SCOPE = heavy_scope.Probe(False, "no-systemd-run")
+DARWIN = heavy_scope.Probe(False, "platform-darwin")
 
 
 # -- naming, argv, limits (pure) ---------------------------------------------------
@@ -216,15 +217,59 @@ def test_memory_max_reuses_the_callers_ceiling(
     assert (limits.memory_max_mb, limits.memory_source) == expected
 
 
-def test_runtime_max_never_undercuts_run_boundeds_own_timeout() -> None:
+def test_runtime_max_default_is_two_hours() -> None:
+    limits = heavy_scope.resolve_limits(["make", "test"], {})
+    assert limits.runtime_max_s == heavy_scope.DEFAULT_RUNTIME_MAX_S == 7200
+
+
+def test_runtime_max_follows_an_explicit_run_bounded_timeout_in_either_direction() -> None:
+    # F3 / disposition 2: the caller's own bound wins, also when it is SHORTER
+    # than the default (it used to be max(3600, ...), which could only raise).
     short = heavy_scope.resolve_limits(
         ["python", "run_bounded.py", "--timeout", "600", "--", "x"], {}
     )
-    assert short.runtime_max_s == heavy_scope.DEFAULT_RUNTIME_MAX_S
-    long = heavy_scope.resolve_limits(
-        ["python", "run_bounded.py", "--timeout", "5000", "--grace", "20", "--", "x"], {}
+    assert short.runtime_max_s == 600 + int(heavy_scope.RUN_BOUNDED_DEFAULT_GRACE_S) + (
+        heavy_scope.RUN_BOUNDED_MARGIN_S
     )
-    assert long.runtime_max_s == 5000 + 20 + heavy_scope.RUN_BOUNDED_MARGIN_S
+    long = heavy_scope.resolve_limits(
+        ["python", "run_bounded.py", "--timeout", "9000", "--grace", "20", "--", "x"], {}
+    )
+    assert long.runtime_max_s == 9000 + 20 + heavy_scope.RUN_BOUNDED_MARGIN_S
+
+
+@pytest.mark.parametrize("explicit", [5, 100_000])
+def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> None:
+    argv = ["python", "run_bounded.py", "--timeout", "600", "--", "x"]
+    limits = heavy_scope.resolve_limits(argv, {}, runtime_max=explicit)
+    assert limits.runtime_max_s == explicit
+    assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
+
+
+@pytest.mark.parametrize(
+    "text", ["0", "-1", "1.5", "1e3", "inf", "nan", "", "abc", "604801", "5; reboot"]
+)
+def test_runtime_max_rejects_anything_but_a_whole_number_in_range(text: str) -> None:
+    with pytest.raises(ValueError):
+        heavy_scope.parse_runtime_max(text)
+
+
+def test_runtime_max_accepts_the_range_ends() -> None:
+    assert heavy_scope.parse_runtime_max("1") == heavy_scope.RUNTIME_MAX_MIN_S
+    assert heavy_scope.parse_runtime_max("604800") == heavy_scope.RUNTIME_MAX_MAX_S
+
+
+def test_exit_codes_are_distinct_and_clear_of_shell_conventions() -> None:
+    codes = {
+        heavy_scope.EXIT_NO_SCOPE,
+        heavy_scope.EXIT_RUNTIME_EXCEEDED,
+        heavy_scope.EXIT_BACKSTOP_KILLED,
+        heavy_scope.EXIT_TEARDOWN_UNPROVEN,
+        heavy_cli.EXIT_TIMED_OUT,
+        heavy_cli.EXIT_LATE_START,
+    }
+    assert len(codes) == 6
+    assert not codes & {0, 1, 2, 124, 125, 126, 127, 137, 143}
+    assert max(codes) < 124
 
 
 # -- release audit extra ---------------------------------------------------------------
@@ -306,10 +351,15 @@ def test_a_cgroup_that_never_goes_is_killed_then_released_unproven(
         sleep=time.sleep,
     )
     assert outcome.audit["overrun"] is True and outcome.audit["killed"] is True
-    # It could not prove the run ended, so it never says so.
+    # It could not prove the run ended, so it never says so, and the exit
+    # status is the give-up's own, never the leader's 0.
     assert outcome.audit["teardown_proven"] is False
-    assert outcome.audit["result"] == "still-present"
+    assert outcome.audit["result"] == "teardown-unproven"
+    assert outcome.audit["leader_exit"] == 0
+    assert outcome.returncode == heavy_scope.EXIT_TEARDOWN_UNPROVEN
     assert ["systemctl", "--user", "kill", "--signal=SIGKILL", "stuck.scope"] in calls
+    # F2b: a give-up never leaves the (possibly failed) unit loaded.
+    assert ["systemctl", "--user", "reset-failed", "stuck.scope"] in calls
 
 
 # -- fallback (no scope), by fault injection --------------------------------------------
@@ -358,6 +408,9 @@ def test_without_a_scope_a_lingering_group_is_killed_past_its_bound(
     )
     assert elapsed < 10
     assert outcome.audit["overrun"] is True and outcome.audit["group_empty"] is True
+    # The leader's 0 would read as success: the backstop's own code instead.
+    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
+    assert outcome.audit["result"] == "backstop-killed" and outcome.audit["leader_exit"] == 0
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
 
@@ -428,9 +481,10 @@ def test_off_with_a_setsid_escape_releases_promptly_and_says_unproven(
     escaped = int(pid_file.read_text())
     try:
         assert proc.returncode == 0, err
-        assert "uncontained: disabled-by-env" in err
+        assert "uncontained: off-by-env" in err
         (row,) = _events("release")
         assert row["contained"] == "uncontained" and row["teardown_proven"] is False
+        assert row["uncontained_reason"] == "off-by-env"
         assert _slot_free()
     finally:
         os.kill(escaped, signal.SIGKILL)
@@ -499,12 +553,22 @@ def test_real_scope_happy_path_records_its_evidence(env: dict[str, str]) -> None
 
 
 @needs_scope
-def test_real_scope_runtime_overrun_is_stopped_by_systemd() -> None:
-    outcome, elapsed, _ = _run(["sleep", "30"], limits=_limits(runtime_s=2))
+@pytest.mark.parametrize(
+    "payload",
+    [["sleep", "30"], ["sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0"]],
+    ids=["leader-runs", "leader-exited-0"],
+)
+def test_real_scope_runtime_overrun_is_stopped_by_systemd(payload: list[str]) -> None:
+    # The leader's own status would be 143, or 0 when only its leftover was
+    # stopped: neither may reach the caller as the run's result.
+    outcome, elapsed, err = _run(payload, limits=_limits(runtime_s=2))
     assert elapsed < 15
-    assert outcome.returncode == 128 + signal.SIGTERM
-    assert outcome.audit["result"] == "timeout"
+    assert outcome.returncode == heavy_scope.EXIT_RUNTIME_EXCEEDED == 80
+    assert outcome.audit["result"] == "runtime-exceeded"
+    assert outcome.audit["systemd_result"] == "timeout"
+    assert outcome.audit["leader_exit"] in (0, 128 + signal.SIGTERM)
     assert outcome.audit["teardown_proven"] is True
+    assert "runtime limit of 2s" in err and "--runtime-max" in err and "--timeout" in err
 
 
 @needs_scope
@@ -537,7 +601,8 @@ def test_real_scope_that_ignores_sigterm_is_killed_before_the_slot_is_released(
     row = _events("release")[-1]
     assert row["overrun"] is True and row["killed"] is True
     assert row["teardown_proven"] is True
-    assert row["exit"] == 128 + signal.SIGKILL
+    assert row["exit"] == heavy_scope.EXIT_BACKSTOP_KILLED
+    assert row["result"] == "backstop-killed"
     assert _slot_free()
 
 
@@ -579,4 +644,231 @@ def test_real_scope_sigterm_to_heavy_run_tears_down_even_a_setsid_escape(
     assert _dead(escaped)
     row = _events("release")[-1]
     assert row["teardown_proven"] is True and row["contained"] == "scope"
+    assert _slot_free()
+
+
+# -- round-1 remediation: one signal path, cancelled starts, quiet darwin, env=off ----------
+
+#: Counts every SIGINT it receives; writes the count once a second delivery
+#: had a full second to land.
+_COUNT_SIGINT = """
+import signal, sys, time
+seen = []
+signal.signal(signal.SIGINT, lambda s, f: seen.append(s))
+open(sys.argv[1], "w").write("ready")
+deadline = time.time() + 30
+while not seen and time.time() < deadline:
+    time.sleep(0.01)
+time.sleep(1.5)
+open(sys.argv[2], "w").write(str(len(seen)))
+"""
+
+
+@pytest.mark.parametrize(
+    "how",
+    [pytest.param("scope", marks=needs_scope), "off"],
+)
+def test_one_sigint_reaches_the_payload_exactly_once(
+    env: dict[str, str], tmp_path: Path, how: str
+) -> None:
+    # F1: heavy_cli's handler signalled the leader's group AND the hold loop
+    # signalled the whole scope, so one Ctrl-C arrived twice (main: once).
+    ready, count = tmp_path / "ready", tmp_path / "count"
+    run_env = {**env, heavy_scope.SCOPE_ENV: "off"} if how == "off" else env
+    proc = _lop(run_env, "--", sys.executable, "-c", _COUNT_SIGINT, str(ready), str(count))
+    try:
+        _wait_for(ready.exists)
+        os.kill(proc.pid, signal.SIGINT)
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    assert count.read_text() == "1", err
+    row = _events("release")[-1]
+    assert row["contained"] == ("scope" if how == "scope" else "uncontained")
+    assert _slot_free()
+
+
+def test_a_signal_during_a_failed_scope_start_never_spawns_the_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2a (injected start failure): SIGTERM lands while systemd-run starts and
+    # the scope never starts. It used to fall back and run the cancelled
+    # payload uncontained.
+    monkeypatch.setattr(heavy_scope, "scope_argv", lambda *a: ["sh", "-c", "sleep 0.2; exit 1"])
+    marker = tmp_path / "ran"
+    received: list[int] = []
+    outcome, _, err = _run(
+        ["touch", str(marker)],
+        slot=0,
+        received=received,
+        on_spawn=lambda proc: received.append(signal.SIGTERM),
+        scope_probe=heavy_scope.Probe(True),
+        limits=_limits(),
+    )
+    assert outcome.returncode == 128 + signal.SIGTERM and not outcome.ran
+    assert not marker.exists()
+    assert outcome.audit["contained"] == "not-started"
+    assert outcome.audit["result"] == "cancelled"
+    assert "uncontained" not in err
+
+
+def test_a_signal_before_anything_spawned_returns_at_once() -> None:
+    spawned: list[object] = []
+    outcome, _, _ = _run(
+        ["true"], received=[signal.SIGINT], on_spawn=spawned.append, scope_probe=NO_SCOPE
+    )
+    assert outcome.returncode == 128 + signal.SIGINT and not outcome.ran
+    assert spawned == []
+
+
+@needs_scope
+def test_real_scope_a_signal_during_start_is_delivered_inside_the_scope(
+    tmp_path: Path,
+) -> None:
+    # F2a on the real path: the signal lands right after systemd-run is
+    # spawned. Nothing kills systemd-run mid-start any more, so the scope
+    # starts, the hold loop forwards the signal into it, and nothing ever runs
+    # uncontained.
+    received: list[int] = []
+    outcome, elapsed, err = _run(
+        ["sleep", "30"],
+        slot=0,
+        received=received,
+        on_spawn=lambda proc: received.append(signal.SIGTERM),
+        limits=_limits(),
+    )
+    assert elapsed < 10
+    assert outcome.returncode == 128 + signal.SIGTERM
+    assert outcome.audit["contained"] == "scope" and outcome.audit["teardown_proven"] is True
+    assert "uncontained" not in err
+
+
+@needs_scope
+def test_real_scope_a_failed_start_leaves_no_failed_unit_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # F2b: the scope starts but its process dies (here: OOM inside the scope,
+    # before the trampoline could report) -> the unit ends FAILED and stayed
+    # loaded. The start-failed path now clears it.
+    units: list[str] = []
+    real_argv = heavy_scope.scope_argv
+
+    def oom_before_report(unit: str, limits: heavy_scope.Limits, fd: int, argv: Any) -> list[str]:
+        units.append(unit)
+        full = real_argv(unit, limits, fd, argv)
+        return full[: full.index("--") + 1] + [
+            "python3",
+            "-c",
+            "b = bytearray(64 * 1024 * 1024)",
+        ]
+
+    monkeypatch.setattr(heavy_scope, "scope_argv", oom_before_report)
+    outcome, _, err = _run(
+        ["true"],
+        scope_probe=heavy_scope.Probe(True),
+        limits=_limits(memory_mb=8),
+        require=True,
+    )
+    assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and "scope-start-failed" in err
+    (unit,) = units
+    _, state = heavy_scope._run_quiet(["systemctl", "--user", "show", unit, "-p", "LoadState"])
+    assert state.strip() == "LoadState=not-found"
+
+
+def test_darwin_prints_nothing_new_and_records_why(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Disposition 1: uncontained is macOS's normal state, so stderr stays as
+    # before; the audit row and `heavy status` carry the reason instead.
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: DARWIN)
+    out = io.StringIO()
+    rc = heavy_cli.run_command(["sh", "-c", "exit 3"], 5, out=out)
+    assert rc == 3
+    assert out.getvalue() == ""
+    row = _events("release")[-1]
+    assert row["contained"] == "uncontained"
+    assert row["uncontained_reason"] == "platform-darwin"
+    status = io.StringIO()
+    heavy_cli.status_command(out=status)
+    assert "uncontained_reason=platform-darwin" in status.getvalue()
+
+
+def test_darwin_backstop_kill_is_silent_but_honest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.3)
+    outcome, _, err = _run(
+        ["sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0"],
+        slot=0,
+        scope_probe=DARWIN,
+        limits=_limits(runtime_s=0),
+    )
+    assert err == ""
+    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
+
+
+def test_darwin_require_scope_still_refuses_with_the_reason(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: DARWIN)
+    out = io.StringIO()
+    marker = tmp_path / "ran"
+    rc = heavy_cli.run_command(["touch", str(marker)], 5, out=out, require_scope=True)
+    assert rc == heavy_scope.EXIT_NO_SCOPE
+    assert "platform-darwin" in out.getvalue() and not marker.exists()
+
+
+def test_linux_without_a_user_session_still_discloses() -> None:
+    _, _, err = _run(["true"], slot=0, scope_probe=heavy_scope.Probe(False, "user-session-offline"))
+    assert "uncontained: user-session-offline" in err
+
+
+def test_env_off_is_disclosed_on_every_run_even_without_a_slot() -> None:
+    # Disposition 3: with no slot (queue off, or nested under a lease) the
+    # other reasons stay quiet; `off` never does.
+    outcome, _, err = _run(["true"], slot=None, env={**os.environ, heavy_scope.SCOPE_ENV: "off"})
+    assert "uncontained: off-by-env" in err
+    assert outcome.audit["uncontained_reason"] == "off-by-env"
+
+
+def test_env_off_with_require_scope_still_refuses(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(heavy_scope.SCOPE_ENV, "off")
+    out = io.StringIO()
+    marker = tmp_path / "ran"
+    rc = heavy_cli.run_command(["touch", str(marker)], 5, out=out, require_scope=True)
+    assert rc == heavy_scope.EXIT_NO_SCOPE
+    assert "off-by-env" in out.getvalue() and not marker.exists()
+    assert _events("take") == []
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "604801", "abc"])
+def test_cli_rejects_a_bad_runtime_max_before_queueing(
+    env: dict[str, str], tmp_path: Path, value: str
+) -> None:
+    marker = tmp_path / "ran"
+    proc = _lop(env, "--runtime-max", value, "--", "touch", str(marker))
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 2, err
+    assert "is not a whole number of seconds from 1 to 604800" in err
+    assert not marker.exists()
+    assert _events("take") == []
+
+
+@needs_scope
+def test_real_cli_runtime_max_stops_the_run_with_its_own_code(env: dict[str, str]) -> None:
+    # End to end: --runtime-max 2 reaches RuntimeMaxSec, systemd stops the
+    # leftover the leader left behind, and the run exits 80 (not the leader's
+    # 0) with the limit and the way to raise it on stderr and the audit row.
+    proc = _lop(env, "--runtime-max", "2", "--", "sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0")
+    started = time.monotonic()
+    _, err = proc.communicate(timeout=60)
+    assert time.monotonic() - started < 15
+    assert proc.returncode == heavy_scope.EXIT_RUNTIME_EXCEEDED, err
+    assert "stopped: the run exceeded its runtime limit of 2s" in err
+    row = _events("release")[-1]
+    assert row["result"] == "runtime-exceeded" and row["exit"] == 80
+    assert row["runtime_max_s"] == 2 and row["leader_exit"] == 0
+    assert row["teardown_proven"] is True
     assert _slot_free()
