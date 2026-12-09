@@ -28,11 +28,12 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from local_operator.atomic_files import atomic_write_text
-from local_operator.procstate import is_zombie, pid_liveness, process_sample
 
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
+from local_operator.notification_claims import NoticeClaim
+from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
 # The archive index is imported at module scope deliberately: it is stdlib-only
@@ -3011,10 +3012,10 @@ class SessionRow(NamedTuple):
     #: ``None`` is no claim — every local row, every other member's row, and
     #: every row from an owner that predates ``wire.REMOTE_ATTENTION_V1``.
     remote_attention: tuple[str, str] | None = None
-    #: ``(key, revision, priority, title, at_ms)`` of each of the owner's newest unread
-    #: ``notify`` items for that session (newest first, bounded by
-    #: ``remote_attention.NOTICES_ON_WIRE``), under the same origin-only rule.
-    remote_notices: tuple[tuple[str, int, str, str, int], ...] | None = None
+    #: Owner's newest unread catalogue claims (ordinary title or typed data in
+    #: slot four), bounded by ``remote_attention.NOTICES_ON_WIRE`` and scoped
+    #: to the session's origin.
+    remote_notices: tuple[NoticeClaim, ...] | None = None
     #: The owner could NOT read its completion store for this row (review round
     #: 2, R2-m2), so a missing ``remote_attention`` is not an acknowledgement:
     #: the origin's forwarder settles nothing on such a row.

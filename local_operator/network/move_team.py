@@ -685,6 +685,22 @@ def _restore_record_shape(expected: Any) -> bool:
     )
 
 
+def recorded_team_restore_id(directory: Path, name: str) -> str:
+    """The compared team's ID for a notice, not a new attachment grant.
+
+    Use only the destination's recorded binding. A name in a legacy sidecar
+    (even if it resolves today) cannot identify which team was attached then.
+    """
+    expected = _local_binding(directory)
+    if (
+        isinstance(expected, dict)
+        and expected.get("name") == name
+        and _restore_record_shape(expected)
+    ):
+        return expected["id"]
+    return ""
+
+
 def _verify_name(name: str, expected: Any, team: Team | None) -> Team:
     if not isinstance(expected, dict) or "delegation" not in expected:
         raise TeamIdentityRefused(

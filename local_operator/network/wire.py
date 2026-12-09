@@ -172,6 +172,9 @@ SESSION_MOVE_ATTEMPT_V1 = "session-move-attempt-v1"
 #: it, so it is refused with nothing sent rather than handed a frame it cannot honour.
 #: Additive: no grant, role or op changes shape; the op reuses the ``stop`` capability.
 SESSION_STOP_IDLE_V1 = "session-stop-idle-v1"
+#: A viewer can read the closed team-restore notice variant in the existing
+#: origin-scoped catalogue. No fallback text or change to link authorization.
+REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 = "remote-attention-team-not-attached-v1"
 LINK_CAPABILITIES: tuple[str, ...] = (
     "mesh-net-v1",
     "session-mobility-v1",
@@ -248,6 +251,7 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     # Origin-only completion/notice fields on catalogue rows; see
     # REMOTE_ATTENTION_V1 below.
     "remote-attention-v1",
+    REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1,
     # Paged/searched catalogue reads; see REMOTE_CATALOG_PAGE_V1 below.
     "remote-catalog-page-v1",
     # The operator's device presents its signed onboarding decision; see

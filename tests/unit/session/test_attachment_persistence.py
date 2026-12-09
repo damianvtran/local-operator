@@ -1756,3 +1756,259 @@ async def test_changed_team_owner_refusal_does_not_dispatch(tmp_path, registries
         assert journal.read_bytes() == before
     finally:
         await handle.dispose()
+
+
+def _notice_reply() -> list[Any]:
+    return [StreamTextDelta(delta="notice test reply"), StreamEndEvent(stop_reason="stop")]
+
+
+async def _bound_notice_fork(tmp_path, registries):
+    from local_operator.fork import fork_session
+    from local_operator.teams import TeamMember
+
+    teams = registries[1]
+    team = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    parent = tmp_path / "sessions" / "aabbccddeeff"
+    source = _session(
+        tmp_path, registries, directory=parent, stream=ScriptedStream([_notice_reply()])
+    )
+    try:
+        source.attach_team(teams.get_team(team.id))
+        await source.prompt("establish fork history")
+    finally:
+        await source.dispose()
+    return parent.parent / fork_session(tmp_path, parent.name), team
+
+
+async def _drive_notice_opening(session: Session, stream: ScriptedStream, trigger: str) -> None:
+    from local_operator.harness.wake import DueWake, WakeSchedule
+    from local_operator.monitors.delivery import MonitorDelivery
+
+    from .test_session import wait_for
+
+    if trigger == "interactive":
+        await session.prompt("direct operator prompt")
+    elif trigger == "peer":
+        await session.receive_peer_message("peer opening", wake=True)
+    elif trigger == "monitor":
+        await session._deliver_monitor(
+            MonitorDelivery(
+                monitor_id="m1",
+                name="watch",
+                tool="bash",
+                changes=1,
+                checks=2,
+                skipped=0,
+                delta_text="monitor opening",
+                at_ms=1_756_000_000_000,
+            )
+        )
+    else:
+        wake = WakeSchedule(id="w1", message="wake opening", next_due_at=0, created_at=0)
+        await session._deliver_wake(
+            DueWake(schedule=wake, occurrence=1, planned_total=1, final=True)
+        )
+    # Exercise the real opening and provider request, not just the notice hook.
+    await wait_for(lambda: bool(stream.requests) and not session._turn_lock.locked())
+    assert len(stream.requests) == 1
+    assert session._transcript_has_assistant_message()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "trigger", "count"),
+    [
+        ("held", "wake", 1),
+        ("held", "monitor", 1),
+        ("held", "peer", 1),
+        ("held", "interactive", 0),
+        ("intact", "wake", 0),
+        ("subagent", "wake", 0),
+        ("agent-started-peer", "wake", 1),
+        ("pre-authority", "wake", 1),
+    ],
+)
+async def test_unattended_team_restore_inbox(
+    tmp_path, registries, monkeypatch, case, trigger, count
+):
+    from local_operator.network.identity import load_or_mint
+    from local_operator.notifications.remote_attention import stamp_rows_for_viewer
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session.placement import (
+        MeshStamp,
+        SessionPlacement,
+        write_stamp,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    peer_stamp: MeshStamp | None = None
+    if case == "pre-authority":
+        directory = _legacy_session_dir(tmp_path, team=team.name, sid="1234567890ab")
+    elif case != "intact":
+        registries[1].save_team(team.model_copy(update={"members": []}))
+    if case in {"agent-started-peer", "pre-authority"}:
+        owner_id = load_or_mint(tmp_path).device_id
+        origin = {
+            "kind": "agent" if case == "agent-started-peer" else "user",
+            "source_device": "d_origin",
+            "source_session_id": "",
+        }
+        origin["started_by"] = "agent" if case == "agent-started-peer" else "operator"
+        placement = SessionPlacement(mode="peer", home_device=owner_id)
+        peer_stamp = MeshStamp(
+            directory.name, home_device=owner_id, placement=placement, origin=origin
+        )
+        write_stamp(tmp_path, peer_stamp)
+    if case == "subagent":
+        mark_session_origin(directory, ORIGIN_SUBAGENT, parent="111111111111")
+
+    stream = ScriptedStream([_notice_reply()])
+    resumed = _session(tmp_path, registries, directory=directory, stream=stream)
+    try:
+        assert bool(resumed.active_team) == (case == "intact")
+        await _drive_notice_opening(resumed, stream, trigger)
+        assert bool(resumed.active_team) == (case == "intact")  # No auto-attach.
+    finally:
+        await resumed.dispose()
+    store = NotificationStore(tmp_path)
+    items, _ = store.list_items(session_id=directory.name)
+    assert len(items) == count
+    if count:
+        item = items[0]
+        assert item["team_id"] == ""  # Transport identity isn't display data.
+        message = (
+            attachment_keys.team_restore_unverified()
+            if case == "pre-authority"
+            else attachment_keys.team_definition_changed(team=team.name)
+        )
+        assert render_resolved(message) == (item["body_md"] or item["title"])
+    if peer_stamp is not None:
+        row = {
+            "session_id": directory.name,
+            "origin": peer_stamp.origin,
+            "placement": peer_stamp.placement.to_json(),
+        }
+        stamp_rows_for_viewer(
+            tmp_path,
+            [row],
+            "d_origin",
+            self_device_id=peer_stamp.home_device,
+            team_restore_viewer=True,
+        )
+        assert "notices" not in row  # Agent origin or no provable stable ID.
+
+
+@pytest.mark.asyncio
+async def test_unattended_team_notice_tracks_current_cause_and_true_reattach(
+    tmp_path, registries, monkeypatch
+):
+    from threading import Event
+
+    from local_operator.network.identity import load_or_mint
+    from local_operator.notifications import team_restore
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.session.placement import (
+        MeshStamp,
+        SessionPlacement,
+        write_stamp,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    owner = load_or_mint(tmp_path).device_id
+    # Exact comparison on a peer placement: an explicitly attached local
+    # fork would otherwise adopt the compatible contraction on cold reopen.
+    placement = SessionPlacement(mode="peer", home_device=owner)
+    write_stamp(tmp_path, MeshStamp(directory.name, home_device=owner, placement=placement))
+    teams = registries[1]
+    changed = team.model_copy(update={"members": []})
+    store = NotificationStore(tmp_path)
+    entered, released = Event(), Event()
+    owner_write = team_restore.write_owner_notice
+
+    def held_write(*args, **kwargs):
+        entered.set()
+        if not released.wait(timeout=5):
+            raise AssertionError("never released the notice writer")
+        return owner_write(*args, **kwargs)
+
+    async def wake_and_close(*, reattach: bool = False) -> list[dict[str, Any]]:
+        stream = ScriptedStream([_notice_reply()])
+        resumed = _session(tmp_path, registries, directory=directory, stream=stream)
+        try:
+            assert resumed.active_team is None
+            await _drive_notice_opening(resumed, stream, "wake")
+            if reattach:
+                # Provider finished while SQLite work is held; a successful
+                # attach then detach can't borrow the worker's mutable slot.
+                assert await asyncio.to_thread(entered.wait, 5)
+                teams.save_team(team)
+                resumed.attach_team(teams.get_team(team.id))
+                assert resumed.active_team_name == team.name
+                resumed.attach_team(None)
+                assert resumed.active_team is None
+        finally:
+            if reattach:
+                released.set()
+            await resumed.dispose()
+        items, _ = store.list_items(state="all", session_id=directory.name)
+        return items
+
+    teams.save_team(changed)
+    [first] = await wake_and_close()
+    store.apply("read", ids=[(first["id"], first["revision"])], via="explicit")
+    [repeat] = await wake_and_close()
+    assert repeat["id"] == first["id"] and repeat["read"]
+    teams.delete_team(team.id)
+    assert len(await wake_and_close()) == 2
+    teams.save_team(changed)
+    monkeypatch.setattr(team_restore, "write_owner_notice", held_write)
+    assert len(await wake_and_close(reattach=True)) == 3
+    # Restore the held hint as a cold reader would see it if the compatible
+    # binding were subsequently lost. The same changed cause is now a new episode.
+    write_session_attachment(directory, team=team.name, agent="", goal="")
+    teams.save_team(changed)
+    assert len(await wake_and_close()) == 4
+
+
+@pytest.mark.asyncio
+async def test_unattended_team_notice_ignores_peer_steering(tmp_path, registries, monkeypatch):
+    from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
+    from local_operator.notifications.store import NotificationStore
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory, team = await _bound_notice_fork(tmp_path, registries)
+    registries[1].save_team(team.model_copy(update={"members": []}))
+    dispatched, release = asyncio.Event(), asyncio.Event()
+
+    class HeldReply(ScriptedStream):
+        def __call__(self, request, signal):
+            events = super().__call__(request, signal)
+
+            async def stream():
+                dispatched.set()
+                await release.wait()
+                async for event in events:
+                    yield event
+
+            return stream()
+
+    resumed = _session(
+        tmp_path, registries, directory=directory, stream=HeldReply([_notice_reply()] * 2)
+    )
+    user_turn = asyncio.create_task(resumed.prompt("interactive opening"))
+    try:
+        assert resumed.active_team is None
+        await asyncio.wait_for(dispatched.wait(), timeout=5)
+        await resumed.receive_peer_message("peer steer", mode="steer")
+        release.set()
+        await user_turn
+        assert PEER_MESSAGE_MESSAGE_TYPE in resumed._run_input_types
+    finally:
+        release.set()
+        await resumed.dispose()
+    assert NotificationStore(tmp_path).list_items(session_id=directory.name)[0] == []

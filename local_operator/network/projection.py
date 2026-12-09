@@ -70,6 +70,13 @@ from local_operator.network.types import (
     peer_whole_int,
     row_needs_claim,
 )
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KIND,
+    NoticeClaim,
+    is_team_not_attached_item_key,
+    is_team_not_attached_key,
+    team_not_attached,
+)
 from local_operator.session.owner import SessionSeed
 from local_operator.session.placement import (
     SessionPlacement,
@@ -249,14 +256,11 @@ def _attention_block(value: Any) -> tuple[str, str] | None:
 NOTICES_MAX = 8
 
 
-def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | None:
-    """``notices: [{key, revision, priority, title, at}, ...]`` as tuples, else no claim.
+def _notices_block(value: Any) -> tuple[NoticeClaim, ...] | None:
+    """The bounded ``notices`` list, retaining ordinary titles and closed claims."""
 
-    Each entry follows :func:`_notice_block`'s refusal rule; a malformed entry is
-    dropped on its own, so one bad item cannot hide the others beside it. An
-    empty result is no claim (``None``), the same reading as an older owner's
-    row that has no key at all.
-    """
+    # Drop a malformed entry on its own; an empty result is the same as the
+    # missing key of an older owner.
     if not isinstance(value, list):
         return None
     parsed = tuple(
@@ -265,8 +269,8 @@ def _notices_block(value: Any) -> tuple[tuple[str, int, str, str, int], ...] | N
     return parsed or None
 
 
-def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
-    """One ``{key, revision, priority, title, at}`` notice as a tuple, else no claim.
+def _notice_block(value: Any) -> NoticeClaim | None:
+    """One legacy titled notice or a closed typed claim, else no claim.
 
     Same refusal rule as :func:`_attention_block`; the revision must be a real
     positive integer (a bool is not one) because it is the episode identity the
@@ -277,13 +281,31 @@ def _notice_block(value: Any) -> tuple[str, int, str, str, int] | None:
     """
     if not isinstance(value, dict):
         return None
-    key, title, revision = value.get("key"), value.get("title"), value.get("revision")
-    if not isinstance(key, str) or not key or not isinstance(title, str) or not title:
+    key, revision = value.get("key"), value.get("revision")
+    if not isinstance(key, str) or not key:
         return None
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+    if type(revision) is not int or revision < 1:
         return None
-    priority = value.get("priority")
-    at = value.get("at")
+    priority, at = value.get("priority"), value.get("at")
+    if {"kind", "code", "team_id"}.intersection(value):
+        # Do not downgrade an unknown kind, a partial typed entry, or a
+        # typed entry that tries to carry a title/body beside its closed data.
+        if (
+            value.keys() != {"key", "revision", "priority", "at", "kind", "code", "team_id"}
+            or value["kind"] != TEAM_NOT_ATTACHED_KIND
+            or not is_team_not_attached_item_key(key)
+            or not 1 <= revision <= 2**63 - 1  # SQLite int64
+            or not isinstance(priority, str)
+            or priority not in ("high", "normal", "low")
+            or type(at) is not int
+            or not 1 <= at <= 2**63 - 1
+        ):
+            return None
+        claim = team_not_attached(value["code"], value["team_id"])
+        return (key, revision, priority, claim, at) if claim is not None else None
+    title = value.get("title")
+    if is_team_not_attached_key(key) or not isinstance(title, str) or not title:
+        return None
     at_ms = at if isinstance(at, int) and not isinstance(at, bool) and at > 0 else 0
     return (
         key[:256],
@@ -385,7 +407,7 @@ class PeerRow:
     #: The origin-only completion/notice facts (``notifications/remote_attention``),
     #: parsed by :func:`_attention_block`/:func:`_notices_block`. ``None`` is no claim.
     attention: tuple[str, str] | None = None
-    notices: tuple[tuple[str, int, str, str, int], ...] | None = None
+    notices: tuple[NoticeClaim, ...] | None = None
     #: ``attention_unknown: true`` — the owner's completion read failed, so a
     #: missing ``attention`` says nothing (R2-m2). Only a real ``True`` counts.
     attention_unknown: bool = False

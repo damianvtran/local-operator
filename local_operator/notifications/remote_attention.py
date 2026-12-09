@@ -88,8 +88,8 @@ A FORWARDED NOTICE MUST BE NEW AND THE OPERATOR'S. Three filters, same date:
   baseline for that device (:func:`origin_baseline_ms`), writing the row with
   the owner's timestamp rather than "now". A notice with no ``at`` (an owner
   older than this rule) cannot prove it is new, so it is not raised. A
-  forwarded OPEN ASK (``remote-ask:``) is exempt: it is still awaiting the
-  operator, not history (QA round 3, Q3-1; see ``RemoteAttentionWatcher.observe``).
+  forwarded OPEN ASK (``remote-ask:``) or current typed team-restore refusal
+  is exempt: it is still outstanding, not history (``RemoteAttentionWatcher.observe``).
 
 A notice passes its own priority through, so a ``high`` notice on the node is a
 banner-eligible ``high`` row here, raised through the item ladder
@@ -119,6 +119,14 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.atomic_files import atomic_write_text
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KIND,
+    TeamNotAttached,
+    is_team_not_attached_item_key,
+    is_team_not_attached_key,
+    team_not_attached,
+    team_not_attached_wire_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -574,6 +582,30 @@ def notice_target(
     return operator_device_id, False, True
 
 
+def team_restore_origin_matches(
+    origin: Any, placement: Any, *, source_device: str, owner_device: str
+) -> bool:
+    """Only the original authenticated peer-create relationship, never a move.
+
+    Check this at BOTH ends. The caller supplies the actual link viewer on the
+    owner, or the local identity and authenticated owner on the recipient.
+    A catalogue stamp is not proof by itself: the recipient also requires its
+    local create ACK receipt. A node-local operator binding is not this route.
+    """
+    return bool(
+        source_device
+        and owner_device
+        and source_device != owner_device
+        and isinstance(origin, dict)
+        and origin.get("kind") == "user"
+        and origin.get(STARTED_BY_FIELD) == OPERATOR_STARTED
+        and origin.get("source_device") == source_device
+        and origin.get("source_session_id") == ""
+        and getattr(placement, "mode", None) == "peer"
+        and getattr(placement, "home_device", None) == owner_device
+    )
+
+
 def stamp_rows_for_viewer(
     root: Path,
     rows: Sequence[dict[str, Any]],
@@ -581,6 +613,7 @@ def stamp_rows_for_viewer(
     *,
     operator_viewer: bool = False,
     self_device_id: str = "",
+    team_restore_viewer: bool = False,
 ) -> None:
     """Add ``attention``/``notices`` to the rows whose ORIGIN is the viewer. In place.
 
@@ -724,42 +757,69 @@ def stamp_rows_for_viewer(
         if store is not None and is_non_agent_session(
             Path(root), session_id, row.get("origin"), started_here=session_id in via_operator
         ):
-            notices += _newest_notices(store, session_id)
+            typed = False
+            if team_restore_viewer:
+                from local_operator.session.placement import SessionPlacement
+
+                typed = team_restore_origin_matches(
+                    row.get("origin"),
+                    SessionPlacement.from_json(row.get("placement")),
+                    source_device=viewer_device_id,
+                    owner_device=self_device_id,
+                ) and is_non_agent_session(
+                    Path(root), session_id, row.get("origin"), started_here=True
+                )
+            notices += _newest_notices(store, session_id, include_team_restore=typed)
         if notices:
             row["notices"] = notices[:NOTICES_ON_WIRE]
 
 
-def _newest_notices(store: Any, session_id: str) -> list[dict[str, Any]]:
+def _newest_notices(
+    store: Any, session_id: str, *, include_team_restore: bool = False
+) -> list[dict[str, Any]]:
     """The newest unread, forwardable items of ``session_id``, as wire blocks.
 
-    At most :data:`NOTICES_ON_WIRE`, newest content first (the store's
-    ``updated_at DESC`` order), so a reader that cuts the list keeps the newest.
+    At most :data:`NOTICES_ON_WIRE`: the current eligible typed episode, then
+    ordinary notices newest content first. A historical refusal never competes
+    with an ordinary notice for these slots.
     """
     try:
-        items, _cursor = store.list_items(state="unread", session_id=session_id, limit=_NOTICE_SCAN)
+        items = store.remote_notice_candidates(
+            session_id, _NOTICE_SCAN, include_team_restore=include_team_restore
+        )
     except Exception:  # noqa: BLE001
         logger.debug("remote attention: inbox read failed for %s", session_id, exc_info=True)
         return []
     out: list[dict[str, Any]] = []
     for item in items:
         key = str(item.get("key") or "")
-        if key.startswith(NOT_FORWARDED_PREFIXES):
+        wire_key = team_not_attached_wire_key(key) if include_team_restore else None
+        if wire_key is None and (
+            key.startswith(NOT_FORWARDED_PREFIXES) or is_team_not_attached_key(key)
+        ):
             continue
-        out.append(
-            {
-                # A keyless item is its own topic on the owner (every write is a new
-                # row), so its id stands in for the key — the same "one row per
-                # owner item" on the origin.
-                "key": key or str(item.get("id") or ""),
-                "revision": int(item.get("revision") or 1),
-                "priority": str(item.get("priority") or "normal"),
-                "title": str(item.get("title") or ""),
-                # The item's OWN time (ms, this device's clock), so the origin
-                # can refuse a backfill and keep the original timestamp rather
-                # than stamping the sync moment (module doc, "NO BACKFILL").
-                "at": int(item.get("updated_at") or 0),
-            }
-        )
+        block = {
+            # A keyless item is its own topic on the owner (every write is a new
+            # row), so its id stands in for the key — the same "one row per
+            # owner item" on the origin.
+            "key": wire_key or key or str(item.get("id") or ""),
+            "revision": int(item.get("revision") or 1),
+            "priority": str(item.get("priority") or "normal"),
+            # The item's OWN time, so the origin can refuse a backfill.
+            "at": int(item.get("updated_at") or 0),
+        }
+        if wire_key is not None:
+            # The storage discriminator is also hidden from ordinary export;
+            # a non-typed row can never fall through and carry local prose.
+            claim = team_not_attached(
+                item.get("team_restore_code"), item.get("team_restore_team_id")
+            )
+            if claim is None or block["revision"] != 1:
+                continue
+            block.update(kind=TEAM_NOT_ATTACHED_KIND, code=claim.code, team_id=claim.team_id)
+        else:
+            block["title"] = str(item.get("title") or "")
+        out.append(block)
         if len(out) >= NOTICES_ON_WIRE:
             break
     return out
@@ -1087,7 +1147,7 @@ def raise_notice_item(
     write. A deliverable ``high`` write is handed to the item ladder off-thread
     (``deliver``), so it banners exactly once machine-wide.
     """
-    if not session_id or not device_id or not key or not title:
+    if not session_id or not device_id or not key or not title or is_team_not_attached_key(key):
         return None
     try:
         if not _inbox_reads_here():
@@ -1133,6 +1193,48 @@ def raise_notice_item(
         return str(result.action)
     except Exception:  # noqa: BLE001
         logger.warning("remote attention: could not raise notice for %s", session_id, exc_info=True)
+        return None
+
+
+def _raise_team_restore_notice(
+    root: Path,
+    *,
+    session_id: str,
+    device_id: str,
+    key: str,
+    revision: int,
+    priority: str,
+    claim: TeamNotAttached,
+    name: str,
+    at_ms: int,
+) -> str | None:
+    """Mirror an attested typed edge, rendering ONLY on the receiving device."""
+    if not device_id or not session_id or not is_team_not_attached_item_key(key):
+        return "skipped"
+    try:
+        if not _inbox_reads_here():
+            return "skipped"
+        from local_operator.notifications.store import NotificationStore
+        from local_operator.notifications.team_restore import render_notice
+
+        title, body = render_notice(root, claim)
+        result = NotificationStore(root).mirror_team_restore_notice(
+            session_id,
+            key=notice_key(device_id, session_id, key),
+            revision=revision,
+            title=title,
+            body_md=body,
+            priority=priority,
+            session_title=name,
+            at_ms=at_ms,
+        )
+        if result is None:
+            return "unchanged"
+        if priority == "high":
+            _deliver_async(root, result, session_id=session_id, title=title, body=body)
+        return str(result.action)
+    except Exception:  # noqa: BLE001 — another existing-notice poll can retry the item
+        logger.warning("remote attention: typed notice write failed", exc_info=True)
         return None
 
 
@@ -1241,6 +1343,25 @@ class RemoteAttentionWatcher:
                 self.root, (str(getattr(row, "owner_device", "") or "") for row in rows)
             )
             for notice in notices:
+                if notice.team_restore is not None:
+                    # The owner serves only the current unread unresolved
+                    # episode, not history. It is actionable at first contact
+                    # regardless of timestamps; the mirror's durable revision
+                    # receipt, not this process's baseline, prevents replay.
+                    outcome = _raise_team_restore_notice(
+                        self.root,
+                        session_id=notice.session_id,
+                        device_id=notice.device_id,
+                        key=notice.key,
+                        revision=notice.revision,
+                        priority=notice.priority,
+                        claim=notice.team_restore,
+                        name=notice.name,
+                        at_ms=notice.at_ms,
+                    )
+                    if outcome is None:
+                        self._notice.pop((notice.device_id, notice.session_id, notice.key), None)
+                    continue
                 baseline = baselines.get(notice.device_id)
                 if baseline is None:
                     baseline = origin_baseline_ms(self.root, notice.device_id)
