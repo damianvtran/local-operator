@@ -1834,7 +1834,11 @@ async def test_unattended_team_restore_inbox(
     tmp_path, registries, monkeypatch, case, trigger, count
 ):
     from local_operator.network.identity import load_or_mint
-    from local_operator.notifications.remote_attention import stamp_rows_for_viewer
+    from local_operator.notification_claims import TEAM_NOT_ATTACHED_FIELD
+    from local_operator.notifications.remote_attention import (
+        stamp_rows_for_viewer,
+        stamp_team_restore_claims,
+    )
     from local_operator.notifications.store import NotificationStore
     from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
     from local_operator.session.placement import (
@@ -1897,9 +1901,17 @@ async def test_unattended_team_restore_inbox(
             [row],
             "d_origin",
             self_device_id=peer_stamp.home_device,
-            team_restore_viewer=True,
         )
-        assert "notices" not in row  # Agent origin or no provable stable ID.
+        assert "notices" not in row  # Ordinary notice/ask rules did not widen.
+        stamp_team_restore_claims(tmp_path, [row], owner_device=peer_stamp.home_device)
+        if case == "agent-started-peer":
+            assert row[TEAM_NOT_ATTACHED_FIELD] == {
+                "kind": "team_not_attached",
+                "code": "changed",
+                "team_id": team.id,
+            }
+        else:
+            assert TEAM_NOT_ATTACHED_FIELD not in row  # No provable stable ID.
 
 
 @pytest.mark.asyncio

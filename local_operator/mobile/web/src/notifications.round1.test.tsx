@@ -11,6 +11,7 @@ import type { Capabilities, NotificationDetail, NotificationItem, NotificationsB
 let capability: Capabilities | null = null;
 let block: NotificationsBlock | undefined = undefined;
 const listeners = new Set<() => void>();
+const retainList = vi.fn(() => () => {});
 /** Deliver a list frame: the reel's refetch signal is the block's numbers. */
 function frame(next: NotificationsBlock) {
 	block = next;
@@ -29,7 +30,8 @@ vi.mock("./store", async (importOriginal) => {
 			react.useEffect(() => { listeners.add(bump); return () => { listeners.delete(bump); }; }, []);
 			return block;
 		},
-		retainSessionListStream: () => () => {},
+		retainSessionListStream: retainList,
+		retainConfigStream: () => () => {},
 	};
 });
 
@@ -47,6 +49,8 @@ vi.mock("./api", async (importOriginal) => {
 });
 
 const api = await import("./api");
+const { App } = await import("./app");
+const { navigate } = await import("./router");
 const { NotificationsScreen } = await import("./screens/notifications");
 const { NotificationDetailScreen } = await import("./screens/notification-detail");
 const { SessionListScreen } = await import("./screens/session-list");
@@ -105,6 +109,7 @@ beforeEach(() => {
 afterEach(() => {
 	cleanup();
 	vi.clearAllMocks();
+	vi.unstubAllGlobals();
 	listeners.clear();
 	history.replaceState(null, "", "#/");
 });
@@ -252,7 +257,134 @@ describe("detail", () => {
 		cleanup();
 		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: true }));
 		render(<NotificationDetailScreen itemId="n_x" />);
-		expect(((await screen.findByRole("button", { name: "Open conversation" })) as HTMLButtonElement).disabled).toBe(false);
+		const open = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(open.disabled).toBe(false);
+		fireEvent.click(open);
+		expect(window.location.hash).toBe("#/s/abcdefabcdef");
+	});
+
+	it("opens typed history only on click, pages by receipt, and retains detail on refusal", async () => {
+		const get = vi.mocked(api.getNotification);
+		get.mockResolvedValue(detail({ runtime_live: false, durable: false, receipt_open_status: "available" }));
+		const fetchPage = vi.fn()
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "tail?", text: "Issuer tail" }], has_more: true }))
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "older", text: "Issuer older" }], has_more: true }))
+			.mockResolvedValueOnce(Response.json({ error: "remote_forbidden", code: "remote_forbidden" }, { status: 403 }));
+		vi.stubGlobal("fetch", fetchPage);
+		render(<NotificationDetailScreen itemId="n_x" />);
+		const open = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(open.disabled).toBe(false);
+		expect(fetchPage).not.toHaveBeenCalled();
+		expect(retainList).not.toHaveBeenCalled();
+		fireEvent.click(open);
+		expect(await screen.findByText("Issuer tail")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+		expect(await screen.findByText("Issuer older")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+		expect(await screen.findByText("This conversation can’t be opened from this notification.")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "Open conversation" })).toBeNull();
+		expect(screen.queryByText("Issuer older")).toBeNull();
+		expect(screen.getByText("Body.")).toBeTruthy();
+		expect(fetchPage.mock.calls.map(([path]) => path)).toEqual([
+			"/api/notifications/n_x/history",
+			"/api/notifications/n_x/history?before=tail%3F",
+			"/api/notifications/n_x/history?before=older",
+		]);
+		expect(window.location.hash).toBe("#/");
+		expect(get).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not let a local flag enable Open for a denied typed receipt", async () => {
+		vi.mocked(api.getNotification).mockResolvedValue(detail({ receipt_open_status: "denied", durable: true }));
+		render(<NotificationDetailScreen itemId="n_x" />);
+		expect(await screen.findByText("This conversation can’t be opened from this notification.")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "Open conversation" })).toBeNull();
+		expect(retainList).not.toHaveBeenCalled();
+	});
+
+	it("offers an intentional check and retries the same failed action without discarding rows", async () => {
+		vi.mocked(api.getNotification).mockResolvedValue(detail({ receipt_open_status: "unverified" }));
+		const unreachable = () => Response.json({ error: "remote_unreachable", code: "remote_unreachable" }, { status: 503 });
+		const fetchPage = vi.fn()
+			.mockResolvedValueOnce(unreachable())
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "tail?", text: "Issuer tail" }], has_more: true }))
+			.mockResolvedValueOnce(unreachable())
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "older", text: "Issuer older" }], has_more: false }));
+		vi.stubGlobal("fetch", fetchPage);
+		render(<NotificationDetailScreen itemId="n_x" />);
+		const open = await screen.findByRole("button", { name: "Open conversation" });
+		expect(document.getElementById(open.getAttribute("aria-describedby")!)?.textContent)
+			.toBe("Access hasn’t been verified. Open conversation to check.");
+		expect(fetchPage).not.toHaveBeenCalled();
+		expect(retainList).not.toHaveBeenCalled();
+		fireEvent.click(open);
+		expect((await screen.findByRole("alert")).textContent).toBe("this computer could not be reached");
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+		expect(await screen.findByText("Issuer tail")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+		expect((await screen.findByRole("alert")).textContent).toBe("Couldn’t load earlier messages");
+		expect(screen.getByText("Issuer tail")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+		expect(await screen.findByText("Issuer older")).toBeTruthy();
+		expect(screen.getAllByText("Issuer tail")).toHaveLength(1);
+		expect(fetchPage.mock.calls.map(([path]) => path)).toEqual([
+			"/api/notifications/n_x/history", "/api/notifications/n_x/history",
+			"/api/notifications/n_x/history?before=tail%3F", "/api/notifications/n_x/history?before=tail%3F",
+		]);
+	});
+
+	it("uses real router history: Back, Escape and Close focus Open on the same receipt", async () => {
+		const get = vi.mocked(api.getNotification);
+		get.mockResolvedValue(detail({ read: true, receipt_open_status: "available" }));
+		vi.mocked(api.getNotifications).mockResolvedValue(page([]));
+		const fetchPage = vi.fn(async (_path: string) => Response.json({ entries: [{ id: "tail", text: "Issuer tail" }], has_more: false }));
+		vi.stubGlobal("fetch", fetchPage);
+		history.replaceState(null, "", "#/notifications");
+		navigate("/notifications/n_x");
+		const initial = render(<App />);
+		const open = await screen.findByRole("button", { name: "Open conversation" });
+		const pop = async (dispatch: () => void) => {
+			await act(async () => {
+				const arrived = new Promise<void>(resolve => window.addEventListener("popstate", () => resolve(), { once: true }));
+				dispatch();
+				await arrived;
+			});
+		};
+		const sameNotice = (requests: number) => {
+			expect(location.hash).toBe("#/notifications/n_x");
+			expect(screen.queryByRole("dialog")).toBeNull();
+			expect(screen.getByText("Body.")).toBeTruthy();
+			expect(fetchPage).toHaveBeenCalledTimes(requests);
+			expect(get).toHaveBeenCalledTimes(1);
+			expect(api.patchNotifications).not.toHaveBeenCalled();
+		};
+		for (const [index, dispatch] of [
+			() => history.back(),
+			() => fireEvent.keyDown(window, { key: "Escape" }),
+			() => fireEvent.click(screen.getByRole("button", { name: "close sheet" })),
+		].entries()) {
+			fireEvent.click(open);
+			expect(await screen.findByText("Issuer tail")).toBeTruthy();
+			expect(location.hash).toBe("#/notifications/n_x");
+			await pop(dispatch);
+			sameNotice(index + 1);
+			expect(document.activeElement).toBe(open);
+			await pop(() => history.forward());
+			sameNotice(index + 1);
+			if (index < 2) await pop(() => history.back());
+		}
+		// Simulate a reload on the dormant entry: only the notice may load.
+		initial.unmount();
+		render(<App />);
+		await screen.findByRole("button", { name: "Open conversation" });
+		expect(fetchPage).toHaveBeenCalledTimes(3);
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole("dialog")).toBeNull();
+		await pop(() => history.back());
+		expect(location.hash).toBe("#/notifications/n_x");
+		await pop(() => history.back());
+		expect(location.hash).toBe("#/notifications");
+		expect(fetchPage.mock.calls.map(([path]) => path)).toEqual(Array(3).fill("/api/notifications/n_x/history"));
 	});
 
 	it("RW8: drops a non-http link and keys duplicate URLs apart", async () => {

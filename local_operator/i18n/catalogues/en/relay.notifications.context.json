@@ -336,6 +336,16 @@
     "note": "Owned relay SPA copy for the phone-browser Notifications inbox (#/notifications; docs/design/notifications-inbox.md §9). Opens the conversation the item came from.",
     "maxCells": 24
   },
+  "relay.notifications.detail.receipt_open_unverified": {
+    "role": "persistent guidance beside Open conversation",
+    "tone": "Neutral, not an error or offline assertion. Full sentences.",
+    "note": "On phone notification detail, access to the conversation has not been verified. Tapping the Open conversation button will check access. Use the local button's name. No placeholders; may wrap."
+  },
+  "relay.notifications.detail.receipt_open_denied": {
+    "role": "persistent status in place of Open conversation",
+    "tone": "Neutral, definitive for this notification only. Full sentence.",
+    "note": "On phone notification detail, this notification cannot open the conversation due to current permission or ownership evidence. Do not imply that the conversation is deleted, offline, or unavailable everywhere. No placeholders; may wrap."
+  },
   "relay.notifications.detail.mark_read": {
     "role": "button",
     "tone": "Sentence case; no trailing period on a label.",

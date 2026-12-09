@@ -1477,9 +1477,12 @@ export interface NotificationItem {
 		dismissible: boolean;
 	} | null;
 	actions: { dismiss: boolean; answer: boolean; read: boolean };
-	/** Relay-only, like `/api/asks`: can the relay reach that conversation now. */
+	/** Relay-only, like `/api/asks`: local runtime and local transcript facts. */
 	runtime_live?: boolean;
 	durable?: boolean;
+	/** Present only for typed receipts. Open must use their receipt-qualified reader. */
+	receipt_open_available?: boolean;
+	receipt_open_status?: "available" | "unverified" | "denied";
 	/** Detail answers only. */
 	body_md?: string;
 	links?: { label: string; url: string }[];
