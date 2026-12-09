@@ -14366,6 +14366,8 @@ class RelayServer:
 
     def _stream_pump(self, stream: _Stream) -> None:
         """Push the owner's frames to the opening relay until either end goes."""
+        from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
+
         dialect = stream.dial
         assert dialect is not None
         while not stream.closed and not self._stop.is_set():
@@ -14374,7 +14376,28 @@ class RelayServer:
                 if dialect.eof:
                     break
                 continue
-            if stream.link is None or not stream.link.send(
+            link = stream.link
+            if link is None:
+                break
+            data = frame.get("data")
+            if (
+                frame.get("op") == "event"
+                and isinstance(data, dict)
+                and data.get("type") == "notice"
+                and data.get("code") in TEAM_RESTORE_NOTICE_CODES
+            ):
+                # The attach grant was captured at open. Use the current grant
+                # and owner scope, just as a fresh transcript read does. This
+                # isn't atomic with the send/transport queue and doesn't fence
+                # other stream frames (including the generic prompt reply).
+                try:
+                    self.authorizer.check(
+                        link.context,
+                        {"op": "net_session_history", "session_id": stream.session_id},
+                    )
+                except Refusal:
+                    continue
+            if not link.send(
                 {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
             ):
                 break

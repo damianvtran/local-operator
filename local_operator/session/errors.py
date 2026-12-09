@@ -5,6 +5,8 @@ Never certify a message by its wording: an arbitrary RuntimeError may contain
 socket addresses, credentials or another conversation's identity.
 """
 
+from typing import TYPE_CHECKING
+
 # The two departure phrases, imported rather than retyped, so the sentence this
 # module picks and the phrase the runtime publishes cannot drift apart: the
 # table below is keyed on them, and a reworded phrase must fail at import time
@@ -16,11 +18,23 @@ from local_operator.session.runtime.types import (
     LEAVING_ON_SIGNAL,
 )
 
+if TYPE_CHECKING:
+    from local_operator.i18n.messages import Msg
+
+
+# The catalogue ids emitted for a placed team's prompt refusal. Match the typed
+# notice, never its translated prose or a capability claimed by the viewer.
+TEAM_RESTORE_NOTICE_CODES = (
+    "session.attachment.team_authority_missing",
+    "session.attachment.team_definition_changed",
+    "session.attachment.team_definition_missing",
+)
+
 
 class AttachmentUnavailable(ValueError):
     code = "unresolved_attachment"
 
-    def __init__(self, detail: str = "") -> None:
+    def __init__(self, detail: str = "", *, team_restore_copy: "Msg | None" = None) -> None:
         # Keyed (``session.attachment.refusal``) and rebuilt from ``code`` on
         # the viewer (:func:`admission_error`), so the peer and the owner read
         # the same remedy. It names the explicit re-attach (``/team <name>``)
@@ -39,7 +53,10 @@ class AttachmentUnavailable(ValueError):
         # and is sanitised again by :func:`admission_error`, the same carriage
         # ``error_name``/``error_report`` use; absent, the sentence is bare.
         self.detail = detail
-        sentence = render_resolved(session_attachment.refusal())
+        # The localized notice is only for other held-team refusals. Widening
+        # already has its own typed detail and must not start a second notice.
+        self.team_restore_copy = team_restore_copy if not detail else None
+        sentence = render_resolved(self.team_restore_copy or session_attachment.refusal())
         # i18n: ignore technical diagnostic appended verbatim (local definition names)
         super().__init__(f"{sentence} ({detail})" if detail else sentence)
 

@@ -3,5 +3,9 @@
   "session.attachment.reason_authority": "không thể xác minh quyền hạn đã ghi nhận của nhóm trên thiết bị này (phiên có từ trước khi có bước kiểm tra quyền hạn nhóm, hoặc được chuyển đến mà không kèm dữ liệu nhóm).",
   "session.attachment.reason_unavailable": "định nghĩa hoặc quyền hạn đã ghi nhận của nhóm không có trên thiết bị này.",
   "session.attachment.agent_unrestored": "Hồ sơ {agent} chưa được gắn: định nghĩa của hồ sơ này không có trên thiết bị này. Chỉ người vận hành mới có thể gắn lại, bằng cách chạy /agent {agent} trong khung soạn thảo của phiên này.",
-  "session.attachment.refusal": "Không thể khôi phục nhóm hoặc hồ sơ của phiên này nên tin nhắn chưa được gửi. Gắn lại bằng cách chạy /team <name> hoặc /agent <name> trong phiên này, hoặc tách ra bằng /team clear hoặc /agent clear."
+  "session.attachment.refusal": "Không thể khôi phục nhóm hoặc hồ sơ của phiên này nên tin nhắn chưa được gửi. Gắn lại bằng cách chạy /team <name> hoặc /agent <name> trong phiên này, hoặc tách ra bằng /team clear hoặc /agent clear.",
+  "session.attachment.team_definition_changed": "Định nghĩa của nhóm {team} đã thay đổi nên nhóm không hoạt động ở đây. Kiểm tra định nghĩa rồi chạy /team {team} để gắn lại nhóm.",
+  "session.attachment.team_definition_missing": "Nhóm {team} chưa có sẵn ở đây. Chờ đồng bộ xong các định nghĩa rồi thử lại.",
+  "session.attachment.team_authority_missing": "Nhóm {team} không hoạt động ở đây vì không thể xác minh việc gắn nhóm. Để gắn nhóm thủ công, chạy /team {team}.",
+  "session.attachment.team_restore_unverified": "Nhóm của phiên này không hoạt động ở đây vì không xác minh được việc gắn nhóm. Chỉ người vận hành mới có thể gắn lại nhóm bằng /team."
 }

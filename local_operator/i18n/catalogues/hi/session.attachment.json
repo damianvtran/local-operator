@@ -3,5 +3,9 @@
   "session.attachment.reason_authority": "इसका दर्ज अधिकार इस डिवाइस पर सत्यापित नहीं हो सका (सत्र टीम-अधिकार जाँच से पहले का है या टीम रिकॉर्ड के बिना पहुँचा)।",
   "session.attachment.reason_unavailable": "इसकी परिभाषा या दर्ज अधिकार इस डिवाइस पर उपलब्ध नहीं है।",
   "session.attachment.agent_unrestored": "प्रोफ़ाइल {agent} अटैच नहीं है: इसकी परिभाषा इस डिवाइस पर उपलब्ध नहीं है। इसे फिर से केवल ऑपरेटर ही अटैच कर सकता है — इस सत्र के कंपोज़र में /agent {agent} चलाकर।",
-  "session.attachment.refusal": "इस सत्र की टीम या प्रोफ़ाइल रीस्टोर नहीं हो सकी, इसलिए संदेश नहीं भेजा गया। इसे फिर से अटैच करने के लिए इस सत्र में /team <name> या /agent <name> चलाएँ, या /team clear या /agent clear से अलग करें।"
+  "session.attachment.refusal": "इस सत्र की टीम या प्रोफ़ाइल रीस्टोर नहीं हो सकी, इसलिए संदेश नहीं भेजा गया। इसे फिर से अटैच करने के लिए इस सत्र में /team <name> या /agent <name> चलाएँ, या /team clear या /agent clear से अलग करें।",
+  "session.attachment.team_definition_changed": "टीम {team} की परिभाषा बदल गई है और टीम यहाँ सक्रिय नहीं है। परिभाषा की जाँच करें, फिर टीम को दोबारा अटैच करने के लिए /team {team} चलाएँ।",
+  "session.attachment.team_definition_missing": "टीम {team} अभी यहाँ उपलब्ध नहीं है। परिभाषाएँ सिंक होने तक इंतज़ार करें, फिर से कोशिश करें।",
+  "session.attachment.team_authority_missing": "टीम {team} यहाँ सक्रिय नहीं है क्योंकि उसके अटैचमेंट की पुष्टि नहीं हो सकी। अगर इसे अटैच करना चाहते हैं, तो /team {team} चलाएँ।",
+  "session.attachment.team_restore_unverified": "इस सत्र की टीम यहाँ सक्रिय नहीं है क्योंकि उसके अटैचमेंट की पुष्टि नहीं हो सकी। सिर्फ़ ऑपरेटर ही /team चलाकर उसे दोबारा अटैच कर सकता है।"
 }

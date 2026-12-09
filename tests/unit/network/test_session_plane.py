@@ -4774,6 +4774,122 @@ def _await_frontend_sync(client: _StreamClient, *, cap_s: float = 60.0) -> dict[
     )
 
 
+@pytest.mark.parametrize("remove_view", [False, True], ids=["current-view", "removed-view"])
+def test_team_restore_refusal_stays_generic_except_in_its_view(
+    peer_pair: Devices, monkeypatch: pytest.MonkeyPatch, remove_view: bool
+) -> None:
+    from local_operator.i18n.keys.session_attachment import team_definition_changed
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.placement import MeshStamp, write_stamp
+
+    owner, head, host, port = peer_pair
+    network, _, _ = _pair(peer_pair, monkeypatch, role="drive")
+    _seed(owner.root, SESSION)
+    write_stamp(owner.root, MeshStamp(SESSION, network.network_id, owner.identity.device_id))
+    refusal = AttachmentUnavailable(team_restore_copy=team_definition_changed(team="sparrow"))
+    generic = str(AttachmentUnavailable())
+
+    staged = threading.Event()
+    fence_admitted = threading.Event()
+    finish_prompt = threading.Event()
+    view_removed = threading.Event()
+    role_capabilities = relay.PeerLink.role_capabilities
+    accept_frame = owner._accept_stream_frame
+
+    def current_grant(link: relay.PeerLink) -> set[str]:
+        capabilities = role_capabilities(link)
+        if link.server is owner and link.device_id == head.identity.device_id:
+            if view_removed.is_set():
+                return capabilities - {"view"}
+        return capabilities
+
+    def track_fence(link: relay.PeerLink, frame: dict[str, Any], stream_id: str) -> dict[str, Any]:
+        receipt = accept_frame(link, frame, stream_id)
+        if frame["frame"].get("text") == "fence":
+            fence_admitted.set()
+        return receipt
+
+    async def refuse(_handle: _Handle, text: str, **_kwargs: Any) -> None:
+        if text == "fence":
+            raise AttachmentUnavailable()
+        if text == "staged refusal":
+            staged.set()
+            assert await asyncio.to_thread(finish_prompt.wait, 10)
+        raise refusal
+
+    monkeypatch.setattr(relay.PeerLink, "role_capabilities", current_grant)
+    monkeypatch.setattr(owner, "_accept_stream_frame", track_fence)
+    monkeypatch.setattr(_Handle, "prompt", refuse)
+    served = _serve(monkeypatch, owner.root)
+    try:
+        _warm(owner.root, SESSION)
+        _viewer(head)
+        link = _dial_to(head, network, host, port)
+        prompt = {"op": "prompt", "req": 2, "session_id": SESSION, "text": "not admitted"}
+        error = {"op": "error", "req": 2, "message": generic, "error_code": refusal.code}
+        forwarded = link.request({"op": "net_forward", "req": 9, "frame": prompt})
+        assert forwarded == {
+            "op": "error",
+            "req": 9,
+            "message": generic,
+            "detail": {"frame": error},
+        }
+
+        with contextlib.closing(_StreamClient(head.root)) as client:
+            assert (
+                client.open_stream(
+                    owner.identity.device_id, SESSION, frontend_state=True, events=True
+                )["op"]
+                == "ack"
+            )
+            assert (client.recv() or {}).get("op") == "welcome"
+            _await_frontend_sync(client)
+            client.send({**prompt, "text": "staged refusal"})
+            assert staged.wait(10), "the disposable runtime never entered prompt admission"
+            # Admit a chained, generic-only fixture reply while VIEW still
+            # holds. It fences output from the first prompt even after removal.
+            client.send({**prompt, "req": 3, "text": "fence"})
+            assert fence_admitted.wait(10), "the plain refusal fence was not forwarded"
+            if remove_view:
+                view_removed.set()
+            finish_prompt.set()
+            replies = []
+            notices = []
+            for _ in range(40):
+                frame = client.recv()
+                assert frame is not None, (replies, notices)
+                if frame.get("req") in (2, 3):
+                    replies.append(frame)
+                    if frame["req"] == 3:
+                        break
+                elif frame.get("data", {}).get("type") == "notice":
+                    notices.append(frame["data"])
+            assert replies == [error, {**error, "req": 3}]
+            assert notices == (
+                []
+                if remove_view
+                else [
+                    {
+                        "type": "notice",
+                        "text": str(refusal),
+                        "kind": "warning",
+                        "code": "session.attachment.team_definition_changed",
+                        "params": {"team": "sparrow"},
+                        "headline": "",
+                    }
+                ]
+            )
+            if remove_view:
+                fresh = link.request(
+                    {"op": "net_session_history", "req": 10, "session_id": SESSION}
+                )
+                assert fresh is not None
+                assert fresh["op"] == "error" and "'view' capability" in fresh["message"]
+    finally:
+        finish_prompt.set()
+        _stop_all(served)
+
+
 def test_the_stream_is_a_pass_through_and_quitting_it_leaves_the_peer_running(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
