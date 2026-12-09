@@ -145,9 +145,23 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # .github/workflows/full-suite.yml), so this is the targeted run a PR records
 # under `## Targeted test evidence`. Same merge-base rule as check-changed;
 # the selection rules and the always-on guard list live in the script.
+#
+# The pytest interpreter is NOT pinned here: the script resolves $TEST_PYTHON,
+# then ./.venv, then the primary checkout's .venv (a `.worktrees/<name>` has no
+# venv of its own and must never symlink one), refuses unless it imports this
+# checkout's local_operator, and names the choice in the evidence. `PYTHON` is
+# taken above, hence TEST_PYTHON. The script is stdlib-only, so it is launched
+# with the first interpreter of that same chain that exists (python3 last).
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
-	.venv/bin/python scripts/affected_tests.py --since "$$base" --python .venv/bin/python --evidence
+	common="$$(git rev-parse --git-common-dir 2>/dev/null)"; \
+	launcher=python3; \
+	for candidate in "$$TEST_PYTHON" .venv/bin/python "$$common/../.venv/bin/python"; do \
+		if [ -n "$$candidate" ] && command -v "$$candidate" >/dev/null 2>&1; then \
+			launcher="$$candidate"; break; \
+		fi; \
+	done; \
+	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test

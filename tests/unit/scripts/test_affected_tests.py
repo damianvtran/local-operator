@@ -490,9 +490,19 @@ class _FakePopen:
     """Records the argv main() launches; prints a canned pytest summary."""
 
     launched: list[list[str]] = []
+    envs: list[dict[str, str]] = []
+    # (exists, mode) of the child's TMPDIR at launch time: it must be a live
+    # private dir while the child runs, and gone once main() returns.
+    tmp_seen: list[tuple[bool, int]] = []
 
-    def __init__(self, argv: list[str], **_: object) -> None:
+    def __init__(self, argv: list[str], **kwargs: object) -> None:
         type(self).launched.append(list(argv))
+        raw = kwargs.get("env")
+        env: dict[str, str] = dict(raw) if isinstance(raw, dict) else {}
+        type(self).envs.append(env)
+        tmp = env.get("TMPDIR", "")
+        exists = bool(tmp) and os.path.isdir(tmp)
+        type(self).tmp_seen.append((exists, os.stat(tmp).st_mode & 0o777 if exists else 0))
         self.stdout = iter(["1 passed in 0.0s\n"])
 
     def wait(self) -> int:
@@ -502,10 +512,30 @@ class _FakePopen:
 def _main_argv(
     tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *extra: str
 ) -> tuple[list[list[str]], str]:
+    launched, out, _ = _main_run(tree, monkeypatch, capsys, *extra)
+    return launched, out
+
+
+def _main_run(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *extra: str
+) -> tuple[list[list[str]], str, str]:
     _FakePopen.launched = []
+    _FakePopen.envs = []
+    _FakePopen.tmp_seen = []
     # Popen is the module-global one, so git must not run under the fake:
     # pin the head identity instead of letting `_head_identity` shell out.
     monkeypatch.setattr(affected_tests, "_head_identity", lambda root: "c" * 40)
+    # The same goes for the interpreter's git-common-dir lookup and its
+    # import probe (both real-path tested below). raising=False keeps these
+    # helpers usable as a negative control against a script without them.
+    monkeypatch.setattr(affected_tests, "_primary_checkout", lambda root: None, raising=False)
+    monkeypatch.setattr(
+        affected_tests,
+        "probe_local_operator",
+        lambda python, root, env: (0, str(root / "local_operator" / "__init__.py")),
+        raising=False,
+    )
+    monkeypatch.delenv("TEST_PYTHON", raising=False)
     monkeypatch.setattr(affected_tests.subprocess, "Popen", _FakePopen)
     monkeypatch.setattr(affected_tests.os, "cpu_count", lambda: 14)
     monkeypatch.delenv(affected_tests.WORKERS_ENV, raising=False)
@@ -518,7 +548,8 @@ def _main_argv(
     ]
     rc = affected_tests.main(["--root", str(tree), "--evidence", *paths, *extra])
     assert rc == 0
-    return _FakePopen.launched, capsys.readouterr().out
+    captured = capsys.readouterr()
+    return _FakePopen.launched, captured.out, captured.err
 
 
 def _width(argv: list[str]) -> str:
@@ -560,3 +591,297 @@ def test_main_chunk_runs_one_invocation_per_target(
 
     launched, _ = _main_argv(tree, monkeypatch, capsys, "--chunk", "--workers", "2")
     assert len(launched) == 5 and all(_width(argv) == "2" for argv in launched)
+
+
+# --- the child's TMPDIR ------------------------------------------------------
+#
+# A confined shell's TMPDIR is `<session root>/tmp`; under it pytest's tmp_path
+# socket paths run ~145 bytes against the ~103-byte AF_UNIX limit. 100 bytes
+# stands in for that inherited value in every case below.
+
+
+def _long_tmpdir(base: Path) -> Path:
+    """An existing directory whose path is at least 100 bytes."""
+    pad = max(1, 100 - len(os.fsencode(str(base))) - 1)
+    path = base / ("t" * pad)
+    path.mkdir(parents=True)
+    assert len(os.fsencode(str(path))) >= 100
+    return path
+
+
+def test_child_gets_a_short_private_tmpdir_that_is_removed_afterwards(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if not os.access("/tmp", os.W_OK):
+        pytest.skip("/tmp is not writable here (covered by the warning case)")
+    long_tmp = _long_tmpdir(tmp_path / "inherited")
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(long_tmp))
+    _, out, _ = _main_run(tree, monkeypatch, capsys)
+    env = _FakePopen.envs[0]
+    child_tmp = env["TMPDIR"]
+    assert child_tmp.startswith("/tmp/lt-")
+    assert len(os.fsencode(child_tmp)) < 20
+    assert env["TMP"] == env["TEMP"] == child_tmp
+    # Live and 0700 while the child ran; gone once main() returned.
+    assert _FakePopen.tmp_seen[0] == (True, 0o700)
+    assert not os.path.exists(child_tmp)
+    assert f"- TMPDIR: private `{child_tmp}` ({len(child_tmp)} bytes, mode 0700), removed" in out
+
+
+def test_child_tmpdir_is_removed_even_when_the_run_raises(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if not os.access("/tmp", os.W_OK):
+        pytest.skip("/tmp is not writable here")
+    seen: list[str] = []
+
+    class _Interrupted(_FakePopen):
+        def __init__(self, argv: list[str], **kwargs: object) -> None:
+            raw = kwargs.get("env")
+            seen.append(raw["TMPDIR"] if isinstance(raw, dict) else "")
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(affected_tests, "_head_identity", lambda root: "c" * 40)
+    monkeypatch.setattr(affected_tests, "_primary_checkout", lambda root: None, raising=False)
+    monkeypatch.setattr(
+        affected_tests, "probe_local_operator", lambda *a: (0, str(tree / "x")), raising=False
+    )
+    monkeypatch.delenv("TEST_PYTHON", raising=False)
+    monkeypatch.setattr(affected_tests.subprocess, "Popen", _Interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        affected_tests.main(["--root", str(tree), "--run", "tests/unit/test_alpha.py"])
+    assert seen and seen[0].startswith("/tmp/lt-")
+    assert not os.path.exists(seen[0])
+
+
+def test_unwritable_tmp_parent_warns_with_the_byte_length(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root writes through a 0500 directory")
+    long_tmp = _long_tmpdir(tmp_path / "inherited")
+    monkeypatch.setenv("TMPDIR", str(long_tmp))
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    monkeypatch.setattr(affected_tests, "SHORT_TMP_PARENT", str(locked), raising=False)
+    try:
+        _, out, err = _main_run(tree, monkeypatch, capsys)
+    finally:
+        locked.chmod(0o700)
+    size = len(os.fsencode(str(long_tmp)))
+    assert "WARNING: cannot create a private temp dir under" in err
+    assert f"({size} bytes)" in err
+    # Nothing was created, so the child keeps (and the evidence names) the
+    # inherited path, and it is never removed: it is not ours.
+    assert _FakePopen.envs[0]["TMPDIR"] == str(long_tmp)
+    assert long_tmp.is_dir()
+    assert f"- TMPDIR: inherited `{long_tmp}` ({size} bytes)" in out
+    assert list(locked.iterdir()) == []
+
+
+def test_real_run_binds_a_tmp_path_socket_under_a_long_inherited_tmpdir(tmp_path: Path) -> None:
+    """The reproduction, on the real path: with a 100-byte inherited TMPDIR a
+    tmp_path AF_UNIX bind fails with "AF_UNIX path too long" (it did before
+    the private dir); through the private /tmp/lt-* dir it binds."""
+    if not os.access("/tmp", os.W_OK):
+        pytest.skip("/tmp is not writable here")
+    root = _tree(
+        tmp_path / "repo",
+        {
+            "local_operator/__init__.py": "",
+            "tests/unit/test_sock.py": (
+                "import socket\n\n"
+                "def test_bind(tmp_path):\n"
+                "    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    try:\n"
+                "        sock.bind(str(tmp_path / 'broker-control.sock'))\n"
+                "    finally:\n"
+                "        sock.close()\n"
+            ),
+        },
+    )
+    long_tmp = _long_tmpdir(tmp_path / "inherited")
+    env = _env(tmp_path)
+    env.pop("TEST_PYTHON", None)
+    env.update(TMPDIR=str(long_tmp), TMP=str(long_tmp), TEMP=str(long_tmp))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(root),
+            "--no-guards",
+            "--evidence",
+            "tests/unit/test_sock.py",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert "AF_UNIX path too long" not in result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "**PASS** — 1 passed" in result.stdout
+    assert "- TMPDIR: private `/tmp/lt-" in result.stdout
+    assert ", removed" in result.stdout
+
+
+# --- the child's interpreter -------------------------------------------------
+
+
+def _fake_python(path: Path, body: str = "", flags: str = "") -> Path:
+    """An executable interpreter stand-in that execs the real one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\n{body}exec "{sys.executable}" {flags}"$@"\n')
+    path.chmod(0o755)
+    return path
+
+
+def _git(root: Path, env: dict[str, str], *argv: str) -> None:
+    subprocess.run(["git", *argv], cwd=root, env=env, check=True, capture_output=True)
+
+
+def _primary_with_worktree(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """A primary checkout WITH a .venv and a `.worktrees/wt` WITHOUT one."""
+    primary = _tree(
+        tmp_path / "primary",
+        {
+            ".gitignore": ".venv/\n.worktrees/\n",
+            "uv.lock": "version = 1\n",
+            "local_operator/__init__.py": "",
+            "tests/unit/test_alpha.py": "def test_a():\n    assert True\n",
+        },
+    )
+    env = _env(tmp_path)
+    env.pop("TEST_PYTHON", None)
+    _git(primary, env, "init", "-q", "-b", "main")
+    _git(primary, env, "add", "-A")
+    _git(primary, env, "commit", "-qm", "base")
+    _git(primary, env, "worktree", "add", "-q", str(primary / ".worktrees" / "wt"))
+    _fake_python(primary / ".venv" / "bin" / "python")
+    return primary, primary / ".worktrees" / "wt", env
+
+
+def test_worktree_without_a_venv_uses_the_primary_checkouts_interpreter(
+    tmp_path: Path,
+) -> None:
+    primary, worktree, env = _primary_with_worktree(tmp_path)
+    assert not (worktree / ".venv").exists()
+    chosen = affected_tests.resolve_interpreter(worktree.resolve(), None, {})
+    assert not isinstance(chosen, str)
+    assert chosen.path == str(primary.resolve() / ".venv" / "bin" / "python")
+    assert "primary checkout's .venv" in chosen.source
+
+    # The real path: the worktree's evidence names the borrowed interpreter,
+    # the import it proved, and that uv.lock matches.
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(worktree),
+            "--no-guards",
+            "--evidence",
+            "tests/unit/test_alpha.py",
+        ],
+        cwd=worktree,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "**PASS** — 1 passed" in result.stdout
+    line = next(x for x in result.stdout.splitlines() if x.startswith("- interpreter:"))
+    assert "primary/.venv/bin/python" in line and "primary checkout's .venv" in line
+    assert ".worktrees/wt/local_operator/__init__.py" in line
+    assert "uv.lock: identical to" in line
+
+    # Disclosed, never refused: a differing lock still runs.
+    (worktree / "uv.lock").write_text("version = 2\n")
+    assert "**DIFFERS**" in affected_tests.lock_disclosure(
+        worktree.resolve(), str(primary.resolve() / ".venv" / "bin" / "python")
+    )
+
+
+def test_test_python_wins_over_every_venv(tmp_path: Path) -> None:
+    primary, worktree, _ = _primary_with_worktree(tmp_path)
+    _fake_python(worktree / ".venv" / "bin" / "python")
+    named = _fake_python(tmp_path / "elsewhere" / "python3")
+    chosen = affected_tests.resolve_interpreter(
+        worktree.resolve(), None, {"TEST_PYTHON": str(named)}
+    )
+    assert not isinstance(chosen, str)
+    assert chosen.path == str(named) and chosen.source == "$TEST_PYTHON"
+    # Without it, the worktree's own .venv beats the primary's.
+    own = affected_tests.resolve_interpreter(worktree.resolve(), None, {})
+    assert not isinstance(own, str) and own.source == "this checkout's .venv"
+    # A named interpreter that does not exist is an error, not a fall-through.
+    missing = affected_tests.resolve_interpreter(
+        worktree.resolve(), None, {"TEST_PYTHON": str(tmp_path / "nope")}
+    )
+    assert isinstance(missing, str) and "TEST_PYTHON" in missing
+
+
+def test_an_interpreter_importing_a_foreign_local_operator_is_refused(
+    tmp_path: Path,
+) -> None:
+    root = _tree(
+        tmp_path / "repo",
+        {
+            "local_operator/__init__.py": "",
+            "tests/unit/test_alpha.py": "def test_a():\n    assert True\n",
+        },
+    )
+    foreign = _tree(tmp_path / "foreign", {"local_operator/__init__.py": ""})
+    # `-P` drops the cwd entry and PYTHONPATH is replaced: this interpreter
+    # imports the OTHER checkout, as a shadowing editable install would.
+    python = _fake_python(
+        tmp_path / "bin" / "python", f'PYTHONPATH="{foreign}"; export PYTHONPATH\n', "-P "
+    )
+    env = _env(tmp_path)
+    env["TEST_PYTHON"] = str(python)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(root),
+            "--no-guards",
+            "--evidence",
+            "tests/unit/test_alpha.py",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "refusing" in result.stderr
+    assert "foreign/local_operator/__init__.py" in result.stderr
+    assert "## Targeted test evidence" not in result.stdout
+    # Never ran: no pytest summary anywhere.
+    assert "passed" not in result.stdout + result.stderr
+
+    # And an explicitly named interpreter that does not exist exits 2 too.
+    env["TEST_PYTHON"] = str(tmp_path / "nope")
+    missing = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(root),
+            "--no-guards",
+            "--run",
+            "tests/unit/test_alpha.py",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert missing.returncode == 2 and "TEST_PYTHON" in missing.stderr

@@ -64,8 +64,10 @@ import ast
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -760,6 +762,8 @@ def evidence_markdown(
     wall: float,
     workers: tuple[int, str] | None = None,
     chunked: ChunkedResult | None = None,
+    interpreter: Interpreter | None = None,
+    tmp: ChildTmp | None = None,
 ) -> str:
     verdict = "PASS" if rc == 0 else f"FAIL (rc={rc})"
     tally = ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "no pytest summary parsed"
@@ -786,6 +790,10 @@ def evidence_markdown(
     ]
     if workers is not None:
         lines.append(f"- workers: `-n {workers[0]}` ({workers[1]})")
+    if interpreter is not None:
+        lines.append(f"- interpreter: {interpreter.describe()}")
+    if tmp is not None:
+        lines.append(f"- TMPDIR: {tmp.describe()}")
     if chunked is not None:
         # Chunked counts are a SUM of separate sessions, not one pytest run:
         # the block must say so, or a reader compares it with a combined run.
@@ -809,7 +817,21 @@ def _short(rev: str) -> str:
 
 
 def _display(command: Sequence[str]) -> list[str]:
-    return [shlex.quote(token) for token in command]
+    # A leading `~/` stays unquoted so the pasted command still expands it.
+    return [
+        "~/" + shlex.quote(token[2:]) if token.startswith("~/") else shlex.quote(token)
+        for token in command
+    ]
+
+
+def _shown_python(python: str, root: Path) -> str:
+    """The interpreter as the evidence prints it: root-relative when inside
+    the checkout (`.venv/bin/python`, as the Makefile used to spell it), else
+    home-relative, never an absolute home path."""
+    try:
+        return str(Path(os.path.abspath(python)).relative_to(root))
+    except ValueError:
+        return _tilde(python)
 
 
 def _git_out(root: Path, *args: str) -> str:
@@ -823,6 +845,219 @@ def _head_identity(root: Path) -> str:
     if _git_out(root, "status", "--porcelain"):
         head += "+worktree"
     return head
+
+
+def _tilde(path: str | Path) -> str:
+    """`path` with the home prefix spelled `~`: the evidence block is pasted
+    into PRs, which must not carry an absolute home path."""
+    text = str(path)
+    home = os.path.expanduser("~")
+    if home not in ("", "/", "~") and (text == home or text.startswith(home + os.sep)):
+        return "~" + text[len(home) :]
+    return text
+
+
+# --- the child's temp dir ---------------------------------------------------
+#
+# WHY: a confined or write-confined shell sets TMPDIR=<session root>/tmp
+# (local_operator/tools/builtin.py, the `temp_owner` injection), and pytest
+# builds `tmp_path` under it as `<TMPDIR>/pytest-of-<user>/pytest-<N>/<test>0/`.
+# A test that binds an AF_UNIX socket there then needs ~145 bytes against the
+# kernel's `sun_path` limit (~103 usable on macOS, 107 on Linux; see
+# tests/conftest.py's broker sweep), so every socket test fails for a reason CI
+# never sees. The child therefore gets a fresh, private, SHORT directory:
+# `/tmp/lt-XXXXXXXX` is 16 bytes, and mkdtemp creates it 0700 so another user
+# on a shared host cannot read or pre-plant files in it. Deliberately NOT
+# `tempfile.gettempdir()` (that is the long inherited value) and NOT resolved
+# (macOS's /tmp -> /private/tmp would add 8 bytes for nothing).
+
+SHORT_TMP_PARENT = "/tmp"
+SHORT_TMP_PREFIX = "lt-"
+_TMP_VARS = ("TMPDIR", "TMP", "TEMP")
+
+
+@dataclass
+class ChildTmp:
+    """The temp dir the child pytest runs with, and what became of it."""
+
+    path: str
+    private: bool
+    warning: str = ""
+    outcome: str = "in use"
+
+    def describe(self) -> str:
+        size = len(os.fsencode(self.path))
+        if self.private:
+            return f"private `{self.path}` ({size} bytes, mode 0700), {self.outcome}"
+        return f"inherited `{_tilde(self.path)}` ({size} bytes) — {self.warning}"
+
+
+def make_child_tmp(env: dict[str, str]) -> ChildTmp:
+    """Point `env`'s TMPDIR/TMP/TEMP at a fresh private dir under /tmp.
+
+    When /tmp is not writable (a write-confined sandbox refuses it), `env` is
+    left alone and the returned warning names the byte length of the path the
+    child WILL use, so a later "AF_UNIX path too long" has its cause on screen.
+    """
+    try:
+        path = tempfile.mkdtemp(prefix=SHORT_TMP_PREFIX, dir=SHORT_TMP_PARENT)
+    except OSError as exc:
+        inherited = env.get("TMPDIR") or tempfile.gettempdir()
+        size = len(os.fsencode(inherited))
+        warning = (
+            f"cannot create a private temp dir under {SHORT_TMP_PARENT} "
+            f"({exc.strerror or exc}); the child keeps TMPDIR={_tilde(inherited)} "
+            f"({size} bytes), so tmp_path AF_UNIX socket tests may exceed the "
+            "~103-byte sun_path limit"
+        )
+        return ChildTmp(path=inherited, private=False, warning=warning, outcome="not ours")
+    for name in _TMP_VARS:
+        env[name] = path
+    return ChildTmp(path=path, private=True)
+
+
+def remove_child_tmp(tmp: ChildTmp) -> None:
+    """Remove a private dir (never an inherited one) and record the outcome."""
+    if not tmp.private:
+        return
+    try:
+        shutil.rmtree(tmp.path)
+    except FileNotFoundError:
+        tmp.outcome = "already gone"
+    except OSError as exc:
+        tmp.outcome = f"NOT removed ({exc.strerror or exc})"
+    else:
+        tmp.outcome = "removed"
+
+
+# --- the child's interpreter ------------------------------------------------
+#
+# WHY: `make test-affected` used to hard-code `.venv/bin/python`, which a fresh
+# `.worktrees/<name>` checkout does not have, and the delivery rules forbid
+# symlinking a venv across paths. The fallback is the PRIMARY checkout's venv
+# (`<git-common-dir>/..`) driven with PYTHONPATH=<root> — and that is only
+# sound if the worktree's `local_operator` is the one actually imported, which
+# an editable install of the primary checkout could otherwise shadow. So the
+# chosen interpreter is probed and a foreign import refuses (exit 2): green
+# evidence for code that never ran is worse than no evidence. A differing
+# `uv.lock` is only disclosed, not refused (a dependency bump is often fine to
+# test against the old set, and the reader can judge).
+
+TEST_PYTHON_ENV = "TEST_PYTHON"
+_VENV_PYTHON = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+
+
+@dataclass
+class Interpreter:
+    path: str
+    source: str
+    imported_from: str = ""
+    lock: str = ""
+
+    def describe(self) -> str:
+        line = f"`{_tilde(self.path)}` ({self.source})"
+        if self.imported_from:
+            line += f"; `local_operator` from `{_tilde(self.imported_from)}`"
+        if self.lock:
+            line += f"; uv.lock: {self.lock}"
+        return line
+
+
+def _venv_python(checkout: Path) -> Path:
+    return checkout.joinpath(".venv", *_VENV_PYTHON)
+
+
+def _primary_checkout(root: Path) -> Path | None:
+    """The checkout owning `root`'s git common dir (itself, for a primary)."""
+    common = _git_out(root, "rev-parse", "--git-common-dir")
+    if not common:
+        return None
+    return (root / common).resolve().parent
+
+
+def resolve_interpreter(
+    root: Path, explicit: str | None, env: Mapping[str, str]
+) -> Interpreter | str:
+    """The pytest interpreter, or an error message.
+
+    Order: `--python`, `$TEST_PYTHON`, `<root>/.venv`, the primary checkout's
+    `.venv`, then this interpreter (the old default, still probed). An
+    explicitly named interpreter that does not exist is an error, never a
+    silent fall-through to a different one.
+    """
+    if explicit:
+        return Interpreter(explicit, "--python")
+    named = env.get(TEST_PYTHON_ENV, "").strip()
+    if named:
+        found = shutil.which(named)
+        if found is None:
+            return f"${TEST_PYTHON_ENV}={named!r} is not an executable interpreter"
+        return Interpreter(found, f"${TEST_PYTHON_ENV}")
+    own = _venv_python(root)
+    if os.access(own, os.X_OK):
+        return Interpreter(str(own), "this checkout's .venv")
+    primary = _primary_checkout(root)
+    if primary is not None and primary != root:
+        shared = _venv_python(primary)
+        if os.access(shared, os.X_OK):
+            return Interpreter(str(shared), f"primary checkout's .venv, no .venv in {_tilde(root)}")
+    return Interpreter(sys.executable, "the interpreter running this script; no .venv found")
+
+
+def _venv_checkout(python: str) -> Path | None:
+    """The checkout whose `.venv` holds `python` (unresolved: venv pythons
+    are symlinks to the base interpreter)."""
+    for parent in Path(os.path.abspath(python)).parents:
+        if parent.name == ".venv":
+            return parent.parent
+    return None
+
+
+def lock_disclosure(root: Path, python: str) -> str:
+    checkout = _venv_checkout(python)
+    if checkout is None:
+        return "not compared (interpreter is not in a checkout's .venv)"
+    if checkout.resolve() == root.resolve():
+        return "this checkout's own"
+    try:
+        same = (root / "uv.lock").read_bytes() == (checkout / "uv.lock").read_bytes()
+    except OSError as exc:
+        return f"not compared ({exc.strerror or exc})"
+    if same:
+        return f"identical to {_tilde(checkout)}"
+    return f"**DIFFERS** from {_tilde(checkout)} (dependencies may not match this tree)"
+
+
+_PROBE = "import local_operator; print(local_operator.__file__)"
+
+
+def probe_local_operator(python: str, root: Path, env: Mapping[str, str]) -> tuple[int, str]:
+    """Where `python` imports `local_operator` from, as the child would
+    (same env, cwd=root): (rc, last stdout line or the error text)."""
+    try:
+        proc = subprocess.run(
+            [python, "-c", _PROBE],
+            cwd=root,
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    lines = proc.stdout.strip().splitlines()
+    if proc.returncode == 0 and lines:
+        return 0, lines[-1]
+    return proc.returncode or 1, (proc.stderr.strip().splitlines() or ["no output"])[-1]
+
+
+def _under(path: str, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -849,7 +1084,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--evidence", action="store_true", help="run, then print the PR evidence block"
     )
     parser.add_argument(
-        "--python", default=sys.executable, help="interpreter for pytest (default: this one)"
+        "--python",
+        default=None,
+        help=(
+            f"interpreter for pytest (default: ${TEST_PYTHON_ENV}, else <root>/.venv, "
+            "else the primary checkout's .venv, else this one)"
+        ),
     )
     parser.add_argument(
         "--timeout", type=int, default=DEFAULT_TIMEOUT, help="run_bounded bound, seconds"
@@ -920,25 +1160,53 @@ def main(argv: Sequence[str] | None = None) -> int:
     if selection.wide:
         print(wide_directive(selection.wide), file=stream)
 
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    chosen = resolve_interpreter(root, args.python, env)
+    if isinstance(chosen, str):
+        print(f"affected_tests: {chosen}", file=sys.stderr)
+        return 2
+    python = chosen.path
+    shown_python = _shown_python(python, root)
+
     if not (args.run or args.evidence):
-        command = pytest_command(selection.targets, args.python)
+        command = pytest_command(selection.targets, shown_python)
         print("command: " + " ".join(_display(command)), file=stream)
         return 0
     if not selection.targets:
         print("nothing selected; nothing to run", file=stream)
         return 0
 
+    # The worktree's own sources first, whichever venv runs them; the probe
+    # below proves that is what the child will import (see the WHY above
+    # `TEST_PYTHON_ENV`).
+    inherited_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(root) + (os.pathsep + inherited_path if inherited_path else "")
+    probe_rc, imported = probe_local_operator(python, root, env)
+    if probe_rc != 0 or not _under(imported, root):
+        found = (
+            f"imports `local_operator` from {_tilde(imported)}"
+            if probe_rc == 0
+            else (f"cannot import `local_operator` ({imported})")
+        )
+        print(
+            f"affected_tests: refusing: {_tilde(python)} ({chosen.source}) {found}, "
+            f"not from {_tilde(root)}; set ${TEST_PYTHON_ENV} or --python to an "
+            "interpreter that imports this checkout",
+            file=sys.stderr,
+        )
+        return 2
+    chosen.imported_from = imported
+    chosen.lock = lock_disclosure(root, python)
+    print(f"interpreter: {chosen.describe()}", file=stream)
+
     # A chunk is one target, so the default resolves to `-n0` per chunk; an
     # explicit --workers / env value still applies to each chunk as given.
     workers = resolve_workers(1 if args.chunk else len(selection.targets), override=args.workers)
     print(f"workers: -n {workers[0]} ({workers[1]})", file=stream)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
 
     def run(targets: Sequence[str]) -> tuple[int, str]:
         proc = subprocess.Popen(
-            bounded_command(
-                pytest_command(targets, args.python, workers[0]), args.python, args.timeout
-            ),
+            bounded_command(pytest_command(targets, python, workers[0]), python, args.timeout),
             cwd=root,
             env=env,
             stdout=subprocess.PIPE,
@@ -952,17 +1220,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.write(line)
         return proc.wait(), "".join(captured)
 
+    tmp = make_child_tmp(env)
+    if tmp.warning:
+        print(f"WARNING: {tmp.warning}", file=sys.stderr)
     started = time.monotonic()
     chunked: ChunkedResult | None = None
-    if args.chunk:
-        chunked = run_chunked(selection.targets, lambda target: run([target]))
-        rc, counts = chunked.rc, chunked.counts
-        command = pytest_command(["<target>"], args.python, workers[0])
-    else:
-        rc, output = run(selection.targets)
-        counts = parse_counts(output)
-        command = pytest_command(selection.targets, args.python, workers[0])
+    try:
+        if args.chunk:
+            chunked = run_chunked(selection.targets, lambda target: run([target]))
+            rc, counts = chunked.rc, chunked.counts
+            command = pytest_command(["<target>"], shown_python, workers[0])
+        else:
+            rc, output = run(selection.targets)
+            counts = parse_counts(output)
+            command = pytest_command(selection.targets, shown_python, workers[0])
+    finally:
+        # Also on a failure or Ctrl-C: a leaked /tmp/lt-* dir per run adds up
+        # on a host ~25 sessions share.
+        remove_child_tmp(tmp)
     wall = time.monotonic() - started
+    print(f"TMPDIR: {tmp.describe()}", file=stream)
     if args.evidence:
         print(
             evidence_markdown(
@@ -975,6 +1252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wall=wall,
                 workers=workers,
                 chunked=chunked,
+                interpreter=chosen,
+                tmp=tmp,
             )
         )
     return rc
