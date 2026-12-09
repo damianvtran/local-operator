@@ -120,12 +120,10 @@ from typing import Any
 
 from local_operator.atomic_files import atomic_write_text
 from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_FIELD,
     TEAM_NOT_ATTACHED_KIND,
-    TeamNotAttached,
-    is_team_not_attached_item_key,
+    RemoteTeamRestore,
     is_team_not_attached_key,
-    team_not_attached,
-    team_not_attached_wire_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -263,15 +261,26 @@ def _lineage_says_agent(root: Path, session_id: str) -> bool:
     whose first spawn has not happened) says nothing, and the ``origin.json``
     rule decides as in round 2. Asks never reach this function's verdict.
     """
+    origins = _local_lineage(root)
+    if origins is None:
+        return True
+    from local_operator.guardrails import provenance
+
+    origin = origins.get(session_id)
+    return origin is not None and origin not in provenance._HUMAN_ORIGINS  # noqa: SLF001
+
+
+def _local_lineage(root: Path) -> dict[str, str] | None:
+    """Missing is empty; an existing but unreadable lineage is unknown."""
     from local_operator.guardrails import provenance
 
     path = provenance.lineage_path(root)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        return False
+        return {}
     except OSError:
-        return True
+        return None
     stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_ino)
     cached = _lineage_memo.get(str(path))
     if cached is None or cached[0] != stamp:
@@ -279,11 +288,7 @@ def _lineage_says_agent(root: Path, session_id: str) -> bool:
             _lineage_memo.clear()
         _lineage_memo[str(path)] = (stamp, _read_lineage_strict(path))
         cached = _lineage_memo[str(path)]
-    origins = cached[1]
-    if origins is None:
-        return True
-    origin = origins.get(session_id)
-    return origin is not None and origin not in provenance._HUMAN_ORIGINS  # noqa: SLF001
+    return cached[1]
 
 
 def is_non_agent_session(root: Path, session_id: str, origin: Any, *, started_here: bool) -> bool:
@@ -331,28 +336,42 @@ def is_non_agent_session(root: Path, session_id: str, origin: Any, *, started_he
         or str(origin.get(STARTED_BY_FIELD) or "") == AGENT_ORIGIN_KIND
     ):
         return False
-    import json
+    from local_operator.resume import ORIGIN_FORK
 
-    from local_operator.resume import ORIGIN_FORK, ORIGIN_NAME
+    return (
+        bool(session_id)
+        and not _lineage_says_agent(Path(root), session_id)
+        and _local_origin(Path(root), session_id) in ("", ORIGIN_FORK)
+    )
 
-    if not session_id:
-        return False
-    if _lineage_says_agent(Path(root), session_id):
-        return False
-    marker = Path(root) / "sessions" / session_id / ORIGIN_NAME
+
+def _local_origin(root: Path, session_id: str) -> str | None:
+    from local_operator.resume import ORIGIN_NAME
+
+    marker = root / "sessions" / session_id / ORIGIN_NAME
     try:
-        raw = marker.read_text(encoding="utf-8")
+        payload = json.loads(marker.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return True
-    except OSError:
+        return ""
+    except (OSError, ValueError):
+        return None
+    return str(payload.get("origin") or "") if isinstance(payload, dict) else None
+
+
+def is_team_restore_session(root: Path, session_id: str) -> bool:
+    """A top-level conversation, independently of who wrote its mesh stamp.
+
+    Workstreams may be agent-opened; they are not delegated children. Check
+    the owner's protected lineage first so deleting a child's marker cannot
+    turn this typed-only exception into a new path to the operator's inbox.
+    """
+    from local_operator.resume import is_user_session_origin
+
+    lineage = _local_lineage(root)
+    if lineage is None or not is_user_session_origin(lineage.get(session_id, "")):
         return False
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    return str(payload.get("origin") or "") in ("", ORIGIN_FORK)
+    marker = _local_origin(root, session_id)
+    return marker is not None and is_user_session_origin(marker)
 
 
 def is_operator_signed_card(record: Any) -> bool:
@@ -582,28 +601,36 @@ def notice_target(
     return operator_device_id, False, True
 
 
-def team_restore_origin_matches(
-    origin: Any, placement: Any, *, source_device: str, owner_device: str
-) -> bool:
-    """Only the original authenticated peer-create relationship, never a move.
+def stamp_team_restore_claims(
+    root: Path, rows: Sequence[dict[str, Any]], *, owner_device: str
+) -> None:
+    """Project only the current refusal, after the relay proved the recipient.
 
-    Check this at BOTH ends. The caller supplies the actual link viewer on the
-    owner, or the local identity and authenticated owner on the recipient.
-    A catalogue stamp is not proof by itself: the recipient also requires its
-    local create ACK receipt. A node-local operator binding is not this route.
+    Use a separate, singular slot outside the ordinary eight-notice page: an
+    unanswered ask must not displace the refusal, nor the refusal an ask. Do
+    not use the origin-viewer's `mine` set to decide which sessions qualify.
     """
-    return bool(
-        source_device
-        and owner_device
-        and source_device != owner_device
-        and isinstance(origin, dict)
-        and origin.get("kind") == "user"
-        and origin.get(STARTED_BY_FIELD) == OPERATOR_STARTED
-        and origin.get("source_device") == source_device
-        and origin.get("source_session_id") == ""
-        and getattr(placement, "mode", None) == "peer"
-        and getattr(placement, "home_device", None) == owner_device
-    )
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.session.placement import read_stamp
+
+    try:
+        by_id = {row["session_id"]: row for row in rows if row.get("session_id")}
+        claims = NotificationStore(root).current_team_restore_claims(list(by_id))
+        for session_id, claim in claims.items():
+            # A cached catalogue row must not outlive local custody.
+            stamp = read_stamp(root, session_id)
+            if stamp is not None and stamp.home_device not in ("", owner_device):
+                continue
+            if (root / "sessions" / session_id).is_dir() and is_team_restore_session(
+                root, session_id
+            ):
+                by_id[session_id][TEAM_NOT_ATTACHED_FIELD] = {
+                    "kind": TEAM_NOT_ATTACHED_KIND,
+                    "code": claim.code,
+                    "team_id": claim.team_id,
+                }
+    except Exception:  # noqa: BLE001 — unavailable notice evidence is not a failed listing
+        logger.debug("remote attention: current team restore read failed", exc_info=True)
 
 
 def stamp_rows_for_viewer(
@@ -613,7 +640,6 @@ def stamp_rows_for_viewer(
     *,
     operator_viewer: bool = False,
     self_device_id: str = "",
-    team_restore_viewer: bool = False,
 ) -> None:
     """Add ``attention``/``notices`` to the rows whose ORIGIN is the viewer. In place.
 
@@ -757,68 +783,34 @@ def stamp_rows_for_viewer(
         if store is not None and is_non_agent_session(
             Path(root), session_id, row.get("origin"), started_here=session_id in via_operator
         ):
-            typed = False
-            if team_restore_viewer:
-                from local_operator.session.placement import SessionPlacement
-
-                typed = team_restore_origin_matches(
-                    row.get("origin"),
-                    SessionPlacement.from_json(row.get("placement")),
-                    source_device=viewer_device_id,
-                    owner_device=self_device_id,
-                ) and is_non_agent_session(
-                    Path(root), session_id, row.get("origin"), started_here=True
-                )
-            notices += _newest_notices(store, session_id, include_team_restore=typed)
+            notices += _newest_notices(store, session_id)
         if notices:
             row["notices"] = notices[:NOTICES_ON_WIRE]
 
 
-def _newest_notices(
-    store: Any, session_id: str, *, include_team_restore: bool = False
-) -> list[dict[str, Any]]:
-    """The newest unread, forwardable items of ``session_id``, as wire blocks.
-
-    At most :data:`NOTICES_ON_WIRE`: the current eligible typed episode, then
-    ordinary notices newest content first. A historical refusal never competes
-    with an ordinary notice for these slots.
-    """
+def _newest_notices(store: Any, session_id: str) -> list[dict[str, Any]]:
+    """At most :data:`NOTICES_ON_WIRE` ordinary unread items, newest first."""
     try:
-        items = store.remote_notice_candidates(
-            session_id, _NOTICE_SCAN, include_team_restore=include_team_restore
-        )
+        items = store.remote_notice_candidates(session_id, _NOTICE_SCAN)
     except Exception:  # noqa: BLE001
         logger.debug("remote attention: inbox read failed for %s", session_id, exc_info=True)
         return []
     out: list[dict[str, Any]] = []
     for item in items:
         key = str(item.get("key") or "")
-        wire_key = team_not_attached_wire_key(key) if include_team_restore else None
-        if wire_key is None and (
-            key.startswith(NOT_FORWARDED_PREFIXES) or is_team_not_attached_key(key)
-        ):
+        if key.startswith(NOT_FORWARDED_PREFIXES) or is_team_not_attached_key(key):
             continue
         block = {
             # A keyless item is its own topic on the owner (every write is a new
             # row), so its id stands in for the key — the same "one row per
             # owner item" on the origin.
-            "key": wire_key or key or str(item.get("id") or ""),
+            "key": key or str(item.get("id") or ""),
             "revision": int(item.get("revision") or 1),
             "priority": str(item.get("priority") or "normal"),
             # The item's OWN time, so the origin can refuse a backfill.
             "at": int(item.get("updated_at") or 0),
         }
-        if wire_key is not None:
-            # The storage discriminator is also hidden from ordinary export;
-            # a non-typed row can never fall through and carry local prose.
-            claim = team_not_attached(
-                item.get("team_restore_code"), item.get("team_restore_team_id")
-            )
-            if claim is None or block["revision"] != 1:
-                continue
-            block.update(kind=TEAM_NOT_ATTACHED_KIND, code=claim.code, team_id=claim.team_id)
-        else:
-            block["title"] = str(item.get("title") or "")
+        block["title"] = str(item.get("title") or "")
         out.append(block)
         if len(out) >= NOTICES_ON_WIRE:
             break
@@ -1197,41 +1189,26 @@ def raise_notice_item(
 
 
 def _raise_team_restore_notice(
-    root: Path,
-    *,
-    session_id: str,
-    device_id: str,
-    key: str,
-    revision: int,
-    priority: str,
-    claim: TeamNotAttached,
-    name: str,
-    at_ms: int,
+    root: Path, *, session_id: str, remote: RemoteTeamRestore
 ) -> str | None:
-    """Mirror an attested typed edge, rendering ONLY on the receiving device."""
-    if not device_id or not session_id or not is_team_not_attached_item_key(key):
-        return "skipped"
+    """Mirror a typed edge using local copy and a commit-time authority check."""
     try:
         if not _inbox_reads_here():
             return "skipped"
         from local_operator.notifications.store import NotificationStore
-        from local_operator.notifications.team_restore import render_notice
+        from local_operator.notifications.team_restore import may_admit_team_restore, render_notice
 
-        title, body = render_notice(root, claim)
+        title, body = render_notice(root, remote.claim)
         result = NotificationStore(root).mirror_team_restore_notice(
             session_id,
-            key=notice_key(device_id, session_id, key),
-            revision=revision,
+            source=remote.source,
+            claim=remote.claim,
             title=title,
             body_md=body,
-            priority=priority,
-            session_title=name,
-            at_ms=at_ms,
+            is_current=lambda: may_admit_team_restore(root, session_id, remote.source),
         )
-        if result is None:
-            return "unchanged"
-        if priority == "high":
-            _deliver_async(root, result, session_id=session_id, title=title, body=body)
+        if result is None or isinstance(result, str):
+            return result
         return str(result.action)
     except Exception:  # noqa: BLE001 — another existing-notice poll can retry the item
         logger.warning("remote attention: typed notice write failed", exc_info=True)
@@ -1300,6 +1277,7 @@ class RemoteAttentionWatcher:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self._notice: dict[tuple[str, str, str], int] = {}
+        self._typed_listing: tuple[Any, ...] | None = None
 
     def observe(
         self,
@@ -1324,7 +1302,9 @@ class RemoteAttentionWatcher:
 
             if listed_at_ms is None:
                 listed_at_ms = listing_read_at_ms(self.root, rows)
+            fresh_typed_pull = rows is not self._typed_listing
             rows = tuple(rows)
+            self._typed_listing = rows
             silent = tuple(unanswered)
             # No completion edges: a remote turn-end is never an inbox row
             # (module doc, operator rule 2026-11-13). The settle stays — it
@@ -1344,22 +1324,18 @@ class RemoteAttentionWatcher:
             )
             for notice in notices:
                 if notice.team_restore is not None:
-                    # The owner serves only the current unread unresolved
-                    # episode, not history. It is actionable at first contact
-                    # regardless of timestamps; the mirror's durable revision
-                    # receipt, not this process's baseline, prevents replay.
-                    outcome = _raise_team_restore_notice(
-                        self.root,
-                        session_id=notice.session_id,
-                        device_id=notice.device_id,
-                        key=notice.key,
-                        revision=notice.revision,
-                        priority=notice.priority,
-                        claim=notice.team_restore,
-                        name=notice.name,
-                        at_ms=notice.at_ms,
+                    # Only a current unresolved episode can arrive; causal
+                    # dedup needs neither first-contact time nor sender revision.
+                    outcome = (
+                        _raise_team_restore_notice(
+                            self.root, session_id=notice.session_id, remote=notice.team_restore
+                        )
+                        if fresh_typed_pull
+                        else None
                     )
                     if outcome is None:
+                        # Retry after a fresh pull confirms the episode still
+                        # exists, not every time a watcher sees the same cache.
                         self._notice.pop((notice.device_id, notice.session_id, notice.key), None)
                     continue
                 baseline = baselines.get(notice.device_id)

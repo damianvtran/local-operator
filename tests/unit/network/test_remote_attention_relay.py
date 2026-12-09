@@ -21,7 +21,6 @@ Pinned here, each over the wire rather than against a helper:
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 import time
 import uuid
@@ -31,11 +30,16 @@ from typing import Any
 
 import pytest
 
-from local_operator.network import relay, types, wire
+from local_operator.network import operator_binding, relay, store as net_store, types, wire
 from local_operator.network.projection import PeerRow
-from local_operator.notification_claims import TEAM_NOT_ATTACHED_KIND
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_FIELD,
+    TEAM_NOT_ATTACHED_KIND,
+    TEAM_NOT_ATTACHED_SOURCE_FIELD,
+)
 from local_operator.notifications import remote_attention as ra
 from local_operator.notifications import store as notification_store
+from local_operator.notifications import team_restore
 from local_operator.notifications.store import NotificationStore, now_ms
 from local_operator.session import peer_rows
 from local_operator.session.attention import AttentionStore
@@ -153,162 +157,335 @@ def test_the_origin_gets_both_fields_and_its_watcher_raises_the_rows(
     assert notice["created_at"] == notice_block["at"] > 0
 
 
-@pytest.mark.parametrize(
-    "case", ["promptless", "settled", "failed", "refused", "transient-lock", "exhausted-lock"]
-)
-def test_current_team_restore_crosses_a_real_create_and_first_listing(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
-) -> None:
-    owner, origin, _host, _port = pair
-    _, link = _live_link(pair, monkeypatch)
-    # Stub only the runtime so the relays still create, stamp and ACK over the wire.
-    monkeypatch.setattr(owner, "_warm_after_create", lambda *_a, **_kw: None)
-    monkeypatch.setattr(ra, "_deliver_async", lambda *_a, **_kw: None)
-    owner_id = owner.identity.device_id
-    origin_store = NotificationStore(origin.root)
+def _control(server: relay.RelayServer, op: str, **fields: Any) -> dict[str, Any]:
+    reply = relay.control_request(server.peer_record(), op, **fields)
+    assert reply is not None and reply.get("op") == "ack", reply
+    return reply["detail"]
 
-    def control(op: str, **fields: Any) -> dict[str, Any]:
-        reply = relay.control_request(origin.peer_record(), op, **fields)
-        assert reply is not None and reply.get("op") == "ack", reply
-        return reply["detail"]
 
-    lock_errors: list[sqlite3.OperationalError] = []
-    if case in ("settled", "failed", "refused"):
-        admitted = case != "refused"
-        monkeypatch.setattr(owner, "_engage_locally", lambda *_a, **_kw: "")
-        monkeypatch.setattr(
-            owner,
-            "_prompt_on",
-            lambda *_a, **_kw: {
-                "admitted": admitted,
-                "state": case,
-                "detail": "" if case == "settled" else "Synthetic runtime failure",
-            },
+def _bind_team_restore_head(pair: Devices, link: relay.PeerLink, monkeypatch) -> None:
+    from local_operator.network.approvals import approve
+    from local_operator.network.onboard_approvals import request_device
+    from local_operator.operator import trust
+    from tests.unit.network.test_approvals_store import _make_key, _sign_decision
+
+    owner, head, _, _ = pair
+    anchor = _make_key(head.root)
+    monkeypatch.setattr(
+        trust,
+        "load_anchor",
+        lambda uid=None: trust.AnchorLoad(
+            anchor=anchor, path=trust.anchor_path(uid), root_owned=True, reason="", exists=True
+        ),
+    )
+    operator_binding._reset_caches()
+    card = request_device(
+        host="node.test",
+        user="fixture-user",
+        host_key_fp="SHA256:fixture",
+        network=link.network_id,
+        credential_ref="fixture-ref",
+        root=head.root,
+    )
+    at = time.time()
+    approve(
+        card["approval_id"],
+        signature_hex=_sign_decision(head.root, card, "approve", at),
+        decided_at=at,
+        root=head.root,
+    )
+    assert operator_binding.record_onboarded(
+        head.root,
+        approval_id=card["approval_id"],
+        network_id=link.network_id,
+        device_id=owner.identity.device_id,
+    )
+    answer = operator_binding.present(head, link)
+    assert answer is not None and answer["detail"]["accepted"] is True, answer
+
+
+def _restore_case(owner, sid, *, origin=None, network="", label="") -> Path:
+    from local_operator.resume import mark_session_origin
+
+    directory = owner.root / "sessions" / sid
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "transcript.jsonl").touch()
+    if origin:
+        write_stamp(
+            owner.root,
+            MeshStamp(
+                session_id=sid,
+                network_id=network,
+                home_device=owner.identity.device_id,
+                placement=SessionPlacement(
+                    mode="peer", network_id=network, home_device=owner.identity.device_id
+                ),
+                origin=origin,
+            ),
         )
-        created = control("peer_session_create", peer=owner.identity.name, prompt="Test first turn")
-        assert created["admitted"] is admitted and created["turn"]["state"] == case
-    elif case.endswith("-lock"):
-        origin_store._connect().close()
-        with (
-            closing(sqlite3.connect(origin_store.path, check_same_thread=False)) as writer,
-            monkeypatch.context() as contention,
-        ):
-            writer.execute("BEGIN IMMEDIATE")
-            is_contention = notification_store._is_contention
+    if label:
+        mark_session_origin(directory, label)
+    return directory
 
-            def observe_contention(error: sqlite3.OperationalError) -> bool:
-                busy = is_contention(error)
-                if busy:
-                    lock_errors.append(error)
-                    if case == "transient-lock":
-                        # The control worker releases the real writer only after SQLite
-                        # refuses its first attempt. No timer or fabricated write result.
-                        writer.commit()
-                return busy
 
-            # Make SQLite report the held lock immediately; exercise the store's
-            # real retry and backoff without paying its production busy timeout.
-            contention.setattr(notification_store, "_BUSY_TIMEOUT_MS", 0)
-            contention.setattr(notification_store, "_is_contention", observe_contention)
-            created = control("peer_session_create", peer=owner.identity.name)
-    else:
-        created = control("peer_session_create", peer=owner.identity.name)
-        assert created["warming"] is True and created["admitted"] is False
+def _post_restore(owner, sid) -> bool:
+    # The production owner-writer records the current episode, as on an
+    # unattended restore refusal (no viewing/attachment is required).
+    return team_restore.write_owner_notice(
+        owner.root,
+        sid,
+        team_restore.TeamRestoreRefusal("fixture-refusal", "changed", TOKEN),
+        session_title="Owner-controlled session title",
+        after_reattach=False,
+    )
 
-    sid = created["session_id"]
-    assert created["duplicate"] is False and created["record"]["state"] == "stored"
-    has_receipt = case not in ("refused", "exhausted-lock")
-    assert origin_store.team_restore_create_owner(sid) == (owner_id if has_receipt else "")
-    failures = [
-        entry
-        for entry in caplog.records
-        if "team restore receipt could not be saved" in entry.message
+
+def _typed_items(store: NotificationStore) -> list[dict[str, Any]]:
+    return [
+        item for item in store.list_items(state="all", limit=80)[0]
+        if ":team-not-attached:" in item["key"]
     ]
-    if case == "exhausted-lock":
-        [failure] = failures
-        assert failure.levelno == logging.WARNING and sid in failure.message
-        assert owner_id in failure.message
-        assert failure.exc_info is not None
-        assert isinstance(failure.exc_info[1], notification_store.NotificationStoreBusy)
-        assert [error.sqlite_errorcode for error in lock_errors] == [sqlite3.SQLITE_BUSY] * 2
-    else:
-        assert not failures
-        if case == "transient-lock":
-            assert [error.sqlite_errorcode for error in lock_errors] == [sqlite3.SQLITE_BUSY]
 
-    # A pre-existing owner row still has a normal notice route, but no local
-    # create receipt. Test both catalogue readers against the same authenticated peer.
-    owner_store = NotificationStore(owner.root)
-    posted = now_ms() - 1_000
-    with monkeypatch.context() as clock:
-        clock.setattr(notification_store, "now_ms", lambda: posted)
-        _own_session(owner, origin.identity.device_id)
-        for session_id in (SID, sid):
-            episode = owner_store.record_team_restore_refusal(
-                session_id,
-                cause="test-refusal",
-                code="changed",
-                team_id=TOKEN,
-                title="Owner-only text",
-                body_md="",
+
+def test_network_team_restore_waits_for_bound_head_and_drains_through_real_catalogue(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    from starlette.testclient import TestClient
+
+    from local_operator.asks import store as ask_store
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.network.projection import write_tombstone
+    from local_operator.notifications import items as inbox_items
+    from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, ORIGIN_NAME, ORIGIN_SUBAGENT
+
+    owner, head, host, port = pair
+    network, link = _live_link(pair, monkeypatch)
+    owner_id, head_id = owner.identity.device_id, head.identity.device_id
+    foreign = "d_" + "c" * 32
+
+    def add_asks(sid: str, count: int) -> None:
+        ask_time = ask_store.now_ms()
+        for i in range(count):
+            ask_store.append_event(
+                ask_store.session_dir(owner.root, sid),
+                {
+                    "v": ask_store.EVENT_SCHEMA,
+                    "kind": ask_store.EVENT_QUEUED,
+                    "at": ask_time,
+                    "ask_id": f"q{i}",
+                    "expires_at": ask_time + 3_600_000,
+                    "questions": [{"id": "q0", "question": "Local ask", "options": []}],
+                },
             )
-            assert episode is not None
-    owner_store.notify(sid, key="older", title="Before contact", now=posted)
-    # Even the no-proof cases get a typed claim on the wire: both origin readers
-    # must strip it, and the first poll must not infer a receipt from the claim.
-    assert [block.get("kind") for block in _catalog_row(link, sid)["notices"]] == [
-        TEAM_NOT_ATTACHED_KIND,
-        None,
-    ]
-    full = {row["session_id"]: row for row in control("peer_session_rows")["sessions"]}
-    kinds = [TEAM_NOT_ATTACHED_KIND, None] if has_receipt else [None]
-    for session_id, expected in ((SID, [None]), (sid, kinds)):
-        record = control("peer_session_facts", peer=owner_id, session_id=session_id)["record"]
-        assert record is not None and record["notices"] == full[session_id]["notices"]
-        assert [block.get("kind") for block in record["notices"]] == expected
 
-    assert not (origin.root / ra.BASELINES_FILE).exists()
-    rows, unanswered = peer_rows.read_listing(origin.root, ttl_s=0)
-    assert not unanswered
-    ra.RemoteAttentionWatcher(origin.root).observe(rows)
-    baseline = ra.origin_baseline_ms(origin.root, owner_id)
-    assert baseline > posted
-    mirrored_items, _ = origin_store.list_items()
-    if not has_receipt:
-        assert mirrored_items == []
-        assert origin_store.team_restore_create_owner(sid) == ""
-        link.close("test")
-        return
+    # The same authenticated catalogue is still a VIEW for an unbound reader.
+    with net_store.mutate(network.network_id, owner.root) as record:
+        member = record.member(head_id)
+        assert member is not None
+        member.role = "read"
+        member.capabilities = sorted(types.capabilities_for_role("read"))
+        net_store.save(record, owner.root)
+    _restore_case(owner, SID)
+    assert _post_restore(owner, SID)
+    add_asks(SID, ra.NOTICES_ON_WIRE)
+    NotificationStore(owner.root).notify(SID, key="ordinary", title="Owner-only notice")
+    bare = _catalog_row(link)
+    assert TEAM_NOT_ATTACHED_FIELD not in bare and "notices" not in bare
+    incoming = owner._link_for(head_id)
+    assert incoming is not None
+    assert incoming.role_capabilities() == types.capabilities_for_role("read")
+    assert types.OP_CAPABILITY["net_session_create"] not in incoming.role_capabilities()
+    _bind_team_restore_head(pair, link, monkeypatch)
+    assert _catalog_row(link)[TEAM_NOT_ATTACHED_FIELD]["code"] == "changed"
+    head.stop()
+    assert not link.alive and not head.links
 
-    # The receipt was committed to local storage, not held by this relay.
-    if case == "transient-lock":
-        # A subsequent write for the same ID cannot replace the recorded owner.
-        origin_store.record_team_restore_create(sid, origin.identity.device_id)
-    with closing(sqlite3.connect(f"{origin_store.path.as_uri()}?mode=ro", uri=True)) as conn:
-        receipt = conn.execute("SELECT v FROM meta WHERE k=?", (f"team-restore-create:{sid}",))
-        assert receipt.fetchone() == (owner_id,)
-    reopened = relay.RelayServer(root=origin.root, settings=origin.settings)
-    row = dict(full[sid])
-    reopened._filter_team_restore_claims(link, [row])
-    assert row["notices"] == full[sid]["notices"]
+    # HEAD is offline during these refusals. The first four cover a receipt-less
+    # desktop/phone-shaped peer placement, an agent's top-level peer session,
+    # a move from HEAD (same canonical id), and a node-created workstream.
+    sids = [SID, *(f"a000000000{i:02x}" for i in range(19))]
+    desktop, agent, moved, workstream = sids[1:5]
+    origins = {
+        desktop: {"kind": "user", "source_device": head_id, "source_session_id": ""},
+        agent: {"kind": "agent", "source_device": foreign, "started_by": "agent"},
+        moved: {"kind": "moved", "source_device": foreign, "source_session_id": moved},
+    }
+    for sid in sids[1:]:
+        _restore_case(
+            owner,
+            sid,
+            origin=origins.get(sid),
+            network=network.network_id,
+            label=ORIGIN_AGENT_WORKSTREAM if sid == workstream else "",
+        )
+        assert _post_restore(owner, sid), sid
+    write_tombstone(moved, device_id=owner_id, network_id=network.network_id, config_dir=head.root)
+    # A malicious origin label does not turn a canonically delegated child into
+    # a top-level session, even if the owner store already has a legacy receipt.
+    child_sid = "baaa00000001"
+    child = _restore_case(
+        owner, child_sid, origin={"kind": "user", "source_device": foreign}, label=ORIGIN_SUBAGENT
+    )
+    (child / ORIGIN_NAME).unlink()
+    assert not _post_restore(owner, child_sid)
+    assert NotificationStore(owner.root).record_team_restore_refusal(
+        child_sid, cause="legacy", code="changed", team_id=TOKEN, title="Do not forward", body_md=""
+    )
+    NotificationStore(owner.root).notify(moved, key="ordinary", title="Do not widen regular notify")
+    add_asks(moved, 1)
 
-    typed = full[sid]["notices"][0]
-    assert typed["at"] == posted and "title" not in typed
-    [mirrored] = mirrored_items
-    assert mirrored["key"] == ra.notice_key(owner_id, sid, typed["key"])
-    assert mirrored["created_at"] == posted
+    head = relay.RelayServer(root=head.root, settings=head.settings, identity=head.identity)
+    request.addfinalizer(head.stop)
 
-    # A new watcher still skips ordinary backfill and cannot reopen a dismissal.
-    origin_store.apply("dismiss", ids=[(mirrored["id"], 1)], via="explicit")
-    owner_store.notify(sid, key="newer", title="After contact", now=baseline + 1)
-    rows, unanswered = peer_rows.read_listing(origin.root, ttl_s=0)
-    assert not unanswered
-    ra.RemoteAttentionWatcher(origin.root).observe(rows)
-    assert [item["key"] for item in origin_store.list_items()[0]] == [
-        ra.notice_key(owner_id, sid, "newer")
-    ]
-    dismissed, _ = origin_store.list_items(state="dismissed")
-    assert [item["id"] for item in dismissed] == [mirrored["id"]]
+    def reconnect() -> relay.PeerLink:
+        current, reason = head.dial(
+            network.network_id, host=f"{host}:{port}", epoch=network.epoch,
+            expected_device=owner_id,
+        )
+        assert current is not None, reason
+        return current
+
+    with monkeypatch.context() as legacy:
+        v1_caps = tuple(
+            cap
+            for cap in wire.LINK_CAPABILITIES
+            if cap != wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2
+        ) + ("remote-attention-team-not-attached-v1",)
+        legacy.setattr(wire, "LINK_CAPABILITIES", v1_caps)
+        head.start()
+        old_link = reconnect()
+        old = _catalog_row(old_link)
+        assert TEAM_NOT_ATTACHED_FIELD not in old
+        assert len(old["notices"]) == ra.NOTICES_ON_WIRE
+        assert all(block["key"].startswith(ra.ASK_NOTICE_PREFIX) for block in old["notices"])
+        old_workstream = _catalog_row(old_link, workstream)
+        assert TEAM_NOT_ATTACHED_FIELD not in old_workstream and "notices" not in old_workstream
+        old_link.close("test")
+    link = reconnect()
+    assert link.peer_verified
+    assert wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2 in link.local_capabilities
+    full = {row["session_id"]: row for row in _control(head, "peer_session_rows")["sessions"]}
+    expected = {"kind": TEAM_NOT_ATTACHED_KIND, "code": "changed", "team_id": TOKEN}
+    assert len(full[SID]["notices"]) == ra.NOTICES_ON_WIRE
+    assert "notices" not in full[agent] and "notices" not in full[moved]
+    assert TEAM_NOT_ATTACHED_FIELD not in full[child_sid] and "notices" not in full[child_sid]
+    for sid in (SID, desktop, agent, moved, workstream):
+        direct = _control(head, "peer_session_facts", peer=owner_id, session_id=sid)["record"]
+        assert direct[TEAM_NOT_ATTACHED_FIELD] == full[sid][TEAM_NOT_ATTACHED_FIELD] == expected
+        expected_source = {
+            "device_id": owner_id, "network_id": network.network_id, "epoch": link.epoch
+        }
+        assert direct[TEAM_NOT_ATTACHED_SOURCE_FIELD] == expected_source
+        assert full[sid][TEAM_NOT_ATTACHED_SOURCE_FIELD] == expected_source
+        parsed = PeerRow.from_json(direct, device_id=owner_id, local_catalogue=True)
+        assert parsed.team_restore is not None and parsed.team_restore.claim.team_id == TOKEN
+    assert TEAM_NOT_ATTACHED_SOURCE_FIELD not in _catalog_row(link, desktop)
+
+    origin_store = NotificationStore(head.root)
+    assert not origin_store.path.exists()  # Neither catalogue writes the inbox.
+    watcher = ra.RemoteAttentionWatcher(head.root)
+    stamp = now_ms()
+    clock = [stamp]
+    monkeypatch.setattr(notification_store, "now_ms", lambda: clock[0])
+
+    def poll(current_watcher):
+        rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+        assert not unanswered
+        current_watcher.observe(rows)
+        return rows
+
+    poll(watcher)
+    first = _typed_items(origin_store)
+    assert len(first) == 8
+    poll(watcher)
+    assert len(_typed_items(origin_store)) == 8
+    # A fresh watcher and removed inbox row do not refund a slot or the cause.
+    evicted = first[0]["session_id"]
+    origin_store.delete_session(evicted)
+    watcher = ra.RemoteAttentionWatcher(head.root)
+    clock[0] = stamp + 59_999
+    cached = poll(watcher)
+    assert len(_typed_items(origin_store)) == 7
+    clock[0] = stamp + 60_000
+    watcher.observe(cached)
+    assert len(_typed_items(origin_store)) == 7  # Not another pull of the current refusal.
+    poll(watcher)
+    assert len(_typed_items(origin_store)) == 15
+    clock[0] = stamp + 120_000
+    poll(watcher)
+    items = _typed_items(origin_store)
+    assert {item["session_id"] for item in items} == set(sids) - {evicted}
+    for item in items:
+        assert (item["title"], item["body_md"]) == team_restore.render_notice(
+            head.root, team_restore.TeamNotAttached("changed", TOKEN)
+        )
+        assert item["session_title"] == ""
+        key_prefix = ra.notice_key(owner_id, item["session_id"], "team-not-attached:")
+        assert item["key"].startswith(key_prefix)
+
+    # A phone served by HEAD reads the same durable row and existing remote
+    # session key. Listing the inbox neither creates the item nor opens a session.
+    phone = TestClient(build_app(MobileDaemon(port=0, password="fixture")), follow_redirects=False)
+    try:
+        assert phone.post("/login", data={"password": "fixture"}).status_code in (200, 303)
+        item = items[0]
+        page = phone.get("/api/notifications", params={"session_id": item["session_id"]})
+        assert page.status_code == 200, page.text
+        [mirrored] = [row for row in page.json()["items"] if row["id"] == item["id"]]
+        assert mirrored["title"] == item["title"] and mirrored["key"] == item["key"]
+        assert mirrored["session"]["id"] == item["session_id"]
+        assert not mirrored.get("conversation_deleted")
+    finally:
+        phone.close()
+        # This route lazily starts a project snapshot reader for this test root.
+        with inbox_items._SHARED_REGISTRIES_LOCK:
+            project_reader = inbox_items._SHARED_REGISTRIES.pop(str(head.root), None)
+        if project_reader is not None:
+            project_reader.close()
+            project_reader._thread.join(timeout=2)
+            assert not project_reader._thread.is_alive()
+    link.close("test")
+
+
+def test_network_team_restore_fails_closed_if_membership_changes_before_commit(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, head, _, _ = pair
+    network, link = _live_link(pair, monkeypatch)
+    _bind_team_restore_head(pair, link, monkeypatch)
+    _restore_case(owner, SID)
+    assert _post_restore(owner, SID)
+    rows, unanswered = peer_rows.read_listing(head.root, ttl_s=0)
+    assert not unanswered and len(rows) == 1 and rows[0].remote_team_restore is not None
+    prepare = NotificationStore._prepare_notify
+    revoked = []
+
+    def intercept(self, *args, **kwargs):
+        stage = prepare(self, *args, **kwargs)
+
+        def write(conn):
+            result = stage(conn)
+            # The actual SQLite item is staged, but no COMMIT has happened.
+            with net_store.mutate(network.network_id, head.root) as record:
+                device = owner.identity.device_id
+                record.members = [m for m in record.members if m.device_id != device]
+                record.removed_ids.append(device)
+                net_store.save(record, head.root)
+            revoked.append(result.item_id)
+            return result
+
+        return write
+
+    monkeypatch.setattr(NotificationStore, "_prepare_notify", intercept)
+    ra.RemoteAttentionWatcher(head.root).observe(rows)
+    assert len(revoked) == 1
+    store = NotificationStore(head.root)
+    assert _typed_items(store) == []
+    with closing(sqlite3.connect(f"{store.path.as_uri()}?mode=ro", uri=True)) as conn:
+        assert conn.execute(
+            "SELECT k FROM meta WHERE k LIKE 'team-restore-admission:%' "
+            "OR k LIKE 'team-restore-window:%'"
+        ).fetchall() == []
     link.close("test")
 
 

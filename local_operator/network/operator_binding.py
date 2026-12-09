@@ -1248,6 +1248,36 @@ def is_operator_link(root: Path, link: Any) -> bool:
         return False
 
 
+def unique_operator_device(root: Path, network_id: str) -> str:
+    """The only active anchor-bound device in this network, or no recipient.
+
+    Unlike ``operator_device`` this does not rank proofs or require a recent
+    link verdict. An offline or downgraded second bound device still makes the
+    recipient ambiguous. Used only for the typed team-restore policy.
+    """
+    from local_operator.network import store as net_store
+
+    try:
+        record = net_store.load(network_id, root)
+        if record.trust != "active":
+            return ""
+        verified: set[str] = set()
+        for member in record.active_members():
+            device = member.device_id
+            if record.is_burned(device):
+                continue
+            proof = load_stored(root, network_id, device)
+            if proof is not None and verify_proof(
+                root, proof, network_id=network_id, device_id=device
+            )[0]:
+                verified.add(device)
+                if len(verified) > 1:
+                    return ""
+        return next(iter(verified), "")
+    except Exception:  # noqa: BLE001 — listing with no proof remains owner-local
+        return ""
+
+
 def operator_device(root: Path) -> tuple[str, str]:
     """``(device_id, network_id)`` of a verified operator device for this node, or ``("", "")``.
 

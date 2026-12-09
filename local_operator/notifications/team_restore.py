@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from local_operator.notification_claims import TeamNotAttached, TeamRestoreCode
+from local_operator.notification_claims import TeamNotAttached, TeamRestoreCode, TeamRestoreSource
 from local_operator.notifications.store import TITLE_MAX, NotificationStore, excerpt
 
 if TYPE_CHECKING:
@@ -94,6 +95,73 @@ def render_notice(root: Path, claim: TeamNotAttached) -> tuple[str, str]:
     return excerpt(text, TITLE_MAX), text if len(text) > TITLE_MAX else ""
 
 
+def current_team_restore_member(root: Path, source: TeamRestoreSource, self_id: str) -> bool:
+    """Check the exact local membership, not the advertised role or an alias."""
+    from local_operator.network import store
+
+    try:
+        record = store.load(source.network_id, root)
+        devices = {m.device_id for m in record.active_members()}
+        return (
+            record.network_id == source.network_id
+            and record.trust == "active"
+            and not record.stale
+            and record.epoch == source.epoch
+            and bool(self_id)
+            and record.self_device_id == self_id
+            and source.device_id != self_id
+            and {self_id, source.device_id} <= devices
+            and not record.is_burned(source.device_id)
+            and not record.is_burned(self_id)
+        )
+    except Exception:  # noqa: BLE001 — no readable record means no typed authority
+        return False
+
+
+def receives_team_restore_from(root: Path, source: TeamRestoreSource, self_id: str) -> bool:
+    from local_operator.network.operator_binding import own_proofs
+
+    # The owner verifies our presentation against its anchor. Our receiving
+    # side corroborates only its own proof intended for this exact holder and
+    # network, without sharing any signed preimage through the catalogue.
+    return bool(own_proofs(root, source.network_id, for_device=source.device_id)) and (
+        current_team_restore_member(root, source, self_id)
+    )
+
+
+def may_admit_team_restore(root: Path, session_id: str, source: TeamRestoreSource) -> bool:
+    """Read local custody and membership again at the inbox write boundary."""
+    from local_operator.network.projection import read_tombstones, self_device_id
+    from local_operator.network.sync import read_replica_cursor
+    from local_operator.session.placement import read_stamp
+    from local_operator.session.runtime import registry
+
+    if re.fullmatch(r"[a-f0-9]{12}", session_id) is None:
+        return False
+    try:
+        try:
+            (root / "sessions" / session_id).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            stamp = read_stamp(root, session_id)
+            if stamp is None or stamp.home_device != source.device_id:
+                return False
+        if any(rec.session_id == session_id for rec, _ in registry.scan(root, reap=False)):
+            return False
+        # A move FROM us to this holder corroborates the claim. A reference
+        # to any other holder conflicts, and is never resolved using row origin.
+        tombstone = read_tombstones(root).get(session_id)
+        if tombstone is not None and tombstone.get("device_id") != source.device_id:
+            return False
+        replica_owner = read_replica_cursor(root, session_id).get("owner_device")
+        if replica_owner not in (None, "", source.device_id):
+            return False
+        return receives_team_restore_from(root, source, self_device_id(root))
+    except Exception:  # noqa: BLE001 — an unreadable authority grants nothing
+        return False
+
+
 def write_owner_notice(
     root: Path,
     session_id: str,
@@ -104,15 +172,15 @@ def write_owner_notice(
 ) -> bool:
     """Publish on the owner even if it has no authorized forwarding route."""
     from local_operator.network.projection import self_device_id
-    from local_operator.notifications.remote_attention import is_non_agent_session
+    from local_operator.notifications.remote_attention import is_team_restore_session
     from local_operator.session.placement import read_stamp
 
     stamp = read_stamp(root, session_id)
     if stamp is not None and stamp.home_device and stamp.home_device != self_device_id(root):
         return False
-    # An agent may ask a peer to host a top-level session. That stamp denies
-    # forwarding; only actual child provenance denies the owner-local notice.
-    if not is_non_agent_session(root, session_id, None, started_here=True):
+    # A top-level workstream can be agent-started. The owner's protected
+    # lineage and local marker, not the placement's origin label, exclude children.
+    if not is_team_restore_session(root, session_id):
         return False
     title, body = render_notice(root, TeamNotAttached(refusal.code, refusal.team_id))
     result = NotificationStore(root).record_team_restore_refusal(

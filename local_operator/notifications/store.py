@@ -57,6 +57,9 @@ from typing import Any, Literal, TypeVar
 from local_operator.notification_claims import (
     TEAM_NOT_ATTACHED_KEY_PREFIX,
     TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+    TeamNotAttached,
+    TeamRestoreSource,
+    team_not_attached,
 )
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
@@ -155,9 +158,16 @@ SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
     TEAM_NOT_ATTACHED_KEY_PREFIX,
 )
 _HOUR_MS = 3600 * 1000
-_TEAM_RESTORE_CREATE = "team-restore-create:"
 _TEAM_RESTORE_REFUSAL = "team-restore-refusal:"
 _TEAM_RESTORE_CURRENT_ITEM = "team-restore-current-item:"
+_TEAM_RESTORE_CURRENT_CLAIM = "team-restore-current-claim:"
+_TEAM_RESTORE_ADMISSION = "team-restore-admission:"
+_TEAM_RESTORE_WINDOW = "team-restore-window:"
+# Bound writes per authenticated holder across all of its networks. Eight
+# matches the existing wire page budget; live pulls can drain a burst over
+# successive minutes without dropping still-current episodes.
+TEAM_RESTORE_ADMISSIONS_PER_WINDOW = 8
+TEAM_RESTORE_WINDOW_MS = 60_000
 
 #: Earlier versions kept per item for the "Earlier updates" trail.
 HISTORY_CAP = 20
@@ -997,7 +1007,7 @@ class NotificationStore:
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
     def _connect_read_only(
-        self, *, busy_timeout_ms: int | None = None
+        self, *, busy_timeout_ms: int | None = None, migrate: bool = True
     ) -> sqlite3.Connection | None:
         """A ``mode=ro`` connection, or ``None`` when the store does not exist.
 
@@ -1048,7 +1058,7 @@ class NotificationStore:
             present = {str(row[1]) for row in conn.execute("PRAGMA table_info(items)").fetchall()}
             if any(column not in present for column, _ in _ADDED_COLUMNS):
                 conn.close()
-                return self._connect_once()
+                return self._connect_once() if migrate else None
             schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             if schema_version > 0:
                 _memo_set(_VERIFIED_READ_INODES, key, schema_version)
@@ -1109,14 +1119,16 @@ class NotificationStore:
         *,
         busy_timeout_ms: int | None = None,
         retry: bool = True,
+        migrate: bool = True,
     ) -> _T:
         def run() -> _T:
             for attempt in range(2):
-                conn = (
-                    self._connect_read_only()
-                    if busy_timeout_ms is None
-                    else self._connect_read_only(busy_timeout_ms=busy_timeout_ms)
-                )
+                if not migrate:
+                    conn = self._connect_read_only(busy_timeout_ms=busy_timeout_ms, migrate=False)
+                elif busy_timeout_ms is None:
+                    conn = self._connect_read_only()
+                else:
+                    conn = self._connect_read_only(busy_timeout_ms=busy_timeout_ms)
                 if conn is None:
                     return empty
                 with closing(conn):
@@ -1333,31 +1345,6 @@ class NotificationStore:
 
         return self._write(body, "notify_once")
 
-    def record_team_restore_create(self, session_id: str, owner_device: str) -> None:
-        """The origin relay's local receipt for a scoped, fresh operator create ACK."""
-
-        def body(conn: sqlite3.Connection) -> None:
-            # A second owner cannot replace the first binding for this exact ID.
-            conn.execute(
-                "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
-                (_TEAM_RESTORE_CREATE + session_id, owner_device),
-            )
-
-        # A contending inbox writer must not lose the only chance to save the
-        # authenticated ACK. Use the store's normal bounded write retry.
-        self._write(body, "record_team_restore_create")
-
-    def team_restore_create_owner(self, session_id: str) -> str:
-        """Read local evidence only; a catalogue row cannot establish it."""
-
-        def read(conn: sqlite3.Connection) -> str:
-            row = conn.execute(
-                "SELECT v FROM meta WHERE k=?", (_TEAM_RESTORE_CREATE + session_id,)
-            ).fetchone()
-            return row[0] if row is not None and isinstance(row[0], str) else ""
-
-        return self._read(read, "", "team_restore_create", busy_timeout_ms=0, retry=False)
-
     def record_team_restore_refusal(
         self,
         session_id: str,
@@ -1405,7 +1392,13 @@ class NotificationStore:
             # cause fingerprint (dedup survives read/dismissal or item retention).
             conn.executemany(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
-                ((receipt, cause), (_TEAM_RESTORE_CURRENT_ITEM + session_id, result.item_id)),
+                (
+                    (receipt, cause),
+                    (_TEAM_RESTORE_CURRENT_ITEM + session_id, result.item_id),
+                    # Resolution is an attachment transition, not reading or
+                    # pruning an owner inbox item before HEAD comes online.
+                    (_TEAM_RESTORE_CURRENT_CLAIM + session_id, json.dumps([code, team_id])),
+                ),
             )
             return result
 
@@ -1419,8 +1412,12 @@ class NotificationStore:
         ):
             self._write(
                 lambda conn: conn.execute(
-                    "DELETE FROM meta WHERE k IN (?, ?)",
-                    (receipt, _TEAM_RESTORE_CURRENT_ITEM + session_id),
+                    "DELETE FROM meta WHERE k IN (?, ?, ?)",
+                    (
+                        receipt,
+                        _TEAM_RESTORE_CURRENT_ITEM + session_id,
+                        _TEAM_RESTORE_CURRENT_CLAIM + session_id,
+                    ),
                 ),
                 "team_restore_reattached",
             )
@@ -1429,50 +1426,62 @@ class NotificationStore:
         self,
         session_id: str,
         *,
-        key: str,
-        revision: int,
+        source: TeamRestoreSource,
+        claim: TeamNotAttached,
         title: str,
         body_md: str,
-        priority: str,
-        session_title: str,
-        at_ms: int,
-    ) -> NotifyOutcome | None:
-        """A scoped owner revision is admitted once, even after local retention.
+        is_current: Callable[[], bool],
+    ) -> NotifyOutcome | Literal["unchanged"] | None:
+        """Return None for a retryable refusal; charge only an actual admission.
 
-        The check and receipt are in the write transaction: two watchers can
-        race, and the localized text/name is not the owner's episode identity.
+        Cause receipts outlive items and moves. The canonical session id, code
+        and stable team id do not depend on any issuer clock, revision or key.
+        The rolling quota keeps at most eight local admission times per device,
+        also across restart. A failed custody check rolls the whole write back.
         """
-        if len(key) > KEY_MAX:
-            return None  # Never let an owner key collide through truncation.
-        receipt = "team-restore-mirror:" + hashlib.sha256(key.encode()).hexdigest()
+        canonical_cause = json.dumps([session_id, claim.code, claim.team_id]).encode()
+        cause = hashlib.sha256(canonical_cause).hexdigest()
+        receipt = _TEAM_RESTORE_ADMISSION + cause
+        window_key = _TEAM_RESTORE_WINDOW + source.device_id
+        # Keep the existing remote Open action (it addresses device + session
+        # from this key), but never let the owning peer choose the item key.
+        item_tag = f"{TEAM_NOT_ATTACHED_KEY_PREFIX}{cause[:32]}"
+        key = f"remote-notice:{source.device_id}:{session_id}:{item_tag}"
 
-        def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
-            prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
-            if prior is not None and int(prior[0]) >= revision:
+        def write(conn: sqlite3.Connection) -> NotifyOutcome | Literal["unchanged"] | None:
+            if self._has_once_receipt(conn, receipt):
+                return "unchanged"
+            stamp = now_ms()
+            prior = conn.execute("SELECT v FROM meta WHERE k=?", (window_key,)).fetchone()
+            recent = [
+                at for at in (json.loads(prior[0]) if prior else ())
+                if at > stamp - TEAM_RESTORE_WINDOW_MS
+            ]
+            if len(recent) >= TEAM_RESTORE_ADMISSIONS_PER_WINDOW:
                 return None
-            if (
-                prior is None
-                and conn.execute(
-                    "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
-                ).fetchone()
-            ):
-                return None  # Never adopt an older ordinary writer's colliding row.
+            if conn.execute(
+                "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
+            ).fetchone():
+                return "unchanged"  # Do not take over an unexpected colliding row.
             result = self._prepare_notify(
-                session_id,
-                key=key,
-                title=title,
-                body_md=body_md,
-                priority=priority,
-                session_title=session_title,
-                anchor_id=f"rev:{revision}",
-                episode=f"rev:{revision}",
-                # A future remote date must not drive this store's pruning or quota.
-                now=min(at_ms, now_ms()),
+                session_id, key=key, title=title, body_md=body_md, now=stamp
             )(conn)
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (receipt, revision))
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+                ((receipt, "1"), (window_key, json.dumps([*recent, stamp]))),
+            )
+            # Re-read after SQLite acquired the write lock and as the final
+            # admission decision. The catalogue and its cache are not authority.
+            if not is_current():
+                raise NotifyRefused("team_restore_source_stale", "team restore source is stale")
             return result
 
-        return self._write(write, "mirror_team_restore_notice")
+        try:
+            return self._write(write, "mirror_team_restore_notice")
+        except NotifyRefused as refusal:
+            if refusal.reason != "team_restore_source_stale":
+                raise
+            return None
 
     def notify(
         self,
@@ -1748,35 +1757,52 @@ class NotificationStore:
 
     # -- reads --------------------------------------------------------------
 
-    def remote_notice_candidates(
-        self, session_id: str, limit: int, *, include_team_restore: bool
-    ) -> list[dict[str, Any]]:
-        """The current unread typed episode (if enabled), then the ordinary page."""
+    def current_team_restore_claims(self, session_ids: Sequence[str]) -> dict[str, TeamNotAttached]:
+        """Read only current unresolved episodes, in one snapshot for a catalogue page."""
+        if not session_ids:
+            return {}
+
+        def read(conn: sqlite3.Connection) -> dict[str, TeamNotAttached]:
+            out = {}
+            # The item join is only a fallback for pre-V2 owner receipts. In
+            # either format the live refusal receipt, not an unread item, is decisive.
+            for row in conn.execute(
+                "SELECT w.value, c.v, i.team_restore_code, i.team_restore_team_id "
+                "FROM json_each(?) AS w JOIN meta r ON r.k=? || w.value "
+                "LEFT JOIN meta c ON c.k=? || w.value "
+                "LEFT JOIN meta p ON p.k=? || w.value "
+                "LEFT JOIN items i ON i.id=p.v AND i.session_id=w.value AND i.revision=1 "
+                "AND substr(i.key, 1, ?)=?",
+                (
+                    json.dumps(session_ids),
+                    _TEAM_RESTORE_REFUSAL,
+                    _TEAM_RESTORE_CURRENT_CLAIM,
+                    _TEAM_RESTORE_CURRENT_ITEM,
+                    len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
+                    TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+                ),
+            ):
+                session_id, stored, code, team_id = row
+                if stored is not None:
+                    try:
+                        code, team_id = json.loads(stored)
+                    except (TypeError, ValueError):
+                        continue
+                claim = team_not_attached(code, team_id)
+                if claim is not None:
+                    out[session_id] = claim
+            return out
+
+        # A VIEW must not initialize or migrate an inbox, even on an old store.
+        return self._read(read, {}, "current_team_restore_claims", migrate=False)
+
+    def remote_notice_candidates(self, session_id: str, limit: int) -> list[dict[str, Any]]:
+        """The ordinary notice page; the typed source has a separate read."""
 
         def read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            if include_team_restore:
-                # One snapshot of the receipt and item. Even an unread older
-                # episode is history once superseded or cleared by reattachment.
-                current = conn.execute(
-                    "SELECT id, key, revision, priority, updated_at, team_restore_team_id, "
-                    "team_restore_code FROM items WHERE session_id=? AND dismissed_at IS NULL "
-                    "AND read_rev < revision AND revision=1 "
-                    "AND EXISTS (SELECT 1 FROM meta WHERE k=?) "
-                    "AND id=(SELECT v FROM meta WHERE k=?) AND substr(key, 1, ?)=?",
-                    (
-                        session_id,
-                        _TEAM_RESTORE_REFUSAL + session_id,
-                        _TEAM_RESTORE_CURRENT_ITEM + session_id,
-                        len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
-                        TEAM_NOT_ATTACHED_STORAGE_PREFIX,
-                    ),
-                ).fetchone()
-                if current is not None:
-                    rows.append(dict(current))
             # Local history and a pre-existing ordinary row in the reserved
             # wire namespace must not take any slots in the ordinary scan.
-            rows.extend(
+            return [
                 dict(row)
                 for row in conn.execute(
                     "SELECT id, key, revision, priority, title, updated_at FROM items "
@@ -1792,8 +1818,7 @@ class NotificationStore:
                         limit,
                     ),
                 )
-            )
-            return rows
+            ]
 
         return self._read(read, [], "remote_notice_candidates")
 

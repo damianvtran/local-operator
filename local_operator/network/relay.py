@@ -163,6 +163,7 @@ from local_operator.network.types import (
     new_pairing_nonce,
     trust_state,
 )
+from local_operator.notification_claims import TeamRestoreSource
 from local_operator.notifications.remote_attention import (
     AGENT_ORIGIN_KIND,
     OPERATOR_STARTED,
@@ -10799,23 +10800,37 @@ class RelayServer:
         if rows is None:
             rows = self.local_session_rows()
         if wire.REMOTE_ATTENTION_V1 in link.capabilities:
-            from local_operator.network.operator_binding import is_operator_link
+            from local_operator.network.operator_binding import (
+                is_operator_link,
+                unique_operator_device,
+            )
             from local_operator.notifications.remote_attention import (
                 stamp_rows_for_viewer,
+                stamp_team_restore_claims,
             )
+            from local_operator.notifications.team_restore import current_team_restore_member
 
             # A VERIFIED operator link also collects the notices of sessions
             # STARTED here (no origin of their own). The verdict is the
             # operator's signature checked against this device's root-owned
             # anchor — cached, so one ES256 verify per proof, not per listing.
+            operator_viewer = is_operator_link(self.root, link)
             stamp_rows_for_viewer(
                 self.root,
                 rows,
                 str(link.device_id or ""),
-                operator_viewer=is_operator_link(self.root, link),
+                operator_viewer=operator_viewer,
                 self_device_id=str(self.identity.device_id or ""),
-                team_restore_viewer=wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities,
             )
+            # This is a separate typed-only recipient policy, not a change to
+            # who sees ordinary attention, asks, or notice titles.
+            source = self._team_restore_link_source(link) if operator_viewer else None
+            if (
+                source is not None
+                and unique_operator_device(self.root, source.network_id) == source.device_id
+                and current_team_restore_member(self.root, source, self.identity.device_id)
+            ):
+                stamp_team_restore_claims(self.root, rows, owner_device=self.identity.device_id)
         return rows
 
     def _queued_ask_pending(self, session_id: str) -> bool:
@@ -17857,80 +17872,7 @@ class RelayServer:
                 str(reply.get("message") or "that device refused"),
             )
         detail = reply.get("detail")
-        if (
-            op == "net_session_create"
-            and request.get("origin") == "user"
-            and request.get(STARTED_BY_FIELD) == OPERATOR_STARTED
-            and reply.get("op") == "ack"
-            and type(reply.get("req")) is int
-            and reply["req"] == request["req"]
-            and isinstance(detail, dict)
-        ):
-            # This is the one place that has both the request and its ACK on
-            # the same authenticated link. Never re-resolve a name afterwards
-            # or give a lookup after a lost reply the same provenance.
-            self._remember_team_restore_create(
-                resolved_peer, link, detail, prompted=bool(request.get("prompt"))
-            )
         return detail if isinstance(detail, dict) else {"value": detail}
-
-    def _remember_team_restore_create(
-        self, peer: str, link: PeerLink, detail: dict[str, Any], *, prompted: bool
-    ) -> None:
-        """Best-effort local receipt; not a condition for returning a create ACK."""
-        try:
-            from local_operator.notifications.remote_attention import (
-                team_restore_origin_matches,
-            )
-            from local_operator.session.placement import SessionPlacement
-
-            session_id, record = detail.get("session_id"), detail.get("record")
-            if (
-                peer != link.device_id
-                or re.fullmatch(r"d_[a-f0-9]{32}", peer) is None
-                or not isinstance(session_id, str)
-                or re.fullmatch(r"[a-f0-9]{12}", session_id) is None
-                or detail.get("replayed", False) is not False
-                or detail.get("create_unconfirmed", False) is not False
-                or detail.get("duplicate") is not False
-                or not isinstance(record, dict)
-                or record.get("session_id") != session_id
-                or not team_restore_origin_matches(
-                    record.get("origin"),
-                    SessionPlacement.from_json(record.get("placement")),
-                    source_device=self.identity.device_id,
-                    owner_device=peer,
-                )
-            ):
-                return
-            if prompted:
-                turn = detail.get("turn")
-                # A failed turn was still admitted; its outcome cannot undo the birth.
-                if (
-                    detail.get("admitted") is not True
-                    or not isinstance(turn, dict)
-                    or turn.get("state") not in ("running", "settled", "failed")
-                ):
-                    return
-            elif detail.get("admitted") is not False or detail.get("detail") != "":
-                # A promptless create ACKs the durable birth before warming;
-                # no live runtime or admitted turn is required.
-                return
-        except Exception:  # noqa: BLE001 — unavailable evidence must not fail the create
-            logger.debug("peer create: team restore receipt could not be validated", exc_info=True)
-            return
-
-        try:
-            from local_operator.notifications.store import NotificationStore
-
-            NotificationStore(self.root).record_team_restore_create(session_id, peer)
-        except Exception:  # noqa: BLE001 — preserve the ACK even when receipt persistence fails
-            logger.warning(
-                "peer create: team restore receipt could not be saved for session %s on device %s",
-                session_id,
-                peer,
-                exc_info=True,
-            )
 
     def _settle_lost_create(self, peer: str, create_key: str) -> dict[str, Any]:
         """A create's request went out and its reply never came back: find out.
@@ -18634,77 +18576,88 @@ class RelayServer:
             "record": row,
         }
 
+    @staticmethod
+    def _team_restore_link_source(link: PeerLink) -> TeamRestoreSource | None:
+        caps = {wire.REMOTE_ATTENTION_V1, wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V2}
+        if (
+            not caps <= link.capabilities
+            or not caps <= link.local_capabilities
+            or not link.peer_verified
+            or link.phase != "member"
+        ):
+            return None
+        return TeamRestoreSource(link.device_id, link.network_id, link.epoch)
+
     def _filter_team_restore_claims(self, link: PeerLink, rows: Sequence[dict[str, Any]]) -> None:
-        """A read-only issuer can't turn catalogue data into an inbox write."""
+        """Trust only authenticated hop metadata and locally scoped proof.
+
+        Authentication identifies the holder; it cannot prove that holder's
+        disk contents. A compromised holder can invent its own rows, so only
+        closed claims reach the commit-time custody check and per-holder quota.
+        """
         from local_operator.notification_claims import (
+            TEAM_NOT_ATTACHED_FIELD,
             TEAM_NOT_ATTACHED_KIND,
+            TEAM_NOT_ATTACHED_SOURCE_FIELD,
+            TEAM_NOT_ATTACHED_STORAGE_PREFIX,
             is_team_not_attached_key,
+            team_not_attached_block,
         )
+        from local_operator.notifications.team_restore import receives_team_restore_from
 
-        def team_restore(claim: Any) -> bool:
-            return isinstance(claim, dict) and (
-                claim.get("kind") == TEAM_NOT_ATTACHED_KIND
-                or (isinstance(key := claim.get("key"), str) and is_team_not_attached_key(key))
-            )
-
-        candidates = [
-            (row, notices)
-            for row in rows
-            if isinstance(notices := row.get("notices"), list) and any(map(team_restore, notices))
-        ]
-        if not candidates:
-            return
-        from local_operator.network.types import OP_CAPABILITY
-        from local_operator.notifications.remote_attention import (
-            team_restore_origin_matches,
-        )
-        from local_operator.notifications.store import NotificationStore
-        from local_operator.session.placement import SessionPlacement
-
-        try:
-            may_issue = (
-                wire.REMOTE_ATTENTION_V1 in link.capabilities
-                and wire.REMOTE_ATTENTION_TEAM_NOT_ATTACHED_V1 in link.capabilities
-                # The RECEIVER's current member grant, never the issuer's
-                # advertised role. Reuse the peer-create capability boundary.
-                and OP_CAPABILITY["net_session_create"] in link.role_capabilities()
-            )
-            # Snapshot local ownership once per reply, not per notice/row.
-            # Ordinary catalogue replies pay neither read.
-            local_ids = self.store_view.local_session_ids() if may_issue else set()
-            tombstones = self.store_view.session_tombstones() if may_issue else {}
-        except Exception:  # noqa: BLE001 — unreadable ownership evidence grants nothing
-            may_issue = False
-            local_ids, tombstones = set(), {}
-        receipts = NotificationStore(self.root) if may_issue else None
-        for row, notices in candidates:
-            session_id = row.get("session_id")
-            try:
-                if (
-                    receipts is not None
-                    and isinstance(session_id, str)
-                    and re.fullmatch(r"[a-f0-9]{12}", session_id) is not None
-                    and session_id not in local_ids
-                    and session_id not in tombstones
-                    and team_restore_origin_matches(
-                        row.get("origin"),
-                        SessionPlacement.from_json(row.get("placement")),
-                        source_device=self.identity.device_id,
-                        owner_device=link.device_id,
+        def legacy_typed(block: Any) -> bool:
+            return isinstance(block, dict) and (
+                block.get("kind") == TEAM_NOT_ATTACHED_KIND
+                or (
+                    isinstance(key := block.get("key"), str)
+                    and (
+                        is_team_not_attached_key(key)
+                        or key.strip().startswith(TEAM_NOT_ATTACHED_STORAGE_PREFIX)
                     )
-                    and self.store_view.replica_owner(session_id) in ("", link.device_id)
-                    # The catalogue describes placement but cannot prove this
-                    # device actually asked that owner to create this session.
-                    and receipts.team_restore_create_owner(session_id) == link.device_id
-                ):
-                    continue
-            except Exception:  # noqa: BLE001 — unreadable local evidence grants nothing
-                pass
-            ordinary = [claim for claim in notices if not team_restore(claim)]
-            if ordinary:
-                row["notices"] = ordinary
-            else:
-                row.pop("notices", None)
+                )
+            )
+
+        source: TeamRestoreSource | None = None
+        checked = False
+        for row in rows:
+            # NEVER forward a peer-supplied assertion about the receiving hop.
+            row.pop(TEAM_NOT_ATTACHED_SOURCE_FIELD, None)
+            if isinstance(notices := row.get("notices"), list) and any(map(legacy_typed, notices)):
+                ordinary = [block for block in notices if not legacy_typed(block)]
+                if ordinary:
+                    row["notices"] = ordinary
+                else:
+                    row.pop("notices", None)
+            raw_claim = row.pop(TEAM_NOT_ATTACHED_FIELD, None)
+            session_id = row.get("session_id")
+            if (
+                team_not_attached_block(raw_claim) is None
+                or not isinstance(session_id, str)
+                or re.fullmatch(r"[a-f0-9]{12}", session_id) is None
+            ):
+                continue
+            placement = row.get("placement")
+            if isinstance(placement, dict) and placement.get("home_device") not in (
+                None, "", link.device_id
+            ):
+                continue  # The row disclaims local custody; never trust it as proof.
+            if not checked:
+                checked = True
+                try:
+                    captured = self._team_restore_link_source(link)
+                    if captured is not None and receives_team_restore_from(
+                        self.root, captured, self.identity.device_id
+                    ):
+                        source = captured
+                except Exception:  # noqa: BLE001 — proof or membership unavailable
+                    pass
+            if source is not None:
+                row[TEAM_NOT_ATTACHED_FIELD] = raw_claim
+                row[TEAM_NOT_ATTACHED_SOURCE_FIELD] = {
+                    "network_id": source.network_id,
+                    "device_id": source.device_id,
+                    "epoch": source.epoch,
+                }
 
     def _peer_catalog_rows_for(self, device_id: str, session_id: str) -> list[dict[str, Any]]:
         """``device_id``'s catalogue rows for ``session_id`` alone (0 or 1).
