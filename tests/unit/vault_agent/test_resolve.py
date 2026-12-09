@@ -247,6 +247,50 @@ def test_a_plan_refusal_closes_the_gate_record(config_dir, open_gate, code) -> N
     assert record is not None and record["eligible"] is False and record["closed_by"] == code
 
 
+@pytest.mark.parametrize("operation", ["resolve", "share"])
+def test_team_trial_ended_closes_gate_and_explains_items_are_kept(
+    config_dir, open_gate, operation: str
+) -> None:
+    from local_operator.vault_agent.resolve import refusal_for
+
+    if operation == "resolve":
+        transport = Transport(answers=[(403, {"code": "team_trial_ended"})])
+        with pytest.raises(VaultAgentRefusal) as info:
+            _resolve(config_dir, transport)
+        refusal = info.value
+    else:
+
+        class _ShareTrialEndedError(Exception):
+            status_code = 403
+            code = "team_trial_ended"
+            details: dict[str, object] = {}
+
+        refusal = refusal_for(config_dir, _ShareTrialEndedError(), operation="share")
+
+    assert refusal.code == "team_trial_ended"
+    message = str(refusal)
+    assert "trial has ended" in message
+    assert "kept" in message
+    assert "subscribes" in message
+    record = eligibility._read_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME
+    )
+    assert (
+        record is not None
+        and record["eligible"] is False
+        and record["closed_by"] == "team_trial_ended"
+    )
+    assert (
+        eligibility._record_open(
+            record,
+            tenant_id=TENANT,
+            endpoint_id=ENDPOINT,
+            base=str(record.get("base_url", "")),
+        )
+        is False
+    )
+
+
 def test_a_dark_mint_is_unavailable_not_an_error_loop(config_dir, open_gate) -> None:
     transport = Transport(answers=[(503, {"code": "vault_unavailable"})])
     with pytest.raises(VaultAgentRefusal) as info:

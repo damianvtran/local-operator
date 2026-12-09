@@ -1277,14 +1277,15 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
 
     Operator requirement (Radient Vault programme): ``lop secret`` stays the
     local encrypted store, and Vault is advertised only to a user with access
-    through a paid Team plan. The agent has no plan signal in a session, and
-    Vault is still off in production for most organizations, so the pointer must
-    be CONDITIONAL on what the user can confirm (the plan, and **Vaults** in
-    their console sidebar) with an explicit default for the unknown case: do not
-    pitch it. An unconditional "goes in Radient Vault" was review round 1's M1 /
-    C2 and is pinned out here. The section also has to say plainly that the
-    agent has no Vault tool yet, so a model reading it does not invent a call to
-    an API that refuses.
+    through a Radient Team plan (including active 30-day free trials). The
+    agent has no plan signal in a session, and **Vaults** is visible in the
+    console sidebar for every signed-in user, so the pointer must be
+    CONDITIONAL on what the user confirms about their plan with an explicit
+    default for the unknown case: do not pitch it. An unconditional "goes in
+    Radient Vault" was review round 1's M1 / C2 and is pinned out here. The
+    section also has to say plainly that Vault reads and blind shares are only
+    possible when the agent's tools offer them, so a model reading it does not
+    invent a call to an API that refuses.
     """
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
@@ -1302,10 +1303,11 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     assert "`/credential --persist`" in prose
     assert "cannot share a value with a teammate" in prose
     assert "`guide://network`" in prose
-    # The condition, both halves, and the default when it is not confirmed.
-    assert "paid Team plan" in prose
-    assert "shows Vaults in the sidebar" in prose
-    assert "only after the user confirms both" in prose
+    # Global sidebar visibility, Team-plan (incl. free trial) eligibility, and
+    # the default when the plan is not confirmed.
+    assert "Vaults is visible in the Radient console sidebar" in prose
+    assert "Radient Team plan (including active 30-day free trials)" in prose
+    assert "only after the user confirms their organization is on a Team plan" in prose
     assert "when you do not know, do not pitch it" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose

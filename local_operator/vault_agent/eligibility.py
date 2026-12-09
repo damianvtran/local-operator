@@ -18,8 +18,8 @@ THE GATE (zero network; every conjunct must hold; any failure reads CLOSED):
    :func:`refresh` from route 1: ``delegations_available`` (the deployment's dark
    gate, VAULT.md §6.12), ``eligible``, ``tenant_state == "enabled"`` and
    ``vault_principal.state == "approved"``. Route 1's ``eligible`` is the Vault
-   service's own paid-Team decision, the same field the console reads, so the
-   harness and the console cannot disagree about one organization.
+   service's own Team-entitlement decision, the same field the console reads, so
+   the harness and the console cannot disagree about one organization.
 
 While production's delegation port is unwired, route 1 answers
 ``delegations_available: false`` (or is not registered at all), so the gate stays
@@ -27,8 +27,8 @@ closed and nothing is advertised — the dark state, by construction.
 
 REFRESH only at boundaries (sign-in and daemon start through
 ``hub_org.enrol.run_boundary``, TUI start, a 6 h TTL, ``lop vault status|connect``
-forced, and a ``403 vault_not_available``/``plan_required`` that closes it at
-once). Fail-closed reads mirror the hub record: no record, a record for another
+forced, and a ``403 vault_not_available``/``plan_required``/``team_trial_ended``
+that closes it at once). Fail-closed reads mirror the hub record: no record, a record for another
 Radient base, another tenant/endpoint, older than :data:`MAX_AGE_SECONDS`, or
 corrupt.
 
@@ -462,7 +462,7 @@ class Observation:
     """What a refresh learned, for ``lop vault status``/``connect`` to explain."""
 
     #: open | cached | signed_out | not_team | no_endpoint | unavailable |
-    #: not_eligible | frozen | disabled | not_approved | error
+    #: not_eligible | paused | frozen | disabled | not_approved | error
     state: str
     tenant_id: str | None = None
     endpoint_id: str | None = None
@@ -483,7 +483,7 @@ def _write_closed(config_dir: Path, **fields: Any) -> None:
 
 
 def close(config_dir: Path, *, reason: str) -> None:
-    """Close the gate now (a server ``403 vault_not_available``/``plan_required``)."""
+    """Close the gate now after a plan or ended-trial 403 refusal."""
 
     with contextlib.suppress(Exception):
         _write_closed(Path(config_dir), closed_by=reason)
@@ -530,26 +530,51 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         _write_closed(config_dir)
         return Observation(state="signed_out")
     orgs = {org.tenant_id: org for org in hub.eligible_orgs(config_dir)}
-    if not orgs:
+    enr = read_enrollment(config_dir, check_hwm=True)
+    explicit = boundary == "explicit"
+
+    # Background boundaries (sign-in, daemon-start, tui-start, timer) stay
+    # strictly gated on ``hub.eligible_orgs`` so non-Team accounts make zero
+    # Vault status requests. On ``boundary == "explicit"`` (``lop vault status``
+    # / ``lop vault connect``), an existing local active enrollment or legacy
+    # owner whose org dropped out of ``orgs`` (e.g. a canceled/ended Team trial
+    # or lapsed plan) still probes route 1 so the user sees ``paused`` /
+    # ``frozen`` / ``disabled`` instead of misleading ``not_team`` /
+    # ``no_endpoint`` — while keeping ``eligibility.json`` and ``gate()``
+    # strictly closed.
+    if not explicit and not orgs:
         _write_closed(config_dir)
         return Observation(state="not_team")
-    enr = read_enrollment(config_dir, check_hwm=True)
+
+    tenant: str
+    endpoint_id: str
     if enr is not None:
-        if enr.state != "active" or enr.tenant_id not in orgs:
+        if enr.state != "active" or (not explicit and enr.tenant_id not in orgs):
+            if not orgs:
+                _write_closed(config_dir)
+                return Observation(state="not_team")
             _write_closed(config_dir, tenant_id=enr.tenant_id, endpoint_id=enr.eid)
             return Observation(state="no_endpoint", tenant_id=enr.tenant_id, endpoint_id=enr.eid)
         tenant = enr.tenant_id
         endpoint_id = enr.eid
     elif is_floor_pinned_gen2(config_dir):
         _write_closed(config_dir)
-        return Observation(state="no_endpoint")
+        return Observation(state="not_team" if not orgs else "no_endpoint")
     else:
         owner = _owner(config_dir)
-        if owner is None or owner.tenant_id not in orgs:
+        if owner is None or (not explicit and owner.tenant_id not in orgs):
             _write_closed(config_dir)
-            return Observation(state="no_endpoint")
+            return Observation(state="not_team" if not orgs else "no_endpoint")
         tenant = owner.tenant_id
         endpoint_id = owner.endpoint_id
+
+    entitled = tenant in orgs
+    hub_org = orgs.get(tenant)
+    fallback_obs = (
+        Observation(state="not_team")
+        if not orgs
+        else Observation(state="no_endpoint", tenant_id=tenant, endpoint_id=endpoint_id)
+    )
 
     from local_operator.vault_agent.client import VaultClient
 
@@ -562,10 +587,28 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             # VAULT_ENABLED off: route 1 is not registered at all (VAULT.md
             # §6.12), which is the dark gate, not an outage.
             _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
-            return Observation(state="unavailable", tenant_id=tenant)
+            return Observation(state="unavailable", tenant_id=tenant) if entitled else fallback_obs
         if status in (401, 403):
+            code = getattr(exc, "code", None)
+            closed_extra = {"closed_by": "team_trial_ended"} if code == "team_trial_ended" else {}
+            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id, **closed_extra)
+            if status == 401:
+                return Observation(state="signed_out", tenant_id=tenant, endpoint_id=endpoint_id)
+            if code == "team_trial_ended":
+                return Observation(
+                    state="paused",
+                    tenant_id=tenant,
+                    endpoint_id=endpoint_id,
+                    tenant_name=hub_org.tenant_name if hub_org is not None else None,
+                )
+            return (
+                Observation(state="not_eligible", tenant_id=tenant, endpoint_id=endpoint_id)
+                if entitled
+                else fallback_obs
+            )
+        if not entitled:
             _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
-            return Observation(state="signed_out" if status == 401 else "not_eligible")
+            return fallback_obs
         data = _read_json(path) or {}
         data["last_error_at"] = time.time()
         _write_json(path, data)
@@ -580,6 +623,34 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         ),
         None,
     )
+    org_name_raw = (org or {}).get("name")
+    name = (
+        hub_org.tenant_name
+        if hub_org is not None
+        else (org_name_raw if isinstance(org_name_raw, str) and org_name_raw else None)
+    )
+    tenant_state = (org or {}).get("tenant_state")
+    if not entitled:
+        # Hub membership is unentitled (e.g. canceled trial / lapsed plan):
+        # keep eligibility.json strictly closed so gate() can never open, and
+        # surface paused / frozen / disabled diagnostics when route 1 confirms.
+        closed_fields: dict[str, Any] = {
+            "tenant_id": tenant,
+            "endpoint_id": endpoint_id,
+            "tenant_state": tenant_state,
+        }
+        if enr is not None:
+            closed_fields["enrollment_row_rev"] = enr.row_rev
+        _write_closed(config_dir, **closed_fields)
+        if tenant_state in ("frozen", "disabled", "paused"):
+            return Observation(
+                state=str(tenant_state),
+                tenant_id=tenant,
+                endpoint_id=endpoint_id,
+                tenant_name=name,
+            )
+        return fallback_obs
+
     principal = (org or {}).get("vault_principal")
     record = {
         "base_url": base,
@@ -588,18 +659,18 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         "endpoint_id": endpoint_id,
         "delegations_available": body.get("delegations_available") is True,
         "eligible": bool(org) and org.get("eligible") is True,
-        "tenant_state": (org or {}).get("tenant_state"),
+        "tenant_state": tenant_state,
         "principal_state": principal.get("state") if isinstance(principal, Mapping) else None,
         "last_error_at": None,
     }
     if enr is not None:
         record["enrollment_row_rev"] = enr.row_rev
     _write_json(path, record)
-    name = orgs[tenant].tenant_name
     base_obs = {"tenant_id": tenant, "endpoint_id": endpoint_id, "tenant_name": name}
-    # Frozen and disabled first: route 1 answers a frozen tenant with
-    # ``eligible:false`` too (VAULT.md §14), and "frozen" is the true reason.
-    if record["tenant_state"] in ("frozen", "disabled"):
+    # Frozen, disabled, and trial-paused first: route 1 answers all three with
+    # ``eligible:false`` too (VAULT.md §14 / paused Team trial), and the tenant
+    # state carries the true reason rather than generic ``not_eligible``.
+    if record["tenant_state"] in ("frozen", "disabled", "paused"):
         return Observation(state=str(record["tenant_state"]), **base_obs)
     if not record["eligible"] or record["tenant_state"] == "not_available":
         return Observation(state="not_eligible", **base_obs)
