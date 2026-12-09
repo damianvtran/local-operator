@@ -3712,6 +3712,48 @@ def _bash_nudge_line(target: Path) -> str:
     )
 
 
+def _install_recording_sudo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put a fake ``sudo`` FIRST on the bash child's PATH; return its record file.
+
+    A row that hands ``sudo …`` to the REAL bash tool would otherwise run the
+    host's real sudo: on a passwordless-sudo node that executed
+    ``/usr/bin/mkdir <tmp>/shared-tmp/priv`` AS ROOT during a unit run (journald
+    logged it). A unit test must never execute anything as root, so this shim
+    appends the argv it received (one word per line) to the record, strips
+    sudo's own options (``-u <user>``, ``-E``, ``-n``, ``--``) and execs the rest
+    as the CURRENT user. An option it does not know fails loudly (rc 97) rather
+    than being passed through, so a new row cannot silently mis-run.
+
+    It wins because the bash tool's child environment is inherited from
+    ``os.environ`` (``shell_env.child_environment``; the only PATH injection is
+    the ``lop``-only launcher shim, which PREPENDS to the inherited PATH) and the
+    shell runs ``bash -c`` without a login profile that could reset PATH. Plain
+    POSIX ``sh``, so it also works on a host with no sudo at all (macOS CI).
+    """
+    bin_dir = tmp_path / "sudo-shim-bin"
+    bin_dir.mkdir()
+    record = tmp_path / "sudo-shim.record"
+    shim = bin_dir / "sudo"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" >> {shlex.quote(str(record))}\n"
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    -u) shift 2 ;;\n"
+        "    -E|-n) shift ;;\n"
+        "    --) shift; break ;;\n"
+        '    -*) echo "sudo shim: unhandled option $1" >&2; exit 97 ;;\n'
+        "    *) break ;;\n"
+        "  esac\n"
+        "done\n"
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]))
+    return record
+
+
 async def _run_bash(context: ToolContext, command: str) -> str:
     tools = {tool.name: tool for tool in create_tools(context)}
     result = await tools["bash"].execute("bash-nudge", {"command": command}, None, None, context)
@@ -3737,6 +3779,9 @@ async def _run_bash(context: ToolContext, command: str) -> str:
         # are not the command, and reading them as one hides the commonest way
         # this fleet runs a creating command.
         ("sudo mkdir {root}/priv", "priv"),
+        # The executed twin of the scanner-level `sudo -u` row below: it also
+        # drives the shim's option stripping through the real bash tool.
+        ("sudo -u root mkdir {root}/sudoed", "sudoed"),
         ("env FOO=1 touch {root}/marker", "marker"),
         ("echo one && mkdir {root}/two", "two"),
     ],
@@ -3750,12 +3795,23 @@ async def test_a_command_creating_under_a_temp_root_is_nudged(
     temp_root = tmp_path / "shared-tmp"
     temp_root.mkdir()
     _point_the_nudge_at(monkeypatch, temp_root)
+    # The `sudo` row really executes: it must reach the recording shim, never the
+    # host's sudo (which, passwordless, would run mkdir as root).
+    sudo_record = _install_recording_sudo(tmp_path, monkeypatch)
     context, _, _ = _scratchpad_context(tmp_path)
 
     text = await _run_bash(context, command.format(root=temp_root))
 
     lines = [line for line in text.splitlines() if line.startswith("[scratch]")]
     assert lines == [_bash_nudge_line(temp_root / created)], text
+    if command.startswith("sudo "):
+        # The record exists ONLY if the shim ran; real sudo would leave none.
+        expected_argv = shlex.split(command.format(root=temp_root))[1:]
+        assert sudo_record.read_text(encoding="utf-8").splitlines() == expected_argv
+        # ...and what it created belongs to this user, not root.
+        assert (temp_root / created).stat().st_uid == os.getuid()
+    else:
+        assert not sudo_record.exists(), sudo_record.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
