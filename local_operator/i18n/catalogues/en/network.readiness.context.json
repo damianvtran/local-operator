@@ -1,0 +1,6 @@
+{
+  "network.readiness.mcp.references_present": {
+    "role": "mesh readiness row detail",
+    "note": "{server} is the configured MCP server name and {peer} is the reporting device label. The peer reports every configured credential reference as present. Readiness did not check that the credentials can be used or accepted by the MCP server. Keep both clauses and do not imply login, successful resolution, or acceptance."
+  }
+}

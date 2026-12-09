@@ -298,7 +298,7 @@ def test_offer_serves_only_a_usable_login(
 
 def test_header_reference_server_takes_the_reference_path() -> None:
     """Slack's shape: an http server whose header names a secret, no auth block and
-    no login row. Its question is whether the peer resolves the name — not a read
+    no login row. Its question is whether the peer reports the ref present — not a read
     of this device's (possibly WAL-locked) auth.db, which answered "unknown"."""
     server = {
         "name": "slack",
@@ -315,7 +315,12 @@ def test_header_reference_server_takes_the_reference_path() -> None:
         peer_label="holder",
     )
     assert rows[0]["ok"] is True, rows[0]
-    assert rows[0]["detail"] == "holder resolves every referenced credential for slack"
+    assert "code" not in rows[0]
+    assert rows[0]["observed"] == {"server": "slack", "refs": ["SLACK_TOKEN"]}
+    assert readiness.render_check_lines(rows) == [
+        "ok  readiness mcp_credential holder: Credential references for slack are present "
+        "on holder; usability was not verified"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -680,7 +685,7 @@ def test_a_local_row_keeps_a_ref_server_on_the_login_path(
     row = _holder_row(root, viewer=_FakeViewer(holds_mcp=False))
 
     assert row["ok"] is False and row["code"] == code, row
-    assert "resolves every referenced credential" not in row["detail"]
+    assert "usability was not verified" not in row["detail"]
     if remedy is not None:
         assert row["remedies"] == [remedy]
 

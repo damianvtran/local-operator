@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "network.readiness",
+  "history_sha256": "bc9ab1a91dac0b2d739d365ac9f0daedb31d3d315d01c4b847de382d002b9ff6",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "network.readiness",
+      "source_sha256": "5a8a552f0376a46fcb05a93d21c6ffb652ed0d242bcd97d53fc6bb738f5bbfbb",
+      "translation_sha256": "3416786899207f07f435f5e296236190f0e3a5b2e99f8b366f0c75a0b91ce9ed",
+      "context_sha256": "5d7eda61f7ab896d91df9d180fbd6552ccda4922022d0b3370adcd517d19570f",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "9f1d0276e549"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "run_id": "8d53d4ef4363",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "findings": 0,
+        "minor": 0
+      },
+      "status": "passed",
+      "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed. RTL logical order checked; native terminal shaping not claimed."
+    }
+  ]
+}
