@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "cli.services_heavy",
-  "history_sha256": "0ead6e8603f0248400f63faf0f093422bb2bd1ef48d70690bda6179183c8a45a",
+  "history_sha256": "8fb103eac7d79c88b3e4578fa2a595678dc1e32cc25d129cde5d2be720e1ff1f",
   "entries": [
     {
       "locale": "fr",
@@ -78,6 +78,27 @@
       },
       "status": "passed",
       "note": "i18n audit round 3 for PR #4279 (feat/run-bounded-start-by) at head da210a7fb, 2026-11-20, after convergence merge d58b77b13 with origin/main 73f021ab2 (#4264). Target fr/cli.services_heavy catalogue_sha256 30a5fe9550549ce0c5c2dbd21ba482295dc8b28874e2c05b864b1e02674d74e5 (16 keys). The 3 PR keys start_by, late_start, not_start_by are codepoint-equal to the values passed at R2 head a8bfabbd1 (#issuecomment-7003667726), and their en text and context notes are unchanged since a8bfabbd1; the 13 main keys are codepoint-equal to origin/main 73f021ab2, whose chain passed at en 6030d2a2. Re-read the 3 PR keys against the current en (which adds only #4264's events_header, event_line, no_events, audit_row): no shared terminology moved (queue, exit status/code, seconds and lease/log terms consistent within the namespace); placeholders {start_by} {now} {late} {value} and code spans match en; NFC; no Cc/Cf/NBSP/bidi controls. Commits d2b2f3242 and da210a7fb touch no i18n file. Translator and auditor are the same model family (disclosed). No native-speaker review or rendered frame claimed. Comment: PR #4279 '### i18n audit — round 3 (post-convergence receipts)'."
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "9b140924fff79e8003be95d05f51d4aadda0d963a1872dc8cab8a7489497e3c5",
+      "context_sha256": "75b3a07f3372bdfe3b3cba92b5d5f2559568539629eb139c7a430c715721b4c0",
+      "target_sha256": "3ef198caf0d82332332abe54e6a142e93bfd9cd5a2580c99c07eda7297e7ba59",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ca10510c80ef; did not author the English source (commit 87d20a1db)",
+        "session": "ca10510c80ef",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head 87d20a1db): 3 new keys require_scope, uncontained, scope_required appended to the 16-key namespace; the 16 previously audited values are byte-identical to the prior target (sha256 30a5fe9550549ce0c5c2dbd21ba482295dc8b28874e2c05b864b1e02674d74e5) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and fr must not ship cli.services_heavy (nor, by the per-locale gate, the locale) until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/fr.md. Placeholders preserved in order ({env_name}; {reason}; {env_name} then {reason}); literal 'uncontained' kept as the first word, systemd, =require, --require-scope and exit status 69 kept literal; {reason} untranslated. Choices: vous-less infinitive help register as in the namespace; emplacement (slot), groupe de processus, code de sortie 69, «commande non démarrée» reused from late_start; 'scope' kept Latin as the systemd unit type the --require-scope flag names; contained -> «exécution confinée»; U+202F before every prose : and ; (incl. after the literal 'uncontained'), typographic apostrophes U+2019. No rendered, pseudo or native audit claimed."
     }
   ]
 }

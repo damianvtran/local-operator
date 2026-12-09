@@ -14,5 +14,8 @@
   "cli.services_heavy.audit_row": "auditoría de trabajos pesados: último {record}, hace {age} (registro: {path})",
   "cli.services_heavy.start_by": "Hora límite para iniciar el comando: segundos epoch o ISO-8601 con desfase o Z (p. ej. 2026-11-19T08:05:00Z). Se comprueba tras la espera en cola, justo antes de iniciar el comando; si ya pasó, el comando no se ejecuta y el estado de salida es 79",
   "cli.services_heavy.late_start": "inicio tardío: el límite start-by {start_by} ya pasó (ahora {now}, {late} s tarde); el comando no se inició",
-  "cli.services_heavy.not_start_by": "{value} no son segundos epoch ni una hora ISO-8601 con desfase o Z"
+  "cli.services_heavy.not_start_by": "{value} no son segundos epoch ni una hora ISO-8601 con desfase o Z",
+  "cli.services_heavy.require_scope": "Negarse a ejecutar (estado de salida 69) salvo que el comando pueda ejecutarse dentro de un scope de usuario de systemd con sus propios límites de memoria y de tiempo de ejecución; equivale a {env_name}=require",
+  "cli.services_heavy.uncontained": "uncontained: {reason}; esta ejecución no tiene límite de memoria ni de tiempo de ejecución de systemd, y la ranura sigue ocupada hasta que su grupo de procesos esté vacío",
+  "cli.services_heavy.scope_required": "rechazado: se exige una ejecución confinada (--require-scope o {env_name}=require), pero no hay ningún scope de usuario de systemd disponible ({reason}); el comando no se inició"
 }
