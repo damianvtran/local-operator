@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from local_operator.notification_claims import TeamRestoreSource
     from local_operator.resume import SessionRow
 
 
@@ -386,10 +387,22 @@ def _bound_history_entry(entry: dict[str, Any], cap_bytes: int) -> dict[str, Any
     return frame["transcript"][0]
 
 
-def mesh_read(root: Path, row: SessionRow, purpose: str, **fields: Any) -> dict[str, Any]:
+def mesh_read(
+    root: Path,
+    row: SessionRow,
+    purpose: str,
+    *,
+    receipt_source: TeamRestoreSource | None = None,
+    **fields: Any,
+) -> dict[str, Any]:
     """Call our local authenticated courier; retain typed refusals for HTTP."""
     from local_operator.network import relay, store
+    from local_operator.notification_claims import TEAM_NOT_ATTACHED_SOURCE_FIELD
 
+    if receipt_source is not None:
+        # RX-local metadata is stripped by the courier, never a peer frame.
+        # Old couriers reject the additional field before resolving any peer.
+        fields[TEAM_NOT_ATTACHED_SOURCE_FIELD] = vars(receipt_source)
     record = store.find_own_relay(root)
     if record is None:
         raise RemoteSessionError("remote_unreachable")

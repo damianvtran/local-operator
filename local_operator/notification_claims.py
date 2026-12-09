@@ -53,15 +53,15 @@ def is_team_restore_session_id(value: object) -> bool:
     return isinstance(value, str) and SESSION_ID.fullmatch(value) is not None
 
 
-def is_mirrored_team_restore_key(key: object, session_id: str) -> bool:
-    """Recognize the local receipt's key, not a title or an ordinary peer item."""
+def mirrored_team_restore_issuer(key: object, session_id: str) -> str | None:
+    """Use the issuer in the persisted receipt, never the displayed source."""
     if not isinstance(key, str):
-        return False
+        return None
     parts = key.split(":", 3)
     if len(parts) != 4:
-        return False
+        return None
     prefix, device, session, tag = parts
-    return (
+    if (
         prefix == "remote-notice"
         and re.fullmatch(r"d_[a-f0-9]{32}", device) is not None
         and session == session_id
@@ -69,7 +69,9 @@ def is_mirrored_team_restore_key(key: object, session_id: str) -> bool:
         and tag.startswith(TEAM_NOT_ATTACHED_KEY_PREFIX)
         and re.fullmatch(r"[a-f0-9]{32}", tag.removeprefix(TEAM_NOT_ATTACHED_KEY_PREFIX))
         is not None
-    )
+    ):
+        return device
+    return None
 
 
 def team_not_attached_block(value: object) -> TeamNotAttached | None:

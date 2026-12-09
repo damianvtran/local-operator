@@ -46,6 +46,7 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from time import time as _wall_time
 from typing import Any, NamedTuple
@@ -53,6 +54,7 @@ from typing import Any, NamedTuple
 from local_operator.notification_claims import (
     NoticeClaim,
     RemoteTeamRestore,
+    TeamRestoreSource,
     is_team_not_attached_key,
 )
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
@@ -88,6 +90,7 @@ class TeamRestorePull:
     listing: tuple[SessionRow, ...]
     claims: tuple[tuple[str, RemoteTeamRestore], ...]
     attempted: bool = False
+    refused_views: set[tuple[str, str]] = dataclass_field(default_factory=set)
 
 
 _TYPED_PULLS: dict[str, TeamRestorePull] = {}
@@ -112,6 +115,39 @@ def current_team_restore_pull(
         return _TYPED_PULLS.get(str(root)) is pull and not any(
             row.id == session_id and row.owner_device != holder for row in pull.listing
         )
+
+
+class TeamRestoreView(NamedTuple):
+    row: SessionRow
+    source: TeamRestoreSource
+    pull: TeamRestorePull
+
+
+def cached_team_restore_view(root: Path, session_id: str, issuer: str) -> TeamRestoreView | None:
+    """Peek at the existing VIEW-checked slot; a LIST-only or seeded row cannot grant Open."""
+    key = str(root)
+    with _TYPED_LOCK:
+        cached, pull = _CACHE.get(key), _TYPED_PULLS.get(key)
+        if (
+            cached is None
+            or pull is None
+            or time.monotonic() - cached[0] >= _TTL_S
+            or (session_id, issuer) in pull.refused_views
+        ):
+            return None
+        rows = [row for row in pull.listing if row.id == session_id]
+        if len(rows) != 1 or rows[0].owner_device != issuer or not rows[0].reachable:
+            return None
+        for sid, typed in pull.claims:
+            if sid == session_id and typed.source.device_id == issuer:
+                return TeamRestoreView(rows[0], typed.source, pull)
+    return None
+
+
+def refuse_team_restore_view(view: TeamRestoreView) -> None:
+    """An explicit refusal supersedes this held snapshot, not a later genuine poll."""
+    with _TYPED_LOCK:
+        view.pull.refused_views.add((view.row.id, view.source.device_id))
 
 
 def _wall_ms() -> int:

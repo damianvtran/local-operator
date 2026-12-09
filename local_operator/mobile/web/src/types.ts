@@ -1480,8 +1480,8 @@ export interface NotificationItem {
 	/** Relay-only, like `/api/asks`: local runtime and local transcript facts. */
 	runtime_live?: boolean;
 	durable?: boolean;
-	/** Relay detail only: the existing peer history route just authorized VIEW. */
-	peer_view_available?: boolean;
+	/** Present only for typed receipts. Open must use their receipt-qualified reader. */
+	receipt_open_available?: boolean;
 	/** Detail answers only. */
 	body_md?: string;
 	links?: { label: string; url: string }[];

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -16,6 +17,7 @@ from local_operator.notification_claims import (
     TeamRestoreCode,
     TeamRestoreSource,
     is_team_restore_session_id,
+    mirrored_team_restore_issuer,
     team_restore_source,
 )
 from local_operator.notifications.store import TITLE_MAX, NotificationStore, excerpt
@@ -23,6 +25,7 @@ from local_operator.notifications.store import TITLE_MAX, NotificationStore, exc
 if TYPE_CHECKING:
     from local_operator.network.move_team import TeamIdentityRefused
     from local_operator.network.types import NetworkRecord
+    from local_operator.session.peer_rows import TeamRestoreView
 
 
 @dataclass(frozen=True)
@@ -350,6 +353,91 @@ def may_admit_team_restore(root: Path, session_id: str, source: TeamRestoreSourc
         return receives_team_restore_from(root, source, self_device_id(root))
     except Exception:  # noqa: BLE001 — an unreadable authority grants nothing
         return False
+
+
+@dataclass(frozen=True)
+class TeamRestoreOpen:
+    session_id: str
+    issuer: str
+    # None means native, completed custody on this HEAD, never a peer miss.
+    view: TeamRestoreView | None = None
+
+
+def _moved_here(custody: TeamRestoreCustody, session_id: str, issuer: str, self_id: str) -> bool:
+    from local_operator.resume import ORIGIN_FORK, ORIGIN_NAME
+    from local_operator.session import peer_rows
+    from local_operator.session.placement import stamp_path
+
+    root = custody.root
+    # A destination's own promoted stamp is more than a remote row saying
+    # "moved". Mobility writes it from the authenticated source before promote
+    # and removes the handoff journal only after commit. Neither an ordinary
+    # same-ID local directory nor a fork can satisfy this proof.
+    if not self_id or not custody.matches(session_id, self_id, sending=True):
+        return False
+    stamp = _native_json(root, stamp_path(root, session_id))
+    origin = stamp.get("origin") if stamp is not None else None
+    if not isinstance(origin, dict) or (
+        origin.get("kind") != "moved"
+        or origin.get("source_device") != issuer
+        or origin.get("source_session_id") != session_id
+    ):
+        return False
+    marker = _native_json(root, root / "sessions" / session_id / ORIGIN_NAME)
+    if marker != {"origin": ORIGIN_FORK, "parent": session_id, "source_device": issuer}:
+        return False
+    moved_at = origin.get("moved_at")
+    if type(moved_at) is not float or not math.isfinite(moved_at) or moved_at <= 0:
+        return False
+    cached = peer_rows.cached_listing(root)
+    if cached is not None:
+        read_at_ms = peer_rows.listing_read_at_ms(root, cached[0])
+        for row in cached[0]:
+            if row.id == session_id and (
+                row.owner_device != issuer or not read_at_ms or read_at_ms >= moved_at * 1000
+            ):
+                return False  # Only the issuer's pre-move row can be superseded.
+    return True
+
+
+def team_restore_open_target(root: Path, session_id: str, issuer: str) -> TeamRestoreOpen | None:
+    """Resolve this receipt from held facts and native disk only. Never dial here."""
+    from local_operator.network import store
+    from local_operator.network.projection import self_device_id
+    from local_operator.session.peer_rows import cached_team_restore_view
+
+    if not is_team_restore_session_id(session_id):
+        return None
+    try:
+        self_id = self_device_id(root)
+        if _native_path(root, root / "sessions" / session_id, directory=True):
+            if _moved_here(TeamRestoreCustody.read(root), session_id, issuer, self_id):
+                return TeamRestoreOpen(session_id, issuer)
+            return None  # Do not read a colliding local directory or a peer fallback.
+        view = cached_team_restore_view(root, session_id, issuer)
+        if view is not None and store.find_own_relay(root) is not None:
+            record = current_team_restore_record(root, view.source, self_id)
+            own = record.member(self_id) if record is not None else None
+            if (
+                own is not None
+                and "view" in own.capabilities
+                and may_admit_team_restore(root, session_id, view.source)
+            ):
+                return TeamRestoreOpen(session_id, issuer, view)
+    except (OSError, ValueError):
+        pass  # Unreadable custody cannot authorize the action.
+    return None
+
+
+def team_restore_open_item(root: Path, item_id: str) -> TeamRestoreOpen | None:
+    """The action re-reads the durable item; callers cannot provide an owner or session."""
+    item = NotificationStore(root).get(item_id)
+    if item is not None:
+        session_id = str(item.get("session_id") or "")
+        issuer = mirrored_team_restore_issuer(item.get("key"), session_id)
+        if issuer is not None:
+            return team_restore_open_target(root, session_id, issuer)
+    return None
 
 
 def write_owner_notice(

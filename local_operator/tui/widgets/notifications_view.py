@@ -46,14 +46,14 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from local_operator.i18n import keys as i18n_keys
-from local_operator.notification_claims import is_mirrored_team_restore_key
+from local_operator.notification_claims import mirrored_team_restore_issuer
 from local_operator.paths import config_dir
 from local_operator.tui import notifications_model as model
 from local_operator.tui import notifications_render as render
 from local_operator.tui.i18n_status import display_tr
 
 if TYPE_CHECKING:
-    from local_operator.resume import SessionRow
+    from local_operator.notifications.team_restore import TeamRestoreOpen
 
 _t = display_tr(
     "tui.notifications",
@@ -89,10 +89,13 @@ class NotificationsViewAnswerRequested(Message):
 class NotificationsViewOpenConversation(Message):
     """``o``: switch to the item's conversation (the page closes first)."""
 
-    def __init__(self, session_id: str, *, peer_row: SessionRow | None = None) -> None:
+    def __init__(
+        self, session_id: str, *, receipt_id: str = "", target: TeamRestoreOpen | None = None
+    ) -> None:
         super().__init__()
         self.session_id = session_id
-        self.peer_row = peer_row
+        self.receipt_id = receipt_id
+        self.target = target
 
 
 class NotificationsViewOpenNetwork(Message):
@@ -387,7 +390,9 @@ class NotificationsView(Vertical):
         from local_operator.notifications import items as inbox
 
         token = (str(row["id"]), int(row.get("revision") or 1))
-        if row.get("source") == "notify" and token not in self._details:
+        if row.get("source") == "notify" and (
+            token not in self._details or self._conversation_target(row) == "receipt"
+        ):
             try:
                 payload = await asyncio.to_thread(inbox.detail, self._root, token[0])
             except Exception:  # noqa: BLE001 - the detail falls back to the row
@@ -693,7 +698,7 @@ class NotificationsView(Vertical):
         return (str(row["id"]), int(row.get("revision") or 1))
 
     def _conversation_target(self, row: dict[str, Any] | None) -> str:
-        """Where ``o`` goes: local ``conversation``, ``peer``, ``network`` or nowhere.
+        """Where ``o`` goes: local ``conversation``, ``receipt``, ``network`` or nowhere.
 
         THE FIRST ITEMS WITH NO CONVERSATION BEHIND THEM (#3522 D1/U2). An owner's
         credential-repair item (``credentials/repair_inbox``) is filed under a
@@ -713,8 +718,8 @@ class NotificationsView(Vertical):
 
         if session_id == REPAIR_SESSION_ID:
             return "network"
-        if is_mirrored_team_restore_key((row or {}).get("key"), session_id):
-            return "peer"
+        if mirrored_team_restore_issuer((row or {}).get("key"), session_id) is not None:
+            return "receipt"
         return "" if session_id in self._no_conversation else "conversation"
 
     def _open_hint(self, row: dict[str, Any]) -> list[tuple[str, str]]:
@@ -722,7 +727,11 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             return [("o", "/network")]  # i18n: ignore a slash command is a technical identifier
-        if target in ("conversation", "peer"):
+        if target == "receipt":
+            payload = self._details.get(self._token_key(row)) or {}
+            if not (payload.get("item") or {}).get("receipt_open_available"):
+                return []
+        if target in ("conversation", "receipt"):
             return [("o", _t(_k.hint_conversation()))]
         return []
 
@@ -733,45 +742,58 @@ class NotificationsView(Vertical):
         target = self._conversation_target(row)
         if target == "network":
             self.post_message(NotificationsViewOpenNetwork())
-        elif target in ("conversation", "peer"):
+        elif target in ("conversation", "receipt"):
             assert row is not None
-            session_id = str((row.get("session") or {}).get("id") or "")
             if target == "conversation":
+                session_id = str((row.get("session") or {}).get("id") or "")
                 self.post_message(NotificationsViewOpenConversation(session_id))
             elif not self._peer_open_pending:
                 self._peer_open_pending = True
-                self.run_worker(self._open_peer_conversation(session_id, str(row["id"])))
+                self.run_worker(self._open_receipt(str(row["id"])))
 
-    async def _open_peer_conversation(self, session_id: str, item_id: str) -> None:
-        from local_operator.network.projection import peer_stored_history_page
-        from local_operator.session.remote_open import remote_row_for
+    async def _open_receipt(self, item_id: str) -> None:
+        from local_operator.mobile.remote_sessions import RemoteSessionError, mesh_read
+        from local_operator.network.types import MeshRefusal
+        from local_operator.notifications.team_restore import team_restore_open_item
+        from local_operator.session.peer_rows import refuse_team_restore_view
 
-        def resolve_viewable_peer() -> SessionRow | None:
-            row = remote_row_for(session_id, self._root)
-            if row is None or not row.reachable:
-                return None
-            # A catalogue row is only LIST. The same bounded cold VIEW read
-            # the remote viewer uses can refuse without engaging a runtime.
-            page = peer_stored_history_page(
-                self._root, device_id=row.owner_device, session_id=session_id, limit=1
-            )
-            return row if page is not None else None
+        def check() -> TeamRestoreOpen | None:
+            target = team_restore_open_item(self._root, item_id)
+            if target is not None and (view := target.view) is not None:
+                # Reauthorize the explicit gesture through the exact owner's
+                # normal VIEW read. The probe's content never enters detail.
+                try:
+                    mesh_read(self._root, view.row, "history", receipt_source=view.source, limit=1)
+                except (RemoteSessionError, MeshRefusal):
+                    refuse_team_restore_view(view)
+                    return None
+            return target
 
         try:
-            peer_row = await asyncio.to_thread(resolve_viewable_peer)
+            opened = await asyncio.to_thread(check)
         except OSError:
-            peer_row = None
+            opened = None
         finally:
             self._peer_open_pending = False
         # A slow peer must not open over a different choice or a closed inbox.
         if not self.is_mounted or (self.detail_row or {}).get("id") != item_id:
             return
-        if peer_row is None:
-            refused = display_tr("wire.errors.desktop")
-            self.notice = refused(i18n_keys.wire_errors_desktop.runtime_unreachable())
-            self._paint()
+        if opened is None:
+            self.receipt_unavailable()
             return
-        self.post_message(NotificationsViewOpenConversation(session_id, peer_row=peer_row))
+        self.post_message(
+            NotificationsViewOpenConversation(opened.session_id, receipt_id=item_id, target=opened)
+        )
+
+    def receipt_unavailable(self) -> None:
+        row = self.detail_row
+        if row is not None:
+            payload = self._details.get(self._token_key(row)) or {}
+            if (item := payload.get("item")) is not None:
+                item["receipt_open_available"] = False
+        refused = display_tr("wire.errors.desktop")
+        self.notice = refused(i18n_keys.wire_errors_desktop.runtime_unreachable())
+        self._paint()
 
     def action_cycle(self, attribute: str) -> None:
         if self._confirm is not None or self.view_mode == "detail":

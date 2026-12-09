@@ -17849,14 +17849,19 @@ class RelayServer:
         report a slow stop, it reports NOTHING — and the guide reads that answer as
         "the stop did not act".
         """
-        resolved_peer = self._resolve_peer(peer)
-        link = self._ensure_link(resolved_peer)
+        link = self._ensure_link(self._resolve_peer(peer))
         if link is None:
             raise _PeerNotAsked(
                 "peer_unreachable",
                 f"{self._peer_label(peer)} cannot be reached from this device right now, "
                 "so it was not asked",
             )
+        return self._call_peer_link(link, op, peer, timeout=timeout, **fields)
+
+    def _call_peer_link(
+        self, link: PeerLink, op: str, peer: str, /, *, timeout: float | None = None, **fields: Any
+    ) -> dict[str, Any]:
+        """Use this exact link without resolving or dialing a second device."""
         request = {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields}
         reply = link.request(
             request,
@@ -18420,10 +18425,38 @@ class RelayServer:
         limit = validate_history_limit(frame.get("limit"))
         mobile_read = frame.get("mobile_session_read")
         if mobile_read is not None:
-            from local_operator.mobile.remote_sessions import validate_read
+            from local_operator.mobile.remote_sessions import (
+                JOURNAL_HISTORY,
+                validate_read,
+            )
+            from local_operator.notification_claims import (
+                TEAM_NOT_ATTACHED_SOURCE_FIELD,
+                team_restore_source,
+            )
+            from local_operator.notifications.team_restore import (
+                receives_team_restore_from,
+            )
 
+            fixed_link = None
+            peer = str(frame.get("peer") or "")
+            if TEAM_NOT_ATTACHED_SOURCE_FIELD in frame:
+                # This is LOCAL control only. Never send the source slot to a
+                # peer, or let the name resolver substitute a device whose label
+                # happens to be the ID of a removed issuer.
+                frame = dict(frame)
+                source = team_restore_source(frame.pop(TEAM_NOT_ATTACHED_SOURCE_FIELD))
+                if (
+                    source is None
+                    or source.device_id != peer
+                    or mobile_read not in ("history", JOURNAL_HISTORY)
+                    or not receives_team_restore_from(self.root, source, self.identity.device_id)
+                ):
+                    raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                fixed_link = self._link_for(peer, network_id=source.network_id)
+                if fixed_link is None or self._team_restore_link_source(fixed_link) != source:
+                    raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
             validate_read(frame)
-            link = self._ensure_link(self._resolve_peer(str(frame.get("peer") or "")))
+            link = fixed_link or self._ensure_link(self._resolve_peer(peer))
             if link is not None and "mobile-session-read-v1" not in link.capabilities:
                 raise MeshRefusal("unsupported", "mobile-session-read-v1")
             # An owner predating supplement bytes is NAMED (409 remote_unsupported,
@@ -18435,29 +18468,30 @@ class RelayServer:
                 and wire.MOBILE_SESSION_SUPPLEMENTS_V1 not in link.capabilities
             ):
                 raise MeshRefusal("unsupported", wire.MOBILE_SESSION_SUPPLEMENTS_V1)
-            return self._local_peer_call(
-                "net_session_history",
-                str(frame.get("peer") or ""),
-                timeout=session_history_hop_bound_s(),
+            fields = {
+                key: frame[key]
+                for key in (
+                    "before_id",
+                    "after_id",
+                    "entry_id",
+                    "ref",
+                    "index",
+                    "kind",
+                    "offset",
+                    "length",
+                    "expected_media_id",
+                )
+                if key in frame
+            }
+            fields.update(
                 session_id=str(frame.get("session_id") or ""),
                 mobile_session_read=mobile_read,
                 limit=limit,
-                **{
-                    key: frame[key]
-                    for key in (
-                        "before_id",
-                        "after_id",
-                        "entry_id",
-                        "ref",
-                        "index",
-                        "kind",
-                        "offset",
-                        "length",
-                        "expected_media_id",
-                    )
-                    if key in frame
-                },
+                timeout=session_history_hop_bound_s(),
             )
+            if fixed_link is not None:
+                return self._call_peer_link(fixed_link, "net_session_history", peer, **fields)
+            return self._local_peer_call("net_session_history", peer, **fields)
         open_frame = validate_open_frame(frame.get("open_frame"))
         journal_order, order_ids = validate_journal_order(
             frame.get("journal_order"), frame.get("order_ids")

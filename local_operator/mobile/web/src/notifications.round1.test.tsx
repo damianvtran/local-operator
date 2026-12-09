@@ -11,6 +11,7 @@ import type { Capabilities, NotificationDetail, NotificationItem, NotificationsB
 let capability: Capabilities | null = null;
 let block: NotificationsBlock | undefined = undefined;
 const listeners = new Set<() => void>();
+const retainList = vi.fn(() => () => {});
 /** Deliver a list frame: the reel's refetch signal is the block's numbers. */
 function frame(next: NotificationsBlock) {
 	block = next;
@@ -29,7 +30,7 @@ vi.mock("./store", async (importOriginal) => {
 			react.useEffect(() => { listeners.add(bump); return () => { listeners.delete(bump); }; }, []);
 			return block;
 		},
-		retainSessionListStream: () => () => {},
+		retainSessionListStream: retainList,
 	};
 });
 
@@ -105,6 +106,7 @@ beforeEach(() => {
 afterEach(() => {
 	cleanup();
 	vi.clearAllMocks();
+	vi.unstubAllGlobals();
 	listeners.clear();
 	history.replaceState(null, "", "#/");
 });
@@ -252,21 +254,49 @@ describe("detail", () => {
 		cleanup();
 		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: true }));
 		render(<NotificationDetailScreen itemId="n_x" />);
-		expect(((await screen.findByRole("button", { name: "Open conversation" })) as HTMLButtonElement).disabled).toBe(false);
+		const open = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(open.disabled).toBe(false);
+		fireEvent.click(open);
+		expect(window.location.hash).toBe("#/s/abcdefabcdef");
 	});
 
-	it("offers the same conversation route for VIEW-authorized peer history only", async () => {
-		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: false, peer_view_available: false }));
+	it("opens typed history only on click, pages by receipt, and retains detail on refusal", async () => {
+		const get = vi.mocked(api.getNotification);
+		get.mockResolvedValue(detail({ runtime_live: false, durable: false, receipt_open_available: true }));
+		const fetchPage = vi.fn()
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "tail?", text: "Issuer tail" }], has_more: true }))
+			.mockResolvedValueOnce(Response.json({ entries: [{ id: "older", text: "Issuer older" }], has_more: true }))
+			.mockResolvedValueOnce(Response.json({ error: "remote_forbidden", code: "remote_forbidden" }, { status: 403 }));
+		vi.stubGlobal("fetch", fetchPage);
 		render(<NotificationDetailScreen itemId="n_x" />);
-		const denied = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
-		expect(denied.disabled).toBe(true);
-		cleanup();
-		vi.mocked(api.getNotification).mockResolvedValue(detail({ runtime_live: false, durable: false, peer_view_available: true }));
+		const open = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(open.disabled).toBe(false);
+		expect(fetchPage).not.toHaveBeenCalled();
+		expect(retainList).not.toHaveBeenCalled();
+		fireEvent.click(open);
+		expect(await screen.findByText("Issuer tail")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+		expect(await screen.findByText("Issuer older")).toBeTruthy();
+		fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+		expect((await screen.findByRole("alert")).textContent).toBe("Couldn’t load earlier messages");
+		await waitFor(() => expect(open.disabled).toBe(true));
+		expect(screen.queryByText("Issuer older")).toBeNull();
+		expect(screen.getByText("Body.")).toBeTruthy();
+		expect(fetchPage.mock.calls.map(([path]) => path)).toEqual([
+			"/api/notifications/n_x/history",
+			"/api/notifications/n_x/history?before=tail%3F",
+			"/api/notifications/n_x/history?before=older",
+		]);
+		expect(window.location.hash).toBe("#/");
+		expect(get).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not let a local flag enable Open for an unavailable typed receipt", async () => {
+		vi.mocked(api.getNotification).mockResolvedValue(detail({ receipt_open_available: false, durable: true }));
 		render(<NotificationDetailScreen itemId="n_x" />);
-		const view = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
-		expect(view.disabled).toBe(false);
-		fireEvent.click(view);
-		expect(window.location.hash).toBe("#/s/abcdefabcdef");
+		const open = await screen.findByRole("button", { name: "Open conversation" }) as HTMLButtonElement;
+		expect(open.disabled).toBe(true);
+		expect(retainList).not.toHaveBeenCalled();
 	});
 
 	it("RW8: drops a non-http link and keys duplicate URLs apart", async () => {
