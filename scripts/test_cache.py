@@ -18,15 +18,18 @@ following holds:
    - ``T`` must live under ``tests/unit/`` (never ``tests/e2e/``).
    - ``T`` must not be in ``scripts.affected_tests.GUARD_TESTS`` (tree-wide
      ratchets always run).
-   - ``T`` must not reference subprocess/fork/exec/run_bounded, repo walks
-     (``rglob``, ``os.walk``, ``walk_packages``, ``.github/workflows``,
-     ``Makefile``, ``pyproject.toml``), snapshot/artifact writers
+   - ``T`` must not reference subprocess/fork/exec/run_bounded, package/manifest
+     walks (``walk_packages``, ``.github/workflows``, ``Makefile``,
+     ``pyproject.toml``), snapshot/artifact writers
      (``snap_compare``, ``test-artifacts``), ``@pytest.mark.slow`` /
      ``allow_secret_broker``, or package version metadata (``__version__``,
-     ``importlib.metadata``).
+     ``importlib.metadata``). (``Path.rglob`` / ``os.walk`` iterate via
+     ``os.scandir``, which ``tests/ci_test_cache.py`` tracks in ``dir_deps``
+     with entry kind & symlink targets alongside opened ``py_files``/``data_files``.)
    - At runtime (``tests/ci_test_cache.py``), any file that triggers a
      ``subprocess.Popen`` / ``os.system`` / ``os.posix_spawn`` / ``os.exec`` /
-     ``os.fork`` audit event, writes inside the repo tree, has any deselected
+     ``os.fork`` / ``os.forkpty`` / ``_posixsubprocess.fork_exec`` spawn,
+     writes inside the repo tree (including via ``dir_fd``), has any deselected
      item (``--deselect``, ``-k``, custom ``-m``), was invoked via ``path::node``,
      or did not execute 100% of its collected items with zero failures is marked
      ``tainted`` and NEVER cached.
@@ -48,7 +51,8 @@ following holds:
      + ancestor ``conftest.py``/``__init__.py`` files + every non-``.py`` repo
      file opened at runtime (including cold-import reads).
    - ``dep_dirs``: every repo directory scanned via ``os.scandir``/``os.listdir``
-     (hashing sorted direct entries, invalidating on added/removed/renamed files).
+     (hashing sorted direct entries with entry kind and symlink targets,
+     invalidating on added/removed/renamed entries or kind/target swaps).
    - ``pkg_data_trees``: for every ``local_operator/<subpkg>`` subtree touched by
      ``dep_files`` (excluding ``local_operator/mobile/web``), a SHA-256 tree
      digest over all non-``.py`` package data files + paths (closing
@@ -139,9 +143,12 @@ _SPAWN_RE = re.compile(
     r"run_bounded|multiprocessing|pty\.fork"
     r")\b"
 )
-_WALK_RE = re.compile(
-    r"(\.rglob\(|os\.walk\(|walk_packages|\.github/workflows|pyproject\.toml|Makefile)"
-)
+# `Path.rglob(` and `os.walk(` traverse exclusively via `os.scandir`, which
+# `ci_test_cache.py` records in `dir_deps` (alongside every opened file in
+# `py_files`/`data_files`) and `dir_hash` validates by entry name, kind, and
+# symlink target. Keeping them out of `_WALK_RE` lets clean `tmp_path.rglob()`
+# and repo-ratchet tests participate safely in caching without sacrificing soundness.
+_WALK_RE = re.compile(r"(walk_packages|\.github/workflows|pyproject\.toml|Makefile)")
 _ARTIFACT_OR_META_RE = re.compile(
     r"(snap_compare|test-artifacts|allow_secret_broker|"
     r"@pytest\.mark\.slow|pytest\.mark\.slow|__version__|importlib\.metadata)"
@@ -671,15 +678,30 @@ class _RepoHasher:
             self._dir_hashes[rel] = None
             return None
         try:
-            entries = sorted(
-                entry.name
-                for entry in os.scandir(p)
-                if entry.name not in _IGNORED_DIR_NAMES and not entry.name.endswith(".pyc")
-            )
+            entries: list[str] = []
+            with os.scandir(p) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _IGNORED_DIR_NAMES or name.endswith(".pyc"):
+                        continue
+                    if entry.is_symlink():
+                        try:
+                            target = os.readlink(entry.path)
+                        except OSError:
+                            entries.append(f"u:{name}")
+                        else:
+                            entries.append(f"l:{len(name)}:{name}->{target}")
+                    elif entry.is_dir(follow_symlinks=False):
+                        entries.append(f"d:{name}")
+                    elif entry.is_file(follow_symlinks=False):
+                        entries.append(f"f:{name}")
+                    else:
+                        entries.append(f"o:{name}")
+            entries.sort()
         except OSError:
             self._dir_hashes[rel] = None
             return None
-        digest = _sha256_bytes("\n".join(entries).encode("utf-8"))
+        digest = _sha256_bytes("\0".join(entries).encode("utf-8"))
         self._dir_hashes[rel] = digest
         return digest
 

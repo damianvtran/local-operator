@@ -4117,3 +4117,354 @@ def test_per_file_dist_wave1_regressions(tmp_path: Path, monkeypatch: pytest.Mon
     c_store = tc.load_store(c_cache)
     c_dists = [c_store["dists"][i] for i in c_store["envs"][env_key]["files"][t_corrupt][0]["x"]]
     assert c_dists == ["*"]
+
+
+def test_dir_fd_open_avoids_tmp_false_taint_and_tracks_repo_reads_and_writes(
+    tmp_path: Path,
+) -> None:
+    """`os.open(..., dir_fd=...)` resolves via `dir_fd`, not CWD, keeping `supports_dir_fd`."""
+    from tests import ci_test_cache
+
+    supports_dir_fd = getattr(os, "supports_dir_fd", None)
+    if not (isinstance(supports_dir_fd, set) and os.open in supports_dir_fd):
+        pytest.skip("Platform does not support dir_fd on os.open")
+
+    repo = _make_mini_repo(tmp_path)
+    fx = repo / "fixtures"
+    fx.mkdir(parents=True)
+    (fx / "secret.txt").write_text("v1", encoding="utf-8")
+
+    # 1. Clean test using dir_fd-scoped atomic writes inside tmp_path (str, bytes, Path)
+    #    must NOT falsely taint as `repo_write:open` and must see `os.open in os.supports_dir_fd`.
+    t_tmp_ok = "tests/unit/test_dirfd_tmp_ok.py"
+    (repo / t_tmp_ok).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_tmp_dirfd_writes(tmp_path):\n"
+        "    assert os.open in os.supports_dir_fd\n"
+        "    assert 'open' in {fn.__name__ for fn in os.supports_dir_fd}\n"
+        "    dfd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    try:\n"
+        "        for name in ('cwd.json.deadbeef.tmp', b'.guard-sealed', Path('.lock')):\n"
+        "            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)\n"
+        "            os.write(fd, b'ok')\n"
+        "            os.close(fd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 2. Reading a repo file via dir_fd while chdir'd to tmp_path MUST record the repo dep.
+    t_repo_read = "tests/unit/test_dirfd_repo_read.py"
+    (repo / t_repo_read).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_repo_read_under_chdir(tmp_path, monkeypatch):\n"
+        "    fx = Path(__file__).resolve().parents[2] / 'fixtures'\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    dfd = os.open(fx, os.O_RDONLY)\n"
+        "    try:\n"
+        "        fd = os.open('secret.txt', os.O_RDONLY, dir_fd=dfd)\n"
+        "        try:\n"
+        "            assert os.read(fd, 64) == b'v1'\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 3. Writing inside repo via dir_fd while chdir'd to tmp_path MUST taint via `repo_write:open`.
+    t_repo_write = "tests/unit/test_dirfd_repo_write.py"
+    (repo / t_repo_write).write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_repo_write_under_chdir(tmp_path, monkeypatch):\n"
+        "    fx = Path(__file__).resolve().parents[2] / 'fixtures'\n"
+        "    monkeypatch.chdir(tmp_path)\n"
+        "    dfd = os.open(fx, os.O_RDONLY)\n"
+        "    try:\n"
+        "        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL\n"
+        "        fd = os.open('dirty.tmp', flags, 0o600, dir_fd=dfd)\n"
+        "        os.close(fd)\n"
+        "        os.unlink('dirty.tmp', dir_fd=dfd)\n"
+        "    finally:\n"
+        "        os.close(dfd)\n",
+        encoding="utf-8",
+    )
+
+    # 4. Unresolvable dir_fd (closed fd -> EBADF) MUST fail closed on both read and write opens.
+    t_bad_fd = "tests/unit/test_dirfd_unresolved.py"
+    (repo / t_bad_fd).write_text(
+        "import os\n"
+        "import pytest\n"
+        "\n"
+        "def test_bad_dirfd_fails_closed(tmp_path):\n"
+        "    dfd = os.open(tmp_path, os.O_RDONLY)\n"
+        "    os.close(dfd)\n"
+        "    with pytest.raises(OSError):\n"
+        "        os.open('nope.txt', os.O_RDONLY, dir_fd=dfd)\n"
+        "    with pytest.raises(OSError):\n"
+        "        os.open('nope.tmp', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=dfd)\n",
+        encoding="utf-8",
+    )
+
+    frag_dir = tmp_path / "dirfd_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frag_dir)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    all_targets = [t_tmp_ok, t_repo_read, t_repo_write, t_bad_fd]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            *all_targets,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Verify exact per-file taint reasons directly from the recorded worker fragment.
+    frag_files = sorted(frag_dir.glob("fragment-*.json"))
+    assert len(frag_files) == 1
+    frag_data = json.loads(frag_files[0].read_text(encoding="utf-8"))["files"]
+    assert frag_data[t_tmp_ok]["tainted"] is False
+    assert frag_data[t_repo_read]["tainted"] is False
+    assert "repo_write:open:fixtures/dirty.tmp" in frag_data[t_repo_write]["taint_reasons"]
+    assert "audit_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
+    assert "repo_write_unresolved_fd:open" in frag_data[t_bad_fd]["taint_reasons"]
+
+    cache_path = tmp_path / "dirfd_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frag_dir)
+    assert stats.cached == 2, stats
+    assert stats.skipped_tainted == 2, stats
+
+    res_warm = tc.filter_targets(repo, cache_path, all_targets)
+    assert set(res_warm.hits) == {t_tmp_ok, t_repo_read}
+    assert set(res_warm.misses) == {t_repo_write, t_bad_fd}
+
+    # Editing fixtures/secret.txt invalidates the dir_fd repo-read test while tmp_ok stays warm.
+    (fx / "secret.txt").write_text("v2", encoding="utf-8")
+    res_after = tc.filter_targets(repo, cache_path, [t_tmp_ok, t_repo_read])
+    assert res_after.hits == (t_tmp_ok,)
+    assert res_after.misses == (t_repo_read,)
+
+    # Direct recorder install/uninstall must restore os.open and clean os.supports_dir_fd.
+    orig_open = os.open
+    orig_supports = set(supports_dir_fd)
+    rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir", "main")
+    rec.install()
+    try:
+        assert os.open is not orig_open
+        assert os.open in supports_dir_fd
+    finally:
+        rec.uninstall()
+    assert os.open is orig_open
+    assert supports_dir_fd == orig_supports
+
+
+def test_runtime_spawn_hardening_catches_forkpty_and_multiprocessing_spawn(tmp_path: Path) -> None:
+    """`os.forkpty` and `_posixsubprocess.fork_exec` taint files even when hidden in helpers."""
+    if os.name != "posix":
+        pytest.skip("POSIX-only forkpty / _posixsubprocess test")
+
+    import _posixsubprocess
+
+    from tests import ci_test_cache
+
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "spawn_helpers.py").write_text(
+        "import multiprocessing\n"
+        "import os\n"
+        "import pty\n"
+        "\n"
+        "def noop_child() -> None:\n"
+        "    return None\n"
+        "\n"
+        "def do_forkpty() -> None:\n"
+        "    pid, fd = pty.fork()\n"
+        "    if pid == 0:\n"
+        "        os._exit(0)\n"
+        "    os.close(fd)\n"
+        "    os.waitpid(pid, 0)\n"
+        "\n"
+        "def do_mp_spawn() -> None:\n"
+        "    ctx = multiprocessing.get_context('spawn')\n"
+        "    proc = ctx.Process(target=noop_child)\n"
+        "    proc.start()\n"
+        "    proc.join(timeout=15)\n"
+        "    assert proc.exitcode == 0\n",
+        encoding="utf-8",
+    )
+    # Neither test file mentions pty.fork or multiprocessing (so _SPAWN_RE does NOT trigger);
+    # runtime audit/wrapper hooks MUST catch both and refuse to cache!
+    t_pty = "tests/unit/test_indirect_forkpty.py"
+    (repo / t_pty).write_text(
+        "from local_operator.spawn_helpers import do_forkpty\n"
+        "def test_pty():\n"
+        "    do_forkpty()\n",
+        encoding="utf-8",
+    )
+    t_mp = "tests/unit/test_indirect_mp_spawn.py"
+    (repo / t_mp).write_text(
+        "from local_operator.spawn_helpers import do_mp_spawn\n"
+        "def test_mp():\n"
+        "    do_mp_spawn()\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, t_pty) is None
+    assert tc.static_exclusion_reason(repo, t_mp) is None
+
+    frag_dir = tmp_path / "spawn_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frag_dir)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            t_pty,
+            t_mp,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    frag_files = sorted(frag_dir.glob("fragment-*.json"))
+    assert len(frag_files) == 1
+    frag_data = json.loads(frag_files[0].read_text(encoding="utf-8"))["files"]
+    assert "audit:os.forkpty" in frag_data[t_pty]["taint_reasons"]
+    assert "audit:_posixsubprocess.fork_exec" in frag_data[t_mp]["taint_reasons"]
+
+    cache_path = tmp_path / "spawn_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frag_dir)
+    assert stats.cached == 0, stats
+    assert stats.skipped_tainted == 2, stats
+    assert set(tc.filter_targets(repo, cache_path, [t_pty, t_mp]).misses) == {t_pty, t_mp}
+
+    # Direct recorder install/uninstall must restore _posixsubprocess.fork_exec cleanly.
+    orig_fork_exec = _posixsubprocess.fork_exec
+    rec = ci_test_cache._DependencyRecorder(repo, tmp_path / "rec_dir_spawn", "main")
+    rec.install()
+    try:
+        assert _posixsubprocess.fork_exec is not orig_fork_exec
+    finally:
+        rec.uninstall()
+    assert _posixsubprocess.fork_exec is orig_fork_exec
+
+
+def test_rglob_and_os_walk_cache_soundly_with_dir_hash_kind_and_symlink_tracking(
+    tmp_path: Path,
+) -> None:
+    """`.rglob(` / `os.walk(` cache via `dir_deps`, and `dir_hash` detects kind & symlink swaps."""
+    repo = _make_mini_repo(tmp_path)
+    tree = repo / "fixtures" / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
+    (tree / "sibling.txt").write_text("sib1", encoding="utf-8")
+
+    # 1. Pure tmp_path .rglob( and os.walk( tests are cacheable and unaffected by repo tree edits.
+    t_tmp_walk = "tests/unit/test_tmp_walk.py"
+    (repo / t_tmp_walk).write_text(
+        "import os\n"
+        "def test_tmp_walks(tmp_path):\n"
+        "    (tmp_path / 'x.txt').write_text('x', encoding='utf-8')\n"
+        "    assert len(list(tmp_path.rglob('*.txt'))) == 1\n"
+        "    assert sum(len(fs) for _, _, fs in os.walk(tmp_path)) == 1\n",
+        encoding="utf-8",
+    )
+
+    # 2. Repo-walking .rglob( test records every traversed repo dir in dir_deps.
+    t_repo_walk = "tests/unit/test_repo_rglob.py"
+    (repo / t_repo_walk).write_text(
+        "from pathlib import Path\n"
+        "def test_repo_rglob():\n"
+        "    root = Path(__file__).resolve().parents[2] / 'fixtures' / 'tree'\n"
+        "    names = sorted(\n"
+        "        p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()\n"
+        "    )\n"
+        "    assert 'sub/a.txt' in names\n",
+        encoding="utf-8",
+    )
+
+    # 3. Manifest/package walks remain statically excluded.
+    t_manifest = "tests/unit/test_manifest_walk.py"
+    (repo / t_manifest).write_text(
+        "def test_m():\n    assert 'walk_packages' != ''\n",
+        encoding="utf-8",
+    )
+
+    assert tc.static_exclusion_reason(repo, t_tmp_walk) is None
+    assert tc.static_exclusion_reason(repo, t_repo_walk) is None
+    assert tc.static_exclusion_reason(repo, t_manifest) == "repo_walk_or_manifest"
+
+    cache_path = tmp_path / "walk_cache.json.gz"
+    rc, stats = _run_pytest_record(repo, [t_tmp_walk, t_repo_walk], cache_path, workers="0")
+    assert rc == 0
+    assert stats.cached == 2, stats
+    assert set(tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk]).hits) == {
+        t_tmp_walk,
+        t_repo_walk,
+    }
+
+    # Editing an unopened sibling file's content does NOT spuriously invalidate dir_hash.
+    (tree / "sibling.txt").write_text("sib2", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk]).hits) == {
+        t_tmp_walk,
+        t_repo_walk,
+    }
+
+    # Adding a new file under a nested traversed subdir invalidates repo_walk only.
+    added = tree / "sub" / "b.txt"
+    added.write_text("beta", encoding="utf-8")
+    res_add = tc.filter_targets(repo, cache_path, [t_tmp_walk, t_repo_walk])
+    assert res_add.hits == (t_tmp_walk,)
+    assert res_add.misses == (t_repo_walk,)
+    added.unlink()
+
+    # Back to clean state -> hit again.
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).hits == (t_repo_walk,)
+
+    # Swapping a regular file for a directory of the exact same name invalidates dir_hash!
+    sib = tree / "sibling.txt"
+    sib.unlink()
+    sib.mkdir()
+    assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+    sib.rmdir()
+
+    # Swapping a regular file for a symlink AND changing symlink target both alter dir_hash!
+    if os.name == "posix":
+        h_before = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        sib.symlink_to("sub/a.txt")
+        h_link1 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert tc.filter_targets(repo, cache_path, [t_repo_walk]).misses == (t_repo_walk,)
+        sib.unlink()
+        sib.symlink_to("sub/other.txt")
+        h_link2 = tc._RepoHasher(repo).dir_hash("fixtures/tree")
+        assert h_before != h_link1
+        assert h_link1 != h_link2

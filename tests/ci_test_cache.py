@@ -23,8 +23,10 @@ FAIL-CLOSED CONTRACT
 --------------------
 * Completely INERT unless ``LOP_TEST_CACHE_RECORD_DIR`` is set to a directory.
 * Any file that spawns a subprocess (``subprocess.Popen``, ``os.system``,
-  ``os.posix_spawn``, ``os.exec``, ``os.fork``), mutates files/dirs inside the
-  repository tree (write ``open``, ``os.mkdir``, ``os.remove``, ``os.rmdir``,
+  ``os.posix_spawn``, ``os.exec``, ``os.fork``, ``os.forkpty``, or
+  ``_posixsubprocess.fork_exec``), mutates files/dirs inside the
+  repository tree (write ``open`` — including ``dir_fd``-scoped ``os.open`` —
+  ``os.mkdir``, ``os.remove``, ``os.rmdir``,
   ``os.rename``, ``shutil.rmtree``, ``os.chmod``, ``os.symlink``, ``os.link``,
   ``os.truncate``), has deselected items (``--deselect``, ``-k``, custom
   ``-m``), was invoked with a node selector (``path.py::test``), or fails/errors
@@ -67,6 +69,11 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
 try:
+    import _posixsubprocess
+except ImportError:  # pragma: no cover - Windows
+    _posixsubprocess = None  # type: ignore[assignment]
+
+try:
     import importlib._bootstrap_external as _importlib_bootstrap_external
 except ImportError:  # pragma: no cover
     _importlib_bootstrap_external = None  # type: ignore[assignment]
@@ -93,6 +100,7 @@ _SPAWN_AUDIT_EVENTS = frozenset(
         "os.posix_spawn",
         "os.exec",
         "os.fork",
+        "os.forkpty",
     }
 )
 _DIR_AUDIT_EVENTS = frozenset({"os.scandir", "os.listdir"})
@@ -733,7 +741,18 @@ class _DependencyRecorder:
         self._orig_dist_discover: Any = None
         self._orig_dist_at: Any = None
         self._orig_path_dist_init: Any = None
+        self._orig_os_open: Any = None
+        self._wrapped_os_open: Any = None
+        self._os_open_added_to_supports_dir_fd: bool = False
+        self._orig_fork_exec: Any = None
         self._installed: bool = False
+
+    def _get_open_dir_fd_stack(self) -> list[tuple[Any, int]]:
+        stack = getattr(self._tls, "open_dir_fd_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.open_dir_fd_stack = stack
+        return stack
 
     def _get_import_stack(self) -> list[_ImportFrame]:
         stack = getattr(self._tls, "import_stack", None)
@@ -1165,6 +1184,26 @@ class _DependencyRecorder:
         if self._orig_path_dist_init is not None:
             pdist_cls: Any = importlib.metadata.PathDistribution
             pdist_cls.__init__ = self._wrap_path_dist_init(self._orig_path_dist_init)
+        supports_dir_fd = getattr(os, "supports_dir_fd", None)
+        if isinstance(supports_dir_fd, set) and os.open in supports_dir_fd:
+            # Python's `sys.audit("open", path, mode, flags)` omits `dir_fd`, so
+            # bare relative filenames opened via `os.open(..., dir_fd=tmp_fd)`
+            # would otherwise be resolved against CWD (repo root) and falsely
+            # taint clean tests as `repo_write:open`, while `dir_fd=repo_fd`
+            # opens under `chdir(tmp)` would silently miss repo reads/writes.
+            # Keep membership in `os.supports_dir_fd` so production callers
+            # checking `os.open in os.supports_dir_fd` stay transparent.
+            self._orig_os_open = os.open
+            wrapped_open = self._wrap_os_open(self._orig_os_open)
+            os.open = wrapped_open
+            self._wrapped_os_open = wrapped_open
+            supports_dir_fd.add(wrapped_open)
+            self._os_open_added_to_supports_dir_fd = True
+        if _posixsubprocess is not None and hasattr(_posixsubprocess, "fork_exec"):
+            # `multiprocessing` spawn/forkserver calls `_posixsubprocess.fork_exec`
+            # directly without firing `subprocess.Popen` or `os.fork` audit events.
+            self._orig_fork_exec = _posixsubprocess.fork_exec
+            _posixsubprocess.fork_exec = self._wrap_fork_exec(self._orig_fork_exec)
 
         _ACTIVE_RECORDER = self
         if not _AUDIT_HOOK_INSTALLED:
@@ -1226,6 +1265,21 @@ class _DependencyRecorder:
             pdist_cls: Any = importlib.metadata.PathDistribution
             pdist_cls.__init__ = self._orig_path_dist_init
             self._orig_path_dist_init = None
+        if self._orig_os_open is not None:
+            os.open = self._orig_os_open
+            if self._os_open_added_to_supports_dir_fd and self._wrapped_os_open is not None:
+                supports_dir_fd = getattr(os, "supports_dir_fd", None)
+                if isinstance(supports_dir_fd, set):
+                    supports_dir_fd.discard(self._wrapped_os_open)
+            self._orig_os_open = None
+            self._wrapped_os_open = None
+            self._os_open_added_to_supports_dir_fd = False
+        if self._orig_fork_exec is not None and _posixsubprocess is not None:
+            _posixsubprocess.fork_exec = self._orig_fork_exec
+            self._orig_fork_exec = None
+        open_stack = getattr(self._tls, "open_dir_fd_stack", None)
+        if open_stack is not None:
+            open_stack.clear()
         self._installed = False
 
     def set_current_file(self, rel: str | None) -> None:
@@ -2315,6 +2369,68 @@ class _DependencyRecorder:
 
         return _tracked_mp_resolve
 
+    def _wrap_os_open(self, orig: Any) -> Any:
+        recorder = self
+
+        @functools.wraps(orig)
+        def _wrapped_open(
+            path: Any,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if isinstance(dir_fd, int) and not isinstance(dir_fd, bool) and dir_fd >= 0:
+                # Coerce PathLike before pushing so any user `__fspath__` code
+                # (which could itself open files) executes outside this frame.
+                if type(path) is not str and type(path) is not bytes:
+                    try:
+                        path = _ORIG_FSPATH(path)
+                    except TypeError:
+                        return orig(path, flags, mode, dir_fd=dir_fd)
+                stack = recorder._get_open_dir_fd_stack()
+                stack.append((path, dir_fd))
+                try:
+                    return orig(path, flags, mode, dir_fd=dir_fd)
+                finally:
+                    stack.pop()
+            return orig(path, flags, mode, dir_fd=dir_fd)
+
+        return _wrapped_open
+
+    def _wrap_fork_exec(self, orig: Any) -> Any:
+        recorder = self
+
+        @functools.wraps(orig)
+        def _wrapped_fork_exec(*args: Any, **kwargs: Any) -> Any:
+            cur = recorder._current_file
+            if cur is not None:
+                recorder._record_taint(cur, "audit:_posixsubprocess.fork_exec")
+            return orig(*args, **kwargs)
+
+        return _wrapped_fork_exec
+
+    def _resolve_open_target(self, raw_arg: Any, mode: Any) -> tuple[str | None, bool]:
+        """Resolve an `open` audit event to `(repo_rel, unresolved_fd)`.
+
+        Uses the active thread-local `os.open(..., dir_fd=...)` frame whenever
+        `mode is None` (the `os.open` audit shape) and `raw_arg` matches the
+        in-flight path, avoiding both false-positive repo writes on `tmp_path`
+        `dir_fd` opens and missed repo accesses when `chdir(tmp_path)` is active.
+        """
+        if mode is None:
+            open_stack = self._get_open_dir_fd_stack()
+            if open_stack:
+                frame_path, dir_fd = open_stack[-1]
+                if raw_arg is frame_path or (
+                    type(raw_arg) is type(frame_path) and raw_arg == frame_path
+                ):
+                    return self._resolve_audit_target(raw_arg, dir_fd)
+        raw_path = _decode_audit_path(raw_arg)
+        if raw_path is None:
+            return (None, False)
+        return (self.cwd_rel_path(raw_path), False)
+
     def _resolve_audit_target(self, raw_arg: Any, dir_fd: Any = None) -> tuple[str | None, bool]:
         """Resolve an audit path (supporting `int` fds and `dir_fd`) to repo-rel.
 
@@ -2353,11 +2469,12 @@ class _DependencyRecorder:
             self._tls.in_audit = True
             try:
                 if event == "open" and len(args) >= 3:
-                    raw_path = _decode_audit_path(args[0])
-                    if raw_path is None or _is_write_open(args[1], args[2]):
+                    if _is_write_open(args[1], args[2]):
                         return
-                    rel = self.cwd_rel_path(raw_path)
-                    if rel is not None and not rel.endswith(".py"):
+                    rel, unresolved = self._resolve_open_target(args[0], args[1])
+                    if unresolved or rel is None:
+                        return
+                    if not rel.endswith(".py"):
                         self._record_data_dep(None, rel)
                 elif event in _DIR_AUDIT_EVENTS:
                     raw_arg = args[0] if args else None
@@ -2388,10 +2505,15 @@ class _DependencyRecorder:
             eff_cur = None if suspended else cur
             stack = self._get_import_stack()
             if event == "open" and len(args) >= 3:
-                raw_path = _decode_audit_path(args[0])
-                if raw_path is None:
+                rel, unresolved = self._resolve_open_target(args[0], args[1])
+                if unresolved:
+                    prefix = (
+                        "repo_write_unresolved_fd"
+                        if _is_write_open(args[1], args[2])
+                        else "audit_unresolved_fd"
+                    )
+                    self._record_taint(cur, f"{prefix}:open")
                     return
-                rel = self.cwd_rel_path(raw_path)
                 if rel is None:
                     return
                 if _is_write_open(args[1], args[2]):
