@@ -735,12 +735,15 @@ async def test_stale_flush_prunes_and_journals_elided_duplicates_on_anchor_prune
 
 
 @pytest.mark.asyncio
-async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix(tmp_path):
-    """Consecutive captures whose raw bytes differ only by a ticking OS clock
-    or blinking caret are elided via clock-masked perceptual similarity in the
-    unsent tail, frozen byte-identically into ``_duplicate_frame_wire_elisions``
-    so later turns never break the prompt cache, while real UI edits go out
-    verbatim and already-sent frames are never retroactively mutated."""
+async def test_captured_frame_wire_elision_is_exact_sha_only_and_preserves_chrome_and_highlights(
+    tmp_path,
+):
+    """Wire elision on ``captured_frame`` streams uses exact pre-compression
+    ``source_sha256`` ONLY: byte-identical frames are elided with frozen prefix
+    stability, while top-bar changes (browser tab / dirty title ``*``), bottom-bar
+    changes (sheet tab / status bar), and subtle low-contrast selection highlights
+    (luma delta < 48) ALWAYS ship full pixels, and already-sent frames are never
+    retroactively mutated."""
     import hashlib
     import io
     import time
@@ -750,32 +753,55 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
     from local_operator.harness.types import AgentTool, StreamToolCallDelta, Usage
     from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY, format_mcp_result
 
-    def _desktop_png(*, clock_shade: int, caret: bool = False, dialog: bool = False) -> bytes:
+    def _desktop_png(
+        *,
+        top_tab_active: bool = False,
+        bottom_sheet_active: bool = False,
+        subtle_highlight: bool = False,
+    ) -> bytes:
         img = Image.new("RGB", (640, 360), (242, 244, 248))
         draw = ImageDraw.Draw(img)
-        # Top 4% (0..14px) bar with ticking clock; bottom 5% (342..360px) taskbar.
+        # Top 4% (0..14px) tab/title strip; bottom 5% (342..360px) sheet/status strip.
         draw.rectangle((0, 0, 640, 12), fill=(32, 36, 44))
-        draw.rectangle((560, 2, 632, 10), fill=(clock_shade, clock_shade, clock_shade))
+        if top_tab_active:
+            draw.rectangle((80, 2, 180, 11), fill=(255, 255, 255))
         draw.rectangle((0, 344, 640, 360), fill=(28, 32, 40))
+        if bottom_sheet_active:
+            draw.rectangle((40, 346, 140, 358), fill=(245, 248, 252))
         draw.rectangle((40, 36, 600, 320), fill=(255, 255, 255), outline=(180, 186, 196))
-        if caret:
-            draw.line((120, 100, 120, 114), fill=(20, 20, 20), width=1)
-        if dialog:
-            draw.rectangle((200, 110, 440, 240), fill=(48, 56, 72), outline=(10, 14, 22))
+        if subtle_highlight:
+            # Subtle light-mode selection highlight (luma delta ~21 < 48).
+            draw.rectangle((80, 100, 320, 126), fill=(221, 232, 250))
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
 
-    png_1 = _desktop_png(clock_shade=180)
-    png_2 = _desktop_png(clock_shade=250, caret=True)
-    png_3 = _desktop_png(clock_shade=220, dialog=True)
-    assert hashlib.sha256(png_1).hexdigest() != hashlib.sha256(png_2).hexdigest()
-    assert hashlib.sha256(png_2).hexdigest() != hashlib.sha256(png_3).hexdigest()
+    png_base = _desktop_png()
+    png_top_change = _desktop_png(top_tab_active=True)
+    png_bottom_change = _desktop_png(bottom_sheet_active=True)
+    png_subtle = _desktop_png(subtle_highlight=True)
+    assert (
+        len(
+            {
+                hashlib.sha256(p).hexdigest()
+                for p in (png_base, png_top_change, png_bottom_change, png_subtle)
+            }
+        )
+        == 4
+    )
 
     frames = [
-        ("r1", base64.b64encode(png_1).decode("ascii")),
-        ("r2", base64.b64encode(png_2).decode("ascii")),
-        ("r3", base64.b64encode(png_3).decode("ascii")),
+        ("r1", base64.b64encode(png_base).decode("ascii")),
+        ("r2", base64.b64encode(png_base).decode("ascii")),  # exact duplicate -> elide
+        ("r3", base64.b64encode(png_top_change).decode("ascii")),  # top 4% change -> keep pixels
+        (
+            "r4",
+            base64.b64encode(png_bottom_change).decode("ascii"),
+        ),  # bottom 5% change -> keep pixels
+        (
+            "r5",
+            base64.b64encode(png_subtle).decode("ascii"),
+        ),  # subtle <48 luma highlight -> keep pixels
     ]
 
     async def execute_shot(tool_call_id, args, signal, on_update, context):
@@ -807,7 +833,7 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
         execute=execute_shot,
     )
 
-    class ThreeShotStream:
+    class FiveShotStream:
         def __init__(self) -> None:
             self.sent_messages: list[list[Message]] = []
 
@@ -816,7 +842,7 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
             idx = len(self.sent_messages)
 
             async def gen():
-                if idx <= 3:
+                if idx <= 5:
                     yield StreamToolCallDelta(
                         index=0,
                         id=f"c{idx}",
@@ -836,170 +862,64 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
 
             return gen()
 
-    stream = ThreeShotStream()
+    stream = FiveShotStream()
     session = Session(
         model=VISION_MODEL,
         stream_fn=stream,
         tools=[shot_tool],
-        transcript=Transcript(tmp_path / "perceptual-dup-elide"),
+        transcript=Transcript(tmp_path / "exact-sha-dup-elide"),
         system_blocks_provider=lambda: ["stable"],
         compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
     )
     session._last_provider_request_ms = int(time.time() * 1000)
     try:
         await session.prompt("watch screen")
-        assert len(stream.sent_messages) == 4
+        assert len(stream.sent_messages) == 6
 
         # Request 2 (after r1): r1 carries real pixels.
-        req2_msgs = stream.sent_messages[1]
-        req2_tools = [m for m in req2_msgs if m.role == "tool"]
-        assert len(req2_tools) == 1
+        req2_tools = [m for m in stream.sent_messages[1] if m.role == "tool"]
         assert any(isinstance(b, ImageContent) for b in req2_tools[0].content)
 
-        # Request 3 (after r2: clock tick + 1px caret -> different sha256, visually unchanged):
-        # r1 stays untouched in sent prefix; r2 is perceptually elided with MAD notice.
+        # Request 3 (after exact duplicate r2): r2 is elided with frozen prefix stability.
         req3_msgs = stream.sent_messages[2]
         req3_tools = [m for m in req3_msgs if m.role == "tool"]
-        assert len(req3_tools) == 2
-        assert [m.model_dump() for m in req3_msgs[: len(req2_msgs)]] == [
-            m.model_dump() for m in req2_msgs
+        assert [m.model_dump() for m in req3_msgs[: len(stream.sent_messages[1])]] == [
+            m.model_dump() for m in stream.sent_messages[1]
         ]
         assert not any(isinstance(b, ImageContent) for b in req3_tools[1].content)
-        assert (
-            "[Image elided on stream 'screen': screen visually unchanged from prior frame (MAD="
-            in req3_tools[1].text
-        )
-        assert "; prior frame remains current.]" in req3_tools[1].text
+        assert "Unchanged capture on stream 'screen'" in req3_tools[1].text
 
-        # Request 4 (after r3: real dialog opened):
-        # Prefix through Request 3 is 100% byte-identical (frozen MAD notice preserved!),
-        # while r3 carries full pixels.
-        req4_msgs = stream.sent_messages[3]
-        req4_tools = [m for m in req4_msgs if m.role == "tool"]
-        assert len(req4_tools) == 3
-        assert [m.model_dump() for m in req4_msgs[: len(req3_msgs)]] == [
-            m.model_dump() for m in req3_msgs
-        ], "sent prefix drifted after perceptually elided frame moved into prefix"
-        assert any(isinstance(b, ImageContent) for b in req4_tools[2].content)
+        # Requests 4, 5, 6 (top-bar change, bottom-bar change, subtle highlight):
+        # ALL THREE ship full pixels while keeping the frozen elision of r2 prefix-stable.
+        for req_idx, tool_idx in ((3, 2), (4, 3), (5, 4)):
+            cur_msgs = stream.sent_messages[req_idx]
+            prev_msgs = stream.sent_messages[req_idx - 1]
+            assert [m.model_dump() for m in cur_msgs[: len(prev_msgs)]] == [
+                m.model_dump() for m in prev_msgs
+            ], f"sent prefix drifted at request {req_idx + 1}"
+            cur_tools = [m for m in cur_msgs if m.role == "tool"]
+            assert not any(isinstance(b, ImageContent) for b in cur_tools[1].content)
+            assert any(
+                isinstance(b, ImageContent) for b in cur_tools[tool_idx].content
+            ), f"real UI change at r{tool_idx + 1} was falsely elided"
 
-        # Canonical history keeps all 3 real ImageContent blocks intact.
+        # Anchor-loss rematerialization: if r1 (sha=base) leaves history while only
+        # r3 (sha=top_change) survives on the same stream, r2 MUST rematerialize pixels.
+        from local_operator.harness.types import AgentMessage
+
         canonical_tools = [
             m for m in session._context.messages if isinstance(m, Message) and m.role == "tool"
         ]
-        assert len(canonical_tools) == 3
-        assert all(any(isinstance(b, ImageContent) for b in m.content) for m in canonical_tools)
-
-        # Negative control: already-sent near-duplicate (before newest assistant) is NEVER
-        # retroactively elided when starting from an empty elision map.
-        fresh_session = make_session(tmp_path / "retro-guard", ScriptedStream(["ok"]))
-        try:
-            b64_1 = base64.b64encode(png_1).decode("ascii")
-            b64_2 = base64.b64encode(png_2).decode("ascii")
-            t1 = Message(
-                id="t-pre-1",
-                role="tool",
-                tool_call_id="c-pre-1",
-                tool_name="mcp__desktop_screenshot",
-                content=[
-                    ImageContent(
-                        data=b64_1,
-                        mime_type="image/png",
-                        captured_frame=CapturedFrame(
-                            stream_id="screen",
-                            revision_id="1",
-                            producer_scope="mcp:sess:desktop:screenshot",
-                        ),
-                        source_sha256=hashlib.sha256(png_1).hexdigest(),
-                    )
-                ],
-            )
-            t2 = Message(
-                id="t-pre-2",
-                role="tool",
-                tool_call_id="c-pre-2",
-                tool_name="mcp__desktop_screenshot",
-                content=[
-                    ImageContent(
-                        data=b64_2,
-                        mime_type="image/png",
-                        captured_frame=CapturedFrame(
-                            stream_id="screen",
-                            revision_id="2",
-                            producer_scope="mcp:sess:desktop:screenshot",
-                        ),
-                        source_sha256=hashlib.sha256(png_2).hexdigest(),
-                    )
-                ],
-            )
-            rendered = fresh_session._render_history(
-                [
-                    Message.user("go"),
-                    Message.assistant("a1"),
-                    t1,
-                    Message.assistant("a2"),
-                    t2,
-                    Message.assistant("a3"),
-                ],
-                read_only=True,
-            )
-            assert any(isinstance(b, ImageContent) for b in rendered[4].content)
-
-            # MINOR-2: window resize on uniform solid-color canvas (640x360 -> 800x450)
-            # must NEVER be perceptually elided even though both resize to identical 64x36 gray.
-            buf_small = io.BytesIO()
-            Image.new("RGB", (640, 360), (240, 240, 240)).save(buf_small, format="PNG")
-            buf_large = io.BytesIO()
-            Image.new("RGB", (800, 450), (240, 240, 240)).save(buf_large, format="PNG")
-            png_small, png_large = buf_small.getvalue(), buf_large.getvalue()
-            t_small = Message(
-                id="t-resize-1",
-                role="tool",
-                tool_call_id="c-resize-1",
-                tool_name="mcp__desktop_screenshot",
-                content=[
-                    ImageContent(
-                        data=base64.b64encode(png_small).decode("ascii"),
-                        mime_type="image/png",
-                        captured_frame=CapturedFrame(
-                            stream_id="screen",
-                            revision_id="1",
-                            producer_scope="mcp:sess:desktop:screenshot",
-                        ),
-                        source_sha256=hashlib.sha256(png_small).hexdigest(),
-                    )
-                ],
-            )
-            t_large = Message(
-                id="t-resize-2",
-                role="tool",
-                tool_call_id="c-resize-2",
-                tool_name="mcp__desktop_screenshot",
-                content=[
-                    ImageContent(
-                        data=base64.b64encode(png_large).decode("ascii"),
-                        mime_type="image/png",
-                        captured_frame=CapturedFrame(
-                            stream_id="screen",
-                            revision_id="2",
-                            producer_scope="mcp:sess:desktop:screenshot",
-                        ),
-                        source_sha256=hashlib.sha256(png_large).hexdigest(),
-                    )
-                ],
-            )
-            rendered_resize = fresh_session._render_history(
-                [
-                    Message.user("go"),
-                    Message.assistant("a1"),
-                    t_small,
-                    Message.assistant("a2"),
-                    t_large,
-                ],
-                read_only=True,
-            )
-            assert any(isinstance(b, ImageContent) for b in rendered_resize[-1].content)
-        finally:
-            await fresh_session.dispose()
+        trimmed: list[AgentMessage] = [
+            Message.user("trimmed"),
+            Message.assistant("a2"),
+            canonical_tools[1],  # r2 (sha=base, previously elided)
+            Message.assistant("a3"),
+            canonical_tools[2],  # r3 (sha=top_change, different pixels)
+        ]
+        out_trimmed = session._render_history(trimmed, read_only=True)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[2].content)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[4].content)
     finally:
         await session.dispose()
 

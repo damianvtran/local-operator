@@ -680,3 +680,32 @@ def test_resources_catalog_and_deferred_mcp_flag_combinations_have_no_seam_fault
         flags = dict(zip(keys, combo, strict=True))
         text = render_template("system.md", {**_HOST, **flags})
         assert _seam_faults(text) == [], flags
+
+
+def test_headless_sdk_worker_omits_desktop_ui_deliverables_and_absence_notes() -> None:
+    """Headless non-interactive SDK sessions (``include_resources_catalog=False``
+    without ``ask``) omit desktop-app deliverable callouts and contradictory
+    browser/console absence notes, while interactive defaults stay intact."""
+    head, inv, _env, _tail = _blocks(
+        ["read", "write", "edit", "bash", "eval", "todo"],
+        host_has_browser=False,
+        host_has_console=False,
+        include_resources_catalog=False,
+    )
+    assert "Deliverables surface themselves." not in head
+    assert "When the `console` tool is NOT in your tool list" not in head
+    assert "This session has NO browser tool" not in inv
+    assert "This session has no `console` tool" not in inv
+    assert _seam_faults(head.split("## Session state updates")[0]) == []
+
+    # Interactive session with ``ask`` (even if catalogs disabled) keeps them.
+    head_ask, inv_ask, _env_a, _tail_a = _blocks(
+        ["read", "write", "edit", "bash", "ask"],
+        host_has_browser=False,
+        host_has_console=False,
+        include_resources_catalog=False,
+    )
+    assert "Deliverables surface themselves." in head_ask
+    assert "When the `console` tool is NOT in your tool list" in head_ask
+    assert "This session has NO browser tool" in inv_ask
+    assert "This session has no `console` tool" in inv_ask

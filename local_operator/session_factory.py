@@ -5184,6 +5184,10 @@ def _make_system_blocks_provider(
             if not hooks.include_resources_catalog
             else {}
         )
+        effective_include_absence_notes = bool(
+            hooks.include_resources_catalog or any(tool.name == "ask" for tool in current_tools)
+        )
+        setattr(provider, "include_absence_notes", effective_include_absence_notes)
         cached_blocks = build_system_blocks(
             current_tools,
             knowledge_block,
@@ -5212,6 +5216,7 @@ def _make_system_blocks_provider(
             host_has_console=host_has_console,
             identity_name=identity_name,
             renamed_to=renamed_to,
+            include_absence_notes=effective_include_absence_notes,
             **resource_catalog_kwargs,
         )
         cached_key = key
@@ -5240,6 +5245,11 @@ def _make_system_blocks_provider(
     # on every heartbeat flip with no authority behind it.
     setattr(provider, "host_has_browser", host_has_browser)
     setattr(provider, "host_has_console", host_has_console)
+    setattr(
+        provider,
+        "include_absence_notes",
+        bool(hooks.include_resources_catalog or any(tool.name == "ask" for tool in tools)),
+    )
     return provider
 
 

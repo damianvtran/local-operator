@@ -4839,12 +4839,91 @@ class TestMatchedEvaluationHooks:
     ) -> None:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Prefer direct native file/shell/Python tools" in kickoff
+        assert "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`" in kickoff
         assert "Combine independent shell/Python checks into one call" in kickoff
-        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" in kickoff
-        assert "Verify every requirement on the final saved state" in kickoff
+        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" not in kickoff
+        assert "verify every requirement on the final saved state" in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
+
+    @pytest.mark.asyncio
+    async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cold verifier receives a deterministic, secret-scrubbed manifest of
+        written/edited paths in ``observation`` (excluding failed tool calls)
+        so it knows where deliverables live even after trailing GUI steps."""
+        monkeypatch.setenv("TOUCHED_SECRET_TOKEN", "s3cr3t-tok-999")
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="w1",
+                    tool_name="write",
+                    result=ToolResult(
+                        tool_call_id="w1",
+                        tool_name="write",
+                        content=[TextContent(text="Created report.csv")],
+                        details={"path": "/home/user/report.csv"},
+                    ),
+                )
+            )
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="e-err",
+                    tool_name="edit",
+                    result=ToolResult(
+                        tool_call_id="e-err",
+                        tool_name="edit",
+                        content=[TextContent(text="failed")],
+                        details={"path": "/home/user/errored_skip.txt"},
+                        is_error=True,
+                    ),
+                )
+            )
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="e2",
+                    tool_name="edit",
+                    result=ToolResult(
+                        tool_call_id="e2",
+                        tool_name="edit",
+                        content=[TextContent(text="Edited")],
+                        details={"path": "/home/user/s3cr3t-tok-999/out.docx"},
+                    ),
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: VerifierVerdict(
+                status="PASS", findings="All good.", ended_by="verdict"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "touched_manifest",
+            verifier_rounds=1,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert len(fake.verify_calls) == 1
+        obs = fake.verify_calls[0].get("observation") or ""
+        assert "Modified/created paths (worker session):" in obs
+        assert "- /home/user/report.csv" in obs
+        assert "errored_skip.txt" not in obs
+        assert "s3cr3t-tok-999" not in obs
+        assert "/out.docx" in obs
 
     @pytest.mark.asyncio
     async def test_events_archive_strips_inline_base64_images_to_prevent_bloat(

@@ -33,7 +33,7 @@ runtime. Trust code and guides, not memory.
 {{#if no_ask}}- **Finish autonomously.** Update existing target files in place unless a new
   name was requested{{#if has_workspace}}, wait in one bounded command instead of short `sleep` loops{{/if}}, and verify final deliverables before stopping.
 {{/if}}{{#if has_resources_catalog}}- **Hand-writing an app's file format?** Read `guide://app-files` first.
-{{/if}}{{#if has_workspace}}- **Deliverables surface themselves.** Files written or named this turn appear
+{{/if}}{{#if has_desktop_deliverables}}- **Deliverables surface themselves.** Files written or named this turn appear
   as callouts under your answer: name each deliverable and path; never deny you
   can attach, send or share one. Standalone `.html` can preview inline (desktop
   UI); structured numbers can become a graphic. Never deny a visual you can produce.
