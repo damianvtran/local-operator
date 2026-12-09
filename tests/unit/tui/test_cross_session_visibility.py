@@ -501,10 +501,10 @@ def test_the_hidden_set_is_decided_in_one_place() -> None:
     three files: the predicate module that reads it, the settings registry
     that declares it, and the display-flag notes that document it. Every gate
     — TUI, phone, and the in-thread find pipeline — imports
-    ``cross_session_hidden`` / ``SEND_TOOL_NAME`` instead, from the six files
-    listed. A new spelling, a new gate site, or a gate that re-reads the key
-    itself fails here rather than silently growing a second decision point;
-    mirrors the repo's "exactly one caller" AST-guard style.
+    ``cross_session_hidden`` / ``SEND_TOOL_NAME`` instead. The exact set of
+    users is listed below. A new spelling, a new gate site, or a gate that
+    re-reads the key itself fails here rather than silently growing a second
+    decision point; mirrors the repo's "exactly one caller" AST-guard style.
     """
     import ast
 
@@ -535,6 +535,10 @@ def test_the_hidden_set_is_decided_in_one_place() -> None:
     }, sorted(spellings)
     assert predicate_users == {
         "local_operator/cross_session.py",
+        # The daemon keys capped rows by the shared flag; durable stamps its
+        # cached render with it. The projection fold still filters the rows.
+        "local_operator/mobile/daemon.py",
+        "local_operator/mobile/durable.py",
         "local_operator/mobile/projection.py",
         "local_operator/session/transcript_find.py",
         "local_operator/tui/app.py",
