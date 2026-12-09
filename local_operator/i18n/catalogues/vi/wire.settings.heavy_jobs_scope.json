@@ -1,6 +1,6 @@
 {
   "wire.settings.heavy_jobs_scope.choice.false.description": "chỉ còn cơ chế bảo vệ bộ nhớ dựa trên lấy mẫu",
   "wire.settings.heavy_jobs_scope.choice.true.description": "kernel áp đặt giới hạn",
-  "wire.settings.heavy_jobs_scope.help": "Trên Linux, mỗi lần build, kiểm tra kiểu hoặc chạy test từ công cụ bash đều chạy trong giới hạn bộ nhớ riêng do kernel áp đặt, nên một đợt tăng đột biến chỉ dừng lệnh đó chứ không làm sập cả máy. Khi tắt, chúng chạy không có giới hạn này; cơ chế bảo vệ bộ nhớ dựa trên lấy mẫu vẫn được áp dụng.",
+  "wire.settings.heavy_jobs_scope.help": "Trên Linux, mỗi lần build, kiểm tra kiểu hoặc chạy test từ công cụ bash đều chạy trong giới hạn bộ nhớ riêng do kernel áp đặt (hạn mức bộ nhớ của lệnh cộng thêm một khoảng dự phòng, tối đa bằng một nửa RAM của máy này), nên một đợt tăng đột biến ngoài ý muốn chỉ dừng lệnh đó chứ không làm sập cả máy. Đây là mức trần, không phải ranh giới bảo mật: một lệnh có thể tự gỡ bỏ nó. Khi tắt, chúng chạy không có giới hạn này; cơ chế bảo vệ bộ nhớ dựa trên lấy mẫu vẫn được áp dụng. Chỉ người vận hành mới có thể tắt cài đặt này.",
   "wire.settings.heavy_jobs_scope.label": "Giới hạn bộ nhớ tác vụ nặng"
 }
