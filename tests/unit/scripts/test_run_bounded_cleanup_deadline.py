@@ -493,3 +493,58 @@ def test_a_memory_kill_at_census_cost_reclaims_the_grandchild(wrapper, monkeypat
     assert GRANDCHILD not in world.rows, out
     assert "refused" not in out, out
     del tmp_path
+
+
+#: Fake seconds per full scan for the cadence test: one steady-state refresh
+#: (two censuses) then costs ~1.4 s, longer than `_AUTHORITY_REFRESH_SECONDS`.
+CADENCE_SCAN = 0.7
+
+
+class PacedProc(SlowProc):
+    """`SlowProc` whose steady-state refreshes are timed, then the group exits.
+
+    After ``refreshes`` timed refreshes the scan cost drops to zero and the
+    leader becomes a corpse with no other member, so cleanup runs at no cost.
+    """
+
+    def __init__(self, refreshes):
+        super().__init__(leader_exited=False)
+        self.refreshes = refreshes
+        #: (start, end) fake times of each steady-state refresh.
+        self.spans: list[tuple[float, float]] = []
+
+    def cap(self):
+        cap = super().cap()
+        original = cap.refresh
+
+        def refresh(**kwargs):
+            start = self.now
+            verdict = original(**kwargs)
+            if len(self.spans) < self.refreshes and not kwargs.get("terminal"):
+                self.spans.append((start, self.now))
+                if len(self.spans) == self.refreshes:
+                    self.row_cost = 0.0
+                    self.rows.pop(GRANDCHILD)
+                    self.corpses.add(LEADER)
+            return verdict
+
+        cap.refresh = refresh
+        return cap
+
+
+def test_the_steady_state_cadence_is_paced_from_the_refresh_end(wrapper, monkeypatch, tmp_path):
+    """Review S1: `next_probe` was `now + 1.0` with `now` read BEFORE the refresh.
+
+    A refresh longer than the 1 s cadence (here ~1.4 s) then left `next_probe`
+    already in the past, so the next refresh started back to back with it. The
+    cadence is measured from the refresh's END now: every gap is at least 1 s.
+    """
+    world = PacedProc(refreshes=3)
+    world.row_cost = _per_scan(CADENCE_SCAN)
+    rc, out, _wall = _run(wrapper, monkeypatch, world)
+    assert rc == 0, out
+    assert len(world.spans) == 3, world.spans
+    assert all(end - start > wrapper._AUTHORITY_REFRESH_SECONDS for start, end in world.spans)
+    gaps = [later[0] - earlier[1] for earlier, later in zip(world.spans, world.spans[1:])]
+    assert all(gap >= wrapper._AUTHORITY_REFRESH_SECONDS for gap in gaps), (gaps, world.spans)
+    del tmp_path

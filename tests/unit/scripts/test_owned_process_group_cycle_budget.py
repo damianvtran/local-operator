@@ -2,9 +2,10 @@
 
 Incident C560: a HEALTHY ``pytest -n3`` run under ``scripts/run_bounded.py
 --contract=cleanup-required`` was refused with exit 126 ("census member sample
-unreadable"). Its record shows cycles 0 and 1 each discarded for ONE census-2
-member that died before its sample, and cycle 2 holding three census-1-only
-ENOENT members (which `_departed` would amnesty) plus one census-2 member --
+unreadable"). Its record shows cycles 0 and 1 each discarded for ONE member
+listed by census 2 that died before its sample, and cycle 2 holding three
+census-1-only ENOENT members (which `_departed` would amnesty) plus one member
+listed by census 2 --
 `_departed` is all-or-nothing, so nothing was amnestied and the third and last
 cycle refused while most of the 3 s refresh deadline was still unspent.
 
@@ -20,6 +21,7 @@ with no retry, and the census-2-then-ENOENT shape never amnestied.
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import signal
@@ -44,30 +46,36 @@ from tests.unit.scripts.test_run_bounded import memory_wrapper  # noqa: F401
 WORKERS = [LEADER, 11, 12, 13]
 
 
+#: C560's three discarded cycles, two censuses each (see `c560`).
+C560_CENSUSES = (
+    [*WORKERS, 71, 72, 73],
+    [*WORKERS, 80, 81, 82, 83],
+    [*WORKERS, 90, 91],
+    [*WORKERS, 96, 98],
+    [*WORKERS, 102, 103, 104],
+    [*WORKERS, 112, 114],
+)
+#: Gone (ENOENT) by their sample, and the short-lived members still alive.
+C560_DEAD = (71, 72, 73, 80, 90, 91, 96, 102, 103, 104, 112)
+C560_LIVE = (81, 82, 83, 98, 114)
+
+
 def c560(monkeypatch, *, decided=(WORKERS, WORKERS)):
     """C560's three recorded cycles, then ``decided`` (pids renumbered small).
 
-    Cycle 0: 71-73 census-1-only and gone, 80 in census 2 and gone.
-    Cycle 1: 90-91 census-1-only and gone, 96 in census 2 and gone.
-    Cycle 2: 102-104 census-1-only and gone, 112 in census 2 and gone.
+    Cycle 0: 71-73 census-1-only and gone, 80 listed by census 2 and gone.
+    Cycle 1: 90-91 census-1-only and gone, 96 listed by census 2 and gone.
+    Cycle 2: 102-104 census-1-only and gone, 112 listed by census 2 and gone.
+    (As in C560, where the rerun pids 1284380/1284396/1284412 were listed by
+    census 2 only, never by both censuses.)
     """
-    script = [
-        [*WORKERS, 71, 72, 73],
-        [*WORKERS, 80, 81, 82, 83],
-        [*WORKERS, 90, 91],
-        [*WORKERS, 96, 98],
-        [*WORKERS, 102, 103, 104],
-        [*WORKERS, 112, 114],
-        *decided,
-    ]
-    dead = [71, 72, 73, 80, 90, 91, 96, 102, 103, 104, 112]
     return World(
         monkeypatch,
         list(decided[0]),
         list(decided[1]),
-        errors={pid: gone(pid) for pid in dead},
-        live=(11, 12, 13, 81, 82, 83, 98, 114),
-        script=script,
+        errors={pid: gone(pid) for pid in C560_DEAD},
+        live=(11, 12, 13, *C560_LIVE),
+        script=[*C560_CENSUSES, *decided],
     )
 
 
@@ -213,6 +221,82 @@ def test_the_cycle_record_never_leaks_into_a_revoked_refresh(monkeypatch):
     assert "sample_cycles" not in world.cap.probe
 
 
+def _record(runner, world, phase, verdict, tmp_path, monkeypatch):
+    """Write ``world``'s run record through run_bounded's own `_record_run`."""
+    monkeypatch.setenv("LOCAL_OPERATOR_SCRATCHPAD", str(tmp_path))
+    path = runner._record_run(
+        world.cap, io.StringIO(), "peak", phase, command="x", verdict=verdict, exit_code=0
+    )
+    return json.loads(Path(path).read_text())
+
+
+def test_the_exit_record_keeps_the_runs_peak_cycles(request, monkeypatch, tmp_path):
+    # Review F2: a PASSING mid-run refresh that needed 4 cycles, then a later
+    # 1-cycle refresh. `sample_cycles` is per-refresh, so before the peak the
+    # exit record said `used 1` and the near miss was invisible without a rerun.
+    world = c560(monkeypatch)
+    mid_run = world.cap._refreshes + 1
+    assert world.refresh().status == "VERIFIED"
+    assert world.refresh().status == "VERIFIED"
+    assert world.cap.probe["sample_cycles"]["used"] == 1
+    runner = request.getfixturevalue("memory_wrapper")
+    record = _record(runner, world, "exit", world.cap.last, tmp_path, monkeypatch)
+    believed = record["believed"]
+    assert believed["sample_cycles"]["used"] == 1
+    peak = believed["sample_cycles_peak"]
+    assert peak["refresh"] == mid_run, peak
+    cycles = peak["cycles"]
+    assert (cycles["used"], cycles["retries"], cycles["cap"]) == (4, 3, owned._SAMPLE_CYCLES)
+    # The deadline left when THAT refresh decided, not the later refresh's.
+    assert 0 < cycles["remaining_s"] < 5
+
+
+def test_the_refusal_record_keeps_the_peak_and_a_tie_keeps_the_first(
+    request, monkeypatch, tmp_path
+):
+    world = c560(monkeypatch)
+    first = world.cap._refreshes + 1
+    assert world.refresh().status == "VERIFIED"
+    peak = world.cap.probe["sample_cycles_peak"]
+    # A later refresh with as many cycles (4: three discarded for a member
+    # listed by census 2) does not displace the earlier peak.
+    world.script = [[*WORKERS, 80], [*WORKERS, 80]] * 3 + [WORKERS, WORKERS]
+    world.calls = 0
+    world.errors[80] = gone(80)
+    assert world.refresh().status == "VERIFIED"
+    assert world.cap.probe["sample_cycles"]["used"] == 4
+    assert world.cap.probe["sample_cycles_peak"] is peak
+    # A refusal in its first cycle (EACCES: no retry) is what the record is for.
+    world.script, world.calls = [], 0
+    world.errors[11] = PermissionError(errno.EACCES, "synthetic")
+    verdict = world.refresh()
+    assert_refused(world, verdict)
+    runner = request.getfixturevalue("memory_wrapper")
+    record = _record(runner, world, "required-refresh", verdict, tmp_path, monkeypatch)
+    believed = record["believed"]
+    assert believed["sample_failure"]["sample_cycles"]["used"] == 1
+    assert believed["sample_cycles_peak"]["refresh"] == first
+    assert believed["sample_cycles_peak"]["cycles"]["used"] == 4
+    # Run-level: even an irreversibly revoked refresh keeps it on the record.
+    world.cap.revoke()
+    assert world.refresh().status == "REFUSED"
+    assert world.cap.probe["sample_cycles_peak"]["refresh"] == first
+
+
+def test_a_later_refresh_with_more_cycles_takes_the_peak(monkeypatch):
+    world = World(monkeypatch, WORKERS, WORKERS, live=(11, 12, 13))
+    assert world.refresh().status == "VERIFIED"
+    assert world.cap.probe["sample_cycles_peak"]["cycles"]["used"] == 1
+    world.script, world.calls = [*C560_CENSUSES, WORKERS, WORKERS], 0
+    world.errors.update({pid: gone(pid) for pid in C560_DEAD})
+    for pid in C560_LIVE:
+        world.kernel.rows[pid] = (LEADER, LEADER, LEADER, "200")
+    second = world.cap._refreshes + 1
+    assert world.refresh().status == "VERIFIED"
+    peak = world.cap.probe["sample_cycles_peak"]
+    assert (peak["refresh"], peak["cycles"]["used"]) == (second, 4), peak
+
+
 def test_remaining_is_json_safe_for_an_unbounded_deadline():
     assert owned._remaining(float("inf"), 1.0) is None
     assert owned._remaining(3.5, 1.0) == 2.5
@@ -274,7 +358,9 @@ def _widened(cap, *, until_retries):
     def census(pgid, deadline):
         calls[0] += 1
         result = owned.strict_census(pgid, deadline)
-        retries = len(cap.probe.get("sample_retries", []))
+        # The exact count: `sample_retries` keeps only the newest
+        # `_SAMPLE_RETRY_ROWS` rows, so its length stops growing (review S2).
+        retries = cap.probe.get("sample_cycles", {}).get("retries", 0)
         if calls[0] % 2 == 0 and retries < until_retries:
             time.sleep(WINDOW)
         return result
@@ -290,8 +376,8 @@ real = pytest.mark.skipif(
 
 @real
 def test_real_churn_repeated_census_two_deaths_converge():
-    # Four consecutive cycles each lose a census-2 member to a real exit before
-    # its sample; the three-cycle loop refused this (rc 126) at cycle 2.
+    # Four consecutive cycles each lose a member listed by census 2 to a real
+    # exit before its sample; the three-cycle loop refused this (rc 126) at cycle 2.
     proc, cap = _churning_group()
     try:
         assert cap.last.status in ("ACQUIRED_POSITIVE", "VERIFIED"), cap.last

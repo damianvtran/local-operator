@@ -437,6 +437,7 @@ def test_unseen_observation_does_not_reach_terminal_promotion():
     cap.leader = cap.pgid = 43210
     cap._revoked = False
     cap._terminal_result = None
+    cap._refreshes = 0
     cap.receipts = {43210: SimpleNamespace()}
     cap.probe = {}
     cap.terminating_sends = [signal.SIGKILL]

@@ -343,9 +343,10 @@ _LINUX_CENSUS_RELISTS = 8
 #
 # THE DEADLINE IS THE REAL BOUND, NOT THIS NUMBER (incident C560). The first
 # version allowed three cycles, and a HEALTHY `pytest -n3` run under xdist fork
-# churn exhausted them with exit 126: cycles 0 and 1 each lost ONE in-both
-# member before its sample, and cycle 2 lost three census-1-only members (which
-# `_departed` would amnesty) plus one in-both member -- and because `_departed`
+# churn exhausted them with exit 126: cycles 0 and 1 each lost ONE member listed
+# by census 2 before its sample, and cycle 2 lost three census-1-only members
+# (which `_departed` would amnesty) plus one member listed by census 2 -- and
+# because `_departed`
 # is all-or-nothing, nothing was amnestied and the third cycle refused. That is
 # a liveness failure, not a safety one: every cycle was discarded correctly, and
 # at the measured cost of a cycle (tens of ms) the budget ran out with most of
@@ -354,14 +355,21 @@ _LINUX_CENSUS_RELISTS = 8
 # at the pace of the last, fits the deadline (`now + 2 * cost < deadline`), the
 # same shape `_LINUX_CENSUS_RELISTS` uses for relists.
 #
-# This cap only guarantees termination under an injected or stalled clock.
-# 256 is derived from the steady-state refresh deadline in run_bounded (3.0 s)
-# over the measured minimum real Linux cycle cost (two strict /proc censuses
-# plus one sample, ~12 ms on a ~450-process host): ~3.0/0.012 - 2 ~= 248 cycles
-# fit, so on a real clock the deadline binds first, and 256 is far above the
-# cycles a converging run was seen to need (C560 needed at least 4; a natural
-# fork-churn gauge needed at most 2 in 300 refreshes). Exhausting EITHER the
-# deadline or this cap is a refusal (Unknown, exit 126), never a pass.
+# This cap guarantees termination under an injected or stalled clock, and it
+# bounds the LONGER refresh deadlines. 256 is derived from the steady-state
+# refresh deadline in run_bounded (3.0 s) over the measured minimum real Linux
+# cycle cost (two strict /proc censuses plus one sample, ~12 ms on a
+# ~450-process host): ~3.0/0.012 - 2 ~= 248 cycles fit, so at that 3 s refresh
+# the deadline binds first. It does NOT bind first everywhere: the timeout and
+# signal paths refresh against `grace + 2 * _CLEANUP_PROOF_SECONDS` (grace + 6 s,
+# e.g. 16 s at a 10 s grace), and there the cap binds -- review measured 256
+# cycles at ~6.6 s under churn. So one refresh costs at most min(its deadline,
+# 256 cycles), and a steady-state refusal costs the refused refresh plus the
+# cleanup refresh after it (~3 s + ~3 s, about 6 s, against ~1.4 s with three
+# cycles). 256 stays far above the cycles a converging run was seen to need
+# (C560 needed at least 4; a natural fork-churn gauge needed at most 2 in 300
+# refreshes). Exhausting EITHER the deadline or this cap is a refusal (Unknown,
+# exit 126), never a pass.
 #
 # A SECOND RETRY TRIGGER shares the same cap: a corpse-only cycle (every member
 # exited at sample time) takes a post-sample CENSUS 3 (`_late_members`), and if
@@ -934,6 +942,9 @@ class OwnedGroup:
         self._revoked = False
         self._sample_failures = []
         self._terminal_result = None
+        #: 1-based count of `refresh` calls on this capability; it names WHICH
+        #: refresh holds `sample_cycles_peak` (see `refresh`).
+        self._refreshes = 0
         #: THE DEPARTURE PROBES (see `_departed`). Kept on the `identity`
         #: pattern so synthetic histories can inject them, but `None` is
         #: meaningful: it means "the product default", which is only consulted
@@ -1388,6 +1399,8 @@ class OwnedGroup:
         # `proof: []` on every successful run.
         # A new refusal (including irreversible revocation) must not relabel
         # an earlier attempt's sample diagnostics as evidence gathered now.
+        # `sample_cycles_peak` is deliberately NOT in this list: it is run-level.
+        self._refreshes += 1
         for stale in (
             "sample_failure",
             "unresolved",
@@ -1466,6 +1479,17 @@ class OwnedGroup:
             # It is a count, never evidence: nothing in it feeds a later cycle.
             cycles = {"used": 0, "retries": 0, "cap": _SAMPLE_CYCLES, "remaining_s": None}
             self.probe["sample_cycles"] = cycles
+            # THE RUN'S HIGH-WATER MARK (C560 review F2). `sample_cycles` is reset
+            # every refresh, and run_bounded writes records only at spawn, exit and
+            # refusal -- so a passing mid-run refresh that needed many cycles was
+            # overwritten by the 1-cycle refreshes after it and never reached a
+            # record. This keeps the refresh with the MOST cycles (the earliest one
+            # on a tie) for the whole run, published in `believed` on every record.
+            # It holds THAT refresh's own `cycles` object, so its retries and
+            # deadline left keep updating until that refresh ends, and a later
+            # refresh (which builds a new object) cannot alter it. A count only,
+            # never evidence: no cycle or verdict reads it.
+            refresh_index = self._refreshes
 
             def discard(row, now):
                 # Keep only the newest rows (see `_SAMPLE_RETRY_ROWS`); the exact
@@ -1480,6 +1504,12 @@ class OwnedGroup:
                 started = self.clock()
                 cycles["used"] = cycle + 1
                 cycles["remaining_s"] = _remaining(deadline, started)
+                peak = self.probe.get("sample_cycles_peak")
+                if peak is None or cycles["used"] > peak["cycles"]["used"]:
+                    self.probe["sample_cycles_peak"] = {
+                        "refresh": refresh_index,
+                        "cycles": cycles,
+                    }
                 members = []
                 samples = {}
                 # A cycle that refuses before re-publishing these (its census

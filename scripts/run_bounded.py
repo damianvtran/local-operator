@@ -947,7 +947,11 @@ def _run_cleanup_required(
                 # The subreaper makes us the parent of the command's orphans;
                 # reap their corpses on the same cadence init would have.
                 escape.reap_orphans()
-                next_probe = now + _AUTHORITY_REFRESH_SECONDS
+                # Paced from the refresh's END, not from `now` (read before it):
+                # a refresh may spend up to its 3 s deadline, and pacing from its
+                # start made the next one begin back-to-back instead of after the
+                # cadence (C560 review S1).
+                next_probe = time.monotonic() + _AUTHORITY_REFRESH_SECONDS
             if signum:
                 until = begin_cleanup(grace + 2 * _CLEANUP_PROOF_SECONDS)
                 send(signum, "forward", until)
