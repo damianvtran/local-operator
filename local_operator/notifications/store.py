@@ -1335,14 +1335,17 @@ class NotificationStore:
 
     def record_team_restore_create(self, session_id: str, owner_device: str) -> None:
         """The origin relay's local receipt for a scoped, fresh operator create ACK."""
-        # Optional evidence must not hold up the create ACK on inbox contention.
-        # Do not retry or repair here; an unavailable store just leaves no proof.
-        # A second owner cannot replace the first binding for this exact ID.
-        with closing(self._connect_once(busy_timeout_ms=0)) as conn, conn:
+
+        def body(conn: sqlite3.Connection) -> None:
+            # A second owner cannot replace the first binding for this exact ID.
             conn.execute(
                 "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
                 (_TEAM_RESTORE_CREATE + session_id, owner_device),
             )
+
+        # A contending inbox writer must not lose the only chance to save the
+        # authenticated ACK. Use the store's normal bounded write retry.
+        self._write(body, "record_team_restore_create")
 
     def team_restore_create_owner(self, session_id: str) -> str:
         """Read local evidence only; a catalogue row cannot establish it."""

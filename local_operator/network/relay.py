@@ -17882,7 +17882,6 @@ class RelayServer:
             from local_operator.notifications.remote_attention import (
                 team_restore_origin_matches,
             )
-            from local_operator.notifications.store import NotificationStore
             from local_operator.session.placement import SessionPlacement
 
             session_id, record = detail.get("session_id"), detail.get("record")
@@ -17906,19 +17905,32 @@ class RelayServer:
                 return
             if prompted:
                 turn = detail.get("turn")
+                # A failed turn was still admitted; its outcome cannot undo the birth.
                 if (
                     detail.get("admitted") is not True
                     or not isinstance(turn, dict)
-                    or turn.get("state") not in ("running", "settled")
+                    or turn.get("state") not in ("running", "settled", "failed")
                 ):
                     return
             elif detail.get("admitted") is not False or detail.get("detail") != "":
                 # A promptless create ACKs the durable birth before warming;
                 # no live runtime or admitted turn is required.
                 return
-            NotificationStore(self.root).record_team_restore_create(session_id, peer)
         except Exception:  # noqa: BLE001 — unavailable evidence must not fail the create
-            logger.debug("peer create: team restore receipt could not be saved", exc_info=True)
+            logger.debug("peer create: team restore receipt could not be validated", exc_info=True)
+            return
+
+        try:
+            from local_operator.notifications.store import NotificationStore
+
+            NotificationStore(self.root).record_team_restore_create(session_id, peer)
+        except Exception:  # noqa: BLE001 — preserve the ACK even when receipt persistence fails
+            logger.warning(
+                "peer create: team restore receipt could not be saved for session %s on device %s",
+                session_id,
+                peer,
+                exc_info=True,
+            )
 
     def _settle_lost_create(self, peer: str, create_key: str) -> dict[str, Any]:
         """A create's request went out and its reply never came back: find out.
