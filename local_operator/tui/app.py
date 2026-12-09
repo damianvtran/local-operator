@@ -24506,7 +24506,9 @@ class OperatorApp(App[None]):
         """
         detail = str(getattr(session, "attachment_restore_notice", "") or "")
         if detail:
-            self._system_notice(detail, "warning")
+            from local_operator.tui.team_restore_notice import resume_display_rows
+
+            self._system_notice_block(detail, "warning", display_rows=resume_display_rows)
         goal = str(getattr(session, "goal", "") or "").strip()
         if goal and goal != self._interaction.restored_goal_notice:
             self._interaction.restored_goal_notice = goal
@@ -45869,6 +45871,7 @@ class OperatorApp(App[None]):
         *,
         fold_width: int = 0,
         wrap_atoms: tuple[str, ...] = (),
+        display_rows: Callable[[str, int], list[str] | None] | None = None,
     ) -> NoticeBlock:
         """The same notice, handing back the block it created.
 
@@ -45889,7 +45892,9 @@ class OperatorApp(App[None]):
         1, Q1 measured it on the real fixture: nine rows at ``[2,1,2,2,1,1,1,2,2]``
         with ``gap-above`` on all of them, then all 1 row with one gap.
         """
-        block = NoticeBlock(body, kind, fold_width=fold_width, wrap_atoms=wrap_atoms)
+        block = NoticeBlock(
+            body, kind, fold_width=fold_width, wrap_atoms=wrap_atoms, display_rows=display_rows
+        )
         # While the boot CARD is up the notice is part of a centred composition;
         # below the card threshold the input is a full-width bar and the spine is
         # the axis everything shares. `_append_block` recomputes the boot layout
