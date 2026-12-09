@@ -1508,10 +1508,13 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", pin_ok_kv["uv_exclude_newer"])
     assert "uv_exclude_newer" in jobs["precondition"]["outputs"]
     install_step = step_by_name["Install dependencies"]
-    assert install_step["env"]["UV_EXCLUDE_NEWER"] == (
+    assert "UV_EXCLUDE_NEWER" not in install_step["env"]
+    assert install_step["env"]["PIN_UV_EXCLUDE_NEWER"] == (
         "${{ needs.precondition.outputs.uv_exclude_newer || '' }}"
     )
-    assert '${UV_EXCLUDE_NEWER:+--exclude-newer "$UV_EXCLUDE_NEWER"}' in str(install_step["run"])
+    assert '${PIN_UV_EXCLUDE_NEWER:+--exclude-newer "$PIN_UV_EXCLUDE_NEWER"}' in str(
+        install_step["run"]
+    )
 
     curl_fail_dir = tmp_path / "curl_fail"
     curl_fail_dir.mkdir()
@@ -3869,6 +3872,248 @@ def test_static_exclusion_ignores_comments_and_docstrings_but_blocks_executable_
     (repo / bad_syntax).write_text("# subprocess\ndef broken(:\n", encoding="utf-8")
     assert tc.static_exclusion_reason(repo, bad_syntax) == "subprocess_or_spawn"
 
+    # Non-\n separators (\x0c, \u2028) and UTF-8 multi-byte identifiers before
+    # same-line docstrings must NEVER shift offsets into blanking executable code.
+    form_feed = "tests/unit/test_form_feed_spawn.py"
+    (repo / form_feed).write_text(
+        "\x0c# comment\nimport subprocess\ndef test_ff():\n    assert subprocess\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, form_feed) == "subprocess_or_spawn"
+
+    unicode_sep = "tests/unit/test_unicode_sep_spawn.py"
+    (repo / unicode_sep).write_text(
+        'x = "\u2028"\n# a comment\nimport subprocess\ndef test_u():\n    assert subprocess\n',
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, unicode_sep) == "subprocess_or_spawn"
+
+    utf8_col = "tests/unit/test_utf8_col_spawn.py"
+    (repo / utf8_col).write_text(
+        'def f_ééééééééé(): "x"; y = "subprocess"; return y\n'
+        "def test_utf8():\n    assert f_ééééééééé()\n",
+        encoding="utf-8",
+    )
+    assert tc.static_exclusion_reason(repo, utf8_col) == "subprocess_or_spawn"
+
+    bare_cr = "tests/unit/test_bare_cr.py"
+    (repo / bare_cr).write_bytes(b"# comment\rimport subprocess\rdef test_cr():\r    assert True\r")
+    assert tc.static_exclusion_reason(repo, bare_cr) == "subprocess_or_spawn"
+    assert tc._strip_comments_and_docstrings("# subprocess\rdef f(): pass\r") == (
+        "# subprocess\rdef f(): pass\r"
+    )
+
     # Real high-duration repo tests mentioning `subprocess` only in docstrings are now cacheable.
     assert tc.static_exclusion_reason(REPO_ROOT, "tests/unit/tui/test_app_pilot.py") is None
     assert tc.static_exclusion_reason(REPO_ROOT, "tests/unit/tui/test_session_sidebar.py") is None
+
+
+def test_per_file_dist_wave1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions: find_spec poisoning, subdir conftest, namespace pkgs, PathDistribution."""
+    repo = _make_mini_repo(tmp_path)
+    # 1. External PYTHONPATH module probed via `find_spec` before import must NOT
+    #    poison `_mod_dist_cache` with `()`; both tests fail closed to `*`.
+    ext_dir = tmp_path / "ext_vendor"
+    ext_dir.mkdir()
+    (ext_dir / "vendor_secret_pkg.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+    # 2. Subdir `conftest.py` loaded after `capture_session_dists()` latches on
+    #    an earlier test dir must still record dynamic helper dists for its dir.
+    (repo / "local_operator" / "lazy_jedi_loader.py").write_text(
+        "def load_jedi():\n    import jedi\n    return jedi.__name__\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "aaa").mkdir(parents=True)
+    (repo / "tests" / "unit" / "aaa" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "unit" / "zzz").mkdir(parents=True)
+    (repo / "tests" / "unit" / "zzz" / "__init__.py").write_text("", encoding="utf-8")
+    t_aaa = "tests/unit/aaa/test_aaa.py"
+    (repo / t_aaa).write_text(
+        "import importlib.util\n"
+        "def test_probe_vendor():\n"
+        "    assert importlib.util.find_spec('vendor_secret_pkg') is not None\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "zzz" / "conftest.py").write_text(
+        "from local_operator import lazy_jedi_loader\n" "_LOADED = lazy_jedi_loader.load_jedi()\n",
+        encoding="utf-8",
+    )
+    t_zzz = "tests/unit/zzz/test_zzz.py"
+    (repo / t_zzz).write_text("def test_z():\n    assert True\n", encoding="utf-8")
+    t_vendor = "tests/unit/zzz/test_vendor_import.py"
+    (repo / t_vendor).write_text(
+        "import vendor_secret_pkg\ndef test_v():\n    assert vendor_secret_pkg.VALUE == 7\n",
+        encoding="utf-8",
+    )
+
+    # 3. Failed PEP 420 namespace subpackage imports (`import opentelemetry.sdk`
+    #    and `from opentelemetry import sdk`) must invalidate if a sibling dist
+    #    is later installed into the `opentelemetry` namespace.
+    t_ns_direct = "tests/unit/test_ns_direct.py"
+    (repo / t_ns_direct).write_text(
+        "def test_ns_direct():\n"
+        "    try:\n"
+        "        import opentelemetry.nonexistent_sdk_999  # noqa: F401\n"
+        "        ok = False\n"
+        "    except ImportError:\n"
+        "        ok = True\n"
+        "    assert ok\n",
+        encoding="utf-8",
+    )
+    t_ns_from = "tests/unit/test_ns_from.py"
+    (repo / t_ns_from).write_text(
+        "def test_ns_from():\n"
+        "    try:\n"
+        "        from opentelemetry import nonexistent_sdk_999  # noqa: F401\n"
+        "        ok = False\n"
+        "    except ImportError:\n"
+        "        ok = True\n"
+        "    assert ok\n",
+        encoding="utf-8",
+    )
+
+    # 4. Direct `PathDistribution(path)` on an external path must fail closed to `*`.
+    fake_dist = tmp_path / "external_dist-1.0.dist-info"
+    fake_dist.mkdir()
+    (fake_dist / "METADATA").write_text("Name: external-dist\nVersion: 1.0\n", encoding="utf-8")
+    (repo / "local_operator" / "pdist_helper.py").write_text(
+        "from importlib.metadata import PathDistribution\n"
+        "from pathlib import Path\n"
+        f"def read_ver():\n    return PathDistribution(Path({str(fake_dist)!r})).version\n",
+        encoding="utf-8",
+    )
+    t_pdist = "tests/unit/test_path_dist.py"
+    (repo / t_pdist).write_text(
+        "from local_operator import pdist_helper\n"
+        "def test_pd():\n    assert pdist_helper.read_ver() == '1.0'\n",
+        encoding="utf-8",
+    )
+
+    # 5. Non-Python repo dir `packaging/` must NOT suppress third-party `packaging` AST tracking.
+    (repo / "packaging").mkdir()
+    (repo / "packaging" / "README.txt").write_text("non-python\n", encoding="utf-8")
+    hasher = tc._RepoHasher(repo)
+    resolver = tc._TopLevelImportResolver(repo, hasher=hasher)
+    (repo / "local_operator" / "uses_packaging.py").write_text(
+        "import packaging.version\n", encoding="utf-8"
+    )
+    assert "packaging" in resolver.external_top_level_imports("local_operator/uses_packaging.py")
+
+    frags = tmp_path / "wave1_frags"
+    env = dict(os.environ)
+    env["LOP_TEST_CACHE_RECORD_DIR"] = str(frags)
+    env["LOP_TEST_CACHE_REPO_ROOT"] = str(repo)
+    env["PYTHONPATH"] = f"{repo}{os.pathsep}{ext_dir}"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.ci_test_cache",
+            "tests/unit",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    cache_path = tmp_path / "wave1_cache.json.gz"
+    stats = tc.merge_fragments(repo, cache_path, frags)
+    all_targets = [t_aaa, t_zzz, t_vendor, t_ns_direct, t_ns_from, t_pdist]
+    assert stats.cached == len(all_targets), stats
+
+    real_snap = tc._collect_dist_snapshot()
+    env_key = tc.compute_env_key(repo, _dist_snapshot=real_snap)
+    store = tc.load_store(cache_path)
+    dists_table = store["dists"]
+    files_map = store["envs"][env_key]["files"]
+
+    def _entry_dists(rel: str) -> set[str]:
+        return {dists_table[i] for i in files_map[rel][0]["x"]}
+
+    # find_spec + import of external PYTHONPATH module both fail closed to `*`.
+    assert "*" in _entry_dists(t_aaa)
+    assert "*" in _entry_dists(t_vendor)
+    # Direct PathDistribution(external_path) fails closed to `*`.
+    assert "*" in _entry_dists(t_pdist)
+    # Subdir conftest.py dynamic jedi import pinned on zzz/test_zzz.py (NOT on ns tests).
+    assert {"jedi", "parso"} <= _entry_dists(t_zzz)
+    assert "jedi" not in _entry_dists(t_ns_direct)
+    assert "!pkg:opentelemetry" in _entry_dists(t_ns_direct)
+    assert "!pkg:opentelemetry" in _entry_dists(t_ns_from)
+
+    # Installing a sibling namespace dist (`opentelemetry-sdk`) while keeping
+    # `opentelemetry-api` version unchanged MUST invalidate both namespace tests!
+    otel_providers = list(real_snap["pkg_to_dists"].get("opentelemetry", []))
+    sdk_snap = {
+        **real_snap,
+        "pkg_to_dists": {
+            **real_snap["pkg_to_dists"],
+            "opentelemetry": sorted({*otel_providers, "opentelemetry-sdk"}),
+        },
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(tc, "_collect_dist_snapshot", lambda _py=None: sdk_snap)
+        res_sdk = tc.filter_targets(repo, cache_path, [t_zzz, t_ns_direct, t_ns_from])
+        assert res_sdk.hits == (t_zzz,)
+        assert set(res_sdk.misses) == {t_ns_direct, t_ns_from}
+
+    # Corrupt `session_dists` / non-string `third_party_dists` fail closed to `["*"]`.
+    t_corrupt = "tests/unit/test_corrupt_dists.py"
+    (repo / t_corrupt).write_text("def test_c(): pass\n", encoding="utf-8")
+    c_frags = tmp_path / "corrupt_frags"
+    c_frags.mkdir()
+    (c_frags / "fragment-gw0-1.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "pid": 1,
+                "worker_id": "gw0",
+                "is_controller": False,
+                "exitstatus": 0,
+                "global_taint_reason": None,
+                "collected_counts": {t_corrupt: 1},
+                "deselected_files": [],
+                "partial_files": [],
+                "installed_dists": real_snap["versions"],
+                "pkg_to_dists": real_snap["pkg_to_dists"],
+                "dist_requires": real_snap["requires"],
+                "all_dists_hash": real_snap["all_dists_hash"],
+                "session_dists": "corrupt-not-a-list",
+                "module_import_dists": {},
+                "conditional_deps": {},
+                "files": {
+                    t_corrupt: {
+                        "py_files": [t_corrupt],
+                        "pep562_roots": [],
+                        "pep562_attrs": [],
+                        "conditional_gates": [],
+                        "data_files": [],
+                        "dir_deps": [],
+                        "third_party_dists": [123],
+                        "tainted": False,
+                        "taint_reasons": [],
+                        "passed_nodes": [f"{t_corrupt}::test_c"],
+                        "skipped_nodes": [],
+                        "failed_nodes": [],
+                        "duration_s": 0.01,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_cache = tmp_path / "corrupt_cache.json.gz"
+    c_stats = tc.merge_fragments(repo, c_cache, c_frags, env_key=env_key)
+    assert c_stats.cached == 1
+    c_store = tc.load_store(c_cache)
+    c_dists = [c_store["dists"][i] for i in c_store["envs"][env_key]["files"][t_corrupt][0]["x"]]
+    assert c_dists == ["*"]

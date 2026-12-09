@@ -167,6 +167,7 @@ _ORIG_PATHLIKE = os.PathLike
 _ORIG_FSPATH = os.fspath
 _ORIG_GETCWD = os.getcwd
 _ORIG_STAT = os.stat
+_ORIG_SCANDIR = os.scandir
 _ORIG_S_ISDIR = stat.S_ISDIR
 _ORIG_S_ISREG = stat.S_ISREG
 _ORIG_READLINK = os.readlink
@@ -731,6 +732,7 @@ class _DependencyRecorder:
         self._orig_rewrite_exec_module: Any = None
         self._orig_dist_discover: Any = None
         self._orig_dist_at: Any = None
+        self._orig_path_dist_init: Any = None
         self._installed: bool = False
 
     def _get_import_stack(self) -> list[_ImportFrame]:
@@ -927,7 +929,11 @@ class _DependencyRecorder:
         """Map a non-repo module object/name to third-party dist tokens."""
         if not isinstance(mod_name, str) or not mod_name:
             return ()
-        if allow_metadata_wildcard:
+        # Never read or populate `_mod_dist_cache` when `mod is None`: without a
+        # live module object (`__file__` / `__path__`), external modules outside
+        # `pkg_to_dists` cannot be distinguished from stdlib/unresolved names and
+        # would poison subsequent real imports with `()`.
+        if allow_metadata_wildcard and mod is not None:
             cached = self._mod_dist_cache.get(mod_name)
             if cached is not None:
                 return cached
@@ -967,6 +973,16 @@ class _DependencyRecorder:
             # covered by `pytest` in global `env_key` harness dists.
             res = ()
         elif (
+            top in ("__main__", "__mp_main__")
+            and isinstance(mod_file, str)
+            and mod_file
+            and mod_file == getattr(sys.modules.get("__main__"), "__file__", None)
+            and os.path.basename(mod_file) in ("pytest", "py.test")
+        ):
+            # `multiprocessing` aliases console-script `pytest` (`__main__`) as
+            # `__mp_main__`; already pinned by `pytest` in global harness dists.
+            res = ()
+        elif (
             top not in _STDLIB_NAMES
             and top not in _BUILTIN_NAMES
             and isinstance(mod_file, str)
@@ -975,9 +991,34 @@ class _DependencyRecorder:
         ):
             # Non-repo, non-stdlib file outside recognized site/stdlib roots: fail closed.
             res = ("*",)
-        if allow_metadata_wildcard and len(self._mod_dist_cache) < 16384:
+        if allow_metadata_wildcard and mod is not None and len(self._mod_dist_cache) < 16384:
             self._mod_dist_cache[mod_name] = res
         return res
+
+    def _is_repo_python_top(self, top: str) -> bool:
+        """Return True iff repo root defines a Python module/package named ``top``."""
+        if top in self._self_pkgs:
+            return True
+        if _orig_isfile(_orig_join(self.raw_root, f"{top}.py")) or _orig_isfile(
+            _orig_join(_orig_join(self.raw_root, top), "__init__.py")
+        ):
+            return True
+        top_dir = _orig_join(self.raw_root, top)
+        if not _orig_isdir(top_dir):
+            return False
+        prev_audit = self._in_audit_flag()
+        self._tls.in_audit = True
+        try:
+            for entry in _ORIG_SCANDIR(top_dir):
+                if entry.name.endswith(".py") and entry.is_file():
+                    return True
+                if entry.is_dir() and _orig_isfile(_orig_join(entry.path, "__init__.py")):
+                    return True
+        except OSError:
+            return False
+        finally:
+            self._tls.in_audit = prev_audit
+        return False
 
     def _record_failed_external_import(
         self, name: Any, globals_dict: Any, level: Any, cur: str | None
@@ -989,16 +1030,60 @@ class _DependencyRecorder:
         top = full.split(".", 1)[0]
         if not top or top in _STDLIB_NAMES or top in _BUILTIN_NAMES:
             return
-        # Skip repo top-level modules/packages (already tracked via repo dir_deps).
-        if _orig_isdir(_orig_join(self.raw_root, top)) or _orig_isfile(
-            _orig_join(self.raw_root, f"{top}.py")
-        ):
+        # Skip genuine repo top-level Python modules/packages (already tracked
+        # via repo dir_deps), without colliding with non-Python dirs like `packaging/`.
+        if self._is_repo_python_top(top):
             return
         mapped = self._pkg_to_dists.get(top)
         if mapped:
-            self._record_dist_dep(cur, tuple(mapped))
+            if "." in full:
+                # Failed submodule import under an installed package/namespace
+                # (e.g. `import opentelemetry.sdk` when only `opentelemetry-api`
+                # is installed): pin both current providers and `!pkg:<top>` so
+                # installing a sibling namespace dist invalidates the cache.
+                self._record_dist_dep(cur, (*mapped, f"!pkg:{top}"))
+            else:
+                self._record_dist_dep(cur, tuple(mapped))
         else:
             self._record_dist_dep(cur, (f"!pkg:{top}",))
+
+    def _record_missing_external_fromlist(self, mod: Any, fromlist: Any, cur: str | None) -> None:
+        """Record ``!pkg:<top>`` when an external ``from pkg import attr`` misses.
+
+        CPython's ``_handle_fromlist`` swallows ``ModuleNotFoundError`` for
+        missing submodules (raising ``ImportError`` only later in ``IMPORT_FROM``),
+        so ``from opentelemetry import sdk`` returns normally from ``__import__``
+        without entering the ``import_failed`` branch.
+        """
+        if not fromlist or not isinstance(mod, types.ModuleType):
+            return
+        mod_name = getattr(mod, "__name__", None)
+        if not isinstance(mod_name, str) or not mod_name:
+            return
+        top = mod_name.split(".", 1)[0]
+        if (
+            not top
+            or top in _STDLIB_NAMES
+            or top in _BUILTIN_NAMES
+            or self._is_self_or_bootstrap_pkg(top)
+            or self._is_repo_python_top(top)
+        ):
+            return
+        if not isinstance(fromlist, (tuple, list)):
+            self._record_dist_dep(cur, (f"!pkg:{top}",))
+            return
+        mod_dict = mod.__dict__ if isinstance(getattr(mod, "__dict__", None), dict) else {}
+        for attr in fromlist:
+            if not isinstance(attr, str) or attr == "*":
+                continue
+            if attr in mod_dict:
+                continue
+            if getattr(mod, attr, _UNSET) is not _UNSET:
+                continue
+            if f"{mod_name}.{attr}" in sys.modules:
+                continue
+            self._record_dist_dep(cur, (f"!pkg:{top}",))
+            return
 
     def capture_session_dists(self) -> None:
         """Snapshot third-party dists already loaded in ``sys.modules`` before tests run."""
@@ -1054,10 +1139,12 @@ class _DependencyRecorder:
         if _pytest_monkeypatch is not None:
             self._orig_mp_resolve = _pytest_monkeypatch.resolve
             _pytest_monkeypatch.resolve = self._wrap_mp_resolve(self._orig_mp_resolve)
-        if _importlib_bootstrap_external is not None and hasattr(
-            _importlib_bootstrap_external, "_LoaderBasics"
-        ):
-            loader_cls = _importlib_bootstrap_external._LoaderBasics
+        loader_cls = (
+            getattr(_importlib_bootstrap_external, "_LoaderBasics", None)
+            if _importlib_bootstrap_external is not None
+            else None
+        )
+        if loader_cls is not None:
             self._orig_loader_exec_module = loader_cls.exec_module
             loader_cls.exec_module = self._wrap_exec_module(self._orig_loader_exec_module)
         if _pytest_assertion_rewrite is not None and hasattr(
@@ -1074,6 +1161,10 @@ class _DependencyRecorder:
         if self._orig_dist_at is not None:
             dist_cls = importlib.metadata.Distribution
             dist_cls.at = self._wrap_dist_at(self._orig_dist_at)
+        self._orig_path_dist_init = importlib.metadata.PathDistribution.__dict__.get("__init__")
+        if self._orig_path_dist_init is not None:
+            pdist_cls: Any = importlib.metadata.PathDistribution
+            pdist_cls.__init__ = self._wrap_path_dist_init(self._orig_path_dist_init)
 
         _ACTIVE_RECORDER = self
         if not _AUDIT_HOOK_INSTALLED:
@@ -1114,8 +1205,9 @@ class _DependencyRecorder:
             _pytest_monkeypatch.resolve = self._orig_mp_resolve
             self._orig_mp_resolve = None
         if self._orig_loader_exec_module is not None and _importlib_bootstrap_external is not None:
-            loader_cls: Any = _importlib_bootstrap_external._LoaderBasics
-            loader_cls.exec_module = self._orig_loader_exec_module
+            loader_cls = getattr(_importlib_bootstrap_external, "_LoaderBasics", None)
+            if loader_cls is not None:
+                loader_cls.exec_module = self._orig_loader_exec_module
             self._orig_loader_exec_module = None
         if self._orig_rewrite_exec_module is not None and _pytest_assertion_rewrite is not None:
             _pytest_assertion_rewrite.AssertionRewritingHook.exec_module = (
@@ -1130,6 +1222,10 @@ class _DependencyRecorder:
             dist_cls = importlib.metadata.Distribution
             dist_cls.at = self._orig_dist_at
             self._orig_dist_at = None
+        if self._orig_path_dist_init is not None:
+            pdist_cls: Any = importlib.metadata.PathDistribution
+            pdist_cls.__init__ = self._orig_path_dist_init
+            self._orig_path_dist_init = None
         self._installed = False
 
     def set_current_file(self, rel: str | None) -> None:
@@ -1621,7 +1717,10 @@ class _DependencyRecorder:
         @functools.wraps(orig)
         def _tracked_exec_module(loader_self: Any, module: Any) -> Any:
             cur = self._current_file
-            if self._in_import_hook_flag() or cur is None:
+            # Stay active for repo `.py` modules once `capture_session_dists()`
+            # has latched (even while `cur is None` between test files) so later
+            # subdir `conftest.py` cold-imports still populate `_module_import_dists`.
+            if self._in_import_hook_flag() or (cur is None and not self._session_dists_captured):
                 return orig(loader_self, module)
             rel = self._resolve_module_file(module)
             if rel is None or not rel.endswith(".py"):
@@ -1719,11 +1818,12 @@ class _DependencyRecorder:
             level: int = 0,
         ) -> Any:
             cur = self._current_file
-            if self._in_import_hook_flag() or cur is None:
+            stack = self._get_import_stack()
+            cond_stack = self._get_cond_stack()
+            if self._in_import_hook_flag() or (cur is None and not stack and not cond_stack):
                 return orig(name, globals, locals, fromlist, level)
             suspended = self._is_suspended()
-            eff_cur = None if suspended else cur
-            stack = self._get_import_stack()
+            eff_cur = None if (suspended or cur is None) else cur
 
             # Ultra-fast warm path: avoids copying `sys.modules` (3,000+ keys)
             # on repeated function-local imports (100k+ calls per shard).
@@ -1731,11 +1831,12 @@ class _DependencyRecorder:
                 name, globals, fromlist, level
             )
             if warm_mod is not None and fl_tuple is not None:
-                if suspended and not stack and not self._get_cond_stack():
+                if (suspended or cur is None) and not stack and not cond_stack:
                     return orig(name, globals, locals, fromlist, level)
                 key = (target_name, fl_tuple)
                 if (
                     not suspended
+                    and cur is not None
                     and not stack
                     and not self._fixture_stack
                     and self._cur_recorded_imports.get(key) is warm_mod
@@ -1747,7 +1848,7 @@ class _DependencyRecorder:
                     self._record_loaded_module(warm_mod, fl_tuple, eff_cur, _EMPTY_STR_SET)
                     if mod is not warm_mod:
                         self._record_loaded_module(mod, fl_tuple, eff_cur, _EMPTY_STR_SET)
-                    if not suspended and not stack and not self._fixture_stack:
+                    if not suspended and cur is not None and not stack and not self._fixture_stack:
                         self._cur_recorded_imports[key] = warm_mod
                 except Exception:
                     pass
@@ -1814,6 +1915,8 @@ class _DependencyRecorder:
                 )
                 if extra_dirs:
                     frame.import_fill_dirs |= extra_dirs
+                if target_rel is None and fromlist:
+                    self._record_missing_external_fromlist(target, fromlist, eff_cur)
                 new_py_files = self._finalize_import_frame(
                     frame,
                     before_mods,
@@ -1836,19 +1939,21 @@ class _DependencyRecorder:
         @functools.wraps(orig)
         def _tracked_import_module(name: str, package: str | None = None) -> Any:
             cur = self._current_file
-            if self._in_import_hook_flag() or cur is None:
+            stack = self._get_import_stack()
+            cond_stack = self._get_cond_stack()
+            if self._in_import_hook_flag() or (cur is None and not stack and not cond_stack):
                 return orig(name, package=package)
             suspended = self._is_suspended()
-            eff_cur = None if suspended else cur
-            stack = self._get_import_stack()
+            eff_cur = None if (suspended or cur is None) else cur
             if isinstance(name, str) and name and not name.startswith("."):
                 warm_mod = sys.modules.get(name)
                 if warm_mod is not None and type(warm_mod) is types.ModuleType:
-                    if suspended and not stack and not self._get_cond_stack():
+                    if (suspended or cur is None) and not stack and not cond_stack:
                         return orig(name, package=package)
                     key = ("import_module", name)
                     if (
                         not suspended
+                        and cur is not None
                         and not stack
                         and not self._fixture_stack
                         and self._cur_recorded_imports.get(key) is warm_mod
@@ -1864,7 +1969,12 @@ class _DependencyRecorder:
                             _EMPTY_STR_SET,
                             mark_ancestors_when_bare=False,
                         )
-                        if not suspended and not stack and not self._fixture_stack:
+                        if (
+                            not suspended
+                            and cur is not None
+                            and not stack
+                            and not self._fixture_stack
+                        ):
                             self._cur_recorded_imports[key] = mod
                     except Exception:
                         pass
@@ -1934,12 +2044,12 @@ class _DependencyRecorder:
         @functools.wraps(orig)
         def _tracked_find_spec(name: str, package: str | None = None) -> Any:
             cur = self._current_file
-            if self._in_import_hook_flag() or cur is None:
-                return orig(name, package)
-            suspended = self._is_suspended()
             stack = self._get_import_stack()
             cond_stack = self._get_cond_stack()
-            if suspended and not stack and not cond_stack:
+            if self._in_import_hook_flag() or (cur is None and not stack and not cond_stack):
+                return orig(name, package)
+            suspended = self._is_suspended()
+            if (suspended or cur is None) and not stack and not cond_stack:
                 return orig(name, package)
             dots = len(name) - len(name.lstrip(".")) if isinstance(name, str) else 0
             tail = name[dots:] if isinstance(name, str) else name
@@ -2027,12 +2137,47 @@ class _DependencyRecorder:
                                     self._record_dir_dep(eff_cur, drel)
                                 if not has_repo_loc and full:
                                     ext_dists: tuple[str, ...] = ()
+                                    top = full.split(".", 1)[0]
                                     if isinstance(origin, str) and origin not in (
+                                        "",
                                         "built-in",
                                         "frozen",
                                         "namespace",
                                     ):
                                         ext_dists = self._classify_external_file(origin)
+                                        if not ext_dists and not self._is_stdlib_path(origin):
+                                            mapped = self._pkg_to_dists.get(top)
+                                            if mapped:
+                                                ext_dists = tuple(mapped)
+                                            elif (
+                                                top not in _STDLIB_NAMES
+                                                and top not in _BUILTIN_NAMES
+                                                and not self._is_self_or_bootstrap_pkg(top)
+                                            ):
+                                                ext_dists = ("*",)
+                                    if not ext_dists and locs is not None:
+                                        loc_dists: set[str] = set()
+                                        for entry in locs:
+                                            if not isinstance(entry, (str, _ORIG_PATHLIKE)):
+                                                continue
+                                            raw = _ORIG_FSPATH(entry)
+                                            if not isinstance(raw, str) or not raw:
+                                                continue
+                                            if self._is_site_path(raw):
+                                                mapped = self._pkg_to_dists.get(top)
+                                                if mapped:
+                                                    loc_dists.update(mapped)
+                                                elif not self._is_self_or_bootstrap_pkg(top):
+                                                    loc_dists.add("*")
+                                            elif (
+                                                not self._is_stdlib_path(raw)
+                                                and top not in _STDLIB_NAMES
+                                                and top not in _BUILTIN_NAMES
+                                                and not self._is_self_or_bootstrap_pkg(top)
+                                            ):
+                                                loc_dists.add("*")
+                                        if loc_dists:
+                                            ext_dists = tuple(sorted(loc_dists))
                                     if not ext_dists:
                                         ext_dists = self._classify_external_module(full, None)
                                     if ext_dists:
@@ -2078,6 +2223,34 @@ class _DependencyRecorder:
 
         return _tracked_discover
 
+    def _record_dist_path_dep(self, eff_cur: str | None, path: Any) -> None:
+        """Record dependency for direct ``Distribution.at`` / ``PathDistribution`` paths."""
+        try:
+            rel = self.cwd_rel_path(path)
+        except Exception:
+            rel = None
+        if rel is not None:
+            self._record_dir_dep(eff_cur, rel)
+            return
+        raw = _decode_audit_path(path)
+        if raw and self._is_site_path(raw):
+            base = os.path.basename(_ORIG_NORMPATH(raw))
+            for suffix in (".dist-info", ".egg-info"):
+                if base.endswith(suffix):
+                    stem = base[: -len(suffix)]
+                    dist_part = (
+                        stem.rsplit("-", 1)[0] if suffix == ".dist-info" else stem.split("-", 1)[0]
+                    )
+                    norm = _normalize_dist_name(dist_part)
+                    if norm == "local-operator":
+                        self._record_data_dep(eff_cur, "pyproject.toml")
+                        return
+                    if norm and norm in self._dist_versions:
+                        self._record_dist_dep(eff_cur, (norm,))
+                        return
+                    break
+        self._record_dist_dep(eff_cur, ("*",))
+
     def _wrap_dist_at(self, orig_desc: Any) -> Any:
         recorder = self
 
@@ -2090,17 +2263,27 @@ class _DependencyRecorder:
                     or recorder._get_import_stack()
                     or recorder._get_cond_stack()
                 ):
-                    try:
-                        rel = recorder.cwd_rel_path(path)
-                    except Exception:
-                        rel = None
-                    if rel is not None:
-                        recorder._record_dir_dep(eff_cur, rel)
-                    else:
-                        recorder._record_dist_dep(eff_cur, ("*",))
+                    recorder._record_dist_path_dep(eff_cur, path)
             return orig_desc.__get__(None, importlib.metadata.Distribution)(path)
 
         return _tracked_at
+
+    def _wrap_path_dist_init(self, orig_init: Any) -> Any:
+        recorder = self
+
+        @functools.wraps(orig_init)
+        def _tracked_path_dist_init(dist_self: Any, path: Any) -> None:
+            if not recorder._in_import_hook_flag():
+                eff_cur = None if recorder._is_suspended() else recorder._current_file
+                if (
+                    eff_cur is not None
+                    or recorder._get_import_stack()
+                    or recorder._get_cond_stack()
+                ):
+                    recorder._record_dist_path_dep(eff_cur, path)
+            orig_init(dist_self, path)
+
+        return _tracked_path_dist_init
 
     def _wrap_mp_resolve(self, orig: Any) -> Any:
         @functools.wraps(orig)
@@ -2161,7 +2344,40 @@ class _DependencyRecorder:
 
     def on_audit(self, event: str, args: tuple[Any, ...]) -> None:
         cur = self._current_file
-        if cur is None or self._in_audit_flag():
+        if self._in_audit_flag():
+            return
+        if cur is None:
+            stack = self._get_import_stack()
+            if not stack or event not in ("open", *_DIR_AUDIT_EVENTS):
+                return
+            self._tls.in_audit = True
+            try:
+                if event == "open" and len(args) >= 3:
+                    raw_path = _decode_audit_path(args[0])
+                    if raw_path is None or _is_write_open(args[1], args[2]):
+                        return
+                    rel = self.cwd_rel_path(raw_path)
+                    if rel is not None and not rel.endswith(".py"):
+                        self._record_data_dep(None, rel)
+                elif event in _DIR_AUDIT_EVENTS:
+                    raw_arg = args[0] if args else None
+                    if raw_arg is None:
+                        rel = self.cwd_rel_path(_ORIG_GETCWD())
+                        unresolved = False
+                    else:
+                        rel, unresolved = self._resolve_audit_target(raw_arg)
+                    if unresolved or rel is None:
+                        return
+                    if (
+                        event == "os.listdir"
+                        and rel != "."
+                        and _is_importlib_filefinder_fill_cache()
+                    ):
+                        stack[-1].import_fill_dirs.add(rel)
+                        return
+                    self._record_dir_dep(None, rel)
+            finally:
+                self._tls.in_audit = False
             return
         self._tls.in_audit = True
         try:

@@ -475,29 +475,44 @@ def _strip_comments_and_docstrings(text: str) -> str:
     """Blank ONLY Python comments and AST docstring literals in-place.
 
     Preserves exact character coordinates and every executable string/code
-    token; fails closed to raw ``text`` on ``SyntaxError`` or ``TokenError``.
+    token; fails closed to raw ``text`` on ``SyntaxError``, ``TokenError``,
+    bare CR line endings, or UTF-8 offset conversion errors.
     """
+    # Normalize CRLF -> LF and fail closed on bare CR so `ast.parse`,
+    # `io.StringIO.readlines()`, and `tokenize.generate_tokens` agree 1:1 on
+    # line numbers (unlike `str.splitlines()`, which splits on `\x0c`/`\u2028`).
+    norm = text.replace("\r\n", "\n")
+    if "\r" in norm:
+        return text
     try:
-        tree = ast.parse(text)
+        tree = ast.parse(norm)
     except SyntaxError:
         return text
-    doc_spans: set[tuple[int, int]] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                doc_spans.add((node.body[0].lineno, node.body[0].col_offset))
-    lines = text.splitlines(keepends=True)
+    lines = io.StringIO(norm).readlines()
     offsets = [0]
     for ln in lines:
         offsets.append(offsets[-1] + len(ln))
-    chars = list(text)
+    doc_spans: set[tuple[int, int]] = set()
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    stmt = node.body[0]
+                    # AST `col_offset` is a UTF-8 byte offset while `tokenize`
+                    # emits character columns; convert on the exact source line.
+                    line_str = lines[stmt.lineno - 1]
+                    char_col = len(line_str.encode("utf-8")[: stmt.col_offset].decode("utf-8"))
+                    doc_spans.add((stmt.lineno, char_col))
+    except (IndexError, UnicodeDecodeError):
+        return text
+    chars = list(norm)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(norm).readline):
             if tok.type == tokenize.COMMENT or (
                 tok.type == tokenize.STRING and tok.start in doc_spans
             ):
@@ -759,10 +774,10 @@ class _RepoHasher:
                 h.update(f"all_dists={all_dists_hash}\n".encode("ascii"))
             elif tok.startswith("!pkg:"):
                 pkg = tok[5:]
-                state = (
-                    "present" if (pkg_to_dists is not None and pkg in pkg_to_dists) else "absent"
-                )
-                h.update(f"missing_pkg:{pkg}={state}\n".encode("utf-8"))
+                if pkg_to_dists is None:
+                    return None
+                providers = ",".join(sorted(pkg_to_dists.get(pkg, ()))) or "<missing>"
+                h.update(f"pkg:{pkg}={providers}\n".encode("utf-8"))
             else:
                 if dist_versions is None:
                     return None
@@ -1122,19 +1137,44 @@ class _TopLevelImportResolver:
             return frozenset()
         out: set[str] = set()
         self._collect_external_stmts(tree.body, out)
-        # Drop any name that corresponds to a repo top-level dir/file not indexed
-        # under local_operator/scripts/tests.
+        # Drop only genuine Python repo top-level modules/packages (ignoring
+        # non-Python repo directories like `packaging/` that cannot shadow a
+        # Python package unless they contain `__init__.py` or `.py` files).
         filtered: set[str] = set()
         for item in out:
-            if self._hasher is not None:
-                if self._hasher.is_dir(item) or self._hasher.is_file(f"{item}.py"):
-                    continue
-            elif (self.repo / item).is_dir() or (self.repo / f"{item}.py").is_file():
+            if self._is_repo_python_top(item):
                 continue
             filtered.add(item)
         frozen = frozenset(filtered)
         self._ext_imports_cache[rel] = frozen
         return frozen
+
+    def _is_repo_python_top(self, item: str) -> bool:
+        """Return True iff repo root defines a Python module/package named ``item``."""
+        if item in self._mod_to_file:
+            return True
+        if self._hasher is not None:
+            if self._hasher.is_file(f"{item}.py") or self._hasher.is_file(f"{item}/__init__.py"):
+                return True
+            if not self._hasher.is_dir(item):
+                return False
+        else:
+            if (self.repo / f"{item}.py").is_file() or (self.repo / item / "__init__.py").is_file():
+                return True
+            if not (self.repo / item).is_dir():
+                return False
+        # PEP 420 namespace package check: a top-level repo dir only participates
+        # in Python imports if it contains at least one `.py` module or subpackage.
+        top_dir = self.repo / item
+        try:
+            for entry in top_dir.iterdir():
+                if entry.is_file() and entry.name.endswith(".py"):
+                    return True
+                if entry.is_dir() and (entry / "__init__.py").is_file():
+                    return True
+        except OSError:
+            return False
+        return False
 
     def _collect_pep562_targets(self, tree: ast.Module, src_rel: str, out: set[str]) -> None:
         """Resolve lazy re-export targets for PEP 562 ``def __getattr__`` modules."""
@@ -1929,11 +1969,14 @@ def _expand_dist_tokens(
             return ["*"]
         if tok.startswith("!pkg:"):
             pkg = tok[5:]
-            mapped = pkg_to_dists.get(pkg)
-            if mapped:
-                dists.update(mapped)
-            elif pkg:
+            if pkg:
+                # Always keep `!pkg:<pkg>` even when `pkg` already has one or
+                # more providers (e.g. PEP 420 namespace `opentelemetry-api`) so
+                # installing a sibling dist (`opentelemetry-sdk`) invalidates.
                 missing_pkgs.add(tok)
+                mapped = pkg_to_dists.get(pkg)
+                if mapped:
+                    dists.update(mapped)
         elif tok:
             dists.add(tok)
     for pkg in external_pkgs:
@@ -2348,8 +2391,13 @@ def merge_fragments(
             worker_idx = len(worker_dist_meta)
             worker_dist_meta.append(worker_meta)
             raw_sess_dists = frag.get("session_dists")
-            if isinstance(raw_sess_dists, list):
-                worker_session_dists = {x for x in raw_sess_dists if isinstance(x, str) and x}
+            if isinstance(raw_sess_dists, list) and all(
+                isinstance(x, str) and x for x in raw_sess_dists
+            ):
+                worker_session_dists = set(raw_sess_dists)
+            elif raw_sess_dists is not None:
+                # Corrupt session_dists payload: fail closed to all_dists_hash.
+                worker_session_dists = {"*"}
             raw_mod_dists = frag.get("module_import_dists")
             if isinstance(raw_mod_dists, dict):
                 for mrel, mdists in raw_mod_dists.items():
@@ -2460,13 +2508,13 @@ def merge_fragments(
             agg_data.setdefault(rel, set()).update(info.get("data_files") or ())
             agg_dirs.setdefault(rel, set()).update(info.get("dir_deps") or ())
             raw_file_dists = info.get("third_party_dists")
-            if isinstance(raw_file_dists, list):
-                agg_dists.setdefault(rel, set()).update(
-                    x for x in raw_file_dists if isinstance(x, str) and x
-                )
+            if isinstance(raw_file_dists, list) and all(
+                isinstance(x, str) and x for x in raw_file_dists
+            ):
+                agg_dists.setdefault(rel, set()).update(raw_file_dists)
                 agg_dists[rel] |= worker_session_dists
             else:
-                # Legacy/corrupt fragment without per-file dists: fail closed to all_dists_hash.
+                # Legacy/corrupt fragment without valid per-file dists: fail closed.
                 agg_dists.setdefault(rel, set()).add("*")
             agg_tainted[rel] = (
                 agg_tainted.get(rel, False) or bool(info.get("tainted")) or global_taint
@@ -2626,7 +2674,9 @@ def merge_fragments(
                             break
                     elif tok.startswith("!pkg:"):
                         pkg = tok[5:]
-                        if (pkg in other["pkg_to_dists"]) != (pkg in primary_meta["pkg_to_dists"]):
+                        if sorted(other["pkg_to_dists"].get(pkg, ())) != sorted(
+                            primary_meta["pkg_to_dists"].get(pkg, ())
+                        ):
                             consistent = False
                             break
                     else:

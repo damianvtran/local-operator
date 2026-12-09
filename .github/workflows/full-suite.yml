@@ -526,10 +526,12 @@ jobs:
         # Pin PyPI resolution to the workflow run's precondition timestamp so
         # parallel shards resolve bit-identical third-party package versions
         # (preventing mid-run PyPI release skew during multi-shard rebalance
-        # and update-test-cache fragment merging).
+        # and update-test-cache fragment merging). Use a non-UV env var name so
+        # an empty fallback never exports UV_EXCLUDE_NEWER="" (which makes uv
+        # exit 2 when parsing its native env var).
         env:
-          UV_EXCLUDE_NEWER: ${{ needs.precondition.outputs.uv_exclude_newer || '' }}
-        run: uv pip install --system --python "$(command -v python)" ${UV_EXCLUDE_NEWER:+--exclude-newer "$UV_EXCLUDE_NEWER"} -e ".[dev]"
+          PIN_UV_EXCLUDE_NEWER: ${{ needs.precondition.outputs.uv_exclude_newer || '' }}
+        run: uv pip install --system --python "$(command -v python)" ${PIN_UV_EXCLUDE_NEWER:+--exclude-newer "$PIN_UV_EXCLUDE_NEWER"} -e ".[dev]"
 
       - name: Install ripgrep
         timeout-minutes: 3
