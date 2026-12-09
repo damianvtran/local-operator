@@ -1845,7 +1845,7 @@ async def test_unattended_team_restore_inbox(
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     directory, team = await _bound_notice_fork(tmp_path, registries)
-    owner_id = ""
+    peer_stamp: MeshStamp | None = None
     if case == "pre-authority":
         directory = _legacy_session_dir(tmp_path, team=team.name, sid="1234567890ab")
     elif case != "intact":
@@ -1859,10 +1859,10 @@ async def test_unattended_team_restore_inbox(
         }
         origin["started_by"] = "agent" if case == "agent-started-peer" else "operator"
         placement = SessionPlacement(mode="peer", home_device=owner_id)
-        write_stamp(
-            tmp_path,
-            MeshStamp(directory.name, home_device=owner_id, placement=placement, origin=origin),
+        peer_stamp = MeshStamp(
+            directory.name, home_device=owner_id, placement=placement, origin=origin
         )
+        write_stamp(tmp_path, peer_stamp)
     if case == "subagent":
         mark_session_origin(directory, ORIGIN_SUBAGENT, parent="111111111111")
 
@@ -1886,10 +1886,18 @@ async def test_unattended_team_restore_inbox(
             else attachment_keys.team_definition_changed(team=team.name)
         )
         assert render_resolved(message) == (item["body_md"] or item["title"])
-    if owner_id:
-        row = {"session_id": directory.name, "origin": origin, "placement": placement.to_json()}
+    if peer_stamp is not None:
+        row = {
+            "session_id": directory.name,
+            "origin": peer_stamp.origin,
+            "placement": peer_stamp.placement.to_json(),
+        }
         stamp_rows_for_viewer(
-            tmp_path, [row], "d_origin", self_device_id=owner_id, team_restore_viewer=True
+            tmp_path,
+            [row],
+            "d_origin",
+            self_device_id=peer_stamp.home_device,
+            team_restore_viewer=True,
         )
         assert "notices" not in row  # Agent origin or no provable stable ID.
 

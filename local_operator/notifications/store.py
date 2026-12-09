@@ -54,7 +54,10 @@ from typing import Any, Literal, TypeVar
 
 # THE CONTENTION SET IS SHARED, NOT RESTATED: ``session/attention.py`` records
 # the drift two hand-written lists produced (review round 1, MINOR-1 there).
-from local_operator.notification_claims import TEAM_NOT_ATTACHED_KEY_PREFIX
+from local_operator.notification_claims import (
+    TEAM_NOT_ATTACHED_KEY_PREFIX,
+    TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+)
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 logger = logging.getLogger(__name__)
@@ -144,7 +147,7 @@ AGENT_NEW_ITEMS_PER_HOUR = 5
 SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
     "gate:",
     "remote-gate:",
-    "team-bridge-",
+    "team-bridge-",  # Also reserves TEAM_NOT_ATTACHED_STORAGE_PREFIX on older builds.
     "remote-ask:",
     "remote-notice:",
     "remote-done:",
@@ -152,6 +155,9 @@ SYSTEM_KEY_PREFIXES: tuple[str, ...] = (
     TEAM_NOT_ATTACHED_KEY_PREFIX,
 )
 _HOUR_MS = 3600 * 1000
+_TEAM_RESTORE_CREATE = "team-restore-create:"
+_TEAM_RESTORE_REFUSAL = "team-restore-refusal:"
+_TEAM_RESTORE_CURRENT_ITEM = "team-restore-current-item:"
 
 #: Earlier versions kept per item for the "Earlier updates" trail.
 HISTORY_CAP = 20
@@ -702,8 +708,10 @@ class NotificationStore:
                 moved = target
         return moved
 
-    def _connect_once(self) -> sqlite3.Connection:
+    def _connect_once(self, *, busy_timeout_ms: int | None = None) -> sqlite3.Connection:
         """One connection attempt: create, migrate, adopt WAL."""
+        connect_s = _CONNECT_TIMEOUT_S if busy_timeout_ms is None else busy_timeout_ms / 1000
+        busy_ms = _BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
         self.path.parent.mkdir(parents=True, exist_ok=True)
         key, non_empty = _inode_key(self.path)
         if key is None:
@@ -715,10 +723,10 @@ class NotificationStore:
             # In-place truncation (``fh.truncate(0)``) preserves the inode while
             # wiping all pages; drop any stale memo so schema creation runs.
             _memo_discard(key)
-        conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_S)
+        conn = sqlite3.connect(self.path, timeout=connect_s)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={busy_ms}")
             if key is not None and non_empty:
                 cached_version = _memo_get(_VERIFIED_WRITE_INODES, key)
                 if cached_version is not None:
@@ -766,7 +774,7 @@ class NotificationStore:
             # The column LIST is the contract; the version is not.
             self._ensure_columns(conn)
             self._cleanup_remote_backfill(conn)
-            wal_ok = self._adopt_wal(conn)
+            wal_ok = self._adopt_wal(conn, busy_timeout_ms=busy_ms)
             schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             verified_key, verified_non_empty = _inode_key(self.path)
             if verified_key is not None and verified_non_empty and schema_version > 0:
@@ -976,9 +984,9 @@ class NotificationStore:
         return self._write(body, "undo_remote_backfill_cleanup")
 
     @staticmethod
-    def _adopt_wal(conn: sqlite3.Connection) -> bool:
+    def _adopt_wal(conn: sqlite3.Connection, *, busy_timeout_ms: int) -> bool:
         """Best-effort WAL; a store that cannot convert keeps working as is."""
-        conn.execute(f"PRAGMA busy_timeout={_WAL_BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout={min(_WAL_BUSY_TIMEOUT_MS, busy_timeout_ms)}")
         try:
             row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
             return row is not None and str(row[0]).lower() == "wal"
@@ -986,7 +994,7 @@ class NotificationStore:
             logger.debug("notifications: WAL conversion deferred: %s", error)
             return False
         finally:
-            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
     def _connect_read_only(
         self, *, busy_timeout_ms: int | None = None
@@ -1325,6 +1333,28 @@ class NotificationStore:
 
         return self._write(body, "notify_once")
 
+    def record_team_restore_create(self, session_id: str, owner_device: str) -> None:
+        """The origin relay's local receipt for a scoped, fresh operator create ACK."""
+        # Optional evidence must not hold up the create ACK on inbox contention.
+        # Do not retry or repair here; an unavailable store just leaves no proof.
+        # A second owner cannot replace the first binding for this exact ID.
+        with closing(self._connect_once(busy_timeout_ms=0)) as conn, conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
+                (_TEAM_RESTORE_CREATE + session_id, owner_device),
+            )
+
+    def team_restore_create_owner(self, session_id: str) -> str:
+        """Read local evidence only; a catalogue row cannot establish it."""
+
+        def read(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT v FROM meta WHERE k=?", (_TEAM_RESTORE_CREATE + session_id,)
+            ).fetchone()
+            return row[0] if row is not None and isinstance(row[0], str) else ""
+
+        return self._read(read, "", "team_restore_create", busy_timeout_ms=0, retry=False)
+
     def record_team_restore_refusal(
         self,
         session_id: str,
@@ -1343,13 +1373,13 @@ class NotificationStore:
         Only a different observed cause or a successful reattach does. A
         refused write records neither the receipt nor the item.
         """
-        receipt = f"team-restore-refusal:{session_id}"
+        receipt = _TEAM_RESTORE_REFUSAL + session_id
 
         def write(conn: sqlite3.Connection) -> NotifyOutcome | None:
             prior = conn.execute("SELECT v FROM meta WHERE k=?", (receipt,)).fetchone()
             if not after_reattach and prior is not None and prior[0] == cause:
                 return None
-            key = TEAM_NOT_ATTACHED_KEY_PREFIX + new_item_id()
+            key = TEAM_NOT_ATTACHED_STORAGE_PREFIX + new_item_id()
             if conn.execute(
                 "SELECT 1 FROM items WHERE session_id=? AND key=?", (session_id, key)
             ).fetchone():
@@ -1368,19 +1398,27 @@ class NotificationStore:
                     "UPDATE items SET team_restore_code=?, team_restore_team_id=? WHERE id=?",
                     (code, team_id, result.item_id),
                 )
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (receipt, cause))
+            # Link the receipt to the one current item without repurposing the
+            # cause fingerprint (dedup survives read/dismissal or item retention).
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+                ((receipt, cause), (_TEAM_RESTORE_CURRENT_ITEM + session_id, result.item_id)),
+            )
             return result
 
         return self._write(write, "team_restore_refusal")
 
     def clear_team_restore_refusal(self, session_id: str) -> None:
         """Re-arm only after a real attachment; don't create/open a writer for a miss."""
-        receipt = f"team-restore-refusal:{session_id}"
+        receipt = _TEAM_RESTORE_REFUSAL + session_id
         if self._read(
             lambda conn: self._has_once_receipt(conn, receipt), False, "team_restore_refusal"
         ):
             self._write(
-                lambda conn: conn.execute("DELETE FROM meta WHERE k=?", (receipt,)),
+                lambda conn: conn.execute(
+                    "DELETE FROM meta WHERE k IN (?, ?)",
+                    (receipt, _TEAM_RESTORE_CURRENT_ITEM + session_id),
+                ),
                 "team_restore_reattached",
             )
 
@@ -1710,27 +1748,49 @@ class NotificationStore:
     def remote_notice_candidates(
         self, session_id: str, limit: int, *, include_team_restore: bool
     ) -> list[dict[str, Any]]:
-        """One bounded unread scan, without typed rows taking legacy page slots."""
-        condition = "substr(key, 1, ?) != ?"
-        if include_team_restore:
-            condition += " OR (team_restore_code IS NOT NULL AND revision=1)"
+        """The current unread typed episode (if enabled), then the ordinary page."""
 
         def read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            return [
+            rows: list[dict[str, Any]] = []
+            if include_team_restore:
+                # One snapshot of the receipt and item. Even an unread older
+                # episode is history once superseded or cleared by reattachment.
+                current = conn.execute(
+                    "SELECT id, key, revision, priority, updated_at, team_restore_team_id, "
+                    "team_restore_code FROM items WHERE session_id=? AND dismissed_at IS NULL "
+                    "AND read_rev < revision AND revision=1 "
+                    "AND EXISTS (SELECT 1 FROM meta WHERE k=?) "
+                    "AND id=(SELECT v FROM meta WHERE k=?) AND substr(key, 1, ?)=?",
+                    (
+                        session_id,
+                        _TEAM_RESTORE_REFUSAL + session_id,
+                        _TEAM_RESTORE_CURRENT_ITEM + session_id,
+                        len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
+                        TEAM_NOT_ATTACHED_STORAGE_PREFIX,
+                    ),
+                ).fetchone()
+                if current is not None:
+                    rows.append(dict(current))
+            # Local history and a pre-existing ordinary row in the reserved
+            # wire namespace must not take any slots in the ordinary scan.
+            rows.extend(
                 dict(row)
                 for row in conn.execute(
-                    "SELECT id, key, revision, priority, title, updated_at, team_restore_team_id, "
-                    "team_restore_code FROM items WHERE session_id=? AND dismissed_at IS NULL "
-                    f"AND read_rev < revision AND ({condition}) "
+                    "SELECT id, key, revision, priority, title, updated_at FROM items "
+                    "WHERE session_id=? AND dismissed_at IS NULL AND read_rev < revision "
+                    "AND substr(key, 1, ?) != ? AND substr(key, 1, ?) != ? "
                     "ORDER BY updated_at DESC, id DESC LIMIT ?",
                     (
                         session_id,
                         len(TEAM_NOT_ATTACHED_KEY_PREFIX),
                         TEAM_NOT_ATTACHED_KEY_PREFIX,
+                        len(TEAM_NOT_ATTACHED_STORAGE_PREFIX),
+                        TEAM_NOT_ATTACHED_STORAGE_PREFIX,
                         limit,
                     ),
                 )
-            ]
+            )
+            return rows
 
         return self._read(read, [], "remote_notice_candidates")
 

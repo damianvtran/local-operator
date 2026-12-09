@@ -17828,15 +17828,17 @@ class RelayServer:
         report a slow stop, it reports NOTHING — and the guide reads that answer as
         "the stop did not act".
         """
-        link = self._ensure_link(self._resolve_peer(peer))
+        resolved_peer = self._resolve_peer(peer)
+        link = self._ensure_link(resolved_peer)
         if link is None:
             raise _PeerNotAsked(
                 "peer_unreachable",
                 f"{self._peer_label(peer)} cannot be reached from this device right now, "
                 "so it was not asked",
             )
+        request = {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields}
         reply = link.request(
-            {"op": op, "req": self._next_relay_req(), "locality": "remote", **fields},
+            request,
             timeout=(engage_hop_bound_s(self.settings.op_wait_s) if timeout is None else timeout),
         )
         if reply is None:
@@ -17855,7 +17857,68 @@ class RelayServer:
                 str(reply.get("message") or "that device refused"),
             )
         detail = reply.get("detail")
+        if (
+            op == "net_session_create"
+            and request.get("origin") == "user"
+            and request.get(STARTED_BY_FIELD) == OPERATOR_STARTED
+            and reply.get("op") == "ack"
+            and type(reply.get("req")) is int
+            and reply["req"] == request["req"]
+            and isinstance(detail, dict)
+        ):
+            # This is the one place that has both the request and its ACK on
+            # the same authenticated link. Never re-resolve a name afterwards
+            # or give a lookup after a lost reply the same provenance.
+            self._remember_team_restore_create(
+                resolved_peer, link, detail, prompted=bool(request.get("prompt"))
+            )
         return detail if isinstance(detail, dict) else {"value": detail}
+
+    def _remember_team_restore_create(
+        self, peer: str, link: PeerLink, detail: dict[str, Any], *, prompted: bool
+    ) -> None:
+        """Best-effort local receipt; not a condition for returning a create ACK."""
+        try:
+            from local_operator.notifications.remote_attention import (
+                team_restore_origin_matches,
+            )
+            from local_operator.notifications.store import NotificationStore
+            from local_operator.session.placement import SessionPlacement
+
+            session_id, record = detail.get("session_id"), detail.get("record")
+            if (
+                peer != link.device_id
+                or re.fullmatch(r"d_[a-f0-9]{32}", peer) is None
+                or not isinstance(session_id, str)
+                or re.fullmatch(r"[a-f0-9]{12}", session_id) is None
+                or detail.get("replayed", False) is not False
+                or detail.get("create_unconfirmed", False) is not False
+                or detail.get("duplicate") is not False
+                or not isinstance(record, dict)
+                or record.get("session_id") != session_id
+                or not team_restore_origin_matches(
+                    record.get("origin"),
+                    SessionPlacement.from_json(record.get("placement")),
+                    source_device=self.identity.device_id,
+                    owner_device=peer,
+                )
+            ):
+                return
+            if prompted:
+                turn = detail.get("turn")
+                if (
+                    detail.get("admitted") is not True
+                    or not isinstance(turn, dict)
+                    or turn.get("state") not in ("running", "settled")
+                ):
+                    return
+            elif detail.get("admitted") is not False or detail.get("detail") != "":
+                # A promptless create ACKs the durable birth before warming;
+                # no live runtime or admitted turn is required.
+                return
+            NotificationStore(self.root).record_team_restore_create(session_id, peer)
+        except Exception:  # noqa: BLE001 — unavailable evidence must not fail the create
+            logger.debug("peer create: team restore receipt could not be saved", exc_info=True)
 
     def _settle_lost_create(self, peer: str, create_key: str) -> dict[str, Any]:
         """A create's request went out and its reply never came back: find out.
@@ -18583,6 +18646,7 @@ class RelayServer:
         from local_operator.notifications.remote_attention import (
             team_restore_origin_matches,
         )
+        from local_operator.notifications.store import NotificationStore
         from local_operator.session.placement import SessionPlacement
 
         try:
@@ -18600,11 +18664,12 @@ class RelayServer:
         except Exception:  # noqa: BLE001 — unreadable ownership evidence grants nothing
             may_issue = False
             local_ids, tombstones = set(), {}
+        receipts = NotificationStore(self.root) if may_issue else None
         for row, notices in candidates:
             session_id = row.get("session_id")
             try:
                 if (
-                    may_issue
+                    receipts is not None
                     and isinstance(session_id, str)
                     and re.fullmatch(r"[a-f0-9]{12}", session_id) is not None
                     and session_id not in local_ids
@@ -18616,9 +18681,12 @@ class RelayServer:
                         owner_device=link.device_id,
                     )
                     and self.store_view.replica_owner(session_id) in ("", link.device_id)
+                    # The catalogue describes placement but cannot prove this
+                    # device actually asked that owner to create this session.
+                    and receipts.team_restore_create_owner(session_id) == link.device_id
                 ):
                     continue
-            except Exception:  # noqa: BLE001 — an unreadable replica cannot prove ownership
+            except Exception:  # noqa: BLE001 — unreadable local evidence grants nothing
                 pass
             ordinary = [claim for claim in notices if not team_restore(claim)]
             if ordinary:

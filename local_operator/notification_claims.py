@@ -8,6 +8,10 @@ from typing import Literal
 
 TEAM_NOT_ATTACHED_KIND = "team_not_attached"
 TEAM_NOT_ATTACHED_KEY_PREFIX = "team-not-attached:"
+# The v0.118.36 generic exporter already excludes team-bridge- keys. Use a
+# dedicated subnamespace so an older owner cannot export the local prose, without
+# inheriting gate delivery or remote-mirror cleanup semantics.
+TEAM_NOT_ATTACHED_STORAGE_PREFIX = "team-bridge-team-restore:"
 TeamRestoreCode = Literal["changed", "unverified"]
 
 
@@ -32,6 +36,14 @@ def is_team_not_attached_item_key(key: str) -> bool:
     return key.startswith(TEAM_NOT_ATTACHED_KEY_PREFIX) and bool(
         re.fullmatch(r"n_[a-z2-7]{16}", key[len(TEAM_NOT_ATTACHED_KEY_PREFIX) :])
     )
+
+
+def team_not_attached_wire_key(storage_key: str) -> str | None:
+    """Translate the opaque token; the caller must still verify typed metadata."""
+    if not storage_key.startswith(TEAM_NOT_ATTACHED_STORAGE_PREFIX):
+        return None
+    key = TEAM_NOT_ATTACHED_KEY_PREFIX + storage_key[len(TEAM_NOT_ATTACHED_STORAGE_PREFIX) :]
+    return key if is_team_not_attached_item_key(key) else None
 
 
 def team_not_attached(code: object, team_id: object) -> TeamNotAttached | None:
