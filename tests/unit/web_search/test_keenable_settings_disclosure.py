@@ -392,6 +392,12 @@ async def test_patch_asks_for_confirmation_before_saving_and_cancel_changes_noth
         assert detail["code"] == "keenable_activation_requires_confirmation"
         assert detail["text"] == KEENABLE_SELECTION_NOTICE
         assert detail["stale"] is False
+        assert detail["dialog"] == {
+            "title": "Turn on Keenable web search?",
+            "confirm_label": "Turn on Keenable",
+            "cancel_label": "Cancel",
+            "cancelled": "Cancelled. No settings were changed.",
+        }
         token = detail["confirmation"]
         assert token
         # Cancel = the client simply does not retry. Nothing was saved.
