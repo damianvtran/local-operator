@@ -18,15 +18,19 @@ following holds:
    - ``T`` must live under ``tests/unit/`` (never ``tests/e2e/``).
    - ``T`` must not be in ``scripts.affected_tests.GUARD_TESTS`` (tree-wide
      ratchets always run).
-   - ``T`` must not reference subprocess/fork/exec/run_bounded, repo walks
-     (``rglob``, ``os.walk``, ``walk_packages``, ``.github/workflows``,
-     ``Makefile``, ``pyproject.toml``), snapshot/artifact writers
+   - ``T`` must not reference subprocess/fork/exec/run_bounded, package/manifest
+     walks (``walk_packages``, ``.github/workflows``, ``Makefile``,
+     ``pyproject.toml``), snapshot/artifact writers
      (``snap_compare``, ``test-artifacts``), ``@pytest.mark.slow`` /
      ``allow_secret_broker``, or package version metadata (``__version__``,
-     ``importlib.metadata``).
+     ``importlib.metadata``). (``Path.rglob`` / ``os.walk`` iterate via
+     ``os.scandir``, which ``tests/ci_test_cache.py`` tracks in ``dir_deps``
+     with entry kind & symlink targets alongside opened ``py_files``/``data_files``.)
    - At runtime (``tests/ci_test_cache.py``), any file that triggers a
      ``subprocess.Popen`` / ``os.system`` / ``os.posix_spawn`` / ``os.exec`` /
-     ``os.fork`` audit event, writes inside the repo tree, has any deselected
+     ``os.fork`` / ``os.forkpty`` / ``_posixsubprocess.fork_exec`` /
+     ``multiprocessing.forkserver`` spawn,
+     writes inside the repo tree (including via ``dir_fd``), has any deselected
      item (``--deselect``, ``-k``, custom ``-m``), was invoked via ``path::node``,
      or did not execute 100% of its collected items with zero failures is marked
      ``tainted`` and NEVER cached.
@@ -47,8 +51,12 @@ following holds:
      import closure (closing module-constant reads on already-imported modules)
      + ancestor ``conftest.py``/``__init__.py`` files + every non-``.py`` repo
      file opened at runtime (including cold-import reads).
-   - ``dep_dirs``: every repo directory scanned via ``os.scandir``/``os.listdir``
-     (hashing sorted direct entries, invalidating on added/removed/renamed files).
+   - ``dep_dirs``: every repo directory scanned or walked via ``os.scandir`` /
+     ``os.listdir`` / ``os.walk`` / ``pathlib.Path.{glob,rglob,walk}``
+     (hashing sorted direct entries with entry kind, symlink targets, and
+     followed symlink target kinds, plus explicit sentinels for absent or
+     non-directory targets so creating a previously missing directory
+     immediately invalidates the cache).
    - ``pkg_data_trees``: for every ``local_operator/<subpkg>`` subtree touched by
      ``dep_files`` (excluding ``local_operator/mobile/web``), a SHA-256 tree
      digest over all non-``.py`` package data files + paths (closing
@@ -83,6 +91,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -139,9 +148,15 @@ _SPAWN_RE = re.compile(
     r"run_bounded|multiprocessing|pty\.fork"
     r")\b"
 )
-_WALK_RE = re.compile(
-    r"(\.rglob\(|os\.walk\(|walk_packages|\.github/workflows|pyproject\.toml|Makefile)"
-)
+# `Path.rglob(` and `os.walk(` emit `pathlib.Path.{glob,rglob,walk}` / `os.walk`
+# and `os.scandir` audit events, which `ci_test_cache.py` records in `dir_deps`
+# (alongside every opened file in `py_files`/`data_files`). `dir_hash` validates
+# absent/non-dir sentinels plus entry name, kind, symlink target, and followed
+# target kind. Known boundary (matching existing `Path.glob`/`iterdir` caching):
+# a test that inspects only `stat().st_size` / `st_mode` on unopened repo files
+# or scans `_IGNORED_DIR_NAMES` without opening files is not invalidated by
+# content-only edits to those unopened files.
+_WALK_RE = re.compile(r"(walk_packages|\.github/workflows|pyproject\.toml|Makefile)")
 _ARTIFACT_OR_META_RE = re.compile(
     r"(snap_compare|test-artifacts|allow_secret_broker|"
     r"@pytest\.mark\.slow|pytest\.mark\.slow|__version__|importlib\.metadata)"
@@ -667,19 +682,65 @@ class _RepoHasher:
         if rel in self._dir_hashes:
             return self._dir_hashes[rel]
         p = self.repo if rel in ("", ".") else (self.repo / rel)
-        if not p.is_dir():
-            self._dir_hashes[rel] = None
-            return None
         try:
-            entries = sorted(
-                entry.name
-                for entry in os.scandir(p)
-                if entry.name not in _IGNORED_DIR_NAMES and not entry.name.endswith(".pyc")
-            )
+            st = os.stat(p)
+        except FileNotFoundError:
+            try:
+                lst = os.lstat(p)
+            except FileNotFoundError:
+                self._dir_hashes[rel] = "<missing>"
+                return "<missing>"
+            except OSError:
+                self._dir_hashes[rel] = None
+                return None
+            sentinel = "<dangling_symlink>" if stat.S_ISLNK(lst.st_mode) else "<missing>"
+            self._dir_hashes[rel] = sentinel
+            return sentinel
+        except NotADirectoryError:
+            self._dir_hashes[rel] = "<not_dir>"
+            return "<not_dir>"
         except OSError:
             self._dir_hashes[rel] = None
             return None
-        digest = _sha256_bytes("\n".join(entries).encode("utf-8"))
+        if not stat.S_ISDIR(st.st_mode):
+            self._dir_hashes[rel] = "<not_dir>"
+            return "<not_dir>"
+        try:
+            entries: list[str] = []
+            with os.scandir(p) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _IGNORED_DIR_NAMES or name.endswith(".pyc"):
+                        continue
+                    if entry.is_symlink():
+                        # Fail closed (propagate OSError -> return None) if
+                        # `readlink` fails. Also hash the followed target kind
+                        # so flipping a symlink target from file <-> dir <->
+                        # dangling invalidates walkers (`os.walk`/`rglob`).
+                        target = os.readlink(entry.path)
+                        try:
+                            target_st = os.stat(entry.path)
+                        except OSError:
+                            fkind = "x"
+                        else:
+                            if stat.S_ISDIR(target_st.st_mode):
+                                fkind = "d"
+                            elif stat.S_ISREG(target_st.st_mode):
+                                fkind = "f"
+                            else:
+                                fkind = "o"
+                        entries.append(f"l:{fkind}:{len(name)}:{name}->{target}")
+                    elif entry.is_dir(follow_symlinks=False):
+                        entries.append(f"d:{name}")
+                    elif entry.is_file(follow_symlinks=False):
+                        entries.append(f"f:{name}")
+                    else:
+                        entries.append(f"o:{name}")
+            entries.sort()
+        except OSError:
+            self._dir_hashes[rel] = None
+            return None
+        digest = _sha256_bytes("\0".join(entries).encode("utf-8", errors="surrogateescape"))
         self._dir_hashes[rel] = digest
         return digest
 
@@ -2635,7 +2696,16 @@ def merge_fragments(
             for f in (expanded_py | ancestors | file_data)
             if f not in _GLOBAL_CONFTEST_FILES and hasher.is_file(f)
         )
-        dep_dirs = sorted(d for d in file_dirs if hasher.is_dir(d))
+        # Keep absent/non-dir repo-relative paths in `dep_dirs`: `dir_hash()`
+        # binds them to explicit sentinels (`<missing>`, `<not_dir>`,
+        # `<dangling_symlink>`) so creating a previously missing walked
+        # directory invalidates cached tests immediately.
+        dep_dirs = sorted(
+            d
+            for d in file_dirs
+            if d == "."
+            or (isinstance(d, str) and d and not d.startswith("/") and ".." not in d.split("/"))
+        )
         pkg_trees = _touched_pkg_data_trees(
             repo, list(expanded_py), has_data_cache=hasher._pkg_has_data_cache
         )
