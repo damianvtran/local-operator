@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.harness.message_types import TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
 from local_operator.resume import write_session_attachment
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -32,6 +33,7 @@ from local_operator.teams import Team, TeamRegistry
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.transcript import NoticeBlock
 from tests.unit.session.test_session import MODEL, ScriptedStream
+from tests.unit.tui.test_app_pilot import _transcript_text
 
 
 def _role_fields(**overrides: Any) -> AgentEditFields:
@@ -678,3 +680,60 @@ async def test_the_team_listing_footer_advertises_the_detach_verb(tmp_path) -> N
             await pilot.pause()
 
         assert app._team_listing_footer() == "Send: /team <name> <message>" + authoring
+
+
+@pytest.mark.asyncio
+async def test_a_rederived_team_binding_is_announced_once_in_the_transcript(tmp_path) -> None:
+    """A team whose manager prose was rewritten after binding restores by
+    re-deriving its local binding (move_team "Local re-derivation"). The user
+    hears about it ONCE, as a durable transcript notice (so a viewer, the
+    desktop and the phone replay it too, review round 1 R1 on #4983), painted
+    by the owning TUI at ``note`` weight -- news, not a fault."""
+    agents = AgentRegistry(tmp_path)
+    lead = agents.create_agent(_role_fields(name="lead", description="Leads", tags=["role"]))
+    agents.set_agent_system_prompt(lead.id, "Original lead brief.")
+    teams = TeamRegistry(tmp_path)
+    teams.save_team(
+        Team(id="t-drift", name="drift", created_date=datetime.now(timezone.utc), manager="lead")
+    )
+
+    def stored() -> Session:
+        # Only a session stored under ``<config>/sessions/<id>`` is a local
+        # continuation candidate; ``_session``'s ``sess`` dir is not.
+        return Session(
+            model=MODEL,
+            stream_fn=ScriptedStream([[]]),
+            tools=[],
+            transcript=Transcript(tmp_path / "sessions" / "00000000d71f"),
+            system_blocks_provider=lambda: [],
+            agent_registry=agents,
+            team_registry=teams,
+        )
+
+    first = stored()
+    first.attach_team(teams.get_team_by_name("drift"))
+    agents.set_agent_system_prompt(lead.id, "Rewritten lead brief.")
+
+    resumed = stored()
+    assert resumed.active_team_name == "drift" and not resumed.attachment_restore_notice
+
+    async def factory() -> Session:
+        await resumed.async_init()
+        return resumed
+
+    app = OperatorApp(factory)
+    async with app.run_test(size=(160, 30)) as pilot:
+        await _adopted(app, pilot, resumed)
+        shown = " ".join(_transcript_text(app).split())
+    assert shown.count("Team 'drift' now uses its current local definition") == 1, shown
+    await resumed.dispose()
+
+    again = stored()
+    await again.async_init()
+    notices = [
+        m
+        for m in again.history()
+        if getattr(m, "custom_type", None) == TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE
+    ]
+    assert len(notices) == 1  # the matching reopen journals nothing new
+    await again.dispose()

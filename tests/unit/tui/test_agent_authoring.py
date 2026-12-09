@@ -87,6 +87,11 @@ async def test_user_editor_can_only_attest_current_global_prose(tmp_path, monkey
             assert (updated if case == "prose" else original) in stream.requests[
                 0
             ].model_dump_json()
+        elif case == "stale":
+            # The concurrent edit is unreceipted but prose-only: the local
+            # binding re-derives (move_team "Local re-derivation") and says so.
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            assert not resumed.attachment_restore_notice
         else:
             assert not resumed.active_team_name and resumed.attachment_restore_notice
     finally:

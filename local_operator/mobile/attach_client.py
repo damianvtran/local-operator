@@ -1957,6 +1957,8 @@ class AttachClient:
             # field carriage as ``error_model``: the sentence is rebuilt here
             # around the sanitised value.
             filename=reply.get("error_name"),
+            # A refused team's widening reason (``AttachmentUnavailable.detail``).
+            detail=reply.get("error_detail"),
             # The child-op family's token and resumable flag (contract §3.3),
             # rebuilt into ``ChildInputRefused`` from the closed set.
             child_code=reply.get("code"),

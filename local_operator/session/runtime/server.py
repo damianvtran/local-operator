@@ -8681,6 +8681,15 @@ class RuntimeServer:
                     # side sanitises and caps it again and rebuilds the
                     # sentence, so no prose crosses.
                     frame["error_name"] = str(exc.filename)[:200]
+                if isinstance(exc, AttachmentUnavailable) and exc.detail:
+                    # WHY the stored team was refused (a widened definition),
+                    # as its own bounded field like ``error_name``: the far
+                    # side sanitises and caps it again and rebuilds the
+                    # sentence around it. Capped in the MIDDLE so the trailing
+                    # ``/team`` repair always crosses.
+                    from local_operator.session.errors import cap_attachment_detail
+
+                    frame["error_detail"] = cap_attachment_detail(str(exc.detail))
                 if isinstance(exc, OperatorAuthorityRequired) and exc.trigger:
                     # A token from a closed set, never text: the far side picks
                     # the sentence that matches the frame it refused (a refused

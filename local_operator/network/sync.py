@@ -506,6 +506,11 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # device's.
     "mesh.json": "the ownership stamp, rewritten by whoever adopts the copy",
     "local-team-binding.json": "local authority journal, never inherited from a peer",
+    # ``move_team.REDERIVATION_JOURNAL_NAME``: the audit trail of re-derivations
+    # of that local binding. It describes a binding that does not travel, and an
+    # arrival is re-attested strictly (never re-derived), so a copy would audit
+    # nothing the destination holds.
+    "team-rederivations.jsonl": "audit of this device's local team binding re-derivations",
     # Describes a replica, means nothing inside a session.
     REPLICA_CURSOR_NAME: "the replica cursor, which is about this device's copy",
     # The DESKTOP sidebar's destination layout (``server.sidebar_layout``): which

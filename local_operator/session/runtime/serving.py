@@ -1355,6 +1355,19 @@ class ServingSessionHandle(SessionHandle):
     #: digest refs via ``stat`` at admission and hydrate bytes post-admission.
     supports_image_refs: bool = True
 
+    def _unresolved_attachment_error(self) -> ValueError:
+        """The admission refusal for a stored attachment that did not resolve.
+
+        A widened team definition names what widened and its one-step repair
+        (``Session.attachment_refusal_detail``, move_team "Local
+        re-derivation"), so exec, the desktop and an attached viewer can show
+        it; every other miss keeps the bare sentence.
+        """
+        from local_operator.session.errors import AttachmentUnavailable
+
+        detail = getattr(self._session, "attachment_refusal_detail", "")
+        return AttachmentUnavailable(detail=detail if isinstance(detail, str) else "")
+
     def __init__(
         self,
         session: Any,
@@ -4952,10 +4965,7 @@ class ServingSessionHandle(SessionHandle):
         # different: executing a plain assistant under a stored profile label
         # would silently change the task. Check the owner's resolved state, not
         # just HTTP's earlier preflight (the profile can disappear during boot).
-        from local_operator.session.errors import (
-            AttachmentUnavailable,
-            ProfileRegistryUnavailable,
-        )
+        from local_operator.session.errors import ProfileRegistryUnavailable
 
         def check_attachment(*, retry_standalone_agent: bool = False) -> None:
             registry = getattr(self._session, "agent_registry", None)
@@ -4983,7 +4993,7 @@ class ServingSessionHandle(SessionHandle):
                     unresolved = team.manager
             if unresolved:
                 self._command_reservations.reject(command_id)
-                raise AttachmentUnavailable()
+                raise self._unresolved_attachment_error()
 
         # Retain the read-only refusal for anything that could close, hand over
         # or queue instead of starting a turn. Only the idle owner may finish
