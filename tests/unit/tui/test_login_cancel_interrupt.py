@@ -29,6 +29,7 @@ a test of the stub.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 from pathlib import Path
 from typing import Any
@@ -44,11 +45,37 @@ from tests.unit.tui.test_app_pilot import FakeSession, _factory
 pytestmark = pytest.mark.asyncio
 
 
+_ACTIVE_CLEANUP_STACK: contextlib.ExitStack | None = None
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    global _ACTIVE_CLEANUP_STACK
+    with contextlib.ExitStack() as stack:
+        previous = _ACTIVE_CLEANUP_STACK
+        _ACTIVE_CLEANUP_STACK = stack
+        try:
+            yield
+        finally:
+            _ACTIVE_CLEANUP_STACK = previous
+
+
 def _controller(tmp_path: Path) -> Any:
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    return ProviderController(AuthStore(tmp_path / "auth.db"))
+    auth_store = AuthStore(tmp_path / "auth.db")
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(auth_store.close)
+    try:
+        controller = ProviderController(auth_store)
+    except Exception:
+        if _ACTIVE_CLEANUP_STACK is None:
+            auth_store.close()
+        raise
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(controller.close)
+    return controller
 
 
 def _notices(app: OperatorApp) -> list[str]:

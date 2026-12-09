@@ -36,6 +36,7 @@ click site below.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -420,12 +421,38 @@ async def test_focus_is_claimed_covers_every_overlay(
         assert app._focus_is_claimed() is expected, f"{name} answered wrong"
 
 
+_ACTIVE_CLEANUP_STACK: contextlib.ExitStack | None = None
+
+
+@pytest.fixture(autouse=True)
+def _close_open_controllers() -> Any:
+    global _ACTIVE_CLEANUP_STACK
+    with contextlib.ExitStack() as stack:
+        previous = _ACTIVE_CLEANUP_STACK
+        _ACTIVE_CLEANUP_STACK = stack
+        try:
+            yield
+        finally:
+            _ACTIVE_CLEANUP_STACK = previous
+
+
 def _controller(tmp_path: Path) -> Any:
     """The REAL ProviderController over a throwaway store, as the login tests use."""
     from local_operator.providers.auth_store import AuthStore
     from local_operator.providers.controller import ProviderController
 
-    return ProviderController(AuthStore(tmp_path / "auth.db"))
+    auth_store = AuthStore(tmp_path / "auth.db")
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(auth_store.close)
+    try:
+        controller = ProviderController(auth_store)
+    except Exception:
+        if _ACTIVE_CLEANUP_STACK is None:
+            auth_store.close()
+        raise
+    if _ACTIVE_CLEANUP_STACK is not None:
+        _ACTIVE_CLEANUP_STACK.callback(controller.close)
+    return controller
 
 
 def _chart_registry() -> Any:
