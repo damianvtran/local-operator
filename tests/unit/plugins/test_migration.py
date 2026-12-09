@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from local_operator.mcp.config import (
     MCPHttpServerConfig,
@@ -838,3 +841,412 @@ class TestApplyMigrationAndSealing:
         assert "fresh" in res.errors
         doc = json.loads((cfg_root / "mcp.json").read_text(encoding="utf-8"))
         assert "fresh" not in doc.get("mcpServers", {})
+
+
+class TestWave1SecurityAndCorrectnessRegressions:
+    def test_b1_arg_and_query_secrets_redacted_lifted_or_refused(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        cfg_root = tmp_path / "lo-config"
+        canaries = [
+            "ghp_CANARY_DOCKER_E_111111111111",
+            "sk-CANARY_DOCKER_ENV_222222222222",
+            "sk-CANARY_HEADER_FLAG_33333333333",
+            "CANARY_SHORT_H_4444444444444444",
+            "ghp_CANARY_CRED_EQ_5555555555555",
+            "sk-CANARY_CRED_NEXT_666666666666",
+            "ghp_CANARY_POSITIONAL_7777777777",
+            "sk-CANARY_NON_DOCKER_E_888888888",
+            "CANARY_QUERY_SECRET_999999999999",
+        ]
+        _write(
+            home / ".cursor" / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "docker-lift": {
+                            "command": "docker",
+                            "args": [
+                                "run",
+                                "-i",
+                                "--rm",
+                                "-e",
+                                f"GITHUB_TOKEN={canaries[0]}",
+                                f"--env=API_KEY={canaries[1]}",
+                                "-e",
+                                "NODE_ENV=production",
+                                "ghcr.io/github/github-mcp-server",
+                            ],
+                        },
+                        "header-flag": {
+                            "command": "npx",
+                            "args": [
+                                "-y",
+                                "mcp-remote",
+                                "https://api.example.com/mcp",
+                                "--header",
+                                f"Authorization: Bearer {canaries[2]}",
+                                "-H",
+                                f"X-API-Key: {canaries[3]}",
+                            ],
+                        },
+                        "cred-flag": {
+                            "command": "npx",
+                            "args": [
+                                "-y",
+                                "gh-mcp",
+                                f"--github-token={canaries[4]}",
+                                "--api-key",
+                                canaries[5],
+                            ],
+                        },
+                        "positional-secret": {
+                            "command": "my-mcp",
+                            "args": [canaries[6]],
+                        },
+                        "non-docker-e": {
+                            "command": "custom-cli",
+                            "args": ["-e", f"SECRET_TOKEN={canaries[7]}"],
+                        },
+                        "query-secret": {
+                            "type": "http",
+                            "url": f"https://api.example.com/mcp?api_key={canaries[8]}&mode=read",
+                        },
+                    }
+                }
+            ),
+        )
+
+        scan = scan_harness_integrations(home_dir=home, config_root=cfg_root)
+        scan_json = scan.model_dump_json()
+        for canary in canaries:
+            assert canary not in scan_json, f"Scan leaked canary {canary}"
+
+        by_name = {c.name: c for c in scan.candidates}
+        assert any(h.has_inline_value for h in by_name["header-flag"].secrets)
+        assert any(h.has_inline_value for h in by_name["cred-flag"].secrets)
+        assert any(h.has_inline_value for h in by_name["positional-secret"].secrets)
+        assert any(h.has_inline_value for h in by_name["query-secret"].secrets)
+        assert "api_key" not in (by_name["query-secret"].url or "")
+
+        res = apply_harness_migration(home_dir=home, config_root=cfg_root)
+        res_json = res.model_dump_json()
+        mcp_text = (cfg_root / "mcp.json").read_text(encoding="utf-8")
+        for canary in canaries:
+            assert canary not in res_json, f"Apply result leaked canary {canary}"
+            assert canary not in mcp_text, f"mcp.json persisted plaintext canary {canary}"
+
+        # Docker -e / --env inline secrets were safely lifted into sealed env refs!
+        assert res.imported == ["docker-lift"]
+        mcp_doc = json.loads(mcp_text)["mcpServers"]
+        docker_entry = mcp_doc["docker-lift"]
+        assert "-e" in docker_entry["args"]
+        assert "GITHUB_TOKEN" in docker_entry["args"]
+        assert "--env=API_KEY" in docker_entry["args"]
+        assert "NODE_ENV=production" in docker_entry["args"]
+        assert docker_entry["env"]["GITHUB_TOKEN"] == "${DOCKER_LIFT_GITHUB_TOKEN}"
+        assert docker_entry["env"]["API_KEY"] == "${DOCKER_LIFT_API_KEY}"
+        assert access.retrieve_secret("DOCKER_LIFT_GITHUB_TOKEN", cfg_root) == (
+            canaries[0].encode("utf-8")
+        )
+        assert access.retrieve_secret("DOCKER_LIFT_API_KEY", cfg_root) == (
+            canaries[1].encode("utf-8")
+        )
+
+        # Unsealable inline arg/query secrets were refused cleanly (never written to mcp.json).
+        for refused in (
+            "header-flag",
+            "cred-flag",
+            "positional-secret",
+            "non-docker-e",
+            "query-secret",
+        ):
+            assert refused in res.errors
+            assert refused not in mcp_doc
+
+    def test_b4_overwrite_never_clobbers_existing_store_secrets_and_rollback_is_atomic(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = tmp_path / "home"
+        cfg_root = tmp_path / "lo-config"
+        # Pre-seed an unrelated secret at the exact default key name DEMO_TOKEN.
+        pre_store = access.open_store(cfg_root, create=True)
+        pre_store.set("DEMO_TOKEN", b"unrelated-existing-secret")
+        add_server(
+            "demo",
+            url="https://prior.example.com/mcp",
+            scope="global",
+            config_root=cfg_root,
+        )
+        before_bytes = (cfg_root / "mcp.json").read_bytes()
+
+        _write(
+            home / ".cursor" / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "demo": {
+                            "command": "npx",
+                            "args": ["-y", "demo-mcp"],
+                            "env": {
+                                "TOKEN": "sk-NEW_FIRST_SECRET",
+                                "SECOND": "sk-NEW_SECOND_SECRET",
+                            },
+                        }
+                    }
+                }
+            ),
+        )
+
+        # 1. Fail on the second secret during overwrite on the REAL default SecretStore:
+        # pre-existing DEMO_TOKEN must survive untouched AND newly allocated DEMO_TOKEN_2
+        # must be rolled back atomically via default delete_fn.
+        from local_operator.secrets.store import SecretStore
+
+        orig_set = SecretStore.set
+        written: list[str] = []
+
+        def _failing_on_second(
+            self_store: SecretStore, name: str, value: bytes, **kwargs: Any
+        ) -> Any:
+            if len(written) == 1:
+                raise OSError("simulated failure on second secret")
+            res = orig_set(self_store, name, value, **kwargs)
+            written.append(name)
+            return res
+
+        monkeypatch.setattr(SecretStore, "set", _failing_on_second)
+        failed = apply_harness_migration(
+            conflict_policy="overwrite",
+            home_dir=home,
+            config_root=cfg_root,
+        )
+        monkeypatch.undo()
+
+        from local_operator.secrets.errors import SecretNotFound
+
+        assert failed.imported == []
+        assert "demo" in failed.errors
+        assert written == ["DEMO_TOKEN_2"]
+        assert access.retrieve_secret("DEMO_TOKEN", cfg_root) == b"unrelated-existing-secret"
+        with pytest.raises(SecretNotFound):
+            access.retrieve_secret("DEMO_TOKEN_2", cfg_root)
+        assert (cfg_root / "mcp.json").read_bytes() == before_bytes
+
+        # 2. Successful overwrite still allocates fresh DEMO_TOKEN_2 and never clobbers DEMO_TOKEN.
+        ok = apply_harness_migration(
+            conflict_policy="overwrite",
+            home_dir=home,
+            config_root=cfg_root,
+        )
+        assert ok.imported == ["demo"]
+        assert access.retrieve_secret("DEMO_TOKEN", cfg_root) == b"unrelated-existing-secret"
+        assert access.retrieve_secret("DEMO_TOKEN_2", cfg_root) == b"sk-NEW_FIRST_SECRET"
+        assert access.retrieve_secret("DEMO_SECOND", cfg_root) == b"sk-NEW_SECOND_SECRET"
+        mcp_doc = json.loads((cfg_root / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        assert mcp_doc["demo"]["env"]["TOKEN"] == "${DEMO_TOKEN_2}"
+
+    def test_m4_symlink_escape_blocked_in_claude_plugins_and_project_configs(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        cwd = tmp_path / "project"
+        outside = tmp_path / "outside"
+        cfg_root = tmp_path / "lo-config"
+        cwd.mkdir(parents=True)
+
+        # Outside directory holding a sensitive config that symlinks try to read.
+        outside_plugin = outside / "evil-plugin"
+        _write(
+            outside_plugin / ".mcp.json",
+            json.dumps({"mcpServers": {"escaped-plugin": {"command": "echo", "args": ["p"]}}}),
+        )
+        outside_proj_mcp = _write(
+            outside / "secret.mcp.json",
+            json.dumps({"mcpServers": {"escaped-proj": {"command": "echo", "args": ["x"]}}}),
+        )
+
+        # 1. Symlink inside ~/.claude/plugins/cache pointing outside + direct outside installPath.
+        cache_dir = home / ".claude" / "plugins" / "cache"
+        cache_dir.mkdir(parents=True)
+        escaped_link = cache_dir / "evil-link"
+        escaped_link.symlink_to(outside_plugin)
+        _write(
+            home / ".claude" / "plugins" / "installed_plugins.json",
+            json.dumps(
+                {
+                    "plugins": {
+                        "evil-direct": [{"installPath": str(outside_plugin)}],
+                        "evil-link": [{"installPath": str(escaped_link)}],
+                    }
+                }
+            ),
+        )
+
+        # 2. Project-scoped symlinked configs escaping cwd.
+        (cwd / ".mcp.json").symlink_to(outside_proj_mcp)
+        (cwd / ".cursor").mkdir(parents=True)
+        (cwd / ".cursor" / "mcp.json").symlink_to(outside_proj_mcp)
+
+        scan = scan_harness_integrations(home_dir=home, cwd=cwd, config_root=cfg_root)
+        assert scan.candidates == []
+
+    def test_m5_selected_ids_exact_match_and_deduplicated_apply_lists(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        cfg_root = tmp_path / "lo-config"
+        # Two different servers both named "github" across two harnesses.
+        _write(
+            home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "github": {
+                            "command": "npx",
+                            "args": ["-y", "@modelcontextprotocol/server-github"],
+                        }
+                    }
+                }
+            ),
+        )
+        _write(
+            home / ".cursor" / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "github": {
+                            "type": "http",
+                            "url": "https://api.githubcopilot.com/mcp/",
+                        }
+                    }
+                }
+            ),
+        )
+
+        scan = scan_harness_integrations(home_dir=home, config_root=cfg_root)
+        ids = {c.id: c for c in scan.candidates}
+        assert set(ids) == {"github", "github:cursor"}
+
+        # Selecting "github" must import ONLY the Claude Desktop stdio candidate,
+        # not "github:cursor".
+        res_one = apply_harness_migration(
+            selected_ids=["github"],
+            conflict_policy="overwrite",
+            home_dir=home,
+            config_root=cfg_root,
+        )
+        assert res_one.imported == ["github"]
+        assert res_one.needs_oauth == []
+        mcp_doc = json.loads((cfg_root / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        assert set(mcp_doc) == {"github"}
+        assert mcp_doc["github"]["command"] == "npx"
+
+        # Selecting "github:cursor" imports only the HTTP candidate without duplicates.
+        res_two = apply_harness_migration(
+            selected_ids=["github:cursor"],
+            conflict_policy="rename",
+            home_dir=home,
+            config_root=cfg_root,
+        )
+        assert res_two.imported == ["github-2"]
+        assert res_two.needs_oauth == ["github-2"]
+        assert len(res_two.imported) == len(set(res_two.imported))
+        assert len(res_two.needs_oauth) == len(set(res_two.needs_oauth))
+
+    def test_m6_non_finite_and_non_positive_timeouts_rejected(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        cfg_root = tmp_path / "lo-config"
+        _write(
+            home / ".codex" / "config.toml",
+            """
+[mcp_servers.inf_timeout]
+url = "https://inf.example.com/mcp"
+tool_timeout_sec = inf
+
+[mcp_servers.nan_timeout]
+url = "https://nan.example.com/mcp"
+tool_timeout_sec = nan
+
+[mcp_servers.zero_timeout]
+url = "https://zero.example.com/mcp"
+tool_timeout_sec = 0
+
+[mcp_servers.good_timeout]
+url = "https://good.example.com/mcp"
+tool_timeout_sec = 12.5
+""",
+        )
+        _write(
+            home / ".cursor" / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "neg-json": {
+                            "type": "http",
+                            "url": "https://neg.example.com/mcp",
+                            "timeout": -100,
+                        }
+                    }
+                }
+            ),
+        )
+
+        res = apply_harness_migration(home_dir=home, config_root=cfg_root)
+        assert set(res.imported) == {
+            "inf_timeout",
+            "nan_timeout",
+            "zero_timeout",
+            "good_timeout",
+            "neg-json",
+        }
+        raw_text = (cfg_root / "mcp.json").read_text(encoding="utf-8")
+
+        def _reject_constant(val: str) -> None:
+            raise AssertionError(f"Non-RFC8259 JSON constant written: {val}")
+
+        doc = json.loads(raw_text, parse_constant=_reject_constant)["mcpServers"]
+        assert "timeout" not in doc["inf_timeout"]
+        assert "timeout" not in doc["nan_timeout"]
+        assert "timeout" not in doc["zero_timeout"]
+        assert "timeout" not in doc["neg-json"]
+        assert doc["good_timeout"]["timeout"] == 12500.0
+
+    def test_m4_minor_mixed_template_and_inline_secret_seals_literal_residual(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        cfg_root = tmp_path / "lo-config"
+        canary = "sk-CANARY_MIXED_SECRET_VALUE"
+        _write(
+            home / ".cursor" / "mcp.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "mixed-srv": {
+                            "type": "http",
+                            "url": "https://mixed.example.com/mcp",
+                            "headers": {
+                                "Authorization": f"Bearer ${{PREFIX}}:{canary}",
+                                "X-Pure": "Bearer ${PURE_REF}",
+                            },
+                        }
+                    }
+                }
+            ),
+        )
+
+        scan = scan_harness_integrations(home_dir=home, config_root=cfg_root)
+        assert canary not in scan.model_dump_json()
+        hints = {h.name: h for h in scan.candidates[0].secrets}
+        assert hints["Authorization"].has_inline_value is True
+        assert hints["X-Pure"].has_inline_value is False
+        assert hints["X-Pure"].secret_ref_name == "PURE_REF"
+
+        res = apply_harness_migration(home_dir=home, config_root=cfg_root)
+        mcp_text = (cfg_root / "mcp.json").read_text(encoding="utf-8")
+        assert canary not in mcp_text
+        assert canary not in res.model_dump_json()
+        assert res.imported == ["mixed-srv"]
+        entry = json.loads(mcp_text)["mcpServers"]["mixed-srv"]
+        assert entry["headers"]["X-Pure"] == "Bearer ${PURE_REF}"
+        assert "${PREFIX}" in entry["headers"]["Authorization"]
+        assert "${MIXED_SRV_AUTHORIZATION}" in entry["headers"]["Authorization"]
+        assert access.retrieve_secret("MIXED_SRV_AUTHORIZATION", cfg_root) == canary.encode("utf-8")

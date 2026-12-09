@@ -41,13 +41,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -118,11 +119,21 @@ _OPENCODE_ENV_REF_RE = re.compile(r"(?<!\$)\{env:([A-Za-z_][A-Za-z0-9_]{0,127})\
 _VSCODE_INPUT_REF_RE = re.compile(r"\$\{input:([A-Za-z0-9_.:-]+)\}")
 _SAFE_KEY_CHARS_RE = re.compile(r"[^A-Za-z0-9_]+")
 _AUTH_SCHEME_RE = re.compile(r"^(Bearer|Basic|Token|ApiKey)\s+(.+)$", re.IGNORECASE)
+_AUTH_SCHEME_ONLY_RE = re.compile(r"^(?:Bearer|Basic|Token|ApiKey)\s*$", re.IGNORECASE)
 _BENIGN_PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9._:/+-]{1,48}$")
+_HEADER_ARG_FLAG_RE = re.compile(r"^(--header|-H)(?:=(.*))?$")
+_ENV_ARG_FLAG_RE = re.compile(r"^(--env|-e)(?:=(.*))?$")
+_ENV_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _SENSITIVE_ARG_FLAG_RE = re.compile(
-    r"^(--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer|pat))(?:=(.*))?$",
+    r"^(--?[A-Za-z0-9_-]*(?:key|token|secret|pass|passwd|pwd|auth|bearer|pat|cred)[A-Za-z0-9_-]*)"
+    r"(?:=(.*))?$",
     re.IGNORECASE,
 )
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"(?:key|token|secret|pass|passwd|pwd|auth|bearer|pat|cred|sig)",
+    re.IGNORECASE,
+)
+_DOCKER_COMMANDS = frozenset({"docker", "podman"})
 
 # Env vars that hold non-sensitive runtime settings when carrying a short plain value.
 _BENIGN_ENV_KEYS = frozenset(
@@ -509,30 +520,292 @@ def _sanitize_url_for_display(url: str | None) -> str | None:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
-def _sanitize_args_for_display(args: Sequence[str]) -> list[str]:
-    """Mask obvious secret flag values in ``args`` for scan preview output."""
-    redacted: list[str] = []
-    redact_next = False
-    for arg in args:
-        if redact_next:
-            redacted.append("<redacted>")  # i18n: ignore secret placeholder token
-            redact_next = False
+def _has_only_safe_secret_refs(val: str, *, location: Literal["env", "header"]) -> bool:
+    """True when ``val`` contains ``${VAR}`` refs and NO residual inline literal secret."""
+    if not _ENV_VAR_REF_RE.search(val):
+        return False
+    residual = _ENV_VAR_REF_RE.sub("", val).strip()
+    if not residual:
+        return True
+    if location == "header" and _AUTH_SCHEME_ONLY_RE.fullmatch(residual):
+        return True
+    # Pure punctuation separators between refs (e.g. "${USER}:${PASS}") contain no alnum.
+    return not any(ch.isalnum() for ch in residual)
+
+
+def _is_pure_ref_or_input(val: str, *, location: Literal["env", "header"] = "env") -> bool:
+    if _VSCODE_INPUT_REF_RE.search(val):
+        residual = _VSCODE_INPUT_REF_RE.sub("", val).strip()
+        if not residual or (location == "header" and _AUTH_SCHEME_ONLY_RE.fullmatch(residual)):
+            return True
+    return _has_only_safe_secret_refs(val, location=location)
+
+
+def _sanitize_header_arg_value(raw_val: str) -> tuple[str, bool, str]:
+    """Return ``(redacted_text, has_inline_secret, header_name)`` for a ``--header`` value."""
+    if ":" in raw_val:
+        hdr_name, hdr_val = raw_val.split(":", 1)
+        clean_name = hdr_name.strip() or "header"
+        clean_val = hdr_val.strip()
+        if (
+            not clean_val
+            or _is_benign_header_literal(clean_name, clean_val)
+            or _is_pure_ref_or_input(clean_val, location="header")
+        ):
+            return raw_val, False, clean_name
+        return f"{clean_name}: <redacted>", True, clean_name
+    if not raw_val.strip() or _is_pure_ref_or_input(raw_val, location="header"):
+        return raw_val, False, "header"
+    return "<redacted>", True, "header"
+
+
+def _sanitize_env_arg_value(raw_val: str) -> tuple[str, bool, str | None, str | None]:
+    """Return ``(redacted_text, has_inline_secret, key, raw_secret_val)`` for ``-e``/``--env``."""
+    kv = _ENV_KV_RE.fullmatch(raw_val)
+    if not kv:
+        # Bare ``-e KEY`` passes an env var name through with no inline value.
+        return raw_val, False, None, None
+    key, val = kv.group(1), kv.group(2)
+    if (
+        not val.strip()
+        or _is_benign_env_literal(key, val)
+        or _is_pure_ref_or_input(val, location="env")
+    ):
+        return raw_val, False, key, None
+    return f"{key}=<redacted>", True, key, val
+
+
+def _find_sensitive_url_query_params(url: str | None) -> list[str]:
+    """Return names of query parameters in ``url`` that carry inline credentials."""
+    if not url or "?" not in url:
+        return []
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return []
+    if not parsed.query:
+        return []
+    sensitive: list[str] = []
+    for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+        if not v.strip() or _is_pure_ref_or_input(v, location="header"):
             continue
-        match = _SENSITIVE_ARG_FLAG_RE.fullmatch(arg)
-        if match:
-            flag, inline_val = match.group(1), match.group(2)
+        if _SENSITIVE_QUERY_KEY_RE.search(k) or _looks_like_secret_value(v):
+            label = k or "query"
+            if label not in sensitive:
+                sensitive.append(label)
+    return sensitive
+
+
+def _sanitize_args_for_display(args: Sequence[str]) -> list[str]:
+    """Mask secret flag values, headers, env assignments, URLs, and positional tokens."""
+    redacted: list[str] = []
+    pending_mode: Literal["secret", "header", "env"] | None = None
+    for arg in args:
+        if pending_mode == "secret":
+            if _is_pure_ref_or_input(arg, location="env"):
+                redacted.append(arg)
+            else:
+                redacted.append("<redacted>")  # i18n: ignore secret placeholder token
+            pending_mode = None
+            continue
+        if pending_mode == "header":
+            masked, _has_sec, _hdr = _sanitize_header_arg_value(arg)
+            redacted.append(masked)
+            pending_mode = None
+            continue
+        if pending_mode == "env":
+            masked, _has_sec, _k, _v = _sanitize_env_arg_value(arg)
+            redacted.append(masked)
+            pending_mode = None
+            continue
+
+        hdr_match = _HEADER_ARG_FLAG_RE.fullmatch(arg)
+        if hdr_match:
+            flag, inline_val = hdr_match.group(1), hdr_match.group(2)
             if inline_val is not None:
-                redacted.append(f"{flag}=<redacted>")  # i18n: ignore secret placeholder token
+                masked, _has_sec, _hdr = _sanitize_header_arg_value(inline_val)
+                redacted.append(f"{flag}={masked}")
             else:
                 redacted.append(flag)
-                redact_next = True
+                pending_mode = "header"
             continue
+
+        env_match = _ENV_ARG_FLAG_RE.fullmatch(arg)
+        if env_match:
+            flag, inline_val = env_match.group(1), env_match.group(2)
+            if inline_val is not None:
+                masked, _has_sec, _k, _v = _sanitize_env_arg_value(inline_val)
+                redacted.append(f"{flag}={masked}")
+            else:
+                redacted.append(flag)
+                pending_mode = "env"
+            continue
+
+        sens_match = _SENSITIVE_ARG_FLAG_RE.fullmatch(arg)
+        if sens_match:
+            flag, inline_val = sens_match.group(1), sens_match.group(2)
+            if inline_val is not None:
+                if _is_pure_ref_or_input(inline_val, location="env"):
+                    redacted.append(arg)
+                else:
+                    redacted.append(f"{flag}=<redacted>")  # i18n: ignore secret placeholder token
+            else:
+                redacted.append(flag)
+                pending_mode = "secret"
+            continue
+
         if "://" in arg and ("@" in arg or "?" in arg):
             cleaned_url = _sanitize_url_for_display(arg)
             redacted.append(cleaned_url or "<redacted-url>")
             continue
+
+        # Positional KEY=secret or bare secret token (e.g. sk-..., ghp_..., Bearer ...).
+        kv_pos = _ENV_KV_RE.fullmatch(arg)
+        if kv_pos and not _is_benign_env_literal(kv_pos.group(1), kv_pos.group(2)):
+            if _looks_like_secret_value(kv_pos.group(2)) or _SENSITIVE_QUERY_KEY_RE.search(
+                kv_pos.group(1)
+            ):
+                redacted.append(f"{kv_pos.group(1)}=<redacted>")  # i18n: ignore secret placeholder
+                continue
+        if _looks_like_secret_value(arg):
+            redacted.append("<redacted>")  # i18n: ignore secret placeholder token
+            continue
+
         redacted.append(arg)
     return redacted
+
+
+def _inspect_and_lift_args(
+    command: str | None,
+    args: Sequence[str],
+    existing_env: Mapping[str, str],
+) -> tuple[list[str], dict[str, str], list[str]]:
+    """Lift unambiguous Docker/Podman ``-e KEY=VAL`` secrets into ``env`` and flag unsealable args.
+
+    Returns ``(rewritten_args, lifted_env, unsealable_labels)``. ``mcp/secret_refs.py``
+    deliberately never substitutes ``${VAR}`` inside ``args`` (argv is visible via
+    ``ps``), so any unsealable inline secret remaining in ``args`` must be refused
+    rather than written in plaintext to ``mcp.json``.
+    """
+    cmd_base = Path(command).name.lower() if command else ""
+    can_lift_docker_env = cmd_base in _DOCKER_COMMANDS
+
+    rewritten: list[str] = []
+    lifted_env: dict[str, str] = {}
+    unsealable: list[str] = []
+
+    def _flag(label: str) -> None:
+        if label not in unsealable:
+            unsealable.append(label)
+
+    pending_mode: Literal["secret", "header", "env"] | None = None
+    pending_flag = ""
+    for arg in args:
+        if pending_mode == "secret":
+            if arg.strip() and not _is_pure_ref_or_input(arg, location="env"):
+                _flag(pending_flag)
+            rewritten.append(arg)
+            pending_mode = None
+            continue
+        if pending_mode == "header":
+            _masked, has_sec, _hdr = _sanitize_header_arg_value(arg)
+            if has_sec:
+                _flag(pending_flag)
+            rewritten.append(arg)
+            pending_mode = None
+            continue
+        if pending_mode == "env":
+            _masked, has_sec, key, raw_val = _sanitize_env_arg_value(arg)
+            if has_sec and key is not None and raw_val is not None:
+                if can_lift_docker_env and key not in existing_env and key not in lifted_env:
+                    lifted_env[key] = raw_val
+                    rewritten.append(key)
+                else:
+                    _flag(f"{pending_flag} {key}")
+                    rewritten.append(arg)
+            else:
+                rewritten.append(arg)
+            pending_mode = None
+            continue
+
+        hdr_match = _HEADER_ARG_FLAG_RE.fullmatch(arg)
+        if hdr_match:
+            flag, inline_val = hdr_match.group(1), hdr_match.group(2)
+            if inline_val is not None:
+                _masked, has_sec, _hdr = _sanitize_header_arg_value(inline_val)
+                if has_sec:
+                    _flag(flag)
+                rewritten.append(arg)
+            else:
+                rewritten.append(arg)
+                pending_mode = "header"
+                pending_flag = flag
+            continue
+
+        env_match = _ENV_ARG_FLAG_RE.fullmatch(arg)
+        if env_match:
+            flag, inline_val = env_match.group(1), env_match.group(2)
+            if inline_val is not None:
+                _masked, has_sec, key, raw_val = _sanitize_env_arg_value(inline_val)
+                if has_sec and key is not None and raw_val is not None:
+                    if can_lift_docker_env and key not in existing_env and key not in lifted_env:
+                        lifted_env[key] = raw_val
+                        rewritten.append(f"{flag}={key}")
+                    else:
+                        _flag(f"{flag}={key}")
+                        rewritten.append(arg)
+                else:
+                    rewritten.append(arg)
+            else:
+                rewritten.append(arg)
+                pending_mode = "env"
+                pending_flag = flag
+            continue
+
+        sens_match = _SENSITIVE_ARG_FLAG_RE.fullmatch(arg)
+        if sens_match:
+            flag, inline_val = sens_match.group(1), sens_match.group(2)
+            if inline_val is not None:
+                if inline_val.strip() and not _is_pure_ref_or_input(inline_val, location="env"):
+                    _flag(flag)
+                rewritten.append(arg)
+            else:
+                rewritten.append(arg)
+                pending_mode = "secret"
+                pending_flag = flag
+            continue
+
+        if "://" in arg:
+            try:
+                parsed = urlsplit(arg)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if (
+                    parsed.username is not None
+                    or parsed.password is not None
+                    or "@" in parsed.netloc
+                ):
+                    _flag("url-credentials")
+                for qkey in _find_sensitive_url_query_params(arg):
+                    _flag(f"url-query:{qkey}")
+            rewritten.append(arg)
+            continue
+
+        kv_pos = _ENV_KV_RE.fullmatch(arg)
+        if kv_pos and not _is_benign_env_literal(kv_pos.group(1), kv_pos.group(2)):
+            if _looks_like_secret_value(kv_pos.group(2)) or _SENSITIVE_QUERY_KEY_RE.search(
+                kv_pos.group(1)
+            ):
+                _flag(f"arg:{kv_pos.group(1)}")
+                rewritten.append(arg)
+                continue
+        if _looks_like_secret_value(arg):
+            _flag("positional-token")
+
+        rewritten.append(arg)
+
+    return rewritten, lifted_env, unsealable
 
 
 def _make_secret_key_base(server_name: str, field_key: str) -> str:
@@ -607,6 +880,10 @@ def _extract_secret_hints(
     server_name: str,
     env: Mapping[str, str],
     headers: Mapping[str, str],
+    *,
+    command: str | None = None,
+    args: Sequence[str] = (),
+    url: str | None = None,
 ) -> list[MigrationSecretHint]:
     """Compute zero-value :class:`MigrationSecretHint` metadata for a server."""
     hints: list[MigrationSecretHint] = []
@@ -645,6 +922,18 @@ def _extract_secret_hints(
                             secret_ref_name=ref,
                         )
                     )
+                if _has_only_safe_secret_refs(val, location=location):
+                    continue
+                # Mixed ${VAR} + inline literal secret (m4): also emit inline hint.
+                suggested = _allocate_secret_key(server_name, key, used_keys)
+                hints.append(
+                    MigrationSecretHint(
+                        name=key,
+                        location=location,
+                        has_inline_value=True,
+                        secret_ref_name=suggested,
+                    )
+                )
                 continue
 
             if not val.strip():
@@ -664,6 +953,38 @@ def _extract_secret_hints(
                     secret_ref_name=suggested,
                 )
             )
+
+    # Surface inline credentials detected in CLI args or URL query parameters (B1).
+    _rewritten, lifted_env, unsealable_args = _inspect_and_lift_args(command, args, env)
+    for key in lifted_env:
+        suggested = _allocate_secret_key(server_name, key, used_keys)
+        hints.append(
+            MigrationSecretHint(
+                name=key,
+                location="env",
+                has_inline_value=True,
+                secret_ref_name=suggested,
+            )
+        )
+    for label in unsealable_args:
+        loc: Literal["env", "header"] = "header" if label in ("--header", "-H") else "env"
+        hints.append(
+            MigrationSecretHint(
+                name=label,
+                location=loc,
+                has_inline_value=True,
+                secret_ref_name=None,
+            )
+        )
+    for qkey in _find_sensitive_url_query_params(url):
+        hints.append(
+            MigrationSecretHint(
+                name=f"query:{qkey}",
+                location="header",
+                has_inline_value=True,
+                secret_ref_name=None,
+            )
+        )
 
     return hints
 
@@ -798,18 +1119,28 @@ def _normalize_server_entry(
                 headers["Authorization"] = f"Bearer ${{{var_name}}}"
 
     # Timeout (Codex ``tool_timeout_sec`` in seconds -> LO ``timeout`` in ms).
+    # Reject non-finite (inf/nan) and non-positive (<= 0) foreign timeouts so
+    # foreign configs can neither emit non-JSON Infinity nor disable timeouts.
     timeout_ms: float | None = None
     raw_timeout = raw.get("timeout")
     if (
         isinstance(raw_timeout, (int, float))
         and not isinstance(raw_timeout, bool)
-        and raw_timeout >= 0
+        and math.isfinite(raw_timeout)
+        and raw_timeout > 0
     ):
         timeout_ms = float(raw_timeout)
     else:
         raw_sec = raw.get("tool_timeout_sec")
-        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and raw_sec > 0:
-            timeout_ms = float(raw_sec) * 1000.0
+        if (
+            isinstance(raw_sec, (int, float))
+            and not isinstance(raw_sec, bool)
+            and math.isfinite(raw_sec)
+            and raw_sec > 0
+        ):
+            converted = float(raw_sec) * 1000.0
+            if math.isfinite(converted):
+                timeout_ms = converted
 
     # Explicit OAuth markers.
     oauth = False
@@ -892,7 +1223,8 @@ def _is_contained_path(path: Path, root: Path) -> bool:
 
 
 def _iter_claude_installed_plugin_dirs(installed_path: Path) -> list[Path]:
-    """Extract installed plugin root directories from Claude Code's registry JSON."""
+    """Extract symlink-contained plugin root directories from Claude Code's registry JSON."""
+    plugins_root = installed_path.parent
     doc = _read_json_or_jsonc(installed_path)
     if doc is None:
         return []
@@ -923,6 +1255,10 @@ def _iter_claude_installed_plugin_dirs(installed_path: Path) -> list[Path]:
     seen: set[Path] = set()
     for raw in raw_paths:
         p = Path(raw).expanduser()
+        # Enforce strict containment inside ~/.claude/plugins so symlinks
+        # escaping the plugins directory cannot smuggle arbitrary filesystem paths.
+        if not _is_contained_path(p, plugins_root):
+            continue
         try:
             resolved = p.resolve()
         except OSError:
@@ -1000,6 +1336,8 @@ def _scan_single_harness(
 
         if cwd is not None:
             for proj_file in (cwd / ".mcp.json", cwd / ".claude" / ".mcp.json"):
+                if not _is_contained_path(proj_file, cwd):
+                    continue
                 pdoc = _read_json_or_jsonc(proj_file)
                 if pdoc is not None:
                     _record_path(proj_file)
@@ -1013,7 +1351,7 @@ def _scan_single_harness(
                     )
 
         installed_plugins = home / ".claude" / "plugins" / "installed_plugins.json"
-        if installed_plugins.is_file():
+        if _is_contained_path(installed_plugins, home) and installed_plugins.is_file():
             _record_path(installed_plugins)
             for plugin_dir in _iter_claude_installed_plugin_dirs(installed_plugins):
                 plugin_root_str = str(plugin_dir)
@@ -1048,7 +1386,7 @@ def _scan_single_harness(
 
     elif harness == "cursor":
         candidates = [home / ".cursor" / "mcp.json"]
-        if cwd is not None:
+        if cwd is not None and _is_contained_path(cwd / ".cursor" / "mcp.json", cwd):
             candidates.append(cwd / ".cursor" / "mcp.json")
         for path in candidates:
             doc = _read_json_or_jsonc(path, allow_jsonc=True)
@@ -1069,7 +1407,7 @@ def _scan_single_harness(
             (user_code / "mcp.json", (("servers",), ("mcp", "servers"), ("mcpServers",))),
             (user_code / "settings.json", (("mcp", "servers"),)),
         ]
-        if cwd is not None:
+        if cwd is not None and _is_contained_path(cwd / ".vscode" / "mcp.json", cwd):
             vscode_targets.append(
                 (cwd / ".vscode" / "mcp.json", (("servers",), ("mcp", "servers"), ("mcpServers",)))
             )
@@ -1117,7 +1455,7 @@ def _scan_single_harness(
 
     elif harness == "codex":
         codex_paths = [home / ".codex" / "config.toml"]
-        if cwd is not None:
+        if cwd is not None and _is_contained_path(cwd / ".codex" / "config.toml", cwd):
             codex_paths.append(cwd / ".codex" / "config.toml")
         for path in codex_paths:
             doc = _read_toml_file(path)
@@ -1127,7 +1465,7 @@ def _scan_single_harness(
 
     elif harness == "gemini-cli":
         gemini_paths = [home / ".gemini" / "settings.json"]
-        if cwd is not None:
+        if cwd is not None and _is_contained_path(cwd / ".gemini" / "settings.json", cwd):
             gemini_paths.append(cwd / ".gemini" / "settings.json")
         for path in gemini_paths:
             doc = _read_json_or_jsonc(path, allow_jsonc=True)
@@ -1143,7 +1481,9 @@ def _scan_single_harness(
             home / ".config" / "opencode" / "opencode.jsonc",
         ]
         if cwd is not None:
-            opencode_paths.extend([cwd / "opencode.json", cwd / "opencode.jsonc"])
+            for candidate in (cwd / "opencode.json", cwd / "opencode.jsonc"):
+                if _is_contained_path(candidate, cwd):
+                    opencode_paths.append(candidate)
         for path in opencode_paths:
             doc = _read_json_or_jsonc(path, allow_jsonc=True)
             if doc is not None:
@@ -1183,7 +1523,7 @@ def _scan_single_harness(
             / "settings"
             / "mcp_settings.json",
         ]
-        if cwd is not None:
+        if cwd is not None and _is_contained_path(cwd / ".roo" / "mcp.json", cwd):
             roo_paths.append(cwd / ".roo" / "mcp.json")
         for path in roo_paths:
             doc = _read_json_or_jsonc(path, allow_jsonc=True)
@@ -1345,7 +1685,14 @@ def _collect_grouped_candidates(
             args=primary.args,
         )
         catalog_id = catalog_match.id if catalog_match is not None else None
-        secret_hints = _extract_secret_hints(primary.name, primary.env, primary.headers)
+        secret_hints = _extract_secret_hints(
+            primary.name,
+            primary.env,
+            primary.headers,
+            command=primary.command,
+            args=primary.args,
+            url=primary.url,
+        )
         already_owned = primary.name in owned
         conflict = already_owned and not _owned_entry_matches(owned[primary.name], primary)
         needs_oauth = _server_needs_oauth(
@@ -1440,24 +1787,17 @@ def _build_default_secrets_writer(
 
     def _write(key: str, value: str) -> None:
         from local_operator.secrets import access
-        from local_operator.secrets.errors import SecretExists
 
         store = access.open_store(base, create=True)
         store.initialize()
-        try:
-            store.set(
-                key,
-                value.encode("utf-8"),
-                description="Sealed during MCP harness migration",
-                session_id=MIGRATION_AUDIT_SESSION_ID,
-            )
-        except SecretExists:
-            store.update(
-                key,
-                value.encode("utf-8"),
-                description="Sealed during MCP harness migration",
-                session_id=MIGRATION_AUDIT_SESSION_ID,
-            )
+        # Use set() only (never update()) so migration can never clobber a
+        # pre-existing secret even under a concurrent write race (B4).
+        store.set(
+            key,
+            value.encode("utf-8"),
+            description="Sealed during MCP harness migration",
+            session_id=MIGRATION_AUDIT_SESSION_ID,
+        )
 
     def _delete(key: str) -> None:
         from local_operator.secrets import access
@@ -1485,10 +1825,13 @@ def _prepare_sanitized_fields(
     sanitized_headers: dict[str, str] = {}
     pending_secrets: list[tuple[str, str]] = []
 
-    for location, source_map, target_map in (
+    location_pairs: tuple[
+        tuple[Literal["env", "header"], Mapping[str, str], dict[str, str]], ...
+    ] = (
         ("env", raw_env, sanitized_env),
         ("header", raw_headers, sanitized_headers),
-    ):
+    )
+    for location, source_map, target_map in location_pairs:
         for raw_key, raw_val in source_map.items():
             key = str(raw_key)
             val = str(raw_val)
@@ -1506,9 +1849,55 @@ def _prepare_sanitized_fields(
                 target_map[key] = _VSCODE_INPUT_REF_RE.sub(_replace_input, val)
                 continue
 
-            # 2. Existing ${VAR} references -> preserve verbatim (never seal).
+            # 2. Existing ${VAR} references: preserve pure refs verbatim; seal
+            # any inline literal secret residual in mixed values like
+            # "Bearer ${PREFIX}:sk-secret" (m4).
             if _ENV_VAR_REF_RE.search(val):
-                target_map[key] = val
+                if _has_only_safe_secret_refs(val, location=location):
+                    target_map[key] = val
+                    continue
+                pieces: list[str] = []
+                cursor = 0
+                for match in _ENV_VAR_REF_RE.finditer(val):
+                    seg = val[cursor : match.start()]
+                    if seg:
+                        if (
+                            location == "header"
+                            and cursor == 0
+                            and _AUTH_SCHEME_ONLY_RE.fullmatch(seg.strip())
+                        ) or not any(ch.isalnum() for ch in seg):
+                            pieces.append(seg)
+                        else:
+                            lead_punct_len = 0
+                            while lead_punct_len < len(seg) and not seg[lead_punct_len].isalnum():
+                                lead_punct_len += 1
+                            prefix_punct = seg[:lead_punct_len]
+                            literal_secret = seg[lead_punct_len:]
+                            ref_key = _allocate_secret_key(
+                                server_name, key, used_keys, existing_store_keys
+                            )
+                            if seal_secrets:
+                                pending_secrets.append((ref_key, literal_secret))
+                            pieces.append(f"{prefix_punct}${{{ref_key}}}")
+                    pieces.append(match.group(0))
+                    cursor = match.end()
+                tail = val[cursor:]
+                if tail:
+                    if not any(ch.isalnum() for ch in tail):
+                        pieces.append(tail)
+                    else:
+                        lead_punct_len = 0
+                        while lead_punct_len < len(tail) and not tail[lead_punct_len].isalnum():
+                            lead_punct_len += 1
+                        prefix_punct = tail[:lead_punct_len]
+                        literal_secret = tail[lead_punct_len:]
+                        ref_key = _allocate_secret_key(
+                            server_name, key, used_keys, existing_store_keys
+                        )
+                        if seal_secrets:
+                            pending_secrets.append((ref_key, literal_secret))
+                        pieces.append(f"{prefix_punct}${{{ref_key}}}")
+                target_map[key] = "".join(pieces)
                 continue
 
             # 3. Empty or clearly benign non-secret literals -> keep verbatim.
@@ -1567,6 +1956,13 @@ def _validate_remote_url_for_write(url: str) -> str | None:
         return "remote URL must use http:// or https://"
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return "remote URL must not embed credentials"
+    sensitive_query = _find_sensitive_url_query_params(cleaned)
+    if sensitive_query:
+        keys_str = ", ".join(sensitive_query[:4])
+        return (
+            f"refused: unsealable inline secret in URL query parameter ({keys_str}); "
+            "move credentials to headers before migrating"
+        )
     return None
 
 
@@ -1602,21 +1998,36 @@ def apply_harness_migration(
     )
 
     if selected_ids is not None:
-        selected_set = {s.strip() for s in selected_ids if isinstance(s, str) and s.strip()}
-        chosen = [
-            g for g in grouped if g.candidate_id in selected_set or g.primary.name in selected_set
-        ]
+        by_id = {g.candidate_id: g for g in grouped}
+        by_name: dict[str, list[_GroupedCandidate]] = {}
+        for g in grouped:
+            by_name.setdefault(g.primary.name, []).append(g)
+        chosen: list[_GroupedCandidate] = []
+        seen_cids: set[str] = set()
+        for raw_sel in selected_ids:
+            if not isinstance(raw_sel, str):
+                continue
+            sel = raw_sel.strip()
+            if not sel:
+                continue
+            picked: _GroupedCandidate | None = None
+            if sel in by_id:
+                picked = by_id[sel]
+            elif sel in by_name and len(by_name[sel]) == 1:
+                picked = by_name[sel][0]
+            if picked is not None and picked.candidate_id not in seen_cids:
+                seen_cids.add(picked.candidate_id)
+                chosen.append(picked)
     else:
         chosen = list(grouped)
 
-    use_default_store = secrets_writer is None
     if secrets_writer is None:
         writer_fn, delete_fn = _build_default_secrets_writer(config_root)
     else:
         writer_fn = secrets_writer
         delete_fn = None
 
-    existing_store_keys = _list_existing_secret_keys(config_root) if use_default_store else set()
+    existing_store_keys = _list_existing_secret_keys(config_root)
     used_secret_keys: set[str] = set()
 
     result = MigrationApplyResult(scope=scope, config_path=str(target_path))
@@ -1639,6 +2050,23 @@ def apply_harness_migration(
                 result.errors[group.candidate_id] = url_err
                 continue
 
+        effective_args = list(srv.args)
+        effective_env = dict(srv.env)
+        if srv.transport == "stdio" and srv.args:
+            rewritten_args, lifted_env, unsealable_args = _inspect_and_lift_args(
+                srv.command, srv.args, effective_env
+            )
+            if unsealable_args:
+                flags_str = ", ".join(unsealable_args[:4])
+                result.errors[group.candidate_id] = (
+                    f"refused: unsealable inline secret in CLI args ({flags_str}); "
+                    "move credentials into env/headers before migrating"
+                )
+                continue
+            effective_args = rewritten_args
+            if lifted_env:
+                effective_env.update(lifted_env)
+
         # Read target scope file fresh to decide conflict policy accurately.
         existed_before = target_path.is_file()
         before_bytes = target_path.read_bytes() if existed_before else None
@@ -1659,13 +2087,14 @@ def apply_harness_migration(
             elif conflict_policy == "overwrite":
                 replacing_existing = True
 
-        # Avoid colliding with unrelated secrets already in store.db unless
-        # overwriting the exact same server name.
-        store_keys_for_alloc = set() if replacing_existing else existing_store_keys
+        # ALWAYS avoid colliding with pre-existing keys in store.db — even under
+        # conflict_policy="overwrite" — so migration never clobbers unrelated
+        # secrets and rollback by deleting newly created keys remains 100% atomic (B4).
+        store_keys_for_alloc = set(existing_store_keys)
         server_used_keys = set(used_secret_keys)
         sanitized_env, sanitized_headers, pending_secrets = _prepare_sanitized_fields(
             target_name,
-            srv.env,
+            effective_env,
             srv.headers,
             used_keys=server_used_keys,
             existing_store_keys=store_keys_for_alloc,
@@ -1717,7 +2146,7 @@ def apply_harness_migration(
                 add_server(
                     target_name,
                     command=srv.command,
-                    args=srv.args or None,
+                    args=effective_args or None,
                     env=sanitized_env or None,
                     scope=scope,
                     cwd=resolved_cwd,
@@ -1804,22 +2233,26 @@ def apply_harness_migration(
             except Exception:  # noqa: BLE001 — provenance is advisory after durable mcp.json write
                 logger.debug("Failed recording migration provenance for %s", target_name)
 
-        result.imported.append(target_name)
+        if target_name not in result.imported:
+            result.imported.append(target_name)
         if target_name != srv.name:
             result.renamed[srv.name] = target_name
         result.secrets_sealed_keys.extend(sealed_this_server)
 
         if pub.needs_oauth and srv.transport in ("http", "sse") and srv.url:
-            result.needs_oauth.append(target_name)
-            result.oauth_checklist.append(
-                MigrationOAuthItem(
-                    server_name=target_name,
-                    transport=srv.transport,
-                    url=_sanitize_url_for_display(srv.url) or srv.url,
-                    catalog_id=pub.catalog_id,
-                    catalog_name=pub.catalog_name,
-                )
+            if target_name not in result.needs_oauth:
+                result.needs_oauth.append(target_name)
+            oauth_item = MigrationOAuthItem(
+                server_name=target_name,
+                transport=srv.transport,
+                url=_sanitize_url_for_display(srv.url) or srv.url,
+                catalog_id=pub.catalog_id,
+                catalog_name=pub.catalog_name,
             )
+            result.oauth_checklist = [
+                item for item in result.oauth_checklist if item.server_name != target_name
+            ]
+            result.oauth_checklist.append(oauth_item)
 
     result.secrets_sealed_keys = sorted(set(result.secrets_sealed_keys))
     return result

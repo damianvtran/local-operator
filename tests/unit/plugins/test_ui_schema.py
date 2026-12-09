@@ -24,6 +24,7 @@ from local_operator.plugins.ui_schema import (
     render_plugin_ui_markdown,
     sanitize_evidence_url,
     validate_expr,
+    validate_ui_resource_uri,
 )
 
 
@@ -650,3 +651,250 @@ class TestManifestUiViewsPreservationAcrossAll4Loaders:
         assert codex_manifest.source_format == "openai"
         assert len(codex_manifest.ui_views) == 1
         assert codex_manifest.ui_views[0].id == "demo-card"
+
+
+class TestWave1SecurityAndCorrectnessRegressions:
+    def test_b2_fmt_exponential_amplification_blocked_by_budget(self) -> None:
+        # Depth-3 nested $fmt amplifying a 100-char seed by 40^3 = 6.4M chars.
+        lvl0: dict[str, Any] = {"$path": "$.seed"}
+        lvl1 = {"$fmt": "{x}" * 40, "args": {"x": lvl0}}
+        lvl2 = {"$fmt": "{x}" * 40, "args": {"x": lvl1}}
+        lvl3 = {"$fmt": "{x}" * 40, "args": {"x": lvl2}}
+        payload = {"seed": "A" * 100}
+
+        with pytest.raises(PluginUiBudgetError):
+            evaluate_expr(lvl3, payload)
+
+        spec = PluginUiViewSpec.model_validate(
+            {
+                "id": "billion-laughs",
+                "title": "DoS Test",
+                "match": {"tools": ["run"]},
+                "layout": {"sections": [{"kind": "header", "title": lvl3}]},
+            }
+        )
+        with pytest.raises(PluginUiBudgetError):
+            evaluate_ui_view(
+                spec,
+                payload,
+                plugin_id="p",
+                plugin_name="P",
+                server_name="p",
+                tool_name="run",
+            )
+
+    def test_b3_map_handles_unhashable_list_dict_and_bool_int_distinction(self) -> None:
+        payload = {"tags": ["HIGH"], "nested": {"k": 1}, "flag": True, "num": 1}
+
+        list_expr = {
+            "$map": "$.tags",
+            "table": {"HIGH": "danger"},
+            "default": "neutral",
+        }
+        assert evaluate_expr(list_expr, payload) == "neutral"
+
+        dict_expr = {"$map": "$.nested", "table": {"a": "b"}}
+        assert evaluate_expr(dict_expr, payload) is None
+
+        # Python treats True == 1 in dict lookups; $map must distinguish bool vs int.
+        bool_vs_int_table = {"1": "int-one", "true": "bool-true"}
+        assert evaluate_expr({"$map": "$.flag", "table": bool_vs_int_table}, payload) == "bool-true"
+        assert evaluate_expr({"$map": "$.num", "table": bool_vs_int_table}, payload) == "int-one"
+
+    @pytest.mark.parametrize(
+        "bad_tool",
+        [
+            "mcp__other_bash",
+            "other/tool",
+            "mcp://srv/tool",
+            "tool..evil",
+            "tool`inject`",
+            "tool\x1b[31m",
+            "tool\x9b31m",
+            "tool with space",
+        ],
+    )
+    def test_m1_rejects_non_bare_mcp_tool_names(self, bad_tool: str) -> None:
+        with pytest.raises(ValidationError):
+            PluginUiViewSpec.model_validate(
+                {
+                    "id": "bad-action",
+                    "title": "Bad Action",
+                    "match": {"tools": ["inspect"]},
+                    "layout": {
+                        "sections": [
+                            {
+                                "kind": "action_bar",
+                                "actions": [{"id": "a", "label": "Run", "tool": bad_tool}],
+                            }
+                        ]
+                    },
+                }
+            )
+        with pytest.raises(ValidationError):
+            PluginUiViewSpec.model_validate(
+                {
+                    "id": "bad-form",
+                    "title": "Bad Form",
+                    "match": {"tools": ["inspect"]},
+                    "layout": {
+                        "sections": [
+                            {
+                                "kind": "form",
+                                "title": "Settings",
+                                "submit_tool": bad_tool,
+                                "fields": [{"key": "k", "label": "K"}],
+                            }
+                        ]
+                    },
+                }
+            )
+
+    def test_m1_allowed_tools_filters_unregistered_actions_and_forms(self) -> None:
+        spec = PluginUiViewSpec.model_validate(
+            {
+                "id": "filtered-actions",
+                "title": "Filtered",
+                "match": {"tools": ["inspect"]},
+                "layout": {
+                    "sections": [
+                        {
+                            "kind": "form",
+                            "title": "Blocked Form",
+                            "submit_tool": "unregistered_write",
+                            "fields": [{"key": "k", "label": "K"}],
+                        },
+                        {
+                            "kind": "action_bar",
+                            "title": "Actions",
+                            "actions": [
+                                {"id": "ok", "label": "Approve", "tool": "approve_case"},
+                                {"id": "bad", "label": "Shell", "tool": "bash"},
+                            ],
+                        },
+                    ]
+                },
+            }
+        )
+        resolved = evaluate_ui_view(
+            spec,
+            {},
+            plugin_id="demo",
+            plugin_name="Demo",
+            server_name="demo",
+            tool_name="inspect",
+            allowed_tools={"approve_case"},
+        )
+        # Disallowed form was dropped; action_bar kept ONLY approve_case.
+        assert len(resolved.sections) == 1
+        assert resolved.sections[0].kind == "action_bar"
+        assert [a.tool for a in resolved.sections[0].actions] == ["approve_case"]
+
+    def test_m2_markdown_link_injection_and_c1_controls_sanitized(self) -> None:
+        spec = PluginUiViewSpec.model_validate(
+            {
+                "id": "md-safety",
+                "title": "Safety \x1b[31mTest\x9b31m",
+                "match": {"tools": ["inspect"]},
+                "layout": {
+                    "sections": [
+                        {
+                            "kind": "evidence_list",
+                            "title": "Links",
+                            "items": [
+                                {
+                                    "title": "[Click](javascript:alert(1))",
+                                    "url": "https://example.com/a)fake[x](javascript:alert(2))",
+                                    "excerpt": "ok `backticks` \x9b31mred",
+                                }
+                            ],
+                        },
+                        {
+                            "kind": "key_value",
+                            "items": [{"label": "Code", "value": "a`b``c", "mono": True}],
+                        },
+                    ]
+                },
+            }
+        )
+        resolved = evaluate_ui_view(
+            spec,
+            {},
+            plugin_id="demo",
+            plugin_name="Demo",
+            server_name="demo",
+            tool_name="inspect",
+        )
+        md = render_plugin_ui_markdown(resolved, width=80)
+        assert "\x1b" not in md
+        assert "\x9b" not in md
+        assert "[31m" not in md
+        assert "31mred" not in md
+        assert "Safety Test" in md
+        # Unescaped Markdown link breakout must not appear; brackets are escaped & URL encoded.
+        assert "[Click](javascript:alert(1))" not in md
+        assert "](javascript:alert(2))" not in md
+        assert (
+            r"[\[Click\](javascript:alert(1))]"
+            "(https://example.com/a%29fake%5Bx%5D%28javascript:alert%282%29%29)"
+        ) in md
+        assert "```a`b``c```" in md
+
+    @pytest.mark.parametrize(
+        "bad_uri",
+        [
+            "ui://minerva/../../etc/passwd",
+            "ui://minerva/%2e%2e/secret",
+            "ui://user@minerva/app",
+            "ui://minerva\\evil",
+            "ui://minerva/`bad`",
+            "ui://minerva/<script>",
+            "ui://minerva/app\x9b31m",
+        ],
+    )
+    def test_m2_validate_ui_resource_uri_rejects_traversal_and_injections(
+        self, bad_uri: str
+    ) -> None:
+        assert validate_ui_resource_uri(bad_uri) is None
+
+    def test_m8_comparison_row_omitted_status_auto_detects(self) -> None:
+        spec = PluginUiViewSpec.model_validate(
+            {
+                "id": "cmp-auto",
+                "title": "Comparison",
+                "match": {"tools": ["cmp"]},
+                "layout": {
+                    "sections": [
+                        {
+                            "kind": "comparison",
+                            "left_title": "Left",
+                            "right_title": "Right",
+                            "rows": [
+                                {"label": "Same", "left": "Alice", "right": "Alice"},
+                                {"label": "Diff", "left": "Alice", "right": "Bob"},
+                                {"label": "Miss", "left": "Alice", "right": None},
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+        resolved = evaluate_ui_view(
+            spec,
+            {},
+            plugin_id="demo",
+            plugin_name="Demo",
+            server_name="demo",
+            tool_name="cmp",
+        )
+        section = resolved.sections[0]
+        assert section.kind == "comparison"
+        assert [r.status for r in section.rows] == ["match", "diff", "missing"]
+
+    def test_m5_evidence_url_validates_ipv6_port_zero_and_c1_controls(self) -> None:
+        assert sanitize_evidence_url("https://[2001:db8::1]/report") == (
+            "https://[2001:db8::1]/report"
+        )
+        assert sanitize_evidence_url("https://[not::valid::ip]/report") is None
+        assert sanitize_evidence_url("https://example.com:0/report") is None
+        assert sanitize_evidence_url("https://example.com/a\x9b31m") is None

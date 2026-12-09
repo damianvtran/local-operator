@@ -17,11 +17,13 @@ import hashlib
 import json
 import re
 import threading
+import unicodedata
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -753,6 +755,7 @@ def format_mcp_result(
     tool_ui_resource_uri: str | None = None,
     plugin_ui_views: Sequence[Any] | None = None,
     plugin_attribution: Mapping[str, Any] | None = None,
+    allowed_ui_tools: Collection[str] | None = None,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
@@ -774,6 +777,7 @@ def format_mcp_result(
         "tool_ui_resource_uri": tool_ui_resource_uri,
         "plugin_ui_views": plugin_ui_views,
         "plugin_attribution": plugin_attribution,
+        "allowed_ui_tools": allowed_ui_tools,
     }
     if normalization == "off" or (seen_urls is None and snapshot_diffs is None):
         return _format_mcp_result(result, tool_call_id, tool_name, context, **kwargs)
@@ -867,6 +871,7 @@ def _format_mcp_result(
     tool_ui_resource_uri: str | None = None,
     plugin_ui_views: Sequence[Any] | None = None,
     plugin_attribution: Mapping[str, Any] | None = None,
+    allowed_ui_tools: Collection[str] | None = None,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
@@ -1008,6 +1013,7 @@ def _format_mcp_result(
             tool_ui_resource_uri=tool_ui_resource_uri,
             ui_views=plugin_ui_views,
             attribution=plugin_attribution,
+            allowed_tools=allowed_ui_tools,
         )
         if plugin_ui is not None:
             details["plugin_ui"] = plugin_ui
@@ -1149,7 +1155,15 @@ PLUGIN_UI_META_KEY = "local_operator/ui"
 _ALLOWED_VISIBILITY_VALUES = frozenset({"model", "app"})
 _ALLOWED_DISPLAY_MODES = frozenset({"inline", "fullscreen", "pip", "canvas"})
 _CSP_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CSP_FORBIDDEN_TLDS = frozenset({"localhost", "local"})
+_UI_URI_FORBIDDEN_CHARS = frozenset({"@", "\\", "'", '"', "`", "<", ">", ";"})
+_UI_URI_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_STRUCTURED_TEXT_PARSE_BYTES = 512 * 1024
+
+
+def _has_control_or_whitespace(text: str) -> bool:
+    """True when ``text`` contains whitespace or any Unicode C0/C1 control char."""
+    return any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text)
 
 
 class McpUiResourceError(ValueError):
@@ -1210,16 +1224,34 @@ def extract_tool_meta(mcp_tool: Tool | dict[str, Any]) -> dict[str, Any] | None:
 
 
 def validate_mcp_ui_uri(raw: object) -> str | None:
-    """Validate that ``raw`` is a safe ``ui://`` URI with no whitespace/control chars."""
+    """Validate that ``raw`` is a safe ``ui://`` URI without traversal or controls.
+
+    Mirrors ``local_operator.plugins.ui_schema.validate_ui_resource_uri``
+    without importing the plugins package so ``tool_bridge`` keeps its clean
+    import graph.
+    """
     if not isinstance(raw, str) or not raw or len(raw) > 2048:
         return None
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    if _has_control_or_whitespace(raw):
         return None
-    if not raw.startswith("ui://"):
+    if any(ch in _UI_URI_FORBIDDEN_CHARS for ch in raw):
         return None
-    remainder = raw[len("ui://") :]
-    if not remainder or remainder.startswith("/"):
+    if not raw.startswith("ui://") or raw.count("://") != 1:
         return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme != "ui" or parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.netloc
+    if not host or not _UI_URI_HOST_RE.fullmatch(host) or ".." in host:
+        return None
+    if parsed.path:
+        for seg in parsed.path.split("/"):
+            decoded = unquote(seg)
+            if seg == ".." or decoded == ".." or "/" in decoded or "\\" in decoded:
+                return None
     return raw
 
 
@@ -1271,21 +1303,21 @@ def extract_ui_visibility(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
 
 
 def sanitize_csp_origin(origin: object) -> str | None:
-    """Allow ONLY bare ``https:`` / ``wss:`` origins with optional leading ``*.``.
+    """Allow ONLY bare public ``https:`` / ``wss:`` origins with optional leading ``*.``.
 
     Rejects ``http:``, ``ws:``, ``data:``, ``javascript:``, CSP keywords
-    (``'unsafe-inline'``, ``'self'``), wildcards other than a leading ``*.``
-    over at least two DNS labels, userinfo (``user@host``), paths, queries,
-    fragments, whitespace, quotes, semicolons, and control characters.
+    (``'unsafe-inline'``, ``'self'``), single-label / loopback / numeric-IP
+    hosts, wildcards other than a leading ``*.`` over at least two DNS labels,
+    userinfo (``user@host``), paths, queries, fragments, whitespace, quotes,
+    semicolons, and C0/C1 control characters.
     """
     if not isinstance(origin, str):
         return None
     cleaned = origin.strip()
     if not cleaned or len(cleaned) > 270:
         return None
-    if any(
-        ch.isspace() or ch in ("'", '"', ";", ",", "\\", "@", "?", "#") or ord(ch) < 0x20
-        for ch in cleaned
+    if _has_control_or_whitespace(cleaned) or any(
+        ch in ("'", '"', ";", ",", "\\", "@", "?", "#") for ch in cleaned
     ):
         return None
     if cleaned.count("://") != 1:
@@ -1321,8 +1353,13 @@ def sanitize_csp_origin(origin: object) -> str | None:
         return None
 
     labels = domain_body.split(".")
-    if is_wildcard and len(labels) < 2:
-        # Reject overly broad ``*.com`` or ``*.`` patterns.
+    # Require a multi-label public DNS host: blocks single-label hosts
+    # (``https://localhost``, ``https://a``), overly broad ``*.com``,
+    # ``*.localhost`` / ``*.local``, and numeric IPv4 literals (RFC 3696 §2:
+    # valid DNS TLDs are never all-numeric).
+    if len(labels) < 2:
+        return None
+    if labels[-1] in _CSP_FORBIDDEN_TLDS or labels[-1].isdigit():
         return None
     if any(not _CSP_HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
         return None
@@ -1424,17 +1461,22 @@ def _sanitize_widget_domain(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    if not cleaned:
+    if not cleaned or "*" in cleaned or _has_control_or_whitespace(cleaned):
         return None
-    # Accept either a bare https origin or a plain DNS hostname.
+    # Accept either a bare non-wildcard https origin or a plain public DNS hostname.
     if "://" in cleaned:
         origin = sanitize_csp_origin(cleaned)
         return origin if origin and origin.startswith("https://") else None
     lower = cleaned.lower()
-    if any(ch.isspace() or ch in ("/", "@", ":", "?", "#", "'", '"', ";") for ch in lower):
+    if any(ch in ("/", "@", ":", "?", "#", "'", '"', ";", "\\", ",") for ch in lower):
         return None
     labels = lower.split(".")
-    if len(labels) < 2 or any(not _CSP_HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
+    if (
+        len(labels) < 2
+        or labels[-1] in _CSP_FORBIDDEN_TLDS
+        or labels[-1].isdigit()
+        or any(not _CSP_HOSTNAME_LABEL_RE.fullmatch(label) for label in labels)
+    ):
         return None
     return lower
 
@@ -1618,6 +1660,7 @@ def resolve_tool_plugin_ui(
     tool_ui_resource_uri: str | None = None,
     ui_views: Sequence[Any] | None = None,
     attribution: Mapping[str, Any] | None = None,
+    allowed_tools: Collection[str] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve bounded ``details["plugin_ui"]`` for an MCP tool call result.
 
@@ -1674,11 +1717,11 @@ def resolve_tool_plugin_ui(
                     if isinstance(candidate, PluginUiViewSpec)
                     else PluginUiViewSpec.model_validate(candidate)
                 )
-            except (ValidationError, UiExpressionError, ValueError):
+                if match_ui_view(spec, mcp_tool_name, payload):
+                    matched_spec = spec
+                    break
+            except (PluginUiBudgetError, UiExpressionError, ValidationError, ValueError, TypeError):
                 continue
-            if match_ui_view(spec, mcp_tool_name, payload):
-                matched_spec = spec
-                break
 
     # 2. Track A inline fallback via CallToolResult._meta["local_operator/ui"].
     if matched_spec is None and isinstance(inline_ui_meta, Mapping):
@@ -1686,14 +1729,18 @@ def resolve_tool_plugin_ui(
         # Strip any server-supplied attribution so host attribution is unforgeable.
         spec_data.pop("attribution", None)
         spec_data.setdefault("schema_version", 1)
-        spec_data.setdefault(
-            "id", f"inline-{re.sub(r'[^a-z0-9._-]+', '-', eff_tool.lower()).strip('-') or 'view'}"
+        # Truncate slug so ``inline-<slug>`` always satisfies the 64-char
+        # ``_VIEW_ID_RE`` ceiling even for long MCP tool names.
+        slug = (
+            re.sub(r"[^a-z0-9._-]+", "-", eff_tool.lower()).strip(".-_")[:57].rstrip(".-_")
+            or "view"
         )
+        spec_data.setdefault("id", f"inline-{slug}")
         spec_data.setdefault("title", eff_tool)
         spec_data.setdefault("match", {"tools": [eff_tool]})
         try:
             matched_spec = PluginUiViewSpec.model_validate(spec_data)
-        except (ValidationError, UiExpressionError, ValueError):
+        except (ValidationError, UiExpressionError, ValueError, TypeError):
             matched_spec = None
 
     if matched_spec is not None:
@@ -1707,9 +1754,10 @@ def resolve_tool_plugin_ui(
                 tool_name=eff_tool,
                 verified=verified,
                 mcp_app_uri=effective_app_uri,
+                allowed_tools=allowed_tools,
             )
             return resolved.model_dump(mode="json")
-        except (PluginUiBudgetError, UiExpressionError, ValidationError, ValueError):
+        except (PluginUiBudgetError, UiExpressionError, ValidationError, ValueError, TypeError):
             return None
 
     # 3. Track B pure MCP App descriptor when a validated ui:// resource URI is attached.
