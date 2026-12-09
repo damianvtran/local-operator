@@ -259,9 +259,10 @@ async def test_owner_publication_stays_out_of_legacy_transfers(api, managed, mon
 
     # A real nonempty session still has the exact same copy and move plans;
     # normal definition sync sends the edited team, not its publication proof.
+    expected_digest = f"sha256:{sha256(transcript).hexdigest()}"
     for whole, expected in before.items():
         plan = sync.build_manifest(root, session_id, whole_transcript=whole)
-        assert plan["transcript"]["digest"] == sha256(transcript).hexdigest()
+        assert plan["transcript"]["digest"] == expected_digest
         assert plan == expected
         assert OUTBOX_FILE not in definitions.canonical(plan)
     assert_legacy_bundle(root, device.device_id)
