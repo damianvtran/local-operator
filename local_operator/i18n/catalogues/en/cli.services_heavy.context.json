@@ -78,5 +78,20 @@
     "role": "lop CLI usage error",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "Printed for an unreadable `--start-by` value; {value} is the quoted input. 'epoch', 'ISO-8601' and 'Z' stay literal."
+  },
+  "cli.services_heavy.require_scope": {
+    "role": "lop CLI option help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for `run --require-scope`. 'systemd', 'require', the exit status 69 and {env_name} (an environment variable name) stay literal. Without the flag a run that cannot be contained still runs, with a disclosure."
+  },
+  "cli.services_heavy.uncontained": {
+    "role": "lop CLI warning",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed to stderr when `run` could not use a systemd scope. 'uncontained' is the literal state name also written to the audit log; keep it untranslated as the first word. {reason} is a technical identifier such as no-systemd-run or platform-darwin, untranslated. 'process group' is the Unix term."
+  },
+  "cli.services_heavy.scope_required": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Printed when a contained run was required but impossible; the command was NOT started and nothing was queued. '--require-scope', 'require', 'systemd' and {env_name} stay literal; {reason} is a technical identifier, untranslated."
   }
 }

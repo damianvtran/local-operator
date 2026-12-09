@@ -56,8 +56,16 @@ def not_start_by(*, value: str) -> Msg:
     return Msg("cli.services_heavy.not_start_by", {"value": value})
 
 
+def require_scope(*, env_name: str) -> Msg:
+    return Msg("cli.services_heavy.require_scope", {"env_name": env_name})
+
+
 def run() -> Msg:
     return Msg("cli.services_heavy.run", {})
+
+
+def scope_required(*, env_name: str, reason: str) -> Msg:
+    return Msg("cli.services_heavy.scope_required", {"env_name": env_name, "reason": reason})
 
 
 def start_by() -> Msg:
@@ -70,6 +78,10 @@ def status() -> Msg:
 
 def timeout(*, wait_seconds: str, env_name: str) -> Msg:
     return Msg("cli.services_heavy.timeout", {"wait_seconds": wait_seconds, "env_name": env_name})
+
+
+def uncontained(*, reason: str) -> Msg:
+    return Msg("cli.services_heavy.uncontained", {"reason": reason})
 
 
 def wait() -> Msg:

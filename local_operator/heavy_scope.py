@@ -1,0 +1,916 @@
+"""Contain one ``lop services heavy run`` payload and hold its lease until the run is over.
+
+WHY THIS EXISTS
+---------------
+``heavy_cli.run_command`` used to wait for the payload's LEADER only and then
+release the machine's heavy-job slot. A payload whose leader exits while its
+children keep running (``sh -c 'pytest -n 3 & exit 0'``, a build that leaves a
+compiler server behind) freed the slot while the work went on, so the next
+heavy job started beside it: on node-2 five of nine measured cohort runs still
+had a live scope after the payload returned (architect note, slice 3). The
+slot also put no ceiling of its own on memory, which is how node-2 OOM'd.
+
+WHAT IT DOES
+------------
+On Linux with a usable systemd user session the payload runs as::
+
+    systemd-run --user --scope --unit=lop-heavy-<slot>-<pid>-<ms>.scope \\
+        -p MemoryMax=<M>M -p MemorySwapMax=0 -p RuntimeMaxSec=<R> \\
+        -p TimeoutStopSec=<T> -- <python> -I -S -c <trampoline> <fd> <argv...>
+
+and the lease is held until the scope's cgroup directory is ABSENT. cgroup
+membership is inherited at fork and is not PID-based, so a double fork, a
+``setsid`` or a re-parented daemon cannot leave it (only a same-uid process
+writing ``cgroup.procs`` elsewhere can, deliberately); its absence is the
+proof the run is over (``teardown_proven``). The hold has its own bound
+(``RuntimeMaxSec`` + :data:`HOLD_GRACE_S`): past it the scope is SIGKILLed and
+stopped, and only then is the lease released.
+
+Without a scope (macOS, CI runners and containers with no user bus,
+``systemd-run`` missing or failing to start, ``LOCAL_OPERATOR_HEAVY_SCOPE=off``)
+the payload runs as before in its own process group and the hold waits for
+the GROUP to empty, not just the leader. That is all that is provable there:
+a ``setsid`` escape leaves the group, so an empty group is recorded as
+``group_empty`` and never as ``teardown_proven``, and the run is disclosed as
+``contained=uncontained`` with its reason on stderr and in the audit row.
+``--require-scope`` / ``LOCAL_OPERATOR_HEAVY_SCOPE=require`` refuse with
+:data:`EXIT_NO_SCOPE` instead of degrading.
+
+The trampoline exists because ``systemd-run --scope`` registers the scope and
+then ``exec``s the command in the SAME process: its exit code alone cannot say
+whether the scope never started (systemd-run's own failure, exit 1) or the
+payload ran and returned 1. The trampoline runs inside the scope, writes its
+cgroup path down a pipe and ``exec``s the payload with that pipe close-on-exec,
+so the parent learns exactly: scope started (and where its cgroup is), exec
+succeeded or failed with errno, or the scope never started (EOF, nothing
+written) — in which case the payload never ran and falling back is safe.
+
+CRASHED HOLDER
+--------------
+If the ``lop`` holding the lease is SIGKILLed, nothing here runs, and no slot
+leaks forever: the lock descriptor was passed to the payload (``pass_fds``) so
+the flock stays held exactly as long as some process of the run keeps it open,
+and the kernel drops it when the last one exits. Inside a scope that is
+bounded by systemd itself (``RuntimeMaxSec``), independent of the dead holder.
+The next ``heavy_lease.try_acquire`` then finds the slot's record still on disk
+with the flock free and logs ``stale-reclaim`` before overwriting it (the
+existing stale-lease path). Residual: a lingering daemon that closes all its
+inherited descriptors stops holding the flock, so after a holder crash the
+slot can free while that daemon still runs (it is still capped by the scope).
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any, Callable, Mapping, Sequence
+
+from local_operator import heavy_lease
+
+#: ``LOCAL_OPERATOR_HEAVY_SCOPE``: ``require`` refuses to run uncontained
+#: (exit :data:`EXIT_NO_SCOPE`); ``off`` skips the scope on purpose (an escape
+#: hatch, disclosed like any other uncontained run). Anything else is the
+#: default: contain when possible, otherwise disclose and degrade.
+SCOPE_ENV = "LOCAL_OPERATOR_HEAVY_SCOPE"
+
+#: ``EX_UNAVAILABLE`` from sysexits.h: the service a ``--require-scope`` run
+#: needs (a systemd user scope) does not exist here; distinct from the 75 of
+#: a full queue and the 79 of a late start.
+EXIT_NO_SCOPE = 69
+
+#: MemoryMax when the caller stated no ceiling at all. 6000 MiB is the ceiling
+#: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
+#: hit oom-kill at 6000M, which is the point of a ceiling).
+DEFAULT_MEMORY_MAX_MB = 6000
+
+#: RuntimeMaxSec when the caller states no longer ``run_bounded --timeout``.
+#: Measured lease hold times (n=1246): p99 861 s, max 2938 s, so an hour sits
+#: above every observed run (a 35-minute default would have killed one).
+DEFAULT_RUNTIME_MAX_S = 3600
+
+#: Slack above a run_bounded ``--timeout`` + ``--grace``: the runner's own
+#: SIGTERM/SIGKILL and its cleanup census must finish before systemd's bound.
+RUN_BOUNDED_MARGIN_S = 120
+
+#: run_bounded's own ``--grace`` default (scripts/run_bounded.py
+#: DEFAULT_GRACE_SECONDS), used when the caller's argv sets ``--timeout`` only.
+RUN_BOUNDED_DEFAULT_GRACE_S = 10.0
+
+#: systemd's SIGTERM -> SIGKILL wait when it stops the scope at RuntimeMaxSec.
+#: systemd's default is 90 s; it must sit well inside HOLD_GRACE_S so systemd
+#: itself (not our backstop) normally finishes the teardown.
+SCOPE_STOP_TIMEOUT_S = 15
+
+#: How long past RuntimeMaxSec the holder waits before killing the scope
+#: itself. It covers TimeoutStopSec plus cgroup removal; it is a teardown
+#: margin, not a workload cap.
+HOLD_GRACE_S = 30.0
+
+#: After a SIGINT/SIGTERM to ``heavy run`` is forwarded, how long the run may
+#: take to exit cleanly before the holder SIGKILLs what is left.
+SIGNAL_GRACE_S = 10.0
+
+#: After a SIGKILL, how long to wait for the cgroup / group to vanish before
+#: giving up and releasing with ``teardown_proven`` false.
+KILL_WAIT_S = 10.0
+
+#: How long ``systemd-run`` may take to start the scope and exec the payload.
+SCOPE_START_TIMEOUT_S = 30.0
+
+#: The hold loop's poll: how fast a vanished cgroup frees the slot.
+POLL_S = 0.1
+
+#: memory.peak sampling cadence. systemd 252 has no MemoryPeak
+#: property, and the cgroup (with its counters) is removed the moment the
+#: scope stops, so the peak exists only as long as the cgroup does. The
+#: architect note's 2 s missed it entirely on a 64 MiB scope that hit its
+#: ceiling in ~0.3 s (measured: peak recorded 3 MB, 3/3 runs), so
+#: sample every poll: two small reads of kernel counters per 100 ms.
+SAMPLE_EVERY_S = POLL_S
+
+#: How long to wait for systemd to settle a scope whose cgroup is already gone.
+RESULT_SETTLE_S = 3.0
+
+#: Every heavy scope's unit-name prefix (slice 4's stray-scope check keys on it).
+UNIT_PREFIX = "lop-heavy-"
+
+#: Each systemctl/systemd-run probe call's own bound.
+_SYSTEMCTL_TIMEOUT_S = 5.0
+
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+#: Runs INSIDE the scope (see the module docstring): report the cgroup, then
+#: exec the payload with the report pipe closed on exec. Fixed code; the
+#: payload arrives as argv entries, never through a shell.
+_TRAMPOLINE = (
+    "import os,sys\n"
+    "fd=int(sys.argv[1])\n"
+    "try:\n"
+    "    cg=open('/proc/self/cgroup').read().splitlines()[-1].split(':',2)[2]\n"
+    "except (OSError,IndexError):\n"
+    "    cg=''\n"
+    "os.write(fd,('S'+cg+'\\n').encode())\n"
+    "os.set_inheritable(fd,False)\n"
+    "try:\n"
+    "    os.execvp(sys.argv[2],sys.argv[2:])\n"
+    "except OSError as e:\n"
+    "    os.write(fd,('E%d\\n'%(e.errno or 0)).encode())\n"
+    "    os._exit(127 if isinstance(e,FileNotFoundError) else 126)\n"
+)
+
+
+# -- limits ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Limits:
+    """The scope's ceilings and where the memory one came from (for the audit)."""
+
+    #: MiB; None means the caller deliberately disabled the memory guard
+    #: (``run_bounded --memory-mb 0`` with no inherited ceiling) -> MemoryMax=infinity.
+    memory_max_mb: int | None
+    runtime_max_s: int
+    memory_source: str
+
+
+def _option(args: Sequence[str], name: str) -> str | None:
+    """``--name V`` or ``--name=V`` among run_bounded's own options (before ``--``)."""
+    for index, arg in enumerate(args):
+        if arg == "--":
+            return None
+        if arg == name and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1 :]
+    return None
+
+
+def _nonnegative_int(text: str | None) -> int | None:
+    try:
+        value = int(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _nonnegative_float(text: str | None) -> float | None:
+    try:
+        value = float(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 and value == value and value != float("inf") else None
+
+
+def resolve_limits(argv: Sequence[str], environ: Mapping[str, str] | None = None) -> Limits:
+    """MemoryMax/RuntimeMaxSec for ``argv``, from the ceilings the caller already states.
+
+    Callers already bound heavy payloads with ``scripts/run_bounded.py
+    --memory-mb N`` inside the wrapped command (``heavy run -- .venv/bin/python
+    scripts/run_bounded.py --memory-mb 6800 ... -- pytest``), and the bash tool
+    exports its granted ceiling as ``LOCAL_OPERATOR_RESOLVED_MEMORY_MB``. The
+    scope reuses those with run_bounded's own precedence (an explicit flag may
+    tighten, never widen or disable, a positive inherited ceiling); only when
+    neither is stated does :data:`DEFAULT_MEMORY_MAX_MB` apply. A runner nested
+    in a shell string (``sh -c '…run_bounded…'``, a driver script) is not
+    parsed: that caller gets the default.
+
+    RuntimeMaxSec is :data:`DEFAULT_RUNTIME_MAX_S`, raised (never lowered) to
+    fit a run_bounded ``--timeout`` + ``--grace`` + margin, so the scope never
+    kills a run its own runner would still allow.
+    """
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    environ = os.environ if environ is None else environ
+    runner_args: list[str] | None = None
+    for index, token in enumerate(argv):
+        if os.path.basename(token) == "run_bounded.py":
+            runner_args = list(argv[index + 1 :])
+            break
+    explicit = _nonnegative_int(_option(runner_args, "--memory-mb")) if runner_args else None
+    inherited = _nonnegative_int(environ.get(RESOLVED_MEMORY_MB_ENV))
+    if inherited:
+        if explicit:
+            memory, source = min(explicit, inherited), "run_bounded+inherited"
+        else:
+            memory, source = inherited, "inherited"
+    elif explicit is not None:
+        memory, source = (explicit or None), "run_bounded"
+    elif inherited == 0:
+        memory, source = None, "inherited"
+    else:
+        memory, source = DEFAULT_MEMORY_MAX_MB, "default"
+    runtime = DEFAULT_RUNTIME_MAX_S
+    timeout = _nonnegative_float(_option(runner_args, "--timeout")) if runner_args else None
+    if timeout:
+        grace = _nonnegative_float(_option(runner_args or [], "--grace"))
+        grace = RUN_BOUNDED_DEFAULT_GRACE_S if grace is None else grace
+        runtime = max(runtime, int(timeout + grace + RUN_BOUNDED_MARGIN_S + 0.999))
+    return Limits(memory_max_mb=memory, runtime_max_s=runtime, memory_source=source)
+
+
+# -- probe ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Probe:
+    """Whether a transient user scope can contain a run here, and if not why.
+
+    ``reason`` is a short technical identifier (``no-systemd-run``,
+    ``user-session-offline`` …) for the audit row and the disclosure line.
+    ``nested`` means this process already runs inside a ``lop-heavy-*``
+    scope: the outer one contains the run, and a second scope would move the
+    payload out from under the outer ceiling, so none is created.
+    """
+
+    available: bool
+    reason: str = ""
+    nested: bool = False
+
+
+_PROBE_CACHE: list[Probe] = []
+
+
+def _own_cgroup(path: Path = Path("/proc/self/cgroup")) -> str:
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        if line.startswith("0::"):
+            return line[3:]
+    return ""
+
+
+def _run_quiet(argv: Sequence[str], timeout: float = _SYSTEMCTL_TIMEOUT_S) -> tuple[int, str]:
+    """``(returncode, stdout)``; ``(-1, "")`` when it cannot run or overruns."""
+    try:
+        done = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return done.returncode, done.stdout
+
+
+def probe(*, refresh: bool = False) -> Probe:
+    """Probe once per process (cached): every check the scope path relies on.
+
+    Each check names its own failure so the disclosure says what to fix. The
+    last check starts a real throwaway scope with a memory ceiling, because a
+    session can pass every static check and still refuse transient units.
+    """
+    if _PROBE_CACHE and not refresh:
+        return _PROBE_CACHE[0]
+    result = _probe()
+    _PROBE_CACHE[:] = [result]
+    return result
+
+
+def _probe() -> Probe:
+    import shutil
+
+    if not sys.platform.startswith("linux"):
+        return Probe(False, f"platform-{sys.platform}")
+    if not (_CGROUP_ROOT / "cgroup.controllers").exists():
+        return Probe(False, "no-cgroup2")
+    own = _own_cgroup()
+    if any(p.startswith(UNIT_PREFIX) and p.endswith(".scope") for p in own.split("/")):
+        return Probe(False, "nested-in-heavy-scope", nested=True)
+    if shutil.which("systemd-run") is None:
+        return Probe(False, "no-systemd-run")
+    if shutil.which("systemctl") is None:
+        return Probe(False, "no-systemctl")
+    code, state = _run_quiet(["systemctl", "--user", "is-system-running"], timeout=2.0)
+    if state.strip() not in ("running", "degraded"):
+        return Probe(False, f"user-session-{state.strip() or 'unreachable'}")
+    uid = os.getuid()
+    control = (
+        _CGROUP_ROOT
+        / "user.slice"
+        / f"user-{uid}.slice"
+        / f"user@{uid}.service"
+        / "cgroup.subtree_control"
+    )
+    try:
+        delegated = control.read_text().split()
+    except OSError:
+        return Probe(False, "no-user-cgroup")
+    if "memory" not in delegated:
+        return Probe(False, "memory-not-delegated")
+    code, _ = _run_quiet(
+        [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "-p",
+            "MemoryMax=64M",
+            "-p",
+            "MemorySwapMax=0",
+            "--",
+            "/bin/true",
+        ],
+        timeout=10.0,
+    )
+    if code != 0:
+        return Probe(False, "scope-trial-failed")
+    return Probe(True)
+
+
+def mode(environ: Mapping[str, str] | None = None) -> str:
+    """``require``, ``off`` or ``auto`` from :data:`SCOPE_ENV`."""
+    raw = (os.environ if environ is None else environ).get(SCOPE_ENV, "").strip().lower()
+    return raw if raw in ("require", "off") else "auto"
+
+
+# -- naming and argv ------------------------------------------------------------
+
+
+def unit_name(slot: int | None, pid: int, now: float) -> str:
+    """``lop-heavy-<slot>-<pid>-<epoch ms>.scope``, built ONLY from integers.
+
+    No caller-controlled text (command, label, session id) reaches the unit
+    name: a unit name is parsed by systemd, logged by journald and matched by
+    the stray-scope check, so it stays a closed alphabet. ``n`` when no slot is
+    held (queue off). The pid + millisecond pair is unique on one host.
+    """
+    slot_part = "n" if slot is None else str(int(slot))
+    return f"{UNIT_PREFIX}{slot_part}-{int(pid)}-{int(now * 1000)}.scope"
+
+
+def scope_argv(unit: str, limits: Limits, report_fd: int, argv: Sequence[str]) -> list[str]:
+    """The ``systemd-run`` command line; ``argv`` only ever follows ``--``.
+
+    MemorySwapMax=0 always: this host's swap is zram (RAM-backed, ~7.7 GiB),
+    so swap is not extra memory — a scope spilling into it still consumes RAM
+    (compressed) and pushes the rest of the machine toward a global OOM while
+    hiding the payload's real footprint from MemoryMax. The ceiling must mean
+    RAM, so the scope may not swap at all.
+    """
+    memory = "infinity" if limits.memory_max_mb is None else f"{int(limits.memory_max_mb)}M"
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        f"--unit={unit}",
+        "-p",
+        f"MemoryMax={memory}",
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        f"RuntimeMaxSec={int(limits.runtime_max_s)}",
+        "-p",
+        f"TimeoutStopSec={SCOPE_STOP_TIMEOUT_S}",
+        "--",
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        _TRAMPOLINE,
+        str(int(report_fd)),
+        *list(argv),
+    ]
+
+
+# -- trackers -------------------------------------------------------------------
+
+
+class _ScopeTracker:
+    """The run is over when the scope's cgroup directory is gone."""
+
+    contained = "scope"
+
+    def __init__(self, unit: str, cgroup_dir: Path):
+        self.unit = unit
+        self.cgroup_dir = cgroup_dir
+        self.peak: int | None = None
+
+    def present(self) -> bool:
+        return self.cgroup_dir.exists()
+
+    def sample(self) -> None:
+        try:
+            self.peak = max(self.peak or 0, int((self.cgroup_dir / "memory.peak").read_text()))
+        except (OSError, ValueError):
+            pass
+
+    def signal(self, signum: int) -> None:
+        # Every process in the scope, not only the leader's group: a setsid'd
+        # child is still in the cgroup and must see the operator's Ctrl-C too.
+        _run_quiet(["systemctl", "--user", "kill", f"--signal={int(signum)}", self.unit])
+
+    def kill(self) -> None:
+        _run_quiet(["systemctl", "--user", "kill", "--signal=SIGKILL", self.unit])
+        _run_quiet(["systemctl", "--user", "stop", self.unit])
+
+    def result(self) -> str:
+        """systemd's verdict, read while the unit may still be loaded.
+
+        A successful scope is garbage-collected at once, and ``show`` then
+        reports ``LoadState=not-found`` with ``Result=success`` — just the
+        default value, not evidence — so that case is recorded as
+        ``collected``. A failed scope stays loaded with its real Result
+        (``oom-kill``, ``timeout``, ``signal``); it is read, then cleared with
+        ``reset-failed`` so the unit does not pile up.
+
+        The cgroup can vanish a moment BEFORE systemd settles the unit (still
+        ``deactivating``); a ``reset-failed`` then is a no-op and the failed
+        unit stayed loaded (seen once on the SIGTERM cell), so the state is
+        re-read for up to :data:`RESULT_SETTLE_S` until it is final.
+        """
+        deadline = time.monotonic() + RESULT_SETTLE_S
+        while True:
+            fields = self._show()
+            if fields is None:
+                return "unknown"
+            if fields.get("LoadState") == "not-found":
+                return "collected"
+            state = fields.get("ActiveState", "")
+            if state in ("failed", "inactive") or time.monotonic() >= deadline:
+                break
+            time.sleep(POLL_S)
+        if state == "failed":
+            _run_quiet(["systemctl", "--user", "reset-failed", self.unit])
+        return fields.get("Result") or "unknown"
+
+    def _show(self) -> dict[str, str] | None:
+        code, text = _run_quiet(
+            ["systemctl", "--user", "show", self.unit]
+            + ["-p", "Result", "-p", "LoadState", "-p", "ActiveState"]
+        )
+        if code != 0:
+            return None
+        fields: dict[str, str] = {}
+        for line in text.splitlines():
+            key, _, value = line.partition("=")
+            fields[key] = value
+        return fields
+
+
+class _GroupTracker:
+    """No scope: the run is over (as far as provable) when its process group is empty."""
+
+    contained = "uncontained"
+
+    def __init__(self, pgid: int):
+        self.pgid = pgid
+        self.peak: int | None = None
+
+    def present(self) -> bool:
+        if not hasattr(os, "killpg"):
+            # Windows: no process groups to wait on (heavy_cli's _FORWARDED is
+            # empty there for the same reason); the leader's exit is all that
+            # can be observed, exactly the behaviour before this module.
+            return False
+        try:
+            os.killpg(self.pgid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # EPERM: a member exists, just not ours to signal
+        return True
+
+    def sample(self) -> None:
+        """No cgroup to read: the peak is not knowable here (left None)."""
+
+    def signal(self, signum: int) -> None:
+        if not hasattr(os, "killpg"):
+            return
+        try:
+            os.killpg(self.pgid, signum)
+        except OSError:
+            pass
+
+    def kill(self) -> None:
+        self.signal(signal.SIGKILL)
+
+    def result(self) -> str:
+        return "group-empty"
+
+
+# -- the run --------------------------------------------------------------------
+
+
+@dataclass
+class Outcome:
+    """What ``heavy run`` returns and what its lease release records."""
+
+    #: The process's exit status in shell form (``128 + N`` for signal N).
+    returncode: int
+    #: False when the payload never ran (exec failure, scope refused): the
+    #: audit's ``exit`` is then None, as before this module existed.
+    ran: bool
+    audit: dict[str, Any] = field(default_factory=dict)
+
+
+def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]:
+    """``(cgroup or None, exec errno or None, timed_out)`` from the trampoline's pipe.
+
+    Reads to EOF: the write end closes either on a successful exec (it is
+    close-on-exec by then) or when the process exits, whichever comes first.
+    """
+    deadline = time.monotonic() + timeout
+    data = b""
+    eof = False
+    while not eof:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+        if ready:
+            chunk = os.read(fd, 4096)
+            eof = not chunk
+            data += chunk
+    timed_out = not eof
+    cgroup: str | None = None
+    errno: int | None = None
+    for line in data.decode(errors="replace").splitlines():
+        if line.startswith("S"):
+            cgroup = line[1:]
+        elif line.startswith("E"):
+            try:
+                errno = int(line[1:])
+            except ValueError:
+                errno = 0
+    if cgroup is not None and errno is None:
+        timed_out = False  # started; a slow exec is still the payload's own time
+    return cgroup, errno, timed_out
+
+
+def run(
+    argv: Sequence[str],
+    *,
+    slot: int | None,
+    env: Mapping[str, str],
+    stdin: Any,
+    pass_fds: Sequence[int],
+    received: Sequence[int],
+    on_spawn: Callable[[subprocess.Popen[bytes]], None],
+    out: IO[str],
+    limits: Limits | None = None,
+    scope_probe: Probe | None = None,
+    require: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Any] = time.sleep,
+) -> Outcome:
+    """Run ``argv`` contained when possible; return once the run is provably over.
+
+    ``received`` is the caller's live list of signals delivered to ``heavy
+    run``; the hold loop forwards the first one to the whole scope and kills
+    what is left after :data:`SIGNAL_GRACE_S`. ``on_spawn`` is called with
+    each process as soon as it exists so the caller can forward signals to it
+    and record its group on the lease.
+
+    The caller is expected to have refused ``require`` already (before taking
+    a slot); here ``require`` only covers a scope that passed the probe but
+    then failed to start, which returns :data:`EXIT_NO_SCOPE` without running.
+    """
+    limits = limits if limits is not None else resolve_limits(argv, env)
+    found = scope_probe if scope_probe is not None else probe()
+    base: dict[str, Any] = {
+        "memory_max_mb": limits.memory_max_mb,
+        "memory_source": limits.memory_source,
+    }
+    reason = found.reason
+    if mode(env) == "off":
+        found, reason = Probe(False, "disabled-by-env"), "disabled-by-env"
+    if found.available:
+        outcome = _run_scoped(
+            argv,
+            slot=slot,
+            env=env,
+            stdin=stdin,
+            pass_fds=pass_fds,
+            received=received,
+            on_spawn=on_spawn,
+            out=out,
+            limits=limits,
+            clock=clock,
+            sleep=sleep,
+        )
+        if isinstance(outcome, Outcome):
+            outcome.audit = {**base, **outcome.audit}
+            return outcome
+        # The scope never started, so the payload never ran: degrading is safe.
+        reason = outcome
+        if require:
+            _disclose_refusal(out, reason)
+            refused = {**base, "contained": "refused", "uncontained_reason": reason}
+            return Outcome(EXIT_NO_SCOPE, False, refused)
+    if not found.nested and slot is not None:
+        # Only with a slot actually held: the line promises the slot is held
+        # until the group is empty, which is false with the queue off or an
+        # unsupported platform (those print their own "heavy jobs:" line, and
+        # their run takes no slot to hold). The audit row is not written
+        # either then (no Lease), so nothing is hidden that was recorded.
+        _disclose_uncontained(out, reason)
+    outcome = _run_group(
+        argv,
+        env=env,
+        stdin=stdin,
+        pass_fds=pass_fds,
+        received=received,
+        on_spawn=on_spawn,
+        out=out,
+        limits=limits,
+        clock=clock,
+        sleep=sleep,
+    )
+    # No MemoryMax/RuntimeMaxSec applied here, so none is recorded: a ceiling
+    # on the row would read as enforced.
+    outcome.audit = {
+        **outcome.audit,
+        "runtime_max_s": None,
+        "contained": "outer-scope" if found.nested else "uncontained",
+        "uncontained_reason": None if found.nested else reason,
+    }
+    return outcome
+
+
+def _disclose_uncontained(out: IO[str], reason: str) -> None:
+    from local_operator.i18n.keys import cli_services_heavy as copy
+    from local_operator.i18n.text import tr
+
+    print(tr("cli.services_heavy")(copy.uncontained(reason=reason)), file=out, flush=True)
+
+
+def _disclose_refusal(out: IO[str], reason: str) -> None:
+    from local_operator.i18n.keys import cli_services_heavy as copy
+    from local_operator.i18n.text import tr
+
+    line = copy.scope_required(reason=reason, env_name=SCOPE_ENV)
+    print(tr("cli.services_heavy")(line), file=out, flush=True)
+
+
+def refuse_if_required(
+    require: bool, out: IO[str], environ: Mapping[str, str] | None = None
+) -> int | None:
+    """:data:`EXIT_NO_SCOPE` (after saying why) when a scope is required but impossible.
+
+    Called BEFORE the lease is taken: a slot held for a run that will be
+    refused would make every other heavy job on the machine wait for nothing.
+    A run nested in an outer heavy scope satisfies ``require`` (the outer scope
+    contains it); ``LOCAL_OPERATOR_HEAVY_SCOPE=off`` with ``require`` refuses.
+    """
+    environ = os.environ if environ is None else environ
+    if not (require or mode(environ) == "require"):
+        return None
+    if mode(environ) == "off":
+        reason = "disabled-by-env"
+    else:
+        found = probe()
+        if found.available or found.nested:
+            return None
+        reason = found.reason
+    _disclose_refusal(out, reason)
+    return EXIT_NO_SCOPE
+
+
+def _spawn_error(out: IO[str], argv0: str, errno: int) -> int:
+    print(f"{argv0}: {os.strerror(errno)}", file=out)  # i18n: ignore OS error text
+    import errno as errno_mod
+
+    return 127 if errno == errno_mod.ENOENT else 126
+
+
+def _run_scoped(
+    argv: Sequence[str],
+    *,
+    slot: int | None,
+    env: Mapping[str, str],
+    stdin: Any,
+    pass_fds: Sequence[int],
+    received: Sequence[int],
+    on_spawn: Callable[[subprocess.Popen[bytes]], None],
+    out: IO[str],
+    limits: Limits,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+) -> Outcome | str:
+    """The scope path; a ``str`` (the reason) when the scope never started."""
+    unit = unit_name(slot, os.getpid(), time.time())
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            proc = subprocess.Popen(
+                scope_argv(unit, limits, write_fd, argv),
+                stdin=stdin,
+                pass_fds=(*pass_fds, write_fd),
+                start_new_session=True,
+                env=dict(env),
+            )
+        except OSError:
+            return "scope-spawn-failed"
+        finally:
+            os.close(write_fd)
+        on_spawn(proc)
+        cgroup, errno, timed_out = _read_report(read_fd, SCOPE_START_TIMEOUT_S)
+    finally:
+        os.close(read_fd)
+    if cgroup is None:
+        # Nothing was written: the trampoline never ran inside a scope, so the
+        # payload never started. Make sure systemd-run itself is gone.
+        if timed_out and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        proc.wait()
+        return "scope-start-timeout" if timed_out else "scope-start-failed"
+    if not cgroup or not cgroup.endswith("/" + unit):
+        # Started, but not in the scope we asked for: nothing about its cgroup
+        # is ours to trust, so hold on the process group instead and say so.
+        tracker: _ScopeTracker | _GroupTracker = _GroupTracker(proc.pid)
+        reason: str | None = "scope-cgroup-mismatch"
+    else:
+        tracker = _ScopeTracker(unit, _CGROUP_ROOT / cgroup.lstrip("/"))
+        reason = None
+    held = _hold(proc, tracker, limits, received, bounded=True, clock=clock, sleep=sleep)
+    audit = {"unit": unit, **held.audit}
+    if reason is not None:
+        audit.update(contained="uncontained", uncontained_reason=reason)
+    if errno is not None:
+        return Outcome(_spawn_error(out, argv[0], errno), False, audit)
+    return Outcome(held.returncode, True, audit)
+
+
+def _run_group(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    stdin: Any,
+    pass_fds: Sequence[int],
+    received: Sequence[int],
+    on_spawn: Callable[[subprocess.Popen[bytes]], None],
+    out: IO[str],
+    limits: Limits,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+) -> Outcome:
+    """No scope: the payload's own group (``start_new_session``), held until empty."""
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=stdin,
+            pass_fds=tuple(pass_fds),
+            start_new_session=True,
+            env=dict(env),
+        )
+    except OSError as exc:
+        # The shell's own codes: 127 "not found", 126 "found, not runnable".
+        print(f"{argv[0]}: {exc.strerror}", file=out)  # i18n: ignore OS error text
+        return Outcome(127 if isinstance(exc, FileNotFoundError) else 126, False)
+    on_spawn(proc)
+    held = _hold(
+        proc, _GroupTracker(proc.pid), limits, received, bounded=False, clock=clock, sleep=sleep
+    )
+    return held
+
+
+def _hold(
+    proc: subprocess.Popen[bytes],
+    tracker: _ScopeTracker | _GroupTracker,
+    limits: Limits,
+    received: Sequence[int],
+    *,
+    bounded: bool,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+) -> Outcome:
+    """Wait for the leader AND for the tracker to report the run gone.
+
+    ``bounded`` (a scope): the whole run is past its bound at RuntimeMaxSec +
+    :data:`HOLD_GRACE_S` from spawn — systemd should have stopped it by then;
+    if it has not, kill it here. Unbounded (no scope): the leader keeps its
+    old, unlimited lifetime (no new runtime cap where nothing enforced one
+    before); only the LINGER after the leader exits is bounded, by the same
+    span measured from spawn but never less than HOLD_GRACE_S after the
+    leader's exit, and then the group is SIGKILLed.
+    """
+    started = clock()
+    span = limits.runtime_max_s + HOLD_GRACE_S
+    leader: int | None = None
+    leader_at: float | None = None
+    signalled_at: float | None = None
+    killed_at: float | None = None
+    overrun = False
+    next_sample = started
+    present = True
+    while True:
+        now = clock()
+        if leader is None:
+            code = proc.poll()
+            if code is not None:
+                leader, leader_at = code, now
+                next_sample = now  # catch the peak before a fast teardown
+        present = tracker.present()
+        if present and now >= next_sample:
+            tracker.sample()
+            next_sample = now + SAMPLE_EVERY_S
+        if leader is not None and not present:
+            break
+        if received and signalled_at is None:
+            tracker.signal(received[0])
+            signalled_at = now
+        if killed_at is None:
+            if signalled_at is not None and now - signalled_at >= SIGNAL_GRACE_S:
+                tracker.kill()
+                killed_at = now
+            elif bounded and now - started >= span:
+                overrun = True
+                tracker.kill()
+                killed_at = now
+            elif (
+                not bounded
+                and leader_at is not None
+                and now - started >= span
+                and now - leader_at >= HOLD_GRACE_S
+            ):
+                overrun = True
+                tracker.kill()
+                killed_at = now
+        elif now - killed_at >= KILL_WAIT_S:
+            break  # gave up: released below with teardown unproven
+        sleep(POLL_S)
+    if leader is None:
+        # Only reachable after a kill whose wait ran out with the leader alive
+        # (unkillable, D state): never block the release on it forever.
+        try:
+            leader = proc.wait(timeout=KILL_WAIT_S)
+        except subprocess.TimeoutExpired:
+            leader = None
+        leader_at = clock()
+    end = clock()
+    audit: dict[str, Any] = {
+        "result": tracker.result() if not present else "still-present",
+        "contained": tracker.contained,
+        "memory_peak_bytes": tracker.peak,
+        "linger_s": round(end - leader_at, 3) if leader_at is not None else None,
+        "runtime_max_s": limits.runtime_max_s,
+        "overrun": overrun or None,
+        "killed": killed_at is not None or None,
+    }
+    if isinstance(tracker, _ScopeTracker):
+        audit["teardown_proven"] = not present
+    else:
+        # An empty group is not a certificate: a setsid'd descendant left it.
+        audit["teardown_proven"] = False
+        audit["group_empty"] = not present
+    # An unkillable leader (never reaped) is reported as killed, the code the
+    # kill above asked for; the audit says teardown was not proven.
+    code = heavy_lease.shell_exit_code(leader) if leader is not None else None
+    returncode = code if code is not None else 128 + signal.SIGKILL
+    return Outcome(returncode, True, audit)

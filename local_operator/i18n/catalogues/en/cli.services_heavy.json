@@ -14,5 +14,8 @@
   "cli.services_heavy.audit_row": "heavy jobs audit: last {record}, {age} ago (log: {path})",
   "cli.services_heavy.start_by": "Latest time the command may start: epoch seconds or ISO-8601 with an offset or Z (e.g. 2026-11-19T08:05:00Z). Checked after the queue wait, just before the command starts; if it has passed, the command is not run and the exit status is 79",
   "cli.services_heavy.late_start": "late start: start-by {start_by} passed (now {now}, {late}s late); command not started",
-  "cli.services_heavy.not_start_by": "{value} is not epoch seconds or an ISO-8601 time with an offset or Z"
+  "cli.services_heavy.not_start_by": "{value} is not epoch seconds or an ISO-8601 time with an offset or Z",
+  "cli.services_heavy.require_scope": "Refuse to run (exit status 69) unless the command can run inside a systemd user scope with its own memory and runtime limits; the same as {env_name}=require",
+  "cli.services_heavy.uncontained": "uncontained: {reason}; this run gets no systemd memory or runtime limit, and the slot is held until its process group is empty",
+  "cli.services_heavy.scope_required": "refused: a contained run is required (--require-scope or {env_name}=require) but no systemd user scope is available ({reason}); command not started"
 }

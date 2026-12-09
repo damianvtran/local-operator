@@ -214,20 +214,28 @@ def test_run_propagates_the_exit_code(env: dict[str, str]) -> None:
     assert _slot_free()
 
 
-def test_slot_frees_even_when_the_command_leaves_a_process_behind(
+def test_a_process_the_command_leaves_behind_keeps_the_slot_until_it_ends(
     env: dict[str, str], tmp_path: Path
 ) -> None:
-    # The leftover inherits the lock descriptor; only the explicit release
-    # (LOCK_UN) frees the slot for every duplicate, not just closing ours.
+    # Before heavy_scope, the slot was freed as soon as `sh` exited, while the
+    # leftover kept working (the node-2 early release). Now the run is over
+    # only when the leftover is too. The LOCK_UN-for-every-duplicate property
+    # this cell used to cover moved to test_heavy_scope's setsid-escape cell,
+    # the one case where a leftover can still outlive the hold.
     pid_file = tmp_path / "leftover.pid"
     proc = _lop(env, "run", "--", "sh", "-c", f"sleep 30 >/dev/null 2>&1 & echo $! > {pid_file}")
-    proc.communicate(timeout=60)
-    leftover = int(pid_file.read_text())
     try:
-        assert proc.returncode == 0
-        assert _slot_free()
-    finally:
+        _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+        leftover = int(pid_file.read_text())
+        time.sleep(1.0)  # `sh` has long exited by now
+        assert proc.poll() is None
+        assert not _slot_free()
         os.kill(leftover, signal.SIGKILL)
+        proc.communicate(timeout=30)
+    finally:
+        _reap(proc)
+    assert proc.returncode == 0
+    assert _slot_free()
 
 
 def test_sigterm_releases_the_slot_and_ends_the_child(env: dict[str, str]) -> None:

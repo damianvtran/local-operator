@@ -260,6 +260,17 @@ def _add_services_heavy_parser(
         metavar="WHEN",
         help=_shv.start_by().envelope(locale=help_locale)["text"],
     )
+    # Refuse (exit 69) instead of running uncontained when no systemd user
+    # scope can hold the run (local_operator/heavy_scope.py); the same switch
+    # as LOCAL_OPERATOR_HEAVY_SCOPE=require, for one invocation.
+    run.add_argument(
+        "--require-scope",
+        action="store_true",
+        default=False,
+        help=_shv.require_scope(env_name="LOCAL_OPERATOR_HEAVY_SCOPE").envelope(locale=help_locale)[
+            "text"
+        ],
+    )
     # REMAINDER after `--`: the wrapped command's own flags (`pytest -x`) must
     # reach it untouched instead of being parsed as lop's.
     run.add_argument(
@@ -20355,6 +20366,7 @@ def main() -> int:
                         argv,
                         getattr(args, "timeout", None),
                         start_by=getattr(args, "start_by", None),
+                        require_scope=bool(getattr(args, "require_scope", False)),
                     )
                 if heavy == "status":
                     return heavy_cli.status_command()

@@ -1434,12 +1434,21 @@ class Lease:
         # an unexpected path must not keep the machine's slot until exit.
         self.release()
 
-    def release(self, exit_code: int | None = None) -> None:
+    def release(self, exit_code: int | None = None, extra: Mapping[str, Any] | None = None) -> None:
         """Free the slot; ``exit_code`` is the command's, for the audit line.
 
         A negative ``exit_code`` (asyncio/Popen's ``-N``, "killed by signal N")
         is logged as the shell's ``128 + N`` — see :func:`shell_exit_code` —
         so the trail reads the same whichever path held the slot.
+
+        ``extra`` adds fields to the ``release`` row (``heavy run``'s scope
+        evidence: unit, result, memory peak, linger, containment, whether
+        teardown was proven — see :mod:`local_operator.heavy_scope`). They are
+        appended as new top-level keys so existing readers, which look up the
+        fields they know and render the rest generically
+        (:func:`heavy_audit.describe`), keep working; a key that collides with
+        a core field (``slot``, ``held_s``, ``exit``, ``pid`` …) is ignored so
+        evidence can never overwrite the lease's own record.
         """
         fd, self._fd = self._fd, None
         if fd is None:
@@ -1469,14 +1478,15 @@ class Lease:
         # serialization is proved by intervals (take ts + waited, release ts -
         # held_s), not by line order.
         if self._audit is not None:
-            heavy_audit.record(
-                self._record_path.parent,
-                "release",
-                slot=self.slot,
-                held_s=round(time.monotonic() - self._taken, 3),
-                exit=shell_exit_code(exit_code),
+            core: dict[str, Any] = {
+                "slot": self.slot,
+                "held_s": round(time.monotonic() - self._taken, 3),
+                "exit": shell_exit_code(exit_code),
                 **self._audit,
-            )
+            }
+            reserved = {*core, "ts", "event"}
+            added = {k: v for k, v in (extra or {}).items() if k not in reserved}
+            heavy_audit.record(self._record_path.parent, "release", **core, **added)
 
 
 class InheritedLease:
@@ -1508,7 +1518,7 @@ class InheritedLease:
     def note_pgid(self, pgid: int | None) -> None:
         """No-op: the record is the ancestor's, and names the ancestor's group."""
 
-    def release(self, exit_code: int | None = None) -> None:
+    def release(self, exit_code: int | None = None, extra: Mapping[str, Any] | None = None) -> None:
         """No-op, deliberately (see the class docstring)."""
 
     def marker(self) -> str:
