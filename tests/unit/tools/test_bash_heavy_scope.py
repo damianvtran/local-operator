@@ -3,7 +3,7 @@
 Why these cells exist: a heavy bash call took the machine's heavy-job slot but
 ran in the runtime's own service cgroup with ``memory.max=max``, so only the
 SAMPLED RSS guard stood between a fast allocation and a node-wide OOM. The
-call now runs under ``systemd-run --user --scope -p MemoryMax=<budget>`` like
+call now runs under ``systemd-run --user --scope -p MemoryMax=<limit>`` like
 ``lop services heavy run`` (#5008). The cells pin the release owner's
 conditions: the argv, the ceiling, a fallback that runs the command exactly
 once, a byte-identical command environment in both env-policy modes, which
@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import sys
 import textwrap
 import time
@@ -74,8 +73,25 @@ _FAKE_SYSTEMD_RUN = textwrap.dedent("""\
     """)
 
 
+#: The host RAM the fake fixture reports: half of it (8192 MiB) is the cap.
+_HOST_MB = 16384
+
+
+class FakeWatch:
+    """A scripted :class:`heavy_scope.BashScopeWatch`: the verdict a cell chose."""
+
+    def __init__(self, verdict: heavy_scope.Verdict) -> None:
+        self.verdict = verdict
+
+    def quick(self, timeout: float = 0) -> heavy_scope.Verdict:
+        return self.verdict
+
+    def final(self, timeout: float) -> heavy_scope.Verdict:
+        return self.verdict
+
+
 class FakeSystemd:
-    """The fake ``systemd-run`` on PATH, its mode switch and its call log."""
+    """The fake ``systemd-run`` (a fixed system dir, also first on PATH), its mode and log."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -123,18 +139,31 @@ def fake(env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSyst
     monkeypatch.setattr(builtin, "_bash_scope_platform", lambda: True)
     monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: heavy_scope.Probe(True))
     monkeypatch.setattr(heavy_scope, "SCOPE_START_TIMEOUT_S", 2.0)
-    verdicts: list[str] = []
-
-    def verdict(unit: str, cgroup: str) -> heavy_scope.Verdict:
-        verdicts.append(unit)
-        return heavy_scope.Verdict("collected")
-
-    monkeypatch.setattr(heavy_scope, "verdict", verdict)
+    # S-5: the launcher comes from fixed system dirs; the fake's dir is one here.
+    monkeypatch.setattr(
+        heavy_scope, "SYSTEM_BIN_DIRS", (str(fake.root), *heavy_scope.SYSTEM_BIN_DIRS)
+    )
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: _HOST_MB)
+    _verdict(monkeypatch, "collected")
     resets: list[str] = []
+    stops: list[str] = []
     monkeypatch.setattr(heavy_scope, "reset_failed", resets.append)
-    fake.verdicts = verdicts  # type: ignore[attr-defined]
+    monkeypatch.setattr(heavy_scope, "stop_own_unit", stops.append)
     fake.resets = resets  # type: ignore[attr-defined]
+    fake.stops = stops  # type: ignore[attr-defined]
     return fake
+
+
+def _verdict(monkeypatch: pytest.MonkeyPatch, result: str, **fields: Any) -> list[str]:
+    """Every watch opened from now on returns ``Verdict(result, **fields)``; units logged."""
+    watched: list[str] = []
+
+    def watch(unit: str, cgroup: str, **_kw: Any) -> FakeWatch:
+        watched.append(unit)
+        return FakeWatch(heavy_scope.Verdict(result, **fields))
+
+    monkeypatch.setattr(heavy_scope, "watch_bash_scope", watch)
+    return watched
 
 
 def _text(result: Any) -> str:
@@ -192,11 +221,13 @@ def test_heavy_call_runs_under_memory_max_with_no_swap(
     from local_operator.tools.builtin import _configured_bash_shell, resolve_bash_shell
 
     command = "echo ran" + HEAVY_TAIL
+    watched = _verdict(monkeypatch, "collected")
     result = _run({"command": command, "memory_mb": 2048})
     assert not result.is_error and "ran" in _text(result), _text(result)
     (call,) = fake.calls()
     argv = call["argv"]
-    assert ["-p", "MemoryMax=2048M"] == argv[argv.index("MemoryMax=2048M") - 1 :][:2]
+    # The budget is 2048; the kernel limit is the shared rule: max(x1.25, +512).
+    assert ["-p", "MemoryMax=2560M"] == argv[argv.index("MemoryMax=2560M") - 1 :][:2]
     assert "MemorySwapMax=0" in argv
     assert f"RuntimeMaxSec={heavy_scope.RUNTIME_MAX_MAX_S}" in argv
     assert "--description=lop heavy bash call" in argv
@@ -210,11 +241,17 @@ def test_heavy_call_runs_under_memory_max_with_no_swap(
     details = result.details or {}
     assert details["heavy_scope_contained"] == "scope"
     assert details["heavy_scope_unit"] == unit
-    assert details["heavy_scope_memory_max_mb"] == 2048
+    assert details["heavy_scope_memory_max_mb"] == 2560
+    assert details["heavy_scope_memory_budget_mb"] == 2048
     (row,) = _releases()
     assert row["contained"] == "scope" and row["unit"] == unit
-    assert row["memory_max_mb"] == 2048 and row["scope_result"] == "collected"
-    assert fake.verdicts == [unit]  # type: ignore[attr-defined]
+    assert row["memory_max_mb"] == 2560 and row["memory_budget_mb"] == 2048
+    assert row["scope_result"] == "collected"
+    # N1: the bash path's row carries its RuntimeMaxSec too.
+    assert row["runtime_max_s"] == heavy_scope.RUNTIME_MAX_MAX_S
+    assert watched == [unit]
+    # The worker sizing / guard budget is unchanged (the env carries the budget).
+    assert "memory:" not in _text(result)
 
 
 def test_non_heavy_call_argv_is_unchanged(
@@ -239,9 +276,11 @@ def test_heavy_memory_mb_zero_gets_the_budget_as_its_ceiling(fake: FakeSystemd) 
     )
     mem = int(_text(result).split("mem=", 1)[1].split()[0])
     assert mem > 0
+    limit = heavy_scope.scope_ceiling(mem, total_mb=_HOST_MB).limit_mb
     (call,) = fake.calls()
-    assert f"MemoryMax={mem}M" in call["argv"]
-    assert (result.details or {})["heavy_scope_memory_max_mb"] == mem
+    assert f"MemoryMax={limit}M" in call["argv"]
+    assert (result.details or {})["heavy_scope_memory_max_mb"] == limit
+    assert (result.details or {})["heavy_scope_memory_budget_mb"] == mem
 
 
 def test_memory_master_switch_off_means_no_scope(fake: FakeSystemd) -> None:
@@ -273,9 +312,21 @@ def test_a_scope_that_never_starts_runs_the_command_exactly_once(
     assert counter.read_text() == "x\n"
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
-    assert fake.resets == [unit]  # type: ignore[attr-defined]
+    if mode == "hang":
+        # M2: killed during the start, so its own unit is stopped, then unloaded.
+        assert fake.stops == [unit] and fake.resets == []  # type: ignore[attr-defined]
+    else:
+        # systemd-run exited by itself: reset-failed only, never a stop (a
+        # name collision would otherwise end someone else's unit).
+        assert fake.resets == [unit] and fake.stops == []  # type: ignore[attr-defined]
     details = result.details or {}
     assert details["heavy_scope_uncontained_reason"] == reason
+    # S-4: after a successful probe the failed start is an anomaly: ONE line.
+    notes = [line for line in _text(result).splitlines() if line.startswith("note: the kernel")]
+    assert notes == [
+        f"note: the kernel memory limit was not applied to this call ({reason}); "
+        "it ran under the sampled memory guard only."
+    ]
     (row,) = _releases()
     assert row["contained"] == "uncontained" and row["uncontained_reason"] == reason
 
@@ -425,31 +476,38 @@ def test_the_report_pipe_never_reaches_the_shell_but_the_slot_fd_does(
 
 
 def _oom(monkeypatch: pytest.MonkeyPatch, result: str = "oom-kill") -> None:
-    monkeypatch.setattr(
-        heavy_scope,
-        "verdict",
-        lambda unit, cgroup: heavy_scope.Verdict(
-            result, oom_kills=1 if result == "oom-kill" else 0, memory_peak_bytes=2048 * _MIB
-        ),
+    _verdict(
+        monkeypatch,
+        result,
+        oom_kills=1 if result == "oom-kill" else 0,
+        memory_peak_bytes=2560 * _MIB,
+        peak_source=heavy_scope.PEAK_KERNEL,
     )
+
+
+#: The head line for a kernel kill of a 2048 MiB budget (2560 MiB limit).
+_KERNEL_KILL_HEAD = (
+    "MEMORY LIMIT EXCEEDED: the kernel stopped this command (budget 2048 MiB, kernel limit "
+    "2560 MiB, which also counts temp-filesystem writes and file cache); the exit code "
+    "(-9/-15) is that kill; the session is fine. Pass a larger memory_mb or reduce peak memory."
+)
 
 
 def test_a_kernel_kill_heads_the_foreground_result(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _oom(monkeypatch)
-    result = _run({"command": "echo partial; exit 137" + HEAVY_TAIL, "memory_mb": 2048})
+    result = _run({"command": "echo partial; kill -9 $$" + HEAVY_TAIL, "memory_mb": 2048})
     text = _text(result)
     assert result.is_error
-    assert text.startswith(
-        "MEMORY LIMIT EXCEEDED: the kernel stopped this command at its memory limit of "
-        "2048 MiB; the exit code (137/143) is that kill; the session is fine. Pass a larger "
-        "memory_mb or reduce peak memory."
-    ), text
-    assert "exit code: 137" in text and "partial" in text
+    assert text.startswith(_KERNEL_KILL_HEAD), text
+    # The wording names the code this result's own exit line shows.
+    assert "exit code: -9" in text and "partial" in text
     details = result.details or {}
     assert details["memory_exceeded"] is True
-    assert details["memory_ceiling_bytes"] == 2048 * _MIB
+    # The scope's LIMIT, not the budget, is the ceiling that was hit.
+    assert details["memory_ceiling_bytes"] == 2560 * _MIB
+    assert details["memory_budget_bytes"] == 2048 * _MIB
     assert details["scope_result"] == "oom-kill"
     assert details["unit"].startswith(heavy_scope.UNIT_PREFIX)
     assert "tmpfs" in details["memory_accounting"] and "RSS" in details["memory_accounting"]
@@ -478,10 +536,10 @@ async def test_a_kernel_kill_heads_the_background_result(
             await asyncio.sleep(0.05)
         assert job is not None
         text = job.result_text or job.error_text or ""
-        assert text.startswith("MEMORY LIMIT EXCEEDED: the kernel stopped this command"), text
+        assert text.startswith(_KERNEL_KILL_HEAD), text
         details = job.latest_details or {}
         assert details["memory_exceeded"] is True and details["scope_result"] == "oom-kill"
-        assert details["memory_ceiling_bytes"] == 2048 * _MIB
+        assert details["memory_ceiling_bytes"] == 2560 * _MIB
     finally:
         await manager.dispose()
 
@@ -521,7 +579,17 @@ def _forbid_scope_module(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("heavy_scope must not be invoked on this host")
 
-    for name in ("probe", "mode", "bash_scope_enabled", "scope_argv", "bash_unit_name", "verdict"):
+    names = (
+        "probe",
+        "mode",
+        "bash_scope_enabled",
+        "scope_argv",
+        "bash_unit_name",
+        "watch_bash_scope",
+        "system_binary",
+        "scope_ceiling",
+    )
+    for name in names:
         monkeypatch.setattr(heavy_scope, name, boom)
 
 
@@ -553,37 +621,257 @@ def test_macos_never_invokes_the_scope_module(env: Path, monkeypatch: pytest.Mon
     _assert_unscoped(monkeypatch)
 
 
+# -- the ceiling rule, clamping and bad values (S-1) ------------------------------------
+
+
+def test_a_budget_above_half_of_ram_is_clamped_and_the_result_says_so(fake: FakeSystemd) -> None:
+    """memory_mb=1e7 used to ask systemd for a 10 TB MemoryMax; now it is clamped."""
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 1e7})
+    assert "ran" in _text(result), _text(result)
+    (call,) = fake.calls()
+    assert f"MemoryMax={_HOST_MB // 2}M" in call["argv"]
+    lines = _text(result).splitlines()
+    assert lines[0].startswith("exit code: ")
+    assert lines[1] == (
+        f"memory: requested 10000000 MiB, limit {_HOST_MB // 2} MiB "
+        "(the kernel limit is capped at half of this machine's RAM)"
+    )
+    # The budget itself is unchanged: the sampled guard and the export keep it.
+    assert (result.details or {})["heavy_scope_memory_budget_mb"] == 10_000_000
+
+
+def test_an_exabyte_request_runs_clamped_not_uncontained(fake: FakeSystemd) -> None:
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 1e15})
+    details = result.details or {}
+    assert details["heavy_scope_contained"] == "scope", _text(result)
+    assert details["heavy_scope_memory_max_mb"] == _HOST_MB // 2
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_non_finite_memory_mb_is_refused_before_anything_runs(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, bad: float
+) -> None:
+    spawned = _spy_spawns(monkeypatch)
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": bad})
+    assert result.is_error and "finite" in _text(result), _text(result)
+    assert spawned == [] and fake.calls() == []
+
+
+# -- the launcher never comes from PATH (S-5) --------------------------------------------
+
+
+def test_a_systemd_run_only_on_path_is_never_used(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    empty = tmp_path / "no-system-bin"
+    empty.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(empty),))
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert not result.is_error and "ran" in _text(result)
+    assert fake.calls() == []  # the PATH impostor never ran
+    reason = (result.details or {})["heavy_scope_uncontained_reason"]
+    assert reason == "systemd-run-not-in-system-dirs"
+
+
+# -- aborts and late starts (M2, M3, m3) ---------------------------------------------------
+
+
+def test_an_abort_after_the_scope_started_returns_the_aborted_error(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M3: an abort in the start window ends the call as ABORTED even if the scope started."""
+    from local_operator.harness.types import AbortSignal
+    from local_operator.tools.builtin import FAULT_ABORTED, FAULT_KEY
+
+    signal = AbortSignal()
+    real = heavy_scope.read_report
+
+    def started_then_aborted(fd: int, timeout: float | None = None, **kw: Any) -> Any:
+        report = real(fd, timeout, **kw)  # the S line arrived: the scope started
+        signal.abort("operator")
+        time.sleep(0.3)  # the start loop sees the abort before this returns
+        return report
+
+    monkeypatch.setattr(heavy_scope, "read_report", started_then_aborted)
+    marker = tmp_path / "ran"
+
+    async def call() -> Any:
+        from local_operator.tools import builtin
+
+        return await builtin.execute_bash(
+            "t",
+            {"command": f"sleep 5; touch {marker}" + HEAVY_TAIL, "memory_mb": 2048},
+            signal,
+            None,
+            None,
+        )
+
+    result = asyncio.run(call())
+    assert result.is_error, _text(result)
+    assert (result.details or {}).get(FAULT_KEY) == FAULT_ABORTED
+    assert _text(result).startswith("aborted (operator)")
+    (call_,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call_["argv"] if a.startswith("--unit="))
+    # M2: a kill during the start stops and unloads the call's own unit.
+    assert fake.stops == [unit] and fake.resets == []  # type: ignore[attr-defined]
+    time.sleep(0.2)
+    assert not marker.exists()
+
+
+def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """m3: an S line found by the post-kill drain means the command DID start."""
+    fake.mode("hang")
+
+    def late(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
+        time.sleep(0.5)  # the (hanging) launcher has logged its call by now
+        if on_timeout is not None:
+            on_timeout()
+        return heavy_scope.StartReport("/fake.slice/x.scope", None, True, started_late=True)
+
+    monkeypatch.setattr(heavy_scope, "read_report", late)
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error and "start timed out" in _text(result), _text(result)
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
+    assert not counter.exists()
+    (call,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
+    assert fake.stops == [unit]  # type: ignore[attr-defined]
+
+
+# -- a lifted ceiling is not "contained" (S-2) ----------------------------------------------
+
+
+def test_a_lifted_ceiling_is_recorded_as_uncontained(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _verdict(monkeypatch, "collected", memory_max_at_exit="max", ceiling_lifted=True)
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    details = result.details or {}
+    assert details["heavy_scope_contained"] == "uncontained"
+    assert details["heavy_scope_uncontained_reason"] == heavy_scope.CEILING_LIFTED
+    assert details["heavy_scope_memory_max_at_exit"] == "max"
+    (row,) = _releases()
+    assert row["contained"] == "uncontained" and row["ceiling_lifted"] is True
+    assert row["uncontained_reason"] == heavy_scope.CEILING_LIFTED
+
+
 # -- a real scope --------------------------------------------------------------------
 
 _SCOPE = heavy_outer_scope.fresh_probe()
-
-
-@pytest.mark.skipif(
-    not _SCOPE.available or shutil.which("systemd-run") is None,
+_needs_real_scope = pytest.mark.skipif(
+    not _SCOPE.available or heavy_scope.system_binary("systemd-run") is None,
     reason=f"no systemd user scope here ({_SCOPE.reason})",
 )
-def test_real_scope_kills_an_allocation_past_its_ceiling_with_the_message(env: Path) -> None:
-    """64 MiB scope, 256 MiB allocation: the kernel (or, rarely, the guard) stops it."""
-    allocate = (
-        f"{sys.executable} -c 'b = bytearray(256 * 1024 * 1024)\n"
-        "for i in range(0, len(b), 4096): b[i] = 1'"
+
+
+def _unit_state(unit: str) -> str:
+    _, state = heavy_scope._run_quiet(
+        ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState"]
     )
+    return state
+
+
+@_needs_real_scope
+def test_real_scope_kills_an_allocation_past_its_ceiling_with_the_message(env: Path) -> None:
+    """64 MiB budget -> 576 MiB kernel limit; 800 MiB written to tmpfs crosses it.
+
+    tmpfs pages are charged to the scope but are no process's RSS, so the
+    sampled guard (64 MiB of RSS) never sees them: the kernel limit is the one
+    that fires, which is the case the head line's accounting clause describes.
+    """
+    shm = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(os.environ["TMPDIR"])
+    blob = shm / f"lop-heavy-scope-test-{os.getpid()}-{time.monotonic_ns()}"
+    write = f"head -c 800M /dev/zero > {blob}"
     started = time.monotonic()
-    result = _run({"command": allocate + HEAVY_TAIL, "memory_mb": 64})
+    try:
+        result = _run({"command": write + HEAVY_TAIL, "memory_mb": 64})
+    finally:
+        blob.unlink(missing_ok=True)  # tmpfs pages outlive the scope until removed
     assert time.monotonic() - started < 60
     text = _text(result)
-    assert result.is_error and text.startswith("MEMORY LIMIT EXCEEDED"), text
+    limit = heavy_scope.scope_ceiling(64).limit_mb
+    assert result.is_error and text.startswith(
+        f"MEMORY LIMIT EXCEEDED: the kernel stopped this command (budget 64 MiB, kernel limit "
+        f"{limit} MiB, which also counts temp-filesystem writes and file cache)"
+    ), text
     details = result.details or {}
-    assert details["memory_exceeded"] is True
+    assert details["memory_exceeded"] is True and details["scope_result"] == "oom-kill"
     assert details["heavy_scope_contained"] == "scope"
-    if "scope_result" in details:  # the kernel, not the sampled guard, fired
-        assert details["scope_result"] == "oom-kill"
-        assert details["memory_ceiling_bytes"] == 64 * _MIB
-        assert "the kernel stopped this command at its memory limit of 64 MiB" in text
+    assert details["memory_ceiling_bytes"] == limit * _MIB
     (row,) = _releases()
-    assert row["contained"] == "scope" and row["memory_max_mb"] == 64
-    # The call's own failed unit was unloaded at once (release condition d).
-    _, state = heavy_scope._run_quiet(
-        ["systemctl", "--user", "show", row["unit"], "-p", "LoadState"]
+    assert row["contained"] == "scope" and row["memory_max_mb"] == limit
+    assert row["memory_budget_mb"] == 64 and row["scope_result"] == "oom-kill"
+    # m2: the watch was open from the start report, so the row has a figure
+    # (the kernel's final peak when the read wins the race with systemd's
+    # rmdir, else the sampled lower bound, named as such), never ``none``.
+    assert row["peak_source"] != heavy_scope.PEAK_NONE
+    if row["peak_source"] == heavy_scope.PEAK_SAMPLED:
+        assert row["memory_sampled_max_bytes"] > 0 and "memory_peak_bytes" not in row
+    else:
+        assert row["memory_peak_bytes"] > 0
+    # The call's own failed unit was unloaded (release condition d).
+    assert "LoadState=loaded" not in _unit_state(row["unit"])
+
+
+@_needs_real_scope
+def test_real_scope_lifted_by_the_command_is_not_recorded_as_contained(env: Path) -> None:
+    """S-2, measured escape: the command lifts its own unit's MemoryMax."""
+    lift = (
+        'u=$(basename "$(cut -d: -f3 /proc/self/cgroup)"); '
+        'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" '
+        'systemctl --user set-property --runtime "$u" MemoryMax=infinity || exit 3; '
+        "echo lifted; sleep 2"
     )
-    assert "LoadState=loaded" not in state, state
+    # The sleep keeps the scope alive across the watch's idle re-read: memory.max
+    # sends no event, and the read at the emptying races systemd's rmdir.
+    result = _run({"command": lift + HEAVY_TAIL, "memory_mb": 256})
+    assert "lifted" in _text(result), _text(result)
+    details = result.details or {}
+    assert details["heavy_scope_contained"] == "uncontained", details
+    assert details["heavy_scope_uncontained_reason"] == heavy_scope.CEILING_LIFTED
+    assert details["heavy_scope_memory_max_at_exit"] == "max"
+
+
+@_needs_real_scope
+def test_real_scope_aborted_in_its_start_window_leaves_no_unit(
+    env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2 + M3 on a real systemd: aborted, and the call's unit is gone afterwards."""
+    from local_operator.harness.types import AbortSignal
+    from local_operator.tools.builtin import FAULT_ABORTED, FAULT_KEY
+
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: _SCOPE)
+    signal = AbortSignal()
+    real = heavy_scope.read_report
+    units: list[str] = []
+    real_name = heavy_scope.bash_unit_name
+
+    def name(*a: Any, **kw: Any) -> str:
+        units.append(real_name(*a, **kw))
+        return units[-1]
+
+    def started_then_aborted(fd: int, timeout: float | None = None, **kw: Any) -> Any:
+        report = real(fd, timeout, **kw)
+        signal.abort("operator")
+        time.sleep(0.3)
+        return report
+
+    monkeypatch.setattr(heavy_scope, "bash_unit_name", name)
+    monkeypatch.setattr(heavy_scope, "read_report", started_then_aborted)
+
+    async def call() -> Any:
+        from local_operator.tools import builtin
+
+        return await builtin.execute_bash(
+            "t", {"command": "sleep 30" + HEAVY_TAIL, "memory_mb": 256}, signal, None, None
+        )
+
+    result = asyncio.run(call())
+    assert result.is_error and (result.details or {}).get(FAULT_KEY) == FAULT_ABORTED
+    (unit,) = units
+    state = _unit_state(unit)
+    assert "ActiveState=active" not in state and "LoadState=loaded" not in state, state

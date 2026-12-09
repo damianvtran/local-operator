@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "202193042f6165fd8053b75f64595e748ed5b63d4a0ba13411351d4b8bf00606",
+  "history_sha256": "7d60a1370e1528ef3884d643e6b73eb2808a3634ba97945484bc452f8977965d",
   "entries": [
     {
       "locale": "hi",
@@ -7902,27 +7902,6 @@
       },
       "status": "passed",
       "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
-    },
-    {
-      "locale": "hi",
-      "namespace": "wire.settings",
-      "source_sha256": "d3500a3a870a0bddc5ef3c655145272e97f968d5c5932e2ce7d28db295ef7c62",
-      "context_sha256": "6d34d856398304696c1085be17293d722576d6761a7abe6b83e55525f8991bc9",
-      "target_sha256": "ebf81f2d87d37489c44e5602fa1fc274801a8782edb0beec36c6e0bb199adb80",
-      "translator": {
-        "agent": "local-operator i18n translator agent (direct LLM translation, no MT service), session 6edbc012a373; did not author the English source (commit c5e921ed8)",
-        "session": "6edbc012a373",
-        "model": "anthropic/claude-opus-5-5",
-        "fallback": "none observed",
-        "date": "2026-12-09"
-      },
-      "auditor": {
-        "agent": null,
-        "model": null,
-        "result": "pending"
-      },
-      "status": "translated",
-      "note": "Translator-only receipt for PR #5026 (feat/heavy-bash-calls-scoped, base head c5e921ed8): 4 new keys bash_heavy_jobs_scope.label, .help, .choice.true.description, .choice.false.description added to the namespace; all other hi wire.settings values are byte-identical to the prior target (sha256 d47d58b11e42c42f924aefc63f3e248191fb6422d7020ca38b57181e4efc5270) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and hi must not ship wire.settings until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/hi.md. No placeholders or ICU in the new keys. Kept literal: Linux, bash. आप register; nukta kept; Linux and bash kept Latin; kernel → कर्नेल; job → जॉब (भारी जॉब, as bash_heavy_jobs_enabled.label); memory guard → मेमोरी गार्ड (as shipped bash_memory_limit_mb.help गार्ड); 'sampled' → सैंपलिंग वाला; label 12/29 cells. No rendered, pseudo or native audit claimed."
     }
   ]
 }

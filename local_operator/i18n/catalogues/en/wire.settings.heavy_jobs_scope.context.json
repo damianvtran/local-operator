@@ -1,0 +1,23 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short lowercase fragment shown beside the 'off' choice: only the harness's periodic (sampled) memory check remains."
+  },
+  "wire.settings.heavy_jobs_scope.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short lowercase fragment shown beside the 'on' choice: the operating system kernel enforces the memory limit."
+  },
+  "wire.settings.heavy_jobs_scope.help": {
+    "role": "settings row help",
+    "tone": "plain, precise",
+    "note": "'bash tool' is the product's shell-command tool; keep 'bash' untranslated. 'kernel' = the operating system kernel. Only Linux hosts have this limit. 'headroom' = extra room above the budget. 'ceiling, not a security boundary' must stay explicit: the limit stops accidents, not a command that deliberately removes it. 'operator' = the human who runs this machine, as opposed to the AI agent."
+  },
+  "wire.settings.heavy_jobs_scope.label": {
+    "role": "settings row label",
+    "tone": "plain",
+    "maxCells": 29,
+    "note": "On/off switch for the per-command kernel memory limit on heavy jobs; 29 cells is the settings page's label budget."
+  }
+}

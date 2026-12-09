@@ -349,13 +349,93 @@ def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
     ],
 )
 def test_memory_max_reuses_the_callers_ceiling(
-    argv: list[str], inherited: str | None, expected: tuple[int | None, str]
+    argv: list[str],
+    inherited: str | None,
+    expected: tuple[int | None, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The stated figure is the BUDGET; MemoryMax is the shared ceiling rule of it."""
     from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
 
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
     environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
     limits = heavy_scope.resolve_limits(argv, environ)
-    assert (limits.memory_max_mb, limits.memory_source) == expected
+    budget, source = expected
+    scope = None if budget is None else heavy_scope.scope_ceiling(budget, total_mb=32768).limit_mb
+    assert (limits.memory_max_mb, limits.memory_source) == (scope, source)
+
+
+# -- the shared ceiling rule (PR #5026, release owner): x1.25, >= +512, <= RAM/2 ---
+
+
+@pytest.mark.parametrize(
+    ("budget", "total", "limit"),
+    [
+        (1024, 16384, 1536),  # +512 floor beats x1.25 (1280)
+        (2048, 16384, 2560),  # equal
+        (4096, 16384, 5120),  # x1.25 beats +512
+        (6000, 9814, 4907),  # node2: heavy run's default, capped at half of RAM
+        (4000, 9814, 4907),  # the half-RAM cap wins over the headroom (5000)
+        (10_000_000, 16384, 8192),  # memory_mb=1e7 no longer asks for 10 TB
+        (64, 16384, 576),
+    ],
+)
+def test_scope_ceiling_rule(budget: int, total: int, limit: int) -> None:
+    ceiling = heavy_scope.scope_ceiling(budget, total_mb=total)
+    assert (ceiling.budget_mb, ceiling.limit_mb, ceiling.cap_mb) == (budget, limit, total // 2)
+    assert ceiling.clamped is (budget > total // 2)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("-inf"), float("nan"), True, "64"])
+def test_scope_ceiling_refuses_what_must_never_reach_systemd_run(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        heavy_scope.scope_ceiling(bad, total_mb=16384)
+
+
+def test_heavy_runs_default_uses_the_shared_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``heavy run``'s DEFAULT_MEMORY_MAX_MB goes through the same rule (node2: 4907)."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 9814)
+    limits = heavy_scope.resolve_limits(["make", "test"], {})
+    assert limits.memory_max_mb == 4907 and limits.memory_source == "default"
+
+
+def test_system_binary_never_reads_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    impostor = tmp_path / "onpath"
+    impostor.mkdir()
+    fake = impostor / "systemd-run"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{impostor}{os.pathsep}{os.environ.get('PATH', '')}")
+    system = tmp_path / "sys"
+    system.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(system),))
+    assert heavy_scope.system_binary("systemd-run") is None
+    real = system / "systemd-run"
+    real.write_text("#!/bin/sh\nexit 0\n")
+    real.chmod(0o755)
+    assert heavy_scope.system_binary("systemd-run") == str(real)
+
+
+def test_a_late_start_report_is_seen_after_the_kill() -> None:
+    """m3: the attempt is killed FIRST, then the pipe is drained without blocking."""
+    read_fd, write_fd = os.pipe()
+    order: list[str] = []
+
+    def kill() -> None:
+        order.append("kill")
+        # The trampoline wrote its S line between the deadline and the kill.
+        os.write(write_fd, b"S/app.slice/lop-heavy-0-1-2.scope\n")
+
+    try:
+        started = time.monotonic()
+        report = heavy_scope.read_report(read_fd, 0.2, on_timeout=kill)
+        assert time.monotonic() - started < 2.0  # the drain never blocked on the open pipe
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert order == ["kill"]
+    assert report.timed_out and report.started_late
+    assert report.cgroup == "/app.slice/lop-heavy-0-1-2.scope"
 
 
 def test_runtime_max_default_is_two_hours() -> None:
@@ -1455,23 +1535,27 @@ def test_real_cli_runtime_max_stops_the_run_with_its_own_code(env: dict[str, str
     assert _slot_free()
 
 
-# -- the bash tool's verdict (heavy_scope.verdict) --------------------------------------
+# -- the bash tool's watch (heavy_scope.BashScopeWatch) ------------------------------
 #
-# The bash tool reads ONE verdict when its shell exits. It must never wait on
-# leftovers that outlive the shell (they stay capped in the scope for the
-# stray-scope check), and it must unload the call's own failed unit at once.
+# The bash tool's watch (BashScopeWatch, PR #5026): the result needs only the
+# oom flag, read with NO systemctl call when the scope emptied without a kill
+# (M1); a kill or a vanished cgroup is settled and the unit unloaded (m1, d);
+# leftovers are never waited for; a lifted ceiling or a shell that left is
+# recorded (S-2).
+
+_UNIT = "lop-heavy-0-1-3.scope"
 
 
-def _verdict_fixture(
+def _watch_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     files: dict[str, str] | None,
     shows: list[str],
-) -> list[list[str]]:
+) -> tuple[Path, list[list[str]]]:
     """A fake cgroup root (``files`` or no cgroup dir at all) and a scripted systemctl."""
     monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", tmp_path)
+    cgroup = tmp_path / "app.slice" / _UNIT
     if files is not None:
-        cgroup = tmp_path / "app.slice" / "lop-heavy-0-1-3.scope"
         cgroup.mkdir(parents=True)
         for name, text in files.items():
             (cgroup / name).write_text(text)
@@ -1484,68 +1568,127 @@ def _verdict_fixture(
         return 0, ""
 
     monkeypatch.setattr(heavy_scope, "_run_quiet", run_quiet)
-    return calls
+    return cgroup, calls
 
 
-def test_verdict_does_not_wait_on_a_still_populated_scope(
+def _open_watch(limit_mb: int | None = 64, pid: int | None = None) -> Any:
+    return heavy_scope.watch_bash_scope(
+        _UNIT, f"/app.slice/{_UNIT}", pid=pid, limit_mb=limit_mb, runtime_max_s=3600
+    )
+
+
+def test_watch_does_not_wait_on_leftovers_then_unloads_their_failed_unit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 0\n"}
-    calls = _verdict_fixture(
-        tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=active\nResult=success\n"]
+    cgroup, calls = _watch_fixture(
+        tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=failed\nResult=oom-kill\n"]
     )
+    watch = _open_watch()
     started = time.monotonic()
-    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    found = watch.quick()
     assert time.monotonic() - started < 1.0  # never RESULT_SETTLE_S
     assert found.scope_result == heavy_scope.SCOPE_POPULATED and found.populated
-    assert not [c for c in calls if "reset-failed" in c]
+    assert calls == []
+    # m1: the leftover is later OOM-killed; the watch settles and unloads it.
+    (cgroup / "memory.events").write_text("oom_kill 1\n")
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    final = watch.final(10.0)
+    assert final is not None and final.scope_result == "oom-kill"
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
 
 
-def test_verdict_reports_a_kill_in_a_populated_scope_without_waiting(
+def test_watch_reports_a_kill_in_a_populated_scope_without_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 2\n"}
-    _verdict_fixture(tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=active\n"])
-    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    found = _open_watch().quick()
     assert found.oom_killed and found.oom_kills == 2
+    assert calls == []
 
 
-def test_verdict_resets_the_calls_own_failed_and_empty_unit(
+def test_watch_emptied_scope_without_a_kill_needs_no_systemctl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls = _verdict_fixture(
-        tmp_path, monkeypatch, None, ["LoadState=loaded\nActiveState=failed\nResult=oom-kill\n"]
-    )
-    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
-    assert found.scope_result == "oom-kill"
-    assert ["systemctl", "--user", "reset-failed", "lop-heavy-0-1-3.scope"] in calls
+    """M1: cgroup present + populated 0 + oom_kill 0 is ``collected``, no settle sleep."""
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.peak": "1234567\n",
+        "memory.max": f"{64 * 1024 * 1024}\n",
+    }
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    started = time.monotonic()
+    found = _open_watch().quick()
+    assert time.monotonic() - started < heavy_scope.POLL_S  # no 100 ms settle poll
+    assert found.scope_result == "collected" and not found.ceiling_lifted
+    assert (found.memory_peak_bytes, found.peak_source) == (1234567, heavy_scope.PEAK_KERNEL)
+    assert calls == []
 
 
-def test_verdict_settles_a_scope_systemd_is_already_stopping(
+def test_watch_settles_and_unloads_an_oom_killed_scope_with_its_peak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Measured on systemd 252: after a kernel OOM kill systemd stops the scope,
-    # the shell exits on that SIGTERM while the rest is still being killed. The
-    # unit is about to be empty, so it is settled and unloaded, not left behind.
-    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 1\n"}
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 1\n",
+        "memory.peak": "67108864\n",
+    }
     shows = [
         "LoadState=loaded\nActiveState=deactivating\nResult=oom-kill\n",
         "LoadState=loaded\nActiveState=failed\nResult=oom-kill\n",
     ]
-    calls = _verdict_fixture(tmp_path, monkeypatch, files, shows)
-    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
-    assert found.scope_result == "oom-kill" and found.oom_kills == 1
-    assert ["systemctl", "--user", "reset-failed", "lop-heavy-0-1-3.scope"] in calls
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, shows)
+    watch = _open_watch()
+    found = watch.quick()
+    assert found.oom_killed and found.oom_kills == 1
+    # m2: the tracker was open from the start report, so the peak is the kernel's.
+    assert (found.memory_peak_bytes, found.peak_source) == (67108864, heavy_scope.PEAK_KERNEL)
+    final = watch.final(10.0)
+    assert final is not None and final.scope_result == "oom-kill"
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
 
 
-def test_verdict_names_the_runtime_max_backstop(
+def test_watch_settles_a_scope_whose_cgroup_was_already_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _verdict_fixture(
+    _, calls = _watch_fixture(
         tmp_path, monkeypatch, None, ["LoadState=loaded\nActiveState=failed\nResult=timeout\n"]
     )
-    found = heavy_scope.verdict("lop-heavy-0-1-3.scope", "/app.slice/lop-heavy-0-1-3.scope")
+    found = _open_watch().quick()
     assert found.scope_result == heavy_scope.SCOPE_RUNTIME_MAX
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
+
+
+def test_watch_records_a_lifted_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-2: ``set-property MemoryMax=infinity`` shows up as memory.max ``max`` at the end."""
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    found = _open_watch(limit_mb=64).quick()
+    assert found.memory_max_at_exit == "max" and found.ceiling_lifted
+    assert found.escaped == heavy_scope.CEILING_LIFTED
+
+
+def test_watch_records_a_shell_that_left_its_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2: a live shell seen in another cgroup (a ``cgroup.procs`` write) is recorded."""
+    files = {"cgroup.events": "populated 0\n", "memory.events": "oom_kill 0\n"}
+    _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    # This test process is alive and NOT in the fake scope's cgroup.
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=os.getpid(), limit_mb=64, start=False
+    )
+    watch._run()
+    found = watch.quick()
+    assert found.left_scope and found.escaped == heavy_scope.LEFT_SCOPE
 
 
 def test_restore_prefix_unsets_added_and_restores_rewritten_variables() -> None:

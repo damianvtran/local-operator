@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "صرف وقفے وقفے سے جانچنے والا میموری گارڈ",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "کرنل حد نافذ کرتا ہے",
+  "wire.settings.heavy_jobs_scope.help": "Linux پر bash ٹول سے چلنے والا ہر بلڈ، ٹائپ چیک یا ٹیسٹ رن اپنی الگ کرنل میموری حد کے اندر چلتا ہے، تاکہ میموری میں اچانک اضافہ مشین کے بجائے صرف اسی کمانڈ کو روکے۔ بند ہونے پر یہ اس حد کے بغیر چلتے ہیں؛ وقفے وقفے سے جانچنے والا میموری گارڈ پھر بھی لاگو رہتا ہے۔",
+  "wire.settings.heavy_jobs_scope.label": "بھاری جاب میموری حد"
+}

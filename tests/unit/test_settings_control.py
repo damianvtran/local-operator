@@ -149,3 +149,86 @@ def test_an_unreadable_file_is_refused_and_never_renamed(tmp_path: Path) -> None
         settings_control.apply(manager, _row("language"), "en")
     assert list(tmp_path.glob("config.yml.bad.*")) == []
     assert (tmp_path / "config.yml").read_text(encoding="utf-8") == broken
+
+
+# -- bash.heavy_jobs.scope: the agent may turn it on, never off (PR #5026 S-3) --
+
+
+@pytest.mark.parametrize("off", [False, "false", "off", "0", 0])
+def test_the_agent_seam_refuses_turning_the_heavy_scope_off(tmp_path: Path, off: Any) -> None:
+    """Turning the kernel memory ceiling off is the operator's call, never the model's."""
+    manager = ConfigManager(tmp_path)
+    with pytest.raises(ValueError) as refusal:
+        settings_control.apply(manager, _row("bash.heavy_jobs.scope"), off)
+    assert "operator setting" in str(refusal.value)
+    assert "lop config edit bash.heavy_jobs.scope false" in str(refusal.value)
+    assert not (tmp_path / "config.yml").exists()
+
+
+@pytest.mark.asyncio
+async def test_the_setting_tool_refuses_off_and_allows_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tools import builtin
+
+    monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
+    refused = await builtin.execute_setting(
+        "t", {"op": "set", "key": "bash.heavy_jobs.scope", "value": False}
+    )
+    assert refused.is_error
+    assert "operator setting" in getattr(refused.content[0], "text", "")
+    assert not (tmp_path / "config.yml").exists()
+    allowed = await builtin.execute_setting(
+        "t", {"op": "set", "key": "bash.heavy_jobs.scope", "value": True}
+    )
+    assert not allowed.is_error
+    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is True
+
+
+def test_operator_surfaces_still_turn_the_heavy_scope_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/settings (the registry funnel) and ``lop config edit`` are unchanged."""
+    import argparse
+
+    from local_operator import cli
+
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, _row("bash.heavy_jobs.scope"), False, notify=False)
+    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False
+    settings_io.write_setting(manager, _row("bash.heavy_jobs.scope"), True, notify=False)
+    monkeypatch.setattr(cli, "config_dir", lambda: tmp_path)
+    code = cli.config_edit_command(argparse.Namespace(key="bash.heavy_jobs.scope", value="false"))
+    assert code == 0
+    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False
+
+
+@pytest.mark.asyncio
+async def test_patch_v1_settings_still_turns_the_heavy_scope_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.exceptions import RequestValidationError
+
+    from local_operator.server.app import (
+        desktop_validation_error,
+        managed_desktop_boundary,
+    )
+    from local_operator.server.routes import settings as settings_route
+
+    token = "synthetic-heavy-scope-desktop-token"
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    app = FastAPI()
+    app.include_router(settings_route.router)
+    app.middleware("http")(managed_desktop_boundary)
+    app.exception_handler(RequestValidationError)(desktop_validation_error)
+    app.state.config_manager = ConfigManager(tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        response = await client.patch("/v1/settings/bash.heavy_jobs.scope", json={"value": False})
+    assert response.status_code == 200, response.text
+    assert ConfigManager(tmp_path).get_nested_value(("bash", "heavy_jobs", "scope"), None) is False

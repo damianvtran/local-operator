@@ -26,6 +26,16 @@ proof the run is over (``teardown_proven``). The hold has its own bound
 (``RuntimeMaxSec`` + :data:`HOLD_GRACE_S`): past it the scope is SIGKILLed and
 stopped, and only then is the lease released.
 
+CEILING, NOT BOUNDARY
+---------------------
+The scope is a ceiling against ACCIDENTAL memory spikes, never a boundary
+against a payload that sets out to escape it: the payload runs as the user
+that owns the scope, and ``systemctl --user set-property --runtime <unit>
+MemoryMax=infinity``, a nested ``systemd-run --user --scope``, or writing its
+pid into a sibling cgroup's ``cgroup.procs`` each lifts or leaves it (all
+measured). Its MemoryMax is :func:`scope_ceiling` of the stated budget: x1.25,
+at least +512 MiB, and never above half of physical RAM (that cap wins).
+
 Without a scope (macOS, CI runners and containers with no user bus,
 ``systemd-run`` missing or failing to start, ``LOCAL_OPERATOR_HEAVY_SCOPE=off``)
 the payload runs as before in its own process group and the hold waits for
@@ -111,9 +121,11 @@ EXIT_BACKSTOP_KILLED = 81
 #: process) and the run's end is unproven. Audit ``result=teardown-unproven``.
 EXIT_TEARDOWN_UNPROVEN = 82
 
-#: MemoryMax when the caller stated no ceiling at all. 6000 MiB is the ceiling
+#: The budget when the caller stated no ceiling at all. 6000 MiB is the ceiling
 #: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
-#: hit oom-kill at 6000M, which is the point of a ceiling).
+#: hit oom-kill at 6000M, which is the point of a ceiling). Like every stated
+#: budget it reaches MemoryMax through :func:`scope_ceiling` (x1.25, capped at
+#: half of physical RAM).
 DEFAULT_MEMORY_MAX_MB = 6000
 
 #: RuntimeMaxSec when the caller states neither ``--runtime-max`` nor a
@@ -246,6 +258,66 @@ class Limits:
     memory_source: str
 
 
+#: The release owner's ceiling rule (PR #5026), in ONE place for ``heavy run``
+#: and the bash tool: the scope's MemoryMax is the BUDGET x 1.25, at least the
+#: budget + 512 MiB, and NEVER above half of this host's physical RAM. The
+#: half-RAM cap wins over the headroom: a budget past it gets a scope BELOW the
+#: budget (the call is clamped and its result says so). The headroom exists
+#: because the kernel limit also charges page cache and tmpfs/shm writes that
+#: the sampled RSS guard never sees, so a scope AT the budget killed commands
+#: the guard would have let finish. The budget itself (worker sizing, the
+#: sampled guard, ``LOCAL_OPERATOR_RESOLVED_MEMORY_MB``) is never changed here.
+SCOPE_HEADROOM_FACTOR = 1.25
+SCOPE_HEADROOM_MIN_MB = 512
+SCOPE_RAM_FRACTION = 0.5
+
+
+@dataclass(frozen=True)
+class ScopeCeiling:
+    """A budget and the kernel limit :func:`scope_ceiling` derived from it (MiB)."""
+
+    budget_mb: int
+    limit_mb: int
+    #: Half of physical RAM; None when the host's RAM could not be measured.
+    cap_mb: int | None
+
+    @property
+    def clamped(self) -> bool:
+        """The budget itself was above the half-RAM cap, so the limit is below it."""
+        return self.cap_mb is not None and self.budget_mb > self.cap_mb
+
+
+def _host_total_mb() -> int | None:
+    """Physical RAM in MiB (``memory_guard``'s sysconf measurement); a test seam."""
+    from local_operator.memory_guard import _total_memory_mb
+
+    return _total_memory_mb()
+
+
+def scope_ceiling(budget_mb: float, *, total_mb: int | None | bool = True) -> ScopeCeiling:
+    """The scope MemoryMax for ``budget_mb``: see :data:`SCOPE_HEADROOM_FACTOR`.
+
+    ``total_mb=True`` (the default) measures the host; an int is a measured
+    total; None means unmeasurable, and the limit is then the headroom alone
+    (``cap_mb`` None, so a caller that must never exceed half of RAM can refuse).
+    A non-finite, non-numeric or non-positive budget is a ``ValueError``: it
+    must never reach a ``systemd-run`` argv (``inf`` overflowed ``int()``, and
+    ``1e15`` asked systemd for an exabyte-scale limit, PR #5026 S-1).
+    """
+    import math
+
+    if isinstance(budget_mb, bool) or not isinstance(budget_mb, (int, float)):
+        raise ValueError(f"budget must be a number of MiB, got {budget_mb!r}")
+    if not math.isfinite(budget_mb) or budget_mb <= 0:
+        raise ValueError(f"budget must be finite and positive, got {budget_mb!r}")
+    budget = max(1, int(budget_mb))
+    headroom = max(math.ceil(budget * SCOPE_HEADROOM_FACTOR), budget + SCOPE_HEADROOM_MIN_MB)
+    total = _host_total_mb() if total_mb is True else total_mb
+    cap = int(total * SCOPE_RAM_FRACTION) if isinstance(total, int) and total > 0 else None
+    limit = headroom if cap is None else max(1, min(headroom, cap))
+    return ScopeCeiling(budget_mb=budget, limit_mb=limit, cap_mb=cap)
+
+
 def _option(args: Sequence[str], name: str) -> str | None:
     """``--name V`` or ``--name=V`` among run_bounded's own options (before ``--``)."""
     for index, arg in enumerate(args):
@@ -308,7 +380,9 @@ def resolve_limits(
     tighten, never widen or disable, a positive inherited ceiling); only when
     neither is stated does :data:`DEFAULT_MEMORY_MAX_MB` apply. A runner nested
     in a shell string (``sh -c '…run_bounded…'``, a driver script) is not
-    parsed: that caller gets the default.
+    parsed: that caller gets the default. The figure found is the BUDGET; the
+    returned ``memory_max_mb`` is :func:`scope_ceiling` of it (headroom, never
+    above half of physical RAM); a deliberately disabled guard stays None.
 
     RuntimeMaxSec: an explicit caller bound always wins, in either direction.
     ``runtime_max`` (``heavy run --runtime-max``) first; else a run_bounded
@@ -337,6 +411,11 @@ def resolve_limits(
         memory, source = None, "inherited"
     else:
         memory, source = DEFAULT_MEMORY_MAX_MB, "default"
+    if memory is not None:
+        # The stated figure is the run's BUDGET; the scope gets the shared
+        # ceiling rule (headroom, capped at half of RAM). The inner runner's
+        # own sampled guard still reads the budget it was given.
+        memory = scope_ceiling(memory).limit_mb
     runtime = DEFAULT_RUNTIME_MAX_S
     timeout = _nonnegative_float(_option(runner_args, "--timeout")) if runner_args else None
     if runtime_max is not None:
@@ -707,12 +786,16 @@ class _ScopeTracker:
         ones (a successful scope), and without the watch (no epoll, or a
         plain directory) nothing else ever closes them.
         """
+        return self.result_polled(POLL_S)
+
+    def result_polled(self, poll_s: float) -> str:
+        """:meth:`result` with its own settle poll (the bash watch uses :data:`SETTLE_POLL_S`)."""
         try:
-            return self._settle()
+            return self._settle(poll_s)
         finally:
             self._close()
 
-    def _settle(self) -> str:
+    def _settle(self, poll_s: float = POLL_S) -> str:
         deadline = time.monotonic() + RESULT_SETTLE_S
         while True:
             fields = self._show()
@@ -723,7 +806,7 @@ class _ScopeTracker:
             state = fields.get("ActiveState", "")
             if state in ("failed", "inactive") or time.monotonic() >= deadline:
                 break
-            time.sleep(POLL_S)
+            time.sleep(poll_s)
         # A failed unit is still loaded here: take systemd's own MemoryPeak
         # (systemd >= 255; 252 omits the property) before reset-failed unloads it.
         raw_peak = fields.get("MemoryPeak", "")
@@ -836,6 +919,14 @@ def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]
                 eof = not chunk
                 data += chunk
     timed_out = not eof
+    cgroup, errno = _parse_report(data)
+    if cgroup is not None and errno is None:
+        timed_out = False  # started; a slow exec is still the payload's own time
+    return cgroup, errno, timed_out
+
+
+def _parse_report(data: bytes) -> tuple[str | None, int | None]:
+    """``(cgroup or None, exec errno or None)`` from the trampoline's ``S``/``E`` lines."""
     cgroup: str | None = None
     errno: int | None = None
     for line in data.decode(errors="replace").splitlines():
@@ -846,9 +937,7 @@ def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]
                 errno = int(line[1:])
             except ValueError:
                 errno = 0
-    if cgroup is not None and errno is None:
-        timed_out = False  # started; a slow exec is still the payload's own time
-    return cgroup, errno, timed_out
+    return cgroup, errno
 
 
 # -- the bash tool's heavy calls ------------------------------------------------
@@ -859,11 +948,23 @@ def _read_report(fd: int, timeout: float) -> tuple[str | None, int | None, bool]
 # survive ``systemd-run --scope``'s exec, so its memory guard, group reaper,
 # timeout/abort kill and lease watcher are unchanged) and releases its slot when
 # the shell exits. It needs only the start confirmation and, once the shell has
-# exited, systemd's verdict on the scope.
+# exited, a verdict on the scope (:class:`BashScopeWatch`).
+#
+# WHAT THE SCOPE IS, AND IS NOT: a ceiling against ACCIDENTAL memory spikes (a
+# test fan-out, a runaway build), so one command is stopped instead of the
+# node. It is NOT a security boundary against a command that sets out to
+# escape it: the command runs as the same user that owns the scope, and each of
+# these lifts or leaves it (measured on systemd 252):
+# ``systemctl --user set-property --runtime <unit> MemoryMax=infinity``, a
+# nested ``systemd-run --user --scope``, or writing its pid into a sibling
+# cgroup's ``cgroup.procs``. The watch records what it can OBSERVE of that
+# (the effective ``memory.max`` at exit, the shell leaving the cgroup) and the
+# row then says ``uncontained``; it does not chase escapes.
 
 #: ``scope_result`` when the shell exited but its scope still holds processes
-#: (a ``cmd &`` leftover). They stay capped in the scope; the stray-scope check
-#: (``UNIT_PREFIX``) is what sees them later, so nothing waits for them here.
+#: (a ``cmd &`` leftover). They stay capped in the scope; the call's
+#: :class:`BashScopeWatch` keeps watching them (bounded by the scope's own
+#: RuntimeMaxSec) and unloads the unit if it ends failed.
 SCOPE_POPULATED = "populated"
 
 #: ``scope_result`` for systemd's ``Result=timeout`` on a bash scope: the only
@@ -891,6 +992,35 @@ MEMORY_CAP_OFF = "memory-cap-off"
 OUTER_SCOPE = "outer-scope"
 SCOPE_START_FAILED = "scope-start-failed"
 SCOPE_START_TIMEOUT = "scope-start-timeout"
+#: Recorded when the host's RAM is unmeasurable: no half-RAM cap can be set,
+#: and the rule is that a scope is never above it, so none is made.
+HOST_MEMORY_UNKNOWN = "host-memory-unknown"
+#: The scope ran, but at its end the ceiling was not the one asked for
+#: (``memory.max`` changed), or the shell had moved to another cgroup.
+CEILING_LIFTED = "ceiling-lifted"
+LEFT_SCOPE = "left-scope"
+
+#: Where the bash path looks for ``systemd-run`` and ``env``: fixed system
+#: directories, NEVER ``PATH`` (PR #5026 S-5), so a ``systemd-run`` or ``env``
+#: earlier on a PATH cannot stand in for the launcher. ``/run/current-system/
+#: sw/bin`` is NixOS's system profile; ``/usr/local/bin`` an admin install.
+#: Not found: the call runs uncontained with ``<name>-not-in-system-dirs``.
+SYSTEM_BIN_DIRS: tuple[str, ...] = (
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/run/current-system/sw/bin",
+)
+
+
+def system_binary(name: str) -> str | None:
+    """``name`` as an executable file in :data:`SYSTEM_BIN_DIRS` (read at call time), else None."""
+    for directory in SYSTEM_BIN_DIRS:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
 
 #: Variables the LAUNCHER (``systemd-run`` and the trampoline's interpreter)
 #: needs or rewrites, which the command must never see changed:
@@ -976,26 +1106,91 @@ def restore_env_prefix(command_env: Mapping[str, str], env_path: str) -> list[st
     return prefix
 
 
-def read_report(fd: int, timeout: float | None = None) -> tuple[str | None, int | None, bool]:
-    """Public :func:`_read_report`: ``(cgroup or None, exec errno or None, timed_out)``.
+@dataclass(frozen=True)
+class StartReport:
+    """What the trampoline said about one start attempt.
 
-    ``timeout`` defaults to :data:`SCOPE_START_TIMEOUT_S`, read at call time.
+    ``started_late``: nothing arrived before the timeout, the attempt was then
+    killed, and the drain found an ``S`` line after all: the command DID start
+    (and was killed), so it must never be spawned again uncontained.
     """
-    return _read_report(fd, SCOPE_START_TIMEOUT_S if timeout is None else timeout)
+
+    cgroup: str | None
+    errno: int | None
+    timed_out: bool
+    started_late: bool = False
+
+
+def read_report(
+    fd: int,
+    timeout: float | None = None,
+    *,
+    on_timeout: Callable[[], None] | None = None,
+) -> StartReport:
+    """The start report from ``fd``; ``timeout`` defaults to :data:`SCOPE_START_TIMEOUT_S`.
+
+    On a timeout ``on_timeout`` (the caller's kill of the attempt) runs FIRST,
+    and only then is the pipe drained without blocking: a trampoline that wrote
+    ``S`` between the deadline and the kill is seen, so its command is not run a
+    second time (PR #5026 m3).
+    """
+    cgroup, errno, timed_out = _read_report(
+        fd, SCOPE_START_TIMEOUT_S if timeout is None else timeout
+    )
+    if not timed_out:
+        return StartReport(cgroup, errno, False)
+    if on_timeout is not None:
+        on_timeout()
+    late = b""
+    try:
+        os.set_blocking(fd, False)
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            late += chunk
+    except (BlockingIOError, InterruptedError, OSError):
+        pass
+    late_cgroup, late_errno = _parse_report(late)
+    started_late = late_cgroup is not None and cgroup is None
+    return StartReport(
+        late_cgroup if cgroup is None else cgroup,
+        errno if errno is not None else late_errno,
+        True,
+        started_late=started_late,
+    )
 
 
 def reset_failed(unit: str) -> None:
-    """Unload ``unit`` if it ended failed (a no-op when systemd never created it)."""
+    """Unload ``unit`` if it ended failed (a no-op when systemd never created it).
+
+    Only this, never ``stop``, after ``systemd-run`` exited on its own: a
+    failure there can be a unit-name collision, and a ``stop`` would then end
+    someone else's unit.
+    """
+    _run_quiet(["systemctl", "--user", "reset-failed", unit])
+
+
+def stop_own_unit(unit: str) -> None:
+    """Bounded ``stop`` then ``reset-failed`` of a unit THIS call started and then killed.
+
+    For the kill-during-start paths only (abort, cancel, start timeout): a
+    scope registered for a ``systemd-run`` that was SIGKILLed before the
+    payload ran can stay loaded and ``active`` with an empty cgroup forever
+    (measured 3/3 through the tool, 15/20 with a direct ``systemd-run``;
+    PR #5026 M2). Each call is bounded by :data:`_SYSTEMCTL_TIMEOUT_S`.
+    """
+    _run_quiet(["systemctl", "--user", "stop", unit])
     _run_quiet(["systemctl", "--user", "reset-failed", unit])
 
 
 @dataclass(frozen=True)
 class Verdict:
-    """How a bash call's scope ended, read once its shell has exited."""
+    """How a bash call's scope ended (or stood, when the shell exited)."""
 
-    #: systemd's Result (``oom-kill``, ``signal`` …), ``collected`` for a
-    #: successful scope already garbage-collected, :data:`SCOPE_RUNTIME_MAX`,
-    #: :data:`SCOPE_POPULATED`, or ``unknown``.
+    #: ``collected`` (emptied, no OOM kill: systemd needs no asking),
+    #: :data:`SCOPE_OOM_KILL`, systemd's own Result once settled (``signal``
+    #: …), :data:`SCOPE_RUNTIME_MAX`, :data:`SCOPE_POPULATED`, or ``unknown``.
     scope_result: str
     #: ``memory.events`` ``oom_kill`` when it was readable, else None.
     oom_kills: int | None = None
@@ -1003,68 +1198,313 @@ class Verdict:
     populated: bool = False
     memory_peak_bytes: int | None = None
     peak_source: str = PEAK_NONE
+    #: ``memory.max`` as last read while the cgroup existed (``max`` or bytes).
+    memory_max_at_exit: str | None = None
+    #: That value is not the limit the scope was started with.
+    ceiling_lifted: bool = False
+    #: The shell was seen in another cgroup while it was still alive.
+    left_scope: bool = False
 
     @property
     def oom_killed(self) -> bool:
         return self.scope_result == SCOPE_OOM_KILL
 
+    @property
+    def escaped(self) -> str | None:
+        """Why the call cannot be called contained after all, or None."""
+        if self.left_scope:
+            return LEFT_SCOPE
+        if self.ceiling_lifted:
+            return CEILING_LIFTED
+        return None
 
-def _stopping(tracker: _ScopeTracker) -> bool:
-    """Whether systemd has already begun stopping (or failed) the unit: one ``show``."""
-    fields = tracker._show()
-    return fields is not None and fields.get("ActiveState") in ("deactivating", "failed")
+
+#: Settle poll for a unit whose state systemd still has to decide: short,
+#: because the measured gap between an emptied cgroup and a settled unit is a
+#: few milliseconds; the whole wait stays capped at :data:`RESULT_SETTLE_S`.
+SETTLE_POLL_S = 0.02
+
+#: How often the watch re-reads a populated scope with nothing to wake it
+#: (the shell's cgroup, ``memory.max``); epoll wakes it on every emptying.
+_WATCH_IDLE_S = 1.0
+
+#: How long :meth:`BashScopeWatch.quick` waits for the watch thread. Above the
+#: settle cap, so only a wedged thread ever hits it.
+_QUICK_WAIT_S = RESULT_SETTLE_S + 2.0
 
 
-def verdict(unit: str, cgroup: str | Path) -> Verdict:
-    """The scope's end, without waiting on anything the call does not own.
-
-    ``cgroup`` is what the trampoline reported (``/user.slice/…/unit``) or an
-    absolute path. Still POPULATED (leftovers outlived the shell): read
-    ``memory.events`` ``oom_kill`` once and return; the leftovers stay capped in
-    the scope, so there is no 3 s settle and no ``reset-failed`` here. EMPTY or
-    already removed: systemd's verdict through :meth:`_ScopeTracker.result`,
-    which settles a still-deactivating unit and ``reset-failed``\\ s a failed
-    one at once (so an ``oom-kill`` unit never piles up). A kernel OOM kill
-    seen in ``memory.events`` names the result even where systemd's record is
-    only ``collected`` (an older systemd does not fail a scope for it).
-    """
+def _cgroup_path(cgroup: str | Path) -> Path:
     path = Path(cgroup)
     if not str(cgroup).startswith(str(_CGROUP_ROOT)):
         path = _CGROUP_ROOT / str(cgroup).lstrip("/")
-    tracker = _ScopeTracker(unit, path)
-    try:
-        if tracker.present():
-            populated = _counter(tracker._read("cgroup.events"), "populated")
-            if populated and _stopping(tracker):
-                # systemd is already tearing the scope down (its OOMPolicy
-                # stop after a kernel kill, measured on 252: the shell exits on
-                # the SIGTERM a moment before the rest), so it is about to be
-                # empty: settle it below and unload the failed unit, rather
-                # than leave it to the stray-scope check. Its kill count is
-                # read now: the cgroup may be gone by the time it settles.
-                populated = 0
-                tracker.oom_kills = _counter(tracker._read("memory.events"), "oom_kill")
-                tracker.sample()
-            if populated:
-                oom_kills = _counter(tracker._read("memory.events"), "oom_kill")
-                peak = _counter(tracker._read("memory.peak"), None)
-                return Verdict(
-                    SCOPE_OOM_KILL if oom_kills else SCOPE_POPULATED,
-                    oom_kills=oom_kills,
-                    populated=True,
-                    # A live cgroup's memory.peak can still grow: a lower bound.
-                    memory_peak_bytes=peak,
-                    peak_source=PEAK_SAMPLED if peak is not None else PEAK_NONE,
-                )
-            tracker.sample()  # empty but present: the final peak and oom_kill
-        raw = tracker.result()
-    finally:
-        tracker._close()
-    result = SCOPE_RUNTIME_MAX if raw == "timeout" else raw
-    if tracker.oom_kills and result in ("collected", "unknown", "success"):
-        result = SCOPE_OOM_KILL
-    peak, source = tracker.memory_peak()
-    return Verdict(result, oom_kills=tracker.oom_kills, memory_peak_bytes=peak, peak_source=source)
+    return path
+
+
+class BashScopeWatch:
+    """One heavy bash call's scope, watched from its ``S`` report to systemd's last word.
+
+    Opened when the trampoline reports the scope (PR #5026 m2, as ``heavy run``
+    opens its tracker): the counters are open and EPOLLPRI on ``cgroup.events``
+    wakes a daemon thread the moment the scope empties, so the kernel's final
+    ``memory.peak`` and ``oom_kill`` are read before systemd removes the cgroup
+    (an OOM-killed scope used to record ``peak_source=none``).
+
+    The thread is the ONLY owner of the descriptors. :meth:`quick` (the tool
+    result) nudges it and returns as soon as the oom flag is known: an emptied
+    cgroup with ``oom_kill 0`` is ``collected`` with NO systemctl call (the
+    old settle slept a full 100 ms poll on 13-53% of calls, PR #5026 M1). Only an
+    OOM kill, a cgroup gone before it was read, or a scope old enough for
+    systemd's RuntimeMaxSec to have ended it is settled with systemd, in
+    :data:`SETTLE_POLL_S` polls capped at :data:`RESULT_SETTLE_S`, and a failed
+    unit is then ``reset-failed`` at once. Leftovers (``cmd &``) keep the thread
+    watching until the scope empties, bounded by ``bound_s`` (RuntimeMaxSec plus
+    :data:`HOLD_GRACE_S`; systemd ends the scope by then), so a leftover later
+    OOM-killed does not leave a failed unit loaded forever (m1).
+    """
+
+    def __init__(
+        self,
+        unit: str,
+        cgroup: str | Path,
+        *,
+        pid: int | None,
+        limit_mb: int | None,
+        runtime_max_s: int = RUNTIME_MAX_MAX_S,
+        start: bool = True,
+    ) -> None:
+        self.unit = unit
+        self.pid = pid
+        self.cgroup_rel = "/" + str(_cgroup_path(cgroup).relative_to(_CGROUP_ROOT))
+        self.limit_bytes = None if limit_mb is None else int(limit_mb) * 1024 * 1024
+        self.runtime_max_s = runtime_max_s
+        self.tracker = _ScopeTracker(unit, _cgroup_path(cgroup))
+        self.oom_kills: int | None = None
+        self.memory_max: str | None = None
+        self.left_scope = False
+        self._started = time.monotonic()
+        self._deadline = self._started + runtime_max_s + HOLD_GRACE_S
+        self._max_fd: int | None = None
+        try:
+            self._max_fd = os.open(
+                self.tracker.cgroup_dir / "memory.max", os.O_RDONLY | os.O_CLOEXEC
+            )
+        except OSError:
+            pass
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        #: Guards the wake pipe's write end against the thread closing it: a
+        #: write to a closed (and possibly reused) descriptor must never happen.
+        self._wake_lock = threading.Lock()
+        self._wake_open = True
+        if self.tracker._epoll is not None:
+            try:
+                self.tracker._epoll.register(self._wake_r, select.EPOLLIN)
+            except OSError:
+                pass
+        self._exited = threading.Event()
+        self._quick: Verdict | None = None
+        self._quick_ready = threading.Event()
+        self._final: Verdict | None = None
+        self._final_ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"lop-watch-{unit}", daemon=True)
+        if start:
+            self._thread.start()
+
+    # -- the caller's side ---------------------------------------------------
+
+    def quick(self, timeout: float = _QUICK_WAIT_S) -> Verdict:
+        """The verdict the tool result needs (the oom flag), once the shell has exited."""
+        self._exited.set()
+        with self._wake_lock:
+            if self._wake_open:
+                try:
+                    os.write(self._wake_w, b"x")
+                except OSError:
+                    pass
+        if self._quick_ready.wait(timeout) and self._quick is not None:
+            return self._quick
+        return Verdict("unknown")
+
+    def final(self, timeout: float) -> Verdict | None:
+        """The settled verdict (after any systemd settle and ``reset-failed``), or None."""
+        if self._final_ready.wait(timeout):
+            return self._final
+        return None
+
+    # -- the thread ------------------------------------------------------------
+
+    def _run(self) -> None:
+        state = "unknown"
+        try:
+            while True:
+                state = self._look()
+                if state != "populated":
+                    break
+                if self._exited.is_set() and not self._quick_ready.is_set():
+                    self._publish_quick(self._populated_verdict())
+                if time.monotonic() >= self._deadline:
+                    break
+                if not self.tracker.wait(_WATCH_IDLE_S):
+                    # No epoll (a plain directory in tests): poll. Before the
+                    # exit the nudge ends the wait early; after it, sleep (an
+                    # already-set Event would return at once and spin).
+                    if self._exited.is_set():
+                        time.sleep(POLL_S)
+                    else:
+                        self._exited.wait(POLL_S)
+                self._drain_wake()
+            final = self._end(state)
+        except Exception:  # noqa: BLE001 - a watch must never take the runtime down
+            final = Verdict("unknown")
+        finally:
+            self._close()
+        if not self._quick_ready.is_set():
+            self._publish_quick(final)
+        self._final = final
+        self._final_ready.set()
+
+    def _publish_quick(self, verdict: Verdict) -> None:
+        self._quick = verdict
+        self._quick_ready.set()
+
+    def _drain_wake(self) -> None:
+        try:
+            while os.read(self._wake_r, 64):
+                pass
+        except OSError:  # EAGAIN: drained
+            pass
+
+    def _look(self) -> str:
+        """``populated``, ``empty`` (final figures read) or ``gone``."""
+        populated = _counter(self.tracker._read("cgroup.events"), "populated")
+        if populated is None:
+            return "gone"
+        if not self._exited.is_set():
+            self._check_shell()
+        self._read_max()
+        if populated:
+            self.tracker.sample()
+            return "populated"
+        # Empty: memory.events first (sample() keeps it only when memory.peak
+        # exists, i.e. kernel >= 5.19), then the final peak.
+        oom = _counter(self.tracker._read("memory.events"), "oom_kill")
+        self.oom_kills = oom if oom is not None else self.oom_kills
+        self.tracker.sample()
+        if self.tracker.oom_kills is not None:
+            self.oom_kills = self.tracker.oom_kills
+        return "empty"
+
+    def _check_shell(self) -> None:
+        """Whether the (still-running) shell now sits in another cgroup.
+
+        Only before the caller says the shell exited (after the reap its pid
+        can be reused) and only for a LIVE process: an exited, not yet reaped
+        shell no longer reads the scope's path (measured: the lifted-ceiling
+        cell flagged its own zombie), so a zombie is never "left".
+        """
+        if self.pid is None:
+            return
+        proc = Path(f"/proc/{int(self.pid)}")
+        try:
+            stat = (proc / "stat").read_text()
+        except OSError:
+            return
+        # ``pid (comm) S …``: the state follows the LAST ``)`` (comm may hold one).
+        state = stat.rpartition(")")[2].split()[:1]
+        if not state or state[0] in ("Z", "X", "x"):
+            return
+        # Read here, not through ``_own_cgroup`` (the probe's seam, which tests
+        # strip of ``lop-heavy-*`` parts to hide an outer scope).
+        try:
+            lines = (proc / "cgroup").read_text().splitlines()
+        except OSError:
+            return
+        own = next((line[3:] for line in lines if line.startswith("0::")), "")
+        if own and own != self.cgroup_rel and not own.endswith(" (deleted)"):
+            self.left_scope = True
+
+    def _read_max(self) -> None:
+        if self._max_fd is None:
+            return
+        try:
+            raw = os.pread(self._max_fd, 64, 0).decode(errors="replace").strip()
+        except OSError:
+            os.close(self._max_fd)
+            self._max_fd = None
+            return
+        if raw:
+            self.memory_max = raw
+
+    def _lifted(self) -> bool:
+        if self.memory_max is None or self.limit_bytes is None:
+            return False
+        return self.memory_max != str(self.limit_bytes)
+
+    def _populated_verdict(self) -> Verdict:
+        oom = _counter(self.tracker._read("memory.events"), "oom_kill")
+        peak, source = self.tracker.memory_peak()
+        return Verdict(
+            SCOPE_OOM_KILL if oom else SCOPE_POPULATED,
+            oom_kills=oom,
+            populated=True,
+            # A live cgroup's memory.peak can still grow: a lower bound.
+            memory_peak_bytes=peak,
+            peak_source=source,
+            memory_max_at_exit=self.memory_max,
+            ceiling_lifted=self._lifted(),
+            left_scope=self.left_scope,
+        )
+
+    def _end(self, state: str) -> Verdict:
+        """The scope emptied (or vanished): publish the oom flag, then settle if needed."""
+        aged = time.monotonic() - self._started >= self.runtime_max_s
+        if state == "empty" and not self.oom_kills and not aged:
+            # The common case: no systemctl at all (M1).
+            return self._verdict("collected")
+        if state == "empty" and self.oom_kills and not self._quick_ready.is_set():
+            # The result needs only the flag; systemd is settled after it.
+            self._publish_quick(self._verdict(SCOPE_OOM_KILL))
+        raw = self.tracker.result_polled(SETTLE_POLL_S)
+        result = SCOPE_RUNTIME_MAX if raw == "timeout" else raw
+        if self.oom_kills and result in ("collected", "unknown", "success"):
+            result = SCOPE_OOM_KILL
+        return self._verdict(result)
+
+    def _verdict(self, result: str) -> Verdict:
+        peak, source = self.tracker.memory_peak()
+        return Verdict(
+            result,
+            oom_kills=self.oom_kills,
+            memory_peak_bytes=peak,
+            peak_source=source,
+            memory_max_at_exit=self.memory_max,
+            ceiling_lifted=self._lifted(),
+            left_scope=self.left_scope,
+        )
+
+    def _close(self) -> None:
+        self.tracker._close()
+        if self._max_fd is not None:
+            os.close(self._max_fd)
+            self._max_fd = None
+        with self._wake_lock:
+            if self._wake_open:
+                self._wake_open = False
+                os.close(self._wake_r)
+                os.close(self._wake_w)
+
+
+def watch_bash_scope(
+    unit: str,
+    cgroup: str | Path,
+    *,
+    pid: int | None,
+    limit_mb: int | None,
+    runtime_max_s: int = RUNTIME_MAX_MAX_S,
+) -> BashScopeWatch:
+    """Open the watch for a bash call's scope the moment it reported (the tool's seam)."""
+    return BashScopeWatch(unit, cgroup, pid=pid, limit_mb=limit_mb, runtime_max_s=runtime_max_s)
 
 
 def run(

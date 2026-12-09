@@ -104,6 +104,26 @@ _OPERATOR_ONLY_REASONS = {
 }
 
 
+#: The bash tool's heavy-call memory scope switch (``heavy_scope``'s
+#: ``BASH_SCOPE_ENABLED_PATH``): the agent may turn it ON, never OFF (PR #5026
+#: S-3). Value-specific, so it is not in :data:`OPERATOR_ONLY`.
+HEAVY_SCOPE_KEY = "bash.heavy_jobs.scope"
+
+
+def _as_stored(setting: "Setting", value: Any) -> Any:
+    """``value`` as the registry would store it: typed text is coerced, else unchanged.
+
+    So ``"false"``/``"off"``/``"0"`` are refused like ``False``; text the
+    registry cannot parse is left for ``write_setting``'s own refusal.
+    """
+    if isinstance(value, str):
+        try:
+            return settings_io.coerce(setting, value)
+        except ValueError:
+            return value
+    return value
+
+
 def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
     """Perform one agent-origin settings write, UNATTRIBUTED (see module doc).
 
@@ -118,6 +138,19 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
             f"Setting '{setting.key}' is operator-only: "
             f"{_OPERATOR_ONLY_REASONS[setting.key]}. "
             "Change it on the /settings page or with `lop config edit`."
+        )
+    stored = _as_stored(setting, value) if setting.key == HEAVY_SCOPE_KEY else None
+    if isinstance(stored, (bool, int, float)) and not stored:
+        # Value-specific, like Automatic approval below: turning the bash
+        # tool's kernel memory ceiling OFF removes a node-wide protection from
+        # every session on the machine, which content the model reads must
+        # never be able to ask for. Turning it on (or reading it) still works;
+        # /settings, PATCH /v1/settings and `lop config edit` are unchanged.
+        raise ValueError(
+            f"Setting '{HEAVY_SCOPE_KEY}' is an operator setting: switching the heavy-job "
+            "memory limit off affects every session on this machine, so only the operator "
+            f"can do it (/settings or `lop config edit {HEAVY_SCOPE_KEY} false`). "
+            "Turning it on is allowed."
         )
     if setting.key == "tool_approval_mode" and value == "auto":
         # This is the only Auto value accepted by the registry's enum. Saving

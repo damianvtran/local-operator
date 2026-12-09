@@ -76,6 +76,7 @@ from local_operator.i18n.keys import wire_radient_saver as _rsv
 from local_operator.i18n.keys import wire_runtime_memory as _rm
 from local_operator.i18n.keys import wire_settings as _ws
 from local_operator.i18n.keys import wire_settings_account_policy as _ap
+from local_operator.i18n.keys import wire_settings_heavy_jobs_scope as _hjs
 from local_operator.i18n.keys import wire_settings_hub_defaults as _hd
 from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
@@ -131,6 +132,10 @@ logger = logging.getLogger(__name__)
 #: (QA round 1, Q1) while buying nothing the namespace split did not already buy.
 _CHILD_SETTINGS_NAMESPACES = (
     "wire.settings.account_policy",
+    # The bash tool's heavy-job memory scope switch (PR #5026): its own child so
+    # its four keys never move the audited `wire.settings` source hash, and hi's
+    # parent stays under its deferred-namespace size ceiling.
+    "wire.settings.heavy_jobs_scope",
     "wire.settings.hub_defaults",
     "wire.settings.hub_org",
     "wire.settings.keymap",
@@ -5424,13 +5429,13 @@ SETTINGS: tuple[Setting, ...] = (
         key="bash.heavy_jobs.scope",
         path=("bash", "heavy_jobs", "scope"),
         section="heavy_jobs",
-        label=_t(_ws.bash_heavy_jobs_scope_label()),
+        label=_t(_hjs.label()),
         kind=Kind.BOOL,
         default=True,
-        help=(_t(_ws.bash_heavy_jobs_scope_help())),
+        help=_t(_hjs.help()),
         choices=_bool_choices(
-            _t(_ws.bash_heavy_jobs_scope_choice_true_description()),
-            _t(_ws.bash_heavy_jobs_scope_choice_false_description()),
+            _t(_hjs.choice_true_description()),
+            _t(_hjs.choice_false_description()),
         ),
     ),
     # -- query_budget -------------------------------------------------------

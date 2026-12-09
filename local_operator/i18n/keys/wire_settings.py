@@ -217,22 +217,6 @@ def bash_heavy_jobs_enabled_label() -> Msg:
     return Msg("wire.settings.bash_heavy_jobs_enabled.label", {})
 
 
-def bash_heavy_jobs_scope_choice_false_description() -> Msg:
-    return Msg("wire.settings.bash_heavy_jobs_scope.choice.false.description", {})
-
-
-def bash_heavy_jobs_scope_choice_true_description() -> Msg:
-    return Msg("wire.settings.bash_heavy_jobs_scope.choice.true.description", {})
-
-
-def bash_heavy_jobs_scope_help() -> Msg:
-    return Msg("wire.settings.bash_heavy_jobs_scope.help", {})
-
-
-def bash_heavy_jobs_scope_label() -> Msg:
-    return Msg("wire.settings.bash_heavy_jobs_scope.label", {})
-
-
 def bash_memory_enabled_choice_false_description() -> Msg:
     return Msg("wire.settings.bash_memory_enabled.choice.false.description", {})
 

@@ -112,12 +112,14 @@ OOMed one on 2026-11-16), up to four on larger ones. Switch:
 checks, JS test runners and `pytest -n` queue for a slot and say whom they wait
 behind; watchers and dev servers never queue; `lop services status` names the
 holder.
-On Linux a heavy `bash` call also runs in a systemd scope capped at its memory
-budget (`memory_mb`); a kernel kill there reads `MEMORY LIMIT EXCEEDED: the
-kernel stopped…`, and the cap counts tmpfs/`/tmp` files the command wrote.
-Node-wide off switch, no restart: `lop config edit bash.heavy_jobs.scope false`
-(next heavy call; the slot still applies). `LOCAL_OPERATOR_HEAVY_SCOPE=off` works
-only for runtimes started with it; `bash.memory.enabled=false` is not the way.
+On Linux a heavy `bash` call also runs in a systemd scope whose kernel limit is
+its memory budget (`memory_mb`) x1.25 (at least +512 MiB), never above half the
+machine's RAM; a kernel kill there reads `MEMORY LIMIT EXCEEDED: the kernel
+stopped…`, and the limit counts tmpfs/`/tmp` writes and file cache. It is a
+ceiling against accidental spikes, not a boundary: `systemctl --user
+set-property`, a nested `systemd-run --scope` or a `cgroup.procs` write escapes it.
+Turning it off is an operator action (agents may not): `lop config edit
+bash.heavy_jobs.scope false` or /settings, no restart.
 Quick iterations: pass `-n 0` to stay off the slot.
 Wait or retry; never escape the queue by backgrounding a build with
 `nohup`/`setsid` or splitting it across sessions. `systemd-run --user --scope

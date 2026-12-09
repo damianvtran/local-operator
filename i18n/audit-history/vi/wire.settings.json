@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.settings",
-  "history_sha256": "241eb00d2cc6b4abea5441babf706964c00e3f5df5ad8a01ad29c4686a442b41",
+  "history_sha256": "baf54560634e4b2d722cf1cad9f244a67669cd24c52641727db28a179adef5b8",
   "entries": [
     {
       "locale": "vi",
@@ -7762,27 +7762,6 @@
       },
       "status": "passed",
       "note": "PR #4290 hash-convergence receipt (not a new linguistic audit): en and target wire.settings.json verified byte-identical to origin/main (matching main's passed 2026-11-25 r2 receipt) after splitting pre-auth keys into wire.settings.network_preauth."
-    },
-    {
-      "locale": "vi",
-      "namespace": "wire.settings",
-      "source_sha256": "d3500a3a870a0bddc5ef3c655145272e97f968d5c5932e2ce7d28db295ef7c62",
-      "context_sha256": "6d34d856398304696c1085be17293d722576d6761a7abe6b83e55525f8991bc9",
-      "target_sha256": "24c149018d625e6c492f9ec8d69e3529200ac9dfe6731b91666cd5fc6f2141ea",
-      "translator": {
-        "agent": "local-operator i18n translator agent (direct LLM translation, no MT service), session 6edbc012a373; did not author the English source (commit c5e921ed8)",
-        "session": "6edbc012a373",
-        "model": "anthropic/claude-opus-5-5",
-        "fallback": "none observed",
-        "date": "2026-12-09"
-      },
-      "auditor": {
-        "agent": null,
-        "model": null,
-        "result": "pending"
-      },
-      "status": "translated",
-      "note": "Translator-only receipt for PR #5026 (feat/heavy-bash-calls-scoped, base head c5e921ed8): 4 new keys bash_heavy_jobs_scope.label, .help, .choice.true.description, .choice.false.description added to the namespace; all other vi wire.settings values are byte-identical to the prior target (sha256 298079494c4a255f0469789185b35f40a3f7e3ead1446299fda5768cea3e8817) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and vi must not ship wire.settings until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/vi.md. No placeholders or ICU in the new keys. Kept literal: Linux, bash. NFC; build/test kept as in bash_heavy_jobs_enabled.help; job → tác vụ; memory guard → cơ chế bảo vệ (as shipped bash_memory_limit_mb.help); kernel kept English (proposed glossary row: 'nhân' is ambiguous and long-form 'nhân hệ điều hành' too long for a choice fragment); label 27/29 cells. No rendered, pseudo or native audit claimed."
     }
   ]
 }
