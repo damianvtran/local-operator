@@ -64,6 +64,7 @@ slot can free while that daemon still runs (it is still capped by the scope).
 from __future__ import annotations
 
 import os
+import re
 import select
 import signal
 import subprocess
@@ -124,6 +125,9 @@ DEFAULT_RUNTIME_MAX_S = 7200
 #: a hostile value is a usage error (exit 2), never a malformed unit property.
 RUNTIME_MAX_MIN_S = 1
 RUNTIME_MAX_MAX_S = 7 * 24 * 3600
+
+#: The only spelling ``--runtime-max`` accepts: see :func:`parse_runtime_max`.
+_RUNTIME_MAX_SHAPE = re.compile(r"[1-9][0-9]*")
 
 #: Slack above a run_bounded ``--timeout`` + ``--grace``: the runner's own
 #: SIGTERM/SIGKILL and its cleanup census must finish before systemd's bound.
@@ -247,8 +251,18 @@ def _nonnegative_float(text: str | None) -> float | None:
 
 
 def parse_runtime_max(text: str) -> int:
-    """``--runtime-max`` as whole seconds in the accepted range, else ``ValueError``."""
-    value = int(str(text).strip(), 10)  # ValueError for "1.5", "1e3", "", "inf"
+    """``--runtime-max`` as whole seconds in the accepted range, else ``ValueError``.
+
+    Plain ASCII digits only, no leading zero. ``int()`` alone is far wider than
+    "a whole number of seconds": it strips whitespace (`` 5``, ``5\\n``), takes a
+    sign (``+5``), digit-group underscores (``5_000``), leading zeros (``007``)
+    and any Unicode decimal digit (fullwidth ``５``, Arabic-Indic ``٥``). Each of
+    those is a typo or a disguise, not a duration, so the shape is checked
+    first; ``[0-9]`` (not ``\\d``) keeps the class ASCII.
+    """
+    if not _RUNTIME_MAX_SHAPE.fullmatch(text):
+        raise ValueError(text)
+    value = int(text, 10)
     if not RUNTIME_MAX_MIN_S <= value <= RUNTIME_MAX_MAX_S:
         raise ValueError(text)
     return value

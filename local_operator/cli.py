@@ -185,9 +185,9 @@ def _start_by_time(text: str) -> float:
     try:
         return bounded_contract.parse_start_by(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(
-            tr("cli.services_heavy")(_shv_copy.not_start_by(value=repr(text)))
-        ) from None
+        # _tr (the help locale), not tr(): argparse calls this before startup
+        # activates the process locale, so tr() would paint English whatever the user's language.
+        raise argparse.ArgumentTypeError(_tr(_shv_copy.not_start_by(value=repr(text)))) from None
 
 
 def _runtime_max_seconds(text: str) -> int:
@@ -203,8 +203,10 @@ def _runtime_max_seconds(text: str) -> int:
     try:
         return heavy_scope.parse_runtime_max(text)
     except ValueError:
+        # _tr (the help locale), not tr(): argparse calls this before startup
+        # activates the process locale, so tr() would paint English whatever the user's language.
         raise argparse.ArgumentTypeError(
-            tr("cli.services_heavy")(
+            _tr(
                 _shv_copy.not_runtime_max(
                     value=repr(text),
                     low=str(heavy_scope.RUNTIME_MAX_MIN_S),

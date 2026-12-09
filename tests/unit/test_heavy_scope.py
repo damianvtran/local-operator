@@ -245,12 +245,105 @@ def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> No
     assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
 
 
+def _main_exit(monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[int, list[list[str]]]:
+    """``lop services heavy run <args>`` through the real ``cli.main``, in-process.
+
+    Every ``subprocess.Popen`` is recorded (and still delegated) so a cell can
+    prove what was or was not spawned; returns the exit code and those argvs.
+    """
+    from local_operator import cli
+
+    spawned: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(argv: Any, *a: Any, **kw: Any) -> Any:
+        spawned.append([str(part) for part in (argv if isinstance(argv, list) else [argv])])
+        return real_popen(argv, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(sys, "argv", ["lop", "services", "heavy", "run", *args])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    return int(exited.value.code or 0), spawned
+
+
 @pytest.mark.parametrize(
-    "text", ["0", "-1", "1.5", "1e3", "inf", "nan", "", "abc", "604801", "5; reboot"]
+    "text",
+    [
+        "0",
+        "-1",
+        "1.5",
+        "1e3",
+        "inf",
+        "nan",
+        "",
+        "abc",
+        "604801",
+        "5; reboot",
+        # int() accepted every one of these (review R2-2): whitespace, a sign,
+        # digit-group underscores, non-ASCII decimal digits, leading zeros.
+        " 5",
+        "5 ",
+        "5\n",
+        "+5",
+        "5_000",
+        "\uff15",  # fullwidth 5
+        "\u0665",  # Arabic-Indic 5
+        "007",
+    ],
 )
-def test_runtime_max_rejects_anything_but_a_whole_number_in_range(text: str) -> None:
+def test_runtime_max_rejects_anything_but_a_whole_number_in_range(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str
+) -> None:
     with pytest.raises(ValueError):
         heavy_scope.parse_runtime_max(text)
+    # And on the real CLI path: a usage error before the queue, so neither
+    # systemd-run nor the payload is ever spawned and no slot is taken.
+    marker = tmp_path / "ran"
+    code, spawned = _main_exit(monkeypatch, "--runtime-max", text, "--", "touch", str(marker))
+    assert code == 2
+    assert not [argv for argv in spawned if "systemd-run" in argv[0]], spawned
+    assert not marker.exists()
+    assert _events("take") == []
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="LANG is the OS locale source only on Linux"
+)
+@pytest.mark.parametrize(
+    "flag, value, french",
+    [
+        (
+            "--runtime-max",
+            "1.5",
+            "'1.5' n’est pas un nombre entier de secondes compris entre 1 et 604800",
+        ),
+        (
+            "--start-by",
+            "soon",
+            "'soon' n’est ni un nombre de secondes epoch ni une heure ISO-8601",
+        ),
+    ],
+)
+def test_cli_type_errors_render_in_the_users_locale(
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+    value: str,
+    french: str,
+) -> None:
+    # Review R2-1: these errors are raised inside parse_args, before startup
+    # activates the process locale, so tr() painted English for a French user.
+    # They must use the help-locale render, like _positive_seconds.
+    monkeypatch.delenv("LOP_I18N", raising=False)
+    monkeypatch.delenv("LOP_LANG", raising=False)
+    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LANG", "fr_FR.UTF-8")
+    code, _ = _main_exit(monkeypatch, flag, value, "--", "true")
+    assert code == 2
+    assert french in capsys.readouterr().err
 
 
 def test_runtime_max_accepts_the_range_ends() -> None:
