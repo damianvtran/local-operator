@@ -1620,3 +1620,65 @@ def elide_unchanged_snapshot_lines(
     if len(text) - len(candidate) < SNAPSHOT_DIFF_MIN_SAVED_CHARS:
         return text, False
     return candidate, True
+
+
+# ---------------------------------------------------------------------------
+# Terminal output hygiene (ANSI escape stripping + CR progress-bar collapse)
+# ---------------------------------------------------------------------------
+
+# Strip 7-bit/8-bit OSC/DCS/SOS/PM/APC, CSI, charset designators, and lone
+# two-byte ESC sequences without touching printable text, tabs, or ordinary
+# CRLF line endings.
+_TERMINAL_ESCAPE_RE: Final = re.compile(
+    r"(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])(?:(?!\x07|\x1b\\|\x9c).)*(?:\x07|\x1b\\|\x9c|$)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*$"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b$",
+    re.DOTALL,
+)
+
+
+def clean_terminal_output(text: str) -> str:
+    """Strip ANSI escape noise and collapse CR progress-bar overwrites.
+
+    Pure, deterministic, and idempotent. Normal lines without escape bytes or
+    internal ``\\r`` overwrites (including ordinary ``\\r\\n`` CRLF line endings)
+    are returned unchanged so source code, diffs, and logs stay byte-identical
+    while progress bars (``curl``, ``wget``, ``pip``, ``apt``, ``tqdm``) and
+    ANSI color/cursor framing stop bloating cached tool results.
+    """
+    if not text or ("\x1b" not in text and "\r" not in text and text.isascii()):
+        return text
+
+    cleaned = text if ("\x1b" not in text and text.isascii()) else _TERMINAL_ESCAPE_RE.sub("", text)
+    if "\r" not in cleaned:
+        return cleaned
+
+    lines = cleaned.split("\n")
+    last_idx = len(lines) - 1
+    out_lines: list[str] = []
+    changed = False
+    for idx, line in enumerate(lines):
+        if "\r" not in line:
+            out_lines.append(line)
+            continue
+        # Only a trailing ``\r`` immediately preceding ``\n`` is a CRLF line ending;
+        # a bare trailing ``\r`` on the final line is a progress-bar carriage return.
+        had_crlf = idx < last_idx and line.endswith("\r")
+        body = line[:-1] if had_crlf else line
+        if "\r" not in body:
+            out_lines.append(line)
+            continue
+        # Internal CR overwrites: keep the final non-empty frame (or empty if
+        # every segment was cleared), matching what a real terminal displays.
+        segments = body.split("\r")
+        kept = ""
+        for seg in reversed(segments):
+            if seg:
+                kept = seg
+                break
+        out_lines.append(f"{kept}\r" if had_crlf else kept)
+        changed = True
+    return "\n".join(out_lines) if changed else cleaned

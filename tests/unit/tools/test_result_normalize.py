@@ -151,3 +151,50 @@ def test_blank_lines_before_indented_json_are_literal(indent: str, keyed: bool) 
     assert render_result_text(source) != source  # otherwise preservation tests nothing
     text = "\n \t\n" + indent + source.replace("\n", "\n" + indent)
     assert render_result_text(text) == text
+
+
+def test_clean_terminal_output_strips_ansi_and_collapses_cr_progress_bars() -> None:
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    plain = "line 1\nline 2\tindented\n"
+    assert clean_terminal_output(plain) == plain
+
+    # Ordinary CRLF line endings stay byte-identical.
+    crlf = "row 1\r\nrow 2\r\n"
+    assert clean_terminal_output(crlf) == crlf
+
+    # ANSI CSI/OSC/8-bit C1 sequences and CR progress overwrites collapse cleanly.
+    noisy = (
+        "\x1b]0;Build Title\x07"
+        "\x1b[32mDownloading\x1b[0m\n"
+        "  10% |###       |\r  55% |#####     |\r 100% |##########|\n"
+        "\x9b31mERROR\x9b0m: done\r\n"
+        "spinner |\rspinner /\rspinner -\rready!\r"
+    )
+    cleaned = clean_terminal_output(noisy)
+    assert cleaned == "Downloading\n 100% |##########|\nERROR: done\r\nready!"
+    # Strictly idempotent.
+    assert clean_terminal_output(cleaned) == cleaned
+
+
+@pytest.mark.asyncio
+async def test_execute_bash_cleans_terminal_noise_after_credential_redaction(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools.builtin import execute_bash
+
+    secret = "sk-ant-bash-ansi-canary-9876543210"
+    monkeypatch.setenv("TEST_BASH_ANSI_SECRET", secret)
+    ctx = ToolContext(cwd=str(tmp_path), session_id="ansi-clean-test")
+    # Secret appears inside an ANSI-colored progress bar; redaction must run BEFORE
+    # ANSI/CR stripping so neither the raw secret nor ANSI noise leaks into output.
+    cmd = (
+        'python3 -c \'import os, sys; s=os.environ["TEST_BASH_ANSI_SECRET"]; '
+        'sys.stdout.write("\\x1b[32m10%\\r\\x1b[32m100% done " + s + "\\x1b[0m\\n")\''
+    )
+    res = await execute_bash("tc-ansi", {"command": cmd}, None, None, ctx)
+    assert "\x1b" not in res.text
+    assert "10%" not in res.text
+    assert "100% done" in res.text
+    assert secret not in res.text

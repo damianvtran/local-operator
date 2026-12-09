@@ -1002,3 +1002,127 @@ async def test_perceptual_near_duplicate_frame_elided_on_wire_with_frozen_prefix
             await fresh_session.dispose()
     finally:
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_image_exact_sha_duplicate_elided_and_rematerialized(tmp_path) -> None:
+    """Repeated ``read`` of an unchanged image path elides duplicate wire pixels,
+    while modified bytes at the same path or different paths stay full pixels,
+    and canonical pixels rematerialize if the original anchor leaves history."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.harness.types import AgentMessage, ToolContext
+    from local_operator.tools.builtin import execute_read
+
+    img_a = tmp_path / "chart.png"
+    img_b = tmp_path / "other.png"
+    buf_a = io.BytesIO()
+    Image.new("RGB", (128, 128), (20, 90, 180)).save(buf_a, format="PNG")
+    raw_a = buf_a.getvalue()
+    img_a.write_bytes(raw_a)
+
+    buf_b = io.BytesIO()
+    Image.new("RGB", (128, 128), (180, 40, 20)).save(buf_b, format="PNG")
+    raw_b = buf_b.getvalue()
+    img_b.write_bytes(raw_b)
+
+    ctx = ToolContext(cwd=str(tmp_path), session_id="read-dedup-test")
+    res_a1 = await execute_read("tc-r1", {"path": str(img_a)}, None, None, ctx)
+    img_blk_a1 = next(b for b in res_a1.content if isinstance(b, ImageContent))
+    assert img_blk_a1.captured_frame is None
+    assert img_blk_a1.source_sha256 == hashlib.sha256(raw_a).hexdigest()
+
+    res_a2 = await execute_read("tc-r2", {"path": str(img_a)}, None, None, ctx)
+    assert any(isinstance(b, ImageContent) for b in res_a2.content)
+
+    res_b1 = await execute_read("tc-r3", {"path": str(img_b)}, None, None, ctx)
+    assert any(isinstance(b, ImageContent) for b in res_b1.content)
+
+    # Modify chart.png on disk by 1 pixel -> must NOT elide.
+    mod = Image.open(io.BytesIO(raw_a))
+    mod.putpixel((10, 10), (255, 255, 255))
+    buf_mod = io.BytesIO()
+    mod.save(buf_mod, format="PNG")
+    img_a.write_bytes(buf_mod.getvalue())
+    res_a3 = await execute_read("tc-r4", {"path": str(img_a)}, None, None, ctx)
+    img_blk_a3 = next(b for b in res_a3.content if isinstance(b, ImageContent))
+    assert img_blk_a3.source_sha256 != img_blk_a1.source_sha256
+
+    session = make_session(tmp_path / "sess_read_dedup", ScriptedStream(["ok"]))
+    try:
+        m_a1 = Message(
+            id="r-a1",
+            role="tool",
+            tool_call_id="tc-r1",
+            tool_name="read",
+            content=res_a1.content,
+            provider_payload={"details": res_a1.details},
+        )
+        m_a2 = Message(
+            id="r-a2",
+            role="tool",
+            tool_call_id="tc-r2",
+            tool_name="read",
+            content=res_a2.content,
+            provider_payload={"details": res_a2.details},
+        )
+        m_b1 = Message(
+            id="r-b1",
+            role="tool",
+            tool_call_id="tc-r3",
+            tool_name="read",
+            content=res_b1.content,
+            provider_payload={"details": res_b1.details},
+        )
+        m_a3 = Message(
+            id="r-a3",
+            role="tool",
+            tool_call_id="tc-r4",
+            tool_name="read",
+            content=res_a3.content,
+            provider_payload={"details": res_a3.details},
+        )
+        # 1. Exact duplicate read of chart.png after an assistant turn is elided.
+        hist1: list[AgentMessage] = [
+            Message.user("inspect"),
+            Message.assistant("reading"),
+            m_a1,
+            Message.assistant("again"),
+            m_a2,
+        ]
+        out1 = session._render_history(hist1)
+        assert any(isinstance(b, ImageContent) for b in out1[2].content)
+        assert not any(isinstance(b, ImageContent) for b in out1[4].content)
+        assert any("Unchanged image read" in getattr(b, "text", "") for b in out1[4].content)
+
+        # 2. Reading a different file (other.png) and a modified chart.png stay full pixels,
+        #    while the frozen elision of m_a2 stays elided (cache-stable prefix!).
+        hist2: list[AgentMessage] = [
+            *hist1,
+            Message.assistant("other"),
+            m_b1,
+            Message.assistant("updated"),
+            m_a3,
+        ]
+        out2 = session._render_history(hist2)
+        assert not any(isinstance(b, ImageContent) for b in out2[4].content)
+        assert any(isinstance(b, ImageContent) for b in out2[6].content)
+        assert any(isinstance(b, ImageContent) for b in out2[8].content)
+
+        # 3. If the original anchor (m_a1) disappears from history while only the modified
+        #    chart.png (m_a3, different SHA) survives, m_a2 MUST rematerialize its pixels.
+        hist3: list[AgentMessage] = [
+            Message.user("trimmed"),
+            Message.assistant("again"),
+            m_a2,
+            Message.assistant("updated"),
+            m_a3,
+        ]
+        out3 = session._render_history(hist3)
+        assert any(isinstance(b, ImageContent) for b in out3[2].content)
+        assert any(isinstance(b, ImageContent) for b in out3[4].content)
+    finally:
+        await session.dispose()

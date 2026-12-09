@@ -3580,6 +3580,13 @@ PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "(MAD={mad:.2f}); prior frame remains current.]"
 )
 
+#: Wire-projection notice replacing a repeated ``read`` image of the exact same
+#: file path whose raw pre-compression bytes (``source_sha256``) match an
+#: unpruned pixel-bearing copy already live in the current wire epoch.
+DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE = (
+    "[Unchanged image read '{path}' — identical pixels to prior read already in context]"
+)
+
 
 def _captured_block_raw_bytes(block: ImageContent) -> bytes | None:
     """Decode an ``ImageContent`` block's base64 payload to raw image bytes."""
@@ -7407,8 +7414,30 @@ class Session:
         byte-identical instead of flipping back to pixels and breaking the
         prompt cache.
         """
+
+        def _wire_image_stream(msg: Message, blk: ImageContent) -> tuple[str, str, bool] | None:
+            """Return ``(producer_scope, stream_id, allow_perceptual)`` or ``None``."""
+            if blk.captured_frame is not None:
+                return (
+                    blk.captured_frame.producer_scope,
+                    blk.captured_frame.stream_id,
+                    True,
+                )
+            if (
+                msg.role == "tool"
+                and not msg.is_error
+                and msg.tool_name == "read"
+                and blk.source_sha256
+            ):
+                payload = msg.provider_payload
+                details = payload.get("details") if isinstance(payload, dict) else None
+                read_path = details.get("path") if isinstance(details, dict) else None
+                if isinstance(read_path, str) and read_path:
+                    return ("builtin:read", read_path, False)
+            return None
+
         has_candidate = any(
-            isinstance(block, ImageContent) and block.captured_frame is not None
+            isinstance(block, ImageContent) and _wire_image_stream(message, block) is not None
             for message in messages
             if message.role == "tool" and not message.is_error
             for block in message.content
@@ -7432,20 +7461,21 @@ class Session:
                 sent_end = idx
                 break
 
-        # Which ``(producer_scope, stream_id)`` streams currently carry at least
-        # one unpruned, non-elided pixel-bearing frame in this wire epoch.
+        # Which ``(producer_scope, stream_id)`` streams (and exact-SHA pairs for
+        # ``builtin:read``) currently carry at least one unpruned, non-elided
+        # pixel-bearing frame in this wire epoch.
         live_pixel_streams: set[tuple[str, str]] = set()
+        live_pixel_shas: set[tuple[tuple[str, str], str]] = set()
         if active_elisions:
             for msg in messages:
                 for pos, blk in enumerate(msg.content):
-                    if (
-                        isinstance(blk, ImageContent)
-                        and blk.captured_frame is not None
-                        and (msg.id, pos) not in active_elisions
-                    ):
-                        live_pixel_streams.add(
-                            (blk.captured_frame.producer_scope, blk.captured_frame.stream_id)
-                        )
+                    if isinstance(blk, ImageContent) and (msg.id, pos) not in active_elisions:
+                        stream_info = _wire_image_stream(msg, blk)
+                        if stream_info is not None:
+                            skey = (stream_info[0], stream_info[1])
+                            live_pixel_streams.add(skey)
+                            if blk.source_sha256:
+                                live_pixel_shas.add((skey, blk.source_sha256))
 
         seen_pixel_msg_ids: set[str] = set()
         latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
@@ -7461,29 +7491,42 @@ class Session:
                     if new_content is not None:
                         new_content.append(block)
                     continue
-                frame = block.captured_frame
-                if frame is None:
+                stream_info = _wire_image_stream(message, block)
+                if stream_info is None:
                     if new_content is not None:
                         new_content.append(block)
                     continue
-                stream_key = (frame.producer_scope, frame.stream_id)
+                producer_scope, stream_id, allow_perceptual = stream_info
+                stream_key = (producer_scope, stream_id)
                 sha = block.source_sha256
                 key = (message.id, pos)
 
                 frozen = active_elisions.get(key) if message.id else None
                 if frozen is not None:
                     anchor_id = frozen[2]
-                    if anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams:
+                    still_live = (
+                        (anchor_id in seen_pixel_msg_ids or stream_key in live_pixel_streams)
+                        if allow_perceptual
+                        else (
+                            anchor_id in seen_pixel_msg_ids
+                            or (sha is not None and (stream_key, sha) in live_pixel_shas)
+                        )
+                    )
+                    if still_live:
                         if new_content is None:
                             new_content = list(message.content[:pos])
                         notice_text = (
                             frozen[3]
                             if len(frozen) >= 4
-                            else DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=frame.stream_id)
+                            else (
+                                DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
+                                if allow_perceptual
+                                else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
+                            )
                         )
                         new_content.append(TextContent(text=notice_text))
                         continue
-                    # Anchor disappeared and no other pixel-bearing frame on
+                    # Anchor disappeared and no matching pixel-bearing frame on
                     # this stream survives in the epoch: drop the stale elision
                     # and rematerialize canonical pixels.
                     active_elisions.pop(key, None)
@@ -7498,10 +7541,12 @@ class Session:
                     prior_sha, prior_msg_id, prior_block = prior
                     elided_notice: str | None = None
                     if sha is not None and prior_sha is not None and prior_sha == sha:
-                        elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
-                            stream_id=frame.stream_id
+                        elided_notice = (
+                            DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
+                            if allow_perceptual
+                            else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
-                    else:
+                    elif allow_perceptual:
                         prior_id = id(prior_block)
                         if prior_id not in raw_cache:
                             raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
@@ -7516,7 +7561,7 @@ class Session:
                                 if similar:
                                     elided_notice = (
                                         PERCEPTUAL_DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
-                                            stream_id=frame.stream_id,
+                                            stream_id=stream_id,
                                             mad=mad,
                                         )
                                     )
@@ -7526,8 +7571,8 @@ class Session:
                         new_content.append(TextContent(text=elided_notice))
                         if message.id:
                             active_elisions[key] = (
-                                frame.producer_scope,
-                                frame.stream_id,
+                                producer_scope,
+                                stream_id,
                                 prior_msg_id,
                                 elided_notice,
                             )
