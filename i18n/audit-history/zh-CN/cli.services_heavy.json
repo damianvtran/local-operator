@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.services_heavy",
-  "history_sha256": "b2a56c2373681bfa981400cfce965cdb443ee950a4b173c14a755fe8acc7477b",
+  "history_sha256": "8f2a4a6a7700901698358d508b646fc5e49627e0c891f5a525c369d53317acb7",
   "entries": [
     {
       "locale": "zh-CN",
@@ -148,6 +148,34 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for feat/heavy-scope-hold-until-absent (head be06b501e): 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven appended to the 19-key namespace; the 19 previously audited values are byte-identical to the prior target (sha256 4149080af8612ecb2418286d502f1503d965ba3f40152aa8dde41bb11aecde10) and were not retranslated. The new English keys changed the namespace source hash, so the last passed row is stale and zh-CN must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md. Placeholders preserved in order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Kept literal: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' (context sidecar calls both literal state words kept first; same treatment as 'uncontained'). Choices: 槽位 (slot), 退出状态为{code}, 运行时长限制 as in require_scope/uncontained; 包装 (wrap), 宽限时间 (grace); 请 on the first next-step clause of runtime_exceeded per style guide; {limit}秒/{wait}秒 as late_start {late}秒; full-width ：；（）， in prose, no CJK–Latin spacing (house precedent). No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "3722da03721b776133339fbe6c6c614d524a94c23f262b9eff604505720728be",
+      "context_sha256": "737ca0f51f97378ea8a90ded60d1450ae1b05d72e3f1db0e69bce1253366b4eb",
+      "target_sha256": "1514a87c836f661ae55960ed603a98bbf062548815e51b877759f327af6ec2c7",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session 342505c46333; did not author the English source (commit be06b501e)",
+        "session": "342505c46333",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "local-operator reviewer agent acting as independent i18n auditor (i18n-auditor role not available on this node), session cd1c64f9a442; did not author the English source (be06b501e, coder job 19ec33515b54) or the translation (session 342505c46333 / job 81310bf289fd) and wrote no locale value",
+        "session": "cd1c64f9a442",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent i18n audit (round 2) for feat/heavy-scope-hold-until-absent at head 1eba23ce9, 2026-12-09. Target zh-CN/cli.services_heavy target_sha256 1514a87c836f661ae55960ed603a98bbf062548815e51b877759f327af6ec2c7 (23 keys). The 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven were read against the current en text and en .context.json notes: meaning preserved; full-width ，；：（） in prose incl. 'stopped：'/'teardown unproven：' after the literal state words (as 'uncontained：'), Latin runs (--runtime-max SECONDS, --timeout, run_bounded.py, SIGKILL, systemd) unspaced as the namespace; one 请 on the directive clause per style guide; '{limit}秒'/'{wait}秒' as late_start '{late}秒'. Terms: 槽位, 退出状态为, 本次运行, 运行时长限制 as uncontained/require_scope. NIT (non-blocking, deferred): teardown_unproven '槽位照常释放' reads 'released as usual'; '槽位仍会释放' would carry 'anyway' more directly; meaning is not lost because the line is a teardown-unproven warning. Placeholders identical and in the same order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Literal tokens kept untranslated: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' kept first; the sidecar calls both the 'literal state word/name' (in this sidecar 'literal' means verbatim, as for 'start-by', '--timeout' and the audited 'uncontained'), and the audit log records result=teardown-unproven, so the English handle stays greppable. NFC; no Cc/Cf/Zl/Zp, NBSP or bidi controls. The 19 previously audited keys are byte-identical to the prior passed target. Translator and auditor are the same model family (disclosed). No native-speaker, rendered or pseudo-localized review claimed."
     }
   ]
 }
