@@ -502,9 +502,12 @@ def test_a_trigger_persisting_through_every_cycle_still_refuses(monkeypatch):
     world = in_both(monkeypatch)
     verdict = world.refresh()
     assert_refused(world, verdict)
-    assert world.calls == 6
+    # The synthetic clock never nears the deadline, so the termination cap is
+    # what ends it; only the newest discarded rows are kept (byte-bounded record).
+    assert world.calls == 2 * owned._SAMPLE_CYCLES
     retries = world.cap.probe["sample_failure"]["sample_retries"]
-    assert [row["cycle"] for row in retries] == [0, 1]
+    last = owned._SAMPLE_CYCLES - 1
+    assert [row["cycle"] for row in retries] == list(range(last - owned._SAMPLE_RETRY_ROWS, last))
     assert all(row["rerun"] == [21] for row in retries)
 
 
