@@ -89,6 +89,7 @@ jobs:
       run_serial_controls: ${{ steps.plan_bump.outputs.run_serial_controls || steps.gate.outputs.run_serial_controls }}
       planner_blob: ${{ steps.plan_bump.outputs.planner_blob }}
       pinned_test_cache_keys: ${{ steps.pin_test_cache.outputs.keys || '[]' }}
+      uv_exclude_newer: ${{ steps.pin_test_cache.outputs.uv_exclude_newer || '' }}
     steps:
       - name: Fetch the cost-gate helper from a trusted tree
         env:
@@ -298,8 +299,10 @@ jobs:
           PY
           )"
           fi
+          uv_exclude_newer="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           printf 'keys=%s\n' "$keys" >> "$GITHUB_OUTPUT"
-          echo "test-cache pin: $keys"
+          printf 'uv_exclude_newer=%s\n' "$uv_exclude_newer" >> "$GITHUB_OUTPUT"
+          echo "test-cache pin: $keys (uv_exclude_newer=$uv_exclude_newer)"
 
   # Resolves the run's main tip (`gate_base`), classifies the diff via trusted
   # `ci_scope.py`, and plans the risk-tiered PR merge gate via trusted
@@ -520,7 +523,15 @@ jobs:
           cache-dependency-glob: pyproject.toml
 
       - name: Install dependencies
-        run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
+        # Pin PyPI resolution to the workflow run's precondition timestamp so
+        # parallel shards resolve bit-identical third-party package versions
+        # (preventing mid-run PyPI release skew during multi-shard rebalance
+        # and update-test-cache fragment merging). Use a non-UV env var name so
+        # an empty fallback never exports UV_EXCLUDE_NEWER="" (which makes uv
+        # exit 2 when parsing its native env var).
+        env:
+          PIN_UV_EXCLUDE_NEWER: ${{ needs.precondition.outputs.uv_exclude_newer || '' }}
+        run: uv pip install --system --python "$(command -v python)" ${PIN_UV_EXCLUDE_NEWER:+--exclude-newer "$PIN_UV_EXCLUDE_NEWER"} -e ".[dev]"
 
       - name: Install ripgrep
         timeout-minutes: 3

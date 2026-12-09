@@ -78,6 +78,7 @@ import functools
 import gzip
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import platform
@@ -86,6 +87,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import unicodedata
 import zlib
 from contextlib import contextmanager
@@ -104,7 +106,7 @@ else:  # pragma: no cover - invoked as a script
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import affected_tests
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_ENTRIES_PER_FILE = 8
 MAX_ENV_KEYS = 6
 DEFAULT_PRUNE_DAYS = 30
@@ -145,6 +147,11 @@ _ARTIFACT_OR_META_RE = re.compile(
     r"@pytest\.mark\.slow|pytest\.mark\.slow|__version__|importlib\.metadata)"
 )
 _PYPROJECT_VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*"[^"]*"\s*$')
+_DIST_NORM_RE = re.compile(r"[-_.]+")
+_EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_STDLIB_NAMES: frozenset[str] = frozenset(getattr(sys, "stdlib_module_names", ()))
+_BUILTIN_NAMES: frozenset[str] = frozenset(sys.builtin_module_names)
 
 _IGNORED_DIR_NAMES = frozenset(
     {
@@ -214,36 +221,207 @@ def _normalized_pyproject_bytes(path: Path) -> bytes:
     return "\n".join(out).encode("utf-8")
 
 
-def _installed_distributions_fingerprint(python_exe: str | None = None) -> str:
-    """Hash installed third-party dist versions (excluding `local-operator`)."""
+def _normalize_dist_name(name: str) -> str:
+    return _DIST_NORM_RE.sub("-", name.strip()).lower()
+
+
+def _parse_req_dist_name(req: str) -> str | None:
+    if ";" in req:
+        base, marker = req.split(";", 1)
+        if _EXTRA_MARKER_RE.search(marker):
+            return None
+    else:
+        base = req
+    m = _REQ_NAME_RE.match(base)
+    if not m:
+        return None
+    norm = _normalize_dist_name(m.group(1))
+    return norm if norm and norm != "local-operator" else None
+
+
+def _collect_dist_snapshot_inproc() -> dict[str, Any]:
+    """Collect third-party dist versions, harness closure, pkg map, and requires."""
+    versions: dict[str, str] = {}
+    raw_reqs: dict[str, set[str]] = {}
+    for dist in importlib.metadata.distributions():
+        name = _normalize_dist_name(dist.metadata.get("Name") or "")
+        if not name or name == "local-operator":
+            continue
+        versions[name] = str(dist.version)
+        bucket = raw_reqs.setdefault(name, set())
+        for req in dist.requires or ():
+            dep = _parse_req_dist_name(req)
+            if dep and dep != name:
+                bucket.add(dep)
+    requires: dict[str, list[str]] = {
+        name: sorted(dep for dep in deps if dep in versions)
+        for name, deps in sorted(raw_reqs.items())
+        if deps
+    }
+    requires = {k: v for k, v in requires.items() if v}
+
+    harness_roots: set[str] = {"pytest"}
+    eps: Any
+    try:
+        eps = importlib.metadata.entry_points(group="pytest11")
+    except Exception:
+        eps = ()
+    for ep in eps:
+        ep_dist = getattr(ep, "dist", None)
+        if ep_dist is not None:
+            dname = _normalize_dist_name(ep_dist.metadata.get("Name") or "")
+            if dname and dname != "local-operator":
+                harness_roots.add(dname)
+
+    harness_closure: set[str] = set()
+    stack = list(harness_roots)
+    while stack:
+        cur = stack.pop()
+        if cur in harness_closure or cur not in versions:
+            continue
+        harness_closure.add(cur)
+        for dep in requires.get(cur, ()):
+            if dep not in harness_closure:
+                stack.append(dep)
+    harness_dists = sorted(harness_closure)
+
+    pkg_to_dists: dict[str, list[str]] = {}
+    try:
+        raw_pkgs = importlib.metadata.packages_distributions()
+    except Exception:
+        raw_pkgs = {}
+    for pkg, ds in sorted(raw_pkgs.items()):
+        if not isinstance(pkg, str) or not pkg:
+            continue
+        mapped = sorted(
+            {
+                _normalize_dist_name(d)
+                for d in ds
+                if isinstance(d, str) and _normalize_dist_name(d) not in ("", "local-operator")
+            }
+        )
+        if mapped:
+            pkg_to_dists[pkg] = mapped
+
+    all_rows = sorted(versions.items())
+    harness_rows = [(d, versions[d]) for d in harness_dists]
+    return {
+        "versions": versions,
+        "harness_dists": harness_dists,
+        "pkg_to_dists": pkg_to_dists,
+        "requires": requires,
+        "all_dists_hash": _sha256_bytes(
+            json.dumps(all_rows, separators=(",", ":")).encode("utf-8")
+        ),
+        "harness_dists_hash": _sha256_bytes(
+            json.dumps(harness_rows, separators=(",", ":")).encode("utf-8")
+        ),
+    }
+
+
+_DIST_SNAPSHOT_PROBE = """
+import hashlib, importlib.metadata, json, re, sys
+_NORM = re.compile(r"[-_.]+")
+_EXTRA = re.compile(r"\\bextra\\s*==")
+_REQ = re.compile(r"^\\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+def norm(n): return _NORM.sub("-", n.strip()).lower()
+versions = {}
+raw_reqs = {}
+for d in importlib.metadata.distributions():
+    name = norm(d.metadata.get("Name") or "")
+    if not name or name == "local-operator":
+        continue
+    versions[name] = str(d.version)
+    b = raw_reqs.setdefault(name, set())
+    for r in d.requires or ():
+        if ";" in r:
+            base, marker = r.split(";", 1)
+            if _EXTRA.search(marker):
+                continue
+        else:
+            base = r
+        m = _REQ.match(base)
+        if m:
+            dep = norm(m.group(1))
+            if dep and dep not in ("local-operator", name):
+                b.add(dep)
+requires = {k: sorted(x for x in v if x in versions) for k, v in sorted(raw_reqs.items()) if v}
+requires = {k: v for k, v in requires.items() if v}
+roots = {"pytest"}
+try:
+    eps = importlib.metadata.entry_points(group="pytest11")
+except Exception:
+    eps = ()
+for ep in eps:
+    ep_dist = getattr(ep, "dist", None)
+    if ep_dist is not None:
+        dn = norm(ep_dist.metadata.get("Name") or "")
+        if dn and dn != "local-operator":
+            roots.add(dn)
+closure = set()
+stack = list(roots)
+while stack:
+    cur = stack.pop()
+    if cur in closure or cur not in versions:
+        continue
+    closure.add(cur)
+    for dep in requires.get(cur, ()):
+        if dep not in closure:
+            stack.append(dep)
+harness_dists = sorted(closure)
+pkg_to_dists = {}
+try:
+    raw_pkgs = importlib.metadata.packages_distributions()
+except Exception:
+    raw_pkgs = {}
+for pkg, ds in sorted(raw_pkgs.items()):
+    if not isinstance(pkg, str) or not pkg:
+        continue
+    mapped = sorted(
+        {norm(x) for x in ds if isinstance(x, str) and norm(x) not in ("", "local-operator")}
+    )
+    if mapped:
+        pkg_to_dists[pkg] = mapped
+all_rows = sorted(versions.items())
+harness_rows = [(d, versions[d]) for d in harness_dists]
+all_json = json.dumps(all_rows, separators=(",", ":")).encode("utf-8")
+harness_json = json.dumps(harness_rows, separators=(",", ":")).encode("utf-8")
+out = {
+    "versions": versions,
+    "harness_dists": harness_dists,
+    "pkg_to_dists": pkg_to_dists,
+    "requires": requires,
+    "all_dists_hash": hashlib.sha256(all_json).hexdigest(),
+    "harness_dists_hash": hashlib.sha256(harness_json).hexdigest(),
+}
+sys.stdout.write(json.dumps(out, separators=(",", ":")))
+"""
+
+
+def _collect_dist_snapshot(python_exe: str | None = None) -> dict[str, Any]:
+    """Collect third-party distribution metadata for ``python_exe`` (or current interpreter)."""
     # Compare abspath (NOT realpath): distinct venvs often symlink to the same
     # base CPython binary, so realpath would collapse two venvs with different
     # site-packages onto the caller's distributions.
     if python_exe and os.path.abspath(python_exe) != os.path.abspath(sys.executable):
-        probe = (
-            "import importlib.metadata, json, sys; "
-            "rows = sorted(((d.metadata.get('Name') or '').lower(), str(d.version)) "
-            "for d in importlib.metadata.distributions() "
-            "if (d.metadata.get('Name') or '').lower() "
-            "not in ('', 'local-operator', 'local_operator')); "
-            "sys.stdout.write(json.dumps(rows, separators=(',', ':')))"
-        )
         res = subprocess.run(
-            [python_exe, "-c", probe],
+            [python_exe, "-c", _DIST_SNAPSHOT_PROBE],
             capture_output=True,
             text=True,
             check=True,
         )
-        return _sha256_bytes(res.stdout.encode("utf-8"))
+        return json.loads(res.stdout)
+    return _collect_dist_snapshot_inproc()
 
-    rows: list[tuple[str, str]] = []
-    for dist in importlib.metadata.distributions():
-        name = (dist.metadata.get("Name") or "").lower()
-        if name in ("", "local-operator", "local_operator"):
-            continue
-        rows.append((name, str(dist.version)))
-    rows.sort()
-    return _sha256_bytes(json.dumps(rows, separators=(",", ":")).encode("utf-8"))
+
+def _installed_distributions_fingerprint(python_exe: str | None = None) -> str:
+    """Hash all installed third-party dist versions (excluding ``local-operator``)."""
+    return str(_collect_dist_snapshot(python_exe)["all_dists_hash"])
+
+
+def _harness_distributions_fingerprint(python_exe: str | None = None) -> str:
+    """Hash pytest + pytest11 plugin dist closure for global ``env_key`` stability."""
+    return str(_collect_dist_snapshot(python_exe)["harness_dists_hash"])
 
 
 def _python_major_minor(python_exe: str | None = None) -> tuple[int, int]:
@@ -259,9 +437,23 @@ def _python_major_minor(python_exe: str | None = None) -> tuple[int, int]:
     return sys.version_info[0], sys.version_info[1]
 
 
-def compute_env_key(repo: Path, python_exe: str | None = None) -> str:
-    """Compute the global environment fingerprint for ``repo`` + interpreter."""
+def compute_env_key(
+    repo: Path,
+    python_exe: str | None = None,
+    *,
+    _dist_snapshot: Mapping[str, Any] | None = None,
+) -> str:
+    """Compute the global environment fingerprint for ``repo`` + interpreter.
+
+    Hashes ONLY the global pytest harness distribution closure (``pytest`` +
+    ``pytest11`` plugins + transitive ``Requires-Dist``) here rather than all
+    installed packages, so upstream PyPI bumps of unrelated packages (e.g.
+    ``boto3``, ``botocore``, ``jedi``, ``parso``, ``regex``) do not wipe the
+    entire shared cache; per-test-file entries soundly pin every third-party
+    distribution they actually import or execute.
+    """
     major, minor = _python_major_minor(python_exe)
+    snap = _dist_snapshot if _dist_snapshot is not None else _collect_dist_snapshot(python_exe)
     h = hashlib.sha256()
     h.update(f"schema={SCHEMA_VERSION}\n".encode("utf-8"))
     h.update(f"platform={sys.platform}\n".encode("utf-8"))
@@ -269,14 +461,69 @@ def compute_env_key(repo: Path, python_exe: str | None = None) -> str:
     h.update(f"python={major}.{minor}\n".encode("utf-8"))
     h.update(b"pyproject=")
     h.update(_sha256_bytes(_normalized_pyproject_bytes(repo / "pyproject.toml")).encode("ascii"))
-    h.update(b"\ndists=")
-    h.update(_installed_distributions_fingerprint(python_exe).encode("ascii"))
+    h.update(b"\nharness_dists=")
+    h.update(str(snap["harness_dists_hash"]).encode("ascii"))
     h.update(b"\n")
     for rel in GLOBAL_INFRA_FILES:
         p = repo / rel
         digest = _sha256_bytes(p.read_bytes()) if p.is_file() else "<missing>"
         h.update(f"infra:{rel}={digest}\n".encode("utf-8"))
     return h.hexdigest()[:32]
+
+
+def _strip_comments_and_docstrings(text: str) -> str:
+    """Blank ONLY Python comments and AST docstring literals in-place.
+
+    Preserves exact character coordinates and every executable string/code
+    token; fails closed to raw ``text`` on ``SyntaxError``, ``TokenError``,
+    bare CR line endings, or UTF-8 offset conversion errors.
+    """
+    # Normalize CRLF -> LF and fail closed on bare CR so `ast.parse`,
+    # `io.StringIO.readlines()`, and `tokenize.generate_tokens` agree 1:1 on
+    # line numbers (unlike `str.splitlines()`, which splits on `\x0c`/`\u2028`).
+    norm = text.replace("\r\n", "\n")
+    if "\r" in norm:
+        return text
+    try:
+        tree = ast.parse(norm)
+    except SyntaxError:
+        return text
+    lines = io.StringIO(norm).readlines()
+    offsets = [0]
+    for ln in lines:
+        offsets.append(offsets[-1] + len(ln))
+    doc_spans: set[tuple[int, int]] = set()
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    stmt = node.body[0]
+                    # AST `col_offset` is a UTF-8 byte offset while `tokenize`
+                    # emits character columns; convert on the exact source line.
+                    line_str = lines[stmt.lineno - 1]
+                    char_col = len(line_str.encode("utf-8")[: stmt.col_offset].decode("utf-8"))
+                    doc_spans.add((stmt.lineno, char_col))
+    except (IndexError, UnicodeDecodeError):
+        return text
+    chars = list(norm)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(norm).readline):
+            if tok.type == tokenize.COMMENT or (
+                tok.type == tokenize.STRING and tok.start in doc_spans
+            ):
+                start = offsets[tok.start[0] - 1] + tok.start[1]
+                end = offsets[tok.end[0] - 1] + tok.end[1]
+                for idx in range(start, end):
+                    if chars[idx] != "\n":
+                        chars[idx] = " "
+    except (tokenize.TokenError, IndentationError, IndexError):
+        return text
+    return "".join(chars)
 
 
 def static_exclusion_reason(
@@ -303,11 +550,16 @@ def static_exclusion_reason(
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return "unreadable_file"
-    if _SPAWN_RE.search(text):
+    # Fast path: only parse AST/tokens when raw text matches a sensitive pattern,
+    # avoiding any overhead on the ~2,200 clean unit test files.
+    if not (_SPAWN_RE.search(text) or _WALK_RE.search(text) or _ARTIFACT_OR_META_RE.search(text)):
+        return None
+    cleaned = _strip_comments_and_docstrings(text)
+    if _SPAWN_RE.search(cleaned):
         return "subprocess_or_spawn"
-    if _WALK_RE.search(text):
+    if _WALK_RE.search(cleaned):
         return "repo_walk_or_manifest"
-    if _ARTIFACT_OR_META_RE.search(text):
+    if _ARTIFACT_OR_META_RE.search(cleaned):
         return "artifact_or_metadata"
     return None
 
@@ -471,6 +723,10 @@ class _RepoHasher:
         dep_dirs: Sequence[str],
         pkg_data_trees: Sequence[str],
         *,
+        dep_dists: Sequence[str] = (),
+        dist_versions: Mapping[str, str] | None = None,
+        all_dists_hash: str | None = None,
+        pkg_to_dists: Mapping[str, Sequence[str]] | None = None,
         test_rel: str = "",
     ) -> str | None:
         """Compute exact entry digest, or None if ANY dependency is missing."""
@@ -511,6 +767,22 @@ class _RepoHasher:
             if th is None:
                 return None
             h.update(f"p:{tree}={th}\n".encode("utf-8"))
+        for tok in dep_dists:
+            if tok == "*":
+                if not all_dists_hash:
+                    return None
+                h.update(f"all_dists={all_dists_hash}\n".encode("ascii"))
+            elif tok.startswith("!pkg:"):
+                pkg = tok[5:]
+                if pkg_to_dists is None:
+                    return None
+                providers = ",".join(sorted(pkg_to_dists.get(pkg, ()))) or "<missing>"
+                h.update(f"pkg:{pkg}={providers}\n".encode("utf-8"))
+            else:
+                if dist_versions is None:
+                    return None
+                ver = dist_versions.get(tok, "<missing>")
+                h.update(f"dist:{tok}={ver}\n".encode("utf-8"))
         return h.hexdigest()
 
 
@@ -641,6 +913,7 @@ class _TopLevelImportResolver:
         ] = {}
         self._legacy_closure_cache: dict[str, frozenset[str]] = {}
         self._precise_closure_cache: dict[_PreciseNode, frozenset[str]] = {}
+        self._ext_imports_cache: dict[str, frozenset[str]] = {}
         self._index_modules()
 
     def _read_source_text(self, rel: str) -> str | None:
@@ -815,6 +1088,93 @@ class _TopLevelImportResolver:
                 self._collect_stmts(
                     node.body, src_rel, out, include_type_checking=include_type_checking
                 )
+
+    def _collect_external_stmts(self, stmts: Sequence[ast.stmt], out: set[str]) -> None:
+        """Collect non-TYPE_CHECKING top-level external (non-repo) import roots."""
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if (
+                        top
+                        and top not in self._mod_to_file
+                        and top not in _STDLIB_NAMES
+                        and top not in _BUILTIN_NAMES
+                    ):
+                        out.add(top)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    continue
+                top = (node.module or "").split(".", 1)[0]
+                if (
+                    top
+                    and top not in self._mod_to_file
+                    and top not in _STDLIB_NAMES
+                    and top not in _BUILTIN_NAMES
+                ):
+                    out.add(top)
+            elif isinstance(node, ast.If):
+                if not self._is_type_checking_guard(node.test):
+                    self._collect_external_stmts(node.body, out)
+                self._collect_external_stmts(node.orelse, out)
+            elif isinstance(node, ast.Try):
+                self._collect_external_stmts(node.body, out)
+                for handler in node.handlers:
+                    self._collect_external_stmts(handler.body, out)
+                self._collect_external_stmts(node.orelse, out)
+                self._collect_external_stmts(node.finalbody, out)
+            elif isinstance(node, (ast.With, ast.For)):
+                self._collect_external_stmts(node.body, out)
+
+    def external_top_level_imports(self, rel: str) -> frozenset[str]:
+        """Return memoized top-level non-repo, non-stdlib import roots for ``rel``."""
+        cached = self._ext_imports_cache.get(rel)
+        if cached is not None:
+            return cached
+        tree = self._parse_ast(rel)
+        if tree is None:
+            self._ext_imports_cache[rel] = frozenset()
+            return frozenset()
+        out: set[str] = set()
+        self._collect_external_stmts(tree.body, out)
+        # Drop only genuine Python repo top-level modules/packages (ignoring
+        # non-Python repo directories like `packaging/` that cannot shadow a
+        # Python package unless they contain `__init__.py` or `.py` files).
+        filtered: set[str] = set()
+        for item in out:
+            if self._is_repo_python_top(item):
+                continue
+            filtered.add(item)
+        frozen = frozenset(filtered)
+        self._ext_imports_cache[rel] = frozen
+        return frozen
+
+    def _is_repo_python_top(self, item: str) -> bool:
+        """Return True iff repo root defines a Python module/package named ``item``."""
+        if item in self._mod_to_file:
+            return True
+        if self._hasher is not None:
+            if self._hasher.is_file(f"{item}.py") or self._hasher.is_file(f"{item}/__init__.py"):
+                return True
+            if not self._hasher.is_dir(item):
+                return False
+        else:
+            if (self.repo / f"{item}.py").is_file() or (self.repo / item / "__init__.py").is_file():
+                return True
+            if not (self.repo / item).is_dir():
+                return False
+        # PEP 420 namespace package check: a top-level repo dir only participates
+        # in Python imports if it contains at least one `.py` module or subpackage.
+        top_dir = self.repo / item
+        try:
+            for entry in top_dir.iterdir():
+                if entry.is_file() and entry.name.endswith(".py"):
+                    return True
+                if entry.is_dir() and (entry / "__init__.py").is_file():
+                    return True
+        except OSError:
+            return False
+        return False
 
     def _collect_pep562_targets(self, tree: ast.Module, src_rel: str, out: set[str]) -> None:
         """Resolve lazy re-export targets for PEP 562 ``def __getattr__`` modules."""
@@ -1592,8 +1952,54 @@ def _cache_lock(cache_path: Path) -> Iterator[bool]:
         os.close(fd)
 
 
+def _expand_dist_tokens(
+    raw_tokens: set[str],
+    external_pkgs: set[str],
+    *,
+    pkg_to_dists: Mapping[str, Sequence[str]],
+    dist_requires: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """Resolve runtime dist tokens + static AST external pkgs + transitive requires."""
+    if "*" in raw_tokens:
+        return ["*"]
+    dists: set[str] = set()
+    missing_pkgs: set[str] = set()
+    for tok in raw_tokens:
+        if tok == "*":
+            return ["*"]
+        if tok.startswith("!pkg:"):
+            pkg = tok[5:]
+            if pkg:
+                # Always keep `!pkg:<pkg>` even when `pkg` already has one or
+                # more providers (e.g. PEP 420 namespace `opentelemetry-api`) so
+                # installing a sibling dist (`opentelemetry-sdk`) invalidates.
+                missing_pkgs.add(tok)
+                mapped = pkg_to_dists.get(pkg)
+                if mapped:
+                    dists.update(mapped)
+        elif tok:
+            dists.add(tok)
+    for pkg in external_pkgs:
+        mapped = pkg_to_dists.get(pkg)
+        if mapped:
+            dists.update(mapped)
+        elif pkg:
+            missing_pkgs.add(f"!pkg:{pkg}")
+    closure: set[str] = set()
+    stack = list(dists)
+    while stack:
+        cur = stack.pop()
+        if cur in closure:
+            continue
+        closure.add(cur)
+        for dep in dist_requires.get(cur, ()):
+            if dep not in closure:
+                stack.append(dep)
+    return sorted(closure | missing_pkgs)
+
+
 def _empty_store() -> dict[str, Any]:
-    return {"schema": SCHEMA_VERSION, "paths": [], "envs": {}}
+    return {"schema": SCHEMA_VERSION, "paths": [], "dists": [], "envs": {}}
 
 
 def load_store(cache_path: Path) -> dict[str, Any]:
@@ -1622,6 +2028,11 @@ def load_store(cache_path: Path) -> dict[str, Any]:
         or not isinstance(data.get("paths"), list)
         or not isinstance(data.get("envs"), dict)
     ):
+        return _empty_store()
+    raw_dists = data.get("dists")
+    if raw_dists is None:
+        data["dists"] = []
+    elif not isinstance(raw_dists, list):
         return _empty_store()
     return data
 
@@ -1654,6 +2065,8 @@ def _compact_and_save_store(
     max_envs = max(max_env_keys, 1)
     old_paths_raw = store.get("paths", [])
     old_paths: list[str] = [p for p in old_paths_raw if isinstance(p, str)]
+    old_dists_raw = store.get("dists", [])
+    old_dists: list[str] = [d for d in old_dists_raw if isinstance(d, str)]
 
     # Prune old/corrupt entries & drop empty files/envs.
     envs_raw: dict[str, Any] = store.get("envs", {})
@@ -1690,9 +2103,11 @@ def _compact_and_save_store(
     env_latest_ts.sort(reverse=True)
     kept_env_keys = {ek for _, ek in env_latest_ts[:max_envs]}
 
-    # Rebuild compact interned path table referencing only surviving entries.
+    # Rebuild compact interned path and dist tables referencing only surviving entries.
     path_to_id: dict[str, int] = {}
     new_paths: list[str] = []
+    dist_to_id: dict[str, int] = {}
+    new_dists: list[str] = []
 
     def intern(p: str) -> int:
         idx = path_to_id.get(p)
@@ -1702,13 +2117,21 @@ def _compact_and_save_store(
             new_paths.append(p)
         return idx
 
-    def decode_list(raw_list: Any) -> list[str]:
+    def intern_dist(d: str) -> int:
+        idx = dist_to_id.get(d)
+        if idx is None:
+            idx = len(new_dists)
+            dist_to_id[d] = idx
+            new_dists.append(d)
+        return idx
+
+    def decode_list(raw_list: Any, table: list[str]) -> list[str]:
         if not isinstance(raw_list, list):
             return []
         res: list[str] = []
         for item in raw_list:
-            if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(old_paths):
-                res.append(old_paths[item])
+            if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(table):
+                res.append(table[item])
             elif isinstance(item, str):
                 res.append(item)
         return res
@@ -1721,12 +2144,15 @@ def _compact_and_save_store(
             for e in entries:
                 dur = _safe_float(e.get("duration_s", 0.0), default=0.0)
                 rec_ts = _safe_float(e.get("recorded_at", now), default=now)
+                raw_x = e.get("x")
+                decoded_x = decode_list(raw_x, old_dists) if isinstance(raw_x, list) else ["*"]
                 re_entries.append(
                     {
                         "digest": e["digest"],
-                        "f": [intern(p) for p in decode_list(e.get("f", []))],
-                        "d": [intern(p) for p in decode_list(e.get("d", []))],
-                        "p": [intern(p) for p in decode_list(e.get("p", []))],
+                        "f": [intern(p) for p in decode_list(e.get("f", []), old_paths)],
+                        "d": [intern(p) for p in decode_list(e.get("d", []), old_paths)],
+                        "p": [intern(p) for p in decode_list(e.get("p", []), old_paths)],
+                        "x": [intern_dist(d) for d in decoded_x],
                         "duration_s": round(dur if dur is not None else 0.0, 4),
                         "recorded_at": round(rec_ts if rec_ts is not None else now, 2),
                     }
@@ -1737,6 +2163,7 @@ def _compact_and_save_store(
     final = {
         "schema": SCHEMA_VERSION,
         "paths": new_paths,
+        "dists": new_dists,
         "envs": out_envs,
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1777,9 +2204,11 @@ def filter_targets(
     python_exe: str | None = None,
 ) -> FilterResult:
     """Partition ``targets`` into verified cache hits vs files that must run."""
-    env_key = compute_env_key(repo, python_exe=python_exe)
+    dist_snap = _collect_dist_snapshot(python_exe)
+    env_key = compute_env_key(repo, python_exe=python_exe, _dist_snapshot=dist_snap)
     store = load_store(cache_path)
     paths_table: list[str] = store.get("paths", [])
+    dists_table: list[str] = store.get("dists", [])
     env_files: Mapping[str, Any] = (store.get("envs", {}).get(env_key) or {}).get("files", {})
     hasher = _RepoHasher(repo)
     guard_files = _guard_file_set()
@@ -1809,14 +2238,24 @@ def filter_targets(
             expected_digest = entry.get("digest")
             if not isinstance(expected_digest, str):
                 continue
+            raw_x = entry.get("x")
             try:
                 dep_files = [paths_table[i] for i in entry.get("f", ())]
                 dep_dirs = [paths_table[i] for i in entry.get("d", ())]
                 pkg_trees = [paths_table[i] for i in entry.get("p", ())]
+                dep_dists = [dists_table[i] for i in raw_x] if isinstance(raw_x, list) else ["*"]
             except (IndexError, TypeError):
                 continue
             current_digest = hasher.entry_digest(
-                env_key, dep_files, dep_dirs, pkg_trees, test_rel=target
+                env_key,
+                dep_files,
+                dep_dirs,
+                pkg_trees,
+                dep_dists=dep_dists,
+                dist_versions=dist_snap["versions"],
+                all_dists_hash=dist_snap["all_dists_hash"],
+                pkg_to_dists=dist_snap["pkg_to_dists"],
+                test_rel=target,
             )
             if current_digest is not None and current_digest == expected_digest:
                 dur = _safe_float(entry.get("duration_s", 0.0), default=0.0)
@@ -1885,6 +2324,10 @@ def merge_fragments(
     corrupt_cond_gates: set[str] = set()
     agg_data: dict[str, set[str]] = {}
     agg_dirs: dict[str, set[str]] = {}
+    agg_dists: dict[str, set[str]] = {}
+    agg_mod_dists: dict[str, set[str]] = {}
+    agg_file_workers: dict[str, list[int]] = {}
+    worker_dist_meta: list[dict[str, Any] | None] = []
     agg_tainted: dict[str, bool] = {}
     agg_passed: dict[str, set[str]] = {}
     agg_skipped: dict[str, set[str]] = {}
@@ -1911,6 +2354,57 @@ def merge_fragments(
                 partial_all.add(rel)
         global_taint = bool(frag.get("global_taint_reason"))
         is_controller = bool(frag.get("is_controller"))
+        worker_idx = -1
+        worker_session_dists: set[str] = set()
+        if not is_controller:
+            raw_inst = frag.get("installed_dists")
+            raw_p2d = frag.get("pkg_to_dists")
+            raw_req = frag.get("dist_requires")
+            raw_all_hash = frag.get("all_dists_hash")
+            if (
+                isinstance(raw_inst, dict)
+                and isinstance(raw_p2d, dict)
+                and isinstance(raw_req, dict)
+                and isinstance(raw_all_hash, str)
+                and raw_all_hash
+            ):
+                worker_meta: dict[str, Any] | None = {
+                    "versions": {
+                        str(k): str(v)
+                        for k, v in raw_inst.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    },
+                    "pkg_to_dists": {
+                        str(k): [str(x) for x in v if isinstance(x, str)]
+                        for k, v in raw_p2d.items()
+                        if isinstance(k, str) and isinstance(v, list)
+                    },
+                    "requires": {
+                        str(k): [str(x) for x in v if isinstance(x, str)]
+                        for k, v in raw_req.items()
+                        if isinstance(k, str) and isinstance(v, list)
+                    },
+                    "all_dists_hash": raw_all_hash,
+                }
+            else:
+                worker_meta = None
+            worker_idx = len(worker_dist_meta)
+            worker_dist_meta.append(worker_meta)
+            raw_sess_dists = frag.get("session_dists")
+            if isinstance(raw_sess_dists, list) and all(
+                isinstance(x, str) and x for x in raw_sess_dists
+            ):
+                worker_session_dists = set(raw_sess_dists)
+            elif raw_sess_dists is not None:
+                # Corrupt session_dists payload: fail closed to all_dists_hash.
+                worker_session_dists = {"*"}
+            raw_mod_dists = frag.get("module_import_dists")
+            if isinstance(raw_mod_dists, dict):
+                for mrel, mdists in raw_mod_dists.items():
+                    if isinstance(mrel, str) and isinstance(mdists, list):
+                        agg_mod_dists.setdefault(mrel, set()).update(
+                            x for x in mdists if isinstance(x, str) and x
+                        )
         raw_cond_deps = frag.get("conditional_deps")
         if not is_controller and raw_cond_deps is not None:
             if isinstance(raw_cond_deps, dict):
@@ -1926,6 +2420,7 @@ def merge_fragments(
                             "precise": True,
                             "data_files": set(),
                             "dir_deps": set(),
+                            "third_party_dists": set(),
                         },
                     )
                     bucket["py_files"].update(
@@ -1936,6 +2431,11 @@ def merge_fragments(
                     )
                     bucket["dir_deps"].update(
                         x for x in (cinfo.get("dir_deps") or ()) if isinstance(x, str)
+                    )
+                    bucket["third_party_dists"].update(
+                        x
+                        for x in (cinfo.get("third_party_dists") or ())
+                        if isinstance(x, str) and x
                     )
                     croots = cinfo.get("pep562_roots")
                     cattrs = cinfo.get("pep562_attrs")
@@ -1965,6 +2465,7 @@ def merge_fragments(
                 if global_taint or bool(info.get("tainted")):
                     agg_tainted[rel] = True
                 continue
+            agg_file_workers.setdefault(rel, []).append(worker_idx)
             agg_py.setdefault(rel, set()).update(info.get("py_files") or ())
             raw_roots = info.get("pep562_roots")
             raw_attrs = info.get("pep562_attrs")
@@ -2006,6 +2507,15 @@ def merge_fragments(
                     corrupt_cond_gates.add(rel)
             agg_data.setdefault(rel, set()).update(info.get("data_files") or ())
             agg_dirs.setdefault(rel, set()).update(info.get("dir_deps") or ())
+            raw_file_dists = info.get("third_party_dists")
+            if isinstance(raw_file_dists, list) and all(
+                isinstance(x, str) and x for x in raw_file_dists
+            ):
+                agg_dists.setdefault(rel, set()).update(raw_file_dists)
+                agg_dists[rel] |= worker_session_dists
+            else:
+                # Legacy/corrupt fragment without valid per-file dists: fail closed.
+                agg_dists.setdefault(rel, set()).add("*")
             agg_tainted[rel] = (
                 agg_tainted.get(rel, False) or bool(info.get("tainted")) or global_taint
             )
@@ -2021,6 +2531,7 @@ def merge_fragments(
     resolver = _TopLevelImportResolver(repo, hasher=hasher)
     guard_files = _guard_file_set()
     now = time.time()
+    fallback_dist_snap: dict[str, Any] | None = None
 
     new_entries: dict[str, dict[str, Any]] = {}
     evict_files: set[str] = set()
@@ -2058,6 +2569,7 @@ def merge_fragments(
         file_py = (runtime_py | ancestors | {rel}) - _GLOBAL_CONFTEST_FILES
         file_data = set(agg_data.get(rel, set()))
         file_dirs = set(agg_dirs.get(rel, set()))
+        file_dists = set(agg_dists.get(rel, set()))
         precise = agg_pep562_precise.get(rel, False)
         file_roots = set(agg_pep562_roots.get(rel, set())) - _GLOBAL_CONFTEST_FILES
         file_attrs = set(agg_pep562_attrs.get(rel, set()))
@@ -2091,6 +2603,7 @@ def merge_fragments(
                 added_py |= new_py
                 file_data |= cdeps["data_files"]
                 file_dirs |= cdeps["dir_deps"]
+                file_dists |= cdeps["third_party_dists"]
                 if not cdeps["precise"]:
                     if precise:
                         flipped_to_legacy = True
@@ -2126,7 +2639,83 @@ def merge_fragments(
         pkg_trees = _touched_pkg_data_trees(
             repo, list(expanded_py), has_data_cache=hasher._pkg_has_data_cache
         )
-        digest = hasher.entry_digest(resolved_env_key, dep_files, dep_dirs, pkg_trees, test_rel=rel)
+        # Resolve per-file third-party dists using worker metadata (never
+        # requiring the merge process itself to have project deps installed).
+        worker_metas = [worker_dist_meta[i] for i in agg_file_workers.get(rel, ())]
+        if worker_metas and all(m is not None for m in worker_metas):
+            primary_meta = worker_metas[0]
+            assert primary_meta is not None
+            # Layer 1 (cold-import bubbling across expanded repo py closure) +
+            # Layer 2 (static top-level external AST imports across closure).
+            # Skip the cache harness files themselves (`tests/ci_test_cache.py`,
+            # `scripts/test_cache.py`) because they import `importlib.metadata`
+            # solely for dependency recording, not as a test dependency.
+            ext_pkgs: set[str] = set()
+            for py_rel in expanded_py | ancestors:
+                if py_rel in agg_mod_dists:
+                    file_dists |= agg_mod_dists[py_rel]
+                if py_rel not in ("tests/ci_test_cache.py", "scripts/test_cache.py"):
+                    ext_pkgs |= resolver.external_top_level_imports(py_rel)
+            dep_dists = _expand_dist_tokens(
+                file_dists,
+                ext_pkgs,
+                pkg_to_dists=primary_meta["pkg_to_dists"],
+                dist_requires=primary_meta["requires"],
+            )
+            # Fail closed if multiple workers executed items of the SAME test
+            # file under disagreeing versions of any dist it depends on.
+            consistent = True
+            for other in worker_metas[1:]:
+                assert other is not None
+                for tok in dep_dists:
+                    if tok == "*":
+                        if other["all_dists_hash"] != primary_meta["all_dists_hash"]:
+                            consistent = False
+                            break
+                    elif tok.startswith("!pkg:"):
+                        pkg = tok[5:]
+                        if sorted(other["pkg_to_dists"].get(pkg, ())) != sorted(
+                            primary_meta["pkg_to_dists"].get(pkg, ())
+                        ):
+                            consistent = False
+                            break
+                    else:
+                        if other["versions"].get(tok) != primary_meta["versions"].get(tok):
+                            consistent = False
+                            break
+                if not consistent:
+                    break
+            if not consistent:
+                skipped_incomplete += 1
+                continue
+            digest = hasher.entry_digest(
+                resolved_env_key,
+                dep_files,
+                dep_dirs,
+                pkg_trees,
+                dep_dists=dep_dists,
+                dist_versions=primary_meta["versions"],
+                all_dists_hash=primary_meta["all_dists_hash"],
+                pkg_to_dists=primary_meta["pkg_to_dists"],
+                test_rel=rel,
+            )
+        else:
+            # Legacy/synthetic fragment without worker dist metadata: fail
+            # closed to `all_dists_hash` from the merge interpreter.
+            if fallback_dist_snap is None:
+                fallback_dist_snap = _collect_dist_snapshot(python_exe)
+            dep_dists = ["*"]
+            digest = hasher.entry_digest(
+                resolved_env_key,
+                dep_files,
+                dep_dirs,
+                pkg_trees,
+                dep_dists=dep_dists,
+                dist_versions=fallback_dist_snap["versions"],
+                all_dists_hash=fallback_dist_snap["all_dists_hash"],
+                pkg_to_dists=fallback_dist_snap["pkg_to_dists"],
+                test_rel=rel,
+            )
         if digest is None:
             skipped_incomplete += 1
             continue
@@ -2135,6 +2724,7 @@ def merge_fragments(
             "f": dep_files,
             "d": dep_dirs,
             "p": pkg_trees,
+            "x": dep_dists,
             "duration_s": round(agg_duration.get(rel, 0.0), 4),
             "recorded_at": round(now, 2),
         }
