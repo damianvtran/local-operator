@@ -117,7 +117,7 @@ def apply(manager: "ConfigManager", setting: "Setting", value: Any) -> None:
     A write or clear that would FIRST turn Keenable on is refused with
     :class:`KeenableActivationUnconfirmed`, decided under the config lock against
     freshly reloaded state (``settings_io`` owns the check). This seam never
-    passes ``confirm_keenable``: sending searches to a third party is the
+    passes a ``keenable_confirmation``: sending searches to a third party is the
     operator's decision, and a standing tool approval is not that decision.
     Edits that do not activate it keep working.
     """

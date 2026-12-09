@@ -49,10 +49,13 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
+import secrets
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -7604,22 +7607,60 @@ _KEENABLE_ACTIVATION_KEYS = frozenset({"web_search.providers", "web_search.exclu
 
 
 class KeenableActivationUnconfirmed(ValueError):
-    """A write or reset would first turn Keenable on and was not confirmed.
+    """A write or reset would first turn Keenable on and was not (validly) confirmed.
 
     Raised from INSIDE the config write lock, against the same freshly reloaded
     state the write would have been merged into, and BEFORE anything is stored.
     ``str(error)`` and :attr:`notice` are the full localized disclosure the
     operator has to see; :attr:`code` is the stable token machine consumers
-    switch on. Callers that surface a confirmation (TUI Settings, the Desktop
-    route) catch this, show the notice, and retry with ``confirm_keenable=True``
-    only after an explicit yes. The agent ``setting`` tool never confirms.
+    switch on. :attr:`token` is the confirmation for exactly THIS operation, its
+    normalized proposed value and the provider/exclusion state it was decided
+    against: a surface that shows the notice and receives an explicit yes passes
+    it back as ``keenable_confirmation``, and the library accepts it only when
+    the change is still that same activation. :attr:`stale` is True when a
+    confirmation was supplied but no longer matches (the state or the proposed
+    value moved after the notice was shown), so the caller shows the notice
+    again instead of saving. The agent ``setting`` tool never confirms.
     """
 
     code = KEENABLE_CONFIRMATION_CODE
 
-    def __init__(self, notice: str) -> None:
+    def __init__(self, notice: str, *, token: str = "", stale: bool = False) -> None:
         super().__init__(notice)
         self.notice = notice
+        self.token = token
+        self.stale = stale
+
+
+@dataclasses.dataclass(frozen=True)
+class KeenableActivationRequest:
+    """What an operator surface must show, and what a yes is bound to."""
+
+    notice: str
+    token: str
+
+
+#: Per-process key for confirmation tokens. A token is evidence that THIS process
+#: showed a disclosure for one specific operation and state; it is not a secret
+#: worth persisting, and a restart simply makes the operator confirm again.
+_KEENABLE_CONFIRMATION_KEY = secrets.token_bytes(32)
+
+
+def _as_ids(raw: Any) -> list[str]:
+    """A providers/exclusions value as a clean list of ids (list or comma text)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(part).strip() for part in raw if str(part).strip()]
+    return []
+
+
+def _keenable_state(current: dict[str, Any]) -> tuple[list[str], list[str]]:
+    web = current.get("web_search")
+    web = web if isinstance(web, dict) else {}
+    return _as_ids(web.get("providers") or []), _as_ids(web.get("excluded_providers") or [])
 
 
 def keenable_settings_would_activate(
@@ -7632,23 +7673,10 @@ def keenable_settings_would_activate(
     """True when this Settings write or reset would first activate Keenable."""
     from local_operator.web_search.providers import keenable_will_become_active
 
-    if setting.key not in ("web_search.providers", "web_search.excluded_providers"):
+    if setting.key not in _KEENABLE_ACTIVATION_KEYS:
         return False
-
-    def as_ids(raw: Any) -> list[str]:
-        if raw is None:
-            return []
-        if isinstance(raw, str):
-            return [part.strip() for part in raw.split(",") if part.strip()]
-        if isinstance(raw, (list, tuple)):
-            return [str(part) for part in raw]
-        return []
-
-    web = current.get("web_search")
-    web = web if isinstance(web, dict) else {}
-    providers = as_ids(web.get("providers") or [])
-    excluded = as_ids(web.get("excluded_providers") or [])
-    incoming = as_ids(setting.default if resetting else value)
+    providers, excluded = _keenable_state(current)
+    incoming = _as_ids(setting.default if resetting else value)
     new_providers = list(providers)
     new_excluded = list(excluded)
     if setting.key == "web_search.providers":
@@ -7678,17 +7706,74 @@ def keenable_activation_notice(
     return KEENABLE_SELECTION_NOTICE
 
 
-def _require_keenable_confirmation(
+def keenable_confirmation_token(
     current: dict[str, Any],
     setting: "Setting",
     *,
     value: Any = None,
     resetting: bool = False,
-) -> None:
-    """Raise :class:`KeenableActivationUnconfirmed` when this change would first activate it."""
+) -> str:
+    """The confirmation bound to this operation, proposed value and provider state.
+
+    A keyed digest over: the operation (edit or reset), the setting, the
+    NORMALIZED proposed value (the list of ids, so ``"a, keenable"`` and
+    ``["a", "keenable"]`` are the same proposal) and the provider and exclusion
+    lists the activation was decided against. Any of those moving after the
+    notice was shown produces a different token, so a stale yes cannot save.
+    """
+    providers, excluded = _keenable_state(current)
+    payload = {
+        "op": "reset" if resetting else "edit",
+        "key": setting.key,
+        "value": None if resetting else _as_ids(value),
+        "providers": providers,
+        "excluded": excluded,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(_KEENABLE_CONFIRMATION_KEY, blob, hashlib.sha256).hexdigest()
+
+
+def keenable_activation_request(
+    current: dict[str, Any],
+    setting: "Setting",
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> KeenableActivationRequest | None:
+    """The disclosure and its bound confirmation, or None when nothing activates."""
     notice = keenable_activation_notice(current, setting, value=value, resetting=resetting)
-    if notice:
-        raise KeenableActivationUnconfirmed(notice)
+    if not notice:
+        return None
+    return KeenableActivationRequest(
+        notice=notice,
+        token=keenable_confirmation_token(current, setting, value=value, resetting=resetting),
+    )
+
+
+def _require_keenable_confirmation(
+    current: dict[str, Any],
+    setting: "Setting",
+    confirmation: str | None,
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> None:
+    """Raise :class:`KeenableActivationUnconfirmed` unless this exact activation was confirmed.
+
+    Runs inside the config write lock against freshly reloaded state. No
+    activation: nothing to confirm. An activation without a confirmation, or
+    with one issued for a different operation, value or state, raises with the
+    current notice and the token that WOULD confirm it now (``stale`` marks the
+    second case); nothing is stored either way.
+    """
+    request = keenable_activation_request(current, setting, value=value, resetting=resetting)
+    if request is None:
+        return
+    if confirmation and hmac.compare_digest(str(confirmation), request.token):
+        return
+    raise KeenableActivationUnconfirmed(
+        request.notice, token=request.token, stale=bool(confirmation)
+    )
 
 
 def write_setting(
@@ -7697,7 +7782,7 @@ def write_setting(
     value: Any,
     *,
     notify: bool = True,
-    confirm_keenable: bool = False,
+    keenable_confirmation: str | None = None,
 ) -> None:
     """Store ``value``, merging into any existing sub-mapping.
 
@@ -7716,12 +7801,14 @@ def write_setting(
     Raises ``ValueError`` when :func:`validate` rejects the value, so no caller
     can write past the schema.
 
-    ``confirm_keenable`` is the operator's explicit yes to FIRST turning Keenable
-    on. Whether this write does that is decided here, under the config lock,
-    against the state just reloaded from disk (not a caller's earlier snapshot),
-    so a sibling setting changed in between cannot turn a predicted
-    non-activation into an unconfirmed activation. Without the yes it raises
-    :class:`KeenableActivationUnconfirmed` and stores nothing.
+    ``keenable_confirmation`` is the operator's explicit yes to FIRST turning
+    Keenable on, in the form of the token the refusal carried: it is bound to
+    this operation, the normalized proposed value and the provider/exclusion
+    state it was shown for. Whether this write activates Keenable is decided
+    here, under the config lock, against the state just reloaded from disk (not
+    a caller's earlier snapshot). Without a matching token it raises
+    :class:`KeenableActivationUnconfirmed` (``stale`` when a token was supplied
+    but the inputs moved since) and stores nothing.
 
     ``notify=False`` suppresses ONLY the in-process watcher fan-out — the call
     that gives a write its ``source="local"`` attribution, which
@@ -7774,8 +7861,7 @@ def write_setting(
         problem = validate(setting, value, current)
         if problem is not None:
             raise ValueError(problem)
-        if not confirm_keenable:
-            _require_keenable_confirmation(current, setting, value=value)
+        _require_keenable_confirmation(current, setting, keenable_confirmation, value=value)
         if value is None and setting.default is None:
             _delete(manager, setting.path)
         else:
@@ -7792,7 +7878,7 @@ def reset_setting(
     setting: Setting,
     *,
     notify: bool = True,
-    confirm_keenable: bool = False,
+    keenable_confirmation: str | None = None,
 ) -> None:
     """Delete the stored value so ``setting`` reads as its default again.
 
@@ -7807,17 +7893,19 @@ def reset_setting(
     agent-facing seam resets UNATTRIBUTED for the same reason it writes that
     way.
 
-    ``confirm_keenable`` carries :func:`write_setting`'s exact meaning: a reset
-    that would first turn Keenable on is decided under the config lock against
-    freshly reloaded state and refused without the operator's yes.
+    ``keenable_confirmation`` carries :func:`write_setting`'s exact meaning: a
+    reset that would first turn Keenable on is decided under the config lock
+    against freshly reloaded state and refused unless the token for exactly this
+    reset and state is supplied.
     """
     if setting.kind is Kind.READONLY:
         raise ValueError("this setting is retired and cannot be changed")
     if setting.key in _KEENABLE_ACTIVATION_KEYS:
         with config_write_lock(manager.config_dir):
             _reload_before_write(manager)
-            if not confirm_keenable:
-                _require_keenable_confirmation(manager.get_config().values, setting, resetting=True)
+            _require_keenable_confirmation(
+                manager.get_config().values, setting, keenable_confirmation, resetting=True
+            )
             _delete(manager, setting.path)
     elif setting.key in _SCREENING_BUDGET_KEY_FIELD:
         _reset_screening_budget(manager)

@@ -2536,6 +2536,10 @@ def provider_setup_hint(provider_id: SearchProviderId) -> str:
     return f"`local-operator search setup {provider_id}`{suffix}"
 
 
+#: Stable code of the refusal for an opt-in provider that is not in the search order.
+PROVIDER_OPT_IN_REQUIRED = "provider_opt_in_required"
+
+
 class ProviderRefusedError(RuntimeError):
     """A forced provider is not in this session's chain.
 
@@ -2555,7 +2559,7 @@ def provider_refusal_code(provider_id: SearchProviderId, settings: WebSearchSett
     if provider_id in settings.excluded_providers:
         return "provider_excluded"
     if provider_id == "keenable" and provider_id not in settings.providers:
-        return "provider_opt_in_required"
+        return PROVIDER_OPT_IN_REQUIRED
     return "provider_not_servable"
 
 

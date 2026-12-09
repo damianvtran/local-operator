@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Sequence
 
+    from local_operator import settings_io
     from local_operator.agents import AgentData, AgentRegistry
     from local_operator.clients.radient import RadientClient
     from local_operator.hub_sync.identity import Kind
@@ -3242,6 +3243,57 @@ def config_open_command() -> int:
     return 1
 
 
+def _keenable_confirmed(
+    config_manager: ConfigManager,
+    setting: "settings_io.Setting",
+    action: "Callable[[str | None], None]",
+    *,
+    value: Any = None,
+    resetting: bool = False,
+) -> bool:
+    """Run ``action(token)``, asking first when the change would turn Keenable on.
+
+    Printing the notice is not consent. When this edit or reset would first
+    activate Keenable the full disclosure is shown and the operator has to answer
+    at a terminal; only a yes passes the token issued for exactly this operation,
+    normalized value and provider/exclusion state, and the library re-checks it
+    under the config lock. If anything moved after the notice was shown it raises
+    again with a fresh token and the operator is asked again for that state. No
+    terminal, a no, or too many changes in a row means nothing is saved. True when
+    the change was stored.
+    """
+    from local_operator import settings_io
+    from local_operator.i18n.keys import web_search as _ws_copy
+
+    translate = tr("web_search")
+    token: str | None = None
+    request = settings_io.keenable_activation_request(
+        config_manager.get_config().values, setting, value=value, resetting=resetting
+    )
+    for _ in range(3):
+        if request is not None:
+            print(request.notice)
+            answered = ""
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                label = translate(_ws_copy.keenable_confirm_button())
+                try:
+                    answered = input(f"{label} [y/N] ").strip().lower()
+                except EOFError:
+                    answered = ""
+            if answered not in ("y", "yes"):
+                print(translate(_ws_copy.keenable_change_cancelled()))
+                return False
+            token = request.token
+        try:
+            action(token)
+            return True
+        except settings_io.KeenableActivationUnconfirmed as refusal:
+            request = settings_io.KeenableActivationRequest(refusal.notice, refusal.token)
+            token = None
+    print(translate(_ws_copy.keenable_change_cancelled()))
+    return False
+
+
 def config_edit_command(args: argparse.Namespace) -> int:
     """Edit a configuration value."""
     from local_operator.cli_style import ERROR, paint
@@ -3291,15 +3343,15 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # `settings_get` reported a deliberate choice where the user had asked for
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
-            notice = settings_io.keenable_activation_notice(
-                config_manager.get_config().values, setting, resetting=True
-            )
-            if notice:
-                print(notice)
-            # The operator typed this command and has just been shown the notice;
-            # the library still rechecks the transition under the config lock and
-            # refuses (nothing saved) if a sibling change made it a new activation.
-            settings_io.reset_setting(config_manager, setting, confirm_keenable=bool(notice))
+            if not _keenable_confirmed(
+                config_manager,
+                setting,
+                lambda token: settings_io.reset_setting(
+                    config_manager, setting, keenable_confirmation=token
+                ),
+                resetting=True,
+            ):
+                return 1
             if setting.key.startswith("vpn."):
                 from local_operator.vpn.install import sync_vpn_service
 
@@ -3381,12 +3433,15 @@ def config_edit_command(args: argparse.Namespace) -> int:
         # level of nesting. ``write_setting`` validates as well, so an
         # out-of-range number is now refused here instead of being stored and
         # silently clamped by whichever consumer reads it.
-        notice = settings_io.keenable_activation_notice(
-            config_manager.get_config().values, setting, value=value
-        )
-        if notice:
-            print(notice)
-        settings_io.write_setting(config_manager, setting, value, confirm_keenable=bool(notice))
+        if not _keenable_confirmed(
+            config_manager,
+            setting,
+            lambda token: settings_io.write_setting(
+                config_manager, setting, value, keenable_confirmation=token
+            ),
+            value=value,
+        ):
+            return 1
         if setting.key == "team_bridge.enabled":
             # CLI edits do not visit the desktop settings route. Reconcile at
             # this same explicit event, not on a poll or only at next startup.

@@ -197,6 +197,55 @@ async def test_a_sibling_change_during_the_card_asks_again_for_the_fresh_state(t
         assert "keenable" not in _providers(tmp_path)
 
 
+@pytest.mark.asyncio
+async def test_state_that_changes_after_the_card_is_shown_brings_the_card_back(tmp_path) -> None:
+    """The card is on screen; the stored state moves; the operator presses Confirm.
+
+    That yes was for the state the card described, so nothing is saved and the card
+    is shown again for the state now on disk. Only a second Confirm saves."""
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 32)) as pilot:
+        await pilot.pause()
+        view = await _edit_providers(app, pilot, "duckduckgo, keenable")
+        first = app.screen
+        assert isinstance(first, KeenableConfirmScreen)
+        # Another process changes the exclusions while the first card is open.
+        settings_io.write_setting(
+            ConfigManager(tmp_path), settings_io.BY_KEY["web_search.excluded_providers"], ["brave"]
+        )
+        await pilot.click("#keenable-confirm-yes")
+        await pilot.pause()
+        assert isinstance(app.screen, KeenableConfirmScreen)
+        assert app.screen is not first
+        assert "keenable" not in _providers(tmp_path)
+        assert load_search_settings(ConfigManager(tmp_path)).excluded_providers == ["brave"]
+
+        await pilot.click("#keenable-confirm-yes")
+        await pilot.pause()
+        assert not isinstance(app.screen, KeenableConfirmScreen)
+        assert _providers(tmp_path) == ["duckduckgo", "keenable"]
+        assert view.editing_key is None
+
+
+@pytest.mark.asyncio
+async def test_a_stale_confirm_can_be_cancelled_and_stores_nothing(tmp_path) -> None:
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 32)) as pilot:
+        await pilot.pause()
+        await _edit_providers(app, pilot, "duckduckgo, keenable")
+        settings_io.write_setting(
+            ConfigManager(tmp_path), settings_io.BY_KEY["web_search.excluded_providers"], ["brave"]
+        )
+        await pilot.click("#keenable-confirm-yes")
+        await pilot.pause()
+        before = _config_bytes(tmp_path)
+        await pilot.click("#keenable-confirm-no")
+        await pilot.pause()
+        assert not isinstance(app.screen, KeenableConfirmScreen)
+        assert _config_bytes(tmp_path) == before
+        assert "keenable" not in _providers(tmp_path)
+
+
 def _rendered_rows(screen: KeenableConfirmScreen, width: int) -> list[str]:
     """The disclosure as the card wraps it at its real inner width."""
     inner = screen.query_one("#keenable-confirm-text", Static).size.width
