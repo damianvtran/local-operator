@@ -2790,16 +2790,32 @@ def source_offer(root: Path, directory: Path, *, supported: bool) -> dict[str, A
         return None
     registry = TeamRegistry(root)
     followed = isinstance(prior, dict) and (_FOLLOW_KEY in prior or prior.get(_REBIND_KEY))
+    if followed and _is_rebind_marker(prior, name):
+        # An arrival that only ever held the marker (below) has no authority to
+        # re-offer; it moves on carrying the same denial, never as nothing.
+        return _rebind_marker(name)
     if isinstance(prior, dict) and _FOLLOW_KEY in prior:
         # An enrolled binding's team is the chain's accepted image, not the
         # (possibly behind) mirror row: offering the row after an adoption
-        # refused the move as "No team named …" (review R6). A chain that can
-        # no longer be verified offers nothing, so the name arrives unresolved
-        # rather than letting the follow state block moving the conversation.
+        # refused the move as "No team named …" (review R6).
         try:
             team = _managed_team(root, directory, prior, name)
         except TeamIdentityRefused:
-            return None
+            # FAIL CLOSED (#5060 round 2 MINOR-1 / security MINOR-7). A chain
+            # that can no longer be verified (denied, a wrong-predecessor
+            # proof, the designation withdrawn) used to offer NOTHING, so the
+            # destination got no marker and ran the team's conversation
+            # unmanaged: more permissive than a healthy move, which carries
+            # the marker. It now carries the marker alone (no record, so no
+            # authority the source could not verify), and the destination is
+            # denied managed work exactly as on the healthy path until its own
+            # checked bind. Chosen over refusing the move: refusing would let a
+            # withdrawn designation pin the conversation to this device (the
+            # R5-3 rule that follow state must never block moving it), and the
+            # marker is already every gate's deny input, so no gate changes.
+            # Only an ENROLLED binding reaches here, which the team-follow
+            # switch alone can create: switch-off moves are untouched.
+            return _rebind_marker(name)
     else:
         team = _verify_name(name, prior, _resolve(registry, name))
     record = _snapshot_at_root(root, team, registry, prior).record()
@@ -2813,6 +2829,55 @@ def source_offer(root: Path, directory: Path, *, supported: bool) -> dict[str, A
         # own checked bind instead of running the team unmanaged (review R6).
         offer[_REBIND_KEY] = True
     return offer
+
+
+def _rebind_marker(name: str) -> dict[str, Any]:
+    """The marker-only binding: "follow was active, a fresh checked bind is required".
+
+    Carries the name and nothing else, so it can never be read as authority:
+    :func:`needs_reauthorization` sees no ``delegation`` and every restore
+    raises the follow refusal on :data:`_REBIND_KEY` first.
+    """
+    return {"name": name, _REBIND_KEY: True}
+
+
+def _is_rebind_marker(expected: Any, name: str) -> bool:
+    """Whether ``expected`` is exactly :func:`_rebind_marker` for ``name``.
+
+    Exact keys, so a full record that also carries the marker (the healthy
+    path) is never mistaken for one and keeps its whole comparison.
+    """
+    return (
+        isinstance(expected, dict)
+        and set(expected) == {"name", _REBIND_KEY}
+        and expected[_REBIND_KEY] is True
+        and isinstance(expected["name"], str)
+        and expected["name"].casefold() == name.casefold()
+    )
+
+
+def mark_arrival_detached(directory: Path, binding: Any) -> None:
+    """Journal a rebind-marked arrival as detached the moment it lands.
+
+    #5060 round 2 MINOR-1: a moved follower is denied managed work until its
+    own checked bind, but ``team-state.json`` never travels (the sync copy set
+    excludes it) and only the runtime wrote it, so the arrival listed as
+    ``team: <name>`` with NO claim, locally and over the relay, until something
+    first opened it. The destination already knows the verdict here: a marker
+    arrival can never attach before that bind. Applies to BOTH marker shapes,
+    the healthy full record and the marker-only one, since both are refused.
+
+    Only a marker writes: a plain verified arrival keeps main's no-claim until
+    the runtime observes it, so switch-off moves are untouched. Best-effort,
+    like the writer itself (change-only, mtime preserved, never unlinks).
+    """
+    from local_operator.resume import read_session_attachment, write_team_state
+
+    if not (isinstance(binding, dict) and binding.get(_REBIND_KEY) is True):
+        return
+    stored = read_session_attachment(directory)
+    if stored is not None and stored.team:
+        write_team_state(directory, stored.team, attached=False)
 
 
 def check_arrival(root: Path, directory: Path, expected: Any) -> dict[str, Any] | None:
@@ -2842,6 +2907,11 @@ def _check_destination(
         # arrival carries the hint and the receipt says it is unresolved. Only an
         # attested record can be verified, and only that can ever attach.
         return None
+    if _is_rebind_marker(expected, stored.team):
+        # A marker-only offer (``source_offer`` could not verify the chain)
+        # attests nothing to compare; it is admitted only as the denial itself,
+        # under the destination's own sidecar spelling of the name.
+        return _rebind_marker(stored.team)
     registry = TeamRegistry(root)
     team = _verify_name(stored.team, expected, _resolve(registry, stored.team))
     record = _snapshot_at_root(root, team, registry, expected).record()
