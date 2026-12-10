@@ -555,8 +555,10 @@ def test_team_state_sidecar_is_change_only_strict_and_mtime_neutral(tmp_path: Pa
     """``team-state.json``: the owner's attached/detached record (remote team-follow).
 
     Change-only (a bound retry refusing every turn rewrites nothing), strict on
-    shape (anything but a named team and a real bool is no claim), erased by an
-    empty team, and the directory mtime is preserved like every sibling sidecar.
+    shape (anything but a named team and a real bool is no claim), withdrawn by an
+    empty team (overwritten with a nameless record, never deleted: no file
+    removal inside a session directory), and the directory mtime is preserved
+    like every sibling sidecar.
     """
     from local_operator.resume import (
         TEAM_STATE_SIDECAR_NAME,
@@ -589,8 +591,24 @@ def test_team_state_sidecar_is_change_only_strict_and_mtime_neutral(tmp_path: Pa
         path.write_text(garbage, encoding="utf-8")
         assert read_team_state(directory) is None, garbage
 
+    # Garbage is already no claim, so withdrawing it is change-only: untouched.
+    garbage_stat = path.stat().st_ino, path.stat().st_mtime_ns
     write_team_state(directory, "", attached=False)
-    assert not path.exists()
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == garbage_stat
+    assert path.read_text(encoding="utf-8") == "[]"
+
+    # Withdrawing a real claim overwrites it with the nameless no-claim record.
+    write_team_state(directory, "lopdev", attached=True)
+    assert read_team_state(directory) == TeamState("lopdev", True)
+    write_team_state(directory, "", attached=False)
+    assert read_team_state(directory) is None
+    assert json.loads(path.read_text(encoding="utf-8")) == {"team": "", "attached": False}
+    assert directory.stat().st_mtime == 1_000_000.0
+    # A second withdrawal is change-only: the record is not rewritten.
+    cleared = path.stat().st_ino, path.stat().st_mtime_ns
+    write_team_state(directory, "", attached=False)
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == cleared, "withdrawn is not rewritten"
+    assert directory.stat().st_mtime == 1_000_000.0
     # A session directory that does not exist yet is not created for a status.
     write_team_state(tmp_path / "absent", "lopdev", attached=True)
     assert not (tmp_path / "absent").exists()
