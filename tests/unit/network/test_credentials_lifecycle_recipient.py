@@ -526,6 +526,10 @@ def test_every_advertised_op_capability_has_a_registered_handler(rig):
         # and the ask condition only adds ``if_digest`` to that same frame. A peer
         # lacking it keeps receiving full tables. No new dispatchable op.
         wire.MEMBER_LIST_DIGEST_V1,
+        # Widens what the existing ``net_session_peek`` op honours (a search
+        # continuation cursor); the viewer's relay withholds ``scan_before`` from
+        # a peer lacking it. No new dispatchable op.
+        wire.SESSION_PEEK_SCAN_BEFORE_V1,
         # Diagnostic only: says this build's listener signs its welcome and its dialer
         # requires that proof (mesh-listener-auth). No op, and never gates anything.
         "listener-proof-v1",

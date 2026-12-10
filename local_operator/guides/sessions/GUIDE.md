@@ -78,8 +78,9 @@ own journal with the same readers and budgets as a local peek, so stored
 sessions are readable and nothing is started there. A peer-side `regex` is
 length-capped and may not nest quantifiers (it runs on the owner's CPU). A
 peer-side `query` counts matches in the NEWEST 16 MiB of the owner's transcript
-and names that span plus the older bytes it left unscanned (`head=N` or
-`before_id` reach them). An
+and names that span plus the older bytes it left unscanned. To search those,
+repeat the same query with `scan_before=<next_scan_before>` (CLI
+`--scan-before`): each call scans the next 16 MiB back until the start. An
 owner on an older build answers the newest `steps` of a LIVE session instead,
 and the result's note names the reason and the dropped windows.
 Message delivery to a session on another device is `send` with `peer`;

@@ -19404,6 +19404,11 @@ class SessionsParams(BaseModel):
     )
     regex: bool = Field(default=False, description="peek: `query` is a regex.")
     digest: bool = Field(default=False, description="peek: compact fold, not steps.")
+    # A bounded search's continuation (#5064 review F3). One short clause: the
+    # schema is billed per request; the miss sentence names the exact value.
+    scan_before: str | None = Field(
+        default=None, description="peek: query's next_scan_before (search older)."
+    )
     # --- stop escalation (runtime memory-runaway incident, 2026-11-24) -------
     # The idle-only stop refused a runaway that was "working" (its wake turn
     # had been open since boot) while it drove the host into swap, and the
@@ -19430,7 +19435,9 @@ class SessionsParams(BaseModel):
 #: reading order. The per-field LEGIBILITY checks are deliberately typed
 #: (counts vs ids) and name their fields where each type's rule lives.
 _SESSIONS_PEEK_WINDOW_FIELDS = ("steps", "head", "before_id", "around_id")
-_SESSIONS_PEEK_FIELDS = frozenset(_SESSIONS_PEEK_WINDOW_FIELDS) | frozenset({"regex", "digest"})
+_SESSIONS_PEEK_FIELDS = frozenset(_SESSIONS_PEEK_WINDOW_FIELDS) | frozenset(
+    {"regex", "digest", "scan_before"}
+)
 
 #: What each op may carry. Keys outside the op's set are REFUSED rather than
 #: dropped: a ``name`` on ``stop`` or a ``query`` on ``spawn`` is a misspelled
@@ -19721,7 +19728,7 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         refusals=(
             "one window at a time (`steps`/`head`/`before_id`/`around_id` are"
             " mutually exclusive); `digest` folds the newest rows alone; `regex`"
-            " needs `query`; with `peer`, a `regex` is length-capped and"
+            " needs `query`, and so does `scan_before`; with `peer`, a `regex` is length-capped and"
             " may not nest quantifiers (it runs on the owner).",
             # The step bound is DERIVED from ``comms.PEEK_MAX_STEPS`` by the
             # renderer (agent review round 1, M3) — a surface whose selling
@@ -22646,6 +22653,9 @@ def _sessions_peek_mesh_journal(
             # caller can tell "not found" from "older bytes not searched".
             if window.scan_start is not None and window.scan_end is not None:
                 details.update(scan_start=window.scan_start, scan_end=window.scan_end)
+            # The value to pass back as `scan_before` to search further back.
+            if window.next_scan_before:
+                details["next_scan_before"] = window.next_scan_before
         # A miss is this harness's own sentence about an empty window; any
         # step the owner returned is transcript content.
         peeked = bool(window.steps)
@@ -22769,6 +22779,8 @@ async def _sessions_peek(
                 details["scanned_bytes"] = payload.scanned_bytes
             if payload.match_id:
                 details["match_id"] = payload.match_id
+            if payload.next_scan_before:
+                details["next_scan_before"] = payload.next_scan_before
             if payload.miss:
                 text = payload.miss
             else:
@@ -23185,7 +23197,7 @@ def _mesh_peek_argv(peer: str, address: str, params: SessionsParams) -> list[str
     """
     argv = ["network", "sessions", "--json", "--peer", peer, "--peek", address]
     given = params.model_fields_set
-    for field in ("steps", "head", "before_id", "around_id", "query"):
+    for field in ("steps", "head", "before_id", "around_id", "query", "scan_before"):
         value = getattr(params, field)
         if field in given and value is not None:
             # ``--flag=value``, one token: a query that starts with ``-`` would

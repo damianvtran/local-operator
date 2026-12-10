@@ -1280,7 +1280,15 @@ def test_schema_budget_is_measured_with_the_repos_own_ruler() -> None:
     # change of meaning: 1379 measured with this test's own ruler, pinned at
     # 1380, one-token headroom. What a cursor is and when it is refused lives
     # in op='help' and in the footer that mints it.
-    assert count_text_tokens(params) <= 1380
+    # RE-MEASURED for the peek search continuation (``scan_before``, #5064
+    # review F3): one optional string whose clause is the five words naming the
+    # value to paste ("peek: query's next_scan_before (search older).") — 1379
+    # -> 1428 measured with this test's own ruler (+49, almost all the
+    # name/title/anyOf/null/default plumbing every optional string pays; a
+    # longer first clause measured 1429). Pinned at 1429, one-token headroom.
+    # Its rules (needs `query`, a verbatim cursor) live in the validator's
+    # refusals and the miss sentence that mints the value.
+    assert count_text_tokens(params) <= 1429
     assert count_text_tokens(_SESSIONS_TOOL_DESCRIPTION) <= 273
 
 
@@ -5830,3 +5838,58 @@ async def test_a_mesh_peek_served_from_the_journal_after_a_display_size_verdict_
     details = result.details or {}
     assert details["display_fallback"] == "display_too_large"
     assert details["steps_shown"] == 2 and details["mode"] == "tail"
+
+
+@pytest.mark.asyncio
+async def test_peek_search_budget_miss_says_older_rows_exist_and_continues(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5064 review: the LOCAL search's budget miss sent ``has_older: false``
+    though it stopped on its byte budget. It now says older rows exist and
+    returns the cursor that continues the same query further back."""
+    from local_operator.session import peek as peek_module
+
+    monkeypatch.setattr(peek_module, "_PEEK_SCAN_BYTES", 64 * 1024)
+    _, ids, _ = _big_journal(
+        root, "abab12121212", rows=400, pad=900, needle="needle-old", needle_row=3
+    )
+    case: dict[str, Any] = {"op": "peek", "session": "abab12121212", "query": "needle-old"}
+    calls = 0
+    while True:
+        calls += 1
+        result = await _peek(root, case)
+        assert not result.is_error, result.text
+        details = result.details or {}
+        if details.get("match_id"):
+            break
+        assert details["has_older"] is True
+        cursor = details["next_scan_before"]
+        assert f"scan_before={cursor}" in result.text
+        case = {**case, "scan_before": cursor}
+        assert calls < 20, "the walk never reached the needle"
+    assert details["match_id"] == ids[2]
+    # ~360 KB at 64 KiB per call: six continued calls, no rescans.
+    assert 5 <= calls <= 7
+
+    # The whole transcript searched: a miss there has nothing older.
+    monkeypatch.setattr(peek_module, "_PEEK_SCAN_BYTES", 16 << 20)
+    whole = await _peek(root, {"op": "peek", "session": "abab12121212", "query": "absent"})
+    assert (whole.details or {})["has_older"] is False
+    assert "next_scan_before" not in (whole.details or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "words"),
+    [
+        ({"scan_before": "10:0123456789ab"}, "needs `query`"),
+        ({"scan_before": "10:0123456789ab", "head": 2}, "needs `query`"),
+        ({"scan_before": "ten", "query": "x"}, "cursor"),
+    ],
+)
+async def test_peek_scan_before_is_valid_only_with_a_query(
+    root: Path, extra: dict[str, Any], words: str
+) -> None:
+    _big_journal(root, "cdcd12121212", rows=5, pad=10)
+    result = await _peek(root, {"op": "peek", "session": "cdcd12121212", **extra})
+    assert result.is_error and words in result.text, result.text

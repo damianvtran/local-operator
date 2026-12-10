@@ -225,6 +225,8 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     "peer-journal-source-v1",
     # The remote peek (``network/peek.py``): see SESSION_PEEK_V1 below.
     "session-peek-v1",
+    # Its search continuation cursor; see SESSION_PEEK_SCAN_BEFORE_V1 below.
+    "session-peek-scan-before-v1",
     # THE WORKING-SET MOVE GATE (docs/design/move-working-set.md §11.1; review R1,
     # round 1). Advertised on the relay's own peer record as well as on links, and
     # read by ``mobility.request_move`` BEFORE it forwards ``dry_run`` or a consent:
@@ -330,6 +332,12 @@ SKILLS_SYNC_V1 = "skills-sync-v1"
 #: live-display tail and names why, instead of composing a not-implemented
 #: refusal on the far side.
 SESSION_PEEK_V1 = "session-peek-v1"
+#: The remote peek's search continuation (``scan_before``; #5064 review F3).
+#: Advertised by every build whose owner honours the cursor. A viewer's relay
+#: forwards ``scan_before`` only to an owner advertising it: an older owner
+#: ignores unknown fields and would answer the NEWEST window again, which a
+#: walk would mistake for the next older one. Refused by name instead.
+SESSION_PEEK_SCAN_BEFORE_V1 = "session-peek-scan-before-v1"
 MEMORY_SYNC_V1 = "memory-sync-v1"
 #: The 512-content-token memory item cap (``memory.ITEM_TOKENS``). Advertised by
 #: every build whose ``validate_fact`` accepts it. A peer WITHOUT it still refuses a
