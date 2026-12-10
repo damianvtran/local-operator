@@ -2,9 +2,9 @@
 
 What this file pins, and why each pin exists:
 
-1. **Byte fidelity.** Every catalogue value reproduces the argparse-era literal
-   it replaced (the one permitted transformation is ICU's doubled apostrophe),
-   so the notice a user reads is unchanged in `en`.
+1. **Byte fidelity.** Each English notice reproduces the literal it replaced
+   (the one permitted transformation is ICU's doubled apostrophe), or pins the
+   exact sentence it introduced when there was no previous literal.
 2. **The additive event contract (RFC §2.6).** A notice now carries
    `code`/`params` beside `text`; older clients read `text` verbatim, and a
    locale-aware viewer can re-render without parsing prose.
@@ -28,9 +28,8 @@ from tests.unit.i18n import locale_coverage
 NAMESPACE = "tui.notices"
 _ROOT = Path(local_operator.__file__).resolve().parent.parent
 
-#: The exact sentence each key replaced, after ICU's one permitted
-#: transformation (`''` -> `'`). Written out here because the literals no
-#: longer exist in the loop: this mapping IS the byte-fidelity record.
+#: The exact sentence each key replaced or introduced, after ICU's one permitted
+#: transformation (`''` -> `'`). This mapping IS the byte-fidelity record.
 REPLACED_LITERALS = {
     "reasoning_echo_filled": (
         "the provider refused this request for a missing reasoning echo — retrying with "
@@ -170,6 +169,17 @@ REPLACED_LITERALS = {
         "deleted when idle"
     ),
     "temporary_refused": "this chat cannot be made temporary: {reason}",
+    # NEW copy: the same local sign-in flow uses different interrupt controls
+    # on desktop and TUI. The failure page has no provider detail or parameter.
+    "plugin_oauth_waiting_desktop": (
+        "{provider}: Finish sign-in in your browser. To cancel, select Stop here."
+    ),
+    "plugin_oauth_waiting_tui": (
+        "{provider}: Finish sign-in in your browser. Press Ctrl+C here to cancel."
+    ),
+    "plugin_oauth_not_completed": (
+        "Sign-in could not be completed. Close this tab and return to Local Operator."
+    ),
 }
 
 
@@ -190,7 +200,32 @@ def test_every_key_carries_context() -> None:
     assert all(
         all(entry.get(field) for field in ("role", "tone", "note")) for entry in sidecar.values()
     )
-    assert all("EN-only" in entry["note"] for entry in sidecar.values())
+    # Historical notes keep their EN-only sidecar convention. The localized
+    # sign-in notices instead tell translators which product names, controls
+    # and failure details must keep their meaning on each surface.
+    oauth_notes = {
+        f"{NAMESPACE}.plugin_oauth_waiting_desktop": (
+            "{provider} is the unchanged product name Gmail or Outlook",
+            "Stop is the current-turn interrupt control",
+            "not a browser button",
+        ),
+        f"{NAMESPACE}.plugin_oauth_waiting_tui": (
+            "{provider} is the unchanged product name Gmail or Outlook",
+            "Ctrl+C is the actual terminal shortcut",
+        ),
+        f"{NAMESPACE}.plugin_oauth_not_completed": (
+            "without echoing provider details",
+            "Local Operator is the app name",
+        ),
+    }
+    assert oauth_notes.keys() <= sidecar.keys()
+    for key, entry in sidecar.items():
+        note = entry["note"]
+        if key in oauth_notes:
+            assert "EN-only" not in note, key
+            assert all(fragment in note for fragment in oauth_notes[key]), key
+        else:
+            assert "EN-only" in note, key
 
 
 def test_notice_event_carries_code_and_params_beside_text() -> None:
@@ -225,6 +260,8 @@ _SAMPLE_PARAMS = {
     "temporary_status_on": {"deletes_in": "deletes in 12 min"},
     "temporary_deleted": {"session_id": "0123456789ab"},
     "temporary_refused": {"reason": "this chat is pinned"},
+    "plugin_oauth_waiting_desktop": {"provider": "Gmail"},
+    "plugin_oauth_waiting_tui": {"provider": "Outlook"},
 }
 
 

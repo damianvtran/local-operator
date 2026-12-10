@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.notices",
-  "history_sha256": "dce7d79e05fe336a5545fc0b846eb7073e64625d80f83ee91718ba7f41fa4139",
+  "history_sha256": "6ca9caf774701bc1d5415a44ef24e2cc20208cc892f33d379c8f87c28448b23a",
   "entries": [
     {
       "locale": "es",
@@ -120,6 +120,31 @@
       },
       "status": "passed",
       "note": "PR #5051: 3 plugin OAuth notices; neutral tú, exact composer Detener, literal Ctrl+C; complete copy at narrow NoticeBlock widths. Catalogue audit only."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "3c9d7ca2b08b"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "7b7ed4fcefd4",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "timezone": "UTC",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; neutral tú, exact composer Detener, literal Ctrl+C; complete copy at narrow NoticeBlock widths. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 2a8eece843e4d5274e3f60cd31ecb55d1b37de6a2ffcf8de956d2e195b67e782. Evidence: i18n/audits/evidence/es/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
     }
   ]
 }

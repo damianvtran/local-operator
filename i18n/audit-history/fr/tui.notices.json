@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.notices",
-  "history_sha256": "3f11eca0de14fe9acdd051e21a9b738e079da741da114f6d9d049b213376856e",
+  "history_sha256": "a378646efacf9dea60ecf1078a49106ab64e0b787cb8e2bfb7a64bf9c5b5c65e",
   "entries": [
     {
       "locale": "fr",
@@ -120,6 +120,31 @@
       },
       "status": "passed",
       "note": "PR #5051: 3 plugin OAuth notices; vous, U+202F spacing, exact composer Arrêter, literal Ctrl+C; narrow NoticeBlock folds retain copy. Catalogue audit only."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "3c9d7ca2b08b"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "7b7ed4fcefd4",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "timezone": "UTC",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; vous, U+202F spacing, exact composer Arrêter, literal Ctrl+C; narrow NoticeBlock folds retain copy. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 32d4467e62cfad87c1cd01d6f0155f7b03ef636678b576831c7aa6f18d8c8faa. Evidence: i18n/audits/evidence/fr/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
     }
   ]
 }

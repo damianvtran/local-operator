@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.notices",
-  "history_sha256": "1715436df0cd420d601efde71a004230d734f3e1dfbbfd84541bb4cdc7739d32",
+  "history_sha256": "69962de687d8f19b1c4a0ede1ab55a74c1dcb9b9c8e40165846646e328d96afb",
   "entries": [
     {
       "locale": "vi",
@@ -120,6 +120,31 @@
       },
       "status": "passed",
       "note": "PR #5051: 3 plugin OAuth notices; direct native phrasing, exact composer Dừng, NFC and literal Ctrl+C. Catalogue audit only."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "3c9d7ca2b08b"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "7b7ed4fcefd4",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "timezone": "UTC",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; direct native phrasing, exact composer Dừng, NFC and literal Ctrl+C. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 4b2216d42db3149fdee0e7e0d7461331012a2406083d6d7b0e147986129cb47d. Evidence: i18n/audits/evidence/vi/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
     }
   ]
 }

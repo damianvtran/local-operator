@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.notices",
-  "history_sha256": "e92361c3d51e41438afc3d7c8e7f7ad4f21e39220ae39b965bfc62826942a28d",
+  "history_sha256": "cfc501344ce61ad85ec480a5e5346ec4235f60c8469b0a31f8ed38d75652dae6",
   "entries": [
     {
       "locale": "zh-CN",
@@ -120,6 +120,31 @@
       },
       "status": "passed",
       "note": "PR #5051: 3 plugin OAuth notices; natural 请 directives, full-width prose punctuation, exact composer 停止, literal Ctrl+C. Catalogue audit only."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "3c9d7ca2b08b"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "7b7ed4fcefd4",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "timezone": "UTC",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; natural 请 directives, full-width prose punctuation, exact composer 停止, literal Ctrl+C. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. This evidence does not adjudicate any locale-wide hold. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 ff832720b476db71850ea08c98b5c0bb9a07ed0026821150fd86ac86a314365f. Evidence: i18n/audits/evidence/zh-CN/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
     }
   ]
 }
