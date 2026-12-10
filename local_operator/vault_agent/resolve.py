@@ -208,6 +208,7 @@ def refusal_for(
     *,
     operation: Literal["resolve", "share"] = "resolve",
     native: bool = False,
+    cache_revision: int | None = None,
 ) -> VaultAgentRefusal:
     """Apply legacy cache invalidation and current plan closures when appropriate.
 
@@ -228,7 +229,7 @@ def refusal_for(
         # to state="revoked" from an unsigned HTTP 409 without a signed
         # endpoint_receipt (S-11).
         if not native:
-            eligibility.clear_grant(config_dir)
+            eligibility.clear_grant(config_dir, expected_revision=cache_revision)
         return VaultAgentRefusal(
             "endpoint_revoked",
             "This device's Radient Vault endpoint has been revoked at the Authority. "
@@ -261,7 +262,7 @@ def refusal_for(
         return VaultAgentRefusal("unavailable", UNAVAILABLE)
     if code == "delegation_required":
         if not native:
-            eligibility.clear_grant(config_dir)
+            eligibility.clear_grant(config_dir, expected_revision=cache_revision)
         return VaultAgentRefusal(
             "delegation_required", NATIVE_NOT_CONNECTED if native else NOT_CONNECTED
         )
@@ -534,7 +535,7 @@ class NativeChallengeEpochMismatch(VaultAgentRefusal):
 
 
 class NativeScopeDenied(VaultAgentRefusal):
-    """An explicit Authority refusal of this signed (delegation, vault) probe."""
+    """An ambiguous per-scope HTTP refusal; not positive evidence of revocation."""
 
 
 def native_resolve_bootstrap(
@@ -624,8 +625,8 @@ def native_resolve_challenge(
         )
     except Exception as exc:  # noqa: BLE001
         refusal = refusal_for(config_dir, exc, operation="resolve", native=True)
-        # Local preconditions can also say delegation_required. Only the ordinary
-        # per-scope HTTP refusal to our signed request is evidence of denial.
+        # Distinguish a per-scope 403 from transport/server failures using the
+        # same code. Neither is evidence that a cached scope is permanently gone.
         if (
             isinstance(exc, APIError)
             and exc.status_code == 403
@@ -868,19 +869,29 @@ def resolve_item(
     fingerprint = keys.fingerprint_for_seed(seed)
     expected_ae = gate.ae if gate.is_gen2 else None
     min_gen = 2 if gate.is_gen2 else 1
-    cached = eligibility.read_grants(
-        config_dir,
-        tenant_id=gate.tenant_id,
-        endpoint_id=gate.endpoint_id,
-        fingerprint=fingerprint,
-        expected_ae=expected_ae,
-        expected_tm_inc=gate.tm_inc if gate.is_gen2 else None,
-        min_generation=min_gen,
-    )
+    cache_revision = None
+    if gate.is_gen2:
+        from local_operator.vault_agent import native_grants
+
+        views = (
+            native_grants.read_views(config_dir, gate)
+            if fingerprint == gate.key_fingerprint
+            else None
+        )
+        batches = (views.current, views.retained) if views is not None else ()
+    else:
+        cache_revision = eligibility.grant_cache_revision(config_dir)
+        cached = eligibility.read_grants(
+            config_dir,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        batches = (cached,) if eligibility.has_cached_scope(config_dir) else ()
     grant: eligibility.Grant | None = None
-    if eligibility.has_cached_scope(config_dir):
+    for batch in batches:
         grant = eligibility.select_read_grant(
-            cached,
+            batch,
             vault_id=vault_id,
             tenant_id=gate.tenant_id,
             endpoint_id=gate.endpoint_id,
@@ -888,6 +899,8 @@ def resolve_item(
             expected_ae=expected_ae,
             min_generation=min_gen,
         )
+        if grant is not None:
+            break
 
     client: VaultClient | None = None
     if grant is None:
@@ -917,12 +930,16 @@ def resolve_item(
                 min_generation=min_gen,
             )
         except Exception as exc:  # noqa: BLE001 - classified
-            raise refusal_for(config_dir, exc) from None
-        if refreshed:
-            eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
-        else:
-            eligibility.clear_grant(config_dir)
+            raise refusal_for(config_dir, exc, cache_revision=cache_revision) from None
+        if not refreshed:
+            eligibility.clear_grant(config_dir, expected_revision=cache_revision)
             raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        if not eligibility.write_grant(
+            config_dir, refreshed[0], grants=refreshed, expected_revision=cache_revision
+        ):
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        if cache_revision is not None:
+            cache_revision += 1  # A late refusal can clear only the refresh this call wrote.
         grant = eligibility.select_read_grant(
             refreshed,
             vault_id=vault_id,
@@ -979,7 +996,7 @@ def resolve_item(
     except VaultAgentRefusal:
         raise
     except Exception as exc:  # noqa: BLE001 - classified
-        raise refusal_for(config_dir, exc) from None
+        raise refusal_for(config_dir, exc, cache_revision=cache_revision) from None
     mint_kind = answer.get("kind")
     if is_payment_card_kind(mint_kind):
         raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
@@ -1023,7 +1040,7 @@ def resolve_item(
             proof=proof,
         )
     except Exception as exc:  # noqa: BLE001 - classified; never retried (single-use challenge)
-        raise refusal_for(config_dir, exc) from None
+        raise refusal_for(config_dir, exc, cache_revision=cache_revision) from None
     raw_kind = body.get("kind")
     if is_payment_card_kind(raw_kind):
         raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)

@@ -318,32 +318,38 @@ def _hwm_lock_path(config_dir: Path) -> Path:
 
 
 @contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Portable process lock on a dedicated file that is never replaced or unlinked."""
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows xplat lock
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def _hwm_lock(config_dir: Path) -> Iterator[None]:
     """Serialize read-modify-write of ``trust_hwm.json`` across threads and processes (S-5)."""
 
-    lock_path = _hwm_lock_path(config_dir)
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _HWM_THREAD_LOCK:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if os.name == "nt":  # pragma: no cover - Windows xplat lock
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with _HWM_THREAD_LOCK, _file_lock(_hwm_lock_path(config_dir)):
+        yield
 
 
 def _parse_optional_rfc3339(data: Mapping[str, Any], key: str) -> str | None:

@@ -39,12 +39,9 @@ Radient base, another tenant/endpoint, older than :data:`MAX_AGE_SECONDS`, or
 corrupt.
 
 THE GRANT CACHE (``agent_access.json``) holds Console handoff candidates (Gen 2)
-or the route-29 pickup (Gen 1) — the
-``vdl_`` id, its expiry and the (tenant, endpoint, fingerprint) it was selected
-for. None of it is secret; the authority's verify of the agent proof is the only
-check, so a stale or wrong id costs one ``403 delegation_required``, which clears
-it. Two files rather than one so the refresh and the pickup never race a
-read-modify-write over each other's keys.
+or the route-29 pickup (Gen 1). Gen 2's primary view is separate from local
+history of previously observed pairs. Neither is operation-time authorization;
+an unsigned denial or omission cannot identify a permanently invalid pair.
 """
 
 from __future__ import annotations
@@ -52,12 +49,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from local_operator.vault_agent import wire
 from local_operator.vault_agent.client import VAULT_ID_RE
@@ -67,6 +66,9 @@ logger = logging.getLogger(__name__)
 SCHEMA = 1
 ELIGIBILITY_NAME = "eligibility.json"
 GRANT_NAME = "agent_access.json"
+_GRANT_REVISION_NAME = "agent_access_revision.json"
+_GRANT_LOCK_NAME = "agent_access.lock"
+_GRANT_THREAD_LOCK = threading.Lock()
 ENROLLMENT_NAME = "enrollment.json"
 LOCAL_STOP_NAME = "local_stop.json"
 
@@ -180,6 +182,52 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write(path, dict(payload, schema=SCHEMA))
 
 
+@contextlib.contextmanager
+def _grant_lock(config_dir: Path) -> Iterator[None]:
+    from local_operator.vault_agent.trust import _file_lock
+
+    with _GRANT_THREAD_LOCK, _file_lock(vault_dir(config_dir) / _GRANT_LOCK_NAME):
+        yield
+
+
+def _read_grant_revision(config_dir: Path) -> int:
+    path = vault_dir(config_dir) / _GRANT_REVISION_NAME
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0  # Pre-CAS installations have no revision until the first mutation.
+    except (ValueError, UnicodeError) as exc:
+        raise OSError("Invalid grant cache revision") from exc
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != SCHEMA
+        or type(raw.get("revision")) is not int
+        or raw["revision"] < 1
+    ):
+        raise OSError("Invalid grant cache revision")
+    return raw["revision"]
+
+
+def grant_cache_revision(config_dir: Path) -> int:
+    """Take a coherent CAS snapshot before making any network request."""
+    with _grant_lock(config_dir):
+        return _read_grant_revision(config_dir)
+
+
+def _advance_grant_revision(config_dir: Path, revision: int) -> None:
+    # Persist the revision before touching the cache, including when deleting an
+    # absent cache. A crash can invalidate an attempt, but cannot hide a write or
+    # make a delete/recreate indistinguishable from the old snapshot (ABA).
+    path = vault_dir(config_dir) / _GRANT_REVISION_NAME
+    _write_json(path, {"revision": revision + 1})
+    if os.name != "nt":  # Windows has no portable directory fsync.
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _configured_base_url(config_dir: Path) -> str:
     from local_operator.hub_org.eligibility import _configured_base_url as hub_base
 
@@ -223,8 +271,14 @@ def is_locally_stopped(config_dir: Path) -> bool:
 
 def set_local_stop(config_dir: Path, stopped: bool) -> None:
     """Persist or clear the local-only stop state (never writes to Authority)."""
+    with _grant_lock(config_dir):
+        if stopped != is_locally_stopped(config_dir):
+            _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+            _set_local_stop_unlocked(config_dir, stopped)
 
-    path = vault_dir(Path(config_dir)) / LOCAL_STOP_NAME
+
+def _set_local_stop_unlocked(config_dir: Path, stopped: bool) -> None:
+    path = vault_dir(config_dir) / LOCAL_STOP_NAME
     if stopped:
         _write_json(path, {"stopped": True, "stopped_at": int(time.time())})
     else:
@@ -313,29 +367,42 @@ def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment |
 def write_enrollment(config_dir: Path, enrollment: Enrollment) -> None:
     if not wire.ENDPOINT_ID_V2_RE.fullmatch(enrollment.eid):
         raise ValueError("enrollment eid must be an Authority vep_<32 hex> id")
-    _write_json(
-        vault_dir(Path(config_dir)) / ENROLLMENT_NAME,
-        {
-            "eid": enrollment.eid,
-            "tenant_id": enrollment.tenant_id,
-            "ae": enrollment.ae,
-            "row_rev": enrollment.row_rev,
-            "tm_inc": enrollment.tm_inc,
-            "generation": enrollment.generation,
-            "key_fingerprint": enrollment.key_fingerprint,
-            "state": enrollment.state,
-            "label": enrollment.label,
-            "claimed_bridge_hint": enrollment.claimed_bridge_hint,
-            "authority_time": enrollment.authority_time,
-            "krl_epoch": enrollment.krl_epoch,
-            "floor_serial": enrollment.floor_serial,
-        },
-    )
+    with _grant_lock(config_dir):
+        _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+        _write_json(
+            vault_dir(config_dir) / ENROLLMENT_NAME,
+            {
+                "eid": enrollment.eid,
+                "tenant_id": enrollment.tenant_id,
+                "ae": enrollment.ae,
+                "row_rev": enrollment.row_rev,
+                "tm_inc": enrollment.tm_inc,
+                "generation": enrollment.generation,
+                "key_fingerprint": enrollment.key_fingerprint,
+                "state": enrollment.state,
+                "label": enrollment.label,
+                "claimed_bridge_hint": enrollment.claimed_bridge_hint,
+                "authority_time": enrollment.authority_time,
+                "krl_epoch": enrollment.krl_epoch,
+                "floor_serial": enrollment.floor_serial,
+            },
+        )
 
 
 def clear_enrollment(config_dir: Path) -> None:
-    with contextlib.suppress(OSError):
-        (vault_dir(Path(config_dir)) / ENROLLMENT_NAME).unlink()
+    with _grant_lock(config_dir):
+        _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+        (vault_dir(config_dir) / ENROLLMENT_NAME).unlink(missing_ok=True)
+
+
+def clear_device_access(config_dir: Path) -> None:
+    """Forget the grant and enrollment in one CAS transition; retain the trust HWM."""
+    with _grant_lock(config_dir):
+        _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+        directory = vault_dir(config_dir)
+        (directory / GRANT_NAME).unlink(missing_ok=True)
+        (directory / ENROLLMENT_NAME).unlink(missing_ok=True)
+        _set_local_stop_unlocked(config_dir, False)
 
 
 def clear_eligibility(config_dir: Path) -> None:
@@ -1201,16 +1268,41 @@ def grant_expired(grant: Grant, now: float | None = None) -> bool:
     return (time.time() if now is None else now) >= when.timestamp()
 
 
-def write_grant(config_dir: Path, grant: Grant, *, grants: Sequence[Grant] | None = None) -> None:
+def _grant_payload(grant: Grant, grants: Sequence[Grant] | None = None) -> dict[str, Any]:
     payload = _grant_to_dict(grant)
     if grants is not None:
         payload["grants"] = [_grant_to_dict(item) for item in grants]
-    _write_json(vault_dir(config_dir) / GRANT_NAME, payload)
+    return payload
 
 
-def clear_grant(config_dir: Path) -> None:
-    with contextlib.suppress(OSError):
-        (vault_dir(config_dir) / GRANT_NAME).unlink()
+def write_grant(
+    config_dir: Path,
+    grant: Grant,
+    *,
+    grants: Sequence[Grant] | None = None,
+    expected_revision: int | None = None,
+) -> bool:
+    """Commit the legacy pickup, never overwriting a concurrent cache transition."""
+    with _grant_lock(config_dir):
+        revision = _read_grant_revision(config_dir)
+        if expected_revision is not None and expected_revision != revision:
+            return False
+        _advance_grant_revision(config_dir, revision)
+        _write_json(vault_dir(config_dir) / GRANT_NAME, _grant_payload(grant, grants))
+    return True
+
+
+def clear_grant(config_dir: Path, *, expected_revision: int | None = None) -> bool:
+    try:
+        with _grant_lock(config_dir):
+            revision = _read_grant_revision(config_dir)
+            if expected_revision is not None and expected_revision != revision:
+                return False
+            _advance_grant_revision(config_dir, revision)
+            (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
+    except OSError:
+        return False  # Legacy invalidation is best effort.
+    return True
 
 
 def select_grants(

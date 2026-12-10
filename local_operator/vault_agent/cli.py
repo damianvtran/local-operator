@@ -39,7 +39,6 @@ import json
 import math
 import sys
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlencode
@@ -50,6 +49,7 @@ from local_operator.i18n.keys import cli_vault_help as _vh
 if TYPE_CHECKING:
     from local_operator.vault_agent.client import VaultClient
     from local_operator.vault_agent.eligibility import Gate, Grant
+    from local_operator.vault_agent.native_grants import ReadEvidence
 
 #: The console origin the person approves on. A constant, as the tunnel and
 #: recovery surfaces spell theirs: the console is not configurable per machine,
@@ -430,155 +430,75 @@ def _waiting(timeout: int, *, native_sync: bool = False) -> str:
 # -- verbs -------------------------------------------------------------------------
 
 
-def _native_grants(root: Path, gate: Gate) -> list[Grant]:
-    from local_operator.vault_agent import eligibility
-
-    return eligibility.read_grants(
-        root,
-        tenant_id=gate.tenant_id,
-        endpoint_id=gate.endpoint_id,
-        fingerprint=gate.key_fingerprint,
-        expected_ae=gate.ae,
-        expected_tm_inc=gate.tm_inc,
-        min_generation=2,
-    )
-
-
-type _NativeScope = tuple[str, str]
-type _NativeScopeEvidence = tuple[dict[_NativeScope, int], set[_NativeScope]]
-
-
 def _confirm_native_scopes(
     root: Path,
     gate: Gate,
     candidates: list[Grant],
     seed: bytes,
     client_factory: Callable[[Path], VaultClient | None],
-    *,
-    reconcile_cache: bool = False,
-) -> tuple[list[Grant], str, list[Grant]]:
-    """Return verified reads, status, and (only for connect) a safe cache to write."""
+) -> tuple[list[Grant], str, ReadEvidence | None]:
+    """One signed bootstrap; only the bounded, supplied (delegation, vault) pairs."""
     from local_operator.vault_agent import eligibility
+    from local_operator.vault_agent.native_grants import ReadEvidence
     from local_operator.vault_agent.resolve import (
         NativeChallengeEpochMismatch,
         NativeScopeDenied,
-        VaultAgentRefusal,
         native_resolve_bootstrap,
         native_resolve_challenge,
     )
 
     limit = eligibility.NATIVE_GRANT_LIMIT
-
-    def bounded(batch: list[Grant]) -> bool:
-        return 1 <= len(batch) <= limit and all(
-            1 <= len(g.vault_ids) <= limit and len(set(g.vault_ids)) == len(g.vault_ids)
-            for g in batch
-        )
-
-    if not bounded(candidates):
-        return [], "unknown", []
+    if not 1 <= len(candidates) <= limit or any(
+        not 1 <= len(g.vault_ids) <= limit or len(set(g.vault_ids)) != len(g.vault_ids)
+        for g in candidates
+    ):
+        return [], "unknown", None
     try:
         client = client_factory(root)
         if client is None or eligibility.gate(root) != gate:
-            return [], "unknown", []
+            return [], "unknown", None
         admission = native_resolve_bootstrap(root, client)
-
-        def sweep(batch: list[Grant], client: VaultClient) -> _NativeScopeEvidence | None:
-            # Each bounded batch checks a distinct set of pairs, using one verified
-            # bootstrap and signed read admission, never a resolve or share.
-            admitted: dict[_NativeScope, int] = {}
-            denied: set[_NativeScope] = set()
-            for grant in batch:
-                for vault_id in grant.vault_ids:
-                    if eligibility.gate(root) != gate:
-                        return None
-                    if eligibility.grant_expired(grant):
-                        break
-                    scope = (grant.delegation_id, vault_id)
-                    try:
-                        _, challenge = native_resolve_challenge(
-                            root,
-                            gate=gate,
-                            grant=grant,
-                            seed=seed,
-                            client=client,
-                            vault_id=vault_id,
-                            admission=admission,
-                        )
-                    except NativeScopeDenied:
-                        denied.add(scope)
-                    except VaultAgentRefusal as exc:
-                        if exc.code not in ("delegation_required", "vault_no_access"):
-                            raise
-                    else:
-                        admitted[scope] = challenge.exp_unix
-            return (admitted, denied) if eligibility.gate(root) == gate else None
-
-        def verified_reads(admitted: dict[_NativeScope, int], now: float) -> list[Grant]:
-            return [
-                replace(grant, vault_ids=live)
-                for grant in candidates
-                if not eligibility.grant_expired(grant, now=now)
-                and (
-                    live := tuple(
-                        v
-                        for v in grant.vault_ids
-                        if now < admitted.get((grant.delegation_id, v), 0)
+        proof = {}
+        for grant in candidates:
+            for vault_id in grant.vault_ids:
+                if eligibility.gate(root) != gate:
+                    return [], "unknown", None
+                if eligibility.grant_expired(grant):
+                    break
+                try:
+                    _, challenge = native_resolve_challenge(
+                        root,
+                        gate=gate,
+                        grant=grant,
+                        seed=seed,
+                        client=client,
+                        vault_id=vault_id,
+                        admission=admission,
                     )
+                except NativeScopeDenied:
+                    # This 403 also means a transient creator-standing failure;
+                    # it does not remove any locally retained pair.
+                    continue
+                bundle = challenge.bootstrap
+                cert = bundle.cert_for("resolve-op", challenge.kid)
+                proof[grant.delegation_id, vault_id] = (
+                    int(time.time()),
+                    min(
+                        challenge.exp_unix,
+                        cert.valid_until,
+                        bundle.krl.valid_until,
+                        bundle.floor.valid_until,
+                    ),
                 )
-            ]
-
-        incoming = sweep(candidates, client)
-        if incoming is None:
-            return [], "unknown", []
-        verified = verified_reads(incoming[0], time.time())
-        if not verified or not reconcile_cache:
-            return verified, "open" if verified else "unknown", []
-
-        # Omission is not revocation. Ordinarily leave independent candidates alone;
-        # only an overflowing merge needs another bounded sweep for explicit denials.
-        mentioned = {g.delegation_id for g in candidates}
-        kept = [g for g in _native_grants(root, gate) if g.delegation_id not in mentioned]
-        if len(verified) + len(kept) > limit:
-            rechecked = sweep(kept, client) if bounded(kept) else None
-            if rechecked is None:
-                return [], "unknown", []
-            now = time.time()
-            _, bootstrap = admission
-            bootstrap.check_valid_at(now, cert=bootstrap.cert_for("resolve-op"))
-
-            def incomplete(batch: list[Grant], evidence: _NativeScopeEvidence) -> bool:
-                admitted, denied = evidence
-                return any(
-                    not eligibility.grant_expired(g, now=now)
-                    and any(
-                        (scope := (g.delegation_id, v)) not in denied
-                        and now >= admitted.get(scope, 0)
-                        for v in g.vault_ids
-                    )
-                    for g in batch
-                )
-
-            # An expired challenge or a partial sweep cannot prove revocation.
-            if incomplete(candidates, incoming) or incomplete(kept, rechecked):
-                return [], "unknown", []
-            denied = rechecked[1]
-            kept = [
-                replace(g, vault_ids=remaining)
-                for g in kept
-                if not eligibility.grant_expired(g, now=now)
-                and (
-                    remaining := tuple(v for v in g.vault_ids if (g.delegation_id, v) not in denied)
-                )
-            ]
-            verified = verified_reads(incoming[0], now)
-            if not verified or len(verified) + len(kept) > limit:
-                return [], "unknown", []
-        return verified, "open", [*verified, *kept]
+        if eligibility.gate(root) != gate:
+            return [], "unknown", None
+        evidence = ReadEvidence(admission[1], proof)
+        verified = evidence.verified(candidates, now=time.time())
+        return verified, "open" if verified else "unknown", evidence
     except NativeChallengeEpochMismatch:
-        return [], "enroll_required", []
+        return [], "enroll_required", None
     except Exception:  # noqa: BLE001 - no valid Authority evidence is not a positive probe
-        return [], "unknown", []
+        return [], "unknown", None
 
 
 def _print_native_verified(grants: list[Grant], *, out: Any) -> None:
@@ -596,6 +516,7 @@ def _connect_native(
     root: Path,
     gate: Gate,
     *,
+    revision: int,
     open_browser: bool,
     timeout: int,
     out: Any,
@@ -603,7 +524,7 @@ def _connect_native(
     opener: Callable[[str], Any] | None,
     client_factory: Callable[[Path], VaultClient | None],
 ) -> int:
-    from local_operator.vault_agent import eligibility, handoff, keys
+    from local_operator.vault_agent import eligibility, handoff, keys, native_grants
 
     command = handoff.SYNC_COMMAND
     try:
@@ -662,10 +583,8 @@ def _connect_native(
         # An empty snapshot and a missing reply both preserve independent candidates.
         print(_t(_v.sync_empty(command=command)), file=err)
         return EXIT_NOT_CONNECTED
-    verified, state, merged = _confirm_native_scopes(
-        root, gate, candidates, seed, client_factory, reconcile_cache=True
-    )
-    if not verified:
+    verified, state, proof = _confirm_native_scopes(root, gate, candidates, seed, client_factory)
+    if not verified or proof is None:
         print(
             (
                 _native_epoch_message()
@@ -675,15 +594,15 @@ def _connect_native(
             file=err,
         )
         return EXIT_NOT_CONNECTED
-    if eligibility.gate(root) != gate:
-        print(_t(_v.sync_unverified(command=command)), file=err)
-        return EXIT_NOT_CONNECTED
     try:
-        eligibility.write_grant(root, verified[0], grants=merged)
+        committed = native_grants.commit(root, gate, revision, candidates, proof)
     except OSError:
         print(_t(_v.sync_store_error()), file=err)
         return EXIT_NOT_CONNECTED
-    _print_native_verified(verified, out=out)
+    if not committed:
+        print(_t(_v.sync_unverified(command=command)), file=err)
+        return EXIT_NOT_CONNECTED
+    _print_native_verified(committed, out=out)
     return EXIT_OK
 
 
@@ -716,6 +635,11 @@ def connect(
             file=err,
         )
         return EXIT_NOT_CONNECTED
+    try:
+        revision = eligibility.grant_cache_revision(root)
+    except OSError:
+        print(_t(_v.error()), file=err)
+        return EXIT_NOT_CONNECTED
     observation = _refresh(root)
     gate = eligibility.gate(root)
     if gate is None:
@@ -725,6 +649,7 @@ def connect(
         return _connect_native(
             root,
             gate,
+            revision=revision,
             open_browser=open_browser,
             timeout=timeout,
             out=out,
@@ -766,10 +691,12 @@ def connect(
             print(terminal or _t(_v.error()), file=err)
             return EXIT_NOT_CONNECTED
         if not grants:
-            eligibility.clear_grant(root)
+            eligibility.clear_grant(root, expected_revision=revision)
             print(_t(_v.status_not_connected()), file=err)
             return EXIT_NOT_CONNECTED
-        eligibility.write_grant(root, grants[0], grants=grants)
+        if not eligibility.write_grant(root, grants[0], grants=grants, expected_revision=revision):
+            print(_t(_v.error()), file=err)
+            return EXIT_NOT_CONNECTED
         _print_connected(grants[0], grants=grants, out=out)
         return EXIT_OK
 
@@ -871,7 +798,11 @@ def connect(
                 grants = []
                 grant = None
             if grant is not None:
-                eligibility.write_grant(root, grant, grants=grants)
+                if not eligibility.write_grant(
+                    root, grant, grants=grants, expected_revision=revision
+                ):
+                    print(_t(_v.error()), file=err)
+                    return EXIT_NOT_CONNECTED
                 _print_connected(grant, grants=grants, out=out)
                 return EXIT_OK
             if clock() >= deadline:
@@ -912,11 +843,14 @@ def status(
     err = err or sys.stderr
     local_stopped = eligibility.is_locally_stopped(root)
     enr = eligibility.read_enrollment(root, check_hwm=False)
+    revision = None
     if local_stopped:
         # Zero network/disk writes while locally stopped (MINOR-2).
         observation = eligibility.Observation(state="local_stopped")
         gate = None
     else:
+        with contextlib.suppress(OSError):
+            revision = eligibility.grant_cache_revision(root)
         observation = _refresh(root)
         gate = eligibility.gate(root)
     owner: Any | None = gate
@@ -939,7 +873,9 @@ def status(
             unreadable = True
             native_state = "unknown"
         else:
-            cached = _native_grants(root, gate)
+            from local_operator.vault_agent import native_grants
+
+            cached = native_grants.read_views(root, gate).primary
             native_state = "awaiting_sync"
             if cached:
                 grants, native_state, _ = _confirm_native_scopes(
@@ -969,12 +905,16 @@ def status(
                 )
             except Exception:  # noqa: BLE001 - status never fails over route-29 outage
                 refreshed = None
-        if refreshed is not None:
+        if refreshed is not None and revision is not None:
             if refreshed:
                 with contextlib.suppress(OSError):
-                    eligibility.write_grant(root, refreshed[0], grants=refreshed)
+                    if not eligibility.write_grant(
+                        root, refreshed[0], grants=refreshed, expected_revision=revision
+                    ):
+                        refreshed = None
             else:
-                eligibility.clear_grant(root)
+                eligibility.clear_grant(root, expected_revision=revision)
+        if refreshed is not None:
             grants = refreshed
             grant = refreshed[0] if refreshed else None
         else:
@@ -1104,12 +1044,10 @@ def disconnect(root: Path, *, out: Any = None, err: Any = None) -> int:
     err = err or sys.stderr
     try:
         removed = keys.delete_all_seeds(root)
+        eligibility.clear_device_access(root)
     except Exception:  # noqa: BLE001 - a store or broker failure: say so, no traceback
         print(_t(_v.store_error()), file=err)
         return EXIT_NOT_CONNECTED
-    eligibility.clear_grant(root)
-    eligibility.clear_enrollment(root)
-    eligibility.set_local_stop(root, False)
     # Intentionally retain trust_hwm.json so disconnect can never roll back
     # monotone krl_epoch / floor_serial / row_rev high-water marks.
     print(_t(_v.disconnected(count=removed) if removed else _v.nothing_to_remove()), file=out)

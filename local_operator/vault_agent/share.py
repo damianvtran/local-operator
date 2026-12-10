@@ -429,28 +429,40 @@ def prepare_share(
 
     expected_ae = gate.ae if gate.is_gen2 else None
     min_gen = 2 if gate.is_gen2 else 1
-    cached = eligibility.read_grants(
-        config_dir,
-        tenant_id=gate.tenant_id,
-        endpoint_id=gate.endpoint_id,
-        fingerprint=fingerprint,
-        expected_ae=expected_ae,
-        expected_tm_inc=gate.tm_inc if gate.is_gen2 else None,
-        min_generation=min_gen,
-    )
+    cache_revision = None
+    if gate.is_gen2:
+        from local_operator.vault_agent import native_grants
+
+        views = native_grants.read_views(config_dir, gate)
+        cached = [*views.current, *views.retained]
+        batches = (views.current, views.retained)
+    else:
+        cache_revision = eligibility.grant_cache_revision(config_dir)
+        cached = eligibility.read_grants(
+            config_dir,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        batches = (cached,) if eligibility.has_cached_scope(config_dir) else ()
     vault: str | None = None
     grant: eligibility.Grant | None = None
     effective_ttl: int | None = None
-    if eligibility.has_cached_scope(config_dir):
+    for batch in batches:
+        # A unique current default stays the target even if its TTL needs a
+        # retained hint. An unrelated old vault must not replace that default.
+        target = vault or raw_vault
         vault, grant, effective_ttl, cached_write_vaults = _resolve_share_target(
-            cached,
-            raw_vault=raw_vault,
+            batch,
+            raw_vault=target,
             requested_ttl=requested_ttl,
             expected_ae=expected_ae,
             min_generation=min_gen,
         )
-        if not raw_vault and len(cached_write_vaults) > 1:
+        if not target and len(cached_write_vaults) > 1:
             raise _ambiguous_write_vault_refusal(cached_write_vaults)
+        if grant is not None:
+            break
 
     if grant is None or vault is None or effective_ttl is None:
         if gate.is_gen2:
@@ -483,11 +495,15 @@ def prepare_share(
                 min_generation=min_gen,
             )
         except Exception as exc:  # noqa: BLE001
-            raise refusal_for(config_dir, exc, operation="share") from None
-        if refreshed:
-            eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
-        else:
-            eligibility.clear_grant(config_dir)
+            raise refusal_for(
+                config_dir, exc, operation="share", cache_revision=cache_revision
+            ) from None
+        if not refreshed:
+            eligibility.clear_grant(config_dir, expected_revision=cache_revision)
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        if not eligibility.write_grant(
+            config_dir, refreshed[0], grants=refreshed, expected_revision=cache_revision
+        ):
             raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
         vault, grant, effective_ttl, refreshed_write_vaults = _resolve_share_target(
             refreshed,
@@ -804,6 +820,7 @@ def execute_prepared_share(
     config_dir = Path(config_dir)
     if eligibility.is_locally_stopped(config_dir):
         raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
+    cache_revision = None if prepared.gate.is_gen2 else eligibility.grant_cache_revision(config_dir)
     if not prepared.gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
         raise VaultAgentRefusal(
             "floor_unavailable",
@@ -930,7 +947,9 @@ def execute_prepared_share(
         except VaultAgentRefusal:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise refusal_for(config_dir, exc, operation="share") from None
+            raise refusal_for(
+                config_dir, exc, operation="share", cache_revision=cache_revision
+            ) from None
 
         challenge_id, authority_id, ledger = _validated_mint(
             answer, tenant_id=prepared.gate.tenant_id
@@ -981,7 +1000,9 @@ def execute_prepared_share(
                 ttl_seconds=prepared.ttl_seconds,
             )
         except Exception as exc:  # noqa: BLE001 - single-shot; never auto-retried
-            raise refusal_for(config_dir, exc, operation="share") from None
+            raise refusal_for(
+                config_dir, exc, operation="share", cache_revision=cache_revision
+            ) from None
 
         item = body.get("item") if isinstance(body.get("item"), dict) else body
         item_id = item.get("id") if isinstance(item, dict) else None

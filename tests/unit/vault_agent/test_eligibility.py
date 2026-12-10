@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -459,21 +460,28 @@ def test_native_cli_handoff_checks_authority_before_connected(
 @pytest.mark.parametrize(
     "outcome",
     [
-        "unchanged",
-        "rotated",
-        "still_authorized",
-        "mixed_retained",
+        "rotation_revoked",
+        "rotation_transient",
+        "same_id_omission",
+        "same_id_denial",
+        "all_ambiguous",
         "partial_timeout",
         "expired_challenge",
         "epoch_mismatch",
-        "not_a_scope_denial",
+        "server_unknown",
         "gate_changed",
-        "below_cap",
+        "hwm_changed",
+        "expiry_at_commit",
+        "newer_wins",
+        "clear",
+        "clear_aba",
     ],
 )
-def test_native_sync_reconciles_only_overflowing_cache(
+def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
     config_dir: Path, signed_gen2_person: Transport, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    from local_operator.vault_agent import native_grants
+
     from .test_agent_handoff import seal
 
     auth = FixtureAuthority()
@@ -492,33 +500,37 @@ def test_native_sync_reconciles_only_overflowing_cache(
             tm_inc=1,
             generation=2,
         )
-        for i in range(17)
+        for i in range(32)
     ]
-    other_vault = "vlt_" + "f" * 24
-    omitted = replace(
-        grants[15],
-        vault_ids=(other_vault, *grants[15].vault_ids),
-        write=True,
-        max_share_ttl_seconds=600,
+    sibling_vault = "vlt_" + "f" * 24
+    conflicting_write = outcome == "same_id_denial"
+    sibling = replace(
+        grants[0],
+        vault_ids=(*grants[0].vault_ids, sibling_vault),
+        write=not conflicting_write,
+        max_share_ttl_seconds=0 if conflicting_write else 600,
     )
-    # The same vault can be denied under one grant but admitted under another.
-    revoked = replace(grants[14], vault_ids=grants[15].vault_ids)
-    recheck: list[eligibility.Grant] = []
-    if outcome == "unchanged":
-        cached = incoming = grants[:16]
-    elif outcome == "below_cap":
-        cached, incoming = [grants[0], omitted], grants[:1]
-    elif outcome in ("rotated", "still_authorized"):
-        recheck = [omitted]
-        cached, incoming = [*grants[:15], *recheck], [*grants[:15], grants[16]]
-    else:
-        # One explicit revocation would make the merge fit, but it must not be
-        # applied if the sweep never resolves the other omitted candidate.
-        recheck = [revoked, omitted]
-        cached, incoming = [*grants[:14], *recheck], [*grants[:14], grants[16]]
+    cached, incoming = [sibling, *grants[1:16]], grants[16:]
+    same_id = outcome in ("same_id_omission", "same_id_denial")
+    if same_id:
+        # One checked pair is reprioritized without changing its immutable
+        # hints, and the omitted/unknown sibling is retained verbatim.
+        incoming = [
+            replace(
+                grants[0],
+                vault_ids=sibling.vault_ids if outcome == "same_id_denial" else grants[0].vault_ids,
+                expires_at=datetime.fromtimestamp(
+                    now + (1800 if conflicting_write else 7200), timezone.utc
+                ).isoformat(),
+                write=conflicting_write,
+                max_share_ttl_seconds=900 if conflicting_write else 0,
+            )
+        ]
+    elif not outcome.startswith("rotation_"):
+        incoming = incoming[:2]
     eligibility.write_grant(config_dir, cached[0], grants=cached)
     cache = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
-    before = cache.read_bytes()
+    expected_bytes = cache.read_bytes()
 
     def admitted(vault: str, *, ae: int = 1, expires_in: int = 60):
         return 200, auth.sign_challenge(
@@ -526,45 +538,71 @@ def test_native_sync_reconciles_only_overflowing_cache(
         )
 
     transport = signed_gen2_person
+    incoming_pairs = [(g.delegation_id, v) for g in incoming for v in g.vault_ids]
+    answers: list[tuple[int, dict[str, Any]]] = [admitted(v) for _, v in incoming_pairs]
+    ambiguous = (403, {"code": "delegation_required"})
+    if outcome == "all_ambiguous":
+        answers = [ambiguous] * len(answers)
+    elif outcome == "same_id_denial":
+        answers[-1] = ambiguous
+    elif outcome == "epoch_mismatch":
+        answers[-1] = admitted(incoming_pairs[-1][1], ae=2)
+    elif outcome == "expired_challenge":
+        answers[-1] = admitted(incoming_pairs[-1][1], expires_in=-1)
+    elif outcome == "server_unknown":
+        answers[-1] = (500, {"code": "delegation_required"})
     transport.answers.extend(
         [
             (200, _native_status_body()),
             (200, auth.make_bootstrap(include_beacon=False, valid_until=now + 600)),
-            *(admitted(grant.vault_ids[0]) for grant in incoming),
+            *answers,
         ]
     )
-    if recheck:
-        if revoked in recheck:
-            transport.answers.append((403, {"code": "delegation_required"}))
-        transport.answers.append((403, {"code": "vault_no_access"}))
-        live_vault = omitted.vault_ids[1]
-        last = {
-            "rotated": (403, {"code": "delegation_required"}),
-            "expired_challenge": admitted(live_vault, expires_in=-1),
-            "epoch_mismatch": admitted(live_vault, ae=2),
-            "not_a_scope_denial": (500, {"code": "delegation_required"}),
-        }
-        transport.answers.append(last.get(outcome, admitted(live_vault)))
-    if outcome in ("partial_timeout", "gate_changed"):
-        request = requests.Session.request
+    request = requests.Session.request
+    old_pairs = {(g.delegation_id, v) for g in cached for v in g.vault_ids}
 
-        def interrupt_last_check(session, method, url, **kwargs):
-            response = request(session, method, url, **kwargs)
-            payload = kwargs.get("json") or {}
-            if (
-                payload.get("delegation") == omitted.delegation_id
-                and payload.get("vault") == omitted.vault_ids[1]
-            ):
-                if outcome == "partial_timeout":
-                    raise requests.exceptions.Timeout
+    def request_fixture(session, method, url, **kwargs):
+        payload = kwargs.get("json") or {}
+        pair = (payload.get("delegation"), payload.get("vault"))
+        if pair in old_pairs and pair not in incoming_pairs:
+            # The same refusal covers both revoked and temporarily unknown old scopes.
+            if outcome.startswith("rotation_"):
+                transport.answers.insert(0, ambiguous)
+            else:
+                raise AssertionError(f"unexpected omitted probe: {pair}")
+        response = request(session, method, url, **kwargs)
+        if pair == incoming_pairs[-1]:
+            if outcome == "partial_timeout":
+                raise requests.exceptions.Timeout
+            if outcome == "gate_changed":
                 eligibility.close(config_dir, reason="fixture gate changed")
-            return response
+        return response
 
-        monkeypatch.setattr(requests.Session, "request", interrupt_last_check)
+    monkeypatch.setattr(requests.Session, "request", request_fixture)
     monkeypatch.setattr(trust.TrustAnchor, "default", classmethod(lambda cls: auth.anchor()))
+    commit = native_grants.commit
+
+    def before_commit(*args):
+        nonlocal expected_bytes
+        if outcome == "newer_wins":
+            eligibility.write_grant(config_dir, grants[-1], grants=[grants[-1]])
+            expected_bytes = cache.read_bytes()
+        elif outcome in ("clear", "clear_aba"):
+            assert eligibility.clear_grant(config_dir)
+            if outcome == "clear_aba":
+                eligibility.write_grant(config_dir, cached[0], grants=cached)
+                assert cache.read_bytes() == expected_bytes
+        elif outcome == "hwm_changed":
+            trust.check_and_advance_hwm(config_dir, generation=3)
+        elif outcome == "expiry_at_commit":
+            monkeypatch.setattr(native_grants, "time", SimpleNamespace(time=lambda: now + 61))
+        return commit(*args)
+
+    monkeypatch.setattr(native_grants, "commit", before_commit)
+    callbacks = []
 
     def browser_fixture(url: str) -> bool:
-        request = json.loads(crypto.b64url_decode_strict(urlsplit(url).fragment.split("=", 1)[1]))
+        intent = json.loads(crypto.b64url_decode_strict(urlsplit(url).fragment.split("=", 1)[1]))
         rows = [
             {
                 "id": grant.delegation_id,
@@ -573,62 +611,56 @@ def test_native_sync_reconciles_only_overflowing_cache(
                 "tm_inc": 1,
                 "fingerprint": fingerprint,
                 "vaults": list(grant.vault_ids),
-                "write": False,
-                "max_ttl": 0,
+                "write": grant.write,
+                "max_ttl": grant.max_share_ttl_seconds,
                 "state": "active",
                 "created_at": now,
-                "expires_at": now + 3600,
+                "expires_at": int(datetime.fromisoformat(grant.expires_at).timestamp()),
             }
             for grant in incoming
         ]
-        origin = f"http://127.0.0.1:{request['port']}"
+        origin = f"http://127.0.0.1:{intent['port']}"
         with httpx.Client(trust_env=False) as client:
             response = client.post(
                 f"{origin}/radient-vault/agent-connect",
-                content=seal(request, rows),
+                content=seal(intent, rows),
                 headers={"Origin": origin, "Content-Type": "application/jose"},
             )
-        assert response.status_code == 200
+        callbacks.append(response.status_code)
         return True
 
     out, err = io.StringIO(), io.StringIO()
     rc = cli.connect(config_dir, sync=True, opener=browser_fixture, timeout=10, out=out, err=err)
+    assert callbacks == [204]  # The opener suppresses exceptions; assert outside it.
     paths = [call["url"].removeprefix(BASE) for call in transport.calls]
     assert paths[:3] == ["/me/memberships", "/vaults/status", "/vaults/agent/bootstrap"]
     probes = [call["json"] for call in transport.calls[3:]]
-    assert [(p["delegation"], p["vault"]) for p in probes[: len(incoming)]] == [
-        (grant.delegation_id, grant.vault_ids[0]) for grant in incoming
-    ]
-    if outcome in ("unchanged", "rotated", "mixed_retained", "below_cap"):
+    assert paths[3:] == ["/vaults/agent/challenge"] * len(incoming_pairs)
+    assert [(p["delegation"], p["vault"]) for p in probes] == incoming_pairs
+    if outcome.startswith("rotation_") or same_id:
         assert rc == cli.EXIT_OK, err.getvalue()
-        expected = list(incoming)
-        if outcome == "mixed_retained":
-            expected.append(replace(omitted, vault_ids=omitted.vault_ids[1:]))
-        if outcome == "below_cap":
-            expected.append(omitted)
-        assert (
-            eligibility.read_grants(
-                config_dir,
-                tenant_id=TENANT_V2,
-                endpoint_id=EID_V2,
-                fingerprint=fingerprint,
-                expected_ae=1,
-                expected_tm_inc=1,
-                min_generation=2,
-            )
-            == expected
-        )
+        gate = eligibility.gate(config_dir)
+        assert gate is not None
+        views = native_grants.read_views(config_dir, gate)
+        expected = [replace(sibling, vault_ids=grants[0].vault_ids)] if same_id else incoming
+        assert views.primary == expected
         assert len(json.loads(cache.read_bytes())["grants"]) == len(expected)
+        retained = {(g.delegation_id, g.vault_ids[0]): g for g in views.retained}
+        omitted = old_pairs - {(g.delegation_id, v) for g in expected for v in g.vault_ids}
+        assert set(retained) == omitted
+        assert retained[sibling.delegation_id, sibling_vault] == replace(
+            sibling, vault_ids=(sibling_vault,)
+        )
     else:
         assert rc == cli.EXIT_NOT_CONNECTED
         assert "Verified read access" not in out.getvalue()
-        assert cache.read_bytes() == before
+        if outcome == "clear":
+            assert not cache.exists()
+        else:
+            assert cache.read_bytes() == expected_bytes
         if outcome == "epoch_mismatch":
             assert "lop vault enroll" in err.getvalue()
 
-    rechecked = [(grant.delegation_id, vault) for grant in recheck for vault in grant.vault_ids]
-    assert paths[3:] == ["/vaults/agent/challenge"] * (len(incoming) + len(rechecked))
-    assert [(p["delegation"], p["vault"]) for p in probes[len(incoming) :]] == rechecked
     for proof in probes:
         assert proof["op_kind"] == "resolve"
         assert crypto.verify_ed25519_strict(
