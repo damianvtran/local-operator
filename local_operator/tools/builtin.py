@@ -20847,6 +20847,91 @@ def _sessions_row_team(row: Mapping[str, Any]) -> str | None:
     return team if claimable else None
 
 
+def _sessions_row_team_attached(row: Mapping[str, Any]) -> bool | None:
+    """A REMOTE row's owner-reported attachment state: ``None`` = no claim.
+
+    The team NAME a peer stamps survives a refused restore (it is the recovery
+    hint), so on its own it said ``team: lopdev`` for a worker running without
+    the brief. The owner now adds ``binding.team_attached``
+    (``relay._row_binding``); a peer whose build predates it, or that has not
+    observed this team yet, omits it, and only a real bool is read as a claim.
+    Local rows answer ``None``: this slice reports what an OWNER said about a
+    session this device cannot see, and the local text is unchanged.
+    """
+    if row.get("locality") != "remote":
+        return None
+    binding = row.get("binding")
+    if not isinstance(binding, Mapping):
+        return None
+    value = binding.get("team_attached")
+    return value if isinstance(value, bool) else None
+
+
+def _sessions_row_is_running(row: Mapping[str, Any]) -> bool:
+    """Whether a REMOTE row has a runtime behind it, by the peer's own state.
+
+    The same reading the status ladder uses (``peer_rows._live_state``): the
+    owner's ``stored`` (or a dead ``stale`` record) is a cold row, anything
+    else is a running session. Used to qualify the attachment state, which on
+    a cold row is the LAST run's observation rather than a current one (PR
+    #5040 review R1 MINOR 1): the owner re-verifies the team on the next
+    resume, so a stored "attached" may not survive it.
+    """
+    from local_operator.network.projection import PeerRow
+    from local_operator.session.peer_rows import _live_state
+
+    block = row.get("peer") or {}
+    device_id = str(block.get("device_id") or "") if isinstance(block, Mapping) else ""
+    return bool(_live_state(PeerRow.from_json(dict(row), device_id=device_id)))
+
+
+def _sessions_team_bit(
+    team: str,
+    context: ToolContext | None,
+    *,
+    attached: bool | None = None,
+    unreported: str = "",
+    running: bool = True,
+) -> str:
+    """``team: <name>`` with the owner's attachment state, when it gave one.
+
+    ``attached`` is :func:`_sessions_row_team_attached`'s answer: ``False``
+    appends ``(detached)``, the one fact a coordinator needs before handing a
+    worker work that says "apply the team's standards"; ``True`` appends
+    ``(attached)`` so a row the owner vouched for reads differently from one it
+    did not. ``None`` prints today's text, plus ``unreported`` where the caller
+    has room to say so (``info``), never a guess either way.
+
+    ``running=False`` (a stored row) says ``at last run``: the state is what
+    the owner's runtime saw when it last ran, not a reading of now.
+    """
+    shown_team = _sessions_oneline(team)
+    if not shown_team:
+        return "team: none"
+    text = f"team: {identifier_text(context, shown_team)}"
+    when = "" if running else " at last run"
+    if attached is False:
+        return text + f" (detached{when})"
+    if attached is True:
+        return text + f" (attached{when})"
+    return text + (f" ({unreported})" if unreported else "")
+
+
+def _sessions_team_attachment(row: Mapping[str, Any], team: str | None) -> str | None:
+    """``attached``/``detached``/``unreported`` for a teamed REMOTE row, else ``None``.
+
+    The machine half of :func:`_sessions_team_bit`, for ``details``: the rows
+    there are the published shape byte-for-byte, so the reading is reported
+    beside them rather than written into them.
+    """
+    if row.get("locality") != "remote" or not team:
+        return None
+    attached = _sessions_row_team_attached(row)
+    if attached is None:
+        return "unreported"
+    return "attached" if attached else "detached"
+
+
 def _session_row_brief(
     row: Mapping[str, Any],
     context: ToolContext | None = None,
@@ -20890,8 +20975,15 @@ def _session_row_brief(
     if row.get("session_id"):
         bits.append(f"session {identifier_text(context, str(row['session_id']))}")
     if team is not None:
-        shown_team = _sessions_oneline(team)
-        bits.append(f"team: {identifier_text(context, shown_team)}" if shown_team else "team: none")
+        attached = _sessions_row_team_attached(row)
+        bits.append(
+            _sessions_team_bit(
+                team,
+                context,
+                attached=attached,
+                running=attached is None or _sessions_row_is_running(row),
+            )
+        )
     if row.get("pid"):
         bits.append(f"pid {row['pid']}")
     if row.get("model_label"):
@@ -21200,6 +21292,17 @@ async def _sessions_list(
     # uses: one bounded pass over at most ``limit`` rows, never a JSON read per
     # row on the event loop.
     row_teams = await asyncio.to_thread(lambda: [_sessions_row_team(row) for row in shown])
+    # The owner-reported attachment per teamed REMOTE row, keyed by session id
+    # (``shown`` is already one row per id, above), so ``unreported`` is stated
+    # rather than left to read as attached. Absent when no shown row is a
+    # teamed remote one, so a local-only listing's details are unchanged.
+    team_attachment = {
+        str(row.get("session_id") or ""): state
+        for row, team in zip(shown, row_teams)
+        if (state := _sessions_team_attachment(row, team)) is not None
+    }
+    if team_attachment:
+        details["team_attachment"] = team_attachment
     lines: list[str] = [
         # The CALLER's id, so the caller's own row says so (see
         # ``_session_row_brief``). ``details['rows']`` above stays the
@@ -21696,8 +21799,19 @@ async def _sessions_info_mesh(
     # predates the key has made no claim, so nothing is printed for it.
     team = _sessions_row_team(row)
     if team is not None:
-        shown_team = _sessions_oneline(team)
-        bits.append(f"team: {identifier_text(context, shown_team)}" if shown_team else "team: none")
+        # ``info`` has the room the lean row does not: an owner that sent no
+        # attachment state is SAID not to have, rather than left to read as
+        # either answer.
+        attached = _sessions_row_team_attached(row)
+        bits.append(
+            _sessions_team_bit(
+                team,
+                context,
+                attached=attached,
+                unreported=f"{device} did not report whether it is attached",
+                running=attached is None or _sessions_row_is_running(row),
+            )
+        )
     if row.get("pid"):
         bits.append(f"pid {row['pid']}")
     if row.get("model_label"):
@@ -21717,6 +21831,9 @@ async def _sessions_info_mesh(
         "it, stop ends it"
     )
     details: dict[str, Any] = {"op": "info", "session_id": found.id, "device": device, **row}
+    attachment = _sessions_team_attachment(row, team)
+    if attachment is not None:
+        details["team_attachment"] = attachment
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)

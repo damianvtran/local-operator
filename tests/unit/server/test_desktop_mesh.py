@@ -2360,6 +2360,71 @@ def test_a_remote_rows_binding_is_the_owners_answer_and_absence_is_null(
     assert rows[2]["binding"] == {"agent": None, "team": None}
 
 
+def test_a_remote_rows_binding_carries_the_owners_team_attachment_and_omits_no_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``binding.team_attached`` is the owner's verdict; absence is an older owner.
+
+    Operator decision, 2026-12-07: a remote session that dropped its team when
+    the head edited the definition must show it. The owner keeps the team's NAME
+    after a refused restore, so ``binding.team`` alone painted a detached worker
+    as attached. Through the real wire parse (``PeerRow.from_json`` →
+    ``peer_session_rows`` → this projection): a reporting owner's ``false`` and
+    ``true`` reach the app; an owner that sent no key, or a non-bool, yields a
+    ``binding`` byte-identical to today's (the key omitted, never ``null``).
+    """
+    from local_operator.network.projection import PeerFacts, PeerRow
+    from local_operator.server.utils.desktop_mesh import remote_session_rows
+    from local_operator.session import peer_rows as peer_rows_mod
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    facts = PeerFacts(device_id=PEER, name="build-box", reachable=True)
+
+    class _Catalog:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def peers(self) -> list[Any]:
+            return [facts]
+
+        def rows(self) -> list[Any]:
+            return list(self._rows)
+
+    def wire(session_id: str, binding: dict[str, Any] | None) -> PeerRow:
+        data: dict[str, Any] = {"session_id": session_id, "state": "live"}
+        if binding is not None:
+            data["binding"] = binding
+        return PeerRow.from_json(data, device_id=PEER, device_name="build-box")
+
+    catalogue = _Catalog(
+        [
+            wire("a" * 12, {"team": "lopdev", "agent": None, "team_attached": False}),
+            wire("b" * 12, {"team": "lopdev", "agent": None, "team_attached": True}),
+            wire("c" * 12, {"team": "lopdev", "agent": None}),
+            wire("e" * 12, {"team": "lopdev", "agent": None, "team_attached": "yes"}),
+            wire("f" * 12, {"team": None, "agent": "coder", "team_attached": True}),
+            wire("1" * 12, None),
+        ]
+    )
+    real = peer_rows_mod.peer_session_rows
+    monkeypatch.setattr(
+        peer_rows_mod,
+        "peer_session_rows",
+        lambda root=None, **kwargs: real(None, catalog=catalogue, ttl_s=0),
+    )
+
+    by_id = {row["id"]: row["binding"] for row in remote_session_rows(tmp_path, pins=set())}
+
+    assert by_id["a" * 12] == {"agent": None, "team": "lopdev", "team_attached": False}
+    assert by_id["b" * 12] == {"agent": None, "team": "lopdev", "team_attached": True}
+    # An older owner (no key) and a malformed claim read exactly as today.
+    assert by_id["c" * 12] == {"agent": None, "team": "lopdev"}
+    assert by_id["e" * 12] == {"agent": None, "team": "lopdev"}
+    # A claim with no team to be about is no claim.
+    assert by_id["f" * 12] == {"agent": "coder", "team": None}
+    assert by_id["1" * 12] == {"agent": None, "team": None}
+
+
 def test_a_peer_create_names_its_level_in_both_spellings_for_an_older_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

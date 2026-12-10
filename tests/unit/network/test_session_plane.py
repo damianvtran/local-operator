@@ -6119,6 +6119,58 @@ def test_listing_rows_carry_the_sessions_own_team_binding(root: Path) -> None:
     assert rows[bare]["binding"] == {"agent": None, "team": None}, "no sidecar is no claim"
 
 
+def test_listing_rows_carry_the_owners_team_attachment_state(root: Path) -> None:
+    """The owner says whether the NAMED team is in force, or says nothing.
+
+    Remote team-follow lane (2026-12-07): ``attachment.json`` keeps the team's
+    name after a refused restore, so the head listed two detached node2 workers
+    as ``team: lopdev``. The owner now stamps ``team_attached`` from its
+    runtime's own record (``resume.write_team_state``) — and OMITS it when it
+    has no record about that very name, the same no-claim an older owner sends.
+    """
+    from local_operator.resume import write_session_attachment, write_team_state
+
+    def _stored(session_id: str, team: str) -> Path:
+        directory = root / "sessions" / session_id
+        directory.mkdir(parents=True)
+        (directory / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+        write_session_attachment(directory, team=team, agent="", goal="")
+        return directory
+
+    detached, attached, unobserved, renamed, bare = (
+        "de7ac4ed0001",
+        "a77ac4ed0002",
+        "0b5e7ed00003",
+        "7e4a3ed00004",
+        "ba5eba5e0005",
+    )
+    write_team_state(_stored(detached, "lopdev"), "lopdev", attached=False)
+    write_team_state(_stored(attached, "lopdev"), "lopdev", attached=True)
+    _stored(unobserved, "lopdev")
+    # A record about ANOTHER name (an older build re-pointed the attachment)
+    # says nothing about the team now named.
+    write_team_state(_stored(renamed, "lopdev"), "other", attached=False)
+    # A teamless session with a stale record must not grow the key either.
+    write_team_state(_stored(bare, ""), "lopdev", attached=False)
+
+    server = relay.RelayServer(
+        root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
+    )
+    binding = {
+        session_id: server._row_binding(session_id)
+        for session_id in (detached, attached, unobserved, renamed, bare)
+    }
+    assert binding[detached] == {"agent": None, "team": "lopdev", "team_attached": False}
+    assert binding[attached] == {"agent": None, "team": "lopdev", "team_attached": True}
+    assert binding[unobserved] == {"agent": None, "team": "lopdev"}, "no record is no claim"
+    assert binding[renamed] == {"agent": None, "team": "lopdev"}, "another name is no claim"
+    assert binding[bare] == {"agent": None, "team": None}
+    # The real listing carries the same block the helper builds.
+    rows = {item["session_id"]: item for item in server.local_session_rows()}
+    assert rows[detached]["binding"] == binding[detached]
+    assert rows[attached]["binding"] == binding[attached]
+
+
 def test_a_promptless_team_create_carries_its_team_and_level_across_the_link(
     peer_pair: Devices, monkeypatch: pytest.MonkeyPatch
 ) -> None:
