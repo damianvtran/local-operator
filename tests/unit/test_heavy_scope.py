@@ -1829,7 +1829,14 @@ def test_real_bare_heavy_run_env_budget_is_the_kernel_limit(
         300,
         "inherited",
     )
-    assert row["oom_kills"] == 1
+    # The kill itself is proven above (rc, the step log, result "oom-kill" from
+    # systemd). The counter is read from memory.events only while the scope's
+    # cgroup still exists; on a fast hosted runner systemd collected it first,
+    # so the row dropped the unknown count (gate run 48516722149). Same rule as
+    # the guard-route test above: hold the count only when it was read.
+    assert row.get("oom_kills") in (None, 1), row
+    if row.get("peak_source") == heavy_scope.PEAK_KERNEL:
+        assert row["oom_kills"] == 1, row
     if row.get("peak_source") == heavy_scope.PEAK_KERNEL:
         assert row["memory_peak_bytes"] <= 300 * _MIB
 
