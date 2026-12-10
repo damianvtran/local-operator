@@ -8,10 +8,11 @@ import math
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from local_operator.i18n.keys import session_attachment as copy
 from local_operator.notification_claims import (
     TeamNotAttached,
     TeamRestoreCode,
@@ -23,9 +24,19 @@ from local_operator.notification_claims import (
 from local_operator.notifications.store import TITLE_MAX, NotificationStore, excerpt
 
 if TYPE_CHECKING:
-    from local_operator.network.move_team import TeamIdentityRefused
+    from local_operator.i18n.messages import Msg
+    from local_operator.network.move_team import (
+        TeamIdentityRefused,
+        TeamRestoreReason,
+        TeamRestoreRevision,
+    )
     from local_operator.network.types import NetworkRecord
     from local_operator.session.peer_rows import TeamRestoreView
+
+
+type TeamRestoreCause = TeamRestoreReason | Literal[
+    "team_restore_unverified", "profile_registry_unavailable"
+]
 
 
 @dataclass(frozen=True)
@@ -33,39 +44,97 @@ class TeamRestoreRefusal:
     fingerprint: str
     code: TeamRestoreCode
     team_id: str
+    # Local diagnosis only. Never added to the persisted peer claim or used as
+    # evidence for authority, placement, or a new notification episode.
+    cause: TeamRestoreCause | None = field(default=None, compare=False)
+    recorded_name: str = field(default="", compare=False)
+    updated_here_on: str | None = field(default=None, compare=False)
 
     @classmethod
-    def capture(cls, directory: Path, name: str, cause: str) -> TeamRestoreRefusal:
-        from local_operator.network.move_team import recorded_team_restore_id
+    def capture(
+        cls,
+        directory: Path,
+        name: str,
+        cause: TeamRestoreCause,
+        *,
+        root: Path | None = None,
+        revision: TeamRestoreRevision | None = None,
+    ) -> TeamRestoreRefusal:
+        from local_operator.network.move_team import (
+            recorded_team_restore_id,
+            team_restore_applied_at,
+        )
 
         team_id = recorded_team_restore_id(directory, name)
         code: TeamRestoreCode = (
             "changed" if team_id and cause == "team_definition_changed" else "unverified"
         )
         # A legacy hint distinguishes local episodes, but must never appear in
-        # a notice or masquerade as an ID. Diagnostic prose isn't a cause key.
+        # an inbox notice or masquerade as an ID. Diagnostic prose isn't a cause key.
         identity = ("id", team_id) if team_id else ("hint", name)
         fingerprint = hashlib.sha256(repr((cause, identity)).encode()).hexdigest()
-        return cls(fingerprint, code, team_id)
+        recorded_name = _vetted_team_name(name) if team_id else ""
+        updated = None
+        if (
+            root is not None
+            and code == "changed"
+            and revision is not None
+            and (revision.team_id, revision.name) == (team_id, recorded_name)
+        ):
+            updated = team_restore_applied_at(root, directory, revision)
+        return cls(fingerprint, code, team_id, cause, recorded_name, updated)
+
+    def owner_copy(self, team: str) -> Msg | None:
+        # Even a safe current name is not evidence that the *renamed* team was
+        # updated on this date. Only name the date with the captured identity.
+        updated = self.updated_here_on if team == self.recorded_name else None
+        cause = self.cause or ("team_definition_changed" if self.code == "changed" else None)
+        return restore_copy(team, cause, updated_here_on=updated)
 
 
-def refusal_cause(refusal: TeamIdentityRefused) -> str:
+def restore_copy(
+    team: str, cause: TeamRestoreCause | None, *, updated_here_on: str | None = None
+) -> Msg | None:
+    """Select copy only after the caller has vetted the command token."""
+    if not team:
+        return None
+    if cause == "team_definition_changed":
+        if updated_here_on is not None:
+            return copy.team_definition_changed_here(team=team, updated_at=updated_here_on)
+        return copy.team_definition_changed(team=team)
+    if cause == "team_definition_missing":
+        return copy.team_definition_missing(team=team)
+    if cause == "team_authority_missing":
+        return copy.team_authority_missing(team=team)
+    return None
+
+
+def refusal_cause(refusal: TeamIdentityRefused) -> TeamRestoreCause:
     """Select only typed evidence; do not infer change from exception prose."""
-    from local_operator.network.move_team import is_pending_definition
-
     if refusal.restore_reason:
         return refusal.restore_reason
     if refusal.widening:
         # The existing check proved widening of an authenticated local
         # definition. This only changes the description, never the grant.
         return "team_definition_changed"
-    if is_pending_definition(refusal):
-        return "team_definition_missing"
+    # A wait can also mean no registry was available to look at. Only an
+    # explicit missing-definition reason proves absence, not the wait type.
     return "team_restore_unverified"
 
 
+def _vetted_team_name(name: str) -> str:
+    from local_operator.teams import validate_team_name
+
+    try:
+        if name.casefold() not in {"clear", "none"} and validate_team_name(name) == name:
+            return name
+    except ValueError:
+        pass
+    return ""
+
+
 def _team_command_name(root: Path, team_id: str) -> str:
-    from local_operator.teams import read_team_snapshot, validate_team_name
+    from local_operator.teams import read_team_snapshot
 
     if not team_id:
         return ""
@@ -73,21 +142,20 @@ def _team_command_name(root: Path, team_id: str) -> str:
         # Reading a notice must not run the registry's interrupted-save
         # recovery or make a previously unavailable definition attachable.
         team = read_team_snapshot(root / "teams", team_id)
-        if (
-            team is not None
-            and team.name.casefold() not in {"clear", "none"}
-            and validate_team_name(team.name) == team.name
-        ):
-            return team.name
+        return _vetted_team_name(team.name) if team is not None else ""
     except Exception:  # noqa: BLE001 — unreadable local definitions can only choose neutral copy
-        pass
-    return ""
+        return ""
 
 
 def render_notice(root: Path, claim: TeamNotAttached, *, reporter: str = "") -> tuple[str, str]:
-    """Local copy only; a wire ID or carried name is never a command token."""
+    """Render a peer claim locally; never infer a date from the receiver's mirror."""
+    name = _team_command_name(root, claim.team_id) if claim.code == "changed" else ""
+    message = copy.team_definition_changed(team=name) if name else copy.team_restore_unverified()
+    return _render_notice(root, message, reporter=reporter)
+
+
+def _render_notice(root: Path, message: Msg, *, reporter: str = "") -> tuple[str, str]:
     from local_operator.config import read_config_values
-    from local_operator.i18n.keys import session_attachment as copy
     from local_operator.i18n.messages import render
     from local_operator.i18n.resolve import (
         CONFIG_KEY,
@@ -95,8 +163,6 @@ def render_notice(root: Path, claim: TeamNotAttached, *, reporter: str = "") -> 
         resolve_language,
     )
 
-    name = _team_command_name(root, claim.team_id) if claim.code == "changed" else ""
-    message = copy.team_definition_changed(team=name) if name else copy.team_restore_unverified()
     # A process can serve roots other than the process's default config. Read
     # the receiving root's language, without constructing or mutating config.
     values = read_config_values(root) or {}
@@ -531,7 +597,13 @@ def write_owner_notice(
     # lineage and local marker, not the placement's origin label, exclude children.
     if not is_team_restore_session(root, session_id):
         return False
-    title, body = render_notice(root, TeamNotAttached(refusal.code, refusal.team_id))
+    name = _team_command_name(root, refusal.team_id)
+    if refusal.cause == "team_definition_missing" and not name:
+        # A validated binding can identify the missing team without a live row.
+        # This copy asks to wait for sync, not to run a command on a carried hint.
+        name = refusal.recorded_name
+    message = refusal.owner_copy(name) or copy.team_restore_unverified()
+    title, body = _render_notice(root, message)
     result = NotificationStore(root).record_team_restore_refusal(
         session_id,
         cause=refusal.fingerprint,

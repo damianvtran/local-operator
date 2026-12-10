@@ -5,7 +5,8 @@
   "session.attachment.agent_unrestored": "Profile {agent} is not attached: its definition is not available on this device. Only the operator can re-attach it, by running /agent {agent} in this session's composer.",
   "session.attachment.refusal": "This session's team or profile could not be restored, so the message was not sent. Re-attach it by running /team <name> or /agent <name> in this session, or detach it with /team clear or /agent clear.",
   "session.attachment.team_definition_changed": "Team {team} changed and isn’t active here — review it, then run /team {team} to re-attach.",
+  "session.attachment.team_definition_changed_here": "Team {team} changed (updated here on {updated_at}) and isn’t active. Only the operator can re-attach it. Review the definition, then run /team {team}.",
   "session.attachment.team_definition_missing": "Team {team} isn’t available here yet — wait for definitions to sync, then try again.",
-  "session.attachment.team_authority_missing": "Team {team} isn’t active here because its attachment couldn’t be verified — run /team {team} to attach it explicitly.",
+  "session.attachment.team_authority_missing": "Team {team} isn’t active here because its recorded authority couldn’t be verified. Only the operator can re-attach it with /team {team}.",
   "session.attachment.team_restore_unverified": "This session’s team isn’t active here because its attachment couldn’t be verified. Only the operator can re-attach it with /team."
 }

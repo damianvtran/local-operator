@@ -2256,7 +2256,8 @@ class TestUnrestoredTeamNoticeStaysTruthful:
             assert session._unresolved_team == "lopdev"
             assert "Team lopdev is not attached" in notice
             assert "recorded authority could not be verified" not in notice
-            assert "its definition or recorded authority is not available" in notice
+            assert "its definition is not available on this device." in notice
+            assert "updated here on" not in notice
         finally:
             await session.dispose()
 
