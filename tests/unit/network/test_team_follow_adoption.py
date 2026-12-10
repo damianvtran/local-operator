@@ -1635,70 +1635,13 @@ def test_gate_denies_a_marker_without_a_receipt(mesh):
         Session._deny_unordered_managed_work(_bare_gate_owner(child))
 
 
-# --- REV MAJOR-B: a retired chain is a tombstone, not a permanent block ---
+# --- A retired chain is a tombstone: nothing is observed into it ---
 
 
 def _retire(m: Mesh) -> str:
     cid = receipt(m).chain_id
     follow.retire(m.home_root, cid)
     return cid
-
-
-def _enrol_fresh(m: Mesh, name: str, raw: dict[str, Any]) -> Path:
-    target = m.home_root / "sessions" / name
-    assert bind_session_attachment(
-        target,
-        agent="",
-        team="audit",
-        root=m.home_root,
-        follow_offer={"offer": raw, "create_key": CREATE_KEY, "requester": m.head.device_id},
-    )
-    return target
-
-
-def test_fresh_enrolment_on_the_same_baseline_after_retire(mesh):
-    assert create(mesh)
-    old = receipt(mesh)
-    cid = _retire(mesh)
-    fresh = _enrol_fresh(mesh, "0000000000a1", offer(mesh, binding_id="after-retire"))
-    renewed = follow.parse_receipt(
-        json.loads((fresh / move_team.LOCAL_BINDING_NAME).read_text("utf-8"))[move_team.KEY][
-            follow.FOLLOW_KEY
-        ]
-    )
-    state = follow.load_chain(mesh.home_root, cid)
-    assert renewed.chain_id == cid and state is not None and state.denied is None
-    assert follow.accepted_image(mesh.home_root, renewed)[0] == 0
-    # The tombstoned incarnation is not revived: its receipt never resolves again.
-    with pytest.raises(TeamFollowRefused):
-        follow.accepted_image(mesh.home_root, old)
-
-
-def test_fresh_enrolment_on_a_new_baseline_after_retire(mesh):
-    assert create(mesh)
-    cid = _retire(mesh)
-    base = mesh.evidence.baseline
-    other = FollowBaseline(scope=base.scope, seed_receipt=commitment("reseed"), image=base.image)
-    fresh = _enrol_fresh(mesh, "0000000000a2", offer(mesh, baseline=other, binding_id="new-base"))
-    renewed = follow.parse_receipt(
-        json.loads((fresh / move_team.LOCAL_BINDING_NAME).read_text("utf-8"))[move_team.KEY][
-            follow.FOLLOW_KEY
-        ]
-    )
-    assert renewed.chain_id != cid
-    # A genuine proof on the retired lineage is refused and touches neither chain.
-    save(mesh, description="After")
-    retired_before = follow.chain_path(mesh.home_root, cid).read_bytes()
-    live_before = follow.chain_path(mesh.home_root, renewed.chain_id).read_bytes()
-    assert follow.observe(mesh.home_root, outbox(mesh)[0]) == "denied"
-    assert follow.chain_path(mesh.home_root, cid).read_bytes() == retired_before
-    assert follow.chain_path(mesh.home_root, renewed.chain_id).read_bytes() == live_before
-    assert follow.interest(mesh.home_root) == {renewed.chain_id: 0}
-    # ... and the new lineage is followed: the tombstone beside it is no
-    # "conflicting baseline".
-    step = _publication(mesh, "After").model_copy(update={"predecessor_id": other.predecessor_id()})
-    assert follow.observe(mesh.home_root, sign(mesh, step, _image(mesh, "After"))) == "accepted"
-    assert follow.interest(mesh.home_root) == {renewed.chain_id: 1}
 
 
 def test_proof_to_a_retired_chain_is_refused(mesh):

@@ -55,7 +55,6 @@ from local_operator.network.team_follow_records import (
     FollowBaseline,
     FollowImage,
     FollowScope,
-    Publication,
     PublicationOutbox,
     SignedFollowGrant,
     SignedPublication,
@@ -137,16 +136,6 @@ class ChainState(_Record):
     buffered: list[SignedPublication]
     #: Durable terminal reason. Never cleared by a later record or a rekey.
     denied: str | None = None
-    #: Content digests of the grants enrolled on THIS incarnation of the chain.
-    #: A receipt resolves only here, so a receipt from a retired incarnation
-    #: never comes back to life when the same baseline is enrolled afresh.
-    enrolled: list[Digest] = []
-
-
-#: ``ChainState.denied`` for a chain whose last follower moved away. A tombstone
-#: for adoption and observation, but not a block on a FRESH enrolment of the
-#: same team (review round 2, REV MAJOR-B).
-RETIRED = "retired"
 
 
 class ManagedExecutionDenied(Exception):
@@ -406,22 +395,6 @@ def check_offer(
     return offer, team
 
 
-def _grant_digest(grant: SignedFollowGrant) -> str:
-    return hashlib.sha256(grant.grant.signing_bytes()).hexdigest()
-
-
-def _archive_retired(root: Path, state: ChainState) -> None:
-    """Keep a retired incarnation's record, out of the live chain directory.
-
-    ``team-follow/retired/`` is not globbed by ``_chains``/``interest``; the
-    record stays as evidence, and nothing ever loads it as a chain again.
-    """
-    content = canonical(_dump(state))
-    cid = chain_id(state.scope, state.baseline.predecessor_id())
-    target = _state_dir(root) / "retired" / f"{cid}.{hashlib.sha256(content).hexdigest()}.json"
-    _durable_bytes(target, content)
-
-
 def _spend_grant(root: Path, grant: SignedFollowGrant) -> None:
     """Durably mark a grant used, keyed on its signed CONTENT (review R11).
 
@@ -431,7 +404,7 @@ def _spend_grant(root: Path, grant: SignedFollowGrant) -> None:
     """
     from local_operator.definition_transaction import _sync_directory
 
-    used = _state_dir(root) / "bindings" / _grant_digest(grant)
+    used = _state_dir(root) / "bindings" / hashlib.sha256(grant.grant.signing_bytes()).hexdigest()
     used.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(used, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -463,23 +436,12 @@ def enroll(root: Path, offer: FollowOffer, team: Team, *, session_id: str) -> di
         _designated(root, grant.scope)
         pinned_key(root, grant.scope)
         for other in _scope_chains(root, grant.scope):
-            if other.denied == RETIRED:
-                continue  # A tombstone, not a followed baseline (REV MAJOR-B).
             if chain_id(other.scope, other.baseline.predecessor_id()) != cid:
                 # One HEAD/team on this home follows ONE baseline. A second
                 # would let any later proof poison both (review R2).
                 raise TeamFollowRefused("this team already follows another baseline here")
-        state = load_chain(root, cid)
-        if state is not None and state.denied is not None and state.denied != RETIRED:
-            raise TeamFollowRefused("team follow chain is denied")
         _spend_grant(root, offer.grant)
-        digest = _grant_digest(offer.grant)
-        if state is not None and state.denied == RETIRED:
-            # A fresh, designated, single-use grant for the same baseline starts
-            # a NEW incarnation from the baseline. The tombstone is archived,
-            # never revived: its accepted steps and receipts do not carry over.
-            _archive_retired(root, state)
-            state = None
+        state = load_chain(root, cid)
         if state is None:
             state = ChainState(
                 scope=grant.scope,
@@ -487,11 +449,10 @@ def enroll(root: Path, offer: FollowOffer, team: Team, *, session_id: str) -> di
                 seed_signature=offer.seed_signature,
                 accepted=[],
                 buffered=[],
-                enrolled=[digest],
             )
-        else:
-            state = state.model_copy(update={"enrolled": [*state.enrolled, digest]})
-        _save_chain(root, state)
+            _save_chain(root, state)
+        elif state.denied is not None:
+            raise TeamFollowRefused("team follow chain is denied")
     receipt = FollowReceipt(
         chain_id=cid,
         grant=offer.grant,
@@ -567,17 +528,9 @@ def observe(root: Path, raw: Any) -> FollowOutcome:
     if proof.after.digest() != publication.after_commitment:
         raise TeamFollowRefused("team follow proof image does not match its signature")
     with definition_lock(root):
-        everything = _matching_chains(root, publication.scope)
-        if not everything:
-            return "ignored"  # Not an interested home: nothing stored.
-        retired = [state for state in everything if state.denied == RETIRED]
-        if any(_on_lineage(state, publication) for state in retired):
-            # Addressed to a tombstone: refused, and nothing is written to it or
-            # to a live chain beside it (REV MAJOR-B).
-            return "denied"
-        chains = [state for state in everything if state.denied != RETIRED]
+        chains = _matching_chains(root, publication.scope)
         if not chains:
-            return "denied"
+            return "ignored"  # Not an interested home: nothing stored.
         if len(chains) != 1:
             # Two baselines for one HEAD/team scope cannot both be followed.
             for state in chains:
@@ -628,13 +581,6 @@ def observe(root: Path, raw: Any) -> FollowOutcome:
         return "accepted"
 
 
-def _on_lineage(state: ChainState, publication: Publication) -> bool:
-    """Whether a publication extends (or is) a step this chain already knows."""
-    known = {state.baseline.predecessor_id()}
-    known.update(r.publication.publication_id() for r in (*state.accepted, *state.buffered))
-    return publication.predecessor_id in known or publication.publication_id() in known
-
-
 def _is_team(image: Mapping[str, Any]) -> bool:
     from local_operator.teams import Team
 
@@ -666,17 +612,15 @@ def _step_refusal(step: SignedPublication, tip_id: str, tip_image: FollowImage) 
 def retire(root: Path, cid: str) -> None:
     """Tombstone a chain no binding on this home uses any more (a moved-out session).
 
-    A durable denial: ``interest()`` stops advertising it, proofs on its lineage
-    are refused, and its receipts never resolve again. A later FRESH grant may
-    enrol the team anew (``enroll`` archives the tombstone and starts a new
-    incarnation); the retired record itself is never revived.
+    A durable denial: ``interest()`` stops advertising it and ``enroll`` can never
+    reuse it; the record stays so a delayed proof cannot resurrect it.
     """
     from local_operator.definition_transaction import definition_lock
 
     with definition_lock(root):
         state = load_chain(root, cid)
         if state is not None:
-            _deny(root, state, RETIRED)
+            _deny(root, state, "retired")
 
 
 def interest(root: Path) -> dict[str, int]:
@@ -814,9 +758,6 @@ def accepted_image(root: Path, receipt: FollowReceipt) -> tuple[int, str, Follow
         raise TeamFollowRefused("team follow chain is unavailable")
     if state.denied is not None:
         raise TeamFollowRefused("team follow chain is denied")
-    if _grant_digest(receipt.grant) not in state.enrolled:
-        # A receipt from another (retired) incarnation of this chain.
-        raise TeamFollowRefused("team follow receipt is not enrolled on this chain")
     pinned_key(root, state.scope)
     _designated(root, state.scope)
     sequence, pid, image = _tip(state)
