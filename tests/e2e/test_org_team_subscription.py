@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import secrets
 import time
+import zipfile
 from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from local_operator.agents import AgentRegistry
-from local_operator.harness.types import ToolContext
+from local_operator.harness.types import TextContent, ToolContext
 from local_operator.hub_org import eligibility as el
 from local_operator.hub_org.settings import TeamSubscription
 from local_operator.server.app import app
@@ -27,6 +30,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 T1 = "org-one"
 TEAM_ONE = "11111111-1111-4111-8111-111111111111"
 TEAM_TWO = "22222222-2222-4222-8222-222222222222"
+ROLE_ONE = "33333333-3333-4333-8333-333333333333"
 LIST = f"tenants/{T1}/teams"
 
 
@@ -34,15 +38,24 @@ class TeamHub:
     def __init__(self) -> None:
         self.app = FastAPI()
         self.calls: list[str] = []
+        self.team_reads: list[tuple[str, str]] = []
+        self.agent_reads: list[str] = []
+        self.agent_archives: list[str] = []
+        self.agents: dict[str, dict[str, Any]] = {}
+        self.fail_membership_at: set[int] = set()
+        self.detail_pause: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.teams: dict[str, dict[str, Any]] = {}
         self.add(TEAM_ONE, "release-crew")
 
         @self.app.get("/v1/{path:path}")
         async def hub(path: str, request: Request):
-            if request.headers.get("authorization") not in {"Bearer member-a", "Bearer member-b"}:
+            bearer = request.headers.get("authorization")
+            if bearer is None or bearer not in {"Bearer member-a", "Bearer member-b"}:
                 return JSONResponse({"code": "unauthenticated"}, status_code=401)
             self.calls.append(path)
             if path == "me/memberships":
+                if self.calls.count(path) in self.fail_membership_at:
+                    return JSONResponse({"code": "temporarily_unavailable"}, status_code=503)
                 return {
                     "result": {
                         "memberships": [
@@ -61,8 +74,35 @@ class TeamHub:
                         ]
                     }
                 }
-            if path.startswith("teams/") and path.split("/", 1)[1] in self.teams:
-                return {"result": self.teams[path.split("/", 1)[1]]}
+            if path == f"tenants/{T1}/agents":
+                return {
+                    "result": {
+                        "records": [
+                            {k: doc[k] for k in ("id", "name", "revision")}
+                            for doc in self.agents.values()
+                        ],
+                        "total_pages": 1,
+                    }
+                }
+            if path.startswith("agents/") and path.endswith("/download"):
+                agent_id = path.split("/")[1]
+                if agent_id in self.agents:
+                    self.agent_archives.append(agent_id)
+                    blob = io.BytesIO()
+                    with zipfile.ZipFile(blob, "w") as archive:
+                        archive.writestr("agent.yml", json.dumps(self.agents[agent_id]))
+                        archive.writestr("system_prompt.md", "Coordinate the synthetic release.")
+                    return Response(blob.getvalue(), media_type="application/zip")
+            if path.startswith("agents/") and (agent_id := path.split("/", 1)[1]) in self.agents:
+                self.agent_reads.append(agent_id)
+                return {"result": self.agents[agent_id]}
+            if path.startswith("teams/") and (team_id := path.split("/", 1)[1]) in self.teams:
+                self.team_reads.append((team_id, bearer))
+                if team_id in self.detail_pause:
+                    entered, release = self.detail_pause[team_id]
+                    entered.set()
+                    await release.wait()
+                return {"result": self.teams[team_id]}
             return JSONResponse({"code": "not_found"}, status_code=404)
 
     @staticmethod
@@ -223,7 +263,9 @@ async def test_desktop_first_sync_and_cached_absent_lookup(headless_tui_env, mon
                 found = await execute_agent(
                     "discover", {**args, "query": query}, None, None, context
                 )
-                text = " ".join(block.text for block in found.content if hasattr(block, "text"))
+                text = " ".join(
+                    block.text for block in found.content if isinstance(block, TextContent)
+                )
                 assert "private-new [absent]" in text and "release-crew" not in text
             assert stub.calls[len(before) :] == [LIST]  # no linked checks, docs or installs
             assert teams.get_team_by_name("private-new") is None
@@ -272,9 +314,305 @@ async def test_desktop_first_sync_and_cached_absent_lookup(headless_tui_env, mon
             assert answer.status_code == 200
             assert answer.json()["result"]["data"] == {"enabled": True}
             found = await execute_agent("discover", args, None, None, context)
-            text = " ".join(block.text for block in found.content if hasattr(block, "text"))
+            text = " ".join(block.text for block in found.content if isinstance(block, TextContent))
             assert "Team member is required" in text and "private-new" not in text
             assert TeamSubscription(hub, "a", T1).enabled(root) is False
+
+
+async def test_first_sync_retries_one_membership_failure_on_its_own_cadence(
+    headless_tui_env, monkeypatch
+) -> None:
+    from local_operator.hub_org import enrol, team_catalogue
+
+    root = headless_tui_env
+    stub = TeamHub()
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    # Only the existing cadence is shortened. The actual daemon loop must do
+    # the retry without a second manual wake or a slow eligibility refresh.
+    monkeypatch.setattr(team_catalogue, "POLL_SECONDS", 0.15)
+    imported = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    sync = enrol.sync_new_teams
+
+    def observe(config_dir):
+        delay = sync(config_dir)
+        if TeamRegistry(config_dir).get_team_by_name("release-crew") is not None:
+            loop.call_soon_threadsafe(imported.set)
+        return delay
+
+    monkeypatch.setattr(enrol, "sync_new_teams", observe)
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        monkeypatch.setattr(desktop_radient, "base_url", lambda: hub)
+        el.update_record(
+            root, lambda row: row.update(base_url=hub, checked_at=time.time(), orgs=[])
+        )
+        async with (
+            serve(app) as desktop,
+            httpx.AsyncClient(
+                base_url=desktop, headers={"Authorization": "Bearer " + token}
+            ) as client,
+        ):
+            await client.get("/v1/auth/status")
+            _login(app.state.desktop_auth.store, "a")
+            before = stub.calls.count("me/memberships")
+            stub.fail_membership_at.add(before + 2)  # click succeeds, first sync GET hiccups
+            response = await client.post("/v1/desktop/radient", json=_set(True))
+            assert response.status_code == 200, response.text
+            await asyncio.wait_for(imported.wait(), 5)
+            assert stub.calls.count("me/memberships") == before + 3
+            assert stub.team_reads == [(TEAM_ONE, "Bearer member-a")]
+            assert not app.state.hub_sync._team_gate_refreshes
+
+
+@pytest.mark.parametrize("lane", ["fast", "bulk"])
+@pytest.mark.parametrize("move", ["account", "off"])
+async def test_authority_change_during_private_detail_cannot_import_or_spend_old_policy(
+    headless_tui_env, monkeypatch, lane, move
+) -> None:
+    from local_operator.harness.types import Message
+    from local_operator.hub_org import enrol
+    from local_operator.profile_scope import scope_agent_registry, scope_team_registry
+    from local_operator.providers.auth_store import AuthStore
+    from tests.unit.session.test_account_profile_consent import (
+        _context,
+        _session,
+        _start_run,
+    )
+
+    root = headless_tui_env
+    stub = TeamHub()
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        store = AuthStore(db_path=root / "auth.db", config_dir=root)
+        session_dir = root / "sessions" / "001122334455"
+        stores = {
+            "session_dir": session_dir,
+            "agents": scope_agent_registry(AgentRegistry(root), session_dir),
+            "teams": scope_team_registry(TeamRegistry(root), session_dir),
+        }
+        session = _session(stores)
+        ctx = _context(session, stores)
+        args = {"op": "org_pull", "org": T1, "kinds": "agent,team"}
+
+        async def run_bulk():
+            return await execute_agent("bulk", args, None, None, ctx)
+
+        try:
+            a, b = _login(store, "a"), _login(store, "b")
+            store.deprioritize_credential("radient", b.id)
+            assert len(await asyncio.to_thread(el.refresh, root, boundary="test", force=True)) == 1
+            pref_a = TeamSubscription(hub, "a", T1)
+            assert pref_a.set_enabled(root, True)
+            TeamSubscription(hub, "b", T1).set_enabled(root, False)
+            entered, release = stub.detail_pause[TEAM_ONE] = asyncio.Event(), asyncio.Event()
+            _start_run(session, Message.user("Review the team's new publications."))
+            worker = asyncio.ensure_future(
+                asyncio.to_thread(enrol.sync_new_teams, root) if lane == "fast" else run_bulk()
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if move == "account":
+                    store.disable_credential(a.id, "invalid_grant")
+                else:
+                    pref_a.set_enabled(root, False)
+                active = await asyncio.to_thread(el.person_client, root)
+                assert active is not None and active[1] == ("b" if move == "account" else "a")
+            finally:
+                release.set()
+                await asyncio.wait_for(worker, 5)
+            assert TeamRegistry(root).get_team_by_name("release-crew") is None
+            if move == "account":
+                before = list(stub.calls)
+                stale = await run_bulk()
+                text = " ".join(b.text for b in stale.content if isinstance(b, TextContent))
+                assert "membership changed" in text
+                assert stub.calls == before  # B did not make any catalogue or detail requests
+            else:
+                assert not pref_a.enabled(root)
+            assert stub.team_reads == [(TEAM_ONE, "Bearer member-a")]
+        finally:
+            await session.dispose()
+            store.close()
+
+
+@pytest.mark.parametrize("agent_variant", ["revisioned", "legacy"])
+async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_local_answer(
+    headless_tui_env, monkeypatch, agent_variant
+) -> None:
+    from argparse import Namespace
+
+    from local_operator.exec_startup import apply_startup, resolve_startup
+    from local_operator.harness.message_types import TEAM_BRIDGE_MESSAGE_TYPE
+    from local_operator.harness.types import CustomMessage, Message
+    from local_operator.hub_org import enrol
+    from local_operator.profile_scope import scope_agent_registry, scope_team_registry
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.tools.builtin import execute_ask_withdraw
+    from tests.unit.session.test_account_profile_consent import (
+        _context,
+        _session,
+        _start_run,
+    )
+
+    root = headless_tui_env
+    stub = TeamHub()
+    role = "private-manager"
+    stub.teams[TEAM_ONE]["manager"] = role
+    stub.agents[ROLE_ONE] = {
+        "id": ROLE_ONE,
+        "tenant_id": T1,
+        "visibility": "org",
+        "name": role,
+        "revision": '"agent-one"',
+        "kind": "role",
+        "created_date": "2026-12-10T00:00:00Z",
+        "version": "1.0.0",
+    }
+    if agent_variant == "revisioned":
+        stub.agents[ROLE_ONE]["instructions"] = "Coordinate the synthetic release."
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        store = AuthStore(db_path=root / "auth.db", config_dir=root)
+        session_dir = root / "sessions" / "112233445566"
+        team_registry = TeamRegistry(root)
+        stores = {
+            "session_dir": session_dir,
+            "agents": scope_agent_registry(AgentRegistry(root), session_dir),
+            "teams": scope_team_registry(team_registry, session_dir),
+        }
+        session = _session(stores)
+
+        async def queued_only(_questions) -> None:
+            raise AssertionError("private approval must take the queued door")
+
+        session._ask_user = queued_only
+        queue = session.ask_queue()
+        ctx = _context(session, stores)
+        ctx.withdraw_ask = session.withdraw_ask
+        args = {"op": "org_pull", "org": T1, "kinds": "team", "name": TEAM_ONE}
+
+        def start(message):
+            session._run_answered_ask_ids.clear()
+            _start_run(session, message)
+
+        async def pull(call: str):
+            return await execute_agent(call, args, None, None, ctx)
+
+        try:
+            _login(store, "a")
+            assert len(await asyncio.to_thread(el.refresh, root, boundary="test", force=True)) == 1
+            start(CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
+            refusal = await pull("peer")
+            assert refusal.is_error and not queue.open_records()
+            for answer in ("agent", "decline", "stale", "affirm"):
+                start(Message.user("Review the proposed release team import."))
+                issued = await pull(f"ask-{answer}")
+                assert issued.details is not None and issued.details["status"] == "ask_queued"
+                ask_id = issued.details["ask_id"]
+                row = queue.find(ask_id)
+                answers = {
+                    "hub_pull": [row["consent"]["decline" if answer == "decline" else "affirm"]]
+                }
+                if answer == "agent":
+                    result = await execute_ask_withdraw(
+                        "settle",
+                        {"ask_id": ask_id, "reason": "answered_in_chat", "answers": answers},
+                        None,
+                        None,
+                        ctx,
+                    )
+                    assert not result.is_error
+                    assert queue.find(ask_id)["answered_by"]["surface"] == "chat"
+                else:
+                    assert session.respond_ask(ask_id, answers, by="desktop")["ok"]
+                if answer == "stale":
+                    stub.teams[TEAM_ONE].update(revision='"newer"', instructions="A new revision.")
+                start(queue._response_message(queue.find(ask_id)))
+                spent = await pull(f"answer-{answer}")
+                assert bool(spent.is_error) == (answer != "affirm")
+                should_install = answer == "affirm" and agent_variant == "revisioned"
+                assert (
+                    team_registry.get_team_by_name("release-crew") is not None
+                ) == should_install
+                assert (AgentRegistry(root).get_agent_by_name(role) is not None) == should_install
+                assert queue.find(ask_id)["consent_used"] == (answer == "affirm")
+                assert not queue.open_records()
+            assert stub.agent_reads == [ROLE_ONE] and not stub.agent_archives
+            if agent_variant == "legacy":
+                text = " ".join(b.text for b in spent.content if isinstance(b, TextContent))
+                assert (
+                    "agent has no revisioned instructions" in text
+                    and "missing agent dependency" in text
+                )
+            pref = TeamSubscription(hub, "a", T1)
+            assert not pref.enabled(root)  # one exact answer is not standing consent
+
+            fast_done = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            sync = enrol.sync_new_teams
+
+            def observe_fast(config_dir):
+                try:
+                    return sync(config_dir)
+                finally:
+                    loop.call_soon_threadsafe(fast_done.set)
+
+            monkeypatch.setattr(enrol, "sync_new_teams", observe_fast)
+            subscribe_args = {"op": "org_subscribe", "org": T1}
+            for pick in ("decline", "affirm"):
+                start(Message.user("Review whether to enable prompt team imports."))
+                issued = await execute_agent("subscribe-ask", subscribe_args, None, None, ctx)
+                assert issued.details is not None and issued.details["status"] == "ask_queued"
+                ask_id = issued.details["ask_id"]
+                label = queue.find(ask_id)["consent"][pick]
+                assert session.respond_ask(ask_id, {"org_subscribe": [label]}, by="desktop")["ok"]
+                start(queue._response_message(queue.find(ask_id)))
+                receipt = await execute_agent("subscribe-answer", subscribe_args, None, None, ctx)
+                assert not receipt.is_error
+                assert pref.enabled(root) == (pick == "affirm")
+                if pick == "decline":
+                    assert receipt.details is not None and receipt.details["status"] == "declined"
+            await asyncio.wait_for(fast_done.wait(), 5)
+            assert stub.agent_reads == [ROLE_ONE]
+            assert stub.agent_archives == ([ROLE_ONE] if agent_variant == "legacy" else [])
+            launch = Namespace(team="release-crew")
+
+            def assert_launch(target):
+                apply_startup(target, launch, resolve_startup(launch))
+                assert target.active_team_name == "release-crew" and target.active_agent == role
+                assert "Coordinate the synthetic release." in target._goal_state.team_brief
+
+            if agent_variant == "revisioned":
+                assert_launch(session)  # the explicit pull updates its own registries
+            else:
+                # Fast import uses independent registries, as it does across
+                # daemon/session processes. A new launch sees the durable rows.
+                worker_dir = root / "sessions" / "112233445577"
+                worker = _session(
+                    {
+                        "session_dir": worker_dir,
+                        "agents": scope_agent_registry(AgentRegistry(root), worker_dir),
+                        "teams": scope_team_registry(TeamRegistry(root), worker_dir),
+                    }
+                )
+                try:
+                    assert_launch(worker)
+                finally:
+                    await worker.dispose()
+        finally:
+            await session.dispose()
+            store.close()
 
 
 async def test_desktop_subscription_refuses_stale_displayed_account(

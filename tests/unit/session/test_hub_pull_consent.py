@@ -43,7 +43,7 @@ TENANT = "tenant-minerva"
 PLAN = {
     "tenant": TENANT,
     "org_name": "Minerva",
-    "kinds": ["agent", "skill", "team"],
+    "kinds": ["agent", "skill"],  # legacy lane: no private team work
     "new": [{"kind": "skill", "name": "acme-style", "hub_id": "h-acme", "local_edits": False}],
     "updates": [
         {
@@ -103,15 +103,25 @@ def _new_run(session, *inputs: Any) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["desktop", "remote"])
-async def test_new_team_subscription_needs_one_local_bound_affirmative_answer(stores, surface):
+@pytest.mark.parametrize(
+    ("surface", "answer"),
+    [
+        (s, "affirm")
+        for s in ("desktop", "terminal", "tui", "remote", "unverified", "mirror", "chat")
+    ]
+    + [("desktop", "decline"), ("remote", "decline")],
+)
+async def test_new_team_subscription_needs_one_local_bound_affirmative_answer(
+    stores, surface, answer
+):
     session = _session(stores, gate=None)
     queue = _with_queue(session)
     plan = {"tenant": TENANT, "org_name": "Minerva", "binding": "account-A-key"}
     intent = _intent(plan, operation="org_subscribe")
+    context = _Ctx(session)
     try:
         _new_run(session, CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
-        assert await session._authorize_account_profile_write(intent) is None
+        assert await durable_write_decision(context, intent) == (None, "unavailable")
         assert not queue.open_records()
         _new_run(session, Message.user("Please subscribe to Minerva's new teams."))
         issued = await session._authorize_account_profile_write(intent)
@@ -120,46 +130,106 @@ async def test_new_team_subscription_needs_one_local_bound_affirmative_answer(st
         assert again.ask_id == issued.ask_id and again.reused
         row = queue.find(issued.ask_id)
         assert "Minerva: auto-add new teams?" in row["questions"][0]["question"]
-        pick = row["consent"]["affirm"]
-        assert queue.respond(issued.ask_id, {"org_subscribe": [pick]}, by=surface)["ok"]
+        pick = row["consent"][answer]
+        answers = {"org_subscribe": [pick]}
+        if surface == "terminal":
+            from local_operator.tui.app import OperatorApp
+
+            async def session_factory():
+                return session
+
+            app = OperatorApp(session_factory, warm_session_imports=False)
+            assert app._deliver_owner_answer(session, None, issued.ask_id, answers)["ok"]
+        else:
+            assert session.respond_ask(issued.ask_id, answers, by=surface)["ok"]
         record = queue.find(issued.ask_id)
-        answer = CustomMessage(
-            custom_type=ASK_RESPONSE_MESSAGE_TYPE,
-            attribution="user",
-            details={
-                "ask_id": issued.ask_id,
-                "status": "answered",
-                "answered_by": record["answered_by"],
-            },
-        )
-        _new_run(session, answer)
+        assert record["answered_by"]["surface"] == surface
+        _new_run(session, queue._response_message(record))
         other = _intent({**plan, "binding": "account-B-key"}, operation="org_subscribe")
-        assert await session._authorize_account_profile_write(other) is None
-        grant = await session._authorize_account_profile_write(intent)
-        assert grant == (f"ask:{issued.ask_id}" if surface == "desktop" else None)
-        assert await session._authorize_account_profile_write(intent) is None
+        assert await durable_write_decision(context, other) == (None, "unavailable")
+        grant = await durable_write_decision(context, intent)
+        if surface not in ("desktop", "terminal", "tui"):
+            assert grant == (None, "unavailable")
+        elif answer == "decline":
+            assert grant == (None, "declined")
+        else:
+            assert grant == (f"ask:{issued.ask_id}", "granted")
+            assert await durable_write_decision(context, intent) == (None, "unavailable")
     finally:
         await session.dispose()
 
 
 def test_team_pull_standing_policy_uses_the_selected_tenant_override(tmp_path) -> None:
-    from local_operator.hub_org import eligibility
-    from local_operator.hub_org.settings import TeamSubscription
-    from local_operator.session.session import Session
+    from local_operator.hub_org.consent import standing_policy_covers
 
     root = tmp_path / "config"
-    base = "https://example.test/v1"
-    eligibility.update_record(root, lambda r: r.update(base_url=base, account_id="acct"))
-    p = {"tenant": TENANT, "exact_team": True, "new": [{"kind": "team"}, {"kind": "agent"}]}
-    pref = TeamSubscription(base, "acct", TENANT)
-    ConfigManager(root).set_config_value("hub", {"org": {"auto_enrol": True}})
-    assert Session._hub_pull_auto_policy_covers(p)
-    pref.set_enabled(root, False)
-    assert not Session._hub_pull_auto_policy_covers(p)
-    ConfigManager(root).set_config_value("hub", {"org": {"auto_enrol": False}})
-    pref.set_enabled(root, True)
-    assert Session._hub_pull_auto_policy_covers(p)
-    assert not Session._hub_pull_auto_policy_covers({**p, "tenant": "other"})
+    plan = {"tenant": TENANT, "exact_team": True, "new": [{"kind": "team"}, {"kind": "agent"}]}
+    assert not standing_policy_covers(root, {**plan, "team_opt_in": True})  # no live binding
+    plan["binding"] = "live-account-bound"
+    assert not standing_policy_covers(root, {**plan, "team_opt_in": False})
+    assert standing_policy_covers(root, {**plan, "team_opt_in": True})
+    # An unrelated agent in a mixed/bulk plan additionally needs its own policy.
+    assert not standing_policy_covers(root, {**plan, "team_opt_in": True, "exact_team": False})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["forged", "decline", "affirm"])
+async def test_exact_private_pull_spends_only_current_proven_answer(stores, outcome):
+    from local_operator.asks import store
+
+    session = _session(stores, gate=None)
+    queue = _with_queue(session)
+    plan = {
+        "tenant": TENANT,
+        "org_name": "Radient",
+        "binding": "A:False",
+        "team_opt_in": False,
+        "kinds": ["team"],
+        "new": [{"kind": "team", "name": "review", "hub_id": "t1", "rev": "r1"}],
+    }
+    intent = _intent(plan)
+    try:
+        _new_run(session, CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
+        assert await session._authorize_account_profile_write(intent) is None
+        assert not queue.open_records()
+        _new_run(session, Message.user("Show the proposed private Team import."))
+        issued = await session._authorize_account_profile_write(intent)
+        assert isinstance(issued, QueuedHubPull)
+        ask_id = issued.ask_id
+        row = queue.find(ask_id)
+        pick = row["consent"]["decline" if outcome == "decline" else "affirm"]
+        answers = {"hub_pull": [pick]}
+        if outcome == "forged":
+            # A matching question and plausible label in the log can't replace
+            # the session's actual local callback.
+            assert store.append_event(
+                queue.session_dir,
+                {
+                    "v": store.EVENT_SCHEMA,
+                    "kind": store.EVENT_ANSWERED,
+                    "ask_id": ask_id,
+                    "at": row["created_at"] + 1,
+                    "answers": answers,
+                    "by": {"surface": "desktop"},
+                },
+            )
+        else:
+            assert session.respond_ask(ask_id, answers, by="desktop")["ok"]
+        _new_run(session)
+        assert not await session._authorize_account_profile_write(intent)
+        _new_run(session, queue._response_message(queue.find(ask_id)))
+        for changed in (
+            {**plan, "binding": "B:False"},
+            {**plan, "new": [{**plan["new"][0], "rev": "r2"}]},
+            {**plan, "tenant": "other"},
+        ):
+            assert await session._authorize_account_profile_write(_intent(changed)) is None
+        grant = await session._authorize_account_profile_write(intent)
+        assert grant == (f"ask:{ask_id}" if outcome == "affirm" else None)
+        assert not await session._authorize_account_profile_write(intent)
+        assert queue.find(ask_id)["consent_used"] == (outcome == "affirm")
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio

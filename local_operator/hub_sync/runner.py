@@ -139,7 +139,7 @@ class HubSyncRunner:
         # a wake that lands mid-tick still shortens the sleep that follows.
         self._wake = asyncio.Event()
         self._team_wake = asyncio.Event()
-        self._team_gate_refreshes: set[TeamSubscription] = set()
+        self._team_gate_refreshes: dict[TeamSubscription, float] = {}
         # The loop ``run_forever`` runs on, recorded so ``wake()`` can hand the
         # event set to it from a thread (asyncio.Event is not thread-safe).
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -210,7 +210,7 @@ class HubSyncRunner:
 
     def wake_org_teams(self, refresh: TeamSubscription) -> None:
         """Wake only the team summaries pass, not a full Hub update check."""
-        self._team_gate_refreshes.add(refresh)
+        self._team_gate_refreshes[refresh] = time.monotonic()
         self._team_wake.set()
 
     async def run_org_team_checks(self) -> None:
@@ -227,23 +227,30 @@ class HubSyncRunner:
             await self._reload_admission.wait()
             if self._stop.is_set():
                 return
+            now = time.monotonic()
+            pending = {ref for ref, due in self._team_gate_refreshes.items() if due <= now}
+            for ref in pending:
+                del self._team_gate_refreshes[ref]
             try:
                 # Tracked by _offload so idle reload sees actual worker work,
                 # even if an async waiter was cancelled. The eligibility lock
                 # joins the other processes (sign-in, discovery, slow tick).
-                pending = self._team_gate_refreshes
-                self._team_gate_refreshes = set()
-
                 def check() -> tuple[float, set[TeamSubscription]]:
                     root = self._cm.config_dir
                     retry = {ref for ref in pending if not enrol.refresh_team_gate(root, ref)}
                     return enrol.sync_new_teams(root), retry
 
                 delay, retry = await self._offload(check)
-                self._team_gate_refreshes.update(retry)
             except Exception:  # noqa: BLE001 - the loop must survive a bad local read
                 logger.debug("org team catalogue check failed", exc_info=True)
-                delay = team_catalogue.POLL_SECONDS
+                delay, retry = team_catalogue.POLL_SECONDS, pending
+            # Reuse the existing poll floor for membership retries. A team list
+            # due sooner (or a new tenant's enable) must not spin a failing GET.
+            now = time.monotonic()
+            for ref in retry:
+                self._team_gate_refreshes.setdefault(ref, now + team_catalogue.POLL_SECONDS)
+            if self._team_gate_refreshes:
+                delay = min(delay, max(0.0, min(self._team_gate_refreshes.values()) - now))
 
     def begin_reload(self) -> None:
         """Park future timer/manual dispatch; preserve the same runner/due state."""

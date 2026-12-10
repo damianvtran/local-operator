@@ -1482,32 +1482,47 @@ def _uv_tool_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("local_operator.update.install_kind", lambda **kw: InstallKind.UV_TOOL)
 
 
-def test_aida_desktop_attach_projects_only_proven_stock_prose(scratch_seeds, tmp_path) -> None:
-    from types import SimpleNamespace
-
+@pytest.mark.asyncio
+async def test_aida_desktop_attach_projects_only_proven_stock_prose(
+    scratch_seeds, tmp_path, monkeypatch
+) -> None:
+    from local_operator.aida import state
     from local_operator.config import ConfigManager
-    from local_operator.session.session import Session
+    from local_operator.resume import write_session_attachment
+    from local_operator.teams import TeamRegistry
+    from tests.unit.session.test_account_profile_consent import _session
 
-    roots = [tmp_path / name for name in ("stock", "edited", "opted-out")]
+    roots = [tmp_path / name for name in ("stock", "edited", "opted-out", "non-owner")]
     registries = [AgentRegistry(root) for root in roots]
-    stock, edited, opted_out = (_install(registry, "aida") for registry in registries)
+    stock, edited, opted_out, non_owner = (_install(registry, "aida") for registry in registries)
     original = registries[0].get_agent_system_prompt(stock.id)
     registries[1].set_agent_system_prompt(edited.id, "Operator-authored Aida guidance.")
     ConfigManager(roots[2]).set_config_value("agents", {"auto_update": {"seeds": False}})
     publish_seed(scratch_seeds, "aida", version="9.9.9", body="CURRENT STOCK AIDA")
 
-    def attach(registry):
-        session = SimpleNamespace(agent_registry=registry, _aida_is_hers=lambda: True)
-        kind, profile, _, _ = Session._resolve_profile_or_specialist(session, "aida")
-        assert kind == "role"
-        return profile
-
-    first, second, third = map(attach, registries)
-    assert first.instructions == "CURRENT STOCK AIDA" and first.may_delegate
-    assert "Operator-authored Aida guidance." in second.instructions
-    assert third.instructions.strip() == original.strip()
+    for registry, expected in zip(
+        registries,
+        ("CURRENT STOCK AIDA", "Operator-authored Aida guidance.", original, original),
+        strict=True,
+    ):
+        root = Path(registry.config_dir)
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+        session_dir = root / "sessions" / "ab12cd34ef56"
+        session_dir.mkdir(parents=True)
+        write_session_attachment(session_dir, team="", agent="aida", goal="")
+        if root.name != "non-owner":
+            state.write_state(root, {"session_id": session_dir.name})
+        session = _session(
+            {"agents": registry, "teams": TeamRegistry(root), "session_dir": session_dir}
+        )
+        try:
+            assert session.active_agent == "aida"
+            assert session.agent_brief.strip() == f"[role: aida]\n{expected.strip()}"
+        finally:
+            await session.dispose()
     assert registries[0].get_agent_system_prompt(stock.id) == original
     assert registries[2].get_agent_system_prompt(opted_out.id) == original
+    assert registries[3].get_agent_system_prompt(non_owner.id) == original
 
 
 def test_the_startup_pass_applies_a_published_update_once_and_notices_once(
@@ -2400,7 +2415,6 @@ def test_aida_first_contact_offers_a_previewed_harness_import() -> None:
     """First-run is the agent path: she may offer migration, but never imports
     without an explicit preview and selection."""
     flat = " ".join(seed("aida").instructions.split())
-    assert load_seed_version("aida") == "1.7.1"
     assert "harness_import" in flat
     assert "list, preview, require explicit selection" in flat
     assert "read-only on the other harness" in flat

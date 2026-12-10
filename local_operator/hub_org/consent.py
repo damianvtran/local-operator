@@ -26,7 +26,8 @@ clients the callers already built.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
 from local_operator.hub_org.catalogue import CatalogueItem
 
@@ -69,10 +70,12 @@ class PullPlan:
     #: rows the re-subscribe arm writes. Never serialized onto the intent.
     checks: list[Any] = field(default_factory=list, repr=False)
     linked_items: dict[tuple[str, str], CatalogueItem] = field(default_factory=dict, repr=False)
+    new_items: list[CatalogueItem] = field(default_factory=list, repr=False)
     #: This plan contains only one chosen team and the missing dependencies
     #: its roster names, all covered by that tenant's team auto-import policy.
     exact_team: bool = False
     binding: str = ""
+    team_opt_in: bool | None = None
 
     def is_empty(self) -> bool:
         return not (self.new or self.updates or self.resubscribe)
@@ -87,6 +90,7 @@ class PullPlan:
             "resubscribe": [dict(i) for i in self.resubscribe],
             "exact_team": self.exact_team,
             "binding": self.binding,
+            "team_opt_in": self.team_opt_in,
         }
 
 
@@ -102,6 +106,7 @@ def build_plan(
     org_name: str = "",
     catalogue: Sequence[CatalogueItem] | None = None,
     exact_team: bool = False,
+    bound_team_plan: bool = False,
 ) -> PullPlan:
     """Compute the plan from the catalogue (one list per kind) and a sync check.
 
@@ -109,8 +114,6 @@ def build_plan(
     sync`` and the runner do) with ``record=False``: planning before consent
     writes nothing, not even the status store.
     """
-
-    from pathlib import Path
 
     from local_operator.hub_org import catalogue as cat
     from local_operator.hub_sync import service as svc
@@ -136,6 +139,7 @@ def build_plan(
         if wanted is not None and item.hub_id not in wanted:
             continue
         if item.local == "absent" or (item.local == "conflict" and on_conflict == "adopt-link"):
+            plan.new_items.append(item)
             plan.new.append(
                 {
                     "kind": item.kind,
@@ -144,6 +148,9 @@ def build_plan(
                     # (:func:`consent_items`): a name can be re-used by another item.
                     "hub_id": item.hub_id,
                     "local_edits": item.local == "conflict",
+                    **(
+                        {"rev": item.revision, "local_id": item.local_id} if bound_team_plan else {}
+                    ),
                 }
             )
         elif item.local == "linked":
@@ -152,7 +159,13 @@ def build_plan(
         return plan
     plan.linked_items = {(i.kind, i.hub_id): i for i in linked}
     try:
-        ctx = svc.sync_context(config_manager)
+        ctx = (
+            svc.HubSyncContext(
+                config_dir, config_manager, lambda scope: client if scope == tenant else None
+            )
+            if bound_team_plan
+            else svc.sync_context(config_manager)
+        )
         if agent_registry is not None:
             ctx.agent_registry = agent_registry
         checks = svc.check_items(
@@ -172,6 +185,13 @@ def build_plan(
             continue  # another org's link that shares a local id: never touched
         row = {"kind": c.kind, "name": item.local_name or c.name or item.name}
         if c.verdict == "available" and not (c.kind == "skill" and c.content_state == "absent"):
+            if bound_team_plan and not c.remote_revision:
+                # An archive fallback cannot vouch for a revision even if the
+                # summary has one; never glue a revision to different bytes.
+                plan.errors[f"{c.kind} {row['name']}"] = (
+                    "no revisioned update available to this account"
+                )
+                continue
             state = getattr(c.classification, "state", "") or ""
             plan.checks.append(c)
             plan.updates.append(
@@ -184,6 +204,7 @@ def build_plan(
                     # to this content" must not carry a later, unseen revision.
                     "rev": str(c.remote_revision or item.revision or ""),
                     "local_edits": state in _LOCAL_EDIT_STATES,
+                    **({"local_id": item.local_id} if bound_team_plan else {}),
                 }
             )
         elif c.verdict == "up-to-date":
@@ -196,9 +217,56 @@ def build_plan(
         if key in plan.linked_items and policy.get("subscribe") is False:
             item = plan.linked_items[key]
             plan.resubscribe.append(
-                {"kind": key[0], "name": item.local_name or item.name, "hub_id": key[1]}
+                {
+                    "kind": key[0],
+                    "name": item.local_name or item.name,
+                    "hub_id": key[1],
+                    **(
+                        {"rev": item.revision, "local_id": item.local_id} if bound_team_plan else {}
+                    ),
+                }
             )
     return plan
+
+
+def standing_policy_covers(root: Path, plan: Mapping[str, Any]) -> bool:
+    """Mirror the unattended writers, using the host-resolved Team policy only."""
+    if plan.get("resubscribe"):
+        return False
+    try:
+        from local_operator.config import read_config_values
+        from local_operator.hub_org.settings import auto_enrol_enabled
+        from local_operator.hub_sync.settings import HubSyncSettings
+
+        new_kinds = {str(row.get("kind")) for row in plan.get("new") or ()}
+        if "team" in new_kinds:
+            if not (plan.get("binding") and plan.get("team_opt_in") is True):
+                return False
+            if plan.get("exact_team"):
+                new_kinds = {"team"}  # only the roster closure, not unrelated roles
+        if new_kinds - {"team"} and not auto_enrol_enabled(root):
+            return False
+        updates = plan.get("updates") or ()
+        if updates:
+            values = read_config_values(root) or {}
+            settings = HubSyncSettings.from_values(values)
+            for row in updates:
+                if not settings.auto_for(str(row.get("kind"))):
+                    return False
+                if "local_id" in row:
+                    from local_operator.hub_sync import policies, provenance
+
+                    baseline = provenance.read_baseline(root, row["kind"], row["local_id"])
+                    if (
+                        baseline is None
+                        or baseline.identity is None
+                        or baseline.hub_id != row.get("hub_id")
+                        or not policies.read_policy(values, baseline.identity).policy.subscribe
+                    ):
+                        return False
+    except Exception:  # noqa: BLE001 - an unreadable policy is not consent
+        return False
+    return bool(plan.get("new") or plan.get("updates"))
 
 
 def update_states(plan: PullPlan) -> dict[tuple[str, str], str]:
@@ -216,6 +284,7 @@ def apply_linked(
     client: Any,
     agent_registry: Any = None,
     role: str = "member",
+    admit: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Apply the plan's linked updates and re-subscriptions; one report line each.
 
@@ -228,7 +297,16 @@ def apply_linked(
 
     lines: list[str] = []
     if plan.checks:
-        ctx = svc.sync_context(config_manager)
+        ctx = (
+            svc.HubSyncContext(
+                config_manager.config_dir,
+                config_manager,
+                lambda scope: client if scope == plan.tenant else None,
+                admit=admit,
+            )
+            if admit is not None
+            else svc.sync_context(config_manager)
+        )
         if agent_registry is not None:
             ctx.agent_registry = agent_registry
         report = svc.apply_items(ctx, all_available=True, allow_llm=False, checks=plan.checks)
@@ -255,6 +333,7 @@ def apply_linked(
             agent_registry=agent_registry,
             team_registry=None,
             allow_llm=False,
+            admit=admit,
         )
         for row in plan.resubscribe:
             item = plan.linked_items.get((row["kind"], row.get("hub_id", "")))
@@ -280,21 +359,22 @@ def consent_items(plan: dict[str, Any]) -> list[str]:
     published in between. A grant now covers a plan only when every key of the
     new plan was in the plan the person saw; anything else is re-asked.
 
-    New items bind by hub id (the preview names the item, not a revision, and a
-    first install has nothing local to protect); updates bind by hub id AND the
-    full target revision, because the person agreed to a specific update;
-    re-subscriptions bind by hub id. A fewer-items plan is covered (an item
-    pulled meanwhile simply drops out), never a different or larger one.
+    Private team plans also bind first installs/adoptions and re-subscriptions
+    to their revision and local target, and require exact equality. Legacy
+    pulls retain the subset rule and their existing first-install identity.
     """
 
     keys: set[str] = set()
     for row in plan.get("new") or ():
-        keys.add(f"new:{row.get('kind')}:{row.get('hub_id') or row.get('name')}")
+        key = f"new:{row.get('kind')}:{row.get('hub_id') or row.get('name')}"
+        keys.add(f"{key}@{row.get('rev')}:{row.get('local_id')}" if "rev" in row else key)
     for row in plan.get("updates") or ():
         ident = row.get("hub_id") or row.get("name")
-        keys.add(f"update:{row.get('kind')}:{ident}@{row.get('rev') or row.get('to')}")
+        key = f"update:{row.get('kind')}:{ident}@{row.get('rev') or row.get('to')}"
+        keys.add(f"{key}:{row.get('local_id')}" if "local_id" in row else key)
     for row in plan.get("resubscribe") or ():
-        keys.add(f"resubscribe:{row.get('kind')}:{row.get('hub_id') or row.get('name')}")
+        key = f"resubscribe:{row.get('kind')}:{row.get('hub_id') or row.get('name')}"
+        keys.add(f"{key}@{row.get('rev')}:{row.get('local_id')}" if "rev" in row else key)
     return sorted(keys)
 
 

@@ -60,7 +60,7 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence, cast
 
 from pydantic import (
     BaseModel,
@@ -2827,16 +2827,13 @@ async def _op_org_subscription(
 ) -> ToolResult:
     from local_operator.hub_org import eligibility as el
     from local_operator.hub_org.enrol import prompt_team_sync
-    from local_operator.hub_org.team_catalogue import current_subscription
+    from local_operator.hub_org.team_catalogue import (
+        resolve_subscription,
+        subscription_is_current,
+    )
     from local_operator.profile_scope import durable_write_decision
 
-    def resolve() -> Any:
-        resolved = el.person_client(root)
-        if resolved is not None and (pref := current_subscription(root, tenant, resolved[1])):
-            return pref, resolved[0]
-        return None
-
-    selected = await asyncio.to_thread(resolve)
+    selected = await asyncio.to_thread(resolve_subscription, root, tenant)
     if selected is None:
         return _error(
             tool_call_id,
@@ -2866,6 +2863,13 @@ async def _op_org_subscription(
             "retry this exact call on the answer.",
             details={"status": "ask_queued", "ask_id": ask_id, "tenant": tenant},
         )
+    if reason == "declined":
+        return _text(
+            tool_call_id,
+            "agent",
+            "The local user declined team auto-import. No subscription changed.",
+            details={"status": "declined", "tenant": tenant},
+        )
     if reason != "granted" or not str(receipt).startswith("ask:"):
         return _error(
             tool_call_id,
@@ -2881,10 +2885,13 @@ async def _op_org_subscription(
             for m in client.list_memberships()
         ):
             return False
-        fresh = resolve()
-        if fresh is None or fresh[0] != pref:
+        try:
+            turned_on = pref.set_enabled(
+                root, True, admit=lambda: subscription_is_current(root, pref)
+            )
+        except PermissionError:
             return False
-        if pref.set_enabled(root, True):
+        if turned_on:
             prompt_team_sync(root)
         return True
 
@@ -3005,6 +3012,13 @@ async def _op_org(
     # hub_pull grant (auto policy, the owner's words, an answered host ask) can
     # never authorise them.
     safe_pull = params.op == "org_pull" and conflict in ("adopt-link", "skip")
+    team_pull = params.op == "org_pull" and "team" in kinds
+    if team_pull and not safe_pull:
+        return _error(
+            tool_call_id,
+            "agent",
+            "Private team pulls here can keep or skip local copies, not replace them.",
+        )
     scoped_host = getattr(registry, "session_registry", None) is not None
     if params.op == "org_pull" and not safe_pull and scoped_host:
         from local_operator.profile_scope import (
@@ -3015,16 +3029,18 @@ async def _op_org(
         # ``sync``: the closed intent vocabulary's account-update class, which
         # an org pull is (it writes account rows the runner keeps current).
         intent = DurableWriteIntent(kind="agent", operation="sync", name=f"org {tenant}")
-        authorized_by, reason = await durable_write_decision(
-            context, intent  # type: ignore[arg-type]
-        )
+        authorized_by, reason = await durable_write_decision(context, intent)
         if authorized_by is None:
             return _error(tool_call_id, "agent", durable_write_refusal(intent, reason))
     ref = (params.name or "").strip()
     query = (params.query or "").strip().casefold()
     exact_team = safe_pull and kinds == ("team",) and bool(ref)
-    team_registry = getattr(context, "team_registry", None) if exact_team else None
+    team_registry = getattr(context, "team_registry", None) if team_pull else None
     team_account = getattr(team_registry, "global_registry", None) or team_registry
+    from local_operator.hub_org.team_catalogue import (
+        resolve_subscription,
+        subscription_is_current,
+    )
 
     def prepare() -> tuple[Any, str]:
         """``(state, error)``: clients, the resolved reference and (org_pull) the plan."""
@@ -3045,6 +3061,13 @@ async def _op_org(
                 subscription, client, candidates = list_teams(config_dir, tenant)
             except (CatalogueUnavailable, OSError) as error:
                 return None, str(error)
+        elif team_pull:
+            # Mixed/bulk plans are just as private as the exact-team path.
+            # Resolve one real login; an old eligible account cannot lend its On.
+            selected = resolve_subscription(config_dir, tenant)
+            if selected is None:
+                return None, "The signed-in Team membership changed; no changes made."
+            subscription, client = selected
         else:
             client = build_org_client(manager).client
         if client is None:
@@ -3052,6 +3075,7 @@ async def _op_org(
         # Org items are ACCOUNT rows (the runner keeps them current for every
         # conversation), so a conversation-scoped host writes its global arm.
         account = getattr(registry, "global_registry", None) or registry
+        team_opt_in = subscription.enabled(config_dir) if subscription is not None else None
         state: dict[str, Any] = {
             "manager": manager,
             "client": client,
@@ -3061,10 +3085,12 @@ async def _op_org(
             "plan": None,
             "team_batch": None,
             "subscription": subscription,
+            "team_opt_in": team_opt_in,
         }
         if params.op == "org_list":
             return state, ""
         item = None
+        items: Sequence[cat.CatalogueItem] = ()
         if ref:
             # The CLI's rule, not a second one (UX review U2, QA Q1): exact id,
             # exact name, then a unique prefix; an ambiguous prefix REFUSES
@@ -3097,9 +3123,13 @@ async def _op_org(
         if safe_pull:
             from local_operator.hub_org.consent import build_plan
 
-            plan_kinds = kinds
-            plan_catalogue = None
-            plan_ids = state["names"]
+            # A broad reference lookup that resolved a skill/role does not
+            # authorize or write a team; keep that operation's legacy ladder.
+            bound_plan = team_pull and (item is None or item.kind == "team")
+            if not bound_plan:
+                state["subscription"] = None
+            plan_kinds = (item.kind,) if item is not None else kinds
+            plan_catalogue = [item] if item is not None else None
             if exact_team and item is not None:
                 from local_operator.hub_org.team_dependencies import prepare_teams
 
@@ -3114,33 +3144,47 @@ async def _op_org(
                         [item],
                         items,
                         agent_registry=account,
+                        admit=(
+                            (lambda: subscription_is_current(config_dir, subscription))
+                            if subscription is not None
+                            else None
+                        ),
                     )
                     if batch.errors:
                         return None, f"Cannot prepare {item.name!r}: {batch.errors[item.hub_id]}"
                     state["team_batch"] = batch
                     plan_catalogue = batch.items
                     plan_kinds = tuple(dict.fromkeys(row.kind for row in batch.items))
-                    plan_ids = None
             state["plan"] = build_plan(
                 manager,
                 tenant,
                 plan_kinds,
                 client=client,
                 agent_registry=account,
-                hub_ids=plan_ids,
                 on_conflict=conflict,
                 org_name=org_name,
                 catalogue=plan_catalogue,
                 exact_team=exact_team,
+                bound_team_plan=bound_plan,
             )
-            if subscription is not None:
-                state["plan"].binding = subscription.binding_key()
+            if bound_plan and subscription is not None:
+                if (
+                    not subscription_is_current(config_dir, subscription)
+                    or subscription.enabled(config_dir) != team_opt_in
+                ):
+                    return (
+                        None,
+                        "The signed-in Team account or subscription changed; no changes made.",
+                    )
+                state["plan"].binding = f"{subscription.binding_key()}:{team_opt_in}"
+                state["plan"].team_opt_in = team_opt_in
         return state, ""
 
     state, failure = await asyncio.to_thread(prepare)
     if state is None:
         return _text(tool_call_id, "agent", failure)
     plan = state["plan"]
+    bound_plan = state["subscription"] is not None
     # PINNED EXECUTION (PR #3693 review R2). On a scoped host the plan built
     # above is the ONLY thing the grant covers, so the run below writes exactly
     # it: new items by the hub ids the plan named (never a fresh all-catalogue
@@ -3151,7 +3195,7 @@ async def _op_org(
     # A plan-typed name bound only on the pinned path: a bare ``pinned`` bool does
     # not narrow ``plan`` for the checker, and this keeps every pinned read on a plan
     # proven non-None rather than relying on the flag and the plan staying in step.
-    pinned_plan = plan if safe_pull and (scoped_host or exact_team) and plan is not None else None
+    pinned_plan = plan if safe_pull and (scoped_host or bound_plan) and plan is not None else None
     pinned = pinned_plan is not None
     if pinned_plan is not None and pinned_plan.is_empty():
         lines = state["header"] + [
@@ -3167,6 +3211,7 @@ async def _op_org(
             "agent",
             "\n".join(lines) or "nothing to pull: no new items and no updates",
         )
+    authorized_by = None
     if pinned_plan is not None:
         from local_operator.profile_scope import (
             durable_write_decision,
@@ -3180,9 +3225,7 @@ async def _op_org(
             plan=pinned_plan.to_dict(),
             tool_call_id=tool_call_id,
         )
-        authorized_by, reason = await durable_write_decision(
-            context, intent  # type: ignore[arg-type]
-        )
+        authorized_by, reason = await durable_write_decision(context, intent)
         if reason == "ask_queued":
             # Not an error: the host asked the user. A plain result (with the ask
             # id in details) so the model ends its turn instead of "recovering".
@@ -3193,11 +3236,13 @@ async def _op_org(
                 hub_pull_refusal("ask_queued", ask_id),
                 details={"status": "ask_queued", "ask_id": ask_id, "tenant": tenant},
             )
-        if authorized_by is None:
+        if reason != "granted" or (
+            bound_plan and not str(authorized_by).startswith(("ask:", "auto-policy:hub_pull:"))
+        ):
             return _error(tool_call_id, "agent", hub_pull_refusal(reason))
 
-    def run() -> str:
-        from local_operator.hub_org.pull import pull_all
+    def run(admit: Callable[[], bool] | None = None) -> str:
+        from local_operator.hub_org.pull import OnConflict, pull_all
 
         manager, client, account = state["manager"], state["client"], state["account"]
         if params.op == "org_list":
@@ -3267,11 +3312,11 @@ async def _op_org(
             report = pull_all(
                 manager,
                 tenant,
-                kinds=kinds,
+                kinds=plan.kinds if plan is not None else kinds,
                 names=names,
                 subscribe=True,
                 auto_push=False,
-                on_conflict=conflict,  # type: ignore[arg-type]
+                on_conflict=cast(OnConflict, conflict),
                 # The safe class never spends the user's model budget: identical to
                 # what org auto-enrol runs unattended. reconcile keeps its LLM path.
                 allow_llm=not safe_pull,
@@ -3281,6 +3326,10 @@ async def _op_org(
                 # the imported team without a cross-registry snapshot delay.
                 team_registry=team_account,
                 prepared_teams=state["team_batch"],
+                planned_items=(
+                    pinned_plan.new_items if bound_plan and pinned_plan is not None else None
+                ),
+                admit=admit,
             )
         lines = state["header"] + [
             f"{i.kind} {i.name} id={i.hub_id}: {i.outcome}" + (f" ({i.detail})" if i.detail else "")
@@ -3295,27 +3344,50 @@ async def _op_org(
         if plan is not None:
             from local_operator.hub_org.consent import apply_linked
 
-            lines += apply_linked(manager, plan, client=client, agent_registry=account, role=role)
+            lines += apply_linked(
+                manager, plan, client=client, agent_registry=account, role=role, admit=admit
+            )
             lines += [f"{r['kind']} {r['name']}: up-to-date" for r in plan.current]
             lines += [f"{k}: check failed ({c})" for k, c in plan.errors.items()]
         lines += [f"{k} list failed: {c}" for k, c in report.errors.items()]
         return "\n".join(lines) or "nothing matched"
 
     def run_bound() -> str:
-        if not exact_team:
+        if not bound_plan:
             return run()
         from local_operator.hub_org import eligibility as el
-        from local_operator.hub_org.team_catalogue import current_subscription
+        from local_operator.hub_org.consent import standing_policy_covers
 
-        selected = state["subscription"]
+        selected, enabled = state["subscription"], state["team_opt_in"]
+        saved_plan = pinned_plan.to_dict() if pinned_plan is not None else {}
+        standing = str(authorized_by).startswith("auto-policy:hub_pull:")
+        stopped = False
+
+        def admit() -> bool:
+            nonlocal stopped
+            # Keep the client used for the reads. A replacement bearer may
+            # never finish a plan prepared from a different person's content.
+            if not stopped:
+                stopped = not (
+                    selected is not None
+                    and subscription_is_current(config_dir, selected)
+                    and selected.enabled(config_dir) == enabled
+                    and (not standing or standing_policy_covers(config_dir, saved_plan))
+                )
+            return not stopped
+
         with el.refresh_lock(config_dir) as held:
             if not held:
                 return "The organization pull is busy; no changes made. Retry shortly."
-            now = el.person_client(config_dir)
-            if now is None or current_subscription(config_dir, tenant, now[1]) != selected:
-                return "The signed-in Team membership changed; no changes made."
-            state["client"] = now[0]
-            return run()
+            if not admit():
+                return "The signed-in Team account or subscription changed; no changes made."
+            text = run(admit)
+            if stopped:
+                text += (
+                    "\nThe signed-in Team account or subscription changed; "
+                    "stopped remaining writes."
+                )
+            return text
 
     text, spill = spill_truncate(await asyncio.to_thread(run_bound), "agent", context)
     return _text(tool_call_id, "agent", text, details=spill or None)

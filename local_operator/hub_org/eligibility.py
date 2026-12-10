@@ -400,10 +400,30 @@ def _fetch_memberships(config_dir: Path, base_url: str) -> tuple[str | None, lis
 
 
 def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
+    refresh_memberships_locked(config_dir, boundary=boundary)
+    return eligible_orgs(config_dir)
+
+
+def refresh_memberships_locked(
+    config_dir: Path,
+    *,
+    boundary: str,
+    selected: tuple[Any, str | None] | None = None,
+    admit: Callable[[], bool] | None = None,
+) -> bool:
+    """Recheck memberships under the eligibility lock; false means retryable.
+
+    A first-sync request already has an account-bound client. Do not resolve a
+    different login for its GET, or publish its result after that login moves.
+    """
     base_url = _configured_base_url(config_dir)
     now = time.time()
     try:
-        fetched = _fetch_memberships(config_dir, base_url)
+        fetched = (
+            _fetch_memberships(config_dir, base_url)
+            if selected is None
+            else (selected[1], selected[0].list_memberships())
+        )
     except Exception as exc:  # noqa: BLE001 - classified below, never re-raised
         status, _code = _api_error_status(exc)
         if status in (401, 403):
@@ -413,15 +433,15 @@ def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
                 data.pop("team_catalogue", None)
                 data.pop("team_pull_retries", None)
 
-            update_record(config_dir, _close)
+            update_record(config_dir, _close, guard=admit)
         else:
 
             def _mark_failed(data: dict[str, Any]) -> None:
                 data["last_error_at"] = now
 
-            update_record(config_dir, _mark_failed)
+            update_record(config_dir, _mark_failed, guard=admit)
         logger.debug("org hub memberships read failed (%s)", boundary, exc_info=True)
-        return eligible_orgs(config_dir)
+        return status in (401, 403)
 
     account_id: str | None = None
     orgs: list[dict[str, str]] = []
@@ -463,9 +483,9 @@ def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
             last_error_at=None,
         )
 
-    update_record(config_dir, _write)
+    update_record(config_dir, _write, guard=admit)
     logger.debug("org hub eligibility refreshed (%s): %d org(s)", boundary, len(orgs))
-    return eligible_orgs(config_dir)
+    return True
 
 
 def clear(config_dir: Path) -> None:

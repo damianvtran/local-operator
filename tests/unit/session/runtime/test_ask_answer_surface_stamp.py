@@ -35,6 +35,7 @@ from local_operator.asks.queue import AskQueue
 from local_operator.asks.store import mirror_request_id
 from local_operator.asks.surfaces import (
     GUARD_TRUSTED_SURFACES,
+    HUB_CONSENT_SURFACES,
     PROFILE_CONSENT_SURFACES,
     stamp_answer_surface,
     weakest_surface,
@@ -903,6 +904,8 @@ def test_the_guard_trust_set_mirror_matches_the_guard() -> None:
         (("remote", "desktop"), "remote"),
         (("desktop", "mirror"), "mirror"),
         (("desktop", "terminal"), "terminal"),
+        (("terminal", "mirror"), "mirror"),
+        (("mirror", "terminal"), "mirror"),
         (("tui", "desktop"), "tui"),
         # Each trusted by one reader only: no input is safe, so neither trusts it.
         (("chat", "terminal"), "unverified"),
@@ -912,7 +915,7 @@ def test_the_guard_trust_set_mirror_matches_the_guard() -> None:
 def test_weakest_surface_never_exceeds_any_input(labels: tuple[str, ...], expected: str) -> None:
     result = weakest_surface(*labels)
     assert result == expected
-    for reader in (GUARD_TRUSTED_SURFACES, PROFILE_CONSENT_SURFACES):
+    for reader in (GUARD_TRUSTED_SURFACES, PROFILE_CONSENT_SURFACES, HUB_CONSENT_SURFACES):
         if result in reader:
             assert all(label in reader for label in labels)
 

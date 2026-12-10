@@ -118,6 +118,47 @@ def test_fast_team_list_failure_is_backed_off_then_retried(cfg: Path, monkeypatc
     assert client.calls == 2 and state["rows"] == [] and "failures" not in state
 
 
+@pytest.mark.parametrize("after_failure", ["off", "account", "base", "denied", "not-member"])
+def test_first_sync_clears_pending_on_definitive_loss(
+    cfg: Path, monkeypatch, after_failure
+) -> None:
+    from local_operator.hub_org.settings import TeamSubscription
+
+    el.update_record(cfg, lambda data: data.update(orgs=[]))
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    pref.set_enabled(cfg, True)
+    account = "acct"
+
+    class MembershipError(Exception):
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+    class Client:
+        requests = 0
+
+        def list_memberships(self) -> list[Any]:
+            self.requests += 1
+            if self.requests == 1:
+                raise MembershipError(503)
+            if after_failure == "denied":
+                raise MembershipError(403)
+            return []
+
+    client = Client()
+    monkeypatch.setattr(el, "person_client", lambda *_: (client, account))
+    assert not enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == 1 and not el.eligible_orgs(cfg)
+    if after_failure == "off":
+        pref.set_enabled(cfg, False)
+    elif after_failure == "account":
+        account = "another-account"
+    elif after_failure == "base":
+        monkeypatch.setattr(el, "_configured_base_url", lambda _: "https://new.example.test/v1")
+    assert enrol.refresh_team_gate(cfg, pref)
+    assert client.requests == (2 if after_failure in ("denied", "not-member") else 1)
+    assert not el.eligible_orgs(cfg)
+
+
 def test_first_enrol_pulls_everything_with_adopt_link(cfg: Path, monkeypatch) -> None:
     hub = Hub([Item("agent", "a1", "coder"), Item("skill", "s1", "deploy", local="conflict")])
     hub.adopted = [

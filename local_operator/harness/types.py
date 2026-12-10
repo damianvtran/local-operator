@@ -2878,7 +2878,8 @@ class ToolContext(BaseModel):
         default=None, exclude=True
     )
     authorize_durable_write: (
-        Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | None]] | None
+        Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | QueuedHubPull | None]]
+        | None
     ) = Field(default=None, exclude=True, repr=False)
     #: Host-held consent decision, never a model-supplied permission flag.
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(

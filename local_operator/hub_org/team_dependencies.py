@@ -7,8 +7,10 @@ usable role/team is the runtime's first choice and is never replaced.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,16 @@ def present(kind: str, name: str, agents: Any, teams: Any) -> bool:
     from local_operator.agent_profiles import resolve_profile_or_specialist
 
     return resolve_profile_or_specialist(name, registry=agents)[0] is not None
+
+
+def team_revision(document: Mapping[str, Any]) -> str:
+    # The exact path already reads the document for its roster. Older hubs
+    # without an opaque revision can still bind the ask to those same bytes.
+    revision = document.get("revision")
+    if isinstance(revision, str) and revision:
+        return revision
+    payload = json.dumps(dict(document), sort_keys=True, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
 @dataclass
@@ -78,7 +90,11 @@ def prepare_teams(
             raise PermissionError("team auto-import is no longer enabled")
         try:
             document = client.get_team(item.hub_id, timeout=REQUEST_TIMEOUT)
-            if document.get("tenant_id") != tenant or document.get("id") != item.hub_id:
+            if (
+                document.get("tenant_id") != tenant
+                or document.get("id") != item.hub_id
+                or document.get("visibility") not in (None, "org")
+            ):
                 raise ValueError("team detail did not match the selected organization and id")
             dependencies: list[CatalogueItem] = []
             for kind, name in sorted(requirements(document)):
@@ -98,7 +114,9 @@ def prepare_teams(
             errors[item.hub_id] = str(exc)[:300]
             raise
         result.documents[item.hub_id] = document
-        closure = tuple(dict.fromkeys([*dependencies, item]))
+        closure = tuple(
+            dict.fromkeys([*dependencies, replace(item, revision=team_revision(document))])
+        )
         staged[item.hub_id] = closure
         return closure
 

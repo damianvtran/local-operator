@@ -42,6 +42,26 @@ def current_subscription(
     return TeamSubscription(base, account_id, tenant)
 
 
+def resolve_subscription(config_dir: Path, tenant: str) -> tuple[TeamSubscription, Any] | None:
+    """Resolve the configured destination's live person, never a requested account."""
+    base = el._configured_base_url(config_dir)
+    resolved = el.person_client(config_dir, base)
+    if resolved is not None:
+        subscription = current_subscription(config_dir, tenant, resolved[1])
+        if subscription is not None and subscription.base_url == base:
+            return subscription, resolved[0]
+    return None
+
+
+def subscription_is_current(config_dir: Path, subscription: TeamSubscription) -> bool:
+    # Try the cheap configured/cached gates first (e.g. sign-out or base move).
+    tenant = subscription.tenant_id
+    if current_subscription(config_dir, tenant, subscription.account_id) != subscription:
+        return False
+    live = resolve_subscription(config_dir, tenant)
+    return live is not None and live[0] == subscription
+
+
 def _state(config_dir: Path, subscription: TeamSubscription) -> dict[str, Any]:
     record = el.read_record(config_dir) or {}
     if (record.get("base_url"), record.get("account_id")) != (
@@ -112,29 +132,27 @@ def team_items(config_dir: Path, rows: list[dict[str, Any]]) -> list[CatalogueIt
 
 def list_teams(config_dir: Path, tenant: str) -> tuple[TeamSubscription, Any, list[CatalogueItem]]:
     """Summaries with live local standing, gated by the current person's login."""
-    resolved = el.person_client(config_dir)
-    if (
-        resolved is None
-        or (subscription := current_subscription(config_dir, tenant, resolved[1])) is None
-    ):
+    selected = resolve_subscription(config_dir, tenant)
+    if selected is None:
         raise CatalogueUnavailable(
             "A signed-in Radient Team member is required for this organization."
         )
+    subscription, client = selected
     state = _state(config_dir, subscription)
     if next_check(state) <= time.time():
         with el.refresh_lock(config_dir) as held:
             # Double-check after the lock attempt: a contender may just have
             # published its result. A cache miss never bypasses single-flight.
             state = (
-                rows_locked(config_dir, subscription, resolved[0])
+                rows_locked(config_dir, subscription, client)
                 if held
                 else _state(config_dir, subscription)
             )
-    if current_subscription(config_dir, tenant, resolved[1]) != subscription:
+    if not subscription_is_current(config_dir, subscription):
         raise CatalogueUnavailable("The signed-in Team membership changed; retry after sign-in.")
     rows = state.get("rows")
     if not isinstance(rows, list) or next_check(state) <= time.time():
         raise CatalogueUnavailable(
             "The organization team catalogue is temporarily unavailable; retry later."
         )
-    return subscription, resolved[0], team_items(config_dir, rows) if rows else []
+    return subscription, client, team_items(config_dir, rows) if rows else []

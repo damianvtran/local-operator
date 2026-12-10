@@ -12,7 +12,12 @@ import pytest
 
 from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
-from local_operator.harness.types import ToolContext
+from local_operator.harness.types import (
+    DurableWriteIntent,
+    QueuedHubPull,
+    TextContent,
+    ToolContext,
+)
 from local_operator.hub_org import eligibility
 from local_operator.providers.radient_credentials import configured_radient_base_url
 from local_operator.tools.agent_tool import build_agent_tool, execute_agent
@@ -112,6 +117,7 @@ def member_hub(_isolated: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     _seed(_isolated, [{"tenant_id": TENANT, "tenant_name": "Minerva", "role": "member"}])
     hub = FakeOrgHub(configured_radient_base_url(ConfigManager(_isolated)))
+    monkeypatch.setattr(eligibility, "person_client", lambda *_: (hub, "acct"))
     monkeypatch.setattr(
         "local_operator.hub_org.client.build_org_client",
         lambda _m: type("B", (), {"client": hub})(),
@@ -297,7 +303,6 @@ def _scoped_run(root: Path, args: dict[str, Any], decide) -> tuple[Any, list[Any
 def test_safe_pull_asks_as_hub_pull_with_a_host_plan_and_queues(
     _isolated: Path, member_hub
 ) -> None:
-    from local_operator.harness.types import QueuedHubPull
     from tests.unit.hub_org.test_pull import _skill_doc
 
     member_hub.skills[SKILL_A] = _skill_doc("acme-style", "x\n")
@@ -422,7 +427,6 @@ def test_hub_wins_adopt_stays_a_sync_intent_not_hub_pull(_isolated: Path, member
 
 @pytest.mark.asyncio
 async def test_subscription_changes_only_after_the_host_ask(_isolated, member_hub, monkeypatch):
-    from local_operator.harness.types import QueuedHubPull
     from local_operator.hub_org import enrol
     from local_operator.hub_org.settings import TeamSubscription
 
@@ -446,9 +450,9 @@ async def test_subscription_changes_only_after_the_host_ask(_isolated, member_hu
     monkeypatch.setattr(enrol, "prompt_team_sync", synced.append)
     answers = iter(["auto-policy:hub_pull", QueuedHubPull("a1", TENANT), "ask:a1"])
 
-    async def authorize(intent):
+    async def authorize(intent: DurableWriteIntent) -> str | QueuedHubPull:
         assert intent.operation == "org_subscribe" and intent.operator_only
-        assert intent.plan["binding"] == pref.binding_key()
+        assert intent.plan is not None and intent.plan["binding"] == pref.binding_key()
         return next(answers)
 
     context = ToolContext(
@@ -458,11 +462,12 @@ async def test_subscription_changes_only_after_the_host_ask(_isolated, member_hu
     await execute_agent("untrusted", args, None, None, context)
     assert not pref.enabled(_isolated) and not synced
     queued = await execute_agent("queue", args, None, None, context)
-    assert queued.details["status"] == "ask_queued" and not pref.enabled(_isolated)
+    assert queued.details is not None and queued.details["status"] == "ask_queued"
+    assert not pref.enabled(_isolated)
     await execute_agent("affirmed", args, None, None, context)
     assert pref.enabled(_isolated) and synced == [_isolated]
     again = await execute_agent("same", args, None, None, context)
-    assert "already on" in " ".join(b.text for b in again.content if hasattr(b, "text"))
+    assert "already on" in " ".join(b.text for b in again.content if isinstance(b, TextContent))
     assert synced == [_isolated]
 
 
@@ -497,7 +502,9 @@ async def test_exact_team_pull_obeys_grant_and_refreshes_session_registry(
     await execute_agent("deny", args, None, None, context)
     assert registry.get_team_by_name("release-crew") is None
     result = await execute_agent("allow", args, None, None, context)
-    assert "pulled" in " ".join(block.text for block in result.content if hasattr(block, "text"))
+    assert "pulled" in " ".join(
+        block.text for block in result.content if isinstance(block, TextContent)
+    )
     assert registry.get_team_by_name("release-crew") is not None
     assert [(r["kind"], r["hub_id"]) for r in grants[1].plan["new"]] == [("team", TEAM_ID)]
 

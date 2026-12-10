@@ -59,6 +59,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from local_operator.asks import policy, render, store
 from local_operator.asks.surfaces import (
+    HUB_CONSENT_SURFACES,
     UNVERIFIED,
     by_record,
     minted_here,
@@ -260,6 +261,11 @@ class AskQueue:
         #: a runtime death simply returns the ask to its open state, which is the
         #: truthful outcome for a partial answer nobody finished submitting.
         self._drafts: dict[str, dict[str, list[str]]] = {}
+        # A folded label is not proof: the model can read/write the ask log.
+        # Keep the exact host question and the locally admitted answer in this
+        # queue's memory. After a restart the question needs a fresh local ask.
+        self._hub_questions: dict[str, tuple[Any, Any]] = {}
+        self._hub_answers: dict[str, tuple[dict[str, list[str]], str, int, int]] = {}
         #: WHO WROTE EACH DRAFT CELL (agent review round 1, R1-2): question id
         #: -> the runtime-stamped surface of the tap that answered it. The draft
         #: settles as ONE row, so without this the last tap's label would cover
@@ -655,6 +661,8 @@ class AskQueue:
         # by whoever started this runtime may vouch for it; an ask inherited
         # from an earlier runtime is never added here (``asks/surfaces``).
         note_minted(self._session_id, ask_id)
+        if consent is not None and consent.get("local_hub") is True:
+            self._hub_questions[ask_id] = copy.deepcopy((record["consent"], shapes))
         self._arm_deadline_wake(record)
         self._refresh(now)
         receipt = render.receipt_text(record, self._reach())
@@ -1303,6 +1311,8 @@ class AskQueue:
                 # legacy per-cell draft may keep its earlier cells (``answer_one``).
                 failure["retryable"] = True
             return failure
+        if self.owns_hub_consent_ask(record) and by in HUB_CONSENT_SURFACES and not mesh_origin:
+            self._hub_answers[ask_id] = (copy.deepcopy(cleaned), str(by), now, 0)
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1399,6 +1409,14 @@ class AskQueue:
         outcome = store.append_event_outcome(self.session_dir, payload)
         if outcome != store.APPEND_OK:
             return _append_failure(outcome, "the revision could not be recorded.", "revision")
+        if previous := self._hub_answers.pop(ask_id, None):
+            if self.owns_hub_consent_ask(record) and by in HUB_CONSENT_SURFACES and not mesh_origin:
+                self._hub_answers[ask_id] = (
+                    copy.deepcopy(cleaned),
+                    weakest_surface(previous[1], by),
+                    previous[2],
+                    now,
+                )
         self._settled(ask_id)
         return {"ok": True, "revised": True}
 
@@ -3144,6 +3162,30 @@ class AskQueue:
             return ", ".join(names) if names else None
         return str(value)
 
+    def owns_hub_consent_ask(self, record: Mapping[str, Any]) -> bool:
+        """The exact prompt was minted by this host, not edited into a queue row."""
+        return self._hub_questions.get(str(record.get("ask_id"))) == (
+            record.get("consent"),
+            record.get("questions"),
+        )
+
+    def has_hub_consent_answer(self, record: Mapping[str, Any]) -> bool:
+        """Prove the folded answer against the local callback, not message metadata."""
+        by = record.get("answered_by")
+        return bool(
+            isinstance(by, Mapping)
+            and by.get("surface") in HUB_CONSENT_SURFACES
+            and not by.get("mesh_origin")
+            and self.owns_hub_consent_ask(record)
+            and self._hub_answers.get(str(record.get("ask_id")))
+            == (
+                record.get("answers"),
+                by.get("surface"),
+                record.get("answered_at"),
+                record.get("revised_at", 0),
+            )
+        )
+
     def mark_consent_used(self, ask_id: str) -> bool:
         """Spend a host-filed consent ask (single use; survives fold and restart).
 
@@ -3156,7 +3198,11 @@ class AskQueue:
             "at": self._now(),
             "ask_id": str(ask_id),
         }
-        return bool(store.append_event(self.session_dir, event))
+        if not store.append_event(self.session_dir, event):
+            return False
+        self._hub_questions.pop(ask_id, None)
+        self._hub_answers.pop(ask_id, None)
+        return True
 
     def find(self, ask_id: str, now_ms: int | None = None) -> dict[str, Any] | None:
         """The folded record for ``ask_id``, or ``None`` when this log never had it.

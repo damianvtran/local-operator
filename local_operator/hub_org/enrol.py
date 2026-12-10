@@ -312,7 +312,7 @@ def sync_new_teams(config_dir: Path) -> float:
             return delay
         record = el.read_record(config_dir) or {}
         base, account = record.get("base_url"), record.get("account_id")
-        if not base or not account:
+        if not isinstance(base, str) or not base or not isinstance(account, str) or not account:
             return delay
         enabled = [
             ref
@@ -324,12 +324,12 @@ def sync_new_teams(config_dir: Path) -> float:
         with el.refresh_lock(config_dir) as held:
             if not held:
                 return delay
-            resolved = el.person_client(config_dir, base)
-            if resolved is None or resolved[1] != account:
-                return delay
             for ref in enabled:
                 try:
-                    next_at = _enrol_teams(config_dir, ref, resolved[0])
+                    selected = cat.resolve_subscription(config_dir, ref.tenant_id)
+                    if selected is None or selected[0] != ref:
+                        continue
+                    next_at = _enrol_teams(config_dir, ref, selected[1])
                     if next_at:
                         delay = min(delay, max(0.0, next_at - time.time()))
                 except Exception:  # noqa: BLE001 - a failed tenant never stops the others
@@ -345,12 +345,13 @@ def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
     from local_operator.hub_org.team_dependencies import prepare_teams
 
     tenant = ref.tenant_id
+    stopped = False
 
     def admitted() -> bool:
-        return (
-            ref.enabled(config_dir)
-            and cat.current_subscription(config_dir, tenant, ref.account_id) == ref
-        )
+        nonlocal stopped
+        if not stopped:
+            stopped = not (cat.subscription_is_current(config_dir, ref) and ref.enabled(config_dir))
+        return not stopped
 
     if not admitted():
         return 0.0
@@ -359,7 +360,7 @@ def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
     rows = state.get("rows") or []
     record = el.read_record(config_dir) or {}
     seen_all = (record.get("seen") or {}).get(tenant) or {}
-    seen = set(seen_all.get("team") or ())
+    seen: set[str] = set(seen_all.get("team") or ())
     retries = (record.get("team_pull_retries") or {}).get(tenant) or {}
     now = time.time()
     due_ids = {
@@ -424,21 +425,43 @@ def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
 def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
     """A freshly verified desktop enable may precede the next eligibility refresh.
 
-    True means no further prompt refresh is needed; a lock loser retries on
-    the daemon's next pass. Never pull from a base other than the configured hub.
+    True means no further prompt refresh is needed. Keep the prompt pending
+    on lock contention or a transient membership error, never for a different
+    login, changed destination, Off, or a definitive membership verdict.
     """
     from local_operator.hub_org.team_catalogue import current_subscription
 
+    def selected() -> tuple[Any, str | None] | None:
+        base = el._configured_base_url(config_dir)
+        if base != ref.base_url or not ref.enabled(config_dir):
+            return None
+        person = el.person_client(config_dir, base)
+        if (
+            person is not None
+            and person[1] == ref.account_id
+            and el._configured_base_url(config_dir) == base
+        ):
+            return person
+        return None
+
     if not ref.enabled(config_dir) or el._configured_base_url(config_dir) != ref.base_url:
-        return True
-    if current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
         return True
     with el.refresh_lock(config_dir) as held:
         if not held:
             return False
-        if current_subscription(config_dir, ref.tenant_id, ref.account_id) != ref:
-            el._refresh_locked(config_dir, boundary="team-subscription")
-    return True
+        person = selected()
+        if person is None or current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
+            return True
+        try:
+            return el.refresh_memberships_locked(
+                config_dir,
+                boundary="team-subscription",
+                selected=person,
+                admit=lambda: selected() is not None,
+            )
+        except PermissionError:
+            # The login or choice moved while the membership response was in flight.
+            return True
 
 
 def prompt_team_sync(config_dir: Path, refresh: TeamSubscription | None = None) -> None:

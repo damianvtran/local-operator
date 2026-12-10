@@ -21151,6 +21151,9 @@ class Session:
         kinds = {str(k) for k in (plan.get("kinds") or ())}
         binding = str(plan.get("binding") or "")
         items = set(consent_items(plan))
+        local_hub = "team" in kinds
+        if local_hub and not binding:
+            return None  # a private team plan must identify the live account and policy
         if not tenant or not kinds or not items:
             # No host plan, or a plan that writes nothing: there is nothing a
             # grant could be bound to, so there is no grant (fail closed). The
@@ -21163,11 +21166,13 @@ class Session:
             raise ApprovalUnavailableError(ACCOUNT_PROFILE_GATE, "no ask queue to ask the user")
 
         def covers(consent: Mapping[str, Any]) -> bool:
-            return (
-                str(consent.get("binding") or "") == binding
-                and kinds <= {str(k) for k in (consent.get("kinds") or ())}
-                and items <= {str(k) for k in (consent.get("items") or ())}
-            )
+            if str(consent.get("binding") or "") != binding:
+                return False
+            asked_kinds = {str(k) for k in (consent.get("kinds") or ())}
+            asked_items = {str(k) for k in (consent.get("items") or ())}
+            if local_hub:
+                return kinds == asked_kinds and items == asked_items
+            return kinds <= asked_kinds and items <= asked_items
 
         for ask_id in sorted(self._run_answered_ask_ids):
             record = queue.find(ask_id)
@@ -21183,6 +21188,12 @@ class Session:
                 continue
             if record.get("status") != "answered" or record.get("consent_used"):
                 continue
+            if local_hub and (
+                self._parent_session_id
+                or not covers(consent)
+                or not queue.has_hub_consent_answer(record)
+            ):
+                continue
             picks = [str(v) for v in (record.get("answers") or {}).get("hub_pull") or ()]
             decline = str(consent.get("decline") or "")
             if decline and picks == [decline]:
@@ -21197,6 +21208,10 @@ class Session:
             if not queue.mark_consent_used(ask_id):
                 return None  # an unrecorded spend could be spent twice
             return f"ask:{ask_id}"
+        # A standing policy can run unattended; a private team consent prompt
+        # needs a clean direct-user turn, not an idle, peer or agent run.
+        if local_hub and not (self._run_owner_texts and self._profile_owner_consent()):
+            return None
         for record in queue.open_records():
             consent = record.get("consent")
             if (
@@ -21207,6 +21222,7 @@ class Session:
                 # or changed pull files its own question rather than relying on
                 # an answer to something else.
                 and covers(consent)
+                and (not local_hub or queue.owns_hub_consent_ask(record))
             ):
                 return QueuedHubPull(ask_id=str(record["ask_id"]), tenant=tenant, reused=True)
         question, affirm = ask_question(plan)
@@ -21220,6 +21236,7 @@ class Session:
                 "kinds": sorted(kinds),
                 "items": sorted(items),
                 "binding": binding,
+                "local_hub": local_hub,
                 "affirm": affirm,
                 # The persisted labels, never re-rendered strings: a language
                 # change between asking and answering cannot flip an answer.
@@ -21233,18 +21250,25 @@ class Session:
 
     def _authorize_org_subscribe(self, intent: "DurableWriteIntent") -> Any:
         """Changing standing consent needs a verified local person's one-use answer."""
+        from local_operator.harness.approval import (
+            ACCOUNT_PROFILE_GATE,
+            ApprovalUnavailableError,
+        )
         from local_operator.harness.types import QueuedHubPull
         from local_operator.hub_org.consent import team_subscription_question
 
-        if not self._profile_owner_consent():
-            return None
+        unavailable = ApprovalUnavailableError(
+            ACCOUNT_PROFILE_GATE, "no verified local Hub consent"
+        )
+        if self._parent_session_id:
+            raise unavailable
         plan = dict(intent.plan or {})
         tenant, binding = plan.get("tenant"), plan.get("binding")
         if not isinstance(tenant, str) or not tenant or not isinstance(binding, str) or not binding:
-            return None
+            raise unavailable
         queue = self.ask_queue()
         if queue is None:
-            return None
+            raise unavailable
         scope = {"op": "org_subscribe", "tenant": tenant, "binding": binding}
 
         def covers(row: Mapping[str, Any]) -> bool:
@@ -21258,12 +21282,11 @@ class Session:
 
         for ask_id in sorted(self._run_answered_ask_ids):
             row = queue.find(ask_id) or {}
-            by = row.get("answered_by") or {}
             if (
                 not covers(row)
                 or row.get("status") != "answered"
                 or row.get("consent_used")
-                or by.get("surface") not in PROFILE_CONSENT_SURFACES
+                or not queue.has_hub_consent_answer(row)
             ):
                 continue
             consent = row["consent"]
@@ -21274,10 +21297,10 @@ class Session:
                 return f"ask:{ask_id}"
         # Only start a new subscription ask from a clean direct-user turn; a
         # peer/wake or unrelated/mismatched answer cannot initiate the change.
-        if not self._run_owner_texts:
-            return None
+        if not (self._run_owner_texts and self._profile_owner_consent()):
+            raise unavailable
         for row in queue.open_records():
-            if covers(row):
+            if covers(row) and queue.owns_hub_consent_ask(row):
                 return QueuedHubPull(ask_id=str(row["ask_id"]), tenant=tenant, reused=True)
         question = team_subscription_question(str(plan.get("org_name") or tenant))
         receipt = queue.enqueue(
@@ -21286,64 +21309,21 @@ class Session:
             tool_call_id=intent.tool_call_id,
             consent={
                 **scope,
+                "local_hub": True,
                 "affirm": question["options"][0]["label"],
                 "decline": question["options"][1]["label"],
             },
         )
         if receipt.get("ok"):
             return QueuedHubPull(ask_id=str(receipt["details"]["ask_id"]), tenant=tenant)
-        return None
+        raise unavailable
 
     @staticmethod
     def _hub_pull_auto_policy_covers(plan: Mapping[str, Any]) -> bool:
-        """Whether the user's standing auto policy already authorises this plan.
+        from local_operator.hub_org.consent import standing_policy_covers
+        from local_operator.paths import config_dir as _resolve_config_dir
 
-        Mirrors what the daemon writes unattended: org auto-enrol pulls new items
-        (``hub_org.enrol``), and the hub-sync runner applies available updates
-        for kinds whose auto-update is on (``auto_for``: skills follow the agents
-        switch there, kept so this never grants more than the runner would). The
-        runner skips unsubscribed links, so any re-subscribe needs a person.
-        Any read failure is "not covered" (fail closed to asking).
-        """
-        if plan.get("resubscribe"):
-            return False
-        try:
-            from local_operator.config import read_config_values
-            from local_operator.hub_org.eligibility import read_record
-            from local_operator.hub_org.settings import (
-                TeamSubscription,
-                auto_enrol_enabled,
-            )
-            from local_operator.hub_sync.settings import HubSyncSettings
-            from local_operator.paths import config_dir as _resolve_config_dir
-
-            root = _resolve_config_dir()
-            new_kinds = {str(row.get("kind")) for row in plan.get("new") or ()}
-            team_policy = "team" in new_kinds
-            if team_policy and plan.get("exact_team"):
-                # The exact plan contains only this team's roster closure.
-                new_kinds = {"team"}
-            if new_kinds - {"team"} and not auto_enrol_enabled(root):
-                return False
-            if team_policy:
-                record = read_record(root) or {}
-                base, account, tenant = (
-                    record.get("base_url"),
-                    record.get("account_id"),
-                    plan.get("tenant"),
-                )
-                if not (base and account and tenant) or not TeamSubscription(
-                    base, account, tenant
-                ).enabled(root):
-                    return False
-            update_kinds = {str(row.get("kind")) for row in plan.get("updates") or ()}
-            if update_kinds:
-                settings = HubSyncSettings.from_values(read_config_values(root) or {})
-                if not all(settings.auto_for(kind) for kind in update_kinds):
-                    return False
-        except Exception:  # noqa: BLE001 - an unreadable policy is not consent
-            return False
-        return bool(plan.get("new") or plan.get("updates"))
+        return standing_policy_covers(_resolve_config_dir(), plan)
 
     def _profile_labels(self, intent: "DurableWriteIntent") -> list[str]:
         """The target row's display label, so "update the Code Reviewer" names it."""
