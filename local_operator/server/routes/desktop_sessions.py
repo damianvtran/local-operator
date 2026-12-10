@@ -120,6 +120,7 @@ from local_operator.server.utils.desktop_sessions import (
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
     PeerAttachmentUnavailable,
+    PeerSessionOwnerChanged,
     PeerSessionUnreachable,
     PreEncodedFrame,
     SessionDeletionRefused,
@@ -2458,6 +2459,11 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # The pool refused before attaching to any owner; this is neither a
         # missing session nor a transport failure to retry on another device.
         raise peer_session_ambiguity(error) from None
+    except PeerSessionOwnerChanged as error:
+        # The catalogue resolved a new placement, not simultaneous holders.
+        raise HTTPException(
+            409, _wd.desktop_refusal(error=error.code).envelope(code=error.code)
+        ) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
         # (mesh slice DB2). 409 with the family's own code, which is the answer

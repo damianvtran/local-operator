@@ -132,16 +132,21 @@ def peer_pair(request: pytest.FixtureRequest) -> Any:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired_entry", ["desktop-cold", "desktop-resident", "phone"])
 async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
     peer_pair: Any,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    expired_entry: str,
 ) -> None:
     import json
-    from contextlib import AsyncExitStack
+    from contextlib import AsyncExitStack, aclosing
+    from types import SimpleNamespace
 
     from httpx import ASGITransport, AsyncClient
+    from starlette.datastructures import State
+    from starlette.types import Message as ASGIMessage
 
     from local_operator.config import ConfigManager
     from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
@@ -165,7 +170,8 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
         _, port = viewer.bind()
         viewer.bind_control()
         viewer.start()
-        for owner, host, owner_port in [(owner_a, host_a, port_a), (owner_b, host_b, port_b)]:
+
+        async def pair_owner(owner: relay.RelayServer, host: str, owner_port: int) -> None:
             await asyncio.to_thread(
                 _pair_settled,
                 (owner, viewer, host, owner_port),
@@ -173,11 +179,17 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
                 role="read",
                 settings=relay.NetworkSettings(port=port, listen_address="127.0.0.1"),
             )
-        capsys.readouterr()  # Drop the fixture's pairing ceremony output, not the HTTP evidence.
-        sid, unique = "aabbcc123456", "123456aabbcc"
+            capsys.readouterr()  # Drop ceremony output, not the HTTP evidence.
+
+        await pair_owner(owner_a, host_a, port_a)
+        sid, unique, moved = "aabbcc123456", "123456aabbcc", "c0ffee123456"
         _seed_journal(owner_a.root, sid, ["First owner's copy"])
         _seed_journal(owner_b.root, sid, ["Second owner's copy"])
         _seed_journal(owner_a.root, unique, ["Unique peer copy"])
+        expected_ids = {sid, unique}
+        if expired_entry == "desktop-resident":
+            _seed_journal(owner_a.root, moved, ["Former placement"])
+            expected_ids.add(moved)
         # Start the unique-owner control before the apps so their viewers
         # close before this runtime, and this runtime before the observer.
         with monkeypatch.context() as runtime_env:
@@ -187,9 +199,15 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             )
         stack.push_async_callback(asyncio.to_thread, live.stop)
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+        # Move only the catalogue clock. Pairing, transport and stream deadlines
+        # use real time; the first request in each cell must do its own discovery.
+        moment = 100.0
+        monkeypatch.setattr(peer_rows, "time", SimpleNamespace(monotonic=lambda: moment))
         rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
-        actual = sorted((row.owner_device, row.owner_device_name) for row in rows if row.id == sid)
-        assert not silent and actual == sorted(
+        assert not silent and {(row.owner_device, row.id) for row in rows} == {
+            (owner_a.identity.device_id, target) for target in expected_ids
+        }
+        actual = sorted(
             (owner.identity.device_id, owner.identity.name) for owner in (owner_a, owner_b)
         )
 
@@ -200,7 +218,7 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
 
         def observe(link, frame, **kwargs):
             if link.server is viewer:
-                if frame.get("session_id") in (sid, unique):
+                if frame.get("session_id") in (sid, unique, moved):
                     calls.append((link.device_id, frame["op"], frame.get("action", "")))
                 if frame.get("op") == "net_catalog" and not frame.get("session_id"):
                     catalogue.append(link.device_id)
@@ -210,9 +228,8 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
         from local_operator.server.app import app as desktop
 
         pool = DesktopSessions(root)
-        monkeypatch.setattr(desktop.state, "desktop_sessions", pool, raising=False)
-        monkeypatch.setattr(desktop.state, "config_manager", ConfigManager(root), raising=False)
-        monkeypatch.setattr(desktop.state, "settings_applier", None, raising=False)
+        state = State({"desktop_sessions": pool, "config_manager": ConfigManager(root)})
+        monkeypatch.setattr(desktop, "state", state)
         desktop_bearer = "test-only"
         monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", desktop_bearer)
         stack.push_async_callback(pool.close)
@@ -231,14 +248,22 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             # Exercise the app's SSE route even on a broken build (200 and an
             # ongoing stream). Disconnect after the first event, not on a timer.
             path = f"/api/sessions/{session_id}/events"
-            frames = []
+            frames: list[ASGIMessage] = []
+            request_pending = True
+            disconnected = asyncio.Event()
 
-            async def receive():
-                await asyncio.Future()
+            async def receive() -> ASGIMessage:
+                nonlocal request_pending
+                if request_pending:
+                    request_pending = False
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
-            async def send(frame):
+            async def send(frame: ASGIMessage) -> None:
                 frames.append(frame)
                 if frame.get("body", b"").startswith(b"event:"):
+                    disconnected.set()
                     raise asyncio.CancelledError
 
             scope = {
@@ -273,6 +298,14 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             assert all(name not in denied.text for _, name in actual)
         assert not calls and not catalogue
 
+        def assert_candidates(payload: dict[str, Any]) -> None:
+            assert payload["code"] == "session_ambiguous"
+            assert payload["candidates"] == [
+                {"device_id": device_id, "name": name} for device_id, name in actual
+            ]
+            text = payload.get("text") or payload["message"]
+            assert all(name in text for _, name in actual)
+
         async def assert_refusal(target: str, *, source: str) -> None:
             refused = await client.get(f"/v1/desktop/sessions/{target}")
             phone_status, phone_body = await phone_open(target)
@@ -287,16 +320,88 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             )
             assert (refused.status_code, phone_status) == (409, 409)
             for payload in (refused.json()["detail"], json.loads(phone_body)):
-                assert payload["code"] == "session_ambiguous"
-                assert payload["candidates"] == [
-                    {"device_id": device_id, "name": name} for device_id, name in actual
-                ]
-                text = payload.get("text") or payload["message"]
-                assert all(name in text for _, name in actual)
+                assert_candidates(payload)
             assert not calls, "no session-bound read, stream open or command reached either owner"
             assert target not in daemon.table.session_subscribers
             assert not (root / "sessions" / target).exists()
             assert not list((root / "running").glob("*"))
+
+        # A alone answers while B is unpaired. Fresh cache and a unique live
+        # owner are controls for cost and actual stream admission.
+        unique_path = f"/v1/desktop/sessions/{unique}"
+        unique_desktop = await client.get(unique_path)
+        unique_status, unique_phone = await phone_open(unique)
+        assert (unique_desktop.status_code, unique_status) == (200, 200)
+        assert "Unique peer copy" in unique_desktop.text and b"Unique peer copy" in unique_phone
+        assert {device for device, _, _ in calls} == {owner_a.identity.device_id}
+        assert (owner_a.identity.device_id, "net_stream", "open") in calls
+        assert not catalogue
+
+        async with pool.session(unique, read=True) as resident, AsyncExitStack() as stream:
+            sub = resident.subscribe()
+            events = await stream.enter_async_context(
+                aclosing(resident.events(sub, epoch=None, after_seq=0))
+            )
+            assert (await anext(events))["type"] == "open"
+            assert "Unique peer copy" in json.dumps(await anext(events))
+            _seed_journal(owner_b.root, unique, ["Other stored copy"])
+            await pair_owner(owner_b, host_b, port_b)
+            moment += peer_rows.LISTING_TTL_S + 1
+            assert not catalogue  # No list poll between pairing and the actual open.
+            calls.clear()
+            users = resident.users
+            if expired_entry == "phone":
+                status, body = await phone_open(unique)
+                payload = json.loads(body) if status == 409 else {}
+            else:
+                if expired_entry == "desktop-cold":
+                    cold_pool = DesktopSessions(root)
+                    stack.push_async_callback(cold_pool.close)
+                    with monkeypatch.context() as cold:
+                        cold.setattr(desktop.state, "desktop_sessions", cold_pool)
+                        response = await client.get(unique_path)
+                    assert (unique in cold_pool.bridges) == (response.status_code == 200)
+                else:
+                    response = await client.get(unique_path)
+                status = response.status_code
+                payload = response.json().get("detail", {})
+            print("EXPIRED_PAIRED_OPEN", expired_entry, status, actual, catalogue, calls)
+            assert status == 409
+            assert_candidates(payload)
+            assert sorted(catalogue) == [device_id for device_id, _ in actual]
+            assert pool.bridges[unique] is resident and resident.users == users
+            catalogue.clear()
+            await assert_refusal(unique, source="resident/live+stored/fresh")
+            assert resident.subscribers.get(sub.id) is sub and not sub.overflow
+            assert not catalogue
+
+        if expired_entry == "desktop-resident":
+            # An authoritative B-only answer is not a collision, but it cannot
+            # admit a new request to an active A-bound bridge either.
+            moved_path = f"/v1/desktop/sessions/{moved}"
+            async with pool.session(moved, read=True) as old_bridge:
+                prior = await client.get(moved_path)
+                assert prior.status_code == 200 and "Former placement" in prior.text
+                (owner_a.root / "sessions" / moved).rename(owner_a.root / "former-placement")
+                _seed_journal(owner_b.root, moved, ["Current placement"])
+                moment += peer_rows.LISTING_TTL_S + 1
+                calls.clear()
+                catalogue.clear()
+                previous_users = old_bridge.users
+                changed = await client.get(moved_path)
+                assert changed.status_code == 409 and not calls
+                assert changed.json()["detail"]["code"] == "session_owner_changed"
+                assert pool.bridges[moved] is old_bridge and old_bridge.users == previous_users
+                assert sorted(catalogue) == [device_id for device_id, _ in actual]
+            # The now-idle binding can be retired, and a clean retry uses B.
+            assert (await client.get(moved_path)).status_code == 409
+            assert moved not in pool.bridges and not calls
+            reopened = await client.get(moved_path)
+            print("SOLE_NEW_OWNER", changed.status_code, reopened.status_code, calls)
+            assert reopened.status_code == 200 and "Current placement" in reopened.text
+            assert {device for device, _, _ in calls} == {owner_b.identity.device_id}
+            calls.clear()
+            catalogue.clear()
 
         # The snapshot starts cold; the phone then sees that real listing cached.
         peer_rows.clear_cache()
@@ -331,43 +436,15 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             assert command.status_code == 409 and command.json()["code"] == "session_ambiguous"
         assert not calls and not (root / "sessions" / sid).exists()
 
-        # A proven local journal still wins even while both peers advertise that id.
+        # A proven local journal still wins even with an expired peer collision.
         catalogue.clear()
+        moment += peer_rows.LISTING_TTL_S + 1
         _seed_journal(root, sid, ["Proven local copy"])
         local_desktop = await client.get(path)
         local_status, local_phone = await phone_open(sid)
         assert (local_desktop.status_code, local_status) == (200, 200)
         assert "Proven local copy" in local_desktop.text and b"Proven local copy" in local_phone
         assert not calls and not catalogue
-
-        # A unique live owner is a positive control for actual stream admission.
-        unique_path = f"/v1/desktop/sessions/{unique}"
-        unique_desktop = await client.get(unique_path)
-        unique_status, unique_phone = await phone_open(unique)
-        assert (unique_desktop.status_code, unique_status) == (200, 200)
-        assert "Unique peer copy" in unique_desktop.text and b"Unique peer copy" in unique_phone
-        assert {device for device, _, _ in calls} == {owner_a.identity.device_id}
-        assert (owner_a.identity.device_id, "net_stream", "open") in calls
-        assert unique in pool.bridges, "the next snapshot must test the resident bridge path"
-
-        # Once the second holder appears in a genuine listing, the resident
-        # bridge is not permission to take a new handout from the old binding.
-        _seed_journal(owner_b.root, unique, ["Other stored copy"])
-        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
-        assert (
-            not silent
-            and sorted(
-                (row.owner_device, row.owner_device_name) for row in rows if row.id == unique
-            )
-            == actual
-        )
-        assert [row.owner_device for row in rows if row.id == unique and row.live_state] == [
-            owner_a.identity.device_id
-        ]
-        calls.clear()
-        catalogue.clear()
-        await assert_refusal(unique, source="resident/live+stored")
-        assert not catalogue
 
 
 def seed(server: relay.RelayServer) -> tuple[str, bytes]:

@@ -16,7 +16,7 @@ the sidebar's two-second poll off the wire, and the answer it returns on a miss
 is guaranteed stale BY CONSTRUCTION — the id is not in it, and it cannot have
 become complete since it was read. So the miss now pays a genuine read
 (``ttl_s=0``), and the caching that remains is only the part a resolution may
-legitimately reuse: a row the listing HELD still answers without a dial.
+legitimately reuse: a row a FRESH listing held still answers without a dial.
 
 The catalogue is injected the way the producer's own tests inject it (patching
 ``projection.RelayPeerCatalog``, the one construction ``peer_rows._read`` makes
@@ -166,10 +166,16 @@ def test_a_remote_id_on_two_devices_refuses_instead_of_picking_first(
 
 
 def test_seeded_rows_do_not_confuse_memberships_with_devices(tmp_path: Path) -> None:
+    # The snapshots below merge authoritative create rows into a fresh listing.
+    peer_rows_mod.read_listing(
+        tmp_path, catalog=_Catalog([_Facts("d_aa", "laptop", reachable=True)], [])
+    )
     row = SessionRow("shared-id", 0, "private title", locality="remote", owner_device="d_aa")
     peer_rows_mod.seed_peer_row(tmp_path, row)
     peer_rows_mod.seed_peer_row(tmp_path, row._replace(owner_network_name="other network"))
-    assert remote_row_for(row.id, tmp_path).owner_device == "d_aa"
+    resolved = remote_row_for(row.id, tmp_path)
+    assert resolved is not None
+    assert resolved.owner_device == "d_aa"
 
     name = "\x1b[2Kbuild\nbox\u202e\ud800"
     for device in ("d_cc", "d_bb"):
@@ -188,6 +194,23 @@ def test_seeded_rows_do_not_confuse_memberships_with_devices(tmp_path: Path) -> 
         token not in str(caught.value) for token in ("private title", "\x1b", "\n", "\u202e")
     )
     str(caught.value).encode("utf-8")
+
+
+def test_seeded_singleton_needs_a_catalogue_read_for_id_only_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = SessionRow("shared-id", 0, "new", locality="remote", owner_device="d_aa")
+    peer_rows_mod.seed_peer_row(tmp_path, row)
+    catalogue = _relay(
+        monkeypatch,
+        _Catalog(
+            [_Facts("d_aa", "one", reachable=True), _Facts("d_bb", "two", reachable=True)],
+            [_Row(row.id, "d_aa"), _Row(row.id, "d_bb")],
+        ),
+    )
+    with pytest.raises(PeerSessionAmbiguous):
+        remote_row_for(row.id, tmp_path)
+    assert catalogue.calls == 1
 
 
 def test_silence_is_not_a_conflict_or_a_local_fallback(
@@ -213,6 +236,24 @@ def test_silence_is_not_a_conflict_or_a_local_fallback(
         resolve_owner(tmp_path, "unknown")
     assert unresolved.value.code == "remote_owner_unresolved"
     assert catalog.calls == 2
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_expired_holder_uses_absence_or_silence_from_the_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    moment = 100.0
+    monkeypatch.setattr(peer_rows_mod, "time", SimpleNamespace(monotonic=lambda: moment))
+    _relay(monkeypatch, _Catalog([_Facts("d_aa", "laptop", reachable=True)], [_Row("old", "d_aa")]))
+    assert [row.id for row in peer_rows_mod.peer_session_rows(tmp_path)] == ["old"]
+    after = _relay(monkeypatch, _Catalog([_Facts("d_aa", "laptop", reachable=answered)], []))
+    moment += peer_rows_mod.LISTING_TTL_S
+
+    row, unanswered = remote_row_and_silence("old", tmp_path)
+
+    assert row is None
+    assert [peer.device_id for peer in unanswered] == ([] if answered else ["d_aa"])
+    assert after.calls == 1
 
 
 @pytest.mark.parametrize("cached", [False, True])

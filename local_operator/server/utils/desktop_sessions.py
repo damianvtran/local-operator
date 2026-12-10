@@ -9360,6 +9360,12 @@ class PeerSessionUnreachable(Exception):
         self.row = row
 
 
+class PeerSessionOwnerChanged(Exception):
+    """A resident remote bridge is not bound to the newly resolved placement."""
+
+    code = "session_owner_changed"
+
+
 class PeerAttachmentUnavailable(Exception):
     """A row references an attachment that lives on the PEER's disk.
 
@@ -12621,7 +12627,7 @@ class DesktopSessions:
         else:
             self._handouts.pop(session_id, None)
 
-    def _evictable(self, bridge: DesktopSessionBridge) -> bool:
+    def _evictable(self, bridge: DesktopSessionBridge, *, own_handout: int = 0) -> bool:
         """Whether eviction may take ``bridge`` — asked with the pool lock held.
 
         ``users == 0`` alone is not enough once the slow halves run outside the
@@ -12629,7 +12635,8 @@ class DesktopSessions:
         ``users == 0``, and evicting it hands the next request for that session a
         SECOND bridge, since the pool no longer holds the first one. The handout
         count is that window, and asking here keeps the reservation explicit
-        instead of leaving it implied by lock ownership.
+        instead of leaving it implied by lock ownership. An admission replacing
+        its own obsolete binding may discount only its own handout.
 
         A DWELLING BRIDGE IS NOT EVICTABLE, and without that term the dwell leaks
         in the shape ``_handouts`` exists to prevent: such a bridge has
@@ -12640,7 +12647,9 @@ class DesktopSessions:
         deliberately, and taking it ends its dwell rather than leaking it.
         """
         return (
-            bridge.users == 0 and not bridge.dwelling and not self._handouts.get(bridge.session_id)
+            bridge.users == 0
+            and not bridge.dwelling
+            and self._handouts.get(bridge.session_id, 0) == own_handout
         )
 
     def _evict_one(self) -> DesktopSessionBridge | None:
@@ -12731,8 +12740,8 @@ class DesktopSessions:
         session's own durability asks for (a conversation moved home
         has a directory HERE, and the peer cache can still hold a
         listing for it for one TTL). ``remote_row_for`` is
-        cache-first, so the row the sidebar's poll already read is a
-        tuple scan, and a miss pays ONE cached projection read —
+        cache-first, so a fresh row the sidebar's poll already read is a
+        tuple scan. Expiry or a miss pays ONE bounded projection read —
         which is the read the route in front of this method used to
         make on EVERY snapshot call, including the local ones. On a
         machine in no network it answers ``None`` without opening a
@@ -13281,6 +13290,12 @@ class DesktopSessions:
                     # is a cache of the same door, so without this a refusal would be
                     # one a client could walk past by never having gone cold.
                     self.assert_admitting()
+                    if bridge.remote_row is not None:
+                        # This is a new ID-only admission, not a continuation
+                        # of the stream already bound to the resident bridge.
+                        flight = self._locate_flight(
+                            session_id, functools.partial(self._locate, session_id)
+                        )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -13344,7 +13359,26 @@ class DesktopSessions:
                 # answer true. A FOLLOWER therefore stops here: no second lookup,
                 # no second confirmation read, no lock at all. Sharing the flight
                 # is what buys that; sharing the lock never could.
+                resident = bridge
                 bridge = self.bridges.get(session_id)
+                if resident is not None:
+                    if bridge is not resident:
+                        raise KeyError("Unknown session")  # Explicitly forgotten while resolving.
+                    assert resident.remote_row is not None
+                    row = located.remote_row
+                    if row is None or row.owner_device != resident.remote_row.owner_device:
+                        # A unique new placement is not evidence of two holders,
+                        # nor permission to return the previous owner's bridge.
+                        # Retire an idle binding for the next retry only; active
+                        # users, other handouts and reconnect grace are untouched.
+                        async with self.lock:
+                            if (
+                                self.bridges.get(session_id) is resident
+                                and self._evictable(resident, own_handout=1)
+                                and not resident._within_stream_grace()
+                            ):
+                                evicted = self.bridges.pop(session_id)
+                        raise PeerSessionOwnerChanged
                 if bridge is None:
                     # Reconstructed from the durable evidence BEFORE the bridge can
                     # be handed out, so the doubt survives the eviction and restart
@@ -13408,14 +13442,6 @@ class DesktopSessions:
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
-            if flight is None and bridge.remote_row is not None:
-                from local_operator.session.remote_open import cached_remote_row_for
-
-                # A fresh list can expose a conflict after the bridge was
-                # built. Do not hand out that old binding for a new ID-only
-                # request. Check outside the lock without another fan-out or
-                # tearing down a viewer already holding the bridge.
-                cached_remote_row_for(session_id, self.root)
             if ingress_trace is not None:
                 await bridge.acquire(
                     read=read, control_only=control_only, ingress_trace=ingress_trace

@@ -231,15 +231,6 @@ def _unique_holder(
     return holders[0] if holders else None
 
 
-def cached_remote_row_for(
-    session_id: str, root: Path, *, owner_device: str = ""
-) -> "SessionRow | None":
-    """Resolve a cached holder or refuse a known conflict without a relay read."""
-    from local_operator.session.peer_rows import peer_session_holders
-
-    return _unique_holder(session_id, peer_session_holders(session_id, root), owner_device)
-
-
 def remote_row_and_silence(
     session_id: str, root: Path, *, owner_device: str = ""
 ) -> tuple["SessionRow | None", tuple["UnansweredPeer", ...]]:
@@ -257,22 +248,32 @@ def remote_row_and_silence(
     one call, one dial, one answer — true by construction rather than by a
     duration argument.
 
-    Cache first, and ONE genuine read (``ttl_s=0``) on a miss when there is no
-    local directory. Both paths consider all holders in their snapshot before
-    selecting a row. Silence alone is not evidence of a second holder, just as
-    it isn't proof of absence. A known conflict must not become ``None``, which
-    callers could take as permission to open locally. ``owner_device`` is only
+    Fresh cache first, and ONE genuine read (``ttl_s=0``) on expiry or a miss
+    when there is no local directory. An expired or seeded-only catalogue
+    cannot establish that a holder is unique. Both paths consider all holders
+    in their snapshot before selecting a row. Silence alone is not evidence of
+    a second holder, just as it isn't proof of absence. A known conflict must
+    not become ``None``, which callers could take as permission to open locally.
+    ``owner_device`` is only
     for an existing owner-bound address (e.g. an indexed attachment); it does
     not grant access and limits both the returned row and any silence.
 
     Blocking: call off the loop.
     """
-    from local_operator.session.peer_rows import read_listing, session_holders
+    from local_operator.session.peer_rows import (
+        cached_listing,
+        read_listing,
+        session_holders,
+    )
 
     root = Path(root)
-    row = cached_remote_row_for(session_id, root, owner_device=owner_device)
-    if row is not None:
-        return row, ()
+    # An exact address does not depend on catalogue-wide uniqueness. It still
+    # needs a genuine read on a miss, for that owner's absence versus silence.
+    cached = cached_listing(root, fresh_only=not owner_device)
+    if cached is not None:
+        row = _unique_holder(session_id, session_holders(session_id, cached[0]), owner_device)
+        if row is not None:
+            return row, ()
     if (root / "sessions" / session_id).is_dir():
         return None, ()
     rows, unanswered = read_listing(root, ttl_s=0)
@@ -287,8 +288,8 @@ def remote_row_and_silence(
 def remote_row_for(session_id: str, root: Path) -> "SessionRow | None":
     """The peer's row for ``session_id``, or ``None`` when it is not a peer's.
 
-    Cache first (the producer the sidebar's poll fills), and ONE read only when
-    this device holds no directory for the id — the same policy the TUI's guard
+    Fresh cache first (the producer the sidebar's poll fills), and ONE read only
+    when this device holds no directory for the id — the same policy the TUI's guard
     used, so a local resume never waits on a peer.
 
     THAT ONE READ IS A GENUINE READ (``ttl_s=0``). A miss means the cached

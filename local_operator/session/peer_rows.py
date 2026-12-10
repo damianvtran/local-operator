@@ -263,7 +263,7 @@ def listing_age_s(root: Path | None = None, *, now: float | None = None) -> floa
 
 
 def cached_listing(
-    root: Path | None = None,
+    root: Path | None = None, *, fresh_only: bool = False
 ) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]] | None:
     """The cached ``(rows, unanswered)`` for ``root``, or ``None``; a PEEK, never a read.
 
@@ -272,9 +272,12 @@ def cached_listing(
     the entry is stamped with the read's START, so a read that takes the TTL
     lands already stale, and ringing the list for an unchanged answer made the
     open stream's rebuild start the next read, back to back.
+
+    ``fresh_only`` checks the timestamp of the exact snapshot returned. A
+    separate age check could certify stale rows with a concurrent poll's clock.
     """
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None:
+    if cached is None or (fresh_only and time.monotonic() - cached[0] >= LISTING_TTL_S):
         return None
     return cached[1], cached[2]
 
@@ -397,10 +400,10 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     just-created conversation was refused with "This conversation no longer
     exists, so your message wasn't sent", and the id resolved only when the
     next federated sidebar read landed. The create's own reply is authoritative
-    local knowledge, so the route that holds it merges the row in here: the very
-    next resolution finds it with zero wire cost (the miss path's live read —
-    ``remote_open.remote_row_for``'s ``ttl_s=0`` — remains the fallback for
-    every id no reply announced).
+    local knowledge, so the route that holds it merges the row in here. Lookups
+    find it without a dial when already owner-bound or backed by a fresh
+    listing. Without either, an ID-only open must discover whether another
+    device also holds that id.
 
     MERGE; A ONE-ROW ENTRY NEVER ANSWERS A LISTING. A cache entry is this
     module's ONE answer about the whole mesh, so it is only ever built from a

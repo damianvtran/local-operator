@@ -259,9 +259,13 @@ async def test_id_only_attachment_cannot_choose_the_holder_in_the_library_index(
     from local_operator.resume import SessionRow
     from local_operator.server.utils.desktop_sessions import indexed_owner
     from local_operator.session import peer_rows
+    from tests.unit.session.test_peer_rows import _Catalog, _Facts
 
     client, root = transcript
     assert indexed_owner(root, SID) == OWNER
+    peer_rows.read_listing(
+        root, catalog=_Catalog([_Facts(OWNER, "Indexed owner", reachable=True)], [])
+    )
     row = SessionRow(SID, 0, "Indexed journal", locality="remote", owner_device=OWNER)
     peer_rows.seed_peer_row(root, row)
     peer_rows.seed_peer_row(root, row._replace(owner_device="d_other"))
