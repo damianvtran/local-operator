@@ -2769,13 +2769,14 @@ def _rank_target(
     if target.climbs:
         # S2-5b: say where the ``..`` starts from, not that it is inside it.
         notes.append(f"climbs out of {target.path} by an unknown amount (unresolved)")
-    elif is_opaque and target.scratch_label:
+    elif is_opaque and target.scratch_label and not target.opaque_contained:
         # Display only (``resolve._ScratchMktempValue``): name the file and why
         # it is unverified, instead of a bare directory the judge cannot place.
+        # A contained one ranks like PR #4116's proof and needs no note.
         notes.append(
             f"a write to {target.scratch_label}, in a directory this command creates "
-            "with mktemp in this session's own scratchpad, after a program the guard "
-            "cannot model ran and could have re-linked it (opaque)"
+            "with mktemp in this session's own scratchpad, while a program the guard "
+            "cannot model runs in the same command and could re-link it (opaque)"
         )
     elif is_opaque:
         notes.append("contains an unresolvable substitution or variable (opaque)")

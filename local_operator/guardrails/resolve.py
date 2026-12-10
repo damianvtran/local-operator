@@ -41,7 +41,7 @@ import re
 import shutil
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -165,16 +165,23 @@ class _ScratchMktempValue(str):
     and only for a ``>``, ``>>`` or ``tee`` write of a literal leaf inside the
     directory:
 
-    * ``clean`` and ``_Walker.unmodelled_seen`` still False: no unmodelled
-      program or uncontained write has run in this command, before the
-      assignment or since. The write gets the proven fresh binding's shape
-      (contained), so it ranks like PR #4116's proof. Only shapes that rebind
-      no variable and run no unmodelled code keep this: pipelines of modelled
-      stages, ``set +e``, plain ``export`` and ``printf``, ``[[ ]]``, ``test``.
-    * otherwise such a program ran. It may have re-linked the directory
-      (#4116's reviewed invariant), so the write stays uncontained and HIGH,
-      but it is named at ``<parent>`` (and, in the reason, as
-      ``<template>/<leaf>``), not at the cwd.
+    * nothing unmodelled runs ANYWHERE in this command (``clean`` at the
+      mint, and ``_Walker.unmodelled_seen`` still False when the whole walk
+      ends, see ``_Walker.settle_scratch_writes``): the write gets the proven
+      fresh binding's shape (contained), so it ranks like PR #4116's proof.
+      Only shapes that rebind no variable and run no unmodelled code keep
+      this: pipelines of modelled stages, ``set +e``, plain ``export`` and
+      ``printf``, ``[[ ]]``, ``test``, each with no prefix assignment and no
+      wrapper.
+    * otherwise such a program runs somewhere in the command. It may re-link
+      the directory before the write (#4116's reviewed invariant) or, in a
+      later pipeline stage, a ``&`` job, a coproc or a process substitution,
+      WHILE the write runs (PR #5068 review F1), so the write stays
+      uncontained and HIGH, but it is named at ``<parent>`` (and, in the
+      reason, as ``<template>/<leaf>``), not at the cwd. Whole-command, not
+      per-pipeline: a brace or subshell group piped into a program, or a
+      ``&`` job escaping a ``$( … )``, makes the concurrent group impossible
+      to delimit reliably from the text.
 
     Like :class:`_FreshDirValue` it is out-of-band: command text cannot forge a
     type, and any string operation returns a plain ``str``. Anything that can
@@ -219,6 +226,23 @@ _ERREXIT_SAFE_BUILTINS = frozenset(
     {":", "[", "test", "true", "false", "echo", "printf", "pwd", "umask", "cd"}
     | {"mapfile", "readarray", "export"}
 )
+#: Programs that can make a link (or move/extract one into place) at a path
+#: they are handed, so a later write through that path lands wherever the
+#: link points. Any of them given a word through a ``_ScratchMktempValue``
+#: voids re-anchoring for that binding (``_Walker.scratch_linked``),
+#: independently of whether the program also counts as unmodelled (PR #5068
+#: security review, condition 2: ``ln -s ~/.local-operator/config.yml
+#: "$r/k"; tee "$r/k"`` must never rest on ``ln`` being unmodelled).
+_LINK_MAKERS = frozenset(
+    {"ln", "gln", "link", "mv", "gmv", "cp", "gcp", "install", "ginstall", "rsync"}
+    | {"tar", "gtar", "bsdtar", "unzip", "ditto", "cpio", "pax"}
+)
+#: ``<(`` or ``>(`` anywhere: see ``_Walker.walk``'s ``weak_command``.
+_PROCESS_SUBSTITUTION_RE = re.compile(r"[<>]\(")
+#: printf conversions that only format an argument. Anything else (``%n`` with
+#: any flags, width or length modifiers, ``%(fmt)T``, a ``*`` width or a
+#: ``N$`` position) is treated as a possible variable rebind.
+_PRINTF_SAFE_CONVERSION_RE = re.compile(r"%[-+ #0']*[0-9]*(?:\.[0-9]*)?[sdiuxXocbqQfFeEgGaA]")
 
 
 #: Prefix of a ``for VAR in <glob>`` binding: ``FOR_GLOB_MARK + <key> +
@@ -1284,13 +1308,18 @@ def _errexit_piece(text: str) -> bool:
 
 
 def _printf_rebinds_nothing(raw_words: list[_RawWord], words: list[Expanded]) -> bool:
-    """A bare ``printf FORMAT …`` with no ``-v`` and no ``%n`` conversion.
+    """A bare ``printf FORMAT …`` whose every conversion is known not to assign.
 
     The fresh proof preserves only formats without any ``n`` (so
     ``'evidence=%s\\n'`` ends it), which is right for that proof. For the
     weaker binding the question is narrower: can this printf rebind a
-    variable? Only through ``-v`` or a ``%n`` conversion (bash 5.2:
-    ``printf %n X`` sets ``X=0``). Both need a literal format word to rule out.
+    variable? Through ``-v`` or a ``%n`` conversion (bash 5.2: ``printf %n X``
+    sets ``X=0``). bash skips any run of length modifiers before the
+    conversion, so ``%hhn``/``%lln``/``%-5Ln`` assign too (PR #5068 security
+    review F1). Rather than recognising every ``n`` spelling, the format must
+    consist only of ``_PRINTF_SAFE_CONVERSION_RE`` conversions and ``%%``:
+    anything else, an option word, or a format that is not literal text is a
+    possible rebind.
     """
     if (
         len(words) < 2
@@ -1303,10 +1332,19 @@ def _printf_rebinds_nothing(raw_words: list[_RawWord], words: list[Expanded]) ->
     fmt = raw_words[1]
     if fmt.broken or not all(p.kind in ("bare", "sq", "dq") for p in fmt.parts):
         return False
-    if any("$" in p.text or "`" in p.text for p in fmt.parts if p.kind != "sq"):
+    # Unquoted or double-quoted text may expand (``$``, backticks), glob or
+    # brace-expand into another format, or lose a backslash to the shell.
+    if any(
+        any(c in p.text for c in "$`\\") or (p.kind == "bare" and any(c in p.text for c in "*?[{~"))
+        for p in fmt.parts
+        if p.kind != "sq"
+    ):
         return False
-    text = "".join(p.text for p in fmt.parts).replace("%%", "")
-    return re.search(r"%[^a-zA-Z%]*[a-zA-Z]?n", text) is None and "%n" not in text
+    text = "".join(p.text for p in fmt.parts)
+    if words[1].text != text:
+        return False
+    rest = _PRINTF_SAFE_CONVERSION_RE.sub("", text.replace("%%", ""))
+    return "%" not in rest
 
 
 def _is_mktemp(body: str) -> bool:
@@ -4626,10 +4664,16 @@ class _Walker:
         #: piece by piece, at this depth-0 piece (``_walk_pieces``).
         self.weak_command = False
         self.weak_scope = False
-        #: An unmodelled program or uncontained write has run in this command
-        #: (``_ScratchMktempValue``). A sticky bool, not a count, so the shell
+        #: An unmodelled program, a possible variable rebind or an uncontained
+        #: write has been walked in this command (``_ScratchMktempValue``);
+        #: read again after the whole walk (``settle_scratch_writes``), since a
+        #: later one may run concurrently. A sticky bool, not a count, so the shell
         #: function call memo (``_call_memo_key``) still settles repeated calls.
         self.unmodelled_seen = False
+        #: ``_ScratchMktempValue.template``s a link-making program was handed
+        #: (``_note_scratch_link``); ``scratch_linked_all``: possibly any.
+        self.scratch_linked: set[str] = set()
+        self.scratch_linked_all = False
         self.scratch_parent = env.get("LOCAL_OPERATOR_SCRATCHPAD", "")
         self.result = Resolution()
         #: Non-read-only programs an earlier part of THIS command runs (each
@@ -4816,10 +4860,16 @@ class _Walker:
                 # called, and a heredoc body may be shell input. An inherited
                 # ``lastpipe`` would run ``… | read r`` in this shell, and the
                 # walker does not model that.
+                # Process substitution runs concurrently, and in a redirect
+                # position (``tee "$r/k" > >(node evil "$r")``) its body is
+                # not walked at all, so it could never set ``unmodelled_seen``
+                # (PR #5068 review F1). Any ``<(``/``>(`` in the text, even
+                # quoted, keeps main's ranking.
                 self.weak_command = (
                     not lexed.open
                     and not any(lexed.bodies)
                     and not startup_code
+                    and not _PROCESS_SUBSTITUTION_RE.search(command)
                     and not _MAY_DEFINE_FUNCTION_RE.search(command)
                     and "lastpipe" not in str(self.state.env.get("BASHOPTS") or "")
                 )
@@ -5570,9 +5620,15 @@ class _Walker:
             # their effects. Invalidate all copies before accepting any binding.
             # A plain ``export NAME[=value]…`` (no option) installs none of
             # those; its assignments are tracked one by one below.
-            plain_export = name == "export" and all(
-                not w.opaque and (_NAME_RE.fullmatch(w.text) or _ASSIGN_RE.match(w.text))
-                for w in words[1:]
+            # A prefix assignment (``r=x export Y``) may persist for a special
+            # builtin (POSIX mode): any prefix drops the keep.
+            plain_export = (
+                name == "export"
+                and not raw_assigns
+                and all(
+                    not w.opaque and (_NAME_RE.fullmatch(w.text) or _ASSIGN_RE.match(w.text))
+                    for w in words[1:]
+                )
             )
             self._forget_fresh_directories(scratch="keep" if plain_export else "drop")
             nameref = any(
@@ -5604,7 +5660,10 @@ class _Walker:
             if [w.text for w in words] != ["set", "-euo", "pipefail"]:
                 # ``set ±e`` toggles errexit for LATER commands only; it cannot
                 # rebind a variable an earlier assignment already set.
-                errexit = [w.text for w in words] in (["set", "+e"], ["set", "-e"])
+                errexit = not raw_assigns and [w.text for w in words] in (
+                    ["set", "+e"],
+                    ["set", "-e"],
+                )
                 self._forget_fresh_directories(scratch="keep" if errexit else "drop")
             self._set_options(words[1:])
             return
@@ -5678,6 +5737,7 @@ class _Walker:
         name = os.path.basename(words[0].text)
         args = words[1:]
         self._note_opaque_link(name, args)
+        self._note_scratch_link(name, args)
         # An inline assignment of a pager/git variable can run a program even
         # under a read-only subcommand (``GIT_PAGER=sh git log``).
         assigned = [a.split("=", 1)[0] for a in raw_assigns]
@@ -5729,7 +5789,14 @@ class _Walker:
         ):
             # A child process may re-link files but never rebind this shell's
             # variables; builtins may (see ``_scratch_level``).
-            self._forget_fresh_directories(scratch=self._scratch_level(name, words, raw_words))
+            self._forget_fresh_directories(
+                scratch=self._scratch_level(
+                    name,
+                    words,
+                    raw_words,
+                    plain=not raw_assigns and len(unpeeled) == len(words),
+                )
+            )
         if not readonly:
             exempt = self._touch(name, args) | _read_inputs(name, args)
             # The program word too: after ``env``/``xargs`` peeling a path can
@@ -6034,7 +6101,10 @@ class _Walker:
         ``fresh_scope`` ends in every case, exactly as before.
         """
         self.fresh_scope = False
-        if scratch == "attribute":
+        if scratch != "keep":
+            # "drop" too: whatever may rebind a variable may also run code
+            # (``eval``, ``source``, a ``"$cmd"`` word), concurrently with an
+            # earlier pipeline stage's write (``tee "$r/k" | eval "$X"``).
             self.unmodelled_seen = True
         for key, value in list(self.state.env.items()):
             # A plain value's \x03 is literal text (B1): opaquing it would turn
@@ -6057,11 +6127,22 @@ class _Walker:
             elif scratch == "drop" and isinstance(value, _ScratchMktempValue):
                 self.state.env[key] = OPAQUE_MARK
 
-    def _scratch_level(self, name: str, words: list[Expanded], raw_words: list[_RawWord]) -> str:
-        """``_forget_fresh_directories`` level for a program that ends the proof."""
+    def _scratch_level(
+        self, name: str, words: list[Expanded], raw_words: list[_RawWord], *, plain: bool
+    ) -> str:
+        """``_forget_fresh_directories`` level for a program that ends the proof.
+
+        ``plain``: no prefix assignment and no wrapper was peeled off. Only a
+        plain command can ``"keep"`` (PR #5068 review F2/F3): ``PATH=$EVIL
+        tee``, ``env PATH=/tmp/evil tee``, ``command``/``exec``/``nice tee``
+        or ``LD_PRELOAD=… tee`` run a program the identity check never saw,
+        and an assignment before a special builtin may persist.
+        """
         if words[0].opaque:
             return "drop"
         external = "/" in words[0].text or name not in _SHELL_BUILTINS
+        if not plain:
+            return "attribute" if external else "drop"
         if external:
             # ``tee`` only opens its operands for writing and plants no links.
             # Only the root-owned system ``tee`` counts, under the inherited PATH.
@@ -6076,6 +6157,13 @@ class _Walker:
         # Builtins that read and test but never assign: ``${x:=}`` and
         # arithmetic in their words are dropped before this (``_segment``).
         if name in ("[[", "test", "[", "true", "false", "exit"):
+            return "keep"
+        # ``umask 077`` (the incident's first command) only sets the file
+        # mode mask. Since "drop" now also counts as unmodelled, it must stay
+        # a keep, or a mint after it could never be contained.
+        if name == "umask" and all(
+            not w.opaque and re.fullmatch(r"[0-7]{1,4}|-S|-p", w.text) for w in words[1:]
+        ):
             return "keep"
         if name == "printf" and _printf_rebinds_nothing(raw_words, words):
             return "keep"
@@ -6204,11 +6292,16 @@ class _Walker:
         still HIGH, but named where it really is instead of at the cwd.
         Anything else is ``None``, and the caller keeps main's opaque word: a
         glob, an empty or loop-fanned part, a second unknown, ``.``/``..``, a
-        pad variable the command re-pointed, or a link this command made at or
-        under the parent.
+        pad variable the command re-pointed, an UNQUOTED reference (IFS
+        splits it), a link this command made at or under the parent, or a
+        link-making program handed the directory (``scratch_linked``).
+        The containment is provisional until ``settle_scratch_writes``.
         """
         if (
             len(exp.scratch_refs) != 1
+            # PR #5068 review F3/F2: an unquoted ``$r`` is field-split on IFS
+            # (``IFS=-``/``IFS=/``), so the real operands are other words.
+            or not all(ref[5] for ref in exp.refs)
             or exp.pattern is not None
             or exp.empty
             or exp.vanished
@@ -6234,9 +6327,15 @@ class _Walker:
                 or p.startswith(parent.rstrip("/") + "/")
                 for p in self.linked
             )
+            # A link-making program was handed this binding (or ran from a cwd
+            # the walker cannot place): the leaf may be any file now.
+            or self.scratch_linked_all
+            or template in self.scratch_linked
         ):
             return None
         shift = len(parent) + 1
+        # Provisional: ``settle_scratch_writes`` voids it if anything
+        # unmodelled runs LATER in the command, possibly concurrently.
         contained = clean and not self.unmodelled_seen
         return dataclasses.replace(
             exp,
@@ -6245,8 +6344,24 @@ class _Walker:
             opaque_contained=contained,
             refs=[(n, ts + shift, te + shift, ps, pe, q) for n, ts, te, ps, pe, q in exp.refs],
             scratch_refs=[],
-            scratch_label=None if contained else template + exp.text[1:],
+            scratch_label=template + exp.text[1:],
         )
+
+    def settle_scratch_writes(self, targets: Iterable[Target]) -> None:
+        """Void provisional containment once the whole command has been walked.
+
+        ``_own_scratch_write`` can only see what ran BEFORE a write. A later
+        pipeline stage (``tee "$r/k" | node evil "$r"``), a ``&`` job, a
+        coproc or a process substitution runs WHILE it, and can re-link the
+        directory first (PR #5068 review F1, reproduced against a real
+        ``config.yml``). So a write is contained only if nothing unmodelled
+        runs anywhere in the command.
+        """
+        if not self.unmodelled_seen:
+            return
+        for target in targets:
+            if target.scratch_label and target.opaque_contained:
+                target.opaque_contained = False
 
     def _invalidate(self, name: str) -> None:
         """Forget ``name``'s value: a builtin or construct the walker does not
@@ -7894,6 +8009,51 @@ class _Walker:
         for spelled in (target.path, os.path.normpath(raw) if raw else None):
             if spelled:
                 self._name(spelled)
+
+    def _note_scratch_link(self, name: str, args: list[Expanded]) -> None:
+        """Record which ``_ScratchMktempValue`` directories a link-maker may reach.
+
+        Explicit, so ``_own_scratch_write`` never re-anchors a write whose
+        leaf this command may have made a link (``ln``, hard or symbolic,
+        ``cp -l``/``-s``, ``mv`` of a link, an archive extract), whatever
+        ``unmodelled_seen`` says. Every argument counts, not just the
+        destination: ``ln -st "$r" X``, ``cp -t``, a bare directory operand.
+        An argument that could name the directory without a recorded
+        reference (an opaque or glob word, or any word from a cwd the walker
+        cannot place) voids every binding.
+        """
+        if name not in _LINK_MAKERS:
+            return
+        parents = {
+            value.template: os.path.dirname(value.template)
+            for value in self.state.env.values()
+            if isinstance(value, _ScratchMktempValue)
+        }
+        cwd = self.state.cwd
+        if cwd is None or OPAQUE_MARK in cwd or self.state.cwd_later_unknown:
+            self.scratch_linked_all = True
+            return
+        for word in args:
+            if word.scratch_refs:
+                self.scratch_linked.update(template for template, _ in word.scratch_refs)
+                # ``"$r/../$X"`` or a glob beside the binding may reach a sibling.
+                if (
+                    word.pattern is not None
+                    or word.text.count(OPAQUE_MARK) != len(word.scratch_refs)
+                    or ".." in word.text.split("/")
+                ):
+                    self.scratch_linked_all = True
+                    return
+                continue
+            if word.opaque or word.pattern is not None or OPAQUE_MARK in word.text:
+                self.scratch_linked_all = True
+                return
+            if word.text.startswith("-"):
+                continue
+            path = os.path.normpath(os.path.join(cwd, word.text))
+            for template, parent in parents.items():
+                if path == parent or path.startswith(parent.rstrip("/") + "/"):
+                    self.scratch_linked.add(template)
 
     def _note_opaque_link(self, name: str, args: list[Expanded]) -> None:
         """Record the literal prefix of an opaque link/move/copy operand.
@@ -10348,6 +10508,11 @@ def _walk_once(
         walker.result.opaque_reasons.append(f"resolver error: {type(exc).__name__}")
     finally:
         _CWD_MODEL.reset(token)
+    # After the WHOLE walk: a later program may run concurrently with an
+    # earlier write (``_Walker.settle_scratch_writes``).
+    walker.settle_scratch_writes(
+        [*walker.result.targets, *walker.result.touched, *walker.case_argv_targets]
+    )
     return _Pass(walker.result, model.engaged, walker.case_argv_targets)
 
 

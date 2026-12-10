@@ -2229,7 +2229,12 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             or t.empty
             or t.credential_derived
         ):
-            unverifiable.append(ranked.path)
+            # PR #5068 review F5: a write re-anchored into this session's own
+            # mktemp scratch dir is named by its file, not by the pad itself.
+            # Display only; ``unverifiable`` is otherwise just tested for
+            # emptiness.
+            label = t.scratch_label if t.opaque and not t.opaque_contained else None
+            unverifiable.append(label or ranked.path)
             continue
         if t.pattern is not None:
             try:

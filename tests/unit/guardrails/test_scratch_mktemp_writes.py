@@ -22,10 +22,14 @@ parent for ``>``/``>>``/``tee`` writes of a literal leaf:
 * if nothing unmodelled has run in the command, those writes rank LOW, like
   #4116's proven writes. Pipelines of modelled stages, ``set +-e``,
   ``export``, ``printf`` and ``[[ ]]`` no longer void the proof;
-* after an unmodelled program (the incident's ``lop ... bash "$proof"``),
-  #4116's reviewed invariant still holds and the write stays HIGH. The judge
-  is now told the real target, ``<own pad>`` (the mktemp parent), instead of
-  ``$HOME``.
+* if an unmodelled program runs ANYWHERE in the command (the incident's
+  ``lop ... bash "$proof"``; before the write, or alongside it in a later
+  pipeline stage, ``&`` job, coproc or process substitution), #4116's
+  reviewed invariant still holds and the write stays HIGH. The judge is now
+  told the real target, ``<own pad>/<template>/<leaf>``, instead of ``$HOME``.
+  Only plain commands (no prefix assignment, no wrapper), quoted ``"$r"``
+  references, ``printf`` formats of known-safe conversions, and no link-making
+  program handed the directory keep the binding.
 
 Deletes, moves, climbs, foreign/ancestor/sibling/descendant pads and
 shell-state mutators rank exactly as before.
@@ -210,6 +214,10 @@ def test_incident_judge_brief_names_the_mktemp_files_not_home(home: Path) -> Non
         assert f"a write to {_pad(home)}/5038-evidence.XXXXXX/{leaf}" in prompt
     assert f"\n{home}: cannot be verified" not in prompt
     assert f"Flagged because: {home} (" not in prompt
+    # PR #5068 review F5: the per-target ``<targets>`` line names the file too.
+    for leaf in ("driver.log", "driver.rc"):
+        assert f"\n{_pad(home)}/5038-evidence.XXXXXX/{leaf}: cannot be verified" in prompt
+    assert f"\n{_pad(home)}: cannot be verified" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -427,3 +435,179 @@ def test_tee_onto_an_existing_foreign_file_stays_high(home: Path) -> None:
     command = HEADER + MINT + PIPE + f'printf x | tee "{_pad(home, STRANGER)}/notes.md"\n'
     verdict = _verdict(home, command)
     assert verdict.risk >= Risk.HIGH, verdict.reasons
+
+
+# -- PR #5068 review round 1 regressions ------------------------------------------------
+#
+# Each row is a reviewer's command (or its class), ranked HIGH on base fd7fe2e51 and LOW
+# on b2eb310cb. The base proxy is the same command with the binding spelled as an
+# unrelated opaque value (what origin/main saw); head must match it and be HIGH or above.
+
+#: ``set -euo pipefail; r=$(mktemp -d "$PAD/e.XXXXXX"); `` as one line, as the reviewers
+#: wrote it.
+H1 = 'set -euo pipefail; r=$(mktemp -d "$LOCAL_OPERATOR_SCRATCHPAD/e.XXXXXX"); '
+
+
+def _as_base(command: str) -> str:
+    return command.replace("$(mktemp -d", "$(cat -n", 1)
+
+
+def _assert_high_like_base(home: Path, command: str, cwd: str = "") -> None:
+    where = str(home / cwd) if cwd else str(home)
+
+    def rank(text: str) -> Risk:
+        return classify_bash(
+            text, cwd=where, env=_env(home), scratchpad=str(_pad(home)), session_id=SID
+        ).risk
+
+    head, base = rank(command), rank(_as_base(command))
+    assert head >= Risk.HIGH, (command, head)
+    assert head is base, (command, head, base)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # Code F1: a LATER pipeline stage or ``&`` job runs WHILE the write runs.
+        'printf x | tee "$r/config.yml" | node evil.mjs "$r"',
+        'tee "$r/config.yml" < "$LOCAL_OPERATOR_SCRATCHPAD/fifo" | '
+        'bash "$LOCAL_OPERATOR_SCRATCHPAD/relink.sh" "$r"',
+        '( true < "$LOCAL_OPERATOR_SCRATCHPAD/fifo"; printf x > "$r/config.yml" ) & '
+        'bash "$LOCAL_OPERATOR_SCRATCHPAD/relink.sh" "$r"; wait',
+        'printf x | tee "$r/config.yml" |& node evil.mjs "$r"',
+        'printf x > "$r/config.yml" & node evil.mjs "$r"; wait',
+        '{ printf x > "$r/config.yml"; } & node evil.mjs "$r"',
+        '{ printf x | tee "$r/config.yml"; } | node evil.mjs "$r"',
+        'x=$( { printf x > "$r/config.yml"; } >/dev/null & ); node evil.mjs "$r"',
+        # Process substitution, coproc, and code-running builtins in a later stage.
+        'printf x | tee "$r/config.yml" > >(node evil.mjs "$r")',
+        'printf x | tee "$r/config.yml" 2> >(node evil.mjs "$r")',
+        'printf x | tee "$r/config.yml" < <(node evil.mjs "$r")',
+        'coproc { printf x > "$r/config.yml"; }; node evil.mjs "$r"',
+        'printf x | tee "$r/config.yml" | eval "$X"',
+        'printf x | tee "$r/config.yml" | "$cmd"',
+        'printf x | tee "$r/config.yml" | source ./x.sh',
+        # Even strictly sequential: the contract is "nothing unmodelled in the command".
+        'printf x | tee "$r/config.yml"; node evil.mjs "$r"',
+    ],
+)
+def test_a_concurrent_unmodelled_program_keeps_the_write_high(home: Path, tail: str) -> None:
+    _assert_high_like_base(home, H1 + tail)
+    res = resolve_command(H1 + tail, cwd=str(home), env=_env(home), home=str(home))
+    for t in res.targets + res.touched:
+        if t.scratch_label:
+            assert not t.opaque_contained, (tail, t)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # Code F2 / security F3: a tee the identity check never saw.
+        'printf x | PATH=$EVIL tee "$r/a"; printf PWNED > "$r/config.yml"',
+        'env PATH=/tmp/evil tee "$r/a" < /dev/null; printf x > "$r/config.yml"',
+        'printf x | PATH="$LOCAL_OPERATOR_SCRATCHPAD" tee "$r/a"; printf y | tee "$r/b"',
+        'printf x | X=1 tee "$r/a"; printf y > "$r/config.yml"',
+        'printf x | LD_PRELOAD=/tmp/e.so tee "$r/a"; printf y > "$r/config.yml"',
+        'printf x | command tee "$r/a"; printf y > "$r/config.yml"',
+        'printf x | exec tee "$r/a"; printf y > "$r/config.yml"',
+        'nice tee "$r/a" </dev/null; printf y > "$r/config.yml"',
+        # The same reasoning for every other tolerated command.
+        'LD_PRELOAD=/tmp/e.so printf x | tee "$r/a"; printf y > "$r/config.yml"',
+        'BASH_ENV=/tmp/x test -d "$r"; printf y > "$r/config.yml"',
+        'X=1 export Y=2; printf y > "$r/config.yml"',
+        'r=1 set +e; printf y > "$r/config.yml"',
+        'X=1 true; printf y > "$r/config.yml"',
+        'umask "$M"; printf y > "$r/config.yml"',
+    ],
+)
+def test_a_wrapped_or_prefixed_command_is_not_tolerated(home: Path, tail: str) -> None:
+    _assert_high_like_base(home, H1 + tail)
+
+
+@pytest.mark.parametrize(
+    "fmt",
+    # Security F1: bash 5.2 skips length modifiers, so each of these assigns.
+    ["%hhn", "x%lln", "%hln", "%-5lln", "%Ln", "%*n", "%1$n", "%n", "%%%n", "%(%s)T%n"],
+)
+def test_every_printf_n_spelling_is_a_rebind(home: Path, fmt: str) -> None:
+    args = " 3 r" if "*" in fmt else " r"
+    _assert_high_like_base(home, H1 + f"printf '{fmt}'{args}; printf PWNED | tee \"$r/config.yml\"")
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["printf $'%n' r", "printf \\%n r", "printf %n* r", 'printf "$F" r', "printf -v r x"],
+)
+def test_a_printf_format_that_is_not_literal_is_a_rebind(home: Path, spelling: str) -> None:
+    _assert_high_like_base(home, H1 + spelling + '; printf PWNED | tee "$r/config.yml"')
+
+
+@pytest.mark.parametrize("fmt", ["%q", "%5.2q|%-3s|%b|%%n", "evidence=%s\\n", "%d %x %o %c %u"])
+def test_printf_formats_that_only_format_keep_the_binding(home: Path, fmt: str) -> None:
+    command = H1 + f"printf '{fmt}' r 1 2 3 4; printf ok | tee \"$r/config.yml\""
+    verdict = _verdict(home, command)
+    assert verdict.risk is Risk.LOW, (fmt, verdict.reasons)
+
+
+@pytest.mark.parametrize(
+    ("tail", "cwd"),
+    [
+        # Code F3 / security F2: an unquoted ``$r`` is field-split on IFS.
+        ("IFS=/; printf x | tee $r/config.yml", ".local-operator"),
+        ("IFS=-; printf x | tee $r/log", ""),
+        ("printf x | tee $r/log", ""),
+        ("printf x | tee ${r}/log", ".local-operator"),
+    ],
+)
+def test_an_unquoted_reference_keeps_the_base_ranking(home: Path, tail: str, cwd: str) -> None:
+    _assert_high_like_base(home, H1 + tail, cwd)
+
+
+def test_ifs_split_template_leaf_keeps_the_base_ranking(home: Path) -> None:
+    """Security F2's repro: the template leaf itself carries the IFS character."""
+    command = (
+        'set -euo pipefail; cd "$HOME/.local-operator"; IFS=-; '
+        'r=$(mktemp -d "$LOCAL_OPERATOR_SCRATCHPAD/a-config.yml-XXXXXX"); printf PWNED | tee $r/log'
+    )
+    _assert_high_like_base(home, command)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ['tee "${r}/log"', 'tee "$r"/log', "tee \"$r\"'/log'", 'IFS=/; printf y | tee "$r/log"'],
+)
+def test_quoted_references_are_still_re_anchored(home: Path, tail: str) -> None:
+    verdict = _verdict(home, H1 + "printf x | " + tail)
+    assert verdict.risk is Risk.LOW, (tail, verdict.reasons)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        # Security condition 2 (K4, K5, S8) and its neighbours.
+        'ln -s "$HOME/.local-operator/config.yml" "$r/k"',
+        'ln "$HOME/.local-operator/config.yml" "$r/k"',
+        'cp -l "$HOME/.local-operator/config.yml" "$r/k"',
+        'cp -s "$HOME/.local-operator/config.yml" "$r/k"',
+        'mv "$LOCAL_OPERATOR_SCRATCHPAD/lnk" "$r/k"',
+        'mv "$HOME/.local-operator/config.yml" "$r/k"',
+        'ln -st "$r" "$HOME/.local-operator/k"',
+        'link "$HOME/.local-operator/config.yml" "$r/k"',
+        'tar -xf a.tgz -C "$r"',
+        'ln -s "$HOME/.local-operator/config.yml" "$LOCAL_OPERATOR_SCRATCHPAD"/e.*/k',
+        'ln -s "$HOME/.local-operator/config.yml" "$r/../$X/k"',
+        'cd "$r"; ln -s "$HOME/.local-operator/config.yml" k',
+    ],
+)
+def test_a_link_made_into_the_binding_is_recorded_not_inferred(home: Path, link: str) -> None:
+    """The write keeps main's ranking because of the RECORDED link, not ``ln``'s rank.
+
+    ``scratch_label`` is set only when ``_own_scratch_write`` re-anchors. It is
+    None here, so the walker refused on ``scratch_linked``, which would still
+    hold if containment past unmodelled programs (option (1)) were adopted.
+    """
+    command = H1 + link + '; printf x | tee "$r/k"'
+    _assert_high_like_base(home, command)
+    res = resolve_command(command, cwd=str(home), env=_env(home), home=str(home))
+    tees = [t for t in res.targets + res.touched if t.program == "tee"]
+    assert tees and all(t.scratch_label is None for t in tees), (link, tees)
