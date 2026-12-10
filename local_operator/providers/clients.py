@@ -89,6 +89,7 @@ from local_operator.model.speed import (
 )
 from local_operator.providers.account_affinity import (
     record_inline_ui_wire_receipt,
+    record_wire_completion,
     set_wire_hint,
 )
 from local_operator.providers.context import bind_native_context
@@ -5704,7 +5705,8 @@ class OpenAICompatClient:
                 raise ProviderError(
                     502, "DeepSeek stream has no recognized finish reason", retryable=True
                 )
-        stop_reason = _FINISH_TO_STOP_REASON.get(finish_reason or "", finish_reason or "stop")
+        recognized_finish = _FINISH_TO_STOP_REASON.get(finish_reason or "")
+        stop_reason = recognized_finish or finish_reason or "stop"
         # A refusal delta with a non-filter finish (OpenAI sends
         # ``finish_reason=stop`` for its own refusals; only third-party filters
         # send ``content_filter``) is still a refusal: the prose slot is the
@@ -5805,6 +5807,10 @@ class OpenAICompatClient:
                         scope,
                     ),
                 }
+        # Compat still reports Stop at EOF. Only the recognized success finish
+        # and the explicit stream terminator can serve as owner-return evidence.
+        if done_received and recognized_finish in ("stop", "length", "toolUse") and error is None:
+            record_wire_completion()
         yield StreamEndEvent(
             stop_reason=stop_reason,
             usage=usage,
@@ -8503,6 +8509,10 @@ class AnthropicClient:
             error = _refusal_error("stop_reason=refusal", "", streamed_text=streamed_text)
         usage._token_counts_reported = input_reported and output_reported
         yield StreamUsageEvent(usage=usage)
+        # A message_delta (or the default Stop) can survive an interrupted
+        # stream. Only the decoder's message_stop seam proves completion.
+        if terminal and mapped in ("stop", "length", "toolUse"):
+            record_wire_completion()
         yield StreamEndEvent(
             stop_reason=mapped,
             usage=usage,

@@ -5123,6 +5123,75 @@ class _AttemptLedger:
     last: ProviderError | None = None
 
 
+@dataclasses.dataclass
+class _AttemptOutcome:
+    """Terminal and response facts for one adapter invocation, never the whole walk."""
+
+    owner_return_probe: bool
+    meaningful_response: bool = False
+    successful_terminal: bool = False
+    failed_terminal: bool = False
+    error_terminal: bool = False
+
+    def observe(self, event: StreamEvent) -> None:
+        if isinstance(event, StreamEndEvent):
+            self.successful_terminal = (
+                event.stop_reason in ("stop", "length", "toolUse") and not event.error
+            )
+            if not self.successful_terminal:
+                self.failed_terminal = True
+                self.error_terminal |= event.stop_reason != "aborted"
+        elif self.owner_return_probe and not self.meaningful_response:
+            # An opener, accounting metadata, or a nameless tool frame is
+            # not a response, even if the adapter really saw a terminator.
+            if isinstance(event, (StreamTextDelta, StreamReasoningDelta)):
+                self.meaningful_response = bool(event.delta.strip())
+            elif isinstance(event, StreamToolCallDelta):
+                self.meaningful_response = bool(event.name and event.name.strip())
+
+
+def _raise_if_dispatch_aborted(signal: AbortSignal | None) -> None:
+    if signal is not None and signal.aborted:
+        raise ProviderError(
+            None, signal.reason or "aborted", kind="aborted", retryable=False, request_sent=False
+        )
+
+
+async def _settle_primary_attempt(
+    route_state: FailoverRouteState,
+    outcome: _AttemptOutcome,
+    probe_reason: str,
+    *,
+    native_completion: bool,
+    probing_primary: bool,
+    probe_tracker: _PrimaryProbeTracker | None,
+    signal: AbortSignal | None,
+) -> None:
+    aborted = signal is not None and signal.aborted
+    if not outcome.failed_terminal and (
+        not outcome.owner_return_probe
+        or (
+            native_completion
+            and outcome.meaningful_response
+            and outcome.successful_terminal
+            and not aborted
+        )
+    ):
+        # Keep ordinary settle semantics. Only the early owner-return edge
+        # requires an affirmative adapter receipt as well as a usable reply.
+        await route_state.clear_settled(probe_reason)
+    elif (
+        probing_primary
+        and (outcome.error_terminal or (outcome.owner_return_probe and not outcome.failed_terminal))
+        and not aborted
+    ):
+        # Unproven responses keep the route pinned under its existing cooldown.
+        # A cancelled terminal leaves it alone.
+        route_state.rearm_primary_cooldown(60_000, quota=False)
+        if probe_tracker is not None:
+            probe_tracker.rearmed = True
+
+
 def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return True
@@ -5959,13 +6028,24 @@ async def _stream_with_failover_events(
             receipt_pending = request.inline_ui_hint is not None
             sent_at_ms = int(time.time() * 1000)
             sent_monotonic = time.monotonic()
-            successful_terminal = False
-            failed_terminal = False
-            error_terminal = False
-            native_progress = False
+            outcome = _AttemptOutcome(owner_return_probe=owner_return_probe)
             # A violated caller invariant is not a provider outage: do not
             # rotate credentials, silently change models, or retry it.
             current_request.validate_required_images()
+            # Credential eligibility is already decided (including keyless routes).
+            # Only the pinned notice path owns a late abort check; other paths
+            # leave adapter entry unchanged. A selection-time abort on that path
+            # must escape before provider failure ranking or credential rotation.
+            fallback_notice: tuple[FallbackDispatchHandler, str] | None = None
+            if (
+                route_state is not None
+                and fallback_reason is not None
+                and pin_selector is not None
+                and route_state.launch_pin == pin_selector
+                and (dispatch := route_state.on_fallback_dispatch) is not None
+            ):
+                fallback_notice = (dispatch, fallback_reason)
+                _raise_if_dispatch_aborted(signal)
             try:
                 turn_state = current_request._codex_turn_state
                 if turn_state is not None:
@@ -5977,21 +6057,11 @@ async def _stream_with_failover_events(
                     )
                     scope = scope_for(current_request, key, access) if callable(scope_for) else None
                     turn_state.observe_attempt(*(scope or ("", "")))
-                # Routing alone isn't dispatch. A credentialed helper can send
-                # too, but must not spend the relay's real-turn crossing latch.
-                dispatch = route_state.on_fallback_dispatch if route_state is not None else None
-                if (
-                    dispatch is not None
-                    and key
-                    and fallback_reason is not None
-                    and pin_selector is not None
-                    and route_state is not None
-                    and route_state.launch_pin == pin_selector
-                    and not (signal is not None and signal.aborted)
-                ):
-                    await dispatch(
-                        current_request.model, fallback_reason, request.purpose == "turn"
-                    )
+                if fallback_notice is not None:
+                    dispatch, notice_reason = fallback_notice
+                    _raise_if_dispatch_aborted(signal)
+                    await dispatch(current_request.model, notice_reason, request.purpose == "turn")
+                    _raise_if_dispatch_aborted(signal)
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):
@@ -6010,31 +6080,10 @@ async def _stream_with_failover_events(
                             yield receipt
                         else:
                             buffered.append(receipt)
-                    if owner_return_probe and not native_progress:
-                        # A native response id or actual content must accompany
-                        # success. Compat decoders can emit a nameless start on
-                        # an empty JSON chunk, and Stop even at zero-byte EOF.
-                        native_progress = (
-                            (isinstance(event, StreamStartEvent) and bool(event.response_id))
-                            or (
-                                isinstance(event, (StreamTextDelta, StreamReasoningDelta))
-                                and bool(event.delta)
-                            )
-                            or (
-                                isinstance(event, StreamToolCallDelta)
-                                and bool(event.id or event.name or event.argument_delta)
-                            )
-                        )
-                    if isinstance(event, StreamEndEvent):
-                        successful_terminal = (
-                            event.stop_reason in ("stop", "length", "toolUse") and not event.error
-                        )
-                        failed_terminal = failed_terminal or not successful_terminal
-                        if not successful_terminal and event.stop_reason != "aborted":
-                            error_terminal = True
+                    outcome.observe(event)
                     if (
                         provider == "google-ai-ultra"
-                        and successful_terminal
+                        and outcome.successful_terminal
                         and isinstance(event, StreamEndEvent)
                     ):
                         await _retain_ultra_outcome(auth, access, sent_at_ms)
@@ -6084,27 +6133,15 @@ async def _stream_with_failover_events(
                     and target == primary_target
                     and (request.purpose == "turn" or route_state.pinned_owner_unavailable is None)
                 ):
-                    if not failed_terminal and (
-                        not owner_return_probe or (native_progress and successful_terminal)
-                    ):
-                        # Settled, not silent: while a fallback was pinned the front
-                        # end has been displaying THAT model, so the primary serving
-                        # again is exactly the edge its display needs. An error or
-                        # abort StreamEndEvent is not recovery and keeps the pin
-                        # intact. A no-op when nothing was pinned (see
-                        # `clear_settled`).
-                        await route_state.clear_settled(probe_reason)
-                    elif (
-                        probing_primary
-                        and (error_terminal or (owner_return_probe and not failed_terminal))
-                        and not (signal is not None and signal.aborted)
-                    ):
-                        # An error or a response with no affirmative completion
-                        # yields no recovery proof. Keep the pin and re-arm its
-                        # existing cooldown; an aborted terminal leaves it alone.
-                        route_state.rearm_primary_cooldown(60_000, quota=False)
-                        if _probe_tracker is not None:
-                            _probe_tracker.rearmed = True
+                    await _settle_primary_attempt(
+                        route_state,
+                        outcome,
+                        probe_reason,
+                        native_completion=attempt_hint.native_completion,
+                        probing_primary=probing_primary,
+                        probe_tracker=_probe_tracker,
+                        signal=signal,
+                    )
                 if _probe_tracker is not None and target == primary_target:
                     _probe_tracker.in_primary = False
                 if route_state is not None:
@@ -6124,13 +6161,13 @@ async def _stream_with_failover_events(
                 # priority is as much a routing decision as removing it.
                 if not request.isolated:
                     _clear_demotion(auth, provider, access)
-                    if failed_terminal:
+                    if outcome.failed_terminal:
                         _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                     hint = attempt_hint.hint
                     retain = getattr(auth, "record_account_success", None)
                     if (
-                        successful_terminal
-                        and not failed_terminal
+                        outcome.successful_terminal
+                        and not outcome.failed_terminal
                         and hint is not None
                         and callable(retain)
                     ):

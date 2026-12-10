@@ -45,7 +45,7 @@ import weakref
 from collections.abc import Iterator
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Collection, Protocol, cast
 
 from local_operator.network.credentials.client import MeshCredentialClient, key_for
 from local_operator.network.credentials.types import (
@@ -963,7 +963,11 @@ class MeshAwareAuthStore:
     ) -> frozenset[int] | None:
         # Synthetic borrowed descriptors are not part of the local inventory.
         read = getattr(self._local, "current_credential_ids", None)
-        return read(provider, include_disabled=include_disabled) if callable(read) else None
+        if not callable(read):
+            return None
+        # Optional on a duck-typed local store; this is AuthStore's return contract.
+        read_ids = cast("Callable[..., frozenset[int] | None]", read)
+        return read_ids(provider, include_disabled=include_disabled)
 
     def no_credential_reason(self, provider: str) -> str | None:
         """The broker's sentence for why ``provider`` has no bearer, or ``None``.

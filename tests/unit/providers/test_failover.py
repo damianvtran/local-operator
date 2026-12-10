@@ -25,6 +25,7 @@ from local_operator.harness.types import (
     Message,
     ModelSpec,
     StreamEndEvent,
+    StreamEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -35,8 +36,8 @@ from local_operator.model.configure import build_model_spec, create_stream_fn
 from local_operator.network.credentials.store import MeshAwareAuthStore
 from local_operator.network.credentials.types import BrokerError
 from local_operator.providers import failover as failover_module
-from local_operator.providers.auth_store import AuthStore
-from local_operator.providers.clients import OpenAICompatClient
+from local_operator.providers.auth_store import AuthStore, OAuthAccess
+from local_operator.providers.clients import AnthropicClient, OpenAICompatClient, WireClient
 from local_operator.providers.failover import (
     AUTH_RETRY_MAX_ATTEMPTS,
     BACKOFF_CAP_MS,
@@ -2417,6 +2418,44 @@ async def test_ordinary_401_single_refresh_plus_single_switch() -> None:
         ):
             pass
     assert used == ["k1", "k2"]  # k3 never touched: switch spent
+
+
+async def test_abort_during_selection_without_route_state_still_enters_adapter() -> None:
+    from local_operator.harness.types import AbortSignal
+
+    signal = AbortSignal()
+    at_dispatch: list[tuple[str | None, bool]] = []
+    terminal = StreamEndEvent(stop_reason="stop")
+
+    class AbortingAuth(FakeAuth):
+        async def get_api_key(
+            self, provider: str, session_id: str | None = None, **kwargs: Any
+        ) -> str | None:
+            key = await super().get_api_key(provider, session_id, **kwargs)
+            signal.abort("fixture caller aborted during credential selection")
+            return key
+
+    async def record_dispatch(
+        request: ChatRequest, api_key: str | None, oauth_access: object = None
+    ) -> AsyncIterator[StreamEndEvent]:
+        at_dispatch.append((api_key, signal.aborted))
+        yield terminal
+
+    # Published 9b3e5e4aa357: without route state there is no notice hook;
+    # aborting inside selection neither skips adapter entry nor replaces its terminal.
+    events = [
+        event
+        async for event in stream_with_failover(
+            _request("anthropic", "claude-fixture"),
+            AbortingAuth({"anthropic": ["fixture-key"]}),
+            None,
+            lambda _spec: _FnClient(record_dispatch),
+            route_state=None,
+            signal=signal,
+        )
+    ]
+    assert at_dispatch == [("fixture-key", True)]
+    assert events == [terminal]
 
 
 async def test_abort_interrupts_backoff_sleep() -> None:
@@ -9165,16 +9204,21 @@ class TestAFailureIsAttributedToTheTargetThatProducedIt:
     [
         ("openrouter", "empty"),
         ("openrouter", "blank-chunk"),
+        ("openrouter", "opener-eof"),
+        ("openrouter", "partial-eof"),
+        ("openrouter", "partial-done"),
+        ("openrouter", "finish-eof"),
+        ("openrouter", "empty-completion"),
         ("openrouter", "failed-terminal"),
         ("openrouter", "served"),
         ("anthropic", "empty"),
+        ("anthropic", "partial-eof"),
         ("anthropic", "served"),
     ],
 )
 async def test_owner_probe_requires_affirmative_production_stream(
     provider: str, outcome: str
 ) -> None:
-    from local_operator.providers.clients import AnthropicClient, WireClient
     from tests.unit.providers.test_clients import _anthropic_sse
 
     request = _request(
@@ -9197,18 +9241,31 @@ async def test_owner_probe_requires_affirmative_production_stream(
         body = b"data: {}\n\ndata: [DONE]\n\n"
     elif provider == "anthropic":
         body = _anthropic_sse()
+        if outcome == "partial-eof":
+            body = body.split(b"event: message_stop\n", 1)[0]
     else:
         chunk = {
             "id": "fixture-response",
             "choices": [
                 {
                     "index": 0,
-                    "delta": {"content": "fixture"},
-                    "finish_reason": "error" if outcome == "failed-terminal" else "stop",
+                    "delta": (
+                        {"role": "assistant"}
+                        if outcome in ("opener-eof", "empty-completion")
+                        else {"content": "fixture"}
+                    ),
+                    "finish_reason": {
+                        "failed-terminal": "error",
+                        "finish-eof": "stop",
+                        "empty-completion": "stop",
+                        "served": "stop",
+                    }.get(outcome),
                 }
             ],
         }
-        body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+        body = f"data: {json.dumps(chunk)}\n\n".encode()
+        if not outcome.endswith("-eof"):
+            body += b"data: [DONE]\n\n"
 
     def http_response(req: httpx.Request) -> httpx.Response:
         assert req.method == "POST"
@@ -9219,15 +9276,8 @@ async def test_owner_probe_requires_affirmative_production_stream(
         timeline.append("POST")
         return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(http_response)) as http:
-        wire: WireClient = (
-            AnthropicClient(http_client=http)
-            if provider == "anthropic"
-            else OpenAICompatClient(
-                "https://openrouter.ai/api/v1", provider="openrouter", http_client=http
-            )
-        )
-        events = await _collect(
+    async def run(wire: WireClient) -> list[StreamEvent]:
+        return await _collect(
             stream_with_failover(
                 request,
                 FakeAuth({provider: ["fixture"]}),
@@ -9236,21 +9286,48 @@ async def test_owner_probe_requires_affirmative_production_stream(
                 route_state=route,
             )
         )
-    terminal = events[-1]
-    assert isinstance(terminal, StreamEndEvent)
-    if outcome == "served":
-        assert timeline == ["probe", "POST", "back"] and route.active is None
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(http_response)) as http:
+        wire: WireClient = (
+            AnthropicClient(http_client=http)
+            if provider == "anthropic"
+            else OpenAICompatClient(
+                "https://openrouter.ai/api/v1", provider="openrouter", http_client=http
+            )
+        )
+        events = await run(wire)
+        terminal = events[-1]
+        assert isinstance(terminal, StreamEndEvent)
+        if outcome == "served":
+            assert timeline == ["probe", "POST", "back"] and route.active is None
+            await route.activate(fallback, "fixture owner unavailable again", cooldown_ms=60_000)
+            assert route.schedule_primary_probe("fixture owner returned again", on_start=announce)
+            # Reuse the actual decoder. Content but no terminal marker on its
+            # next attempt must not inherit the just-settled attempt's receipt.
+            body = body.split(b"event: message_stop\n", 1)[0].removesuffix(b"data: [DONE]\n\n")
+            retry = await run(wire)
+            assert any(isinstance(event, StreamTextDelta) for event in retry)
+            assert timeline == ["probe", "POST", "back", "fallback", "probe", "POST"]
+            assert route.active == fallback
+            return
+
+    assert timeline == ["probe", "POST"] and route.active == fallback
+    assert not route.primary_probe_pending
+    if outcome == "failed-terminal":
+        assert terminal.stop_reason == "error" and terminal.error
     else:
-        assert timeline == ["probe", "POST"] and route.active == fallback
-        assert not route.primary_probe_pending
-        if outcome in ("empty", "blank-chunk"):
-            assert terminal.stop_reason == "stop" and not terminal.error
-            assert not any(isinstance(e, StreamTextDelta) for e in events)
+        # The normal adapter outcome did not change. Only the route proof has.
+        assert terminal.stop_reason == ("toolUse" if provider == "anthropic" and body else "stop")
+        assert not terminal.error
+        assert any(isinstance(e, StreamTextDelta) for e in events) == (
+            outcome in ("partial-eof", "partial-done", "finish-eof")
+        )
+        if outcome in ("empty", "blank-chunk", "opener-eof", "empty-completion"):
             starts = [event for event in events if isinstance(event, StreamStartEvent)]
             assert len(starts) == (0 if outcome == "empty" else 1)
-            assert not any(event.response_id for event in starts)
-        else:
-            assert terminal.stop_reason == "error" and terminal.error
+            assert any(event.response_id for event in starts) == (
+                outcome in ("opener-eof", "empty-completion")
+            )
 
 
 class TestPrimaryProbeBeforeSettle:
@@ -9265,6 +9342,7 @@ class TestPrimaryProbeBeforeSettle:
         from local_operator.session.credential_binding import pinned_binding_snapshot
         from local_operator.session.transcript import Transcript
         from tests.unit.network.test_borrower_grant_reuse import _client, _observe
+        from tests.unit.providers.test_clients import _anthropic_sse
 
         mesh = _client(tmp_path, "anthropic")
         _observe(tmp_path, key="anthropic")
@@ -9301,7 +9379,8 @@ class TestPrimaryProbeBeforeSettle:
         # nor veto for the child's strict, independently attached projection.
         auth.set_binding_reader(lambda _key: SimpleNamespace(owner_device="fixture-parent"))
         parent_stream = create_stream_fn(
-            auth,
+            # The production auth factory supplies this facade as an AuthStore.
+            cast(AuthStore, auth),
             {
                 "retry": {
                     "maxRetries": 0,
@@ -9322,15 +9401,34 @@ class TestPrimaryProbeBeforeSettle:
             lambda target, reason: observed.append((target.selector if target else "back", reason))
         )
 
+        def messages_response(req: httpx.Request) -> httpx.Response:
+            assert req.method == "POST" and req.url.path.endswith("/messages")
+            return httpx.Response(
+                200,
+                content=b"" if episode == "empty-probe" else _anthropic_sse(),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(messages_response))
+        primary = AnthropicClient(http_client=http)
+
         class Client:
-            async def stream(self, request: ChatRequest, api_key: str | None, **_: Any):
+            async def stream(
+                self,
+                request: ChatRequest,
+                api_key: str | None,
+                oauth_access: OAuthAccess | None = None,
+            ) -> AsyncIterator[StreamEvent]:
                 selector = f"{request.model.provider}/{request.model.model_id}"
                 observed.append(("dispatch", selector))
                 assert api_key is not None
                 assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
-                if selector != _OWNER_PIN or episode != "empty-probe":
+                if selector == _OWNER_PIN:
+                    async for event in primary.stream(request, api_key, oauth_access=oauth_access):
+                        yield event
+                else:
                     yield StreamStartEvent(response_id="fixture-response")
-                yield StreamEndEvent(stop_reason="stop")
+                    yield StreamEndEvent(stop_reason="stop")
 
         monkeypatch.setattr(stream, "_client_for", lambda _spec: Client())
         request = _request("anthropic", "claude-fixture")
@@ -9434,6 +9532,7 @@ class TestPrimaryProbeBeforeSettle:
         finally:
             await stream.close()
             await parent_stream.close()
+            await http.aclose()
             local.close()
             transcript.close()
 

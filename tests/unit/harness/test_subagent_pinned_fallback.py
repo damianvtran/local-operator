@@ -52,6 +52,7 @@ from local_operator.harness.jobs import (
 )
 from local_operator.harness.subagent import _make_relay
 from local_operator.harness.types import (
+    AbortSignal,
     AgentEvent,
     ChatRequest,
     ModelChangeEvent,
@@ -60,7 +61,7 @@ from local_operator.harness.types import (
     StreamEndEvent,
     StreamEvent,
 )
-from local_operator.providers.auth_store import OAuthAccess
+from local_operator.providers.auth_store import AuthStore, OAuthAccess
 from local_operator.tui.widgets.subagent_panel import job_stats
 
 #: The incident's shape: a role-pinned review child (``effort:hi`` through
@@ -280,8 +281,9 @@ def test_one_notice_per_fallback_episode() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_model", ["claude-test-sibling", "claude-sonnet-5-5"])
+@pytest.mark.parametrize("keyless", [False, True], ids=["keyed", "keyless"])
 async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
-    tmp_path, first_model
+    tmp_path, first_model: str, keyless: bool
 ) -> None:
     from local_operator.providers.failover import (
         FailoverRouteState,
@@ -299,10 +301,21 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
     at_dispatch: list[tuple[str, int]] = []
     route = FailoverRouteState(launch_pin=PIN)
     family = f"openrouter/anthropic/{first_model}"
-    crossing = "openai/gpt-5.4"
+    crossing = "ollama/fixture-local" if keyless else "openai/gpt-5.4"
     later = "zai/glm-5.3"
     request = ChatRequest(model=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5"))
-    auth = FakeAuth({p: ["fixture"] for p in ("openrouter", "openai", "zai")})
+    abort: AbortSignal | None = None
+
+    class Auth(FakeAuth):
+        async def get_api_key(
+            self, provider: str, session_id: str | None = None, **kwargs: Any
+        ) -> str | None:
+            key = await super().get_api_key(provider, session_id, **kwargs)
+            if abort is not None and provider == crossing.split("/", 1)[0]:
+                abort.abort("fixture aborted before adapter dispatch")
+            return key
+
+    auth = Auth({p: ["fixture"] for p in ("openrouter", "openai", "zai")})
 
     async def observe(event: AgentEvent) -> None:
         if isinstance(event, NoticeEvent):
@@ -348,12 +361,15 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
         async def stream(
             self, request: ChatRequest, api_key: str | None, oauth_access: OAuthAccess | None = None
         ) -> AsyncIterator[StreamEvent]:
-            assert api_key or oauth_access, "an uncredentialed route must not dispatch"
             selector = f"{request.model.provider}/{request.model.model_id}"
+            assert selector in (family, crossing, later), "a required-key miss must not dispatch"
+            if selector == crossing and keyless:
+                assert api_key is None and oauth_access is None
+            else:
+                assert api_key or oauth_access
             at_dispatch.append((selector, len(notices)))
             if selector == family:
                 raise ProviderError(503, "fixture sibling offline", retryable=False)
-            assert selector in (crossing, later), "an uncredentialed route must not dispatch"
             yield StreamEndEvent(stop_reason="stop")
 
     async def walk(req: ChatRequest, chain: list[Any]) -> None:
@@ -363,10 +379,13 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
             {"retry": {"maxRetries": 0, "fallbackChains": {"default": chain}}},
             lambda _spec: Client(),
             route_state=route,
+            signal=abort,
         ):
             pass
 
-    cross_hop = {"provider": "openai", "model": "gpt-5.4", "effort": "medium"}
+    cross_hop = (
+        crossing if keyless else {"provider": "openai", "model": "gpt-5.4", "effort": "medium"}
+    )
     chain = [family, "google/gemini-3-pro", cross_hop, later]
     try:
         # An aggregator sibling or same-model alias is in the pin's family.
@@ -383,7 +402,8 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
         assert len(notices) == 2
         assert at_dispatch[-1] == (crossing, 2)  # parent's fan-out before output or completion
         assert crossing in notices[1].headline
-        assert "effort xhigh → medium" in notices[1].text
+        if not keyless:
+            assert "effort xhigh → medium" in notices[1].text
         assert "HTTP 503" in notices[1].text
 
         await walk(request, chain)
@@ -397,14 +417,21 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
         route.clear_target(FallbackTarget("google/gemini-3-pro"))
         direct = ["google/gemini-3-pro", cross_hop]
         await walk(request.model_copy(update={"purpose": "aside"}), direct)
-        # A credentialed direct helper hop keeps the first-hop warning. The
-        # uncredentialed route did not warn, and the real turn won't repeat it.
+        # The direct helper warns before an eligible hop, not for the previous
+        # missing-required-key hop. The turn won't repeat it.
         assert len(notices) == 3
         assert crossing in notices[2].headline
         assert at_dispatch[-1] == (crossing, 3)
         await walk(request, direct)
         assert len(notices) == 3
         assert at_dispatch[-1] == (crossing, 3)
+
+        await route.clear_settled("fixture primary served")
+        abort = AbortSignal()
+        before = len(at_dispatch)
+        with pytest.raises(ProviderError, match="fixture aborted before adapter dispatch"):
+            await walk(request, [cross_hop])
+        assert len(notices) == 3 and len(at_dispatch) == before
     finally:
         unsubscribe()
         await parent.dispose()
@@ -415,12 +442,13 @@ async def test_real_child_build_binds_its_own_strict_receipt(tmp_path, monkeypat
     from local_operator.harness.subagent import _build_child_session
     from local_operator.model.configure import SessionStreamFn, create_stream_fn
     from local_operator.session.credential_binding import CredentialBinding, record
-    from tests.unit.providers.test_failover import FakeAuth
     from tests.unit.session.test_pinned_subagent_model import make_session
 
-    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
     parent = make_session(tmp_path)
-    stream = create_stream_fn(FakeAuth({}), {}, session_id=parent.session_id)
+    auth = AuthStore(tmp_path / "auth.db", config_dir=config_dir)
+    stream = create_stream_fn(auth, {}, session_id=parent.session_id)
     monkeypatch.setattr(parent, "_stream_fn", stream)
     try:
         await record(parent._transcript, CredentialBinding("anthropic", "parent-owner", 1))
@@ -447,6 +475,7 @@ async def test_real_child_build_binds_its_own_strict_receipt(tmp_path, monkeypat
     finally:
         await parent.dispose()
         await stream.close()
+        auth.close()
 
 
 def test_the_notice_builder_states_the_role_only_when_recorded() -> None:
