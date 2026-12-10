@@ -259,9 +259,9 @@ def supported() -> bool:
 # -- classification ---------------------------------------------------------
 
 #: Splits a command line into simple commands. ``&`` is included so that
-#: ``build & other`` is two segments. A redirection such as ``2>&1`` lexes as
-#: ``2>``, ``&``, ``1``, so it splits into a stray ``1`` segment; that is
-#: harmless because ``2>`` stays with its command and ``1`` names no tool.
+#: ``build & other`` is two segments. Redirections (``2>&1``, ``&>f``) are
+#: removed before this split, so their ``&`` never splits a command: see
+#: :func:`_drop_redirections`.
 _SEPARATORS = {"&&", "||", ";", "|", "&", "\n", "(", ")", ";;", "|&"}
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 #: Shell reserved words that open a command in a loop or branch body
@@ -541,6 +541,66 @@ def _logical_lines(command: str) -> list[str] | None:
     return lines
 
 
+#: A shell redirection word as the tokeniser yields it: an optional fd number
+#: (or ``&`` in the whitespace-split fallback, ``&>f``), the operator, then
+#: the operand when it is attached (``>f``, ``2>/dev/null``, ``<<EOF``). shlex
+#: does not treat ``<``/``>`` as punctuation, so ``2>&1`` arrives as ``2>``,
+#: ``&``, ``1`` and ``> f`` as ``>``, ``f``; :func:`_drop_redirections`
+#: reassembles those.
+_REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|<<<|<<-|<<|<>|>|<)(.*)", re.DOTALL)
+
+
+def _drop_redirections(tokens: list[str]) -> list[str]:
+    """``tokens`` without shell redirections or their operands.
+
+    Why: a redirection is never an argument of the program it decorates, but
+    the lexer kept ``2>`` / ``> /tmp/o.log`` as words, so ``pytest -n 0 F.py
+    2>&1`` counted ``2>`` as a non-``.py`` target, was classed "pytest
+    <directory>" and queued for the machine's single heavy slot: subagent test
+    calls written with ``2>&1`` waited 340-690 s for it, and two review rounds
+    could not run their neighbour files.
+
+    Decision: this runs AT THE TOKENISER, for every program family, not only
+    pytest. Shell semantics strip redirections before exec for every program,
+    so no family's verdict may legitimately depend on them; stripping them
+    once here also keeps ``2>&1``'s ``&`` from splitting a stray segment and
+    lets a leading redirection (``2>/dev/null pytest x``) reach the program.
+    Only tokens are removed and no separator is ever consumed, so a heavy
+    word outside a redirection is never hidden.
+
+    Recognised: ``2>&1``, ``>&2``, ``>f``, ``>>f``, ``1>f``, ``2>f``, ``&>f``,
+    ``&>>f``, ``<f``, ``>|f``, here-doc/here-string operators, and the spaced
+    forms (``> f``, ``2> f``, ``>> f``, ``< f``). A process substitution
+    (``<(cmd)``) keeps its body: only the operator goes, since ``(`` is a
+    separator. Limit: posix shlex drops quotes, so a quoted lone ``'>'``
+    argument is read as a redirection too; such an argument is not a test
+    target or build script any family classifies.
+    """
+    out: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        token = tokens[i]
+        follower = tokens[i + 1] if i + 1 < n else None
+        if token == "&" and follower is not None and follower.startswith(">"):
+            # `&>f` / `&>>f` (stdout+stderr): shlex split the `&` off; it is
+            # part of the redirection, not a background separator.
+            i += 1
+            continue
+        match = _REDIRECTION.fullmatch(token)
+        if match is None:
+            out.append(token)
+            i += 1
+            continue
+        i += 1
+        if match.group(1):
+            continue  # operand attached: `>f`, `2>/dev/null`, `<<EOF`
+        if i < n and (tokens[i] == "&" or (tokens[i] == "|" and token.endswith(">"))):
+            i += 1  # `>&2`, `2>&1`, `<&0` (fd duplication) or `>|f` (clobber)
+        if i < n and tokens[i] not in _SEPARATORS:
+            i += 1  # the operand: `> f`, `2> f`, the `1` of `2>&1`
+    return out
+
+
 def _segments(command: str) -> list[list[str]]:
     """Split ``command`` into simple-command token lists; [] when unparseable.
 
@@ -566,7 +626,7 @@ def _segments(command: str) -> list[list[str]]:
             tokens.extend(line.split())
             tokens.append("\n")
     segments: list[list[str]] = [[]]
-    for token in tokens:
+    for token in _drop_redirections(tokens):
         if token in _SEPARATORS:
             segments.append([])
         else:

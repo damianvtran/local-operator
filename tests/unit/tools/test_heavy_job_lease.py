@@ -757,6 +757,98 @@ def test_this_repos_own_addopts_make_a_bare_targeted_file_heavy() -> None:
     assert heavy_lease.is_heavy("python -m pytest -n 0 tests/unit/x.py", cwd=str(ROOT)) is None
 
 
+#: Hotfix (0.118.42): shell redirections were counted as pytest targets, so a
+#: serial single-file run written with `2>&1` was classed "pytest <directory>"
+#: and queued 340-690 s for the machine's one heavy slot. Each spelling, on a
+#: `-n 0` single file or node id, must stay light; every one was heavy on main.
+REDIRECTION_SPELLINGS = [
+    "2>&1",
+    "2>&1 | grep x",
+    "> /tmp/o.log",
+    ">/tmp/o.log",
+    ">>/tmp/o.log",
+    ">> /tmp/o.log",
+    "2>/dev/null",
+    "2> /tmp/e.log",
+    "&>/tmp/o.log",
+    "&>>/tmp/o.log",
+    "</dev/null",
+    "< /dev/null",
+    ">&2",
+    "1>/tmp/o.log",
+    ">|/tmp/o.log",
+    # The operand of a redirect is a file name, never a test target, even `.py`.
+    "> out.py",
+    "2> err.py",
+]
+
+
+@pytest.mark.parametrize("redirect", REDIRECTION_SPELLINGS)
+@pytest.mark.parametrize("target", ["tests/unit/x.py", "tests/unit/x.py::test_x"])
+def test_shell_redirections_are_not_pytest_targets(
+    tmp_path: Path, redirect: str, target: str
+) -> None:
+    # A repo whose addopts say `-n auto`, like this one: `-n 0` is the escape.
+    cwd = str(_pytest_repo(tmp_path, "-n auto"))
+    command = f"pytest -n 0 -q {target} {redirect}"
+    assert heavy_lease.is_heavy(command, cwd=cwd) is None, command
+    # Leading position is a redirection too (`2>/dev/null pytest …`).
+    leading = f"{redirect.split(' | ')[0]} pytest -n 0 -q {target}"
+    assert heavy_lease.is_heavy(leading, cwd=cwd) is None, leading
+    # The unbalanced-quote fallback (plain whitespace split per line) agrees.
+    fallback = f'{command}\necho "unclosed'
+    assert heavy_lease.is_heavy(fallback, cwd=cwd) is None, fallback
+
+
+@pytest.mark.parametrize(
+    "command,reason",
+    [
+        # A directory or whole-suite target stays heavy, redirected or not.
+        ("pytest -n 0 -q tests/unit 2>&1", "pytest <directory>"),
+        ("pytest -n 0 -q tests/unit > /tmp/o.log", "pytest <directory>"),
+        ("pytest -n 0 -q 2>&1 | tail -3", "pytest (whole suite)"),
+        # A redirect's `.py` operand is not a target, so this is still no target.
+        ("pytest -n 0 -q > out.py", "pytest (whole suite)"),
+        # Main read the attached `>out.py` as a `.py` target and ran it light.
+        ("pytest -n 0 -q >out.py", "pytest (whole suite)"),
+        ("pytest -n 0 -q 2> err.py", "pytest (whole suite)"),
+        # More than two workers stays heavy.
+        ("pytest -n auto -q tests/unit/x.py 2>&1", "pytest -n"),
+        ("pytest -n 3 -q tests/unit/x.py 2>&1", "pytest -n"),
+        ("pytest -n 3 -q tests/unit/x.py > /tmp/o.log", "pytest -n"),
+        # Other families keep their verdicts.
+        ("tsc --noEmit 2>&1 | tail", "tsc"),
+        ("pnpm build > /tmp/b.log 2>&1", "pnpm build"),
+        # Main took the leading redirection for the program: a false negative.
+        ("2>/dev/null pnpm build", "pnpm build"),
+    ],
+)
+def test_redirected_heavy_runs_stay_heavy(tmp_path: Path, command: str, reason: str) -> None:
+    cwd = str(_pytest_repo(tmp_path, None))
+    assert heavy_lease.is_heavy(command, cwd=cwd) == heavy_lease.HeavyClass(reason)
+
+
+def test_redirected_run_without_explicit_workers_uses_repo_addopts() -> None:
+    """This repo's addopts give `-n auto`: a redirect never makes that light."""
+    heavy = heavy_lease.is_heavy("python -m pytest -q tests/unit/x.py 2>&1", cwd=str(ROOT))
+    assert heavy == heavy_lease.HeavyClass("pytest -n")
+    light = heavy_lease.is_heavy("python -m pytest -n 0 -q tests/unit/x.py 2>&1", cwd=str(ROOT))
+    assert light is None
+
+
+def test_redirections_drop_only_redirection_tokens() -> None:
+    drop = heavy_lease._drop_redirections
+    assert drop(["p", "F.py", "2>", "&", "1", "|", "grep", "x"]) == ["p", "F.py", "|", "grep", "x"]
+    assert drop(["p", "&", ">f", "&&", "q"]) == ["p", "&&", "q"]
+    assert drop(["p", ">", "f", "a.py"]) == ["p", "a.py"]
+    # The operand never swallows a separator; `&` alone stays a separator.
+    assert drop(["p", ">", "\n", "q"]) == ["p", "\n", "q"]
+    assert drop(["pnpm", "dev", "&", "pnpm", "build"]) == ["pnpm", "dev", "&", "pnpm", "build"]
+    # Process substitution keeps its body for classification.
+    assert drop(["diff", "<", "(", "pnpm", "build", ")"]) == ["diff", "(", "pnpm", "build", ")"]
+    assert heavy_lease.is_heavy("diff <(pnpm build) x") == heavy_lease.HeavyClass("pnpm build")
+
+
 def test_shallow_guess_judges_pytest_like_a_resolved_one() -> None:
     assert heavy_lease._shallow_guess("x -- python -m pytest -q tests/unit") == (
         "pytest <directory>"
