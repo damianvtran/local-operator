@@ -37,6 +37,7 @@ pass a test that only asserted "a marker appears".
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -57,7 +58,9 @@ from local_operator.harness.types import (
     ModelSpec,
     NoticeEvent,
     StreamEndEvent,
+    StreamEvent,
 )
+from local_operator.providers.auth_store import OAuthAccess
 from local_operator.tui.widgets.subagent_panel import job_stats
 
 #: The incident's shape: a role-pinned review child (``effort:hi`` through
@@ -342,8 +345,11 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
     route.on_settle = settle
 
     class Client:
-        async def stream(self, req: ChatRequest, _key: str | None, **_: Any):
-            selector = f"{req.model.provider}/{req.model.model_id}"
+        async def stream(
+            self, request: ChatRequest, api_key: str | None, oauth_access: OAuthAccess | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            assert api_key or oauth_access, "an uncredentialed route must not dispatch"
+            selector = f"{request.model.provider}/{request.model.model_id}"
             at_dispatch.append((selector, len(notices)))
             if selector == family:
                 raise ProviderError(503, "fixture sibling offline", retryable=False)
@@ -389,13 +395,58 @@ async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
 
         await route.clear_settled("fixture primary served")
         route.clear_target(FallbackTarget("google/gemini-3-pro"))
-        await walk(request, ["google/gemini-3-pro", cross_hop])
-        assert len(notices) == 3  # one direct crossing despite the first target's auth miss
+        direct = ["google/gemini-3-pro", cross_hop]
+        await walk(request.model_copy(update={"purpose": "aside"}), direct)
+        # A credentialed direct helper hop keeps the first-hop warning. The
+        # uncredentialed route did not warn, and the real turn won't repeat it.
+        assert len(notices) == 3
         assert crossing in notices[2].headline
+        assert at_dispatch[-1] == (crossing, 3)
+        await walk(request, direct)
+        assert len(notices) == 3
         assert at_dispatch[-1] == (crossing, 3)
     finally:
         unsubscribe()
         await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_child_build_binds_its_own_strict_receipt(tmp_path, monkeypatch) -> None:
+    from local_operator.harness.subagent import _build_child_session
+    from local_operator.model.configure import SessionStreamFn, create_stream_fn
+    from local_operator.session.credential_binding import CredentialBinding, record
+    from tests.unit.providers.test_failover import FakeAuth
+    from tests.unit.session.test_pinned_subagent_model import make_session
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    parent = make_session(tmp_path)
+    stream = create_stream_fn(FakeAuth({}), {}, session_id=parent.session_id)
+    monkeypatch.setattr(parent, "_stream_fn", stream)
+    try:
+        await record(parent._transcript, CredentialBinding("anthropic", "parent-owner", 1))
+        child = await _build_child_session(
+            label="pinned",
+            prompt="fixture",
+            parent_session=parent,
+            model_spec=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5"),
+            job_id="fixture-child",
+            resume_dir=tmp_path / "fixture-child",
+        )
+        try:
+            assert isinstance(child._stream_fn, SessionStreamFn)
+            read = child._stream_fn._route_state.pinned_binding_reader
+            assert read is not None and stream._route_state.pinned_binding_reader is None
+            assert read(child.session_id, "anthropic") is None
+            await record(child._transcript, CredentialBinding("anthropic", "child-owner", 2))
+            receipt = read(child.session_id, "anthropic")
+            assert receipt is not None and receipt[0] == "child-owner"
+            with pytest.raises(ValueError, match="requesting transcript"):
+                read(parent.session_id, "anthropic")
+        finally:
+            await child.dispose()
+    finally:
+        await parent.dispose()
+        await stream.close()
 
 
 def test_the_notice_builder_states_the_role_only_when_recorded() -> None:

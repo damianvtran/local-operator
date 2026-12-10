@@ -4367,6 +4367,9 @@ class Transcript:
             record_session_cwd(self.directory, self._birth_cwd, source="birth")
         self._lock = asyncio.Lock()
         self._entries: list[TranscriptEntry] = []
+        # Replay tolerates malformed rows. A strict metadata read cannot call
+        # such a projection authoritative: the missing row could be its answer.
+        self._history_read_unproven = False
         # Paging tokens survive appends, but not a replay-changing mutation or
         # a new runtime. The signing key never leaves this resident transcript.
         self._history_generation = 0
@@ -5664,6 +5667,9 @@ class Transcript:
                 if cache_path is not None and self._try_load_from_prefix_cache(
                     handle, st, cache_path
                 ):
+                    # The existing cache format does not attest to whether
+                    # replay skipped unreadable prefix rows. Do not rescan it.
+                    self._history_read_unproven = True
                     return True
                 comp = _find_newest_compaction_binary(handle, st.st_size)
                 if comp is None:
@@ -5815,6 +5821,7 @@ class Transcript:
 
             entry = _entry_from_raw_bytes(raw_line)
             if entry is None:
+                self._history_read_unproven = True
                 if not in_suffix and position == comp_offset:
                     return False
                 position += length
@@ -6048,8 +6055,10 @@ class Transcript:
                         sink.observe(entry, position, length)
                     else:
                         self._entries.append(entry)
-                elif sink is not None and number == cut:
-                    raise _AnchorMoved
+                else:
+                    self._history_read_unproven = True
+                    if sink is not None and number == cut:
+                        raise _AnchorMoved
             position += length
         if sink is None:
             return
@@ -6282,6 +6291,17 @@ class Transcript:
         if self._prefix is None:
             return list(self._entries)
         return [*self._prefix.residue, *self._entries]
+
+    def strict_history_projection(self) -> list[TranscriptEntry]:
+        """Current projection or an error, for metadata that can't assume absence."""
+        if (
+            not self._writer_lock_held
+            or not self._sole_writer()
+            or self._lock.locked()
+            or self._history_read_unproven
+        ):
+            raise ValueError("unproven current transcript projection")
+        return self.history_projection()
 
     @property
     def has_prefix(self) -> bool:

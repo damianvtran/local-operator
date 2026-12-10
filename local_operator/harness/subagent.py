@@ -1212,6 +1212,7 @@ if TYPE_CHECKING:
     from local_operator.harness.comms import SubagentComms
     from local_operator.harness.jobs import AsyncJobManager
     from local_operator.mcp.manager import McpManager
+    from local_operator.providers.failover import FallbackDispatchHandler
     from local_operator.session.session import Session
 
 logger = logging.getLogger(__name__)
@@ -3106,6 +3107,7 @@ def _make_runner(
         take_checkpoint: Callable[..., Awaitable[None]] | None = None
         child: Session | None = None
         unsubscribe: Callable[[], None] | None = None
+        bind_dispatch: Callable[[FallbackDispatchHandler | None], None] | None = None
         # Mutable cells the relay handler writes into across the run.
         final: dict[str, Any] = {"text": "", "error": None}
 
@@ -3349,12 +3351,13 @@ def _make_runner(
                     model=str(getattr(child, "effective_model_label", "") or child.model_label),
                 )
             )
-            child_stream = getattr(child, "_stream_fn", None)
-            bind_dispatch = (
-                getattr(child_stream, "set_fallback_dispatch_handler", None)
-                if child_stream is not getattr(parent_session, "_stream_fn", None)
-                else None
-            )
+            from local_operator.model.configure import SessionStreamFn
+
+            child_stream = child._stream_fn
+            if isinstance(child_stream, SessionStreamFn) and child_stream is not getattr(
+                parent_session, "_stream_fn", None
+            ):
+                bind_dispatch = child_stream.set_fallback_dispatch_handler
             unsubscribe = child.subscribe(
                 _make_relay(
                     job_id,
@@ -3370,7 +3373,7 @@ def _make_runner(
                     on_assistant_message=(
                         surface.on_assistant_message if surface is not None else None
                     ),
-                    bind_fallback_dispatch=bind_dispatch if callable(bind_dispatch) else None,
+                    bind_fallback_dispatch=bind_dispatch,
                 )
             )
             bridge = asyncio.create_task(_abort_bridge(signal, child))
@@ -3585,7 +3588,7 @@ def _make_runner(
                 await take_checkpoint(force=True)
             if unsubscribe is not None:
                 unsubscribe()
-                if callable(bind_dispatch):
+                if bind_dispatch is not None:
                     bind_dispatch(None)
             # WITHDRAW THE LANE RECEIPT. Every settle arm (completed /
             # cancelled / failed) and every bare exception falls through this
@@ -4210,9 +4213,7 @@ def _make_relay(
     comms: Any = None,
     on_tool_end: Callable[[str, str, bool], Awaitable[None]] | None = None,
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None,
-    bind_fallback_dispatch: (
-        Callable[[Callable[[ModelSpec, str], Awaitable[None]]], None] | None
-    ) = None,
+    bind_fallback_dispatch: Callable[[FallbackDispatchHandler | None], None] | None = None,
 ) -> Callable[[AgentEvent], Awaitable[None]]:
     """The child-stream handler: trajectory + throttled parent relay.
 
@@ -4251,7 +4252,8 @@ def _make_relay(
     #: re-reporting on every delta is the flood the docstring rules out.
     streaming = False
     announced_descent = bool(getattr(job, "model_fallback", False))
-    crossed_pin_family = False
+    announced_crossing = False
+    crossed_pin_family_on_turn = False
     #: Events relayed by this job so far. Counts RELAYS, not retained entries,
     #: so it keeps rising past the cap and never reissues a number an evicted
     #: event already used — see :data:`TRAJECTORY_SEQ_KEY`.
@@ -4362,27 +4364,32 @@ def _make_relay(
             )
         )
 
-    async def fallback_dispatched(spec: ModelSpec, reason: str) -> None:
-        nonlocal crossed_pin_family
+    async def fallback_dispatched(spec: ModelSpec, reason: str, is_turn: bool) -> None:
+        nonlocal announced_crossing, crossed_pin_family_on_turn
         requested = str(getattr(job, "requested_model_label", "") or "")
         effective = f"{spec.provider}/{spec.model_id}"
         if (
-            crossed_pin_family
-            or getattr(job, "owns_model", None) is not True
+            getattr(job, "owns_model", None) is not True
             or not requested
             or not crosses_pin_family(requested, effective)
         ):
             return
-        # Latch before yielding to the parent. Another vendor or a repeat
-        # dispatch is not a new departure, even after a same-family hop.
-        crossed_pin_family = True
+        if is_turn:
+            if crossed_pin_family_on_turn:
+                return
+            crossed_pin_family_on_turn = True
+        elif announced_descent:
+            return  # helpers retain first-hop disclosure, not a new turn crossing
+        if announced_crossing:
+            return  # a direct helper already disclosed the same episode
+        announced_crossing = True  # latch before yielding to the parent
         try:
             await announce_fallback(requested, effective, spec.reasoning_effort, reason)
         except Exception:  # noqa: BLE001 — parent notice delivery must not stop the request
             logger.debug("pinned fallback dispatch notice failed")
 
     async def relay(event: AgentEvent) -> None:
-        nonlocal streaming, announced_descent, crossed_pin_family
+        nonlocal streaming, announced_descent, announced_crossing, crossed_pin_family_on_turn
         # The model's private reasoning is display-only and has NO row on the
         # subagent page, so it must not consume a slot in this bounded window:
         # reasoning is one event per reasoning token, and 250 of them per model
@@ -4501,8 +4508,8 @@ def _make_relay(
                         # episode, so the completed row names the LAST one.
                         job.model_fallback_effort = event.effort
                         # Keep the ordinary first same-family notice. A direct
-                        # crossing is both notices in one, but only once the
-                        # actual turn can dispatch (not on a credential miss).
+                        # crossing can be both notices in one, but only once a
+                        # credentialed call can dispatch (not on selection).
                         if not announced_descent and (
                             bind_fallback_dispatch is None
                             or not crosses_pin_family(requested, effective)
@@ -4514,7 +4521,7 @@ def _make_relay(
                         # Recovery edge: the requested model serves again, so
                         # the marker must not outlive it — a stale badge would
                         # claim a substitution that has ended.
-                        crossed_pin_family = announced_descent = False
+                        crossed_pin_family_on_turn = announced_crossing = announced_descent = False
                         job.model_fallback = False
                         job.model_fallback_reason = ""
                         # Cleared with the flag, never left to be read as "this
@@ -6001,6 +6008,15 @@ async def _construct_child_session(
             mark_pin = getattr(child_stream, "mark_launch_pin", None)
             if callable(mark_pin):
                 mark_pin(f"{model_spec.provider}/{model_spec.model_id}")
+            bind_pin_reader = getattr(child_stream, "set_pinned_binding_reader", None)
+            if callable(bind_pin_reader):
+                from functools import partial
+
+                from local_operator.session.credential_binding import (
+                    pinned_binding_snapshot,
+                )
+
+                bind_pin_reader(partial(pinned_binding_snapshot, transcript))
     # Team slot outranks profile, then the child inherits its parent's live
     # decision. The session's explicit slash choice always outranks this pin.
     from local_operator.saver.command import saver_on

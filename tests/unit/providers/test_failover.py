@@ -11,7 +11,7 @@ import random
 import re
 import ssl
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncIterator
 from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any, cast
@@ -8495,6 +8495,50 @@ async def test_pinned_no_dispatch_reason_comes_from_current_typed_resolve(
         assert state.quota_pinned is (code == "quota_blocked")
 
 
+@pytest.mark.parametrize("inventory", ["empty", "missing-handle", "unreadable"])
+async def test_fresh_child_does_not_inherit_shared_broker_reason(
+    owner_route_auth, monkeypatch: pytest.MonkeyPatch, inventory: str
+) -> None:
+    broker, local, auth = owner_route_auth
+    client = ScriptedClient([StreamEndEvent(stop_reason="stop")])
+    settings = {"retry": {"fallbackChains": {"default": [_OWNER_FALLBACK]}}}
+
+    async def settle(session_id: str) -> str:
+        state = _pinned_state(_OWNER_PIN)
+        await _collect(
+            stream_with_failover(
+                _request("anthropic", "claude-fixture"),
+                auth,
+                settings,
+                lambda _spec: client,
+                session_id=session_id,
+                route_state=state,
+            )
+        )
+        return state.active_reason
+
+    assert "owner is unreachable" in await settle("old-sibling")
+    assert auth.no_credential_reason("anthropic") == "fixture broker sentence"
+    asks = list(broker.asks)
+    broker.eligible = False
+    if inventory != "empty":
+
+        def unavailable(provider: str, *, include_disabled: bool = False) -> None:
+            assert provider == "anthropic" and include_disabled
+            if inventory == "unreadable":
+                raise OSError("fixture inventory unavailable")
+
+        monkeypatch.setattr(local, "current_credential_ids", unavailable)
+    reason = await settle("fresh-sibling")
+    if inventory == "empty":
+        assert "no credential configured" in reason
+    else:
+        assert reason.startswith("provider failure: unknown")
+    assert "fixture broker sentence" not in reason and "owner is unreachable" not in reason
+    assert list(broker.asks) == asks
+    assert auth.no_credential_reason("anthropic") == "fixture broker sentence"
+
+
 async def test_opt_in_cross_vendor_descent_is_recorded_loudly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9116,137 +9160,282 @@ class TestAFailureIsAttributedToTheTargetThatProducedIt:
         assert "cyber_policy" in str(error)
 
 
+@pytest.mark.parametrize(
+    ("provider", "outcome"),
+    [
+        ("openrouter", "empty"),
+        ("openrouter", "blank-chunk"),
+        ("openrouter", "failed-terminal"),
+        ("openrouter", "served"),
+        ("anthropic", "empty"),
+        ("anthropic", "served"),
+    ],
+)
+async def test_owner_probe_requires_affirmative_production_stream(
+    provider: str, outcome: str
+) -> None:
+    from local_operator.providers.clients import AnthropicClient, WireClient
+    from tests.unit.providers.test_clients import _anthropic_sse
+
+    request = _request(
+        provider, "anthropic/claude-fixture" if provider == "openrouter" else "claude-fixture"
+    )
+    pin = f"{provider}/{request.model.model_id}"
+    route = _pinned_state(pin)
+    fallback = FallbackTarget(_OWNER_FALLBACK)
+    await route.activate(fallback, "fixture owner unavailable", cooldown_ms=60_000)
+    timeline: list[str] = []
+    route.on_settle = lambda target, _: timeline.append("back" if target is None else "fallback")
+
+    async def announce() -> None:
+        timeline.append("probe")
+
+    assert route.schedule_primary_probe("fixture owner returned", on_start=announce)
+    if outcome == "empty":
+        body = b""
+    elif outcome == "blank-chunk":
+        body = b"data: {}\n\ndata: [DONE]\n\n"
+    elif provider == "anthropic":
+        body = _anthropic_sse()
+    else:
+        chunk = {
+            "id": "fixture-response",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "fixture"},
+                    "finish_reason": "error" if outcome == "failed-terminal" else "stop",
+                }
+            ],
+        }
+        body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+    def http_response(req: httpx.Request) -> httpx.Response:
+        assert req.method == "POST"
+        assert req.url.path.endswith(
+            "/messages" if provider == "anthropic" else "/chat/completions"
+        )
+        assert route.active == fallback
+        timeline.append("POST")
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(http_response)) as http:
+        wire: WireClient = (
+            AnthropicClient(http_client=http)
+            if provider == "anthropic"
+            else OpenAICompatClient(
+                "https://openrouter.ai/api/v1", provider="openrouter", http_client=http
+            )
+        )
+        events = await _collect(
+            stream_with_failover(
+                request,
+                FakeAuth({provider: ["fixture"]}),
+                {"retry": {"maxRetries": 0, "fallbackChains": {"default": [_OWNER_FALLBACK]}}},
+                lambda _spec: wire,
+                route_state=route,
+            )
+        )
+    terminal = events[-1]
+    assert isinstance(terminal, StreamEndEvent)
+    if outcome == "served":
+        assert timeline == ["probe", "POST", "back"] and route.active is None
+    else:
+        assert timeline == ["probe", "POST"] and route.active == fallback
+        assert not route.primary_probe_pending
+        if outcome in ("empty", "blank-chunk"):
+            assert terminal.stop_reason == "stop" and not terminal.error
+            assert not any(isinstance(e, StreamTextDelta) for e in events)
+            starts = [event for event in events if isinstance(event, StreamStartEvent)]
+            assert len(starts) == (0 if outcome == "empty" else 1)
+            assert not any(event.response_id for event in starts)
+        else:
+            assert terminal.stop_reason == "error" and terminal.error
+
+
 class TestPrimaryProbeBeforeSettle:
     """Probe-before-settle semantics on ``FailoverRouteState`` and ``stream_with_failover``."""
 
-    @pytest.mark.parametrize("primary_result", ["served", "upstream-failure", "no-terminal"])
+    @pytest.mark.parametrize("episode", ["normal-turn", "empty-probe", "helper-first"])
     async def test_matching_owner_signal_probes_once_at_the_next_message(
-        self, owner_route_auth, monkeypatch: pytest.MonkeyPatch, primary_result: str
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch, episode: str
     ) -> None:
-        broker, local, auth = owner_route_auth
-        broker.lapsed = True
-        local.upsert_credential("openrouter", {"key": "fixture", "source": "login"})
-        model = _request("anthropic", "claude-fixture").model
-        stream = create_stream_fn(
+        from local_operator.network import store
+        from local_operator.network.types import PeerRecord
+        from local_operator.session.credential_binding import pinned_binding_snapshot
+        from local_operator.session.transcript import Transcript
+        from tests.unit.network.test_borrower_grant_reuse import _client, _observe
+
+        mesh = _client(tmp_path, "anthropic")
+        _observe(tmp_path, key="anthropic")
+        network = store.load(mesh.network_id, tmp_path)
+        owner = mesh.owner_of("anthropic")
+        relay = PeerRecord(pid=1, device_id=mesh.self_device, instance_id="fixture-relay")
+        links: list[dict[str, Any]] = []
+        controls: list[str] = []
+        observed: list[tuple[str, str]] = []
+
+        def control(_record: PeerRecord, op: str, **fields: Any) -> dict[str, Any]:
+            controls.append(op)
+            if op == "net_status":
+                assert fields == {"refresh": False}
+                return {
+                    "detail": {
+                        "device_id": relay.device_id,
+                        "instance_id": relay.instance_id,
+                        "links": list(links),
+                    }
+                }
+            assert op == "credential_grant" and fields["session_id"] == "fixture-child"
+            refusal = BrokerError("owner_offline", key="anthropic", owner_device=owner)
+            return {"detail": refusal.to_detail()}
+
+        monkeypatch.setattr("local_operator.network.store.find_own_relay", lambda root: relay)
+        monkeypatch.setattr("local_operator.network.relay.control_request", control)
+        monkeypatch.setattr("local_operator.analytics.record_call", lambda *args, **kwargs: None)
+        transcript = Transcript(tmp_path / "fixture-child")
+        local = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+        local.upsert_credential("zai", {"key": "fixture", "source": "login"})
+        auth = MeshAwareAuthStore(local, mesh=mesh, config_dir=tmp_path)
+        # The legacy shared reader's unrelated parent receipt is neither proof
+        # nor veto for the child's strict, independently attached projection.
+        auth.set_binding_reader(lambda _key: SimpleNamespace(owner_device="fixture-parent"))
+        parent_stream = create_stream_fn(
             auth,
             {
                 "retry": {
                     "maxRetries": 0,
-                    "fallbackChains": {"default": [_OWNER_SIBLING, _OWNER_FALLBACK]},
+                    "usageAwareFallback": False,
+                    "fallbackChains": {"default": [_OWNER_FALLBACK]},
                 }
             },
-            session_id="fixture-child",
+            session_id="fixture-parent",
             use_auto_effort=False,
         )
+        stream = parent_stream.fork(transcript.directory.name)
         stream.mark_launch_pin(_OWNER_PIN)
-        observed: list[tuple[str, str]] = []
+        stream.set_pinned_binding_reader(
+            lambda sid, key: pinned_binding_snapshot(transcript, sid, key)
+        )
         stream.set_notice_handler(lambda text, _kind: observed.append(("notice", text)))
         stream.set_route_handler(
             lambda target, reason: observed.append((target.selector if target else "back", reason))
         )
-        sibling_failure = False
 
         class Client:
-            async def stream(self, req: ChatRequest, _key: str | None, **_: Any):
-                selector = f"{req.model.provider}/{req.model.model_id}"
+            async def stream(self, request: ChatRequest, api_key: str | None, **_: Any):
+                selector = f"{request.model.provider}/{request.model.model_id}"
                 observed.append(("dispatch", selector))
-                if selector == _OWNER_PIN:
-                    assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
-                    if primary_result == "upstream-failure":
-                        raise ProviderError(503, "fixture upstream failure", retryable=False)
-                    if primary_result == "no-terminal":
-                        return
-                if selector == _OWNER_SIBLING and sibling_failure:
-                    raise ProviderError(503, "fixture sibling failure", retryable=False)
-                yield StreamStartEvent()
+                assert api_key is not None
+                assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
+                if selector != _OWNER_PIN or episode != "empty-probe":
+                    yield StreamStartEvent(response_id="fixture-response")
                 yield StreamEndEvent(stop_reason="stop")
 
         monkeypatch.setattr(stream, "_client_for", lambda _spec: Client())
-        request = ChatRequest(model=model, messages=[Message.user("fixture prompt")])
+        request = _request("anthropic", "claude-fixture")
 
-        async def run(req: ChatRequest = request) -> None:
+        async def run(purpose: str = "turn") -> None:
+            req = request if purpose == "turn" else request.model_copy(update={"purpose": purpose})
             await _collect(stream(req, None))
 
+        def link(**fields: Any) -> dict[str, Any]:
+            return {
+                "link_id": "fixture-link",
+                "network_id": network.network_id,
+                "device_id": owner,
+                "epoch": network.epoch,
+                "phase": "member",
+                "alive": True,
+                "closing": False,
+                "admitted_monotonic_ns": time.monotonic_ns(),
+                **fields,
+            }
+
         try:
-            broker.seen[broker.owner] = time.time() - 30
+            stale = link()
             stream.begin_message()
-            await run()
-            attempts = len(broker.asks)
-            assert attempts and ("dispatch", _OWNER_PIN) not in observed
-            assert stream._route_state.active == FallbackTarget(_OWNER_SIBLING)
-            sibling_failure = True
-            await run()  # same user message, but a later fallback now serves
+            await run("aside" if episode == "helper-first" else "turn")
+            assert ("dispatch", _OWNER_PIN) not in observed and controls
             assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
-            original_reason = next(text for kind, text in observed if kind == _OWNER_SIBLING)
-            crossing_reason = next(text for kind, text in observed if kind == _OWNER_FALLBACK)
+            asks = controls.count("credential_grant")
+            assert asks > 0
+            if episode == "helper-first":
+                assert stream._route_state.pinned_owner_unavailable is None
+                links[:] = [link()]
+                stream.begin_message()
+                await run()
+                assert "net_status" not in controls
+                # First ordinary turn establishes its own primary selector and
+                # can resolve normally. Only that actual refusal may earn proof.
+                assert controls.count("credential_grant") > asks
+                assert ("dispatch", _OWNER_PIN) not in observed
+                refusal = stream._route_state.pinned_owner_unavailable
+                assert refusal is not None and refusal.return_witness is not None
+                return
 
-            # A different owner's return, or a persisted close with a frame
-            # newer than the baseline but older than the failure, is not proof.
-            broker.seen["fixture-other"] = time.time() + 30
-            broker.seen[broker.owner] += 1
-            stream.begin_message()
-            await run()
-            assert len(broker.asks) == attempts
-            # Observe return while a tool-follow-up stream is already in
-            # flight. It and any other stream from this message stay pinned.
-            followup = cast(AsyncGenerator[Any, None], stream(request, None))
-            async with contextlib.aclosing(followup) as in_flight:
-                assert isinstance(await anext(in_flight), StreamStartEvent)
-                broker.seen[broker.owner] = time.time() + 30
-                await _collect(in_flight)
-            await run()
-            stream.begin_message()
-            await stream.preflight_usage(model, consume_boundary=False)
-            await run(request.model_copy(update={"purpose": "aside"}))
-            assert len(broker.asks) == attempts
-            assert not stream._route_state.primary_probe_pending
-            assert not any("Retrying" in text for kind, text in observed if kind == "notice")
+            refusal = stream._route_state.pinned_owner_unavailable
+            assert refusal is not None and refusal.return_witness is not None
+            row = network.member(owner)
+            assert row is not None
+            row.last_seen_at = time.time() + 30  # a relayed write isn't link evidence
+            store.save(network, tmp_path)
+            for invalid in (
+                [],
+                [stale],
+                [dict(stale, closing=True)],
+                [link(closing=True)],
+                [link(alive=False)],
+                [link(network_id="wrong-network")],
+                [link(device_id="another-owner")],
+                [link(epoch=network.epoch - 1)],
+                [link(phase="reconcile")],
+                [link(admitted_monotonic_ns=None)],
+            ):
+                links[:] = invalid
+                n = controls.count("net_status")
+                stream.begin_message()
+                await run()
+                assert controls.count("net_status") == n + 1
+                assert controls.count("credential_grant") == asks
+                assert ("dispatch", _OWNER_PIN) not in observed
 
-            # The exact same authenticated signal cannot bypass a new fence.
-            broker.fenced = True
-            await run()
-            assert len(broker.asks) == attempts
-            broker.fenced = False
-            auth.set_binding_reader(lambda _key: SimpleNamespace(owner_device="fixture-other"))
-            stream.begin_message()
-            await run()
-            assert len(broker.asks) == attempts
-            auth.set_binding_reader(None)
+            links[:] = [link()]
+            n = controls.count("net_status")
+            await run()  # another stream from the same user message
+            await run("aside")
+            assert controls.count("net_status") == n
             local.upsert_credential("anthropic", {"key": "fixture", "source": "login"})
             stream.begin_message()
-            observed.clear()
             await run()
+            assert controls.count("net_status") == n + 1
+            assert controls.count("credential_grant") == asks
             retry = [
                 i
                 for i, (kind, text) in enumerate(observed)
                 if kind == "notice" and "Retrying" in text
             ]
-            assert len(retry) == 1, observed
+            assert len(retry) == 1
             primary = observed.index(("dispatch", _OWNER_PIN))
             assert retry[0] < primary
-            assert "hold has ended" in original_reason and original_reason in crossing_reason
-            assert "HTTP 503" not in crossing_reason
-            if primary_result == "served":
-                assert stream._route_state.active is None
-                assert stream._route_state.pinned_owner_unavailable is None
-                assert next(i for i, (kind, _) in enumerate(observed) if kind == "back") > primary
-            else:
-                if primary_result == "upstream-failure":
-                    assert ("dispatch", _OWNER_FALLBACK) in observed
-                assert not any(kind == "back" for kind, _ in observed)
+            if episode == "empty-probe":
                 assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
-                assert stream._route_state.primary_retry_at_ms > int(time.time() * 1000)
-                broker.seen[broker.owner] += 1
-                stream.begin_message()
+                assert stream._route_state.owner_return_probe_used
+                n = len(controls)
                 observed.clear()
+                links[:] = [link()]
+                stream.begin_message()
                 await run()
-                assert observed == [("dispatch", _OWNER_FALLBACK)]
-                await stream.preflight_usage(
-                    ModelSpec(provider="zai", model_id="glm-5.3"), consume_boundary=False
-                )
+                assert len(controls) == n and observed == [("dispatch", _OWNER_FALLBACK)]
+            else:
+                assert primary < next(i for i, (kind, _) in enumerate(observed) if kind == "back")
+                assert stream._route_state.active is None
                 assert stream._route_state.pinned_owner_unavailable is None
         finally:
             await stream.close()
+            await parent_stream.close()
+            local.close()
+            transcript.close()
 
     async def test_route_state_probe_lifecycle_and_rearm(self) -> None:
         state = FailoverRouteState()

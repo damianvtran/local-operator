@@ -86,6 +86,7 @@ def test_shipped_wire_namespaces_exist() -> None:
         # A refused-for-good OAuth sign-in (Google Cloud session control): the
         # failover notice and the `lop login-status` state words. DEFERRED.
         "wire.providers.reauth",
+        "wire.providers.pinned_route",
         # Agent profile pictures: the refusals `PUT /v1/agents/{id}/avatar` returns
         # (unsupported_type, too_large, too_many_pixels, undecodable, not_found,
         # imaging_unavailable, empty_body), rendered by the desktop and phone
@@ -257,6 +258,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.errors.sdk_spec") != {}
     assert catalogues.load_catalogue("en", "wire.exec") != {}
     assert catalogues.load_catalogue("en", "wire.remote_compute") != {}
+    assert catalogues.load_catalogue("en", "wire.providers.pinned_route") != {}
     # Approved source namespace, not a prefix-wide wildcard. Mutation controls
     # below still reject undeclared additions, removals and emptied namespaces.
     assert catalogues.load_catalogue("en", "wire.settings.hub_defaults") != {}

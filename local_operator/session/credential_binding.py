@@ -332,6 +332,31 @@ def recall_for(transcript: "Transcript | None", provider: str) -> CredentialBind
     return None
 
 
+def pinned_binding_snapshot(
+    transcript: Transcript, session_id: str, provider: str
+) -> tuple[str, str] | None:
+    """Known child binding generation (or known absence), not the legacy consult."""
+    if not session_id or transcript.directory.name != session_id:
+        raise ValueError("credential binding is not for the requesting transcript")
+    for entry in reversed(transcript.strict_history_projection()):
+        payload = entry.payload
+        if payload.get("custom_type") != SESSION_BINDING_CUSTOM_TYPE:
+            continue
+        details = payload.get("details")
+        if not isinstance(details, Mapping) or not isinstance(details.get("provider"), str):
+            raise ValueError("unreadable credential binding scope")
+        if not details["provider"]:
+            raise ValueError("unreadable credential binding scope")
+        if details["provider"] != provider:
+            continue
+        binding = CredentialBinding.from_details(details)
+        if binding is None or not entry.id:
+            raise ValueError("unreadable credential binding generation")
+        # The append's ID changes even when the account and owner stay the same.
+        return binding.owner_device, entry.id
+    return None
+
+
 async def record(transcript: "Transcript", binding: CredentialBinding) -> None:
     """Append ``binding`` as the newest replacement-state row.
 

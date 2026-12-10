@@ -150,6 +150,134 @@ class _Clock:
         return time.clock_gettime(clock_id) + self.offset + self.asleep
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "none",
+        "share",
+        "during-dial",
+        "receipt",
+        "wrong-session",
+        "unreadable",
+        "deny",
+        "lifecycle",
+        "epoch",
+    ],
+)
+async def test_pin_probe_observation_fences_the_exact_original_borrow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    from functools import partial
+    from threading import RLock
+    from types import SimpleNamespace
+    from typing import cast
+
+    from local_operator.network import store
+    from local_operator.network.relay import PeerLink, RelayServer
+    from local_operator.network.types import PeerRecord
+    from local_operator.session.credential_binding import (
+        SESSION_BINDING_CUSTOM_TYPE,
+        CredentialBinding,
+        pinned_binding_snapshot,
+        record,
+    )
+    from local_operator.session.transcript import Transcript
+
+    client = _client(tmp_path)
+    epoch = store.load(NETWORK, tmp_path).epoch
+    _observe(tmp_path)
+    relay = PeerRecord(pid=1, device_id=client.self_device, instance_id="fixture-relay")
+    server = SimpleNamespace(
+        _links_lock=RLock(),
+        links={},
+        _refusal_reason=lambda _: "",
+        redial=SimpleNamespace(connected=lambda _: None),
+        note_link_activity=lambda *a, **kw: None,
+    )
+    controls: list[str] = []
+
+    def regrant() -> None:
+        doc = placement_mod.PlacementDocument.load(
+            NETWORK, tmp_path, self_device=client.self_device
+        )
+        doc.grant("openai", client.self_device, scope="device", by=OWNER)
+        doc.save()
+
+    def control(_relay: PeerRecord, op: str, **fields: Any) -> dict[str, Any]:
+        controls.append(op)
+        if op == "net_status":
+            assert fields == {"refresh": False}
+            return {
+                "detail": {
+                    "device_id": relay.device_id,
+                    "instance_id": relay.instance_id,
+                    "links": RelayServer._link_status_rows(cast(RelayServer, server)),
+                }
+            }
+        assert op == "credential_grant" and fields["session_id"] == SESSION
+        if changed == "during-dial":
+            regrant()  # the captured stamp must already be older than this
+        refusal = BrokerError("owner_offline", key="openai", owner_device=OWNER)
+        return {"detail": refusal.to_detail()}
+
+    monkeypatch.setattr("local_operator.network.store.find_own_relay", lambda root: relay)
+    monkeypatch.setattr("local_operator.network.relay.control_request", control)
+    transcript = Transcript(tmp_path / ("other-child" if changed == "wrong-session" else SESSION))
+    try:
+        await record(transcript, CredentialBinding("openai", OWNER, 1))
+        with client.observe_borrow_refusal(
+            "openai", SESSION, partial(pinned_binding_snapshot, transcript)
+        ) as observation:
+            result = await client.grant_async("openai", session_id=SESSION)
+        assert isinstance(result, BrokerError) and result.code == "owner_offline"
+        assert controls == ["credential_grant"]
+        if changed == "wrong-session":
+            assert observation.witness is None
+            return
+        assert observation.witness is not None
+        link = SimpleNamespace(
+            sock=SimpleNamespace(close=lambda: None),
+            device_id=OWNER,
+            epoch=epoch,
+            phase="member",
+            link_id="fixture-link",
+            network_id=NETWORK,
+            alive=True,
+            closing=False,
+            frames_in=0,
+            frames_out=0,
+            start=lambda: None,
+            peer_verified=False,
+        )
+        admit = RelayServer._admit_link
+        assert admit(cast(RelayServer, server), cast(PeerLink, link)) == "unverified_link"
+        assert not server.links
+        link.peer_verified = True
+        assert admit(cast(RelayServer, server), cast(PeerLink, link)) == ""
+        assert link.admitted_monotonic_ns > 0
+        if changed == "share":
+            regrant()
+        elif changed == "receipt":
+            await record(transcript, CredentialBinding("openai", OWNER, 1))
+        elif changed == "unreadable":
+            await transcript.append_custom(SESSION_BINDING_CUSTOM_TYPE, {"provider": "openai"})
+        elif changed == "deny":
+            policy = HeldPolicyStore(NETWORK, client.self_device, tmp_path)
+            with policy.transaction() as document:
+                policy.deny(document, OWNER, "openai", "not_a_holder")
+        elif changed == "lifecycle":
+            _observe(tmp_path, generation=2)
+        elif changed == "epoch":
+            current = store.load(NETWORK, tmp_path)
+            current.epoch += 1
+            store.save(current, tmp_path)
+        assert observation.witness() is (changed == "none")
+        assert controls == ["credential_grant", "net_status"]
+    finally:
+        transcript.close()
+
+
 def _resolve(client: MeshCredentialClient, key: str = "openai", **kw: Any) -> Any:
     return client.request_grant_sync(key, session_id=SESSION, provider=key, **kw)
 

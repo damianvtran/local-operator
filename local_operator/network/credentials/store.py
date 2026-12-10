@@ -167,13 +167,18 @@ def build_auth_store(config_dir: Path | None = None, *, db_path: str | Path | No
 
 
 if TYPE_CHECKING:
-    from local_operator.providers.failover import BorrowedOwnerUnavailable
+    from local_operator.providers.failover import (
+        PinnedBindingReader,
+        PinnedCredentialResolution,
+    )
 
 
 @dataclasses.dataclass
 class _OwnerRefusalRead:
     provider: str
-    refusal: BorrowedOwnerUnavailable | None = None
+    session_id: str
+    binding_reader: PinnedBindingReader | None
+    resolution: PinnedCredentialResolution
 
 
 #: The refusal codes :meth:`MeshAwareAuthStore.borrowed_refresh_refusal` may restate:
@@ -665,11 +670,11 @@ class MeshAwareAuthStore:
 
         mesh = self._mesh
         if mesh is None:
-            self._note_owner_refusal(key, None)
+            self._note_owner_refusal(key, session_id, None)
             return None
         if key == provider:
             if not effective_access(provider, root=self.config_dir, mesh=mesh).eligible:
-                self._note_owner_refusal(key, None)
+                self._note_owner_refusal(key, session_id, None)
                 return None
         elif not mesh.should_borrow(key):
             return None
@@ -680,11 +685,14 @@ class MeshAwareAuthStore:
         existing = self._grants.get(slot_pair)
         if existing is not None and not existing.done():
             result = await asyncio.shield(existing)
-            self._note_owner_refusal(key, result)
+            # This resolve sees the outcome, not another caller's pre-dial
+            # scope. Coalescing stays unchanged and cannot confer probe proof.
+            self._note_owner_refusal(key, session_id, result)
             return result
         loop = asyncio.get_running_loop()
         slot: asyncio.Future[Any] = loop.create_future()
         self._grants[slot_pair] = slot
+        witness: Callable[[], bool] | None = None
         try:
             # The two selection inputs a local turn's selector reads from its own
             # store, sent for the owner's selector (``owner.grant`` step 2e). Only
@@ -697,14 +705,26 @@ class MeshAwareAuthStore:
             demoted = self._demoted(key)
             if demoted:
                 selection["demote_credential_ids"] = demoted
-            grant = await mesh.grant_async(
-                key,
-                session_id=session_id,
-                model_id=model_id,
-                force_refresh=force_refresh,
-                provider=provider,
-                **selection,
+            read = self._owner_refusal_read.get()
+            capture = (
+                mesh.observe_borrow_refusal(key, session_id, read.binding_reader)
+                if isinstance(mesh, MeshCredentialClient)
+                and read is not None
+                and (read.provider, read.session_id) == (key, session_id)
+                and read.binding_reader is not None
+                else contextlib.nullcontext()
             )
+            with capture as observation:
+                grant = await mesh.grant_async(
+                    key,
+                    session_id=session_id,
+                    model_id=model_id,
+                    force_refresh=force_refresh,
+                    provider=provider,
+                    **selection,
+                )
+            if observation is not None:
+                witness = observation.witness
         except BaseException as exc:
             slot.set_exception(exc)
             raise
@@ -727,7 +747,7 @@ class MeshAwareAuthStore:
         if key == provider and isinstance(grant, (Grant, BrokerError)):
             note_resolution(self.config_dir, provider, grant)
         slot.set_result(grant)
-        self._note_owner_refusal(key, grant)
+        self._note_owner_refusal(key, session_id, grant, witness=witness)
         return grant
 
     def _credential_id(self, key: str, grant: Grant) -> int:
@@ -882,78 +902,70 @@ class MeshAwareAuthStore:
         )
 
     @contextlib.contextmanager
-    def capture_owner_refusal(self, provider: str) -> Iterator[_OwnerRefusalRead]:
-        """Read only the broker result(s) of THIS resolve, not a sibling's last refusal."""
-        read = _OwnerRefusalRead(provider)
-        token = self._owner_refusal_read.set(read)
+    def capture_owner_refusal(
+        self, provider: str, session_id: str, binding_reader: PinnedBindingReader | None
+    ) -> Iterator[PinnedCredentialResolution]:
+        """An empty result here is evidence about THIS resolve, not a sibling."""
+        from local_operator.providers.failover import PinnedCredentialResolution
+
+        resolution = PinnedCredentialResolution()
+        token = self._owner_refusal_read.set(
+            _OwnerRefusalRead(provider, session_id, binding_reader, resolution)
+        )
         try:
-            yield read
+            yield resolution
         finally:
             self._owner_refusal_read.reset(token)
 
-    def _note_owner_refusal(self, key: str, result: Grant | BrokerError | None) -> None:
+    def _note_owner_refusal(
+        self,
+        key: str,
+        session_id: str,
+        result: Grant | BrokerError | None,
+        *,
+        witness: Callable[[], bool] | None = None,
+    ) -> None:
         read = self._owner_refusal_read.get()
-        if read is None or read.provider != key:
+        if read is None or (read.provider, read.session_id) != (key, session_id):
             return
         from local_operator.network.credentials.client import _HOLDABLE_REFUSALS
         from local_operator.network.credentials.github import is_github_key
         from local_operator.providers.failover import BorrowedOwnerUnavailable
 
-        previous, read.refusal = read.refusal, None
-        mesh = self._mesh
+        resolution = read.resolution
+        previous, resolution.owner_unavailable = resolution.owner_unavailable, None
+        resolution.reason = None
+        resolution.limit_ms = None
+        if not isinstance(result, BrokerError) or result.key != key:
+            return
+        resolution.reason = result.message or None
+        if result.code == "quota_blocked":
+            resolution.limit_ms = max(0, int(result.retry_after_ms or 0))
+        owner = result.owner_device
         if (
-            not isinstance(result, BrokerError)
-            or result.code not in _HOLDABLE_REFUSALS
-            or result.key != key
-            or not result.owner_device
-            or mesh is None
+            result.code not in _HOLDABLE_REFUSALS
+            or not owner
             or is_mcp_key(key)
             or is_github_key(key)
             or is_device_bound_provider(key)
         ):
             return
-        heard_at = time.time()
-        try:
-            owner = result.owner_device
-            if mesh.owner_of(key) != owner:
-                return
-            seen_at = getattr(mesh, "owner_seen_at", None)
-            baseline = seen_at(owner) if callable(seen_at) else None
-        except Exception:  # noqa: BLE001 — diagnostic evidence cannot fail resolution
-            return
-        # An OAuth miss may be followed by an API-key lookup, after the first
-        # lookup removed its lapsed slot. Keep that positive fact only for the
-        # same owner/key and while both answers were still transport refusals.
+        # An OAuth miss may be followed by an API-key lookup after the first
+        # removed a lapsed slot. Only the same owner/key's transport refusal
+        # preserves the lapse; only this actual dial can supply a witness.
         lapse = result.held_lapse or (
             previous.held_lapse if previous is not None and previous.owner == owner else ""
         )
-        read.refusal = BorrowedOwnerUnavailable(key, owner, result.code, heard_at, baseline, lapse)
+        resolution.owner_unavailable = BorrowedOwnerUnavailable(owner, lapse, witness)
 
-    def borrowed_owner_returned(self, refusal: BorrowedOwnerUnavailable) -> bool:
-        """A newer authenticated frame on the same eligible binding; never a dial."""
-        mesh = self._mesh
-        if mesh is None:
-            return False
-        try:
-            key, owner = refusal.key, refusal.owner
-            if mesh.owner_of(key) != owner or not _still_borrowing(mesh, key, owner):
-                return False
-            binding = self._binding_for(key)
-            if binding is not None and binding.owner_device != owner:
-                return False
-            seen_at = getattr(mesh, "owner_seen_at", None)
-            seen = seen_at(owner) if callable(seen_at) else None
-            # As in _OwnerWait.poll, a close can flush an older frame after a
-            # refusal. The frame timestamp itself must beat BOTH observations.
-            return seen is not None and seen > max(
-                refusal.baseline_seen_at or 0.0, refusal.heard_at
-            )
-        except Exception:  # noqa: BLE001 — an unproven return never queues a probe
-            return False
+    def current_credential_ids(
+        self, provider: str, *, include_disabled: bool = False
+    ) -> frozenset[int] | None:
+        # Synthetic borrowed descriptors are not part of the local inventory.
+        read = getattr(self._local, "current_credential_ids", None)
+        return read(provider, include_disabled=include_disabled) if callable(read) else None
 
-    def no_credential_reason(
-        self, provider: str, *, owner_unavailable: BorrowedOwnerUnavailable | None = None
-    ) -> str | None:
+    def no_credential_reason(self, provider: str) -> str | None:
         """The broker's sentence for why ``provider`` has no bearer, or ``None``.
 
         READ BY THE FAILOVER DRIVER when a resolve came back empty (QA round 1, Q6).
@@ -967,14 +979,6 @@ class MeshAwareAuthStore:
         """
         refusal = self._refusals.get(key_for(provider=provider))
         if refusal is None or not refusal.message:
-            return None
-        if owner_unavailable is not None and (refusal.key, refusal.owner_device, refusal.code) != (
-            owner_unavailable.key,
-            owner_unavailable.owner,
-            owner_unavailable.code,
-        ):
-            # The legacy map is shared; don't attach a different borrow's quota
-            # or denial sentence to the scoped no-dispatch proof.
             return None
         return refusal.message
 

@@ -115,6 +115,10 @@ if TYPE_CHECKING:
     from local_operator.model.discovery import DiscoveredModel
     from local_operator.providers.auth_store import AuthStore, OAuthAccess
     from local_operator.providers.clients import WireClient
+    from local_operator.providers.failover import (
+        FallbackDispatchHandler,
+        PinnedBindingReader,
+    )
     from local_operator.providers.usage import UsageReport
     from local_operator.providers.usage_cache import UsageCacheStore
 
@@ -5635,11 +5639,14 @@ class SessionStreamFn:
         """
         self._route_handler = handler
 
-    def set_fallback_dispatch_handler(
-        self, handler: Callable[[ModelSpec, str], Awaitable[None]] | None
-    ) -> None:
+    def set_fallback_dispatch_handler(self, handler: FallbackDispatchHandler | None) -> None:
         """Let a child relay distinguish a selected route from one that can dispatch."""
         self._route_state.on_fallback_dispatch = handler
+
+    def set_pinned_binding_reader(self, read_binding: PinnedBindingReader) -> None:
+        # This stream is a fork, but its auth store is shared. Never install
+        # this strict diagnostic reader on the legacy credential resolver.
+        self._route_state.pinned_binding_reader = read_binding
 
     def set_credential_binding(self, recorder: Any | None) -> None:
         """Install the mesh credential binding recorder for this session.
@@ -6864,6 +6871,8 @@ class SessionStreamFn:
             refusal is None
             or route.active is None
             or route.owner_return_probe_used
+            or route.primary_probe_pending  # leave an ordinary recovery probe alone
+            or refusal.return_witness is None
             or route.launch_pin != selector
             or self._primary_selector != selector
         ):
@@ -6871,11 +6880,13 @@ class SessionStreamFn:
         retry = RetrySettings.from_settings(self._settings)
         if not retry.enabled or not retry.model_fallback:
             return
-        returned = getattr(self._auth_store, "borrowed_owner_returned", None)
-        if not callable(returned) or not await asyncio.to_thread(returned, refusal):
+        active = route.active
+        if not await asyncio.to_thread(refusal.return_witness):
             return
         if (
             route.pinned_owner_unavailable is not refusal
+            or route.active != active
+            or route.primary_probe_pending
             or route.launch_pin != selector
             or self._primary_selector != selector
             or self._quota_recheck_for not in (None, selector)

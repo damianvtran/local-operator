@@ -40,9 +40,12 @@ import logging
 import sys
 import threading
 import time
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
-from typing import Any, Collection
+from typing import TYPE_CHECKING, Any, Collection
 
 from local_operator.network.credentials import mcp_state
 from local_operator.network.credentials.messages import render_broker_error
@@ -74,6 +77,40 @@ from local_operator.network.credentials.types import (
 from local_operator.network.types import ControlRequestTimeout
 
 logger = logging.getLogger("local_operator.network.credentials.client")
+
+_PlacementAuthority = tuple[str, str, str, int, str, float, str]
+_LifecycleFence = frozenset[tuple[str, tuple[int, int], str]]
+
+if TYPE_CHECKING:
+    from local_operator.network.credentials.held_policy import HeldPolicyStore, Stamp
+    from local_operator.providers.failover import PinnedBindingReader
+
+    _RequestStamp = tuple[Stamp, _PlacementAuthority | None, _LifecycleFence]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProbeBorrowFence:
+    network_id: str
+    epoch: int
+    stamp: _RequestStamp
+    binding: tuple[str, str] | None
+
+
+@dataclasses.dataclass
+class _BorrowRefusalObservation:
+    client: MeshCredentialClient
+    key: str
+    session_id: str
+    read_binding: PinnedBindingReader
+    fence: _ProbeBorrowFence | None = None
+    witness: Callable[[], bool] | None = None
+
+
+# asyncio.to_thread copies the calling resolve's context. Neither the scope nor
+# the witness goes into a BrokerError, a shared grant slot or a wire payload.
+_borrow_observation: ContextVar[_BorrowRefusalObservation | None] = ContextVar(
+    "pinned_borrow_refusal_observation", default=None
+)
 
 #: The outcomes that mean "the owner did not answer" and nothing more. Only these may
 #: be bridged by a grant this process already holds (:meth:`_held_or`).
@@ -1045,6 +1082,22 @@ class MeshCredentialClient:
             demote_credential_ids=demote_credential_ids,
             hold_fallback_session_ids=hold_fallback_session_ids,
         )
+        observation = self._return_observation(key, session_id)
+        if observation is not None and isinstance(outcome, BrokerError):
+            fence = observation.fence
+            if (
+                fence is not None
+                and outcome.owner_device == fence.stamp[0].owner
+                and outcome.key == key
+                and outcome.code in _HOLDABLE_REFUSALS
+            ):
+                observation.witness = partial(
+                    self._returned_on_direct_link,
+                    fence,
+                    session_id,
+                    observation.read_binding,
+                    time.monotonic_ns(),
+                )
         if not (
             is_github_key(key)
             and isinstance(outcome, BrokerError)
@@ -1353,6 +1406,9 @@ class MeshCredentialClient:
         # and it must keep a held grant from being served (:meth:`_held_or`).
         prior_status = self.state.status(key)
         request_stamp = self._capture_request(key)
+        observation = self._return_observation(key, session_id)
+        if observation is not None and request_stamp is not None:
+            observation.fence = self._capture_probe_scope(observation, request_stamp)
         resting = self.state.cooldowns(key, model_id, owner_device=self.owner_of(key))
         # The logins the owner said it cannot refresh are hidden from this ask too,
         # so a sibling login serves (#3616 M1); ``refresh_held`` is said only when
@@ -1469,13 +1525,149 @@ class MeshCredentialClient:
                 del self._refresh_holds[slot]
         return outcome
 
-    def _policy(self) -> Any:
+    def _policy(self) -> HeldPolicyStore:
         from local_operator.network.credentials.held_policy import HeldPolicyStore
 
         return HeldPolicyStore(self.network_id, self.self_device, self.root)
 
-    def _placement_authority(self, key: str) -> Any:
-        entry = self.entry(key)
+    @contextmanager
+    def observe_borrow_refusal(
+        self, key: str, session_id: str, read_binding: PinnedBindingReader
+    ) -> Iterator[_BorrowRefusalObservation]:
+        observation = _BorrowRefusalObservation(self, key, session_id, read_binding)
+        token = _borrow_observation.set(observation)
+        try:
+            yield observation
+        finally:
+            _borrow_observation.reset(token)
+
+    def _return_observation(self, key: str, session_id: str) -> _BorrowRefusalObservation | None:
+        observation = _borrow_observation.get()
+        if (
+            observation is not None
+            and observation.client is self
+            and (observation.key, observation.session_id) == (key, session_id)
+        ):
+            return observation
+        return None
+
+    def _owner_probe_epoch(self, owner: str) -> int | None:
+        from local_operator.network import store
+
+        network = store.load(self.network_id, self.root)
+        recipient, lender = network.self_member(), network.member(owner)
+        if (
+            network.network_id == self.network_id
+            and network.self_device_id == self.self_device
+            and network.trust == "active"
+            and recipient is not None
+            and recipient.device_id == self.self_device
+            and recipient.active
+            and lender is not None
+            and lender.device_id == owner
+            and lender.active
+            and owner != self.self_device
+            and not network.is_burned(owner)
+            and network.epoch > 0
+        ):
+            return network.epoch
+        return None
+
+    def _capture_probe_scope(
+        self, observation: _BorrowRefusalObservation, stamp: _RequestStamp
+    ) -> _ProbeBorrowFence | None:
+        from local_operator.network.credentials.lifecycle import _RESTRICTIVE_STATES
+
+        policy, placement, lifecycle = stamp
+        # Empty also represents an unreadable lifecycle or a pending baseline in
+        # the legacy stamp. Neither can qualify an early probe.
+        if (
+            placement is None
+            or placement[0] != policy.owner
+            or not lifecycle
+            or any(not state or state in _RESTRICTIVE_STATES for _, _, state in lifecycle)
+            or not observation.session_id
+        ):
+            return None
+        try:
+            epoch = self._owner_probe_epoch(policy.owner)
+            binding = observation.read_binding(observation.session_id, observation.key)
+            if epoch is not None and (binding is None or binding[0] == policy.owner):
+                return _ProbeBorrowFence(self.network_id, epoch, stamp, binding)
+        except Exception:  # noqa: BLE001 - unknown scope must not affect normal resolution
+            pass
+        return None
+
+    def _returned_on_direct_link(
+        self,
+        fence: _ProbeBorrowFence,
+        session_id: str,
+        read_binding: PinnedBindingReader,
+        refused_at_ns: int,
+    ) -> bool:
+        """One local no-refresh status read; never probe or borrow from a peer."""
+        from local_operator.network import store
+        from local_operator.network.relay import control_request
+
+        stamp, placement, lifecycle = fence.stamp
+        owner, key = stamp.owner, stamp.key
+        try:
+            relay = store.find_own_relay(self.root)
+            if relay is None or relay.device_id != self.self_device or not relay.instance_id:
+                return False
+            reply = control_request(relay, "net_status", refresh=False)
+            detail = reply.get("detail") if reply is not None else None
+            if (
+                not isinstance(detail, dict)
+                or detail.get("device_id") != self.self_device
+                or detail.get("instance_id") != relay.instance_id
+            ):
+                return False
+            links = detail.get("links")
+            now_ns = time.monotonic_ns()
+            if not isinstance(links, list) or not any(
+                isinstance(row, dict)
+                and isinstance(row.get("link_id"), str)
+                and row["link_id"]
+                and row.get("network_id") == fence.network_id
+                and row.get("device_id") == owner
+                and type(row.get("epoch")) is int
+                and row["epoch"] == fence.epoch
+                and row.get("phase") == "member"
+                and row.get("alive") is True
+                and row.get("closing") is False
+                and type(row.get("admitted_monotonic_ns")) is int
+                and refused_at_ns < row["admitted_monotonic_ns"] <= now_ns
+                for row in links
+            ):
+                return False
+
+            # Re-read authority AFTER the observation, never through the hot
+            # placement accessor which can clear/revoke cached grants on change.
+            if self.network_id != fence.network_id or self._owner_probe_epoch(owner) != fence.epoch:
+                return False
+            document = PlacementDocument.load(
+                self.network_id, self.root, self_device=self.self_device
+            )
+            if self._placement_authority(key, document=document) != placement:
+                return False
+            if self._lifecycle_fence_for(key, owner) != lifecycle:
+                return False
+            policy = self._policy()
+            current = policy.snapshot()
+            return (
+                not current["membership_denied"]
+                and not policy.code(current, owner, key)
+                and policy.stamp(current, owner, key) == stamp
+                and read_binding(session_id, key) == fence.binding
+            )
+        except Exception:  # noqa: BLE001 - unreadable or changed evidence just cancels the probe
+            return False
+
+    def _placement_authority(
+        self, key: str, *, document: PlacementDocument | None = None
+    ) -> _PlacementAuthority | None:
+        entry = document.entry(key) if document is not None else self.entry(key)
         holder = entry.holder(self.self_device) if entry else None
         if entry is None or holder is None:
             return None
@@ -1489,7 +1681,7 @@ class MeshCredentialClient:
             holder.granted_by,
         )
 
-    def _capture_request(self, key: str) -> Any:
+    def _capture_request(self, key: str) -> _RequestStamp | None:
         from local_operator.network.credentials.held_policy import PolicyUnknown
 
         try:
@@ -1517,7 +1709,7 @@ class MeshCredentialClient:
         except PolicyUnknown:
             return None
 
-    def _lifecycle_fence(self, key: str) -> frozenset[tuple[str, tuple[int, int], str]]:
+    def _lifecycle_fence(self, key: str) -> _LifecycleFence:
         """The owner's announced lifecycle for ``key``, as a comparable snapshot.
 
         Every ``(scope, (login_chain_revision, material_generation), state)`` this
@@ -1535,9 +1727,11 @@ class MeshCredentialClient:
         capability: an owner that later stops announcing keeps its last fence, which
         is bounded by the same ``grant_ttl_s/2`` age as a lost update (R1-m1).
         """
+        return self._lifecycle_fence_for(key, self.owner_of(key))
+
+    def _lifecycle_fence_for(self, key: str, owner: str) -> _LifecycleFence:
         from local_operator.network.credentials import lifecycle
 
-        owner = self.owner_of(key)
         if not owner:
             return frozenset()
         try:
