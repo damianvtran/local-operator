@@ -3,8 +3,9 @@
 ``data/heavy_classify_corpus.json`` holds every command string the heavy-lease
 test files classify (recorded through ``is_heavy`` while they ran, minus
 inputs over 8 KiB and ``tmp_path``-bound ones, which their own tests cover),
-every Wave 1/2/3 review repro (``w2r-``, ``w2sec-``, ``w3r-``), the light
-shapes pinned in each round (``w2l-``, ``w3l-``) and the node2 sightings. Rows
+every Wave 1/2/3/4 review repro (``w2r-``, ``w2sec-``, ``w3r-``, ``w4r-``), the
+light shapes pinned in each round (``w2l-``, ``w3l-``), the round 4 here-string
+checks (``w4h-``) and the node2 sightings. Rows
 added later are appended with main's verdict computed the same way; existing
 values are never re-recorded. Each entry carries
 the verdict of main ``eb9e399a8`` ("heavy"/"light" and its reason), frozen
@@ -61,10 +62,11 @@ EXPECTED_HEAVY_TO_LIGHT = {
     "w2l-grep-c": "lone grep",
     "t-80909bb721": "lone grep",
     # Round 3 shapes: output to /dev/null and fd duplications, a double-quoted
-    # plain variable in a gh word, plain `$NAME`/`${NAME}` in an unquoted body.
+    # plain variable in a gh word. Not here any more (round 4): plain
+    # `$NAME`/`${NAME}` in an UNQUOTED body (w3l-git-unquoted-plain-vars), back
+    # to main's heavy verdict: only a quoted static delimiter strips a body.
     "w3l-gh-null-dup": "lone gh, >/dev/null 2>&1",
     "w3l-gh-quoted-var": 'lone gh, "$PR"',
-    "w3l-git-unquoted-plain-vars": "lone git commit -F -, plain $NAME in body",
     "w3l-make-n-null-dup": "make dry run alone, >/dev/null 2>&1",
     "w3l-make-n-stderr-null": "make dry run alone, 2>/dev/null",
 }
@@ -91,6 +93,9 @@ EXPECTED_LIGHT_TO_HEAVY = {
     "t-498ce45d27": "pytest <directory>",
     "t-64435ae2ec": "pnpm build",
     "w2r-R2-eval-write-run": "pytest <directory>",
+    # A double-quoted here-string whose `$\`+newline+`(` bash joins into a
+    # substitution; main read `$\` as text (round 4 here-string check).
+    "w4h-herestring-dq-bs-subst": "pytest <directory>",
 }
 
 
@@ -100,7 +105,7 @@ def _corpus() -> list[dict[str, str | None]]:
 
 def test_corpus_diverges_from_main_only_in_pinned_shapes(tmp_path: Path) -> None:
     entries = _corpus()
-    assert len({entry["id"] for entry in entries}) == len(entries) == 816
+    assert len({entry["id"] for entry in entries}) == len(entries) == 837
     heavy_to_light: set[str] = set()
     light_to_heavy: dict[str, str] = {}
     for entry in entries:
@@ -112,8 +117,8 @@ def test_corpus_diverges_from_main_only_in_pinned_shapes(tmp_path: Path) -> None
             heavy_to_light.add(ident)
         elif entry["main"] == "light" and verdict is not None:
             light_to_heavy[ident] = verdict.reason
-    assert len(heavy_to_light) == 21
-    assert len(light_to_heavy) == 15
+    assert len(heavy_to_light) == 20
+    assert len(light_to_heavy) == 16
     assert heavy_to_light == set(EXPECTED_HEAVY_TO_LIGHT)
     assert light_to_heavy == EXPECTED_LIGHT_TO_HEAVY
 
@@ -138,6 +143,79 @@ def test_every_review_repro_in_the_corpus_is_heavy(tmp_path: Path) -> None:
     assert [e["id"] for e in rows if e["main"] == "light"] == sorted(
         ident for ident in EXPECTED_LIGHT_TO_HEAVY if ident.startswith("w2r-")
     )
+
+
+def test_round4_heredoc_repros_are_heavy_and_quoted_sightings_light(tmp_path: Path) -> None:
+    """``w4r-`` rows are the round 4 repros (W4-1 x7, S-21 C1/C1git/D7, S-22
+    C2/C2gh/D3 and the ``<<-`` tab form, S-23 C3/C3b, S-25): an UNQUOTED or
+    ``$'…'``/``$"…"`` delimiter, where bash joins backslash-newlines or strips
+    quoting the tokenizer keeps, or a ``\\r`` in a word. Each was heavy on
+    main, light on c36339878 and ran for real; each must be heavy. ``w4h-``
+    rows check that here-strings kept round 3's rules: heavy wherever main is
+    heavy. The node2 sightings use ``<<'EOF'`` and stay light, as does a lone
+    ``make -n test``."""
+    entries = {str(e["id"]): e for e in _corpus()}
+    w4r = [e for ident, e in entries.items() if ident.startswith("w4r-")]
+    assert len(w4r) == 17
+    assert all(e["main"] == "heavy" for e in w4r)
+    assert [
+        e["id"] for e in w4r if heavy_lease.is_heavy(str(e["command"]), cwd=str(tmp_path)) is None
+    ] == []
+    w4h = [e for ident, e in entries.items() if ident.startswith("w4h-")]
+    assert len(w4h) == 4
+    for entry in w4h:
+        verdict = heavy_lease.is_heavy(str(entry["command"]), cwd=str(tmp_path))
+        if entry["main"] == "heavy":
+            assert verdict is not None, entry["id"]
+    for ident in (
+        "w2l-sighting-gh-comment",
+        "w2l-sighting-python-data",
+        "w2l-sighting-git-commit-F",
+        "w2l-make-n",
+    ):
+        assert heavy_lease.is_heavy(str(entries[ident]["command"]), cwd=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "terminator", "stripped"),
+    [
+        ("'EOF'", "EOF", True),
+        ('"EOF"', "EOF", True),
+        ("\\EOF", "EOF", True),
+        ("'E.O-F_1'", "E.O-F_1", True),
+        ("EOF", "EOF", False),
+        ("$'EOF'", "EOF", False),
+        ('$"EOF"', "EOF", False),
+        ('E"OF"', "EOF", False),
+        ("'E'OF", "EOF", False),
+        ("'E OF'", "E OF", False),
+        ("'$EOF'", "$EOF", False),
+    ],
+)
+def test_only_a_fully_quoted_static_delimiter_strips_a_body(
+    tmp_path: Path, delimiter: str, terminator: str, stripped: bool
+) -> None:
+    """The round 4 narrowing: a body is data only under ``'WORD'``, ``"WORD"``
+    or ``\\WORD`` with WORD in ``[A-Za-z0-9_.-]+``; any other delimiter keeps
+    the body and classifies it as command lines, main's verdict."""
+    command = f"git commit -F - <<{delimiter}\npytest tests/\n{terminator}"
+    verdict = heavy_lease.is_heavy(command, cwd=str(tmp_path))
+    assert (verdict is None) is stripped, verdict
+
+
+def test_a_carriage_return_anywhere_keeps_the_body(tmp_path: Path) -> None:
+    """S-25: ``_tokenize_shell`` reads a ``\\r`` as blank where bash keeps it
+    in the word, so any line holding one keeps its bodies."""
+    assert (
+        heavy_lease.is_heavy("git commit -F - <<'EOF'\npytest tests/\nEOF", cwd=str(tmp_path))
+        is None
+    )
+    for command in (
+        "git \rcommit -F - <<'EOF'\npytest tests/\nEOF",
+        "git commit -F - <<'EOF'\r\npytest tests/\r\nEOF\r\n",
+        "git commit -F - <<'EOF'\npytest tests/\r\nEOF",
+    ):
+        assert heavy_lease.is_heavy(command, cwd=str(tmp_path)) is not None, repr(command)
 
 
 @pytest.mark.parametrize(

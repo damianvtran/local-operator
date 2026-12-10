@@ -1262,8 +1262,6 @@ def test_interpreter_options_that_load_code_keep_the_body() -> None:
         f"gh pr comment 1 --body-file - >/dev/null 2>&1 <<'EOF'\n{_P}EOF",
         # A double-quoted plain variable in a git/gh word reads a value only.
         f"gh pr comment \"$PR\" --body-file - <<'EOF'\n{_P}EOF",
-        # An unquoted body whose only expansions are plain `$NAME`/`${NAME}`.
-        f"git commit -F - <<EOF\nby $USER in ${{HOME}}\n{_P}EOF",
         "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
     ],
 )
@@ -1505,7 +1503,9 @@ def test_round3_make_dry_run_repros_stay_heavy(command: str) -> None:
 #: Light on the round 1/2 heads, heavy again by the round 3 minimal rule
 #: (main's verdict, deliberately; a follow-up may relax them): an inert
 #: neighbour, a second data or git stage, a substitution, a write, an env
-#: prefix.
+#: prefix. Round 4 adds any delimiter that is not fully quoted and static:
+#: bash joins backslash-newlines in an unquoted body (W4-1, S-21, S-22), so
+#: even a body with only plain `$NAME`/`${NAME}` is kept.
 @pytest.mark.parametrize(
     "command",
     [
@@ -1521,6 +1521,23 @@ def test_round3_make_dry_run_repros_stay_heavy(command: str) -> None:
         pytest.param(f"cat <<'EOF' | head -3 | tail -n 1\n{_P}EOF", id="cat-head-tail"),
         pytest.param(f"base64 -w 0 <<'EOF' | wc -c\n{_P}EOF", id="base64-wc"),
         pytest.param(f"LC_ALL=C grep -i x <<'EOF'\n{_P}EOF", id="env-prefix"),
+        pytest.param(
+            f"git commit -F - <<EOF\nby $USER in ${{HOME}}\n{_P}EOF",
+            id="unquoted-delimiter-plain-vars",
+        ),
+        # A backslash-newline inside or between words: bash removes it, the
+        # tokenizer keeps a newline in the word (`"$\`+newline+`(touch M)"` is
+        # a `$(touch M)` to bash), so the words are not what bash runs.
+        pytest.param(
+            f"gh pr comment \"$\\\n(touch M)\" --body-file - <<'EOF'\n{_P}EOF",
+            id="double-quoted-continued-substitution",
+        ),
+        pytest.param(
+            f"gh pr comment 50\\\n57 --body-file - <<'EOF'\n{_P}EOF", id="continued-inside-word"
+        ),
+        pytest.param(
+            f"gh pr comment 5057 \\\n  --body-file - <<'EOF'\n{_P}EOF", id="continued-between-words"
+        ),
     ],
 )
 def test_round3_shapes_beyond_one_command_keep_mains_heavy_verdict(command: str) -> None:

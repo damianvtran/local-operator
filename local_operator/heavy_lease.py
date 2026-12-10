@@ -691,7 +691,7 @@ _PURE_DATA["grep"] = _PURE_DATA["egrep"] = _PURE_DATA["fgrep"] = _FlagSpec(
 #: An allowlist: ``git <alias>`` may be a ``!sh`` alias, and ``bisect run``,
 #: ``rebase --exec``, ``filter-branch``, ``submodule foreach`` and
 #: ``difftool`` run commands, so any other subcommand keeps the body.
-#: Hooks are not a regression for a lone ``git commit -F - <<EOF``: ``git
+#: Hooks are not a regression for a lone ``git commit -F - <<'EOF'``: ``git
 #: commit -m x`` is light on main whatever hooks exist, and a body is stripped
 #: only when git is the line's one command, so nothing on the line can have
 #: written a hook first (B1, B3a, S-17; :func:`_scan_line`). Network and
@@ -899,14 +899,30 @@ _PLAIN_BRACE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 #: variable (split on IFS, S-19), a glob, a brace expansion
 #: (``git -C {a,-ccore.fsmonitor=sh} commit`` is two words after expansion).
 _UNQUOTED_EXPANDING = re.compile(r"[$*?\[{]")
+#: The only heredoc delimiter words whose body may be stripped: FULLY quoted
+#: and static (``'EOF'``, ``"EOF"``, ``\EOF``). Under a quoted delimiter
+#: bash neither joins backslash-newlines nor expands the body, so the
+#: tokenizer's raw line-by-line terminator match is exactly bash's. Under an
+#: unquoted one bash joins ``EO\``+newline+``F`` into the terminator (W4-1,
+#: S-22) and ``$\``+newline+``(`` into a substitution (S-21), and for
+#: ``$'EOF'``/``$"EOF"`` it strips the quoting where the tokenizer keeps the
+#: ``$`` (S-23): in each the body ``_tokenize_shell`` reports hides a command
+#: bash runs. Narrowed here, not fixed in ``secret_sinks`` (PR #5057 round 4).
+_STATIC_QUOTED_DELIMITER = re.compile(
+    r"'[A-Za-z0-9_.-]+'"  # 'EOF'
+    r'|"[A-Za-z0-9_.-]+"'  # "EOF"
+    r"|\\[A-Za-z0-9_.-]+"  # \EOF
+)
 
 
 def _evaluates(text: str) -> bool:
-    """Whether expanding ``text`` (a double-quoted word part, or an unquoted
-    heredoc body) can run anything: a backtick, ``$(…)``, ``$((…))``/``$[…]``
-    arithmetic, or a ``${…}`` other than a plain ``${NAME}``. ``$NAME``,
-    ``$1`` and ``$?`` only read a value. A backslash escapes the character
-    after it (``\\$(`` is text), so skipping that character is exact."""
+    """Whether expanding ``text`` (a double-quoted word part) can run
+    anything: a backtick, ``$(…)``, ``$((…))``/``$[…]`` arithmetic, or a
+    ``${…}`` other than a plain ``${NAME}``. ``$NAME``, ``$1`` and ``$?``
+    only read a value. A backslash escapes the character after it (``\\$(``
+    is text), so skipping that character is exact. A backslash-newline is not
+    exact (bash removes it), so :func:`_scan_line` never calls a word holding
+    one lone, whatever this returns."""
     i, n = 0, len(text)
     while i < n:
         char = text[i]
@@ -931,7 +947,8 @@ class _Line:
 
     #: The words of its one simple command, quotes removed (empty unless ``lone``).
     words: list[str]
-    #: Heredoc bodies (``secret_sinks._Piece``), in order.
+    #: Heredoc bodies (``secret_sinks._Piece``), in order; on a lone line
+    #: each is literal (its delimiter passed :data:`_STATIC_QUOTED_DELIMITER`).
     bodies: list[Any]
     #: The word text of every here-string on the line (a ``$(…)`` spelled
     #: back), classified as command text when the line is not lone.
@@ -955,8 +972,12 @@ def _scan_line(command: str) -> _Line:
     - no operator but a newline: no ``;``, ``&&``, ``||``, ``&``, ``|``,
       group, subshell or second command line, and no comment;
     - no substitution anywhere: no ``$(…)``, backtick, ``<(…)``/``>(…)``,
-      ``$((…))`` or ``${…}`` with an operator, in a word, a here-string or an
-      unquoted heredoc body;
+      ``$((…))`` or ``${…}`` with an operator, in a word or a here-string;
+    - every heredoc delimiter fully quoted and static
+      (:data:`_STATIC_QUOTED_DELIMITER`), so each body is literal and ends
+      where bash ends it (round 4: W4-1, S-21 to S-23);
+    - no ``\\r`` anywhere: the tokenizer reads a leading ``\\r`` as blank
+      where bash keeps it in the word (``git \\rcommit``, S-25);
     - no unquoted ``$``, glob or brace character in a word (it may expand into
       several words, ``git -C $y``; S-19);
     - no redirection but the heredoc/here-string on stdin, an fd duplication
@@ -975,16 +996,16 @@ def _scan_line(command: str) -> _Line:
     words: list[str] = []
     bodies: list[Any] = []
     herestrings: list[str] = []
-    lone = True
+    lone = "\r" not in command  # S-25: the tokenizer and bash split `\r` apart
     dynamic = False
     ended = False  # a newline closed the command: only bodies may follow
     operand_of: tuple[str, str] | None = None  # (redirection, its descriptor)
     descriptor = ""
     for index, item in enumerate(items):
         if isinstance(item, sinks._Body):
+            # Only a lone line's bodies are stripped, and lone requires every
+            # delimiter to be quoted (below), so a body never needs reading.
             bodies.append(item.piece)
-            if item.piece.kind == "expand" and _evaluates(item.piece.text):
-                lone = False  # an unquoted body still runs its substitutions
             continue
         if isinstance(item, sinks._Op):
             if item.text == "\n":
@@ -1010,7 +1031,10 @@ def _scan_line(command: str) -> _Line:
                 herestrings.append(text)
                 lone = lone and fd in ("", "0") and not (substituted or expands)
             elif op in ("<<", "<<-"):
-                lone = lone and fd in ("", "0")  # the delimiter word
+                # The delimiter word, raw: `<<EOF`, `<<$'EOF'` and `<<E"OF"`
+                # keep every body, as on main.
+                raw = command[item.span[0] : item.span[1]]
+                lone = lone and fd in ("", "0") and bool(_STATIC_QUOTED_DELIMITER.fullmatch(raw))
             elif op == ">&":
                 lone = lone and fd in ("", "1", "2") and text in _DUP_TARGETS and not expands
             elif op in _WRITE_OPS:
@@ -1028,7 +1052,11 @@ def _scan_line(command: str) -> _Line:
             descriptor = text  # the `2` of `2>&1`; a `{fd}` is never lone
             lone = lone and text.isdigit()
             continue
-        if ended or substituted:
+        if ended or substituted or "\\\n" in command[item.span[0] : item.span[1]]:
+            # A backslash-newline inside a word: bash removes both characters
+            # (also inside double quotes, `"$\`+newline+`(…)"` is `$(…)`), the
+            # tokenizer keeps the newline, so the word is not what bash runs
+            # (the S-21 class in a word, round 4).
             lone = False
         for piece in item.pieces:
             if piece.kind != "expand":
@@ -1105,7 +1133,8 @@ def _strip_data_heredocs(command: str) -> _HeredocScan:
     body is stripped only when the line is ONE allowlisted command with its
     heredocs and nothing else (:func:`_scan_line`, :func:`_lone_role`): no
     second command of any kind, no substitution, no redirection but
-    ``/dev/null`` and fd duplications, no env prefix, no unquoted ``$``. On
+    ``/dev/null`` and fd duplications, no env prefix, no unquoted ``$``, no
+    ``\\r``, and every delimiter fully quoted and static (round 4). On
     any other line every body stays and is classified as command lines
     exactly as on main. An interpreter reading the body as its program
     (``python3 - <<'EOF'``) is data unless the body matches
@@ -1169,8 +1198,8 @@ def _strip_lexed(command: str) -> _HeredocScan:
         kept.append(command[cursor:start])
         cursor = end
     kept.append(command[cursor:])
-    # A lone line holds no substitution (an unquoted body with one is not
-    # lone), so there is no nested text left to classify.
+    # A lone line holds no substitution (and only literal bodies), so there
+    # is no nested text left to classify.
     return _HeredocScan("".join(kept), [], False, spawn)
 
 

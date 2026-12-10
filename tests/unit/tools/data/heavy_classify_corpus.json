@@ -4894,5 +4894,131 @@
   "command": "make -n test 2>/dev/null",
   "main": "heavy",
   "main_reason": "make test"
+ },
+ {
+  "id": "w4r-W41-git",
+  "command": "git commit -F - <<EOF\nmsg\nEO\\\nF\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-gh",
+  "command": "gh pr comment 1 --body-file - <<EOF\nmsg\nEO\\\nF\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-python",
+  "command": "python3 - <<EOF\nprint(1)\nEO\\\nF\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-cat-dash-tab",
+  "command": "cat <<-EOF\n\tmsg\n\tEO\\\nF\npytest tests/\n\tEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-cat-devnull",
+  "command": "cat >/dev/null <<EOF\nmsg\nEO\\\nF\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-second-heredoc",
+  "command": "cat <<'A' <<B\nx\nA\ny\nB\\\n\npytest tests/\nB",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-W41-delim-trailing-bs",
+  "command": "git commit -F - <<EOF\nmsg\nEOF\\\n\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S21-C1",
+  "command": "cat <<EOF\n$\\\n(touch M; true || pytest tests/)\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S21-C1git",
+  "command": "git commit -F - <<EOF\nmsg\n$\\\n(touch M; true || pytest tests/)\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S21-D7",
+  "command": "cat <<EOF\n$\\\n{x:-$\\\n(touch M; true || pytest tests/)}\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S22-C2",
+  "command": "cat <<EOF\nE\\\nOF\ntouch M; pytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S22-C2gh",
+  "command": "gh pr comment 1 --body-file - <<EOF\nE\\\nOF\ntouch M; pytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S22-D3",
+  "command": "git commit -F - <<EOF\nmsg\nE\\\nOF\ntouch M; pytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S22-dash-tab",
+  "command": "cat <<-EOF\n\tE\\\nOF\ntouch M; pytest tests/\n\tEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S23-C3",
+  "command": "cat <<$'EOF'\nA\nEOF\ntouch M; pytest tests/\n$EOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S23-C3b",
+  "command": "cat <<$\"EOF\"\nA\nEOF\ntouch M; pytest tests/\n$EOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4r-S25-cr-word",
+  "command": "git \rcommit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4h-herestring-bs-newline",
+  "command": "cat <<< foo\\\npytest tests/",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w4h-herestring-dq-subst",
+  "command": "cat <<< \"$(pytest tests/)\"",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w4h-herestring-dq-bs-subst",
+  "command": "cat <<< \"$\\\n(pytest tests/)\"",
+  "main": "light",
+  "main_reason": null
+ },
+ {
+  "id": "w4h-herestring-unquoted-bs-subst",
+  "command": "cat <<< $\\\n(pytest tests/)",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
  }
 ]
