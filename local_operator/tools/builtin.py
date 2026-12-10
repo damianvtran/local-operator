@@ -5818,10 +5818,14 @@ async def execute_bash(
         # in the same shape as the unscoped abort lines. The reason is the
         # AbortSignal's own, authored in this process by the canceller, never a
         # mesh or peer token (tests/unit/network/test_reason_surfaces.py declares
-        # execute_bash's two abort-line reads on that basis); composing it here
-        # once keeps a second copy of the line from drifting out of step.
-        why = (signal.reason if signal is not None else None) or "aborted"
-        return f"aborted ({why}): {params.command}"
+        # this read as execute_bash's third abort-line read on that basis). The
+        # read stays inline in the f-string, not in a local, so the reason-surface
+        # guard sees it and the ledger must declare it; composing it here once
+        # keeps a second copy of the line from drifting out of step.
+        return (
+            f"aborted ({(signal.reason or 'aborted') if signal is not None else 'aborted'}): "
+            f"{params.command}"
+        )
 
     async def _spawn_scoped(
         limits: heavy_scope.Limits, plan: _BashScope
