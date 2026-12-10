@@ -1789,22 +1789,28 @@ class BrowserResource:
                 self.record.pop(field, None)
         self._save()
 
-    def handoff_reference(self) -> dict[str, Any] | None:
-        """The REDACTED reference for an ask queued now, or ``None`` (no live tab).
+    def handoff_reference(self, *, for_canvas: bool = False) -> dict[str, Any] | None:
+        """The redacted reopen reference, plus optional explicit shortcut metadata.
 
-        Safe for the ask row: origin and public tab label only (see
-        ``HANDOFF_REFS_FIELD``).
+        The reopen floor records origin and public label only (see
+        ``HANDOFF_REFS_FIELD``). The canvas shortcut additionally fingerprints
+        the owned desktop handle; neither reference exposes the live capability.
         """
         from local_operator.browser_bridge.handoff import public_surface_label
 
         surface = str(self.record.get("surface_id", ""))
         url = str(self.record.get(SURFACE_URL_FIELD, ""))
-        if not surface or not url_origin(url):
+        origin = url_origin(url)
+        if not surface or not origin:
             return None
-        return {
-            "origin": url_origin(url),
-            "surface": public_surface_label(surface),
-        }
+        reference: dict[str, Any] = {"origin": origin, "surface": public_surface_label(surface)}
+        if for_canvas and self.record.get("state") == "owned":
+            from local_operator.asks.browser_handoff import for_owned_tab
+
+            handoff = for_owned_tab(surface, url)
+            if handoff is not None:
+                reference["browser_handoff"] = handoff
+        return reference
 
     def record_handoff_ref(self, ask_id: str) -> None:
         """Keep the private reopen target for ``ask_id`` (full URL, host lane)."""

@@ -566,10 +566,10 @@ class AskQueue:
     ) -> dict[str, Any]:
         """Validate, cap, append ``queued``, arm the timer; return a receipt.
 
-        ``browser_ref`` is the REDACTED reference to the browser tab the session
-        held when it asked (origin and public tab label only — see
-        ``browser_bridge.resources.HANDOFF_REFS_FIELD``). Written on the
-        ``queued`` row as-is; the fold ignores it, so no surface changes.
+        ``browser_ref`` is the redacted reopen reference to the session's tab
+        (``browser_bridge.resources.HANDOFF_REFS_FIELD``). Only an explicit
+        desktop handoff carries shortcut metadata, recorded separately so the
+        legacy reopen reference still has exactly the same two keys.
 
         ``consent`` is HOST-ONLY (see ``store.EVENT_CONSENT_USED``): the account
         write an affirmative answer to this ask authorises. Keyword-only and never
@@ -648,7 +648,14 @@ class AskQueue:
         if consent is not None:
             record["consent"] = dict(consent)
         if browser_ref:
-            record["browser_ref"] = {k: str(browser_ref.get(k, "")) for k in ("origin", "surface")}
+            record["browser_ref"] = {
+                k: str(browser_ref.get(k, "")) for k in ("origin", "surface")
+            }
+            handoff = store.browser_handoff_for_questions(
+                browser_ref.get("browser_handoff"), shapes
+            )
+            if handoff is not None:
+                record["browser_handoff"] = handoff
         event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
         outcome = store.append_event_outcome(self.session_dir, event)
         if outcome != store.APPEND_OK:

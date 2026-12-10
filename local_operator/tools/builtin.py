@@ -40954,11 +40954,25 @@ async def execute_ask(
         # is gone. A redacted copy rides the ask's own row; no retention.
         browser_now = getattr(context, "browser", None) if context is not None else None
         ref_resource: Any = getattr(browser_now, "resource", None)
+        surface_now = getattr(browser_now, "surface_id", "")
         browser_ref: dict[str, Any] | None = None
-        if ref_resource is not None and str(getattr(browser_now, "surface_id", "") or ""):
+        if ref_resource is not None and str(surface_now or ""):
             try:
                 ref_resource.initialize()
-                browser_ref = ref_resource.handoff_reference()
+                from local_operator.browser_bridge.resources import BrowserResource
+
+                if isinstance(ref_resource, BrowserResource):
+                    # Only fingerprint the current handle in the private owned
+                    # resource. The tool argument is an opt-in, not tab data.
+                    browser_ref = ref_resource.handoff_reference(
+                        for_canvas=params.browser_handoff
+                        and context is not None
+                        and ref_resource.session_id == context.session_id
+                        and ref_resource.record.get("surface_id") == surface_now
+                    )
+                elif (ref := ref_resource.handoff_reference()):
+                    # Nonstandard hosts still get the legacy reopen floor only.
+                    browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
             except Exception:  # noqa: BLE001 - a reference must never cost the ask
                 logger.warning("ask handoff reference not computed", exc_info=True)
         outcome: Any = (
