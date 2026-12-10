@@ -158,5 +158,115 @@
     "role": "lop vault CLI output",
     "tone": "plain, direct, operator-facing; no alarm, no up-sell",
     "note": "`lop vault disconnect` could not open the local encrypted secret store; nothing was deleted."
+  },
+  "cli.vault.sync_compare": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal, printed above the fingerprint grid. The person must compare all groups before sending metadata. Sync never approves access."
+  },
+  "cli.vault.sync_opening": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal, followed by waiting status. Not a consent or grant-creation page."
+  },
+  "cli.vault.sync_open_manually": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal, followed by the one-time URL when no browser opens."
+  },
+  "cli.vault.sync_waiting": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal while waiting for browser metadata. {minutes} is an integer >= 1; Ctrl+C is a literal key chord."
+  },
+  "cli.vault.sync_waiting_seconds": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal when the wait is under a minute. {seconds} is an integer >= 1; Ctrl+C is a literal key chord."
+  },
+  "cli.vault.sync_timeout": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal after the wait expires, with no accepted receipt. {command} is the literal lop vault connect --sync; keep it as a placeholder."
+  },
+  "cli.vault.sync_interrupted": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal after the user cancels the wait; this does not revoke or approve access."
+  },
+  "cli.vault.sync_empty": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal and local browser receiver when a valid reply contains no approved grants. {command} is lop vault connect --sync, typeset in HTML as code; do not add backticks or HTML."
+  },
+  "cli.vault.sync_unverified": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal when a reply or cached selection cannot be confirmed by the Authority. Not a conclusion that there are zero grants. {command} is the literal lop vault connect --sync."
+  },
+  "cli.vault.sync_epoch_changed": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal after a current Vault refusal tied to the device activation epoch. {enroll} is lop vault enroll; {connect} is lop vault connect --sync. These are literal commands. Never suggest editing the epoch or removing keys."
+  },
+  "cli.vault.sync_verified": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal on sync or status only after live read admission checks; {count} is the number of distinct verified vaults (>=1). Do not imply write permission."
+  },
+  "cli.vault.sync_approval_required": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal status when there is no cached candidate. Approval and read-only sync are separate. {command} is the literal lop vault connect --sync."
+  },
+  "cli.vault.sync_key_unreadable": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal when an enrolled device has no usable key. {command} is the literal lop vault enroll. Do not suggest deleting keys."
+  },
+  "cli.vault.sync_store_error": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Terminal after verified candidate metadata cannot be stored. No success is reported."
+  },
+  "cli.vault.sync_connect_help": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "CLI connect subcommand summary and help description. Legacy connect remains supported; the separate approval rule applies to enrolled native devices."
+  },
+  "cli.vault.sync_flag_help": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "CLI help for --sync on either generation. Short flag explanation."
+  },
+  "cli.vault.sync_no_open_help": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "CLI help for --no-open on either generation; the link may be an approval or a sync page."
+  },
+  "cli.vault.sync_timeout_help": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "CLI help for --timeout. Do not change the numeric default."
+  },
+  "cli.vault.sync_title": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Document title and heading of the local browser receiver. No grant creation; sync means return existing approved metadata."
+  },
+  "cli.vault.sync_receiving": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Initial status on local browser receiver. Retain the Local Operator product name."
+  },
+  "cli.vault.sync_received": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Local browser receiver after a nonempty encrypted reply was accepted, before the CLI verifies read admission. Do not imply verified access or a grant was created."
+  },
+  "cli.vault.sync_receiver_failed": {
+    "role": "Vault native CLI / local receiver",
+    "tone": "plain and direct; distinguish approval, sync and verification",
+    "note": "Local browser receiver after it failed to send a reply. {command} is lop vault connect --sync, typeset as code; do not add backticks or HTML."
   }
 }

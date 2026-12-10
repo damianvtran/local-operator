@@ -39,6 +39,7 @@ import json
 import math
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlencode
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 #: and a configurable approval origin would be a phishing lever.
 CONSOLE_ORIGIN = "https://console.radienthq.com"
 DELEGATE_PATH = "/dashboard/vaults/delegate"
+DELEGATE_SYNC_PATH = f"{DELEGATE_PATH}/sync"
 AGENTS_PATH = "/dashboard/vaults/agents"
 DEVICES_PATH = "/dashboard/vaults/devices"
 
@@ -112,19 +114,22 @@ def add_parser(subparsers: Any, *, parent_parser: Any, help_locale: str | None =
     kwargs: dict[str, Any] = {"help": h(_vh.vault())} if shown else {}
     vault = subparsers.add_parser("vault", parents=[parent_parser], **kwargs)
     actions = vault.add_subparsers(dest="vault_command")
-    connect = actions.add_parser("connect", help=h(_vh.connect()), parents=[parent_parser])
-    connect.add_argument("--no-open", action="store_true", help=h(_vh.no_open()))
+    connect_help = h(_v.sync_connect_help())
+    connect = actions.add_parser(
+        "connect", help=connect_help, description=connect_help, parents=[parent_parser]
+    )
+    connect.add_argument("--no-open", action="store_true", help=h(_v.sync_no_open_help()))
     connect.add_argument(
         "--sync",
         action="store_true",
-        help=("Refresh existing approved grants"),  # i18n: ignore sync CLI flag help
+        help=h(_v.sync_flag_help()),
     )
     connect.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_TIMEOUT_SECONDS,
         metavar="SECONDS",
-        help=h(_vh.timeout()),
+        help=h(_v.sync_timeout_help()),
     )
     status = actions.add_parser("status", help=h(_vh.status()), parents=[parent_parser])
     status.add_argument("--json", action="store_true", help=h(_vh.json()))
@@ -288,6 +293,7 @@ def _print_key_block(
     out: Any,
     held: bool = False,
     compare: bool = True,
+    native_sync: bool = False,
 ) -> None:
     """The title, the endpoint row and the fingerprint, set apart for comparing.
 
@@ -305,7 +311,7 @@ def _print_key_block(
     # ``held``: the gate is closed, so the key exists but is not usable now.
     # ``compare``: only ``connect`` asks for the comparison; ``status`` reports.
     if compare and not held:
-        print(_t(_v.compare()), file=out)
+        print(_t(_v.sync_compare() if native_sync else _v.compare()), file=out)
         print(_t(_v.compare_stop()), file=out)
     print(_t(_v.fingerprint_held() if held else _v.fingerprint_label()), file=out)
     print(file=out)
@@ -411,39 +417,113 @@ def _terminal_poll_error(exc: Exception, gate: Any, *, root: Path | None = None)
     return None
 
 
-def _waiting(timeout: int) -> str:
+def _waiting(timeout: int, *, native_sync: bool = False) -> str:
     # Rounded UP: "up to 1 minute" for a 90 s wait would be a promise the wait
     # does not keep.
     if timeout < 60:
-        return _t(_v.waiting_seconds(seconds=max(1, timeout)))
-    return _t(_v.waiting(minutes=math.ceil(timeout / 60)))
+        waiting_seconds = _v.sync_waiting_seconds if native_sync else _v.waiting_seconds
+        return _t(waiting_seconds(seconds=max(1, timeout)))
+    waiting_minutes = _v.sync_waiting if native_sync else _v.waiting
+    return _t(waiting_minutes(minutes=math.ceil(timeout / 60)))
 
 
 # -- verbs -------------------------------------------------------------------------
 
 
-def _confirm_native(
+def _native_grants(root: Path, gate: Gate) -> list[Grant]:
+    from local_operator.vault_agent import eligibility
+
+    return eligibility.read_grants(
+        root,
+        tenant_id=gate.tenant_id,
+        endpoint_id=gate.endpoint_id,
+        fingerprint=gate.key_fingerprint,
+        expected_ae=gate.ae,
+        expected_tm_inc=gate.tm_inc,
+        min_generation=2,
+    )
+
+
+def _confirm_native_scopes(
     root: Path,
     gate: Gate,
-    grant: Grant,
+    candidates: list[Grant],
     seed: bytes,
     client_factory: Callable[[Path], VaultClient | None],
-) -> bool:
+) -> tuple[list[Grant], str]:
     from local_operator.vault_agent import eligibility
-    from local_operator.vault_agent.resolve import native_resolve_challenge
+    from local_operator.vault_agent.resolve import (
+        NativeChallengeEpochMismatch,
+        VaultAgentRefusal,
+        native_resolve_bootstrap,
+        native_resolve_challenge,
+    )
 
+    # By the native wire bound: at most 16 grants with at most 16 vaults each.
+    # Reuse one verified bootstrap and attempt each pair once. A transport,
+    # trust or gate failure stops the sweep; a scope denial need not.
+    limit = eligibility.NATIVE_GRANT_LIMIT
+    if not 1 <= len(candidates) <= limit or any(
+        not 1 <= len(g.vault_ids) <= limit or len(set(g.vault_ids)) != len(g.vault_ids)
+        for g in candidates
+    ):
+        return [], "unknown"
     try:
         client = client_factory(root)
         if client is None or eligibility.gate(root) != gate:
-            return False
-        # This signs an admission challenge, not a resolve, and releases no item.
-        # Browser metadata is only a candidate; it cannot establish this truth.
-        native_resolve_challenge(
-            root, gate=gate, grant=grant, seed=seed, client=client, vault_id=grant.vault_ids[0]
-        )
-        return eligibility.gate(root) == gate and not eligibility.grant_expired(grant)
-    except Exception:  # noqa: BLE001 - absence of valid Authority evidence is always unknown
-        return False
+            return [], "unknown"
+        admission = native_resolve_bootstrap(root, client)
+        checked: list[tuple[Grant, list[tuple[str, int]]]] = []
+        for grant in candidates:
+            scopes: list[tuple[str, int]] = []
+            for vault_id in grant.vault_ids:
+                if eligibility.gate(root) != gate:
+                    return [], "unknown"
+                if eligibility.grant_expired(grant):
+                    break
+                try:
+                    # This is a signed read admission, not a resolve or a share.
+                    _, challenge = native_resolve_challenge(
+                        root,
+                        gate=gate,
+                        grant=grant,
+                        seed=seed,
+                        client=client,
+                        vault_id=vault_id,
+                        admission=admission,
+                    )
+                except NativeChallengeEpochMismatch:
+                    return [], "enroll_required"
+                except VaultAgentRefusal as exc:
+                    if exc.code not in ("delegation_required", "vault_no_access"):
+                        raise
+                else:
+                    scopes.append((vault_id, challenge.exp_unix))
+            if scopes:
+                checked.append((grant, scopes))
+        if eligibility.gate(root) != gate:
+            return [], "unknown"
+        now = time.time()
+        verified = [
+            replace(grant, vault_ids=live)
+            for grant, scopes in checked
+            if not eligibility.grant_expired(grant, now=now)
+            and (live := tuple(vault for vault, expires in scopes if now < expires))
+        ]
+        return verified, "open" if verified else "unknown"
+    except Exception:  # noqa: BLE001 - no valid Authority evidence is not a positive probe
+        return [], "unknown"
+
+
+def _print_native_verified(grants: list[Grant], *, out: Any) -> None:
+    scope_count = len({scope for grant in grants for scope in grant.vault_ids})
+    print(_t(_v.sync_verified(count=scope_count)), file=out)
+
+
+def _native_epoch_message() -> str:
+    from local_operator.vault_agent.handoff import SYNC_COMMAND
+
+    return _t(_v.sync_epoch_changed(enroll="lop vault enroll", connect=SYNC_COMMAND))
 
 
 def _connect_native(
@@ -452,7 +532,6 @@ def _connect_native(
     *,
     open_browser: bool,
     timeout: int,
-    sync: bool,
     out: Any,
     err: Any,
     opener: Callable[[str], Any] | None,
@@ -460,26 +539,26 @@ def _connect_native(
 ) -> int:
     from local_operator.vault_agent import eligibility, handoff, keys
 
+    command = handoff.SYNC_COMMAND
     try:
         seed = keys.load_seed(gate.endpoint_id, root)
     except Exception:  # noqa: BLE001 - damaged row or store failure
-        print(_t(_v.key_unreadable()), file=err)
+        print(_t(_v.sync_key_unreadable(command="lop vault enroll")), file=err)
         return EXIT_NOT_CONNECTED
     if seed is None or keys.fingerprint_for_seed(seed) != gate.key_fingerprint:
-        print(_t(_v.key_unreadable()), file=err)
+        print(_t(_v.sync_key_unreadable(command="lop vault enroll")), file=err)
         return EXIT_NOT_CONNECTED
     try:
-        with handoff.AgentHandoff(
-            gate, seed, mode="sync" if sync else "connect", timeout=timeout
-        ) as pending:
+        with handoff.AgentHandoff(gate, seed, mode="sync", timeout=timeout) as pending:
             _print_key_block(
                 org=gate.tenant_name,
                 endpoint_id=gate.endpoint_id,
                 fingerprint=gate.key_fingerprint,
                 out=out,
+                native_sync=True,
             )
             query = urlencode({"eid": gate.endpoint_id})
-            url = f"{CONSOLE_ORIGIN}{DELEGATE_PATH}?{query}{pending.fragment}"
+            url = f"{CONSOLE_ORIGIN}{DELEGATE_SYNC_PATH}?{query}{pending.fragment}"
             opened = False
             if open_browser:
                 if opener is None:
@@ -490,36 +569,58 @@ def _connect_native(
                     Exception
                 ):  # browser refusal leaves the printed link usable
                     opened = bool(opener(url))
-            print(_t(_v.opening() if opened else _v.open_manually()), file=out)
+            print(_t(_v.sync_opening() if opened else _v.sync_open_manually()), file=out)
             # The manually opened path needs the one-time URL; don't otherwise put it in output.
             if not opened:
                 print(_link(url, out), file=out, flush=True)
-            print(_waiting(min(timeout, handoff.MAX_INTENT_SECONDS)), file=out, flush=True)
+            print(
+                _waiting(min(timeout, handoff.MAX_INTENT_SECONDS), native_sync=True),
+                file=out,
+                flush=True,
+            )
             candidates = pending.wait()
     except KeyboardInterrupt:
-        print(_t(_v.interrupted()), file=err)
+        print(_t(_v.sync_interrupted()), file=err)
         return EXIT_INTERRUPTED
     except (OSError, ValueError):
         print(_t(_v.error()), file=err)
         return EXIT_NOT_CONNECTED
-    if candidates is None or eligibility.gate(root) != gate:
-        print("lop vault connect --sync" if sync else _t(_v.timed_out()), file=err)
+    if candidates is None:
+        print(_t(_v.sync_timeout(command=command)), file=err)
+        return EXIT_NOT_CONNECTED
+    if eligibility.gate(root) != gate:
+        print(_t(_v.sync_unverified(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     if not candidates:
-        # A bound native sync can return a deliberate empty set. A timeout or
-        # invalid receipt never clears a previous candidate cache.
-        eligibility.clear_grant(root)
-        print(_t(_v.status_not_connected()), file=err)
+        # The browser snapshot is evidence of what it sent, not a revoke signal.
+        # An empty snapshot and a missing reply both preserve independent candidates.
+        print(_t(_v.sync_empty(command=command)), file=err)
         return EXIT_NOT_CONNECTED
-    if not _confirm_native(root, gate, candidates[0], seed, client_factory):
-        print("lop vault connect --sync", file=err)
+    verified, state = _confirm_native_scopes(root, gate, candidates, seed, client_factory)
+    if not verified:
+        print(
+            (
+                _native_epoch_message()
+                if state == "enroll_required"
+                else _t(_v.sync_unverified(command=command))
+            ),
+            file=err,
+        )
+        return EXIT_NOT_CONNECTED
+    mentioned = {g.delegation_id for g in candidates}
+    # Replace tested candidates with admitted scopes. We did not check a row that
+    # was absent from this snapshot, so keep it for its next Authority-checked use.
+    kept = [g for g in _native_grants(root, gate) if g.delegation_id not in mentioned]
+    merged = [*verified, *kept]
+    if len(merged) > eligibility.NATIVE_GRANT_LIMIT or eligibility.gate(root) != gate:
+        print(_t(_v.sync_unverified(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     try:
-        eligibility.write_grant(root, candidates[0], grants=candidates)
+        eligibility.write_grant(root, verified[0], grants=merged)
     except OSError:
-        print(_t(_v.store_error()), file=err)
+        print(_t(_v.sync_store_error()), file=err)
         return EXIT_NOT_CONNECTED
-    _print_connected(candidates[0], out=out)
+    _print_native_verified(verified, out=out)
     return EXIT_OK
 
 
@@ -563,7 +664,6 @@ def connect(
             gate,
             open_browser=open_browser,
             timeout=timeout,
-            sync=sync,
             out=out,
             err=err,
             opener=opener,
@@ -742,6 +842,7 @@ def status(
 
     from local_operator.team_bridge.store import Store
     from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent.handoff import SYNC_COMMAND
     from local_operator.vault_agent.resolve import default_client_factory, pick_up_all
 
     out = out or sys.stdout
@@ -769,27 +870,19 @@ def status(
     grant: eligibility.Grant | None = None
     grants: list[eligibility.Grant] = []
     native_state: str | None = None
-    if gate is not None and gate.is_gen2:
-        native_state = "awaiting_sync"
-        if seed is not None and fingerprint == gate.key_fingerprint:
-            cached = eligibility.read_grants(
-                root,
-                tenant_id=gate.tenant_id,
-                endpoint_id=gate.endpoint_id,
-                fingerprint=gate.key_fingerprint,
-                expected_ae=gate.ae,
-                expected_tm_inc=gate.tm_inc,
-                min_generation=2,
-            )
+    native = gate is not None and gate.is_gen2
+    if gate is not None and native:
+        if seed is None or fingerprint != gate.key_fingerprint:
+            unreadable = True
+            native_state = "unknown"
+        else:
+            cached = _native_grants(root, gate)
+            native_state = "awaiting_sync"
             if cached:
-                if _confirm_native(
-                    root, gate, cached[0], seed, client_factory or default_client_factory
-                ):
-                    grants = cached[:1]
-                    grant = grants[0]
-                    native_state = "open"
-                else:
-                    native_state = "unknown"
+                grants, native_state = _confirm_native_scopes(
+                    root, gate, cached, seed, client_factory or default_client_factory
+                )
+                grant = grants[0] if grants else None
     elif gate is not None and owner is not None and fingerprint is not None:
         expected_ae = None
         min_gen = 1
@@ -843,7 +936,7 @@ def status(
     org = getattr(gate, "tenant_name", None) or observation.tenant_name
     if as_json:
         payload: dict[str, Any] = {
-            "available": gate is not None,
+            "available": gate is not None and native_state != "enroll_required",
             "connected": grant is not None,
             "local_stopped": local_stopped,
             "state": (
@@ -855,20 +948,23 @@ def status(
             "endpoint_id": getattr(owner, "endpoint_id", None),
             "key_fingerprint": fingerprint,
             "delegation_id": grant.delegation_id if grant else None,
-            "expires_at": grant.expires_at if grant else None,
-            "write": grant.write if grant else None,
+            # Native read admission neither verifies the declared grant expiry
+            # nor proves the write flag or a share TTL. Don't publish them as evidence.
+            "expires_at": grant.expires_at if grant and not native else None,
+            "write": grant.write if grant and not native else None,
             "vault_ids": list(grant.vault_ids) if grant else None,
             "tenant_wide": grant.tenant_wide if grant else None,
-            "max_share_ttl_seconds": grant.max_share_ttl_seconds if grant else None,
-            "can_share": any(g.write and not g.tenant_wide and bool(g.vault_ids) for g in grants),
+            "max_share_ttl_seconds": grant.max_share_ttl_seconds if grant and not native else None,
+            "can_share": not native
+            and any(g.write and not g.tenant_wide and bool(g.vault_ids) for g in grants),
             "grants": [
                 {
                     "delegation_id": g.delegation_id,
-                    "expires_at": g.expires_at,
-                    "write": g.write,
+                    "expires_at": g.expires_at if not native else None,
+                    "write": g.write if not native else None,
                     "vault_ids": list(g.vault_ids),
                     "tenant_wide": g.tenant_wide,
-                    "max_share_ttl_seconds": g.max_share_ttl_seconds,
+                    "max_share_ttl_seconds": g.max_share_ttl_seconds if not native else None,
                 }
                 for g in grants
             ],
@@ -883,7 +979,12 @@ def status(
         print(json.dumps(payload, indent=2), file=out)
         return EXIT_OK
     if unreadable:
-        print(_t(_v.key_unreadable()), file=err)
+        message = (
+            _v.sync_key_unreadable(command="lop vault enroll")
+            if native or enr is not None
+            else _v.key_unreadable()
+        )
+        print(_t(message), file=err)
         return EXIT_OK
     if local_stopped:
         print(LOCAL_STOP_PRIMARY, file=out)  # i18n: ignore v2.1 §A6.1 local-stop copy
@@ -904,10 +1005,23 @@ def status(
     _print_key_block(
         org=org, endpoint_id=gate.endpoint_id, fingerprint=fingerprint, out=out, compare=False
     )
-    if grant is not None:
+    if native:
+        if grants:
+            _print_native_verified(grants, out=out)
+        elif native_state == "enroll_required":
+            print(_native_epoch_message(), file=out)
+        elif native_state == "awaiting_sync":
+            print(_t(_v.sync_approval_required(command=SYNC_COMMAND)), file=out)
+            print(
+                _link(
+                    f"{CONSOLE_ORIGIN}{DELEGATE_PATH}?{urlencode({'eid': gate.endpoint_id})}", out
+                ),
+                file=out,
+            )
+        else:
+            print(_t(_v.sync_unverified(command=SYNC_COMMAND)), file=out)
+    elif grant is not None:
         _print_connected(grant, grants=grants, out=out)
-    elif gate.is_gen2:
-        print("lop vault connect --sync", file=out)
     else:
         print(_t(_v.status_not_connected()), file=out)
     return EXIT_OK

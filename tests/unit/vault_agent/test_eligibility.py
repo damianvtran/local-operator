@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import time
-from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -21,7 +21,6 @@ from local_operator.vault_agent import (
     eligibility,
     handoff,
     keys,
-    resolve,
     trust,
     wire,
 )
@@ -227,7 +226,7 @@ def signed_gen2_person(config_dir, monkeypatch, request):
 
     transport = Transport(answers=[_team_membership_answer()])
 
-    def request(_session, method, url, **kwargs):
+    def intercept_http(_session, method, url, **kwargs):
         assert url.startswith(BASE + "/")
         assert kwargs["headers"]["Authorization"] == f"Bearer {access_token}"
         assert kwargs["allow_redirects"] is False
@@ -238,7 +237,7 @@ def signed_gen2_person(config_dir, monkeypatch, request):
         response._content = answer.content
         return response
 
-    monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(requests.Session, "request", intercept_http)
     return transport
 
 
@@ -289,32 +288,27 @@ def test_native_cli_handoff_checks_authority_before_connected(
     from .test_agent_handoff import seal
 
     auth = FixtureAuthority()
+    now = int(time.time())
+    longer = "vdl_" + "d" * 32
+    denied_vault = "vlt_" + "e" * 24
+    bootstrap = auth.make_bootstrap(include_beacon=False, valid_until=now + 600)
     transport = signed_gen2_person
     transport.answers.extend(
         [
             (200, _native_status_body()),
-            (200, auth.make_bootstrap()),
-            (200, auth.sign_challenge(op_kind="resolve")),
+            (200, bootstrap),
+            (403, {"code": "delegation_required"}),  # longer grant denied
+            (403, {"code": "delegation_required"}),  # first scope of shorter grant denied
+            (200, auth.sign_challenge(op_kind="resolve", exp_unix=now + 60)),
         ]
     )
-    monkeypatch.setattr(
-        resolve,
-        "native_resolve_challenge",
-        partial(resolve.native_resolve_challenge, trust_anchor=auth.anchor(), clock=lambda: NOW),
-    )
+    monkeypatch.setattr(trust.TrustAnchor, "default", classmethod(lambda cls: auth.anchor()))
     requests_seen = []
 
     def browser_fixture(url):
         requests_seen.append(url)
         parsed = urlsplit(url)
-        assert (parsed.scheme, parsed.netloc, parsed.path) == (
-            "https",
-            "console.radienthq.com",
-            "/dashboard/vaults/delegate",
-        )
-        assert parse_qs(parsed.query) == {"eid": [EID_V2]}
         request = json.loads(crypto.b64url_decode_strict(parsed.fragment.split("=", 1)[1]))
-        assert request["mode"] == ("sync" if sync else "connect")
         assert request["ae"] == 1 and request["tm_inc"] == 1
         assert crypto.verify_ed25519_strict(
             auth.dev_pk,
@@ -328,7 +322,7 @@ def test_native_cli_handoff_checks_authority_before_connected(
             "ae": 1,
             "tm_inc": 1,
             "fingerprint": keys.fingerprint_for_seed(auth.dev_seed),
-            "vaults": [VAULT_V2],
+            "vaults": [denied_vault, VAULT_V2],
             "write": True,
             "max_ttl": 600,
             "state": "active",
@@ -342,7 +336,18 @@ def test_native_cli_handoff_checks_authority_before_connected(
             assert (
                 client.post(
                     callback,
-                    content=seal(request, [row]),
+                    content=seal(
+                        request,
+                        [
+                            row,
+                            {
+                                **row,
+                                "id": longer,
+                                "vaults": [denied_vault],
+                                "expires_at": now + 7200,
+                            },
+                        ],
+                    ),
                     headers={"Origin": origin, "Content-Type": "application/jose"},
                 ).status_code
                 == 204
@@ -354,52 +359,164 @@ def test_native_cli_handoff_checks_authority_before_connected(
         cli.connect(config_dir, sync=sync, opener=browser_fixture, timeout=10, out=out, err=err)
         == 0
     )
-    assert len(requests_seen) == 1
-    assert "Connected until" in out.getvalue()
+    (url,) = requests_seen
+    parsed = urlsplit(url)
+    assert (parsed.scheme, parsed.netloc, parsed.path) == (
+        "https",
+        "console.radienthq.com",
+        "/dashboard/vaults/delegate/sync",
+    )
+    assert parse_qs(parsed.query) == {"eid": [EID_V2]}
+    assert (
+        json.loads(crypto.b64url_decode_strict(parsed.fragment.split("=", 1)[1]))["mode"] == "sync"
+    )
+    assert "Verified read access to 1 vault." in out.getvalue()
     assert [call["url"].removeprefix(BASE) for call in transport.calls] == [
         "/me/memberships",
         "/vaults/status",
         "/vaults/agent/bootstrap",
         "/vaults/agent/challenge",
+        "/vaults/agent/challenge",
+        "/vaults/agent/challenge",
     ]
-    proof = transport.calls[-1]["json"]
+    actual = [call["json"] for call in transport.calls[-3:]]
+    assert [(r["delegation"], r["vault"]) for r in actual] == [
+        (longer, denied_vault),
+        (DLG_V2, denied_vault),
+        (DLG_V2, VAULT_V2),
+    ]
+    proof = actual[-1]
     assert proof["delegation"] == DLG_V2
     assert crypto.verify_ed25519_strict(
         auth.dev_pk,
         wire.challenge_req_sig_message(
-            op_kind="resolve", vault=VAULT_V2, delegation_id=DLG_V2, eid=EID_V2, ts_unix=NOW
+            op_kind="resolve", vault=VAULT_V2, delegation_id=DLG_V2, eid=EID_V2, ts_unix=proof["ts"]
         ),
         crypto.b64url_decode_strict(proof["sig"]),
     )
-    assert (
-        eligibility.read_grants(
-            config_dir,
-            tenant_id=TENANT_V2,
-            endpoint_id=EID_V2,
-            fingerprint=keys.fingerprint_for_seed(auth.dev_seed),
-            expected_ae=1,
-            expected_tm_inc=1,
-            min_generation=2,
-        )[0].delegation_id
-        == DLG_V2
+    (cached,) = eligibility.read_grants(
+        config_dir,
+        tenant_id=TENANT_V2,
+        endpoint_id=EID_V2,
+        fingerprint=keys.fingerprint_for_seed(auth.dev_seed),
+        expected_ae=1,
+        expected_tm_inc=1,
+        min_generation=2,
     )
+    assert cached.delegation_id == DLG_V2 and cached.vault_ids == (VAULT_V2,)
+    assert cached.write, "candidate metadata still lets real shares check their own authority"
+    denied = eligibility.Grant(
+        **{**vars(cached), "delegation_id": longer, "vault_ids": (denied_vault,)}
+    )
+    eligibility.write_grant(config_dir, denied, grants=[denied, cached])
+    cache_path = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
+    saved = cache_path.read_bytes()
 
-    # A subsequent authority refusal must not report a still-present cached
-    # candidate as connected or fall back to legacy route 29.
+    # Status must leave both cached rows byte-identical and only report the
+    # admitted read scope, never the candidate write flag.
     transport.answers.extend(
         [
             _team_membership_answer(),
             (200, _native_status_body()),
-            (200, auth.make_bootstrap()),
+            (200, bootstrap),
             (403, {"code": "delegation_required"}),
+            (200, auth.sign_challenge(op_kind="resolve", exp_unix=now + 60)),
         ]
     )
     status = io.StringIO()
     assert cli.status(config_dir, as_json=True, out=status) == 0
     body = json.loads(status.getvalue())
-    assert body["connected"] is False and body["state"] == "unknown"
+    assert body["connected"] is True and body["delegation_id"] == DLG_V2
+    assert body["write"] is None and body["can_share"] is False
+    assert body["vault_ids"] == [VAULT_V2]
+    assert cache_path.read_bytes() == saved
+
+    # A newer signed activation epoch is not permission to rewrite enrollment,
+    # nor an ordinary rejected grant from which we may try remaining rows.
+    transport.answers.extend(
+        [
+            _team_membership_answer(),
+            (200, _native_status_body()),
+            (200, bootstrap),
+            (
+                200,
+                auth.sign_challenge(op_kind="resolve", vault=denied_vault, ae=2, exp_unix=now + 60),
+            ),
+        ]
+    )
+    status = io.StringIO()
+    assert cli.status(config_dir, out=status) == 0
+    assert "lop vault enroll" in status.getvalue() and "approve access again" in status.getvalue()
+    current = eligibility.read_enrollment(config_dir)
+    assert current is not None and current.ae == 1
+    assert cache_path.read_bytes() == saved
     assert not transport.answers
     assert all("/vault-delegations" not in call["url"] for call in transport.calls)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message", "exit_code"),
+    [
+        ("empty", "No approved access was synced.", 1),
+        ("timeout", "No sync reply arrived.", 1),
+        ("interrupted", "Stopped waiting for Vault sync.", 130),
+    ],
+)
+def test_native_sync_without_live_evidence_preserves_candidates(
+    config_dir: Path, signed_gen2_person, outcome: str, message: str, exit_code: int
+) -> None:
+    from .test_agent_handoff import seal
+
+    signed_gen2_person.answers.append((200, _native_status_body()))
+    row = eligibility.Grant(
+        DLG_V2,
+        "2099-01-01T00:00:00Z",
+        TENANT_V2,
+        EID_V2,
+        keys.fingerprint_for_seed(FixtureAuthority().dev_seed),
+        (VAULT_V2,),
+        ae=1,
+        tm_inc=1,
+        generation=2,
+    )
+    eligibility.write_grant(config_dir, row, grants=[row])
+    cache = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
+    old = cache.read_bytes()
+    seen = []
+
+    def browser_fixture(url: str) -> bool:
+        if outcome == "interrupted":
+            raise KeyboardInterrupt
+        if outcome == "empty":
+            request = json.loads(
+                crypto.b64url_decode_strict(urlsplit(url).fragment.split("=", 1)[1])
+            )
+            origin = f"http://127.0.0.1:{request['port']}"
+            with httpx.Client(trust_env=False) as client:
+                response = client.post(
+                    f"{origin}/radient-vault/agent-connect",
+                    content=seal(request, []),
+                    headers={"Origin": origin, "Content-Type": "application/jose"},
+                )
+            seen.append(response.status_code)
+        return True
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli.connect(
+        config_dir,
+        opener=browser_fixture,
+        timeout=10 if outcome == "empty" else 1,
+        out=out,
+        err=err,
+    )
+    assert rc == exit_code and message in err.getvalue()
+    assert seen == ([200] if outcome == "empty" else [])
+    assert "Verified read access" not in out.getvalue()
+    assert cache.read_bytes() == old
+    assert (
+        len(signed_gen2_person.calls) == 2
+    )  # standing refresh only; no challenge or Gen 1 request
+    assert not signed_gen2_person.answers
 
 
 @pytest.mark.parametrize(

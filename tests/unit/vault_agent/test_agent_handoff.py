@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import load_der_public_key
@@ -45,6 +45,7 @@ def seal(request, grants, *, payload_fields=None, header_fields=None):
         ).encode()
     )
     pub = load_der_public_key(crypto.b64url_decode_strict(request["recipient_spki"]))
+    assert isinstance(pub, rsa.RSAPublicKey)
     cek, iv = os.urandom(32), os.urandom(12)
     wrapped = pub.encrypt(
         cek, padding.OAEP(mgf=padding.MGF1(SHA256()), algorithm=SHA256(), label=None)
@@ -64,8 +65,8 @@ def seal(request, grants, *, payload_fields=None, header_fields=None):
     )
 
 
-@pytest.mark.parametrize("mode", ["connect", "sync"])
-def test_real_loopback_accepts_one_bound_receipt(config_dir, mode) -> None:
+@pytest.mark.parametrize("empty", [False, True])
+def test_real_loopback_accepts_one_bound_sync_receipt(config_dir: Path, empty: bool) -> None:
     seed = FixtureAuthority().dev_seed
     gate = eligibility.Gate(
         TENANT_V2,
@@ -76,8 +77,12 @@ def test_real_loopback_accepts_one_bound_receipt(config_dir, mode) -> None:
         tm_inc=3,
         key_fingerprint=keys.fingerprint_for_seed(seed),
     )
-    with handoff.AgentHandoff(gate, seed, mode=mode, timeout=30) as transfer:
+    # An unpublished grant-creating intent must not be accepted as a native mode.
+    with pytest.raises(ValueError):
+        handoff.AgentHandoff(gate, seed, mode="connect", timeout=30)  # type: ignore[arg-type]
+    with handoff.AgentHandoff(gate, seed, mode="sync", timeout=30) as transfer:
         request = json.loads(crypto.b64url_decode_strict(transfer.fragment.split("=", 1)[1]))
+        assert request["mode"] == "sync"
         now = int(time.time())
         row = {
             "id": DLG_V2,
@@ -92,7 +97,7 @@ def test_real_loopback_accepts_one_bound_receipt(config_dir, mode) -> None:
             "created_at": now - 60,
             "expires_at": now + 3600,
         }
-        grants = [row] if mode == "connect" else []
+        grants = [] if empty else [row]
         sealed = seal(request, grants)
         origin = f"http://127.0.0.1:{request['port']}"
         url = f"{origin}/radient-vault/agent-connect"
@@ -103,6 +108,13 @@ def test_real_loopback_accepts_one_bound_receipt(config_dir, mode) -> None:
             assert page.headers["cache-control"] == "no-store"
             assert "connect-src 'self'" in page.headers["content-security-policy"]
             assert "history.replaceState" in page.text
+            assert '<html lang="en"' in page.text
+            assert '<meta name="viewport"' in page.text
+            assert 'role="status"' in page.text
+            assert "Access was sent to Local Operator." in page.text
+            assert "No approved access was synced." in page.text
+            assert "Access wasn’t sent to Local Operator." in page.text
+            assert "<code" in page.text
             assert client.get(url, headers={"Host": "localhost"}).status_code == 400
             assert client.post(url + "?x=1", content=sealed, headers=headers).status_code == 400
             assert (
@@ -118,11 +130,15 @@ def test_real_loopback_accepts_one_bound_receipt(config_dir, mode) -> None:
             assert client.post(url, content=wrong_state, headers=headers).status_code == 400
             wrong_header = seal(request, grants, header_fields={"zip": "DEF"})
             assert client.post(url, content=wrong_header, headers=headers).status_code == 400
-            assert client.post(url, content=sealed, headers=headers).status_code == 204
+            wrong_mode = seal(request, grants, payload_fields={"mode": "connect"})
+            assert client.post(url, content=wrong_mode, headers=headers).status_code == 400
+            assert client.post(url, content=sealed, headers=headers).status_code == (
+                200 if empty else 204
+            )
             assert client.post(url, content=sealed, headers=headers).status_code == 409
         accepted = transfer.wait()
         assert accepted is not None
-        assert [g.delegation_id for g in accepted] == ([DLG_V2] if mode == "connect" else [])
+        assert [g.delegation_id for g in accepted] == ([] if empty else [DLG_V2])
         assert not (eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME).exists()
     with httpx.Client(trust_env=False) as client, pytest.raises(httpx.ConnectError):
         client.get(url)

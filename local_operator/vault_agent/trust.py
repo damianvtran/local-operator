@@ -1054,6 +1054,7 @@ class TrustAnchor:
         eid: str | None = None,
         row_rev: int | None = None,
         ae: int | None = None,
+        persist_hwm: bool = True,
     ) -> None:
         if krl_epoch > bootstrap.krl.krl_epoch:
             raise TrustError(
@@ -1087,7 +1088,7 @@ class TrustAnchor:
             eid=eid,
             row_rev=row_rev,
             ae=ae,
-            persist=True,
+            persist=persist_hwm,
         )
 
     def verify_intake_receipt(
@@ -1276,11 +1277,6 @@ class TrustAnchor:
         except ValueError as exc:
             raise TrustError("trust_invalid_object", "Invalid ledger string in challenge.") from exc
         ae = _parse_u64(raw, "ae")
-        if ae != expected_ae:
-            raise TrustError(
-                "trust_invalid_object",
-                f"Challenge ae {ae} does not match expected endpoint epoch {expected_ae}.",
-            )
         de_epoch = _parse_u64(raw, "de")
         dg_epoch = _parse_u64(raw, "dg")
         krl_epoch = _parse_u64(raw, "krl_epoch")
@@ -1322,7 +1318,12 @@ class TrustAnchor:
             config_dir=config_dir,
             eid=eid,
             ae=ae,
+            persist_hwm=ae == expected_ae,
         )
+        if ae != expected_ae:
+            # Only current, cryptographically bound evidence can diagnose a stale local
+            # activation. A refusal never advances the device epoch or authorizes an op.
+            raise TrustError("trust_endpoint_epoch_mismatch", "Challenge endpoint epoch mismatch.")
         return VerifiedChallenge(
             challenge_id=challenge_id,
             op_kind=op_kind,

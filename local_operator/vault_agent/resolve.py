@@ -56,6 +56,18 @@ NOT_CONNECTED = (
     "`lop vault connect` in a terminal and approve it in the console, then try again."
 )
 
+NATIVE_APPROVAL_GUIDANCE = (
+    "Ask the user to approve access for this enrolled device in Radient Console’s Agent access, "
+    "then run `lop vault connect --sync` and retry once."
+)
+NATIVE_NOT_CONNECTED = "This device has no live Radient Vault access. " + NATIVE_APPROVAL_GUIDANCE
+_NATIVE_REENROLL = (
+    "Ask the user to run `lop vault enroll`, activate the device in Console, "
+    "approve access again, then run `lop vault connect --sync`."
+)
+NATIVE_KEY_UNREADABLE = "This device's Radient Vault key could not be read. " + _NATIVE_REENROLL
+NATIVE_EPOCH_GUIDANCE = "This device's Radient Vault activation is out of date. " + _NATIVE_REENROLL
+
 INVALID_ID = (
     "Radient Vault couldn't use an id in this request. Ask the user to run "
     "`lop vault connect` again."
@@ -194,14 +206,12 @@ def refusal_for(
     exc: BaseException,
     *,
     operation: Literal["resolve", "share"] = "resolve",
+    native: bool = False,
 ) -> VaultAgentRefusal:
-    """Map an upstream refusal to its model message, applying its side effect.
+    """Apply legacy cache invalidation and current plan closures when appropriate.
 
-    The side effects are the point of mapping here rather than in the tool:
-    ``delegation_required`` forgets the cached grant (revoked, expired, a
-    re-enrolment or a key the authority does not hold all look the same, and all
-    mean "connect again"), and a plan refusal closes the gate at once instead of
-    waiting for the next boundary refresh.
+    A native refusal proves nothing about another (grant, vault) pair. This
+    mapper cannot safely infer that the rest of the cached candidates are dead.
     """
 
     status, code, details = _code(exc)
@@ -216,7 +226,8 @@ def refusal_for(
         # Clear cached grant only — never permanently overwrite enrollment.json
         # to state="revoked" from an unsigned HTTP 409 without a signed
         # endpoint_receipt (S-11).
-        eligibility.clear_grant(config_dir)
+        if not native:
+            eligibility.clear_grant(config_dir)
         return VaultAgentRefusal(
             "endpoint_revoked",
             "This device's Radient Vault endpoint has been revoked at the Authority. "
@@ -248,8 +259,11 @@ def refusal_for(
     if status == 503 or code == "vault_unavailable":
         return VaultAgentRefusal("unavailable", UNAVAILABLE)
     if code == "delegation_required":
-        eligibility.clear_grant(config_dir)
-        return VaultAgentRefusal("delegation_required", NOT_CONNECTED)
+        if not native:
+            eligibility.clear_grant(config_dir)
+        return VaultAgentRefusal(
+            "delegation_required", NATIVE_NOT_CONNECTED if native else NOT_CONNECTED
+        )
     if code == "assertion_invalid" and details.get("reason") == "proof_invalid":
         return VaultAgentRefusal(
             "proof_invalid",
@@ -514,6 +528,36 @@ def _format_unix_rfc3339(ts_unix: int) -> str | None:
     return datetime.fromtimestamp(ts_unix, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class NativeChallengeEpochMismatch(VaultAgentRefusal):
+    """Only authenticated, current Authority evidence can diagnose a stale activation."""
+
+
+def native_resolve_bootstrap(
+    config_dir: Path,
+    client: VaultClient,
+    *,
+    trust_anchor: trust.TrustAnchor | None = None,
+    clock: Callable[[], float] = time.time,
+) -> tuple[trust.TrustAnchor, trust.VerifiedBootstrap]:
+    try:
+        anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+    try:
+        raw_bootstrap = client.agent_bootstrap()
+    except Exception as exc:  # noqa: BLE001
+        raise refusal_for(config_dir, exc, operation="resolve", native=True) from None
+    try:
+        return anchor, anchor.verify_bootstrap(
+            raw_bootstrap,
+            config_dir=config_dir,
+            now=clock(),
+            required_purposes=("resolve-op",),
+        )
+    except trust.TrustError as exc:
+        raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+
 def native_resolve_challenge(
     config_dir: Path,
     *,
@@ -524,6 +568,7 @@ def native_resolve_challenge(
     vault_id: str,
     trust_anchor: trust.TrustAnchor | None = None,
     clock: Callable[[], float] = time.time,
+    admission: tuple[trust.TrustAnchor, trust.VerifiedBootstrap] | None = None,
 ) -> tuple[trust.TrustAnchor, trust.VerifiedChallenge]:
     """Verify a current Authority admission without submitting a resolve or releasing data."""
 
@@ -536,34 +581,20 @@ def native_resolve_challenge(
         or keys.fingerprint_for_seed(seed) != gate.key_fingerprint
         or eligibility.grant_expired(grant, now=clock())
     ):
-        raise VaultAgentRefusal("delegation_required", NOT_CONNECTED)
+        raise VaultAgentRefusal("delegation_required", NATIVE_NOT_CONNECTED)
     if vault_id not in grant.vault_ids:
         raise VaultAgentRefusal(
             "no_access",
             f"This agent has no live Gen 2 Radient Vault grant covering vault {vault_id}.",
         )
 
-    try:
-        anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
-    except trust.TrustError as exc:
-        raise VaultAgentRefusal(exc.code, str(exc)) from None
+    # The CLI's multi-scope probe may reuse a verified, still-current trust
+    # bundle. Every challenge still checks signature, exact scope, freshness and HWM.
+    anchor, bootstrap = admission or native_resolve_bootstrap(
+        config_dir, client, trust_anchor=trust_anchor, clock=clock
+    )
 
-    # 1. Fetch & verify trust bootstrap (KRL, Floor GF, resolve-op cert) + HWM check.
-    try:
-        raw_bootstrap = client.agent_bootstrap()
-    except Exception as exc:  # noqa: BLE001
-        raise refusal_for(config_dir, exc, operation="resolve") from None
-    try:
-        bootstrap = anchor.verify_bootstrap(
-            raw_bootstrap,
-            config_dir=config_dir,
-            now=clock(),
-            required_purposes=("resolve-op",),
-        )
-    except trust.TrustError as exc:
-        raise VaultAgentRefusal(exc.code, str(exc)) from None
-
-    # 2. Device-signed challenge request -> verify Authority-signed challenge.
+    # Device-signed challenge request -> verify Authority-signed challenge.
     ts_ch = int(clock())
     ch_sig = keys.sign_proof(
         seed,
@@ -587,7 +618,7 @@ def native_resolve_challenge(
             }
         )
     except Exception as exc:  # noqa: BLE001
-        raise refusal_for(config_dir, exc, operation="resolve") from None
+        raise refusal_for(config_dir, exc, operation="resolve", native=True) from None
 
     try:
         chal = anchor.verify_challenge_response(
@@ -602,6 +633,8 @@ def native_resolve_challenge(
             now=clock(),
         )
     except trust.TrustError as exc:
+        if exc.code == "trust_endpoint_epoch_mismatch":
+            raise NativeChallengeEpochMismatch(exc.code, NATIVE_EPOCH_GUIDANCE) from None
         raise VaultAgentRefusal(exc.code, str(exc)) from None
 
     return anchor, chal
@@ -708,7 +741,7 @@ def _resolve_item_v2(
                 config_dir=config_dir,
                 clock=clock,
             ) from None
-        raise refusal_for(config_dir, exc, operation="resolve") from None
+        raise refusal_for(config_dir, exc, operation="resolve", native=True) from None
 
     # R-3: Explicitly refuse payment_card BEFORE signature/HPKE unpacking so a
     # misbehaving relay or future server can never unpack card material here.
@@ -802,9 +835,13 @@ def resolve_item(
     except Exception:  # noqa: BLE001 - a damaged row or a store/broker failure
         # Fail closed with a remedy rather than a traceback: no value is
         # produced either way, and the person can mint a fresh key.
-        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
+        raise VaultAgentRefusal(
+            "key_unreadable", NATIVE_KEY_UNREADABLE if gate.is_gen2 else KEY_UNREADABLE
+        ) from None
     if seed is None:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        raise VaultAgentRefusal(
+            "not_connected", NATIVE_NOT_CONNECTED if gate.is_gen2 else NOT_CONNECTED
+        )
 
     # Check known identifiers for NFC BEFORE any network call (including a
     # route-29 refresh): a non-NFC id could never verify (wire.s refuses it).
@@ -843,7 +880,7 @@ def resolve_item(
         if gate.is_gen2:
             # Only the Console handoff can populate native candidates. Never
             # send a native endpoint to the legacy delegation catalogue.
-            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+            raise VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
         # Refresh route-29 delegations once when the cache predates multi-grant
         # scope caching or does not yet carry a grant covering ``vault_id``.
         try:

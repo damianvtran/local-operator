@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import html
 import http.server
 import json
 import os
@@ -20,6 +21,9 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 
+from local_operator.i18n.keys import cli_vault as _v
+from local_operator.i18n.resolve import locale_direction
+from local_operator.i18n.text import active_locale, tr
 from local_operator.vault_agent import crypto, eligibility, keys
 from local_operator.vault_agent.enroll import _LoopbackHTTPServer
 
@@ -30,7 +34,8 @@ MAX_INTENT_SECONDS = 600  # The existing interactive approval window; also verif
 # 16 rows with 16 28-byte vault refs each fit well below this Vault wire budget after base64url.
 MAX_RECEIPT_BYTES = 32_768
 RSA_BITS = 3072
-Mode = Literal["connect", "sync"]
+Mode = Literal["sync"]
+SYNC_COMMAND = "lop vault connect --sync"
 _CONTEXT = ("mode", "tenant", "eid", "ae", "tm_inc")
 _SIGNED_FIELDS = (*_CONTEXT, "port", "state", "expires_at", "recipient_spki")
 _JWE_HEADER = {
@@ -40,6 +45,7 @@ _JWE_HEADER = {
 }
 _TENANT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _JS_SAFE_INT = (1 << 53) - 1
+_render = tr("cli.vault")
 
 # A navigation, not a cross-origin fetch or form. The fragment never reaches the
 # HTTP server as part of the request URL; strip it before the local POST, even on error.
@@ -49,26 +55,52 @@ _CALLBACK_JS = f"""(async () => {{
   const prefix = '#vault_agent_receipt=';
   const opaque = fragment.startsWith(prefix) ? fragment.slice(prefix.length) : '';
   const status = document.getElementById('receipt-status');
+  const show = (id) => status.replaceChildren(document.getElementById(id).content.cloneNode(true));
   try {{
     if (opaque.length > {MAX_RECEIPT_BYTES} || !/^[A-Za-z0-9_.-]+$/.test(opaque)) throw new Error();
     const receipt = await fetch('{CALLBACK_PATH}', {{
       method: 'POST', body: opaque, credentials: 'omit', cache: 'no-store', redirect: 'error',
       headers: {{'Content-Type': 'application/jose'}},
     }});
-    if (!receipt.ok) throw new Error();
-    status.textContent = '✓';
-  }} catch {{ status.textContent = 'lop vault connect --sync'; }}
+    if (receipt.status === 204) show('sync-received');
+    else if (receipt.status === 200) show('sync-empty');
+    else throw new Error();
+  }} catch {{ show('sync-failed'); }}
 }})();"""
 _SCRIPT_HASH = base64.b64encode(hashlib.sha256(_CALLBACK_JS.encode()).digest()).decode("ascii")
 _CSP = (
     f"default-src 'none'; script-src 'sha256-{_SCRIPT_HASH}'; connect-src 'self'; "
     "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 )
-_PAGE = (
-    '<!doctype html><html><meta charset="utf-8"><title>Radient Vault</title>'
-    f'<h1>Radient Vault</h1><output id="receipt-status"></output><script>{_CALLBACK_JS}</script>'
-    "</html>"
-).encode()
+
+
+def _page() -> bytes:
+    # Messages stay out of the fixed hashed script. The command is a technical
+    # placeholder, rendered as a code element even when its position varies by locale.
+    locale = active_locale()
+    title = html.escape(_render(_v.sync_title()))
+    waiting = html.escape(_render(_v.sync_receiving()))
+    received = html.escape(_render(_v.sync_received()))
+    command = f'<code dir="ltr">{SYNC_COMMAND}</code>'
+    empty = command.join(
+        html.escape(part)
+        for part in _render(_v.sync_empty(command=SYNC_COMMAND)).split(SYNC_COMMAND)
+    )
+    failed = command.join(
+        html.escape(part)
+        for part in _render(_v.sync_receiver_failed(command=SYNC_COMMAND)).split(SYNC_COMMAND)
+    )
+    return (
+        f'<!doctype html><html lang="{html.escape(locale)}" dir="{locale_direction(locale)}">'
+        '<head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{title}</title></head><body><main><h1>{title}</h1>"
+        f'<output id="receipt-status" role="status">{waiting}</output>'
+        f'<template id="sync-received">{received}</template>'
+        f'<template id="sync-empty">{empty}</template>'
+        f'<template id="sync-failed">{failed}</template>'
+        f"</main><script>{_CALLBACK_JS}</script></body></html>"
+    ).encode("utf-8")
 
 
 def _compact_json(value: Any) -> bytes:
@@ -124,7 +156,7 @@ class AgentHandoff:
             or not 1 <= gate.ae <= _JS_SAFE_INT
             or not 0 <= gate.tm_inc <= _JS_SAFE_INT
             or keys.fingerprint_for_seed(seed) != gate.key_fingerprint
-            or mode not in ("connect", "sync")
+            or mode != "sync"
             or timeout <= 0
         ):
             raise ValueError("invalid native handoff context")
@@ -211,14 +243,13 @@ class AgentHandoff:
                 result = eligibility.decode_native_grants(
                     receipt["grants"], gate=self._gate, now=now
                 )
-                if not result and self._pending["mode"] != "sync":
-                    return 400
             except (InvalidTag, ValueError, OverflowError, RecursionError):
                 # Do not distinguish unwrap, tag, nonce or metadata failures to the sender.
                 return 400
             self._result = result
             self._private = None
-            return 204
+            # A valid empty snapshot completes the transport but conveys no access.
+            return 204 if result else 200
 
     def _handler(self) -> type[http.server.BaseHTTPRequestHandler]:
         parent = self
@@ -255,7 +286,7 @@ class AgentHandoff:
                 if not self._correct_destination() or parent._remaining() <= 0:
                     self._reply(400)
                     return
-                self._reply(200, _PAGE)
+                self._reply(200, _page())
 
             def do_POST(self) -> None:
                 lengths = self.headers.get_all("Content-Length", [])
@@ -277,7 +308,7 @@ class AgentHandoff:
                     return
                 status = parent._accept(body) if len(body) == length else 400
                 self._reply(status)
-                if status == 204:
+                if status in (200, 204):
                     parent._event.set()
 
         return Handler

@@ -6,19 +6,17 @@ requires: radient-vault
 
 # Reading and sharing credentials with Radient Vault
 
-The local encrypted store (`secret` store/retrieve, `lop secret`) stays the default for every
-credential you or the user keep. Use Vault only for a value a teammate shared, one you are sharing
-with teammates, or one kept for another machine.
+The local encrypted store (`secret` store/retrieve, `lop secret`) stays the default. Use Vault
+only for credentials a teammate shares, for sharing with teammates, or for another machine.
 
 ## Read one
 
 `secret(op='vault_resolve', vault_id='vlt_…', item_id='vit_…', name='DEPLOY_KEY')`
 
-Take ids from the user, a Team Bridge `vault_items` pill, or the console link (`…/vaults/<vlt_>/items/<vit_>`)
-as `item_id`; never guess one. The value lands as a **session credential** at `$RADIENT_VAULT_<NAME>`
-in `bash` and `secrets["RADIENT_VAULT_<NAME>"]` in `eval` (plus `RADIENT_VAULT_<NAME>_USERNAME` when
-present). Both are never shown to you, last for this session only, and are not saved locally; never
-echo, write to disk, or paste them.
+Take ids from the user, a Team Bridge `vault_items` pill, or a Console item link; never guess.
+The **session credential** is `$RADIENT_VAULT_<NAME>` in `bash` or `secrets["RADIENT_VAULT_<NAME>"]`
+in `eval` (with `RADIENT_VAULT_<NAME>_USERNAME` when present). They are never shown to you or saved
+locally and last only for this session. Never echo, write to disk, or paste them.
 
 ## Share one (blind upload)
 
@@ -34,7 +32,9 @@ With a **share (write)** grant on a specific vault, blindly share an existing cr
 
 ## Refusals & revocation
 
-On a new native device, run `lop vault enroll`; sign in to the same Team in Console on that device.
-Run `lop vault connect`, compare fingerprints, approve, then retry once. Revoke in **Agent access**.
-For existing grants, `lop vault connect --sync` is read-only: native uses **Sync approved access**
-in Console; legacy is browser-free. On `"isn't available yet"`, stop.
+Native: Run `lop vault enroll`, activate in Console **Devices**, then separately approve access
+in **Agent access**. Run `lop vault connect --sync` (or `lop vault connect`); compare fingerprints
+and send existing approvals from **Sync approved Vault access**. If activation changed, enroll,
+activate, re-approve, then sync. Retry once after verified sync; writes need write approval.
+Legacy: `lop vault connect` opens approval; `--sync` is browser-free. Revoke in **Agent access**.
+On `"isn't available yet"`, stop.

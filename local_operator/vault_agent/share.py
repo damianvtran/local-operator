@@ -35,6 +35,10 @@ from local_operator.vault_agent.resolve import (
     INVALID_ID,
     KEY_UNREADABLE,
     LOCAL_STOPPED,
+    NATIVE_APPROVAL_GUIDANCE,
+    NATIVE_EPOCH_GUIDANCE,
+    NATIVE_KEY_UNREADABLE,
+    NATIVE_NOT_CONNECTED,
     NOT_CONNECTED,
     VaultAgentRefusal,
     _validated_mint,
@@ -202,13 +206,18 @@ def classify_secret_source(
     return "lop_secret", None
 
 
-def _no_any_write_grant_refusal() -> VaultAgentRefusal:
+def _no_any_write_grant_refusal(*, native: bool = False) -> VaultAgentRefusal:
     """Refusal when ``vault_id`` was omitted and no live write grant exists."""
 
     return VaultAgentRefusal(
         "delegation_required",
-        "This agent has no live share (write) grant for any Radient Vault. Ask the user "
-        "to run `lop vault connect` to approve share (write) access for a vault.",
+        "This agent has no live share (write) grant for any Radient Vault. "
+        + (
+            NATIVE_APPROVAL_GUIDANCE
+            if native
+            else "Ask the user to run `lop vault connect` to approve share (write) "
+            "access for a vault."
+        ),
     )
 
 
@@ -224,7 +233,7 @@ def _ambiguous_write_vault_refusal(vault_ids: tuple[str, ...]) -> VaultAgentRefu
 
 
 def _no_write_grant_refusal(
-    grants: list[eligibility.Grant], *, vault_id: str, ttl_seconds: int | None
+    grants: list[eligibility.Grant], *, vault_id: str, ttl_seconds: int | None, native: bool = False
 ) -> VaultAgentRefusal:
     """Build an actionable refusal explaining why no live grant covers this share."""
 
@@ -245,6 +254,13 @@ def _no_write_grant_refusal(
             if caps
             else ""
         )
+        if native:
+            return VaultAgentRefusal(
+                "delegation_required",
+                f"The cached share (write) grant for {vault_id} does not allow this TTL{cap_hint}. "
+                "Use a compatible TTL or ask the user for a new approval. "
+                + NATIVE_APPROVAL_GUIDANCE,
+            )
         if ttl_seconds is None:
             return VaultAgentRefusal(
                 "delegation_required",
@@ -263,7 +279,12 @@ def _no_write_grant_refusal(
     return VaultAgentRefusal(
         "delegation_required",
         f"This agent has no live share (write) grant covering vault {vault_id}.{other_hint} "
-        "Ask the user to run `lop vault connect` to approve share (write) access for that vault.",
+        + (
+            NATIVE_APPROVAL_GUIDANCE
+            if native
+            else "Ask the user to run `lop vault connect` to approve share (write) "
+            "access for that vault."
+        ),
     )
 
 
@@ -395,12 +416,16 @@ def prepare_share(
     try:
         seed = keys.load_seed(gate.endpoint_id, config_dir)
     except Exception:  # noqa: BLE001 - damaged key or store failure
-        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
+        raise VaultAgentRefusal(
+            "key_unreadable", NATIVE_KEY_UNREADABLE if gate.is_gen2 else KEY_UNREADABLE
+        ) from None
     if seed is None:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        raise VaultAgentRefusal(
+            "not_connected", NATIVE_NOT_CONNECTED if gate.is_gen2 else NOT_CONNECTED
+        )
     fingerprint = keys.fingerprint_for_seed(seed)
     if gate.is_gen2 and fingerprint != gate.key_fingerprint:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        raise VaultAgentRefusal("key_unreadable", NATIVE_KEY_UNREADABLE)
 
     expected_ae = gate.ae if gate.is_gen2 else None
     min_gen = 2 if gate.is_gen2 else 1
@@ -430,11 +455,11 @@ def prepare_share(
     if grant is None or vault is None or effective_ttl is None:
         if gate.is_gen2:
             if not cached:
-                raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+                raise VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
             if not raw_vault and not eligibility.live_write_vault_ids(cached):
-                raise _no_any_write_grant_refusal()
+                raise _no_any_write_grant_refusal(native=True)
             raise _no_write_grant_refusal(
-                cached, vault_id=vault or raw_vault, ttl_seconds=requested_ttl
+                cached, vault_id=vault or raw_vault, ttl_seconds=requested_ttl, native=True
             )
         # Refresh route-29 delegations when the cache predates S-10 scope fields
         # or does not carry a matching write grant yet.
@@ -566,7 +591,7 @@ def _execute_share_v2(
     gate = prepared.gate
     grant = prepared.grant
     if not gate.is_gen2 or not grant.is_gen2 or grant.tenant_wide or grant.ae != gate.ae:
-        raise VaultAgentRefusal("delegation_required", NOT_CONNECTED)
+        raise VaultAgentRefusal("delegation_required", NATIVE_NOT_CONNECTED)
 
     try:
         anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
@@ -577,7 +602,7 @@ def _execute_share_v2(
     try:
         raw_bootstrap = client.agent_bootstrap()
     except Exception as exc:  # noqa: BLE001
-        raise refusal_for(config_dir, exc, operation="share") from None
+        raise refusal_for(config_dir, exc, operation="share", native=True) from None
     try:
         bootstrap = anchor.verify_bootstrap(
             raw_bootstrap,
@@ -612,7 +637,7 @@ def _execute_share_v2(
             }
         )
     except Exception as exc:  # noqa: BLE001
-        raise refusal_for(config_dir, exc, operation="share") from None
+        raise refusal_for(config_dir, exc, operation="share", native=True) from None
 
     try:
         chal = anchor.verify_challenge_response(
@@ -627,7 +652,8 @@ def _execute_share_v2(
             now=clock(),
         )
     except trust.TrustError as exc:
-        raise VaultAgentRefusal(exc.code, str(exc)) from None
+        message = NATIVE_EPOCH_GUIDANCE if exc.code == "trust_endpoint_epoch_mismatch" else str(exc)
+        raise VaultAgentRefusal(exc.code, message) from None
 
     try:
         share_cert = chal.bootstrap.cert_for("share-recipient")
@@ -729,7 +755,7 @@ def _execute_share_v2(
                 config_dir=config_dir,
                 clock=clock,
             ) from None
-        raise refusal_for(config_dir, exc, operation="share") from None
+        raise refusal_for(config_dir, exc, operation="share", native=True) from None
 
     try:
         receipt = anchor.verify_share_receipt(
