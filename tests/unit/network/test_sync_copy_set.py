@@ -327,6 +327,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "transaction commits it beside the team definition; it is not a session "
         "directory entry and does not travel with session transfer.",
     ),
+    "local_operator/network/team_follow_adoption.py": (
+        1,
+        "``STATE_DIR`` ('team-follow') is the home's follow-chain store directly under "
+        "the config root (``<config>/team-follow/<chain>.json`` and its single-use "
+        "grant markers), never a session-directory entry. Follow state must NOT travel "
+        "with a session: a moved or forked session carries only the rebind marker in "
+        "its binding and is denied managed work until its own checked bind (#5060 R6).",
+    ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
         "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "

@@ -184,40 +184,71 @@ def _network(root: Path, scope: FollowScope) -> Any:
         raise TeamFollowRefused("the team follow network is unavailable") from exc
 
 
+class HeadUnavailable(TeamFollowRefused):
+    """The pinned HEAD cannot be checked right now (trust/staleness/unreadable).
+
+    Retryable: never a durable denial (review R2). A transient window such as a
+    refused handshake (``stale``) or a panic (``trust != active``) clears on its
+    own, and a carrier must not be able to turn it into a permanent block.
+    """
+
+
+class HeadRevoked(TeamFollowRefused):
+    """The HEAD left the membership: removed, expired, burned or rekeyed."""
+
+
+#: HEAD designation the home ALREADY trusts, never the grant's own scope fields
+#: (review R4 / SEC MAJOR-2). Production has no designation source yet (no
+#: operator-authority designation of a team's HEAD and no pinned HEAD from an
+#: earlier checked bind), so it stays ``None`` and NO production path enrols:
+#: absent designation is a denial. Fixtures install a stand-in.
+HEAD_DESIGNATION: Callable[[Path, FollowScope], bool] | None = None
+
+
+def _designated(root: Path, scope: FollowScope) -> None:
+    check = HEAD_DESIGNATION
+    if check is None or check(Path(root), scope) is not True:
+        raise TeamFollowRefused("no trusted designation names this team's HEAD")
+
+
 def pinned_key(root: Path, scope: FollowScope) -> Ed25519PublicKey:
     """The HEAD's key as THIS device's live membership record pins it.
 
     Same predicates as 1A's ``_require_active_head`` (exact lifecycle, key,
-    trust, stale/burn), applied to a peer member instead of to self.
+    trust, stale/burn), applied to a peer member instead of to self. Raises
+    :class:`HeadUnavailable` for a transient state and :class:`HeadRevoked`
+    when the member is gone or rekeyed.
     """
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     from local_operator.network.identity import device_id_for
     from local_operator.network.wire import b64u, unb64u
 
-    record = _network(root, scope)
-    matching = [m for m in record.members if m.device_id == scope.head_device_id]
     try:
         raw = unb64u(scope.head_public_key)
     except ValueError as exc:
-        raise TeamFollowRefused("the team follow HEAD key is malformed") from exc
+        raise HeadRevoked("the team follow HEAD key is malformed") from exc
+    if b64u(raw) != scope.head_public_key or device_id_for(raw) != scope.head_device_id:
+        raise HeadRevoked("the team follow HEAD key does not name its device")
+    try:
+        record = _network(root, scope)
+    except TeamFollowRefused as exc:
+        raise HeadUnavailable("the team follow network is unavailable") from exc
+    matching = [m for m in record.members if m.device_id == scope.head_device_id]
     if (
         record.network_id != scope.network_id
-        or record.trust != "active"
-        or record.stale
         or record.is_burned(scope.head_device_id)
         or len(matching) != 1
-        or matching[0].lifecycle != "active"
         or not matching[0].active
         or matching[0].public_key != scope.head_public_key
-        or b64u(raw) != scope.head_public_key
-        or device_id_for(raw) != scope.head_device_id
     ):
-        raise TeamFollowRefused("the team follow HEAD is not an active pinned member")
+        raise HeadRevoked("the team follow HEAD is no longer a pinned member")
+    if record.trust != "active" or record.stale or matching[0].lifecycle != "active":
+        raise HeadUnavailable("the team follow HEAD cannot be checked right now")
     try:
         return Ed25519PublicKey.from_public_bytes(raw)
     except ValueError as exc:
-        raise TeamFollowRefused("the team follow HEAD key is malformed") from exc
+        raise HeadRevoked("the team follow HEAD key is malformed") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +362,9 @@ def check_offer(
     scope = grant.scope
     if baseline.scope != scope or grant.baseline_id != baseline.predecessor_id():
         raise TeamFollowRefused("team follow grant does not match its baseline")
+    # Designation comes from what this home already trusts; the grant's own
+    # scope fields only NAME a candidate, they never designate it.
+    _designated(root, scope)
     key = pinned_key(root, scope)
     _verify(key, offer.seed_signature, baseline.signing_bytes())
     _verify(key, offer.grant.signature, grant.signing_bytes())
@@ -361,6 +395,29 @@ def check_offer(
     return offer, team
 
 
+def _spend_grant(root: Path, grant: SignedFollowGrant) -> None:
+    """Durably mark a grant used, keyed on its signed CONTENT (review R11).
+
+    Keyed on ``signing_bytes()``, not on the signature encoding, and fsynced with
+    its directory: a power loss after the binding write must not resurrect a
+    replayable grant once the create-key index prunes.
+    """
+    from local_operator.definition_transaction import _sync_directory
+
+    used = _state_dir(root) / "bindings" / hashlib.sha256(grant.grant.signing_bytes()).hexdigest()
+    used.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(used, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise TeamFollowRefused("team follow grant was already used") from exc
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_directory(used.parent)
+    _sync_directory(used.parent.parent)
+
+
 def enroll(root: Path, offer: FollowOffer, team: Team, *, session_id: str) -> dict[str, Any]:
     """Register the chain and consume the single-use grant; return the receipt.
 
@@ -375,17 +432,15 @@ def enroll(root: Path, offer: FollowOffer, team: Team, *, session_id: str) -> di
         raise TeamFollowRefused("team follow bind does not use the baseline image")
     cid = chain_id(grant.scope, grant.baseline_id)
     with definition_lock(root):
-        pinned_key(root, grant.scope)  # Recheck under the lock, not just at parse.
-        used = (
-            _state_dir(root)
-            / "bindings"
-            / hashlib.sha256(canonical(_dump(offer.grant))).hexdigest()
-        )
-        used.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.close(os.open(used, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        except FileExistsError as exc:
-            raise TeamFollowRefused("team follow grant was already used") from exc
+        # Recheck under the lock, not just at parse.
+        _designated(root, grant.scope)
+        pinned_key(root, grant.scope)
+        for other in _scope_chains(root, grant.scope):
+            if chain_id(other.scope, other.baseline.predecessor_id()) != cid:
+                # One HEAD/team on this home follows ONE baseline. A second
+                # would let any later proof poison both (review R2).
+                raise TeamFollowRefused("this team already follows another baseline here")
+        _spend_grant(root, offer.grant)
         state = load_chain(root, cid)
         if state is None:
             state = ChainState(
@@ -420,30 +475,58 @@ def _deny(root: Path, state: ChainState, reason: str) -> FollowOutcome:
     return "denied"
 
 
-def _matching_chains(root: Path, scope: FollowScope) -> list[ChainState]:
+def _chains(root: Path) -> list[ChainState]:
     directory = _state_dir(root)
     if not directory.is_dir():
         return []
     found = []
     for path in sorted(directory.glob("*.json")):
         state = load_chain(root, path.stem)
-        if state is not None and state.scope == scope:
+        if state is not None:
             found.append(state)
     return found
 
 
-def observe(root: Path, raw: Any) -> FollowOutcome:
-    """Verify one proof against the pinned HEAD and record it before acknowledging.
+def _matching_chains(root: Path, scope: FollowScope) -> list[ChainState]:
+    return [state for state in _chains(root) if state.scope == scope]
 
-    Raises :class:`TeamFollowRefused` (writing nothing) for unsigned, malformed
-    or unpinned input. Every returned outcome is already durable.
+
+def _scope_chains(root: Path, scope: FollowScope) -> list[ChainState]:
+    """Chains for the same network, team and HEAD device, whatever the baseline."""
+    return [
+        state
+        for state in _chains(root)
+        if (state.scope.network_id, state.scope.team_id, state.scope.head_device_id)
+        == (scope.network_id, scope.team_id, scope.head_device_id)
+    ]
+
+
+def observe(root: Path, raw: Any) -> FollowOutcome:
+    """Verify one proof against the enrolled HEAD and record it before acknowledging.
+
+    The signature is checked FIRST, against the key the proof's own signed scope
+    names, and that scope must then equal an enrolled chain's scope exactly — so
+    the key is the one this home pinned at its checked bind. Unsigned, malformed
+    or unverifiable input raises :class:`TeamFollowRefused` having written
+    NOTHING (no denial, no buffer; review R2). A transiently unavailable HEAD is
+    retryable; only an authenticated proof can lead to a durable denial.
     """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     from local_operator.definition_transaction import definition_lock
+    from local_operator.network.wire import unb64u
 
     if not isinstance(raw, dict) or len(canonical(raw)) > MAX_PROOF_BYTES:
         raise TeamFollowRefused("team follow proof is too large or malformed")
     proof = _strict(SignedPublication, raw)
     publication = proof.publication
+    try:
+        signer = Ed25519PublicKey.from_public_bytes(unb64u(publication.scope.head_public_key))
+    except ValueError as exc:
+        raise TeamFollowRefused("team follow proof names a malformed key") from exc
+    _verify(signer, proof.signature, publication.signing_bytes())
+    if proof.after.digest() != publication.after_commitment:
+        raise TeamFollowRefused("team follow proof image does not match its signature")
     with definition_lock(root):
         chains = _matching_chains(root, publication.scope)
         if not chains:
@@ -454,18 +537,16 @@ def observe(root: Path, raw: Any) -> FollowOutcome:
                 _deny(root, state, "conflicting baselines")
             return "denied"
         state = chains[0]
-        try:
-            key = pinned_key(root, publication.scope)
-        except TeamFollowRefused:
-            # Revocation/removal observed: queued records from this epoch can
-            # never reactivate the chain, even if the member returns.
-            _deny(root, state, "head no longer pinned")
-            raise
-        _verify(key, proof.signature, publication.signing_bytes())
-        if proof.after.digest() != publication.after_commitment:
-            raise TeamFollowRefused("team follow proof image does not match its signature")
         if state.denied is not None:
             return "denied"
+        try:
+            pinned_key(root, publication.scope)
+            _designated(root, publication.scope)
+        except HeadRevoked:
+            # Revocation observed with an authenticated record in hand: queued
+            # records from this epoch can never reactivate the chain.
+            _deny(root, state, "head no longer pinned")
+            raise
         sequence, tip_id, tip_image = _tip(state)
         pid = publication.publication_id()
         known = {r.publication.sequence: r for r in (*state.accepted, *state.buffered)}
@@ -500,12 +581,25 @@ def observe(root: Path, raw: Any) -> FollowOutcome:
         return "accepted"
 
 
+def _is_team(image: Mapping[str, Any]) -> bool:
+    from local_operator.teams import Team
+
+    try:
+        return Team.model_validate(image).model_dump(mode="json") == image
+    except (ValidationError, ValueError, TypeError):
+        return False
+
+
 def _step_refusal(step: SignedPublication, tip_id: str, tip_image: FollowImage) -> str | None:
     publication = step.publication
     if publication.predecessor_id != tip_id or publication.before_commitment != tip_image.digest():
         return "wrong predecessor"
     if publication.before_commitment == publication.after_commitment:
         return "empty edit"
+    if not _is_team(step.after.team):
+        # A HEAD-signed image the registry cannot read would crash every open
+        # (review R9): a typed, durable denial instead.
+        return "invalid team image"
     try:
         # Slice 1 edit classes: briefs/description and whole-slot removal on a
         # flat unique ordinary roster. Everything else is frozen.
@@ -513,6 +607,20 @@ def _step_refusal(step: SignedPublication, tip_id: str, tip_image: FollowImage) 
     except TeamFollowRefused:
         return "frozen edit class"
     return None
+
+
+def retire(root: Path, cid: str) -> None:
+    """Tombstone a chain no binding on this home uses any more (a moved-out session).
+
+    A durable denial: ``interest()`` stops advertising it and ``enroll`` can never
+    reuse it; the record stays so a delayed proof cannot resurrect it.
+    """
+    from local_operator.definition_transaction import definition_lock
+
+    with definition_lock(root):
+        state = load_chain(root, cid)
+        if state is not None:
+            _deny(root, state, "retired")
 
 
 def interest(root: Path) -> dict[str, int]:
@@ -624,6 +732,16 @@ def parse_receipt(raw: Any) -> FollowReceipt:
     return _strict(FollowReceipt, raw)
 
 
+def require_own_session(receipt: FollowReceipt, directory: Path) -> None:
+    """A receipt counts only in the session directory its grant enrolled (review R5).
+
+    A copied binding (manual copy, a fork before the strip, a restore from
+    backup into another id) is not enrolled there and must not run managed.
+    """
+    if receipt.session_id != Path(directory).name:
+        raise TeamFollowRefused("team follow receipt belongs to another session")
+
+
 def accepted_image(root: Path, receipt: FollowReceipt) -> tuple[int, str, FollowImage]:
     """The chain's accepted tip for this receipt, after rechecking pin and denial.
 
@@ -641,6 +759,7 @@ def accepted_image(root: Path, receipt: FollowReceipt) -> tuple[int, str, Follow
     if state.denied is not None:
         raise TeamFollowRefused("team follow chain is denied")
     pinned_key(root, state.scope)
+    _designated(root, state.scope)
     sequence, pid, image = _tip(state)
     if sequence < receipt.generation:
         raise TeamFollowRefused("team follow chain is behind its binding")

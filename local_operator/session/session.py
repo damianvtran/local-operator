@@ -11712,6 +11712,7 @@ class Session:
         from local_operator.network import team_follow_adoption as follow
         from local_operator.network.move_team import (
             TeamIdentityRefused,
+            follow_inputs_generation,
             followed_receipt,
             restore_bound,
         )
@@ -11724,8 +11725,13 @@ class Session:
             receipt = None
         if receipt is None:
             return
-        generation = follow.chain_generation(teams.config_dir, receipt)
-        if generation is not None and generation == self._team_follow_seen:
+        # The retry key covers every input a refusal can depend on (chain file,
+        # binding, the role/team rows it names), not just the chain (review R7).
+        generation = (
+            *(follow.chain_generation(teams.config_dir, receipt) or (-1,)),
+            *follow_inputs_generation(teams.config_dir, directory),
+        )
+        if generation == self._team_follow_seen:
             return
         self._team_follow_seen = generation
         tip: int | None = None
@@ -11773,9 +11779,14 @@ class Session:
         does not ship, so managed work is DENIED; an attach or sync success
         never stands in for it. Unmanaged sessions return immediately.
         """
-        authority = getattr(self, "_team_authority", None)
-        receipt = authority.follow if authority is not None else None
-        if receipt is None and self._team_follow_state is None:
+        directory = getattr(self._transcript, "directory", None)
+        from local_operator.network.move_team import managed_binding
+
+        # The DURABLE binding decides whether this session is managed, not the
+        # in-memory restore result: a registry gap at open leaves no follow
+        # state in memory while the receipt is on disk (review R3 / SEC M1).
+        on_disk = managed_binding(directory) if directory is not None else None
+        if on_disk is None and self._team_follow_state is None:
             return
         self._reconcile_team_follow()
         authority = getattr(self, "_team_authority", None)
@@ -11783,7 +11794,6 @@ class Session:
         name = (
             self.active_team.name if self.active_team is not None else self._unresolved_team
         ) or ""
-        from local_operator.network import team_follow_adoption as follow
         from local_operator.session.errors import AttachmentUnavailable
 
         if self._team_follow_state is not None or receipt is None:
@@ -11794,8 +11804,43 @@ class Session:
                     else _attach_copy.team_follow_pending(team=_notice_name(name))
                 )
             )
+        # The receipt is this session's own and verified: the ordering check
+        # itself is the same one the dispatch gate runs.
+        self._deny_unordered_managed_work()
+
+    def _deny_unordered_managed_work(self) -> None:
+        """The §5 gate at the HANDOFF itself: every provider send and child start.
+
+        Independent of turn admission (review R3): a path that reaches dispatch
+        without ``_require_team_follow_handoff`` (an auto-continuation, a future
+        opener) is still refused. Reads the binding ON DISK each time. A managed
+        binding (receipt or rebind marker) runs only when its receipt is this
+        session's own, the feature is on, and the durable ordering check passes;
+        with the flag off it refuses rather than running unmanaged. Unmanaged
+        sessions return without importing the follow module.
+        """
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None:
+            return
+        from local_operator.network.move_team import managed_binding
+
+        binding = managed_binding(directory)
+        if binding is None:
+            return
+        from local_operator.network import team_follow_adoption as follow
+        from local_operator.session.errors import AttachmentUnavailable
+
+        name = (
+            self.active_team.name if self.active_team is not None else self._unresolved_team
+        ) or str(binding.get("name") or "")
         try:
-            follow.require_handoff_ordering(follow.parse_receipt(receipt))
+            receipt = follow.receipt_of(binding)
+            if receipt is None:
+                raise follow.TeamFollowRefused("a fresh checked bind is required here")
+            follow.require_own_session(receipt, directory)
+            if not follow.enabled():
+                raise follow.TeamFollowRefused("team follow is disabled on this device")
+            follow.require_handoff_ordering(receipt)
         except (follow.ManagedExecutionDenied, follow.TeamFollowRefused) as error:
             raise AttachmentUnavailable(
                 team_restore_copy=_attach_copy.team_follow_execution_blocked(
@@ -27690,6 +27735,10 @@ class Session:
                     # frame. Refuse dispatch, rather than just stopping future
                     # transforms after these bytes have crossed the boundary.
                     raise RuntimeError("bridge body authority changed before dispatch")
+                # PROVIDER SEND is a design §5 handoff (review R3): checked here,
+                # per round-trip, so no opener or continuation can reach the
+                # model under a managed binding without the ordering check.
+                self._deny_unordered_managed_work()
                 request = request.model_copy()
                 if getattr(self, "_required_image_evidence", False):
                     request.required_image_count = sum(

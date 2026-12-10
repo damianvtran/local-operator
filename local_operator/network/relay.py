@@ -12292,9 +12292,12 @@ class RelayServer:
 
             follow_offer = None
             if identity.team_name and "team_follow" in frame:
-                from local_operator.network.team_follow_adoption import enabled
+                # The switch is read BEFORE any follow import (review R10): with
+                # it off, a peer's ``team_follow`` key changes nothing, not even
+                # which modules this process has loaded.
+                from local_operator import teams as teams_switch
 
-                if enabled():
+                if teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED:
                     # Team follow slice 1B (code switch off by default): the
                     # HEAD-signed grant is verified and consumed inside the
                     # checked bind. The link is recorded only as the requester;

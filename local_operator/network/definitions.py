@@ -3114,19 +3114,21 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
             except Exception:  # noqa: BLE001 — a record is not a gate
                 logger.debug("definitions: could not record the apply", exc_info=True)
             return {"phase": "apply", **summary}
-        if phase == "follow":
-            from local_operator.network import team_follow_adoption as follow
+        from local_operator import teams as teams_switch
 
+        if phase == "follow" and teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED:
             # Team follow proofs (slice 1B) ride their own phase, never row
             # sync: equal rows still get proof-only retransmission, and the
             # carrying link is NOT an input — every proof is verified against
             # the HEAD key this device pins. With the code switch off this is
-            # the unknown-phase refusal below, byte for byte.
-            if follow.enabled():
-                try:
-                    return follow.handle_frame(server.root, frame)
-                except follow.TeamFollowRefused as exc:
-                    raise DefinitionsRefused("bad_request", str(exc)) from exc
+            # the unknown-phase refusal below, byte for byte, and the follow
+            # module is never imported (review R10).
+            from local_operator.network import team_follow_adoption as follow
+
+            try:
+                return follow.handle_frame(server.root, frame)
+            except follow.TeamFollowRefused as exc:
+                raise DefinitionsRefused("bad_request", str(exc)) from exc
         raise DefinitionsRefused("bad_request", f"unknown definitions phase {phase!r}")
 
     return _handle

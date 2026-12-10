@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "session.attachment",
-  "history_sha256": "52cb654010d07ba9c5d21405224965c85f467a337efdcb7bf17a0a0cdcf7d940",
+  "history_sha256": "fb7a15b5974e0b22040e58720e9ae041003f93cb1f307ab9a88dbdde53c14d05",
   "entries": [
     {
       "locale": "zh-CN",
@@ -161,6 +161,35 @@
       "status": "passed",
       "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
       "note": "Retained independent Wave 1 semantics, verified exact unchanged catalogue bytes and two-key parity in Wave 2. Distinct dated change and unverified authority; literal /team token and preformatted UTC preserved."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "session.attachment",
+      "source_sha256": "e91e8231c0799239a6d8d8789833f41e1a63c0d9225d57cee83775b715c709cf",
+      "context_sha256": "7bdc757f1192d195d3de3ecd8460b12b0f58490195342f9b76131c44cb166221",
+      "target_sha256": "0b333e4017e7ea7094227fc6cafefff27ef0cd347e1ed2d015dad877ffbedfad",
+      "translator": {
+        "agent": "i18n-translator (c5a91f643418; commits 425601d45c4c + fr/ru audit fixes)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_follow_pending",
+        "session.attachment.team_follow_updated",
+        "session.attachment.team_follow_reattached",
+        "session.attachment.team_follow_refused",
+        "session.attachment.team_follow_execution_blocked"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 3eddd953d46b)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "425601d45c4c337f36bf4de9518f0ff7897acc64",
+      "note": "Wave 1 independent audit, 5 new team_follow_* keys: {team} once, no bidi controls, no click/command/retry implied; team, re-attach, verify and owner terms match the catalogue; unchanged keys byte-identical. 0 BLOCKER/MAJOR; minors/nits deferred in PR thread."
     }
   ]
 }

@@ -12,6 +12,6 @@
   "session.attachment.team_follow_pending": "L’équipe {team} n’est pas encore active ici : en attente d’une mise à jour vérifiée.",
   "session.attachment.team_follow_updated": "L’équipe {team} a été mise à jour automatiquement.",
   "session.attachment.team_follow_reattached": "L’équipe {team} a été mise à jour et rattachée automatiquement.",
-  "session.attachment.team_follow_refused": "L’équipe {team} n’a pas pu être vérifiée ici : toute nouvelle tâche est bloquée.",
-  "session.attachment.team_follow_execution_blocked": "L’équipe {team} suit les modifications de son propriétaire, mais toute nouvelle tâche pour cette équipe est bloquée sur cet appareil pour l’instant."
+  "session.attachment.team_follow_refused": "L’équipe {team} n’a pas pu être vérifiée ici : toute nouvelle demande est bloquée.",
+  "session.attachment.team_follow_execution_blocked": "L’équipe {team} suit les modifications de son propriétaire, mais toute nouvelle demande pour cette équipe est bloquée sur cet appareil pour l’instant."
 }

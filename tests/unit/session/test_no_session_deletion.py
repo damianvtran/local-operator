@@ -4359,6 +4359,19 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.remove",
         "list.remove on the IN-MEMORY schedule list when it exceeds the cap; no path",
     ),
+    # Team follow (#5060): ``_durable_bytes`` writes one chain FILE under
+    # ``<config>/team-follow/`` (never under sessions/) by tmp-file -> file
+    # replace, and unlinks only its own failed temp FILE.
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "os.replace",
+        "atomic tmp->file write of <config>/team-follow/<chain>.json; no session path",
+    ),
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "<path>.unlink",
+        "removes its own failed temp FILE beside <config>/team-follow/<chain>.json",
+    ),
     # The sidebar's deliberate-unpin ledger: a FILE beside the pin index under
     # the config root. Emptying the set removes that file; the replace is the
     # same tmp-file->file atomic write its sibling ``_write_pins`` is allowed.

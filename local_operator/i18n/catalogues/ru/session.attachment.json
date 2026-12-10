@@ -12,6 +12,6 @@
   "session.attachment.team_follow_pending": "Команда {team} здесь пока не активна: ожидается проверенное обновление.",
   "session.attachment.team_follow_updated": "Команда {team} обновлена автоматически.",
   "session.attachment.team_follow_reattached": "Команда {team} автоматически обновлена и подключена заново.",
-  "session.attachment.team_follow_refused": "Не удалось проверить команду {team} здесь: новые задачи заблокированы.",
-  "session.attachment.team_follow_execution_blocked": "Команда {team} следует за правками своего владельца, но новые задачи в ней на этом устройстве пока заблокированы."
+  "session.attachment.team_follow_refused": "Здесь не удалось проверить команду {team}: новые задачи заблокированы.",
+  "session.attachment.team_follow_execution_blocked": "Команда {team} обновляется вслед за правками своего владельца, но новые задачи в ней на этом устройстве пока заблокированы."
 }
