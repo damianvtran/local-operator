@@ -944,7 +944,13 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
     from local_operator.mobile.daemon import MobileDaemon, build_app
     from local_operator.session.transcript import Transcript
 
-    owner, head, _, _ = pair
+    owner, head, host, port = pair
+    # The fixture owns the disconnect and reconnect. Outside scheduled redials,
+    # the owner's post-pair contact sweep can cross-dial while _live_link dials
+    # the owner. Keep its membership refresh, but not the dial that masks the drop.
+    monkeypatch.setattr(owner.redial, "due", lambda: [])
+    monkeypatch.setattr(head.redial, "due", lambda: [])
+    monkeypatch.setattr(owner, "contact_peers", owner.refresh_membership)
     network, link = await asyncio.to_thread(_live_link, pair, monkeypatch)
     await asyncio.to_thread(_bind_team_restore_head, pair, link, monkeypatch)
     _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
@@ -963,8 +969,9 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
     peer_rows.clear_cache()
 
     control_calls: list[str] = []
-    peer_calls: list[tuple[str, str]] = []
-    revoke_on_listing = False
+    peer_calls: list[tuple[str, str, str]] = []
+    revoke_on_listing = drop_on_history = False
+    drop_code = None
     owner_id = owner.identity.device_id
     head_id = head.identity.device_id
     control, send = relay.control_request, relay.PeerLink.request
@@ -973,16 +980,41 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
         # The live relays continue membership maintenance during the 22 s wait.
         # These are the request-caused ops; the adjacent S-7 test counts all ops.
         if self.server is head and frame.get("op") in {"net_catalog", "net_session_history"}:
-            peer_calls.append((self.device_id, frame["op"]))
+            peer_calls.append((self.device_id, self.network_id, frame["op"]))
+            assert TEAM_NOT_ATTACHED_SOURCE_FIELD not in frame  # The carrier is local-only.
         return send(self, frame, **kwargs)
 
+    def no_history_fallback(peer: str) -> None:
+        pytest.fail(f"typed history attempted generic name resolution or dialing for {peer}")
+
     def observe_control(record, op, **kwargs):
-        nonlocal revoke_on_listing
+        nonlocal drop_code, drop_on_history, revoke_on_listing
         if record.device_id == head_id:
             control_calls.append(op)
             if revoke_on_listing and op == "peer_session_rows":
                 revoke_on_listing = False
                 _set_owner_view(owner, network.network_id, head_id, allowed=False)
+            if op == "peer_session_history":
+                dropping = drop_on_history
+                if dropping:
+                    # The actual catalogue ACK already qualified the receipt;
+                    # no history request has left the head relay yet.
+                    drop_on_history = False
+                    assert peer_calls == [(owner_id, network.network_id, "net_catalog")]
+                    held = peer_rows.held_team_restore_view(head.root, SID, owner_id)
+                    assert held.view is not None and kwargs["peer"] == owner_id
+                    assert kwargs[TEAM_NOT_ATTACHED_SOURCE_FIELD] == vars(held.view.source)
+                    assert head._link_for(owner_id, network_id=network.network_id) is link
+                    link.close("fixture dropped the qualified issuer link", flush_s=0)
+                    assert head._link_for(owner_id, network_id=network.network_id) is None
+                with monkeypatch.context() as pinned:
+                    pinned.setattr(head, "_resolve_peer", no_history_fallback)
+                    pinned.setattr(head, "_ensure_link", no_history_fallback)
+                    reply = control(record, op, **kwargs)
+                if dropping:
+                    assert reply is not None and reply.get("op") == "error", reply
+                    drop_code = reply.get("code")
+                return reply
         return control(record, op, **kwargs)
 
     monkeypatch.setattr(relay.PeerLink, "request", observe)
@@ -990,12 +1022,12 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
 
     def expect_calls(*ops: str, wire_ops: tuple[str, ...] = ()) -> None:
         assert control_calls == list(ops)
-        assert peer_calls == [(owner_id, op) for op in wire_ops]
+        assert peer_calls == [(owner_id, network.network_id, op) for op in wire_ops]
         control_calls.clear()
         peer_calls.clear()
 
     def phone_reads() -> None:
-        nonlocal revoke_on_listing
+        nonlocal drop_on_history, revoke_on_listing
         path = f"/api/notifications/{item['id']}"
         history = f"{path}/history"
         with closing(TestClient(build_app(MobileDaemon(port=0, password="fixture")))) as phone:
@@ -1036,12 +1068,58 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
                 wire_ops=("net_catalog", "net_session_history"),
             )
             availability("available")
+            malformed = phone.get(history, params={"journal": "1", "before": ""})
+            assert malformed.status_code == 400
+            expect_calls()
+
+            cursor = {"before": entry["id"], "limit": 1}
+            peer_rows.clear_cache()
+            availability("unverified")
+            reverse = owner._link_for(head_id, network_id=network.network_id)
+            assert reverse is not None and reverse._reader is not None
+            reader = reverse._reader
+            drop_on_history = True
+            lost = phone.get(history, params=cursor)
+            assert not drop_on_history  # Open reached the real courier boundary.
+            expect_calls("peer_session_rows", "peer_session_history", wire_ops=("net_catalog",))
+            detail = phone.get(path)
+            assert detail.status_code == 200
+            assert "Receipt tail" not in detail.text and "Receipt earliest" not in detail.text
+            expect_calls()  # Passive detail never refreshes, redials, or reads history.
+
+            # Wait for EOF teardown at the other end of the same socket before
+            # authenticating a fresh link with the original issuer and grants.
+            reader.join(timeout=10)
+            assert not reader.is_alive()
+            restored, reason = head.dial(
+                network.network_id,
+                host=f"{host}:{port}",
+                epoch=network.epoch,
+                expected_device=owner_id,
+            )
+            assert restored is not None and restored.link_id != link.link_id, reason
+            retry = phone.get(history, params=cursor)
+            assert (
+                drop_code,
+                lost.status_code,
+                lost.json().get("code"),
+                detail.json()["item"]["receipt_open_status"],
+                retry.status_code,
+            ) == ("peer_unreachable", 503, "remote_unreachable", "available", 200), (
+                retry.text,
+                control_calls,
+                peer_calls,
+            )
+            assert lost.headers["Cache-Control"] == "no-store"
+            assert retry.json()["has_more"] is False
+            [older] = retry.json()["entries"]
+            assert older["id"] != entry["id"] and older["text"] == "Receipt earliest"
+            expect_calls("peer_session_history", wire_ops=("net_session_history",))
 
             time.sleep(22)  # No list poll or test clock in the user's reading pause.
             age = peer_rows.listing_age_s(head.root)
             assert age is not None and age >= peer_rows.LISTING_TTL_S
             availability("unverified")
-            cursor = {"before": entry["id"], "limit": 1}
             earlier = phone.get(history, params=cursor)
             assert earlier.status_code == 200, earlier.text
             [older] = earlier.json()["entries"]
@@ -1093,13 +1171,32 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
                     net_store.save(membership, head.root)
 
             owner.stop()
-            link.close("fixture issuer stopped")
+            restored.close("fixture issuer stopped")
             peer_rows.clear_cache()  # Cold head process; the receipt and grants persist.
             for _ in range(2):
                 availability("unverified")
                 lost = phone.get(history, params=cursor)
                 assert lost.status_code == 503 and lost.json()["code"] == "remote_unreachable"
                 expect_calls("peer_session_rows")
+
+            # Even over authenticated local control, an invalid typed frame must
+            # not become a retriable read just because its exact link is absent.
+            assert original.remote_team_restore is not None
+            source = original.remote_team_restore.source
+            assert team_restore.receives_team_restore_from(head.root, source, head_id)
+            local_fields: dict[str, Any] = {TEAM_NOT_ATTACHED_SOURCE_FIELD: vars(source)}
+            malformed_frame = relay.control_request(
+                head.peer_record(),
+                "peer_session_history",
+                peer=owner_id,
+                session_id=SID,
+                mobile_session_read="journal_history",
+                before_id="",
+                **local_fields,
+            )
+            assert malformed_frame is not None and malformed_frame.get("op") == "error"
+            assert malformed_frame.get("code") == "not_authorised"
+            expect_calls("peer_session_history")
 
     await asyncio.to_thread(phone_reads)
 
