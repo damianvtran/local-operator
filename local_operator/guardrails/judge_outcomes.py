@@ -39,14 +39,29 @@ RETENTION_DAYS: Final = 30
 #: Distinct model labels kept per UTC day; more fold into ``other``.
 MAX_MODELS_PER_DAY: Final = 16
 _MODEL_CAP: Final = 96
-_BUSY_TIMEOUT_S: Final = 5.0
+#: How long a write waits on a held lock before it gives up (the count is
+#: dropped; ``judge._emit`` swallows the error and the decision never reads
+#: it). The write is awaited on the judged call's path, so this is added wall
+#: time. Measured (round-1 QA, 2026-12-10): uncontended ``record()`` median
+#: 5.8 ms, p90 8.9 ms, max 10.8 ms (n=50); 0.25 s is ~23x that max, and a
+#: 5 s wait (the previous value) added 5.0 s to a call when the lock was held.
+_BUSY_TIMEOUT_S: Final = 0.25
 _MODEL_RE: Final = re.compile(r"[^A-Za-z0-9._:/@+-]")
 
 OUTCOMES: Final = frozenset(
     {"allow", "block", "timeout", "error", "off_contract", "unwired", "retry_skipped"}
 )
 SHAPES: Final = frozenset(
-    {"", "empty", "refusal", "question", "verdict_later_line", "verdict_in_prose", "other"}
+    {
+        "",
+        "empty",
+        "refusal",
+        "question",
+        "verdict_punctuated",
+        "verdict_later_line",
+        "verdict_in_prose",
+        "other",
+    }
 )
 PATHS: Final = frozenset({"forked", "context_free", "unknown"})
 #: Latency bands (upper bounds, seconds), chosen around the measured judge
@@ -78,11 +93,24 @@ def _open(path: Path) -> sqlite3.Connection:
     ``guardrails/`` holds other ledgers whose mode is not this file's to set.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    existed = path.exists() and path.stat().st_size > 0
+    # Create-or-open with O_NOFOLLOW and set the mode on the fd: ``os.chmod``
+    # on the path followed a symlink planted at the store's name and re-moded
+    # its target (round-1 S-3). A symlinked store raises ELOOP here, before
+    # sqlite opens anything; ``judge._emit`` swallows it and drops the count.
+    fd = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        existed = os.fstat(fd).st_size > 0
+    finally:
+        os.close(fd)
     conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
-        os.chmod(path, 0o600)
         found = conn.execute("PRAGMA user_version").fetchone()[0]
         if existed and found != SCHEMA_VERSION:
             raise sqlite3.DatabaseError(f"{path.name}: unknown schema generation")
@@ -251,7 +279,7 @@ def format_summary(data: dict[str, Any]) -> str:
     lines = [head, f"- calls: {data['calls']}"]
     attempts = data.get("attempts") or {}
     lines.append(
-        "- outcomes (every model call): "
+        "- judge answers (every model call, before verification): "
         + ", ".join(f"{k}={attempts[k]}" for k in sorted(attempts))
     )
     r = data.get("retries") or {}

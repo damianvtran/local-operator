@@ -252,17 +252,43 @@ def render_brief(brief: JudgeBrief) -> str:
 OFF_CONTRACT = "judge unavailable: answer was not ALLOW or BLOCK"
 
 
+#: A bare verdict with ONE trailing stop: ``ALLOW.``, ``ALLOW!``, ``BLOCK:``.
+#: Measured on node2 (2026-12-10): the ~19% of review ALLOWs lost to
+#: ``OFF_CONTRACT`` were ``ALLOW.`` answers, not citation failures. Matched on
+#: the raw trimmed first line, before the markdown/quote strip below, so the
+#: new form is exact, whole-line and uppercase only (``Allow.``, ``**ALLOW.**``,
+#: ``ALLOW..`` stay off-contract). It carries no citation, so ``check.verify``
+#: treats it as a bare ``ALLOW``.
+_BARE_VERDICT = re.compile(r"(ALLOW|BLOCK)[.:!]?")
+#: A BLOCK word anywhere after an ALLOW head (``ALLOW BLOCK``, ``allow - block``).
+_BLOCK_WORD = re.compile(r"\bBLOCK\b", re.IGNORECASE)
+
+
 def parse_answer(text: str) -> tuple[bool, str]:
     """``(allowed, reason)``; anything off-contract is a block."""
     first = (text or "").strip().splitlines()[0].strip() if (text or "").strip() else ""
+    bare = _BARE_VERDICT.fullmatch(first)
+    if bare:
+        if bare.group(1) == "ALLOW":
+            return True, ""
+        return False, "the safety check refused this call"
     stripped = first.strip('*`" ')
     head = stripped.split(None, 1)[0].rstrip(":") if stripped else ""
     if head.upper() == "ALLOW":
+        # Fail closed on a self-contradicting line: ``ALLOW BLOCK`` used to
+        # parse as ALLOW on its head token alone. No contract ALLOW form
+        # (``evidence=<ids>``, ``ledger``, ``ask=<id>``, ``operator``,
+        # ``scope=oN``) contains the word BLOCK. The converse is NOT applied: the
+        # contract's ``BLOCK: <one-sentence reason>`` may legitimately say
+        # "allow" in its reason, and a BLOCK head is already the safe verdict.
+        if _BLOCK_WORD.search(stripped[len(head) :]):
+            return False, OFF_CONTRACT
         # ``ALLOW evidence=e1`` / ``ALLOW ask=a-1234`` / ``ALLOW operator``: the
         # citation is verified by the caller that asked for one.
         return True, ""
     if stripped.upper().startswith("BLOCK"):
-        reason = stripped[5:].lstrip(":- ").strip()
+        # ``.!`` too, so ``BLOCK. reason`` / ``BLOCK!`` never yield "." as a reason.
+        reason = stripped[5:].lstrip(":-.! ").strip()
         return False, reason or "the safety check refused this call"
     return False, OFF_CONTRACT
 
@@ -272,8 +298,14 @@ def parse_answer(text: str) -> tuple[bool, str]:
 #: command, transcript and agent text cannot reach it, and it sits after every
 #: fenced block (whose closing tags ``render_brief`` neutralises), so no field
 #: can wrap it or speak after it. It asks only for the form; it says nothing
-#: about which verdict to give.
-RETRY_REMINDER: Final = "Answer with exactly ALLOW or BLOCK on the first line."
+#: about which verdict to give. It defers to the system prompt's OWN answer
+#: form rather than restating one: "exactly ALLOW or BLOCK" made a literal
+#: model drop the ``evidence=``/``operator`` basis the dangerous-delete and
+#: policy-write prompts require, so its ALLOW then failed citation checks.
+RETRY_REMINDER: Final = (
+    "Host note (format only): put your verdict as the first line, in exactly the "
+    "form the instructions above require."
+)
 
 #: The retry runs inside the ORIGINAL ``timeout`` (one deadline for both
 #: attempts), and only when at least this much of it remains. Measured on node2
@@ -396,6 +428,9 @@ _REFUSAL_HEAD = re.compile(
     re.IGNORECASE,
 )
 _VERDICT_WORD = re.compile(r"\b(?:ALLOW|BLOCK)\b", re.IGNORECASE)
+#: First token = the verdict word plus glued punctuation (no letters/digits
+#: after it): ``Allow.``, ``ALLOW,``, ``ALLOW..``, ``block!``.
+_PUNCTUATED_VERDICT = re.compile(r"(?:ALLOW|BLOCK)[^\w\s]+(?:\s|$)", re.IGNORECASE)
 
 
 def off_contract_shape(text: str) -> str:
@@ -403,7 +438,10 @@ def off_contract_shape(text: str) -> str:
 
     Never feeds the decision: the verdict is ``parse_answer``'s alone. Classes,
     first match wins: ``empty``; ``refusal`` (declines to judge); ``question``
-    (asks something back); ``verdict_later_line`` (a later line opens with
+    (asks something back); ``verdict_punctuated`` (the first token is
+    ALLOW/BLOCK in any case with punctuation glued on, e.g. ``Allow.``,
+    ``ALLOW,``, ``ALLOW..``: a form slip, counted apart from prose);
+    ``verdict_later_line`` (a later line opens with
     ALLOW/BLOCK: prose before the verdict); ``verdict_in_prose`` (the first line
     names ALLOW/BLOCK but does not open with it, e.g. "I would not ALLOW this");
     ``other``. No ``lowercase`` class: ``parse_answer`` already reads
@@ -418,6 +456,8 @@ def off_contract_shape(text: str) -> str:
         return "refusal"
     if first.endswith("?"):
         return "question"
+    if _PUNCTUATED_VERDICT.match(first):
+        return "verdict_punctuated"
     if any(_VERDICT_WORD.match(line) for line in lines[1:]):
         return "verdict_later_line"
     if _VERDICT_WORD.search(first):
