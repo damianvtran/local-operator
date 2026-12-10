@@ -2695,6 +2695,72 @@ def test_the_guardian_stops_its_group_with_no_lock_unless_disarmed(
         _reap(spared)
 
 
+def test_the_guardian_reads_its_pipe_from_a_descriptor_above_fd_setsize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guardian keeps ``heavy run``'s pipe descriptor number (``pass_fds``),
+    and a long-lived parent can hand it one >= 1024. On 9f0f68b3b the guardian
+    waited with ``select.select``, which raises ValueError there: it died on its
+    first wait, unarmed, and the orphaned payload ran on. Drive the real
+    :class:`heavy_scope._Guardian` with its read end moved above FD_SETSIZE; it
+    must still apply arming lines (a disarmed group is spared) and act on EOF
+    (the armed group is stopped)."""
+    import fcntl
+    import resource
+
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 2048:
+        if hard != resource.RLIM_INFINITY and hard <= 2048:
+            pytest.skip(f"RLIMIT_NOFILE hard limit {hard} leaves no descriptor above 1024")
+        # Unprivileged, inherited by the guardian at spawn, restored below.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    real_pipe = os.pipe
+    high_fds: list[int] = []
+
+    def high_pipe() -> tuple[int, int]:
+        # Only _Guardian's own pipe (the first call); Popen's internal error
+        # pipe and anything later get the real one.
+        read_fd, write_fd = real_pipe()
+        if high_fds:
+            return read_fd, write_fd
+        # F_DUPFD: the lowest FREE descriptor >= 1100 (dup2 could close one in use).
+        high = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1100)
+        os.close(read_fd)
+        high_fds.append(high)
+        return high, write_fd
+
+    payload = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    spared = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    guardian: heavy_scope._Guardian | None = None
+    try:
+        monkeypatch.setattr(os, "pipe", high_pipe)
+        try:
+            guardian = heavy_scope._Guardian()
+        finally:
+            monkeypatch.setattr(os, "pipe", real_pipe)
+        assert high_fds and high_fds[0] >= 1100 and guardian.proc is not None
+        guardian.arm_group(payload.pid)
+        guardian.arm_group(spared.pid)
+        guardian.disarm_group(spared.pid)
+        # Let it sit through a few empty poll timeouts on the high descriptor.
+        time.sleep(3 * heavy_scope._GUARDIAN_POLL_S)
+        assert guardian.proc.poll() is None, "the guardian died waiting on its pipe"
+        _orphan(guardian)
+        assert guardian.proc.returncode == 0
+        assert payload.wait(timeout=10) == -signal.SIGTERM
+        assert spared.poll() is None, "a disarmed group was signalled"
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        # A failed assertion above leaves the write end open and the guardian up.
+        if guardian is not None and guardian._fd is not None:
+            os.close(guardian._fd)
+        if guardian is not None and guardian.proc is not None:
+            _reap(guardian.proc)
+        _reap(payload)
+        _reap(spared)
+
+
 #: A group leader that dies on SIGTERM, with a ``subprocess`` child (default
 #: ``close_fds``: no lock descriptor) that ignores it.
 _TERM_IGNORING_CHILD = (

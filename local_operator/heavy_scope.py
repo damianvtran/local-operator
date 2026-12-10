@@ -366,8 +366,14 @@ _start_time: Callable[[int], str] = _start_time_ns["start_time"]
 #: children, non-dumpable processes, the queue off) without limit, so lock
 #: possession is not the run's identity. A unit name is unique per run, so a
 #: scope needs no such check.
+#:
+#: It waits on the pipe with ``selectors``, never ``select.select``: the read
+#: end keeps ``heavy run``'s descriptor number (``pass_fds``), which can sit at
+#: or above FD_SETSIZE (1024) in a process with many open descriptors, where
+#: ``select()`` raises ValueError and the guardian would die unarmed
+#: (``tests/unit/test_no_select_select.py``).
 _GUARDIAN = (
-    "import os,select,signal,subprocess,sys,time\n"
+    "import os,selectors,signal,subprocess,sys,time\n"
     "for s in (signal.SIGINT,signal.SIGHUP):\n"
     "    signal.signal(s,signal.SIG_IGN)\n"
     "fd,grace,ctl,poll=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3],float(sys.argv[4])\n"
@@ -396,9 +402,11 @@ _GUARDIAN = (
     "            if k=='g' and g>1 and not gone(g):\n"
     "                armed[g]=p[1] if len(p)>1 else ''\n"
     "buf=b''\n"
+    "sel=selectors.DefaultSelector()\n"
+    "sel.register(fd,selectors.EVENT_READ)\n"
     "while True:\n"
     "    try:\n"
-    "        ready=select.select([fd],[],[],poll)[0]\n"
+    "        ready=sel.select(poll)\n"
     "        c=os.read(fd,4096) if ready else None\n"
     "    except InterruptedError:\n"
     "        continue\n"
