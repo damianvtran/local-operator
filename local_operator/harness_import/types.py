@@ -24,6 +24,9 @@ SourceKind = Literal["claude", "codex", "omp", "pi"]
 #: Stable order used by listings, previews and result summaries.
 SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "pi")
 
+#: An omitted attachment may still be missing from an already committed row.
+IMAGE_BLOB_MISSING = "image_blob_missing"
+
 Availability = Literal["full", "metadata_only", "unsupported"]
 SessionKind = Literal["conversation", "subagent"]
 EventKind = Literal[

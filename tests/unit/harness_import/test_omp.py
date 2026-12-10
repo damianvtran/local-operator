@@ -5,13 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from local_operator.harness.types import CustomMessage, ImageContent, Message
+from local_operator.harness_import.manifest import read_manifest
 from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.service import HarnessImportService
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.types import IMAGE_BLOB_MISSING, ImportRequest
+from local_operator.resume import recent_sessions
 from local_operator.session.transcript import Transcript
 
 SOURCE = "omp"
@@ -94,12 +98,14 @@ async def test_omp_branch_leaf_is_metadata_row(omp_store):
 
 
 _PNG = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X7ZkAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"
 )
 
 
 @pytest.mark.asyncio
-async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_leaf(omp_store):
+async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_leaf(
+    omp_store,
+):
     home, config = omp_store
     agent = home / ".omp" / "agent"
     path = agent / "sessions" / "--tmp--" / "omp-synthetic.jsonl"
@@ -140,13 +146,27 @@ async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_le
     by_id["branch-1"]["timestamp"] = by_id["meta1"]["timestamp"]
     compaction = by_id["c1"]
     compaction["details"]["nested"] = [{"note": "Bearer synthetic-nested-token-000123", "keep": 7}]
+    locator = "https://example.invalid/image?marker=foreign-locator"
+    inline = "data:image/png;base64,synthetic-inline-test-bytes"
+    compaction["details"]["nested"].extend([{"preview": inline}, {"image_url": locator}])
     compaction["preserveData"] = {
         "hookState": {"kept": True, "apiKey": "synthetic-plain-api-key-000123"},
         "snapcompact": {"frames": [{"data": f"blob:sha256:{valid}", "byteSize": len(png_bytes)}]},
-        "openaiRemoteCompaction": {"compactionItem": {"encrypted_content": "opaque-sample-bytes"}},
+        "openaiRemoteCompaction": {
+            "compactionItem": {"encrypted_content": "opaque-sample-bytes"},
+            "replacementHistory": [{"content": [{"image_url": locator}, {"data": inline}]}],
+        },
+        "anthropicCompaction": {"nested": [{"signature": "synthetic-signature-state"}]},
     }
-    compaction["shortSummary"] = "Short recap"
-    compaction["method"] = "snapcompact"
+    compaction.update(
+        shortSummary=inline,
+        method="snapcompact",
+        tokensAfter=321,
+        fromExtension=False,
+        fromHook={"nested": [{"image_url": locator}]},
+        providerReplayThroughEntryId=locator,
+        warning={"data": inline},
+    )
     path.write_text("\n".join(map(json.dumps, records)) + "\n")
     original = path.read_bytes()
 
@@ -186,15 +206,30 @@ async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_le
     assert "synthetic-nested-token-000123" not in raw
     assert "synthetic-plain-api-key-000123" not in raw
     assert "opaque-sample-bytes" not in raw
-    assert row.redactions >= 3
+    for omitted in (
+        locator,
+        inline,
+        f"blob:sha256:{valid}",
+        "synthetic-signature-state",
+    ):
+        assert omitted not in raw
+    assert "source_compaction_archive_provenance_only" in row.warnings
     stored = next(entry for entry in entries if entry.type == "compaction")
-    assert set(stored.payload["preserve_data"]) == {"source_snapshot"}
-    snapshot = stored.payload["preserve_data"]["source_snapshot"]
-    assert snapshot["nested"][0]["keep"] == 7
-    assert snapshot["preserve_data"]["hookState"]["kept"] is True
-    assert snapshot["preserve_data"]["snapcompact"]["frames"][0]["data"] == f"blob:sha256:{valid}"
-    assert snapshot["short_summary"] == "Short recap"
-    assert snapshot["artifact_metadata"]["method"] == "snapcompact"
+    assert stored.payload["summary"] == "OMP SUMMARY"
+    assert stored.payload["preserve_data"] == {
+        "source_snapshot": {
+            "artifact_metadata": {
+                "method": "snapcompact",
+                "tokensAfter": 321,
+                "fromExtension": False,
+            },
+            "omitted_archives": [
+                "openaiRemoteCompaction",
+                "anthropicCompaction",
+                "snapcompact",
+            ],
+        }
+    }
     assert (
         next(
             entry for entry in entries if entry.id == stored.payload["first_kept_entry_id"]
@@ -204,3 +239,193 @@ async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_le
     assert path.read_bytes() == original
     assert (blobs / valid).read_bytes() == png_bytes
     assert outside.read_bytes() == png_bytes + b"outside"
+
+
+_TS = "2026-10-12T09:00:00.000Z"
+
+
+def _entry(rid, parent, kind, **fields):
+    return dict(type=kind, id=rid, parentId=parent, timestamp=_TS, **fields)
+
+
+def _user(rid, parent, text, *images):
+    return _entry(
+        rid,
+        parent,
+        "message",
+        message={"role": "user", "content": [{"type": "text", "text": text}, *images]},
+    )
+
+
+def _journal(agent, entries):
+    path = agent / "sessions" / "--synthetic--" / f"{SESSION_ID}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = dict(type="session", version=3, id=SESSION_ID, timestamp=_TS, cwd="/synthetic")
+    path.write_text("".join(json.dumps(record) + "\n" for record in [header, *entries]))
+    return path
+
+
+def _blob_ref(raw):
+    return "blob:sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capture", "leaf", "texts", "branch"),
+    [
+        ("live", "live", ["after clear"], ["live", "clear"]),
+        ("removed-leaf", "live", ["after clear"], ["live", "clear"]),
+        ("clear", "clear", [], ["clear"]),
+        (None, None, [], []),
+    ],
+)
+async def test_omp_replays_captured_leaf_before_cutting_reset(
+    isolated, capture, leaf, texts, branch
+):
+    home, config = isolated
+    dormant = _user("dormant", "old", "late off-branch message")
+    dormant["activeLeafId"] = "live"
+    path = _journal(
+        home / ".omp" / "agent",
+        [
+            _user("old", None, "before clear"),
+            _entry("clear", "old", "reset_boundary"),
+            _user("live", "clear", "after clear"),
+            dormant,
+            _entry("usage", "dormant", "model_usage", activeLeafId=capture),
+            # Physical/global metadata and id-less records cannot change the cursor.
+            _entry("not-a-leaf", "old", "title", title=""),
+            {"type": "custom", "activeLeafId": "old"},
+        ],
+    )
+    original = path.read_bytes()
+    path.chmod(0o400)
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=[SOURCE], all=True)
+    )
+    (row,) = result.sessions
+    assert row.outcome == "imported"
+    directory = config / "sessions" / row.target_session_id
+    transcript = Transcript(directory)
+    assert [m.text for m in transcript.build_llm_history() if isinstance(m, Message)] == texts
+    manifest = read_manifest(directory)
+    assert manifest is not None
+    assert manifest["active_leaf_source_id"] == leaf
+    assert manifest["active_branch_source_ids"] == branch
+    assert row.target_session_id in dict(recent_sessions(config, revalidate=True))
+    assert "before clear" not in transcript.path.read_text()
+    assert "late off-branch message" not in transcript.path.read_text()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fmt", "mime"),
+    [
+        ("PNG", "image/png"),
+        ("JPEG", "image/jpeg"),
+        ("GIF", "image/gif"),
+        ("WEBP", "image/webp"),
+    ],
+)
+async def test_omp_drops_broken_containers_but_keeps_exact_verified_bytes(isolated, fmt, mime):
+    home, config = isolated
+    agent = home / ".omp" / "agent"
+    blobs = agent / "blobs"
+    blobs.mkdir(parents=True)
+    buffer = BytesIO()
+    Image.new("RGB", (7, 3), "red").save(buffer, fmt)
+    valid = buffer.getvalue()
+    # Keep enough for sniff_image to identify all formats (and recompute the
+    # blob digest): a truncated body can still be named by a matching hash.
+    bad = valid[:24] if fmt == "PNG" else valid[:-1]
+    refs = []
+    for raw in (valid, bad):
+        ref = _blob_ref(raw)
+        (blobs / ref.rsplit(":", 1)[1]).write_bytes(raw)
+        refs.extend([ref, base64.b64encode(raw).decode()])
+    path = _journal(
+        agent,
+        [
+            _user(
+                "attachment",
+                None,
+                "attachment test",
+                *({"type": "image", "mimeType": mime, "data": ref} for ref in refs),
+            )
+        ],
+    )
+    original = path.read_bytes()
+
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=[SOURCE], all=True)
+    )
+    (row,) = result.sessions
+    assert row.outcome == "imported"
+    assert row.warnings.count("image_payload_structure_invalid") == 2
+    transcript = Transcript(config / "sessions" / row.target_session_id)
+    (message,) = transcript.build_llm_history()
+    assert isinstance(message, Message)
+    assert [
+        (b.mime_type, base64.b64decode(b.data))
+        for b in message.content
+        if isinstance(b, ImageContent)
+    ] == [
+        (mime, valid),
+        (mime, valid),
+    ]
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_omp_blob_restore_does_not_change_committed_native_row_or_clear_warning(
+    isolated,
+):
+    home, config = isolated
+    agent = home / ".omp" / "agent"
+    raw = base64.b64decode(_PNG)
+    ref = _blob_ref(raw)
+    image = {"type": "image", "mimeType": "image/png", "data": ref}
+    path = _journal(agent, [_user("original", None, "original request", image)])
+    original = path.read_bytes()
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=[SOURCE], all=True)
+    (initial,) = (await service.import_sessions(request)).sessions
+    assert initial.outcome == "imported" and IMAGE_BLOB_MISSING in initial.warnings
+    target = config / "sessions" / initial.target_session_id
+    transcript = Transcript(target)
+    prefix = transcript.path.read_bytes()
+
+    blob = agent / "blobs" / ref.rsplit(":", 1)[1]
+    blob.parent.mkdir()
+    blob.write_bytes(raw)
+    (unchanged,) = (await service.import_sessions(request)).sessions
+    assert unchanged.outcome == "skipped_already_imported"
+    assert unchanged.target_session_id == initial.target_session_id
+    assert IMAGE_BLOB_MISSING in unchanged.warnings
+    assert transcript.path.read_bytes() == prefix
+    assert path.read_bytes() == original
+
+    # A later message can use the restored blob. The committed first message
+    # and its diagnostic must survive the append without being rewritten.
+    with path.open("a") as handle:
+        handle.write(json.dumps(_user("later", "original", "later request", image)) + "\n")
+    appended = path.read_bytes()
+    path.chmod(0o400)
+    (resumed,) = (await service.import_sessions(request)).sessions
+    assert resumed.outcome == "resumed"
+    assert resumed.target_session_id == initial.target_session_id
+    assert resumed.warnings.count(IMAGE_BLOB_MISSING) == 1
+    saved = read_manifest(target)
+    assert saved is not None and saved["warnings"].count(IMAGE_BLOB_MISSING) == 1
+    assert transcript.path.read_bytes().startswith(prefix)
+    messages = [m for m in Transcript(target).build_llm_history() if isinstance(m, Message)]
+    assert [m.text for m in messages] == ["original request", "later request"]
+    assert [
+        [base64.b64decode(b.data) for b in m.content if isinstance(b, ImageContent)]
+        for m in messages
+    ] == [
+        [],
+        [raw],
+    ]
+    assert path.read_bytes() == appended and blob.read_bytes() == raw

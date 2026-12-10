@@ -339,6 +339,11 @@ def _resolve_compactions(
     row_index = {row.id: index for index, row in enumerate(mapped.rows)}
     source_to_row = {emission.event.source_event_id: emission.row.id for emission in emissions}
     pi_family = source in ("pi", "omp")
+    pi_source_index = (
+        {event.source_event_id: index for index, event in enumerate(events)}
+        if source == "pi"
+        else {}
+    )
     if pi_family:
         # The keep point can be a source-only row (e.g. a Pi system patch).
         # Use the first native conversation row or compaction at/after that
@@ -374,10 +379,17 @@ def _resolve_compactions(
     for emit_index, emission in compaction_emissions:
         info = emission.event.compaction or CompactionInfo(summary="")
         anchor: str | None = None
+        first_kept = info.first_kept_source_id
+        # Pi searches only the path before the compaction itself. A forward
+        # id is not a keep point, even if it maps to a native row.
         if info.retain_none:
             anchor = emission.row.id
-        elif info.first_kept_source_id:
-            anchor = source_to_row.get(info.first_kept_source_id)
+        elif first_kept and (
+            source != "pi"
+            or pi_source_index.get(first_kept, len(events))
+            < pi_source_index[emission.event.source_event_id]
+        ):
+            anchor = source_to_row.get(first_kept)
         if not anchor and pi_family:
             # Never guess a different keep point if a Pi-family journal's
             # source anchor cannot be followed on the selected branch.
@@ -392,6 +404,11 @@ def _resolve_compactions(
             anchor = emission.row.id
             mapped.warnings.append("compaction has no retained message; replay is summary-only")
         anchor = _snap_anchor(anchor, mapped, row_index)
+        if source == "pi" and anchor is not None and row_index[anchor] > emit_index:
+            # An orphan tool-result anchor can snap forward. Do not skip the
+            # post-cut tail even when the source anchor itself was pre-cut.
+            anchor = emission.row.id
+            mapped.warnings.append("compaction_source_anchor_unresolved")
         payload = emission.row.payload
         if anchor is not None:
             payload["first_kept_entry_id"] = anchor

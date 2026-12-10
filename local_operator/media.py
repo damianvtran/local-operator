@@ -1,4 +1,4 @@
-"""Image and audio identification from bytes, by header, with no decode.
+"""Image and audio identification and bounded container checks, with no decode.
 
 Pillow IS available at runtime — ``pillow-heif`` is a BASE dependency
 (``pyproject.toml`` ``project.dependencies``; the ``[images]`` extra is an
@@ -304,6 +304,143 @@ def sniff_image(data: bytes) -> ImageInfo | None:
         # rather than the useless "unrecognised file".
         return ImageInfo("image/heic")
     return None
+
+
+def _jpeg_structure_fault(data: bytes) -> str | None:
+    offset = 2  # SOI was checked by the sniffer
+    saw_frame = saw_scan = scanning = scan_data = False
+    while offset < len(data):
+        start = data.find(b"\xff", offset) if scanning else offset
+        if start < 0 or data[start] != 0xFF:
+            return "missing JPEG marker"
+        scan_data |= start > offset
+        offset = start + 1
+        while offset < len(data) and data[offset] == 0xFF:
+            offset += 1
+        if offset == len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if scanning and (marker == 0 or 0xD0 <= marker <= 0xD7):
+            # Byte stuffing and restart markers are part of the scan, not
+            # the next segment. Progressive JPEGs can have multiple scans.
+            scan_data |= marker == 0
+            continue
+        if marker == 0x01:  # TEM has no segment length
+            continue
+        if scanning:
+            if not scan_data:
+                return "empty JPEG scan"
+            scanning = scan_data = False
+            saw_scan = True
+        if marker == 0xD9:
+            return None if saw_frame and saw_scan else "JPEG has no frame or scan"
+        if marker == 0 or 0xD0 <= marker <= 0xD8 or offset + 2 > len(data):
+            return "invalid JPEG segment marker"
+        (length,) = struct.unpack_from(">H", data, offset)
+        if length < 2 or offset + length > len(data):
+            return "truncated JPEG segment"
+        if marker in _JPEG_SOF_MARKERS:
+            if length < 11 or length != 8 + 3 * data[offset + 7]:
+                return "invalid JPEG frame header"
+            saw_frame = True
+        elif marker == 0xDA:
+            if not saw_frame or length < 8 or length != 6 + 2 * data[offset + 2]:
+                return "invalid JPEG scan header"
+            scanning = True
+        offset += length
+    return "missing JPEG end marker"
+
+
+def _gif_structure_fault(data: bytes) -> str | None:
+    if len(data) < 13:
+        return "truncated GIF screen descriptor"
+    flags = data[10]
+    offset = 13 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+    saw_frame = False
+    while offset < len(data):
+        marker = data[offset]
+        offset += 1
+        if marker == 0x3B:
+            return None if saw_frame else "GIF has no image frame"
+        if marker == 0x2C:
+            if offset + 9 > len(data) or 0 in struct.unpack_from("<HH", data, offset + 4):
+                return "invalid GIF frame descriptor"
+            flags = data[offset + 8]
+            offset += 9 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+            if offset + 1 >= len(data) or not 2 <= data[offset] <= 8 or not data[offset + 1]:
+                return "missing GIF image data"
+            saw_frame = True
+        elif marker != 0x21 or offset >= len(data):
+            return "invalid GIF block"
+        # Skip the LZW code size (image) or label (extension), then walk the
+        # length-prefixed sub-blocks shared by both block types.
+        offset += 1
+        while offset < len(data) and (size := data[offset]):
+            offset += 1 + size
+        if offset >= len(data):
+            return "truncated GIF sub-block"
+        offset += 1
+    return "missing GIF trailer"
+
+
+def _webp_chunks_have_frame(data: bytes, offset: int, end: int, *, top_level: bool) -> bool:
+    saw_frame = False
+    while offset + 8 <= end:
+        kind = data[offset : offset + 4]
+        (size,) = struct.unpack_from("<I", data, offset + 4)
+        body = offset + 8
+        offset = body + size + (size & 1)
+        if offset > end:
+            return False
+        if kind == b"VP8 ":
+            if size <= 10 or data[body + 3 : body + 6] != b"\x9d\x01\x2a":
+                return False
+            saw_frame = True
+        elif kind == b"VP8L":
+            if size <= 5 or data[body] != 0x2F:
+                return False
+            saw_frame = True
+        elif kind == b"VP8X" and (not top_level or size != 10):
+            return False
+        elif kind == b"ANMF":
+            # An animated WebP stores each image as chunks inside a frame
+            # record. Do not allow arbitrarily nested frame records.
+            if (
+                not top_level
+                or size < 16
+                or not _webp_chunks_have_frame(data, body + 16, body + size, top_level=False)
+            ):
+                return False
+            saw_frame = True
+    return offset == end and saw_frame
+
+
+def image_structure_fault(data: bytes, info: ImageInfo) -> str | None:
+    """Check complete container framing for an image already identified by sniff_image.
+
+    Use on already byte-bounded blobs. This inspects headers, lengths and
+    end markers (and PNG CRCs), not decoded pixels: a small compressed file
+    may expand into a much larger raster. Valid bytes are never re-encoded.
+    """
+    if not info.width or not info.height:
+        return "missing image dimensions"
+    match info.mime_type:
+        case "image/png":
+            if data[8:12] != b"\x00\x00\x00\x0d":
+                return "invalid PNG header length"
+            return png_structure_fault(data, verify_crc=True)
+        case "image/jpeg":
+            return _jpeg_structure_fault(data)
+        case "image/gif":
+            return _gif_structure_fault(data)
+        case "image/webp":
+            end = 8 + int.from_bytes(data[4:8], "little")
+            if end > len(data) or not _webp_chunks_have_frame(data, 12, end, top_level=True):
+                return "invalid WebP container or frame"
+            return None
+        case _:
+            return "unsupported image format"
 
 
 def sniff_image_file(path: str) -> ImageInfo | None:

@@ -2,9 +2,9 @@
 
 omp's JSONL is authoritative: ``session-index.db`` is stale and ``history.db``
 only fills a few titles. Messages, metadata and compactions hang off a
-``parentId`` tree. Both upstream loaders restore the last physical tree entry
-as the leaf, even when clock order disagrees. Follow that branch, not the
-latest timestamp, and never make off-branch messages into conversation.
+``parentId`` tree. Pi restores the last tree entry; omp can instead restore
+its captured active leaf when a later entry was written on another branch.
+Follow the replayed cursor, not timestamps, and then apply omp's reset boundary.
 
 Discovery uses omp's own resolver: ``PI_CODING_AGENT_DIR``, else
 ``PI_CONFIG_DIR`` (default ``~/.omp``) plus ``agent``, with
@@ -32,6 +32,7 @@ from local_operator.harness_import.sources.base import (
     parse_ts,
 )
 from local_operator.harness_import.types import (
+    IMAGE_BLOB_MISSING,
     Availability,
     CompactionInfo,
     MemoryRecord,
@@ -40,10 +41,20 @@ from local_operator.harness_import.types import (
     SourceKind,
     SourceSession,
 )
-from local_operator.media import SUPPORTED_IMAGE_MIME_TYPES, sniff_image
+from local_operator.media import (
+    SUPPORTED_IMAGE_MIME_TYPES,
+    image_structure_fault,
+    sniff_image,
+)
 
 _MAX_RECORDS = 200_000
 _BLOB_REF = re.compile(r"blob:sha256:([0-9a-f]{64})")
+# The persisted TypeScript schema represents token counts as JS numbers.
+_MAX_SAFE_TOKEN_COUNT = (1 << 53) - 1
+_COMPACTION_METHODS = frozenset(
+    {"remote", "snapcompact", "handoff", "soft", "spotlight", "shake", "smolscan"}
+)
+_PROVIDER_ARCHIVES = ("openaiRemoteCompaction", "anthropicCompaction", "snapcompact")
 
 
 def default_pi_agent_dir() -> Path | None:
@@ -58,23 +69,21 @@ def default_pi_agent_dir() -> Path | None:
     return None
 
 
-def resolve_agent_dir() -> Path | None:
+def resolve_agent_dir() -> Path:
     explicit = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
     config_root = Path(os.environ.get("PI_CONFIG_DIR", "").strip() or "~/.omp").expanduser()
     profile = os.environ.get("OMP_PROFILE", "").strip() or os.environ.get("PI_PROFILE", "").strip()
     if explicit:
-        root = Path(explicit).expanduser()
-    else:
-        root = (config_root / "profiles" / profile if profile else config_root) / "agent"
-    # PI_CODING_AGENT_DIR is shared by both executables. It is not evidence
-    # that the verified Pi default contains omp data too.
+        return Path(explicit).expanduser()
+    return (config_root / "profiles" / profile if profile else config_root) / "agent"
+
+
+def _shares_pi_sessions(root: Path) -> bool:
     pi = default_pi_agent_dir()
     try:
-        if pi is not None and (root / "sessions").resolve() == pi / "sessions":
-            return None
+        return pi is not None and (root / "sessions").resolve() == pi / "sessions"
     except (OSError, RuntimeError):
-        return None
-    return root
+        return False
 
 
 def _session_files(agent_dir: Path, *, pi: bool) -> Iterator[Path]:
@@ -89,17 +98,13 @@ def _session_files(agent_dir: Path, *, pi: bool) -> Iterator[Path]:
             yield path
 
 
-def _read_header(path: Path, *, pi: bool) -> dict[str, Any] | None:
+def _read_header(path: Path, *, pi: bool, prefer_pi: bool = False) -> dict[str, Any] | None:
     for number, record in store.iter_jsonl(path):
-        if pi and (
-            number != 1
-            or record.get("type") != "session"
-            or record.get("version") != 3
-            or not isinstance(record.get("id"), str)
-            or not record["id"]
-        ):
+        header = record.get("type") == "session"
+        pi_v3 = number == 1 and header and record.get("version") == 3 and bool(_entry_id(record))
+        if (pi and not pi_v3) or (prefer_pi and pi_v3):
             return None
-        if record.get("type") == "session":
+        if header:
             return record
         # omp's fixed-width title slot can precede the session header.
         if number > 64:
@@ -108,10 +113,28 @@ def _read_header(path: Path, *, pi: bool) -> dict[str, Any] | None:
 
 
 def _entry_id(record: dict[str, Any]) -> str:
-    return str(record.get("id") or "")
+    rid = record.get("id")
+    return rid if isinstance(rid, str) else ""
 
 
-def _path_ids(parents: dict[str, str | None], leaf: str) -> tuple[list[str], bool]:
+def _omp_leaf(entries: list[dict[str, Any]], indexed: dict[str, dict[str, Any]]) -> str | None:
+    # oh-my-pi 6db4edd2, session-entries.ts:572–596. Missing means
+    # self-selection; an explicit null clears the leaf. When a captured leaf
+    # no longer exists, fall back only to a row that originally selected itself.
+    if not entries:
+        return None
+    last = entries[-1]
+    leaf = last.get("activeLeafId", _entry_id(last))
+    if leaf is None or (isinstance(leaf, str) and leaf in indexed):
+        return leaf
+    for entry in reversed(entries):
+        rid = _entry_id(entry)
+        if entry.get("activeLeafId", rid) == rid:
+            return rid
+    return None
+
+
+def _path_ids(parents: dict[str, str | None], leaf: str | None) -> tuple[list[str], bool]:
     path: list[str] = []
     seen: set[str] = set()
     cursor: str | None = leaf
@@ -241,14 +264,13 @@ def _image(block: dict[str, Any], blobs: _BlobReader) -> tuple[ImageContent | No
         try:
             raw = blobs.read(digest)
         except FileNotFoundError:
-            return None, "image_blob_missing"
+            return None, IMAGE_BLOB_MISSING
         except store.AgentFileTooLarge:
             return None, "image_blob_over_import_cap"
         except OSError:
             return None, "image_blob_unreadable"
         if hashlib.sha256(raw).hexdigest() != digest:
             return None, "image_blob_sha256_mismatch"
-        data = base64.b64encode(raw).decode("ascii")
     else:
         # JPEG is the one supported inline encoding with a slash prefix.
         # Check its decoded image signature below, not just the prefix.
@@ -271,7 +293,17 @@ def _image(block: dict[str, Any], blobs: _BlobReader) -> tuple[ImageContent | No
         or (mime and mime != info.mime_type)
     ):
         return None, "image_payload_mime_mismatch"
-    return ImageContent(data=data, mime_type=info.mime_type), ""
+    # A matching digest only authenticates the bytes named by the journal.
+    # Validate the actual container before making those bytes native history.
+    if image_structure_fault(raw, info) is not None:
+        return None, "image_payload_structure_invalid"
+    return (
+        ImageContent(
+            data=base64.b64encode(raw).decode("ascii") if ref else data,
+            mime_type=info.mime_type,
+        ),
+        "",
+    )
 
 
 def _compaction_event(
@@ -280,31 +312,29 @@ def _compaction_event(
     summary = record.get("summary")
     first_kept = record.get("firstKeptEntryId")
     tokens = record.get("tokensBefore")
+    # Extension details and provider snapshots can carry whole histories,
+    # including media locators, inline bytes and signatures. Project a closed,
+    # fixed-size set of scalars instead of redacting and copying opaque trees.
     preserve: dict[str, Any] = {}
-    foreign_preserve = json_object(record.get("preserveData"))
-    if foreign_preserve:
-        preserve["preserve_data"] = foreign_preserve
-    short = record.get("shortSummary")
-    if isinstance(short, str) and short:
-        preserve["short_summary"] = short
-    artifact_fields = (
-        "method",
-        "tokensAfter",
-        "providerReplayThroughEntryId",
-        "fromExtension",
-        "fromHook",
-        "warning",
-    )
-    artifact = {key: record[key] for key in artifact_fields if key in record}
+    artifact: dict[str, Any] = {}
+    method = record.get("method")
+    if isinstance(method, str) and method in _COMPACTION_METHODS:
+        artifact["method"] = method
+    after = record.get("tokensAfter")
+    if type(after) is int and 0 <= after <= _MAX_SAFE_TOKEN_COUNT:
+        artifact["tokensAfter"] = after
+    for flag in ("fromExtension", "fromHook"):
+        if type(record.get(flag)) is bool:
+            artifact[flag] = record[flag]
     if artifact:
         preserve["artifact_metadata"] = artifact
+    foreign = json_object(record.get("preserveData"))
+    archives = [key for key in _PROVIDER_ARCHIVES if key in foreign]
     warnings = []
     if record.get("systemMessage"):
         warnings.append("source_compaction_system_checkpoint_omitted")
-    if any(
-        key in foreign_preserve
-        for key in ("openaiRemoteCompaction", "anthropicCompaction", "snapcompact")
-    ):
+    if archives:
+        preserve["omitted_archives"] = archives
         warnings.append("source_compaction_archive_provenance_only")
     return SourceEvent(
         source_event_id=rid or f"compaction:{ts}",
@@ -312,14 +342,13 @@ def _compaction_event(
         ts=ts,
         kind="compaction",
         compaction=CompactionInfo(
-            summary=(
-                summary
-                if isinstance(summary, str) and summary
-                else short if isinstance(short, str) else ""
-            ),
+            # Both upstream schemas require the canonical summary. Do not
+            # promote optional display/provider metadata into replay text.
+            summary=summary if isinstance(summary, str) else "",
             first_kept_source_id=first_kept if isinstance(first_kept, str) else None,
-            tokens_before=tokens if type(tokens) is int and tokens >= 0 else 0,
-            details=json_object(record.get("details")),
+            tokens_before=(
+                tokens if type(tokens) is int and 0 <= tokens <= _MAX_SAFE_TOKEN_COUNT else 0
+            ),
             preserve_data=preserve,
             summary_source_id=rid or None,
             retain_none=(bool(rid) and first_kept == rid) or (not pi and first_kept == ""),
@@ -344,6 +373,9 @@ class PiFamilyAdapter:
                 rows = self.list_sessions()
             except OSError:
                 rows = []
+        # A shared directory alone does not prove an omp store is present.
+        if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
+            detected = bool(rows)
         return SourceInfo(
             source=self.source,
             label=self.label,
@@ -360,11 +392,15 @@ class PiFamilyAdapter:
         if root is None:
             return []
         pi = self.source == "pi"
+        shared = not pi and _shares_pi_sessions(root)
         rows: list[SourceSession] = []
         fork_parents: list[tuple[SourceSession, str]] = []
         for path in _session_files(root, pi=pi):
             try:
-                header = _read_header(path, pi=pi)
+                # Claim a matching header-first v3 file in Pi's layout only
+                # once. An omp title slot disambiguates even with a v3 header.
+                prefer_pi = shared and len(path.relative_to(root / "sessions").parts) == 2
+                header = _read_header(path, pi=pi, prefer_pi=prefer_pi)
                 if header is None:
                     continue
                 meta = _metadata(path, pi=pi)
@@ -454,8 +490,15 @@ class PiFamilyAdapter:
                 raw_flags={"parent_session": parent_session},
             )
 
-        indexed = {_entry_id(record): record for record in records if _entry_id(record)}
-        leaf = next((_entry_id(record) for record in reversed(records) if _entry_id(record)), "")
+        # The physical title slot is folded into the header by omp's loader;
+        # it is not a tree entry, even if it carries extraneous cursor fields.
+        tree = [
+            record
+            for record in records
+            if _entry_id(record) and (pi or record.get("type") != "title")
+        ]
+        indexed = {_entry_id(record): record for record in tree}
+        leaf = (_entry_id(tree[-1]) if tree else None) if pi else _omp_leaf(tree, indexed)
         path, broken = _path_ids({rid: _parent_id(record) for rid, record in indexed.items()}, leaf)
         branch_warnings = []
         if broken:
@@ -471,7 +514,19 @@ class PiFamilyAdapter:
                 ),
                 -1,
             )
-            path = path[reset + 1 :]
+            if reset >= 0:
+                # Retain the cursor marker for the manifest, never its parent
+                # chain: that would resurrect pre-clear history on replay.
+                path = path[reset:]
+        if leaf is None and branch_warnings:
+            # Give an explicitly cleared journal a native, resumable row even
+            # without a title; provenance is inert in the model history.
+            yield SourceEvent(
+                "source:empty-branch",
+                "source_provenance",
+                raw_flags={"entry_type": "empty_active_branch"},
+                warnings=branch_warnings,
+            )
         active = [indexed[rid] for rid in path]
         path_set = set(path)
         is_title = ("session_info",) if pi else ("title", "title_change")
@@ -535,6 +590,11 @@ class PiFamilyAdapter:
                         else {}
                     ),
                 )
+            return
+        if not pi and kind == "reset_boundary":
+            # This is the new root, not a conversation turn. Keep it resumable
+            # when the user cleared the session but has not sent another turn.
+            yield SourceEvent(rid, "source_provenance", ts=ts, raw_flags={"entry_type": kind})
             return
         if kind == "compaction":
             yield _compaction_event(record, rid, parent, ts, pi=pi)

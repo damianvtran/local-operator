@@ -26,8 +26,11 @@ ids are the whole addressing surface.
    `all=true` cannot be combined with `session_ids` in preview or import.
    The import must match the previewed selection and options exactly.
 6. Poll `op="status", job_id="…"` until done/cancelled/failed. Re-running the
-   same import is safe: an unchanged source is a no-op, a grown source resumes,
-   and a rewritten source creates a new target instead of splicing histories.
+   same import is safe: an unchanged journal is a no-op, a grown journal appends
+   only new rows, and a rewritten journal creates a new target instead of splicing
+   histories. Restoring a missing attachment blob alone does not replace or repair
+   an already imported row. The existing target keeps `image_blob_missing`;
+   eligible new rows or a fresh target can use the restored blob.
 7. Read the result's warnings, `instruction_review_path` and
    `memory_review_path` (when present). Re-run is safe.
 

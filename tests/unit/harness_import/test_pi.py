@@ -15,7 +15,7 @@ from local_operator.session.transcript import Transcript, replay_entries
 
 _TS = "2026-01-03T01:00:00.000Z"
 _PNG = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X7ZkAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"
 )
 
 
@@ -195,6 +195,82 @@ async def test_pi_explicit_retain_none_does_not_replay_archived_messages(isolate
         "new Pi user turn",
     ]
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_pi_forward_keep_point_leaves_entire_tail_in_native_replay(isolated):
+    home, config = isolated
+    path = _write(
+        home / ".pi" / "agent",
+        "pi-forward-keep",
+        [
+            _message("old", None, "user", "archived"),
+            _entry("cut", "old", "compaction", summary="Pi recap", firstKeptEntryId="later"),
+            _message("first", "cut", "user", "first post-cut request"),
+            _message("later", "first", "user", "later post-cut request"),
+        ],
+    )
+    original = path.read_bytes()
+    path.chmod(0o400)
+    service = HarnessImportService(config)
+    result = await service.import_sessions(ImportRequest(sources=["pi"], all=True))
+    (row,) = result.sessions
+    assert row.outcome == "imported"
+    target = config / "sessions" / row.target_session_id
+    transcript = Transcript(target)
+    history = transcript.build_llm_history()
+    assert [m.text for m in history if isinstance(m, Message)] == [
+        "first post-cut request",
+        "later post-cut request",
+    ]
+    assert "compaction_source_anchor_unresolved" in row.warnings
+    cut = next(entry for entry in transcript.entries() if entry.type == "compaction")
+    assert cut.payload["first_kept_entry_id"] == cut.id
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_shared_pi_default_delegates_verified_title_slot_to_omp(isolated, monkeypatch):
+    home, config = isolated
+    agent = home / ".pi" / "agent"
+    pi = _write(agent, "pi-v3", [_message("pi-turn", None, "user", "Pi turn")])
+    omp = _write(agent, "omp-slot", [_message("omp-turn", None, "user", "omp turn")])
+    slot = {
+        "type": "title",
+        "v": 1,
+        "title": "Session résumé",
+        "source": "user",
+        "updatedAt": _TS,
+        "pad": "",
+    }
+
+    def encode_slot():
+        return (json.dumps(slot, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+    slot["pad"] = " " * (256 - len(encode_slot()))
+    assert len(encode_slot()) == 256
+    omp.write_bytes(encode_slot() + omp.read_bytes())
+    original = [path.read_bytes() for path in (pi, omp)]
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent))
+
+    service = HarnessImportService(config)
+    sources = {row.source: row.session_count for row in await service.sources()}
+    assert sources["pi"] == sources["omp"] == 1
+    assert [s.source_id for s in await service.list_sessions("pi")] == ["pi-v3"]
+    (row,) = await service.list_sessions("omp")
+    assert (row.source_id, row.title) == ("omp-slot", "Session résumé")
+    result = await service.import_sessions(ImportRequest(sources=["pi", "omp"], all=True))
+    assert {(r.source, r.source_id, r.outcome) for r in result.sessions} == {
+        ("pi", "pi-v3", "imported"),
+        ("omp", "omp-slot", "imported"),
+    }
+    targets = {r.source: r.target_session_id for r in result.sessions}
+    for source in ("pi", "omp"):
+        history = Transcript(config / "sessions" / targets[source]).build_llm_history()
+        assert [m.text for m in history if isinstance(m, Message)] == [
+            ("Pi" if source == "pi" else "omp") + " turn"
+        ]
+    assert [path.read_bytes() for path in (pi, omp)] == original
 
 
 @pytest.mark.asyncio
