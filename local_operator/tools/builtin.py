@@ -3253,6 +3253,11 @@ class _BashScope:
             self.notes.append(note)
         return self
 
+    def refused(self, reason: str) -> "_BashScope":
+        """This plan's scope could not be started, so the command was NOT run (R1)."""
+        self.contained, self.uncontained_reason = heavy_scope.CONTAINED_NOT_STARTED, reason
+        return self
+
     async def verdict(self) -> heavy_scope.Verdict | None:
         """The oom flag and figures once the shell has exited; None when no scope ran.
 
@@ -3345,11 +3350,21 @@ class _BashScope:
         }
 
 
-def _scope_start_anomaly_note(reason: str) -> str:
-    """The ONE result line when a scope the probe promised did not start (S-4)."""
+def _scope_start_refusal(reason: str) -> str:
+    """The result when a scope the plan relied on could not be started (PR #5071 R1).
+
+    WHY fail closed: the probe said a scope was available, so running the command
+    uncontained now would be an UNEXPECTED fallback, and nothing reaches the
+    operator before it runs: ``execute_bash``'s ``on_update`` is suppressed
+    under some redaction contexts, and the final result arrives only after the
+    command. So the command is not run; the start is proven not to have run it
+    (no ``S`` line and EOF, or the trampoline's ``M``), so a retry is safe. A
+    host where the probe itself says no scope is possible keeps the normal,
+    disclosed uncontained path (``_plan_bash_scope``).
+    """
     return (
-        f"note: the kernel memory limit was not applied to this call ({reason}); "
-        "it ran under the sampled memory guard only."
+        f"heavy scope could not be started ({reason}), so the command was NOT run; "
+        "nothing ran, and it can be retried."
     )
 
 
@@ -3399,7 +3414,9 @@ async def _plan_bash_scope(
             "%s=require applies to `lop services heavy run`; a bash call degrades instead",
             heavy_scope.SCOPE_ENV,
         )
-    found = await asyncio.to_thread(heavy_scope.probe)
+    # revalidate: a systemd-run changed since the cached probe is probed again
+    # (PR #5071 S5-1), so the plan starts from the current binary's answer.
+    found = await asyncio.to_thread(lambda: heavy_scope.revalidate(heavy_scope.probe()))
     if found.nested:
         return None, _BashScope(contained=heavy_scope.OUTER_SCOPE)
     if not found.available:
@@ -5875,13 +5892,14 @@ async def execute_bash(
     ) -> tuple[asyncio.subprocess.Process | None, _BashScope, str | None]:
         """Start the command in its scope: ``(process, scope, None)`` once it runs there.
 
-        ``(None, scope, None)``: the scope never started and the command never
-        ran, so the caller spawns it exactly once, uncontained (the result then
-        carries the anomaly note: the probe had promised a scope, S-4).
         ``(None, scope, message)``: the call must END with ``message`` and run
         nothing more: it was aborted during the start (whether or not the
-        command had begun, M3, matching the unscoped abort), or the start timed
-        out and the drain then found the command HAD started (m3).
+        command had begun, M3, matching the unscoped abort), the start timed
+        out and the drain then found the command HAD started (m3) or could not
+        tell (unconfirmed), or the scope the plan relied on could not be
+        started at all (PR #5071 R1: refused, the command was NOT run, see
+        :func:`_scope_start_refusal`). The plan having committed to a scope, no
+        start failure here ever runs the command uncontained.
 
         ``systemd-run --scope`` execs the trampoline and then the command in the
         SAME process, so pid, pgid and sid are the ones an unscoped spawn has and
@@ -5901,16 +5919,20 @@ async def execute_bash(
         launcher = heavy_scope.system_binary("systemd-run")
         env_path = heavy_scope.system_binary("env")
         if launcher is None or env_path is None:
-            # Removed between the plan and now: still never fall back to PATH.
+            # Removed between the plan and now: never fall back to PATH, and,
+            # the plan having committed to a scope, never run it uncontained
+            # either (R1): refuse, nothing ran.
             missing = "systemd-run" if launcher is None else "env"
-            return None, plan.fell_back(f"{missing}-not-in-system-dirs"), None
-        # The plan's probe answer (cached: no subprocess here) decides whether
-        # this systemd-run needs --expand-environment=no to keep argv literal.
-        # No version (only if the cache was refreshed to a failing probe since
-        # the plan): never guess the flag, take the same fallback as above.
-        found = await asyncio.to_thread(heavy_scope.probe)
-        if found.systemd_version is None:
-            return None, plan.fell_back(heavy_scope.VERSION_UNKNOWN), None
+            reason = f"{missing}-not-in-system-dirs"
+            return None, plan.refused(reason), _scope_start_refusal(reason)
+        # The probe answer decides whether this systemd-run needs
+        # --expand-environment=no to keep argv literal. revalidate detects a
+        # launcher changed since the probe and re-probes (S5-1); a re-probe
+        # that fails (or carries no version) refuses, never a guessed flag.
+        found = await asyncio.to_thread(lambda: heavy_scope.revalidate(heavy_scope.probe()))
+        if not found.available or found.systemd_version is None:
+            reason = found.reason or heavy_scope.VERSION_UNKNOWN
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         payload = heavy_scope.restore_env_prefix(env, env_path)
         read_fd, write_fd = os.pipe()
         argv = heavy_scope.scope_argv(
@@ -5933,7 +5955,7 @@ async def execute_bash(
                 raise  # the session directory, reported exactly as before
             logger.warning("heavy scope launcher failed to spawn: %s", exc)
             reason = heavy_scope.SCOPE_START_FAILED
-            return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         finally:
             os.close(write_fd)
 
@@ -6018,17 +6040,29 @@ async def execute_bash(
             reason = heavy_scope.SCOPE_START_UNCONFIRMED
             logger.warning("heavy scope %s: start unconfirmed after the start timeout", unit)
             plan.fell_back(reason)
+            # R2: no blanket "run it again". It may have partly run.
             return (
                 None,
                 plan,
-                f"heavy scope start timed out ({reason}); whether the command had started "
-                "could not be confirmed, so it was stopped and not run again. Run it again.",
+                f"heavy scope start timed out ({reason}); the start could not be confirmed, "
+                "so the command may have partially run. It was stopped and not run again: "
+                "check for side effects before retrying.",
             )
+        if started.mismatch is not None:
+            # The trampoline found itself outside the unit and did NOT exec
+            # (S5-2): proven not started. The plan committed to a scope, so
+            # refuse rather than run it uncontained (R1).
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.reset_failed, unit)
+            reason = heavy_scope.SCOPE_CGROUP_MISMATCH
+            logger.warning("heavy scope %s: trampoline ran in %r", unit, started.mismatch)
+            return None, plan.refused(reason), _scope_start_refusal(reason)
         if started.cgroup is not None and started.errno is None:
             if not started.cgroup.endswith("/" + unit):
-                # Running, but not in the scope asked for: nothing about that
-                # cgroup is ours. The command already runs, so never respawn.
-                return attempt, plan.fell_back("scope-cgroup-mismatch"), None
+                # An S line naming another cgroup: the trampoline never writes
+                # one (it reports M instead), so a launcher bypassed it and the
+                # command already runs. Never respawn; record the mismatch.
+                return attempt, plan.fell_back(heavy_scope.SCOPE_CGROUP_MISMATCH), None
             watch = heavy_scope.watch_bash_scope(
                 unit,
                 started.cgroup,
@@ -6039,7 +6073,8 @@ async def execute_bash(
             return attempt, plan.scoped(unit, watch), None
         # Not started (or the restore prefix failed to exec): the command never
         # ran. Reap the attempt, unload what systemd may have registered, and
-        # let the caller spawn it exactly once, uncontained.
+        # refuse (R1): the probe promised a scope, so an uncontained run now
+        # would be an unexpected fallback nothing disclosed before it ran.
         await _reap_attempt()
         complaint = b""
         if attempt.stderr is not None:
@@ -6060,7 +6095,7 @@ async def execute_bash(
             reason,
             complaint.decode("utf-8", errors="replace").strip(),
         )
-        return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+        return None, plan.refused(reason), _scope_start_refusal(reason)
 
     # Filesystem clock, not monotonic or wall: compared with the mtime of a
     # lock git writes during this call (guardrails/interrupted_worktree_add.py).
@@ -6069,12 +6104,16 @@ async def execute_bash(
         scoped: asyncio.subprocess.Process | None = None
         if scope_limits is not None and bash_scope is not None:
             scoped, bash_scope, ended = await _spawn_scoped(scope_limits, bash_scope)
-            if ended is None and scoped is None and signal is not None and signal.aborted:
-                # Aborted just as a failed start fell back: nothing runs now.
-                ended = _scoped_start_abort_line()
+            refused = bash_scope.contained == heavy_scope.CONTAINED_NOT_STARTED
+            if scoped is None and (ended is None or refused) and signal is not None:
+                if signal.aborted:
+                    # Aborted just as a failed start was refused: nothing ran,
+                    # and the call ends as aborted, not with the refusal.
+                    ended = _scoped_start_abort_line()
             if ended is not None:
                 # The call ends here (see ``_spawn_scoped``): aborted during the
-                # start, or a late start that was stopped. Nothing else runs.
+                # start, a late or unconfirmed start that was stopped, or a
+                # scope that could not be started (refused). Nothing else runs.
                 if heavy_slot is not None:
                     heavy_slot.release(extra=bash_scope.audit(None))
                 aborted = signal is not None and signal.aborted

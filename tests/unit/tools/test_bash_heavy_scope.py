@@ -65,8 +65,21 @@ _FAKE_SYSTEMD_RUN = textwrap.dedent("""\
         sys.exit(1)
     # What the real systemd-run does to the environment (measured on 252).
     os.environ["INVOCATION_ID"] = "fake-scope-invocation-id"
+    # After "--": python -I -S -c CODE FD UNIT command... (scope_argv).
     rest = args[args.index("--") + 1 :]
     if mode == "trampoline":
+        # The REAL trampoline. No scope can be made here, so it is told the
+        # fake's own cgroup as its unit: its own check (S5-2) passes and it
+        # execs, while the tool, which asked for a lop-heavy unit, sees an S
+        # line naming another cgroup (a launcher that bypassed the unit).
+        own = open("/proc/self/cgroup").read().splitlines()[-1].split(":", 2)[2]
+        rest[6] = own.rsplit("/", 1)[-1]
+        os.execv(rest[0], rest)
+    if mode == "wrong-cgroup":
+        # "Starts" it in another cgroup: an S line of its own, then the REAL
+        # trampoline with the real unit, which finds itself outside that unit,
+        # reports M and never execs the command.
+        os.write(int(rest[5]), b"S/user.slice/other.scope\\n")
         os.execv(rest[0], rest)
     unit = next(a.split("=", 1)[1] for a in args if a.startswith("--unit="))
     fd = int(rest[5])
@@ -76,11 +89,16 @@ _FAKE_SYSTEMD_RUN = textwrap.dedent("""\
         # Starts the command (S written), then exits nonzero ITSELF: its exit
         # code alone looks like systemd-run failing (release condition 1).
         import subprocess
-        subprocess.run(rest[6:])
+        subprocess.run(rest[7:])
         sys.exit(1)
-    os.execvp(rest[6], rest[6:])
+    os.execvp(rest[7], rest[7:])
     """)
 
+
+#: The fake's ``trampoline`` mode reads its own cgroup (see _FAKE_SYSTEMD_RUN).
+_needs_proc_cgroup = pytest.mark.skipif(
+    not Path("/proc/self/cgroup").is_file(), reason="the trampoline reads /proc/self/cgroup"
+)
 
 #: The host RAM the fake fixture reports: half of it (8192 MiB) is the cap.
 _HOST_MB = 16384
@@ -339,14 +357,22 @@ def test_memory_master_switch_off_means_no_scope(fake: FakeSystemd) -> None:
     ("mode", "reason"),
     [("fail", "scope-start-failed"), ("hang", "scope-start-timeout")],
 )
-def test_a_scope_that_never_starts_runs_the_command_exactly_once(
-    fake: FakeSystemd, tmp_path: Path, mode: str, reason: str
+def test_a_scope_that_never_starts_refuses_and_runs_nothing(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, reason: str
 ) -> None:
+    """PR #5071 R1: the probe promised a scope, so a failed start is an UNEXPECTED
+    fallback that nothing could disclose before it ran: refuse, run nothing."""
     fake.mode(mode)
+    spawned = _spy_spawns(monkeypatch)
     counter = tmp_path / "ran.count"
     result = _run({"command": f"echo x >> {counter}; echo done" + HEAVY_TAIL, "memory_mb": 2048})
-    assert not result.is_error and "done" in _text(result), _text(result)
-    assert counter.read_text() == "x\n"
+    assert result.is_error, _text(result)
+    assert _text(result) == (
+        f"heavy scope could not be started ({reason}), so the command was NOT run; "
+        "nothing ran, and it can be retried."
+    )
+    assert not counter.exists()
+    assert len(spawned) == 1  # the launcher only: no uncontained spawn
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
     if mode == "hang":
@@ -358,14 +384,10 @@ def test_a_scope_that_never_starts_runs_the_command_exactly_once(
         assert fake.resets == [unit] and fake.stops == []  # type: ignore[attr-defined]
     details = result.details or {}
     assert details["heavy_scope_uncontained_reason"] == reason
-    # S-4: after a successful probe the failed start is an anomaly: ONE line.
-    notes = [line for line in _text(result).splitlines() if line.startswith("note: the kernel")]
-    assert notes == [
-        f"note: the kernel memory limit was not applied to this call ({reason}); "
-        "it ran under the sampled memory guard only."
-    ]
+    assert details["heavy_scope_contained"] == heavy_scope.CONTAINED_NOT_STARTED
     (row,) = _releases()
-    assert row["contained"] == "uncontained" and row["uncontained_reason"] == reason
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    assert row["uncontained_reason"] == reason
 
 
 def test_a_probe_reason_is_recorded_and_the_call_runs(
@@ -445,6 +467,7 @@ def test_config_switch_never_touches_a_non_heavy_call(fake: FakeSystemd) -> None
 # -- the command's own environment and descriptors -----------------------------------
 
 
+@_needs_proc_cgroup
 @pytest.mark.parametrize("policy", ["inherit", "allowlist"])
 def test_command_environment_is_byte_identical_with_and_without_the_scope(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str
@@ -500,6 +523,7 @@ def test_command_environment_is_byte_identical_with_and_without_the_scope(
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc")
+@_needs_proc_cgroup
 def test_the_report_pipe_never_reaches_the_shell_but_the_slot_fd_does(
     fake: FakeSystemd,
 ) -> None:
@@ -1435,3 +1459,109 @@ def test_real_scope_timeout_kills_what_left_the_shells_group_before_releasing(
     (row,) = _releases()
     assert row["killed"] == "timeout" and row["signal"] == "SIGKILL" and row["exit"] == 137
     assert row["contained"] == "scope" and row.get("teardown_proven") is not False
+
+
+# -- PR #5071 review round 6: R1, R2, S5-2, S5-1 on the bash path -------------------------
+
+
+def test_a_wrong_cgroup_start_is_refused_and_never_runs(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-2 + R1: the trampoline outside its unit never execs; the call refuses."""
+    fake.mode("wrong-cgroup")
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error and "was NOT run" in _text(result), _text(result)
+    assert heavy_scope.SCOPE_CGROUP_MISMATCH in _text(result)
+    assert not counter.exists()
+    assert len(spawned) == 1  # the launcher only
+    (call,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
+    assert fake.resets == [unit] and fake.stops == []  # type: ignore[attr-defined]
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    assert row["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+
+
+def test_an_unconfirmed_start_says_check_side_effects_not_run_it_again(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """R2: no blanket "Run it again": it may have partly run; one attempt only."""
+    fake.mode("hang")
+
+    def unconfirmed(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
+        time.sleep(0.5)
+        if on_timeout is not None:
+            on_timeout()
+        return heavy_scope.StartReport(None, None, True, unconfirmed=True)
+
+    monkeypatch.setattr(heavy_scope, "read_report", unconfirmed)
+    spawned = _spy_spawns(monkeypatch)
+    result = _run({"command": "echo x" + HEAVY_TAIL, "memory_mb": 2048})
+    text = _text(result)
+    assert result.is_error, text
+    assert "could not be confirmed" in text and "may have partially run" in text
+    assert "check for side effects before retrying" in text
+    assert "Run it again" not in text and "run it again" not in text
+    assert len(spawned) == 1 and len(fake.calls()) == 1  # one attempt only
+
+
+def test_a_launcher_changed_since_the_probe_is_probed_again_before_the_launch(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S5-1: a long-lived runtime's cached 252 probe, then the binary is swapped for a
+    258 in place: the next heavy call re-probes and passes --expand-environment=no."""
+    launcher = str(fake.root / "systemd-run")
+    probes: list[bool] = []
+
+    def probe(refresh: bool = False) -> heavy_scope.Probe:
+        probes.append(refresh)
+        version = 258 if refresh else 252
+        return heavy_scope.Probe(
+            True,
+            systemd_version=version,
+            launcher=launcher,
+            launcher_id=heavy_scope.launcher_identity(launcher),
+        )
+
+    cached = probe()
+    probes.clear()
+    monkeypatch.setattr(
+        heavy_scope, "probe", lambda refresh=False: probe(True) if refresh else cached
+    )
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert "ran" in _text(result), _text(result)
+    (first,) = fake.calls()
+    assert "--expand-environment=no" not in first["argv"] and probes == []
+    # Swapped in place: same path, new contents (ctime/mtime/size move).
+    before = os.stat(launcher)
+    with open(launcher, "a") as fh:
+        fh.write("# upgraded to 258\n")
+    os.utime(launcher, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert "ran" in _text(result), _text(result)
+    second = fake.calls()[1]["argv"]
+    assert "--expand-environment=no" in second[: second.index("--")]
+    assert True in probes  # re-probed (refresh=True)
+
+
+def test_a_failed_re_probe_at_launch_refuses_once_the_plan_chose_a_scope(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-1 + R1: plan saw a scope; at the launch the re-probe fails: refuse, run nothing."""
+    answers = iter(
+        [
+            heavy_scope.Probe(True, systemd_version=252),  # the plan
+            heavy_scope.Probe(False, heavy_scope.VERSION_UNKNOWN),  # the launch
+        ]
+    )
+    monkeypatch.setattr(heavy_scope, "revalidate", lambda found: next(answers))
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error and "was NOT run" in _text(result), _text(result)
+    assert heavy_scope.VERSION_UNKNOWN in _text(result)
+    assert not counter.exists() and spawned == [] and fake.calls() == []
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED

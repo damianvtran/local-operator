@@ -310,10 +310,12 @@ def test_caller_strings_only_ever_follow_the_separator() -> None:
         "-p",
         f"TimeoutStopSec={heavy_scope.SCOPE_STOP_TIMEOUT_S}",
     ]
-    # After `--`: the fixed trampoline, the report fd, then the payload verbatim.
+    # After `--`: the fixed trampoline, the report fd, the unit (S5-2), then
+    # the payload verbatim.
     assert argv[separator + 1 : separator + 5] == [sys.executable, "-I", "-S", "-c"]
     assert argv[separator + 6] == "9"
-    assert argv[separator + 7 :] == hostile
+    assert argv[separator + 7] == "lop-heavy-0-1-2.scope"
+    assert argv[separator + 8 :] == hostile
 
 
 def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
@@ -339,7 +341,7 @@ def test_systemd_254_plus_is_told_to_keep_the_payload_argv_literal(
     separator = argv.index("--")
     assert ("--expand-environment=no" in argv[:separator]) is literal
     assert not any(a.startswith("--expand-environment") for a in argv[separator:])
-    assert argv[separator + 7 :] == payload
+    assert argv[separator + 8 :] == payload
 
 
 def test_scope_argv_never_guesses_the_flag_for_an_unknown_version() -> None:
@@ -1472,6 +1474,7 @@ def test_report_is_read_to_eof_when_the_exec_closes_the_pipe() -> None:
             "/user.slice/lop-heavy-0-1-2.scope",
             None,
             False,
+            None,
         )
         assert time.monotonic() - started < 1.0
     finally:
@@ -1483,7 +1486,12 @@ def test_report_with_an_exec_errno_is_read_to_eof() -> None:
     try:
         os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\nE2\n")
         os.close(write_fd)
-        assert heavy_scope._read_report(read_fd, 5.0) == ("/x/lop-heavy-0-1-2.scope", 2, False)
+        assert heavy_scope._read_report(read_fd, 5.0) == (
+            "/x/lop-heavy-0-1-2.scope",
+            2,
+            False,
+            None,
+        )
     finally:
         os.close(read_fd)
 
@@ -1492,7 +1500,7 @@ def test_report_times_out_when_nothing_is_written_and_the_pipe_stays_open() -> N
     read_fd, write_fd = os.pipe()
     try:
         started = time.monotonic()
-        assert heavy_scope._read_report(read_fd, 0.3) == (None, None, True)
+        assert heavy_scope._read_report(read_fd, 0.3) == (None, None, True, None)
         assert 0.3 <= time.monotonic() - started < 2.0
     finally:
         os.close(read_fd)
@@ -1520,7 +1528,12 @@ def test_report_is_read_from_a_descriptor_above_fd_setsize() -> None:
         try:
             os.write(write_fd, b"S/x/lop-heavy-0-1-2.scope\n")
             os.close(write_fd)
-            assert heavy_scope._read_report(high, 5.0) == ("/x/lop-heavy-0-1-2.scope", None, False)
+            assert heavy_scope._read_report(high, 5.0) == (
+                "/x/lop-heavy-0-1-2.scope",
+                None,
+                False,
+                None,
+            )
         finally:
             os.close(high)
     finally:
@@ -1800,9 +1813,24 @@ def test_require_refuses_an_unavailable_scope_even_past_the_cli(tmp_path: Path) 
 #: A launcher that starts the payload the way systemd-run does (through the
 #: trampoline after ``--``, so the S line is written) but as a child, then
 #: exits nonzero itself: its exit code alone looks like systemd-run failing.
-_STARTS_THEN_FAILS = 'while [ "$1" != "--" ]; do shift; done\nshift\n"$@"\nexit 3'
+#: It cannot create a scope, so it hands the trampoline its OWN cgroup's last
+#: component as the unit (argv after ``--``: python -I -S -c CODE FD UNIT ...):
+#: the trampoline's own check (S5-2) then passes and it execs, while the
+#: parent, which asked for a lop-heavy unit, sees an S line naming another
+#: cgroup, i.e. a launcher that bypassed the unit (the held-group path).
+_STARTS_THEN_FAILS = (
+    'while [ "$1" != "--" ]; do shift; done\nshift\n'
+    "py=$1; i=$2; s=$3; c=$4; code=$5; fd=$6\nshift 7\n"
+    "own=$(sed -n 's#^0::.*/##p' /proc/self/cgroup)\n"
+    '"$py" "$i" "$s" "$c" "$code" "$fd" "$own" "$@"\nexit 3'
+)
+
+needs_proc_cgroup = pytest.mark.skipif(
+    not Path("/proc/self/cgroup").is_file(), reason="the trampoline reads /proc/self/cgroup"
+)
 
 
+@needs_proc_cgroup
 def test_a_launcher_that_started_the_payload_then_failed_never_reruns_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1822,6 +1850,7 @@ def test_a_launcher_that_started_the_payload_then_failed_never_reruns_it(
     assert "uncontained: scope-start" not in err
 
 
+@needs_proc_cgroup
 def test_a_start_reported_only_after_the_timeout_is_never_run_twice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1829,13 +1858,15 @@ def test_a_start_reported_only_after_the_timeout_is_never_run_twice(
     _system_launcher(tmp_path, monkeypatch, _STARTS_THEN_FAILS)
     marker = tmp_path / "ran"
 
-    def deadline_passes_first(fd: int, timeout: float) -> tuple[str | None, int | None, bool]:
+    def deadline_passes_first(
+        fd: int, timeout: float
+    ) -> tuple[str | None, int | None, bool, str | None]:
         # The launcher runs on; the deadline is reached before its S is read.
         deadline = time.monotonic() + 10
         while not marker.exists():
             assert time.monotonic() < deadline, "the payload never started"
             time.sleep(0.02)
-        return None, None, True
+        return None, None, True, None
 
     monkeypatch.setattr(heavy_scope, "_read_report", deadline_passes_first)
     outcome, _, err = _run(
@@ -3413,3 +3444,260 @@ def test_killed_is_a_reason_string_like_the_bash_tools(
         _reap(leader)
     assert outcome.audit["killed"] == reason and isinstance(outcome.audit["killed"], str)
     assert reason in (heavy_scope.KILLED_LEFTOVERS, heavy_scope.KILLED_CANCELLED)
+
+
+# -- PR #5071 review round 6: S5-2, S5-1, S5-4 ------------------------------------------
+
+
+def _trampoline(write_fd: int, unit: str, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+    """The REAL trampoline, run directly (no systemd), the way scope_argv lays it out."""
+    return subprocess.run(
+        [sys.executable, "-I", "-S", "-c", heavy_scope._TRAMPOLINE, str(write_fd), unit, *argv],
+        pass_fds=(write_fd,),
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _drain(read_fd: int) -> bytes:
+    data = b""
+    while chunk := os.read(read_fd, 4096):
+        data += chunk
+    return data
+
+
+def test_the_trampoline_never_execs_outside_the_requested_unit(tmp_path: Path) -> None:
+    """S5-2: the unit check is the trampoline's, BEFORE exec; a mismatch writes M and exits."""
+    marker = tmp_path / "ran"
+    read_fd, write_fd = os.pipe()
+    try:
+        done = _trampoline(write_fd, "lop-heavy-0-1-2.scope", ["touch", str(marker)])
+        os.close(write_fd)
+        data = _drain(read_fd)
+    finally:
+        os.close(read_fd)
+    assert done.returncode == 125
+    assert data.startswith(b"M") and data.endswith(b"\n") and b"S" not in data[:1], data
+    assert not marker.exists()
+    assert heavy_scope._parse_report(data)[0] is None  # never a cgroup to hold
+
+
+@needs_proc_cgroup
+def test_the_trampoline_execs_inside_the_requested_unit(tmp_path: Path) -> None:
+    """Positive control: the same trampoline, told its OWN cgroup's unit, reports S and execs."""
+    # Read directly, not through _own_cgroup (the autouse fixture wraps it).
+    own = Path("/proc/self/cgroup").read_text().splitlines()[-1].split(":", 2)[2]
+    marker = tmp_path / "ran"
+    read_fd, write_fd = os.pipe()
+    try:
+        done = _trampoline(write_fd, own.rsplit("/", 1)[-1], ["touch", str(marker)])
+        os.close(write_fd)
+        data = _drain(read_fd)
+    finally:
+        os.close(read_fd)
+    assert done.returncode == 0 and marker.exists()
+    assert data == f"S{own}\n".encode()
+
+
+def test_an_m_line_wins_over_a_launcher_written_s_line() -> None:
+    data = b"S/user.slice/other.scope\nM/user.slice/session-1.scope\n"
+    assert heavy_scope._parse_report(data) == (None, None, "/user.slice/session-1.scope")
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, data)  # the write end stays open: M alone ends the read
+        report = heavy_scope.read_report(read_fd, 5.0, on_timeout=lambda: None)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert report.mismatch == "/user.slice/session-1.scope"
+    assert report.cgroup is None and not report.timed_out and not report.unconfirmed
+
+
+#: A fake systemd-run that "starts" the run in ANOTHER cgroup: it writes an S line
+#: naming one (fd is $6 after ``--``: python -I -S -c CODE FD UNIT ...), then execs
+#: the real trampoline, which finds it is not in the requested unit.
+_WRONG_CGROUP = (
+    'while [ "$1" != "--" ]; do shift; done\nshift\n'
+    "eval \"printf 'S/user.slice/other.scope\\\\n' >&$6\"\n"
+    'exec "$@"'
+)
+
+
+def test_a_wrong_cgroup_start_under_require_refuses_without_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-2: was rc 0 with the payload run outside the unit; now 69 and nothing ran."""
+    _system_launcher(tmp_path, monkeypatch, _WRONG_CGROUP)
+    marker = tmp_path / "ran"
+    outcome, _, err = _run(
+        ["touch", str(marker)], slot=0, scope_probe=_FAKE_AVAILABLE, limits=_limits(), require=True
+    )
+    assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and not outcome.ran
+    assert not marker.exists()
+    assert "refused:" in err and heavy_scope.SCOPE_CGROUP_MISMATCH in err
+    assert outcome.audit["contained"] == "refused"
+    assert outcome.audit["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+
+
+def test_a_wrong_cgroup_start_in_auto_falls_back_once_disclosed_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-2: auto runs the payload exactly once, uncontained, and says so BEFORE it runs."""
+    _system_launcher(tmp_path, monkeypatch, _WRONG_CGROUP)
+    marker = tmp_path / "ran"
+    seen: list[bool] = []
+
+    class Recorder(io.StringIO):
+        def write(self, text: str) -> int:
+            if "uncontained:" in text:
+                seen.append(marker.exists())
+            return super().write(text)
+
+    out = Recorder()
+    outcome = heavy_scope.run(
+        ["sh", "-c", f"echo x >> {marker}"],
+        slot=0,
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        pass_fds=(),
+        received=[],
+        on_spawn=lambda proc: None,
+        out=out,
+        limits=_limits(),
+        scope_probe=_FAKE_AVAILABLE,
+    )
+    assert marker.read_text() == "x\n"  # exactly once
+    assert seen == [False]  # disclosed before the payload ran
+    assert f"uncontained: {heavy_scope.SCOPE_CGROUP_MISMATCH}" in out.getvalue()
+    assert outcome.ran and outcome.returncode == 0
+    assert outcome.audit["contained"] == "uncontained"
+    assert outcome.audit["uncontained_reason"] == heavy_scope.SCOPE_CGROUP_MISMATCH
+
+
+def _probe_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int) -> tuple[Path, Path]:
+    """Every probe check passes against REAL fake binaries in a system dir.
+
+    ``systemd-run --version`` answers ``version``; the trial (``/bin/true``)
+    succeeds; any other call (a launch) is logged and fails, so ``heavy run``
+    falls back and its launch argv is in the log. Returns (launcher, log).
+    """
+    root = tmp_path / "cgroup"
+    uid = os.getuid()
+    user = root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service"
+    user.mkdir(parents=True)
+    (root / "cgroup.controllers").write_text("cpu memory\n")
+    (user / "cgroup.subtree_control").write_text("cpu memory\n")
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(heavy_scope, "_own_cgroup", lambda: "/user.slice/session-1.scope")
+    system = tmp_path / "sysbin"
+    system.mkdir()
+    (system / "systemctl").write_text("#!/bin/sh\necho running\n")
+    (system / "systemctl").chmod(0o755)
+    log = tmp_path / "launch.log"
+    launcher = system / "systemd-run"
+    _write_launcher(launcher, version, log)
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(system),))
+    monkeypatch.setattr(heavy_scope, "_PROBE_CACHE", [])
+    return launcher, log
+
+
+def _write_launcher(path: Path, version: int, log: Path) -> None:
+    path.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1" = --version ] && {{ echo "systemd {version} ({version}.1)"; exit 0; }}\n'
+        'for a in "$@"; do [ "$a" = /bin/true ] && exit 0; done\n'
+        f'echo "$*" >> {log}\n'
+        "exit 1\n"
+    )
+    path.chmod(0o755)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the probe is Linux-only")
+@pytest.mark.parametrize("swap", ["in-place", "rename-over"])
+def test_a_launcher_swapped_since_the_probe_is_probed_again_before_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, swap: str
+) -> None:
+    """S5-1: probe 252 (no flag), swap in a 258, and the next launch re-probes and passes it."""
+    launcher, log = _probe_host(tmp_path, monkeypatch, 252)
+    first = heavy_scope.probe()
+    assert first.available and first.systemd_version == 252
+    assert first.launcher == str(launcher) and first.launcher_id is not None
+    marker = tmp_path / "ran"
+    # Negative control: unchanged launcher, cached probe, no flag at 252.
+    _run(["true"], slot=0, limits=_limits())
+    assert log.read_text().count("--unit=lop-heavy-") == 1
+    assert "--expand-environment=no" not in log.read_text()
+    assert heavy_scope.probe() is first  # still the cached one
+    if swap == "in-place":
+        before = os.stat(launcher)
+        _write_launcher(launcher, 258, log)  # same inode, same size
+        # A rewrite inside one coarse timestamp tick can leave mtime/ctime
+        # unchanged; move mtime on so the test does not depend on the clock.
+        os.utime(launcher, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        assert os.stat(launcher).st_ino == before.st_ino
+    else:
+        fresh = tmp_path / "systemd-run.new"
+        _write_launcher(fresh, 258, log)
+        os.replace(fresh, launcher)
+    log.unlink()
+    outcome, _, err = _run(["sh", "-c", f"echo x >> {marker}"], slot=0, limits=_limits())
+    launch = log.read_text()  # one launch; its argv carries the multi-line trampoline
+    assert launch.count("--unit=lop-heavy-") == 1
+    assert "--expand-environment=no" in launch.split(" -- ", 1)[0]
+    assert heavy_scope.probe().systemd_version == 258
+    # The fake then fails the start: the normal disclosed fallback, run once.
+    assert marker.read_text() == "x\n" and "uncontained: scope-start-failed" in err
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the probe is Linux-only")
+def test_a_swapped_launcher_that_no_longer_probes_is_refused_under_require(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-1: a failed re-probe takes the normal unavailable path (refused under require)."""
+    launcher, log = _probe_host(tmp_path, monkeypatch, 252)
+    assert heavy_scope.probe().available
+    fresh = tmp_path / "systemd-run.new"
+    fresh.write_text("#!/bin/sh\necho garbage\n")
+    fresh.chmod(0o755)
+    os.replace(fresh, launcher)
+    marker = tmp_path / "ran"
+    outcome, _, err = _run(["touch", str(marker)], slot=0, limits=_limits(), require=True)
+    assert outcome.returncode == heavy_scope.EXIT_NO_SCOPE and not outcome.ran
+    assert not marker.exists() and not log.exists()
+    assert heavy_scope.VERSION_UNKNOWN in err
+
+
+def test_an_unconfirmed_start_stops_its_unit_says_so_and_claims_no_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S5-4 / m1 / m2 / n1: one localized line, own unit stopped, ``ran`` False, honest row."""
+    monkeypatch.setattr(heavy_scope, "SCOPE_START_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(heavy_scope, "KILL_WAIT_S", 0.5)
+    stops: list[str] = []
+    monkeypatch.setattr(heavy_scope, "stop_own_unit", stops.append)
+    holder_pid = tmp_path / "holder.pid"
+    hold = (
+        "import os, time; os.setsid(); "
+        f"open({str(holder_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+    )
+    _system_launcher(tmp_path, monkeypatch, f'{sys.executable} -c "{hold}" &\nexec sleep 30')
+    marker = tmp_path / "ran"
+    try:
+        outcome, _, err = _run(
+            ["touch", str(marker)], slot=0, scope_probe=_FAKE_AVAILABLE, limits=_limits()
+        )
+    finally:
+        deadline = time.monotonic() + 5
+        while not holder_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(holder_pid.read_text()), signal.SIGKILL)
+    assert not marker.exists()
+    assert outcome.ran is False
+    assert stops == [outcome.audit["unit"]]
+    assert outcome.audit["contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED
+    assert outcome.audit["exit_unknown"] == heavy_scope.CONTAINED_START_UNCONFIRMED
+    lines = [line for line in err.splitlines() if "could not be confirmed" in line]
+    assert len(lines) == 1, err
+    assert "not run again" in lines[0] and "check for side effects" in lines[0]
+    assert "uncontained:" not in err
