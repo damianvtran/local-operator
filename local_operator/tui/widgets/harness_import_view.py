@@ -37,7 +37,11 @@ from textual.widgets import Static
 
 from local_operator.harness_import.jobs import JOBS, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService, normalise_title
-from local_operator.harness_import.types import ImportDiagnostic, ImportRequest
+from local_operator.harness_import.types import (
+    ImportDiagnostic,
+    ImportRequest,
+    ImportWarning,
+)
 from local_operator.i18n import keys as i18n_keys
 from local_operator.i18n.messages import render_record
 from local_operator.i18n.text import active_locale, tr
@@ -137,6 +141,7 @@ class HarnessImportView(Vertical):
         self._source = ""
         self._empty = ""
         self._empty_header = ""
+        self._empty_warnings: list[ImportWarning] = []
         self._loading = _t(_kt.loading_sources())
         self._preview: Any = None
         self._request: ImportRequest | None = None
@@ -222,7 +227,7 @@ class HarnessImportView(Vertical):
         self._loading = _t(_kt.loading_sessions(source=self._source_label(source)))
         self._paint()
         try:
-            self._sessions = await self._service.list_sessions(source)
+            self._sessions, warnings = await self._service.browse_sessions(source)
         except Exception as exc:  # noqa: BLE001
             self._fail(exc)
             self._paint()
@@ -232,6 +237,9 @@ class HarnessImportView(Vertical):
         if not self._sessions:
             self._empty_header = ""
             self._empty = _t(_kt.empty_sessions(source=self._source_label(source)))
+            # There is no selection to preview here. Show why the scan was
+            # empty without exposing paths or offering an import action.
+            self._empty_warnings = warnings
             self._state = "empty"
             self._paint()
             return
@@ -253,6 +261,7 @@ class HarnessImportView(Vertical):
         if not self._selected:
             self._empty_header = _t(_kt.select_header())
             self._empty = _t(_kt.error_select())
+            self._empty_warnings = []
             self._state = "empty"
             self._paint()
             return
@@ -436,6 +445,7 @@ class HarnessImportView(Vertical):
         if self._state in ("sources", "empty", "error"):
             self._empty = ""
             self._empty_header = ""
+            self._empty_warnings = []
             self._error = ""
             self.run_worker(
                 self._load_sources(), group="harness-import", exclusive=True, exit_on_error=False
@@ -547,6 +557,9 @@ class HarnessImportView(Vertical):
         if self._state == "empty":
             text.append((self._empty_header or _t(_kt.empty_header())) + "\n\n", style="bold")
             text.append(self._empty + "\n")
+            if self._empty_warnings:
+                text.append("\n")
+                self._append_scan_warnings(text, self._empty_warnings, self._line_width())
             return text
         if self._state == "sources":
             return self._sources_rich()
@@ -695,8 +708,8 @@ class HarnessImportView(Vertical):
 
     def _append_warning(self, text: Text, message: str, width: int, *, prefix: str = "· ") -> None:
         width = max(10, width)
-        if isinstance(message, ImportDiagnostic) and message.display is not None:
-            copy = message.display
+        if isinstance(message, ImportDiagnostic):
+            copy = message.key()
             record = render_record(copy.code, copy.params, locale=active_locale())
             # Preserve ICU's no-break grouping spaces. Fit the raw sentence
             # first, then isolate each painted line and filename fragment.
@@ -717,6 +730,12 @@ class HarnessImportView(Vertical):
         body = " ".join(str(message).split())
         for line in _wrap_words(prefix + body, width).splitlines() or [prefix]:
             text.append(line + "\n", style="yellow")
+
+    def _append_scan_warnings(self, text: Text, warnings: list[ImportWarning], width: int) -> None:
+        for warning in warnings[:4]:
+            self._append_warning(text, warning.message, width)
+        if len(warnings) > 4:
+            text.append(_t(_kt.preview_warnings(count=len(warnings))) + "\n", style="dim")
 
     def _append_result_row(self, text: Text, row: dict[str, Any], width: int) -> None:
         for line in self._result_row(row).splitlines():
@@ -741,14 +760,7 @@ class HarnessImportView(Vertical):
             )
             + "\n"
         )
-        if self._preview.warnings:
-            for warning in self._preview.warnings[:4]:
-                self._append_warning(text, warning.message, width)
-            if len(self._preview.warnings) > 4:
-                text.append(
-                    _t(_kt.preview_warnings(count=len(self._preview.warnings))) + "\n",
-                    style="dim",
-                )
+        self._append_scan_warnings(text, self._preview.warnings, width)
         if self._request is not None and self._request.include_memory:
             text.append(
                 truncate_cells(

@@ -587,7 +587,8 @@ async def test_agent_loop_binds_staged_content_but_imports_unchanged_sibling(
         "unchanged": "imported",
     }
     assert {
-        row["session_id"] for row in reported["warnings"]
+        row["session_id"]
+        for row in reported["warnings"]
         if row["code"] == "snapshot_changed_since_preview"
     } == {"paper-fold", "promoted"}
     assert {p.name for p in (config / "sessions").iterdir()} == {
@@ -670,7 +671,10 @@ async def test_agent_import_replays_only_visible_redacted_chatgpt_text(import_ho
     receipt = manifest.read_manifest(target)
     assert receipt is not None and receipt["active_leaf_source_id"] == "analysis-leaf"
     assert receipt["active_branch_source_ids"][:4] == [
-        "analysis-leaf", "ambiguous", "commentary", "active-answer"
+        "analysis-leaf",
+        "ambiguous",
+        "commentary",
+        "active-answer",
     ]
     # Exercise actual provider serialization of the imported native history,
     # not only the masked report returned by the tool.

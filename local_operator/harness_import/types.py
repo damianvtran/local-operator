@@ -12,6 +12,7 @@ to a provider, and a large source session holds hundreds of thousands of them.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -48,34 +49,37 @@ EventKind = Literal[
 class ImportDiagnostic(str):
     """English diagnostic retaining its display key until the human boundary.
 
-    Warning strings already reach the model and the manifest. Keep those
-    contracts and the public JSON shape; only human caller projections render
-    the key in the current locale.
+    The string stays English for the model and manifest. Hold a bound key
+    factory, not a wire envelope: only in-process callers construct the Msg,
+    at the English fallback or the human's late render boundary.
     """
 
-    display: Msg | None
+    key: Callable[[], Msg]
 
-    def __new__(cls, text: str, display: Msg | None = None) -> ImportDiagnostic:
+    def __new__(cls, text: str, key: Callable[[], Msg]) -> ImportDiagnostic:
         value = super().__new__(cls, text)
-        value.display = display
+        value.key = key
         return value
 
     @classmethod
-    def from_message(cls, display: Msg) -> ImportDiagnostic:
-        return cls(render(display.code, display.params, locale="en"), display)
+    def from_message(cls, key: Callable[[], Msg]) -> ImportDiagnostic:
+        display = key()
+        return cls(render(display.code, display.params, locale="en"), key)
 
 
 def display_warning(warning: str) -> str:
-    if isinstance(warning, ImportDiagnostic) and warning.display is not None:
-        return render_resolved(warning.display)
+    if isinstance(warning, ImportDiagnostic):
+        return render_resolved(warning.key())
     return warning
 
 
 def _localized_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
-        {**row, "warnings": [display_warning(message) for message in row["warnings"]]}
-        if "warnings" in row
-        else row
+        (
+            {**row, "warnings": [display_warning(message) for message in row["warnings"]]}
+            if "warnings" in row
+            else row
+        )
         for row in rows
     ]
 

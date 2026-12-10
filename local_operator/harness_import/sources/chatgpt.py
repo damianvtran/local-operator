@@ -7,6 +7,7 @@ Only user-visible text and stable graph provenance cross this adapter boundary.
 
 from __future__ import annotations
 
+import codecs
 import datetime as dt
 import hashlib
 import io
@@ -17,6 +18,7 @@ import stat
 from collections.abc import Iterator, Sequence, Set
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
@@ -45,6 +47,10 @@ _WIDGET_ESCAPE = re.compile(r"<escape>(.)</escape>", re.DOTALL)
 _JSON_SPACE = re.compile(rb"[\t\n\r ]*")
 _JSON_SCALAR_END = re.compile(rb"[\t\n\r ,\]]")
 _JSON_STRUCTURE = re.compile(rb'["\\{}\[\]]')
+_JSON_STRING_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
+_JSON_DIGITS = re.compile(rb"[0-9]+")
+_JSON_HEX_DIGITS = b"0123456789abcdefABCDEF"
+_JSON_LITERALS = {ord("t"): b"true", ord("f"): b"false", ord("n"): b"null"}
 _SCAN_CHUNK_BYTES = io.DEFAULT_BUFFER_SIZE
 
 
@@ -65,7 +71,7 @@ def _safe_unicode(text: str) -> tuple[str, bool]:
 
 def _bad_unicode() -> ImportDiagnostic:
     return ImportDiagnostic(
-        "Malformed Unicode in imported text was replaced.", _copy.chatgpt_malformed_unicode()
+        "Malformed Unicode in imported text was replaced.", _copy.chatgpt_malformed_unicode
     )
 
 
@@ -101,10 +107,10 @@ class _ArchiveIssue(UnsupportedBody):
 
     def warning(self, name: str) -> ImportDiagnostic:
         if self.kind == "file_size":
-            display = _copy.chatgpt_archive_oversized(file=name, limit=self.limit)
+            key = partial(_copy.chatgpt_archive_oversized, file=name, limit=self.limit)
         else:
-            display = _copy.chatgpt_archive_changed(file=name)
-        return ImportDiagnostic(f"{name}: {self}", display)
+            key = partial(_copy.chatgpt_archive_changed, file=name)
+        return ImportDiagnostic(f"{name}: {self}", key)
 
 
 def _archive_warning(name: str, exc: OSError | UnsupportedBody) -> ImportDiagnostic:
@@ -112,7 +118,9 @@ def _archive_warning(name: str, exc: OSError | UnsupportedBody) -> ImportDiagnos
         return exc.warning(name)
     # Never put parser context, filesystem diagnostics or raw text on the wire.
     reason = str(exc) if isinstance(exc, UnsupportedBody) else type(exc).__name__
-    return ImportDiagnostic(f"{name}: {reason}", _copy.chatgpt_archive_unreadable(file=name))
+    return ImportDiagnostic(
+        f"{name}: {reason}", partial(_copy.chatgpt_archive_unreadable, file=name)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +152,13 @@ class _ChatGPTSession(SourceSession):
     record_offset: int = 0
     record_length: int = 0
     snapshot_sha256: str = ""
+
+    def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
+        # The pinned locator is private; browser/desktop listings get an inbox-
+        # relative path, never the host's absolute config path.
+        row = SourceSession.to_dict(self, localized=localized)
+        row["path"] = str(Path(*_INBOX) / self.path.name)
+        return row
 
 
 def _archive_stamp(inbox: int, name: str) -> _ArchiveStamp:
@@ -177,23 +192,12 @@ def _open_archive(
             )
 
 
-class _ArrayFramer:
-    """Find byte ranges in a UTF-8 outer array, not a second JSON decoder.
-
-    ASCII structural bytes cannot occur inside a UTF-8 code point. Track
-    escaped strings and matching delimiters, then let stdlib json validate
-    each bounded record. Oversized framed values are skipped, never decoded.
-    The batch never retains serialized or decoded records after cataloguing them.
-    """
-
+class _ChunkReader:
     def __init__(self, handle: BinaryIO, size: int):
         self.handle = handle
         self.size = size
-        # Preserve the stdlib's UTF-8 BOM support. Export shards are UTF-8.
-        prefix = handle.read(min(3, size))
-        self.chunk = prefix
-        self.pos = 3 if prefix == b"\xef\xbb\xbf" else 0
-        self.end = len(prefix)
+        self.chunk = b""
+        self.pos = self.end = 0
 
     @property
     def offset(self) -> int:
@@ -204,7 +208,7 @@ class _ArrayFramer:
             remaining = self.size - self.end
             if not remaining:
                 return False
-            self.chunk = self.handle.read(min(_SCAN_CHUNK_BYTES, remaining))
+            self.chunk = self._read_chunk(min(_SCAN_CHUNK_BYTES, remaining))
             self.pos = 0
             if not self.chunk:
                 raise _ArchiveIssue(
@@ -212,6 +216,9 @@ class _ArrayFramer:
                 )
             self.end += len(self.chunk)
         return True
+
+    def _read_chunk(self, count: int) -> bytes:
+        return self.handle.read(count)
 
     def _space(self) -> int | None:
         while self._available():
@@ -222,6 +229,17 @@ class _ArrayFramer:
                 return self.chunk[self.pos]
         return None
 
+
+class _ArrayFramer(_ChunkReader):
+    """Frame byte ranges; stdlib JSON decodes bounded records only."""
+
+    def __init__(self, handle: BinaryIO, size: int):
+        super().__init__(handle, size)
+        # Preserve the stdlib's UTF-8 BOM support. Export shards are UTF-8.
+        self.chunk = handle.read(min(3, size))
+        self.pos = 3 if self.chunk == b"\xef\xbb\xbf" else 0
+        self.end = len(self.chunk)
+
     def _value(self, first: int) -> bytearray | None:
         record: bytearray | None = bytearray()
         limit = store.MAX_LINE_BYTES
@@ -230,8 +248,7 @@ class _ArrayFramer:
             nonlocal record
             if record is not None:
                 if len(record) + end - self.pos > limit:
-                    # Stop buffering this value, but don't lose its neighbours
-                    # when its closing delimiter can still be proved.
+                    # Drop the body buffer, not the obligation to prove syntax.
                     record = None
                 else:
                     record.extend(self.chunk[self.pos : end])
@@ -243,10 +260,6 @@ class _ArrayFramer:
                 take(end.start() if end else len(self.chunk))
                 if end:
                     break
-            if record is None:
-                # An overlong bare token has no structural end we can validate
-                # without parsing its contents. Never guess its next record.
-                raise UnsupportedBody("Unreadable conversation JSON.")
             return record
 
         closing = bytearray()  # one byte per delimiter, including for skipped values
@@ -303,14 +316,147 @@ class _ArrayFramer:
             raise UnsupportedBody("Unreadable conversation JSON.")
 
 
+class _SkippedRecordValidator(_ChunkReader):
+    """Recognize JSON, without materializing a value or retaining its tokens.
+
+    Only used where the stdlib cannot decode within the record cap. UTF-8
+    state spans chunks; strings and numbers retain no body, and the grammar
+    stack uses one byte per open container, bounded by the framer's cap.
+    """
+
+    def __init__(self, handle: BinaryIO, size: int):
+        super().__init__(handle, size)
+        self._utf8 = codecs.getincrementaldecoder("utf-8")()
+
+    def _read_chunk(self, count: int) -> bytes:
+        chunk = super()._read_chunk(count)
+        self._utf8.decode(chunk, final=self.end + len(chunk) == self.size)
+        return chunk
+
+    def _peek(self) -> int:
+        return self.chunk[self.pos] if self._available() else -1
+
+    def _expect(self, accepted: bytes) -> None:
+        char = self._peek()
+        if char < 0 or char not in accepted:
+            raise ValueError
+        self.pos += 1
+
+    def _string(self) -> None:
+        self._expect(b'"')
+        while self._available():
+            match = _JSON_STRING_SPECIAL.search(self.chunk, self.pos)
+            if match is None:
+                self.pos = len(self.chunk)
+                continue
+            self.pos = match.end()
+            char = match[0]
+            if char == b'"':
+                return
+            if char != b"\\":
+                break
+            if self._peek() == ord("u"):
+                self.pos += 1
+                for _ in range(4):
+                    self._expect(_JSON_HEX_DIGITS)
+            else:
+                self._expect(b'"\\/bfnrt')
+        raise ValueError
+
+    def _digits(self) -> None:
+        self._expect(b"0123456789")
+        while self._available():
+            match = _JSON_DIGITS.match(self.chunk, self.pos)
+            if match is None:
+                break
+            self.pos = match.end()
+
+    def _number(self) -> None:
+        if self._peek() == ord("-"):
+            self.pos += 1
+        if self._peek() == ord("0"):
+            self.pos += 1
+        else:
+            self._digits()
+        if self._peek() == ord("."):
+            self.pos += 1
+            self._digits()
+        if self._peek() in (ord("e"), ord("E")):
+            self.pos += 1
+            if self._peek() in (ord("-"), ord("+")):
+                self.pos += 1
+            self._digits()
+
+    def _member(self) -> None:
+        self._space()
+        self._string()
+        self._space()
+        self._expect(b":")
+
+    def validate(self) -> None:
+        closing = bytearray()
+        limit = store.MAX_LINE_BYTES
+        while True:
+            first = self._space()
+            if first in (ord("["), ord("{")):
+                self.pos += 1
+                end = ord("]") if first == ord("[") else ord("}")
+                if self._space() == end:
+                    self.pos += 1  # Only a newly opened container may be empty.
+                else:
+                    if len(closing) == limit:
+                        raise ValueError
+                    closing.append(end)
+                    if end == ord("}"):
+                        self._member()
+                    continue
+            elif first == ord('"'):
+                self._string()
+            elif first is not None and first in _JSON_LITERALS:
+                for char in _JSON_LITERALS[first]:
+                    self._expect(bytes((char,)))
+            else:
+                self._number()
+
+            # A complete value is followed by a comma, its container's end,
+            # or EOF. A comma returns to the value loop, never the empty case.
+            while closing:
+                next_char = self._space()
+                if next_char == closing[-1]:
+                    closing.pop()
+                    self.pos += 1
+                elif next_char == ord(","):
+                    self.pos += 1
+                    if closing[-1] == ord("}"):
+                        self._member()
+                    break
+                else:
+                    raise ValueError
+            else:
+                if self._space() is not None:
+                    raise ValueError
+                return
+
+
+def _validate_skipped_record(handle: BinaryIO, offset: int, length: int) -> None:
+    # Revisit just this range on the same pinned inode. Keep the framer's
+    # position past its buffered chunk (which may already hold the next row).
+    resume = handle.tell()
+    try:
+        handle.seek(offset)
+        _SkippedRecordValidator(handle, length).validate()
+    except ValueError as exc:
+        raise UnsupportedBody("Unreadable conversation JSON.") from exc
+    finally:
+        handle.seek(resume)
+
+
 def _decode_record(body: bytes | bytearray) -> Any:
     def reject_non_json_number(_: str) -> None:
         raise ValueError("Non-JSON numeric constant")
 
     try:
-        return json.loads(
-            body.decode("utf-8", "surrogatepass"), parse_constant=reject_non_json_number
-        )
+        return json.loads(body.decode("utf-8"), parse_constant=reject_non_json_number)
     except (ValueError, RecursionError) as exc:
         # Parser errors can contain arbitrary source data. Report only the kind.
         raise UnsupportedBody("Unreadable conversation JSON.") from exc
@@ -323,7 +469,9 @@ def _read_archive(
         framer = _ArrayFramer(handle, stamp.size)
         for offset, body in framer.records():
             if body is None:
-                yield stamp, offset, framer.offset - offset, None, None
+                length = framer.offset - offset
+                _validate_skipped_record(handle, offset, length)
+                yield stamp, offset, length, None, None
             else:
                 # This digest binds the approved record bytes, not the shard's
                 # layout or path. The separate replay hash defines idempotency.
@@ -362,18 +510,18 @@ def _render_text(message: dict[str, Any], warnings: set[str]) -> str:
     content = json_object(message.get("content"))
     metadata = json_object(message.get("metadata"))
     if metadata.get("attachments"):
-        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted()))
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted))
     if metadata.get("citations") or metadata.get("content_references"):
-        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_references_omitted()))
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_references_omitted))
     unsupported = ImportDiagnostic(
-        "Unsupported message content or summary omitted.", _copy.chatgpt_unsupported_content()
+        "Unsupported message content or summary omitted.", _copy.chatgpt_unsupported_content
     )
     if content.get("content_type") not in ("text", "multimodal_text"):
         warnings.add(unsupported)
         return ""
     if metadata.get("model_dil_v2"):
         fallback = json_object(metadata["model_dil_v2"]).get("fallbackMarkdown")
-        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_interactive_reply()))
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_interactive_reply))
         if isinstance(fallback, str) and fallback.strip():
             return _WIDGET_ESCAPE.sub(r"\1", fallback)
         # An unhydrated widget is not evidence that its ordinary text is absent.
@@ -398,7 +546,7 @@ def _render_text(message: dict[str, Any], warnings: set[str]) -> str:
             runs.append("".join(fragments))
             fragments.clear()
             if isinstance(part, dict) and "asset_pointer" in part:
-                warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted()))
+                warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_attachments_omitted))
             else:
                 warnings.add(unsupported)
     runs.append("".join(fragments))
@@ -427,7 +575,7 @@ def _events(lineage: list[tuple[str, dict[str, Any]]], warnings: set[str]) -> It
         ):
             text = _render_text(message, warnings)
         elif node.get("message") is not None:
-            warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_non_chat_omitted()))
+            warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_non_chat_omitted))
         # Native mapping owns redaction and counts. Pass one message boundary
         # so credentials split across fragments are not missed or pre-scrubbed.
         if text.strip():
@@ -494,7 +642,7 @@ def _conversation(
         lineage = _active_lineage(raw)
     except UnsupportedBody as exc:
         session.availability = "unsupported"
-        warnings.add(ImportDiagnostic(str(exc), _copy.chatgpt_malformed_path()))
+        warnings.add(ImportDiagnostic(str(exc), _copy.chatgpt_malformed_path))
         session.warnings = sorted(warnings)
         return session
 
@@ -503,7 +651,7 @@ def _conversation(
         warnings.add(
             ImportDiagnostic(
                 f"Alternate branches omitted ({omitted} off-path node(s)).",
-                _copy.chatgpt_alternate_branches(count=omitted),
+                partial(_copy.chatgpt_alternate_branches, count=omitted),
             )
         )
     count = 0
@@ -524,7 +672,7 @@ def _conversation(
     session.message_count = count
     if not count:
         session.availability = "unsupported"
-        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_no_supported_text()))
+        warnings.add(ImportDiagnostic.from_message(_copy.chatgpt_no_supported_text))
     session.warnings = sorted(warnings)
     return session
 
@@ -568,7 +716,7 @@ class ChatGPTAdapter:
                     found = True
                     path = self.root / name
                     # Publish a shard's rows and duplicate decisions only after
-                    # validating the closing delimiter, EOF and file identity.
+                    # validating all JSON values, EOF and file identity.
                     # A malformed tail cannot make a partial shard authoritative.
                     rows: list[_ChatGPTSession] = []
                     invalid = 0
@@ -624,7 +772,7 @@ class ChatGPTAdapter:
                                 ImportDiagnostic(
                                     f"{name}: {oversized} conversation record(s) exceeded the "
                                     f"{limit} byte import cap.",
-                                    _copy.chatgpt_record_oversized(file=name, limit=limit),
+                                    partial(_copy.chatgpt_record_oversized, file=name, limit=limit),
                                 ),
                             )
                         )
@@ -637,7 +785,9 @@ class ChatGPTAdapter:
                                 ImportDiagnostic(
                                     f"{name}: {invalid} record(s) lacked a conversation ID "
                                     "or mapping.",
-                                    _copy.chatgpt_invalid_records(file=name, count=invalid),
+                                    partial(
+                                        _copy.chatgpt_invalid_records, file=name, count=invalid
+                                    ),
                                 ),
                             )
                         )
@@ -656,14 +806,14 @@ class ChatGPTAdapter:
             by_id[source_id].warnings.append(
                 ImportDiagnostic(
                     "Duplicate conversation ID; only the newest export entry was selected.",
-                    _copy.chatgpt_duplicate_id(),
+                    _copy.chatgpt_duplicate_id,
                 )
             )
         sessions = sorted(by_id.values(), key=lambda row: (-row.updated_ts, row.source_id))
         info = SourceInfo(
             source="chatgpt",
             label="ChatGPT",
-            root=self.root,
+            root=Path(*_INBOX),  # Config-relative in browse output; not a disk locator.
             detected=found,
             session_count=len(sessions),
             availability=(
@@ -687,7 +837,7 @@ class ChatGPTAdapter:
             raise UnsupportedBody(
                 ImportDiagnostic(
                     "No readable ChatGPT snapshot was selected.",
-                    _copy.chatgpt_archive_changed(file=session.path.name),
+                    partial(_copy.chatgpt_archive_changed, file=session.path.name),
                 )
             )
         return session, session.archive_stamp
@@ -731,7 +881,7 @@ class ChatGPTAdapter:
         return UnsupportedBody(
             ImportDiagnostic(
                 "Selected conversation JSON changed or is unavailable; retry the import.",
-                _copy.chatgpt_archive_changed(file=row.path.name),
+                partial(_copy.chatgpt_archive_changed, file=row.path.name),
             )
         )
 
