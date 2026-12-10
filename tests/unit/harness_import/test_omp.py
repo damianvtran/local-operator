@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 
 import pytest
 
-from local_operator.harness.types import CustomMessage, Message
+from local_operator.harness.types import CustomMessage, ImageContent, Message
+from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.types import ImportRequest
 from local_operator.session.transcript import Transcript
@@ -88,3 +91,116 @@ async def test_omp_branch_leaf_is_metadata_row(omp_store):
         and entry.payload.get("content", [{}])[0].get("text") == "kept omp answer"
         for entry in transcript.entries()
     )
+
+
+_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X7ZkAAAAASUVORK5CYII="
+)
+
+
+@pytest.mark.asyncio
+async def test_omp_recovers_tool_images_and_redacted_compaction_from_physical_leaf(omp_store):
+    home, config = omp_store
+    agent = home / ".omp" / "agent"
+    path = agent / "sessions" / "--tmp--" / "omp-synthetic.jsonl"
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    by_id = {record.get("id"): record for record in records}
+    blobs = agent / "blobs"
+    blobs.mkdir()
+    png_bytes = base64.b64decode(_PNG)
+    valid = hashlib.sha256(png_bytes).hexdigest()
+    (blobs / valid).write_bytes(png_bytes)
+    (blobs / ("a" * 64)).write_bytes(png_bytes)  # mismatched SHA-256
+    with (blobs / ("d" * 64)).open("wb") as oversized:
+        oversized.truncate(MAX_IMAGE_BYTES + 1)
+    outside = home / "outside.blob"
+    outside.write_bytes(png_bytes + b"outside")
+    linked = hashlib.sha256(outside.read_bytes()).hexdigest()
+    (blobs / linked).symlink_to(outside)
+    refs = [
+        _PNG,
+        f"blob:sha256:{valid}",
+        f"blob:sha256:{linked}",
+        str(outside),
+        "https://example.invalid/image",
+        f"blob:sha256:{'a' * 64}",
+        f"blob:sha256:{'b' * 64}",
+        f"blob:sha256:{'C' * 64}",
+        f"blob:sha256:{'d' * 64}",
+    ]
+    by_id["r1"]["message"]["content"].extend(
+        {"type": "image", "mimeType": "image/png", "data": ref} for ref in refs
+    )
+    by_id["u1"]["message"]["content"].append(
+        {"type": "image", "mimeType": "image/png", "data": f"blob:sha256:{valid}"}
+    )
+    by_id["a1"]["message"]["content"].append(
+        {"type": "image", "mimeType": "image/png", "data": _PNG}
+    )
+    by_id["branch-1"]["timestamp"] = by_id["meta1"]["timestamp"]
+    compaction = by_id["c1"]
+    compaction["details"]["nested"] = [{"note": "Bearer synthetic-nested-token-000123", "keep": 7}]
+    compaction["preserveData"] = {
+        "hookState": {"kept": True, "apiKey": "synthetic-plain-api-key-000123"},
+        "snapcompact": {"frames": [{"data": f"blob:sha256:{valid}", "byteSize": len(png_bytes)}]},
+        "openaiRemoteCompaction": {"compactionItem": {"encrypted_content": "opaque-sample-bytes"}},
+    }
+    compaction["shortSummary"] = "Short recap"
+    compaction["method"] = "snapcompact"
+    path.write_text("\n".join(map(json.dumps, records)) + "\n")
+    original = path.read_bytes()
+
+    service = HarnessImportService(config)
+    result = await service.import_sessions(ImportRequest(sources=[SOURCE], all=True))
+    row = result.sessions[0]
+    assert row.outcome == "imported"
+    directory = config / "sessions" / row.target_session_id
+    transcript = Transcript(directory)
+    entries = transcript.entries()
+    tool = next(entry for entry in entries if entry.payload.get("role") == "tool")
+    history = transcript.build_llm_history(through_id=tool.id)
+    tool_message = next(
+        message for message in history if isinstance(message, Message) and message.role == "tool"
+    )
+    assert [
+        base64.b64decode(image.data)
+        for image in tool_message.content
+        if isinstance(image, ImageContent)
+    ] == [png_bytes, png_bytes]
+    assert [
+        message.role
+        for message in history
+        if isinstance(message, Message)
+        and any(isinstance(block, ImageContent) for block in message.content)
+    ] == ["user", "assistant", "tool"]
+    assert {
+        "image_blob_sha256_mismatch",
+        "image_blob_missing",
+        "image_blob_unreadable",
+        "image_blob_over_import_cap",
+        "unsupported_image_reference",
+    } <= set(row.warnings)
+
+    raw = transcript.path.read_text()
+    assert "inactive branch text" not in raw
+    assert "synthetic-nested-token-000123" not in raw
+    assert "synthetic-plain-api-key-000123" not in raw
+    assert "opaque-sample-bytes" not in raw
+    assert row.redactions >= 3
+    stored = next(entry for entry in entries if entry.type == "compaction")
+    assert set(stored.payload["preserve_data"]) == {"source_snapshot"}
+    snapshot = stored.payload["preserve_data"]["source_snapshot"]
+    assert snapshot["nested"][0]["keep"] == 7
+    assert snapshot["preserve_data"]["hookState"]["kept"] is True
+    assert snapshot["preserve_data"]["snapcompact"]["frames"][0]["data"] == f"blob:sha256:{valid}"
+    assert snapshot["short_summary"] == "Short recap"
+    assert snapshot["artifact_metadata"]["method"] == "snapcompact"
+    assert (
+        next(
+            entry for entry in entries if entry.id == stored.payload["first_kept_entry_id"]
+        ).payload["content"][0]["text"]
+        == "kept omp question"
+    )
+    assert path.read_bytes() == original
+    assert (blobs / valid).read_bytes() == png_bytes
+    assert outside.read_bytes() == png_bytes + b"outside"
