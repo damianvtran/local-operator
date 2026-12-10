@@ -16,9 +16,9 @@ import math
 import os
 import re
 import stat
-from collections.abc import Iterator, Sequence, Set
+from collections.abc import Callable, Iterator, Sequence, Set
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from local_operator.harness.types import ImageContent, TextContent
 from local_operator.harness_import import store
@@ -54,6 +54,11 @@ _PROVIDER_STATE_OMITTED = "opencode_provider_state_not_restored"
 # Unlike a journal this JSON document is a single materialized record. Reuse
 # the existing per-record ceiling, not the much larger streaming-body limit.
 _EXPORT_BYTES = store.MAX_LINE_BYTES
+# Native Message JSON validation and pydantic-core decoding of a framed
+# transcript row first refused 198 and 197 nested argument containers respectively
+# (array, object and mixed trees, counting the argument object). Leave room for
+# extra transport framing without depending on the interpreter's current stack.
+_MAX_TOOL_INPUT_DEPTH = 192
 
 
 class _ExportError(ValueError):
@@ -211,12 +216,12 @@ def _session(path: Path, digest: str, document: dict[str, Any]) -> SourceSession
         session.warnings.append("opencode_invalid_fork_id")
     try:
         active, warnings = _timeline(info, messages)
+        session.warnings.extend(warnings)
+        if messages and not _has_replayable_history(active, session.warnings):
+            _unsupported(session, "opencode_export_schema_unsupported")
+            return session
     except _ExportError as exc:
         _unsupported(session, str(exc))
-        return session
-    session.warnings.extend(warnings)
-    if messages and not _has_replayable_history(active, session.warnings):
-        _unsupported(session, "opencode_export_schema_unsupported")
         return session
     session.message_count = sum(
         row.get("type") in ("user", "assistant", "synthetic", "skill", "shell") for row in active
@@ -501,74 +506,120 @@ def _tool_result(part: dict[str, Any], rid: str, call_id: str, name: str, ts: fl
     return event
 
 
-def _assistant_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[SourceEvent]:
-    assistant = SourceEvent(rid, "assistant", ts=ts)
-    results: list[SourceEvent] = []
-    last_local_call_text_end = 0
-    seen: set[str] = set()
+class _SettledTool(NamedTuple):
+    part: dict[str, Any]
+    identity: str
+    name: str
+    arguments: dict[str, Any]
+
+
+def _check_tool_input(arguments: dict[str, Any]) -> None:
+    # The export JSON decoder can admit trees that native redaction and replay
+    # cannot consume. Inspect containers in place: O(depth) stack, no copies,
+    # redaction, or serialization of unapproved content during discovery.
+    levels: list[Iterator[object]] = [iter(arguments.values())]
+    while levels:
+        for value in levels[-1]:
+            if not isinstance(value, (dict, list)):
+                continue
+            if len(levels) >= _MAX_TOOL_INPUT_DEPTH:
+                raise _ExportError("opencode_tool_input_nesting_unsupported")
+            levels.append(iter(value.values() if isinstance(value, dict) else value))
+            break
+        else:
+            levels.pop()
+
+
+def _assistant_parts(
+    record: dict[str, Any], warn: Callable[[str], None]
+) -> Iterator[str | _SettledTool]:
+    # Discovery and replay agree on which parts can carry native history. The
+    # replay iterator checks the pinned bytes again before handing args to the
+    # recursive redactors and native transcript encoder.
     if "providerState" in record:
-        assistant.warnings.append(_PROVIDER_STATE_OMITTED)
+        warn(_PROVIDER_STATE_OMITTED)
     content = record.get("content")
     if not isinstance(content, list):
-        assistant.warnings.append("opencode_assistant_content_unsupported")
+        warn("opencode_assistant_content_unsupported")
+    seen: set[str] = set()
     for value in json_list(content):
         part = json_object(value)
         kind = part.get("type")
-        if kind == "text" and isinstance(part.get("text"), str):
-            assistant.text.append(part["text"])
+        text = part.get("text")
+        if kind == "text" and isinstance(text, str):
             if "state" in part:
-                assistant.warnings.append(_PROVIDER_STATE_OMITTED)
+                warn(_PROVIDER_STATE_OMITTED)
+            yield text
         elif kind == "reasoning":
-            assistant.warnings.append("opencode_reasoning_not_restored")
+            warn("opencode_reasoning_not_restored")
         elif kind == "tool":
             state = json_object(part.get("state"))
             identity = _text(part.get("id"))
             name = _identifier(_TOOL_NAME, part.get("name"))
             if not identity or not name or state.get("status") not in ("completed", "error"):
-                assistant.warnings.append("opencode_tool_record_not_settled_or_invalid")
+                warn("opencode_tool_record_not_settled_or_invalid")
                 continue
             if identity in seen:
-                assistant.warnings.append("opencode_duplicate_tool_id_skipped")
+                warn("opencode_duplicate_tool_id_skipped")
                 continue
             seen.add(identity)
-            # Provider call IDs are opaque and may repeat across turns. Namespace
-            # the pairing deterministically without introducing foreign identifiers.
-            digest = hashlib.sha256(json.dumps([rid, identity]).encode()).hexdigest()[:24]
-            call_id = f"call_{digest}"
-            tool_times = json_object(part.get("time"))
-            result_ts = _time(tool_times.get("completed")) or ts
-            hosted = part.get("executed") is True
-            if hosted and results:
-                # OpenCode nests hosted pairs inside the assistant content.
-                # Native replay needs contiguous call/result groups: settle a
-                # preceding local batch before starting this hosted pair. Text
-                # after that batch still introduces the hosted call, not the
-                # earlier local calls.
-                leading_hosted_text = assistant.text[last_local_call_text_end:]
-                del assistant.text[last_local_call_text_end:]
-                yield assistant
-                yield from results
-                assistant = SourceEvent(
-                    f"{rid}:hosted:{digest}",
-                    "assistant",
-                    ts=_time(tool_times.get("created")) or ts,
-                    text=leading_hosted_text,
-                )
-                results = []
-            args, _ = redact_value(json_object(state.get("input")), provenance=True)
-            assistant.tool_calls.append({"id": call_id, "name": name, "arguments": args})
-            if "providerState" in part or "providerResultState" in part:
-                assistant.warnings.append(_PROVIDER_STATE_OMITTED)
-            result_id = f"{rid}:tool:{digest}"
-            if hosted:
-                yield assistant
-                yield _tool_result(part, result_id, call_id, name, result_ts)
-                assistant = SourceEvent(f"{rid}:after:{digest}", "assistant", ts=result_ts)
-            else:
-                results.append(_tool_result(part, result_id, call_id, name, result_ts))
-                last_local_call_text_end = len(assistant.text)
+            arguments = json_object(state.get("input"))
+            _check_tool_input(arguments)
+            yield _SettledTool(part, identity, name, arguments)
         else:
-            assistant.warnings.append("opencode_assistant_content_unsupported")
+            warn("opencode_assistant_content_unsupported")
+
+
+def _assistant_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[SourceEvent]:
+    assistant = SourceEvent(rid, "assistant", ts=ts)
+    results: list[SourceEvent] = []
+    last_local_call_text_end = 0
+
+    def warn(code: str) -> None:
+        # Hosted tool checkpoints can start a new assistant event mid-record.
+        assistant.warnings.append(code)
+
+    for payload in _assistant_parts(record, warn):
+        if isinstance(payload, str):
+            assistant.text.append(payload)
+            continue
+        part, identity, name, arguments = payload
+        # Provider call IDs are opaque and may repeat across turns. Namespace
+        # the pairing deterministically without introducing foreign identifiers.
+        digest = hashlib.sha256(json.dumps([rid, identity]).encode()).hexdigest()[:24]
+        call_id = f"call_{digest}"
+        tool_times = json_object(part.get("time"))
+        result_ts = _time(tool_times.get("completed")) or ts
+        hosted = part.get("executed") is True
+        if hosted and results:
+            # OpenCode nests hosted pairs inside the assistant content.
+            # Native replay needs contiguous call/result groups: settle a
+            # preceding local batch before starting this hosted pair. Text
+            # after that batch still introduces the hosted call, not the
+            # earlier local calls.
+            leading_hosted_text = assistant.text[last_local_call_text_end:]
+            del assistant.text[last_local_call_text_end:]
+            yield assistant
+            yield from results
+            assistant = SourceEvent(
+                f"{rid}:hosted:{digest}",
+                "assistant",
+                ts=_time(tool_times.get("created")) or ts,
+                text=leading_hosted_text,
+            )
+            results = []
+        args, _ = redact_value(arguments, provenance=True)
+        assistant.tool_calls.append({"id": call_id, "name": name, "arguments": args})
+        if "providerState" in part or "providerResultState" in part:
+            assistant.warnings.append(_PROVIDER_STATE_OMITTED)
+        result_id = f"{rid}:tool:{digest}"
+        if hosted:
+            yield assistant
+            yield _tool_result(part, result_id, call_id, name, result_ts)
+            assistant = SourceEvent(f"{rid}:after:{digest}", "assistant", ts=result_ts)
+        else:
+            results.append(_tool_result(part, result_id, call_id, name, result_ts))
+            last_local_call_text_end = len(assistant.text)
     if (
         any(text.strip() for text in assistant.text)
         or assistant.tool_calls
@@ -686,24 +737,37 @@ def _record_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[Sour
 
 
 def _has_replayable_history(records: list[dict[str, Any]], warnings: list[str]) -> bool:
-    # A structurally valid envelope is not evidence of a replayable body. Stop
-    # at the first real payload (the common prompt never needs attachment
-    # decoding); only inspect every row to rule out blank native targets.
+    # An envelope alone is not replayable. After finding proof, skip other
+    # lookahead work but still validate the arguments of every replayed tool.
     omissions: dict[str, None] = {}
+    replayable = False
     for record in records:
-        if record.get("type") == "user" and (text := _text(record.get("text"))) and text.strip():
-            return True
+        kind = record.get("type")
+        if kind == "assistant":
+            for payload in _assistant_parts(record, omissions.setdefault):
+                if isinstance(payload, _SettledTool) or payload.strip():
+                    replayable = True
+            continue
+        if replayable:
+            continue
+        if kind == "user" and (text := _text(record.get("text"))) and text.strip():
+            replayable = True
+            continue
         for event in _record_events(record, record["id"], 0.0):
-            if event.kind == "compaction" or event.tool_calls or any(t.strip() for t in event.text):
-                return True
-            if any(
-                isinstance(block, ImageContent) or block.text.strip()
-                for block in event.ordered_content or ()
+            if (
+                event.kind == "compaction"
+                or any(t.strip() for t in event.text)
+                or any(
+                    isinstance(block, ImageContent) or block.text.strip()
+                    for block in event.ordered_content or ()
+                )
             ):
-                return True
+                replayable = True
+                break
             omissions.update(dict.fromkeys(event.warnings))
-    warnings.extend(code for code in omissions if code not in warnings)
-    return False
+    if not replayable:
+        warnings.extend(code for code in omissions if code not in warnings)
+    return replayable
 
 
 def _events(

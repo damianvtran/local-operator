@@ -39,6 +39,7 @@ from local_operator.harness_import.service import (
     HarnessImportService,
     target_session_id,
 )
+from local_operator.harness_import.sources import opencode
 from local_operator.harness_import.sources.opencode import OpenCodeAdapter
 from local_operator.harness_import.types import ImportRequest
 from local_operator.providers.clients import _messages_to_openai_responses
@@ -453,6 +454,11 @@ async def test_unusable_siblings_are_unsupported_and_unchanged_retry_is_safe(sta
             _event("running", "assistant", 1000, content=[]),
             "opencode_unsettled_message_skipped",
         ),
+        "reasoning_only": (
+            _event("reasoning", "assistant", 1000, content=[{"type": "reasoning"}])
+            | {"time": {"created": 1000, "completed": 1100}},
+            "opencode_reasoning_not_restored",
+        ),
         "missing_file": (
             _event(
                 "file",
@@ -819,6 +825,201 @@ async def test_real_approval_pins_staged_opencode_version_and_availability(stage
         promoted,
         stable,
     )
+
+
+@pytest.mark.asyncio
+async def test_real_approval_isolates_deep_opencode_tool_input(staged, monkeypatch):
+    config, sibling = staged
+    sibling_bytes = sibling.read_bytes()
+    args = {"source": "opencode", "all": True, "include_memory": False}
+    selected_id, late_id = "ses_deep_selected", "ses_deep_unapproved"
+    marker = "synthetic-deep-tool-leaf"
+
+    def deep_export(sid: str, *, with_prompt: bool) -> bytes:
+        document = _read(sibling)
+        document["info"]["id"] = sid
+        document["messages"] = [
+            *([_event("prompt", "user", 1, text="A valid first message")] if with_prompt else []),
+            {
+                **_event("deep", "assistant", 2),
+                "time": {"created": 2, "completed": 3},
+                "content": [
+                    {
+                        "type": "tool",
+                        "name": "read",
+                        "id": "deep",
+                        "state": {"status": "completed", "input": {"nested": marker}},
+                    }
+                ],
+            },
+        ]
+        # Encode directly: the source parser accepts this shape at the depth
+        # exercised in review, even when recursive consumers cannot replay it.
+        nested = "[" * 995 + json.dumps(marker) + "]" * 995
+        return json.dumps(document).replace(json.dumps(marker), nested).encode()
+
+    selected = sibling.with_name("deep.json")
+    late = sibling.with_name("00-late.json")
+    selected_bytes = deep_export(selected_id, with_prompt=True)
+    late_bytes = deep_export(late_id, with_prompt=False)
+    selected.write_bytes(selected_bytes)
+    jobs = ImportJobRegistry()
+    monkeypatch.setattr(harness_import_tool, "JOBS", jobs)
+    monkeypatch.setattr(harness_import_tool, "_PREVIEWS", OrderedDict())
+    approvals: list[str] = []
+    outbound: list[object] = []
+
+    def deny_connect(_sock: socket.socket, address: object) -> None:
+        outbound.append(address)
+        raise AssertionError("OpenCode import must not connect")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_connect)
+
+    async def approve(_tool: str, summary: str) -> bool:
+        approvals.append(summary)
+        assert not jobs.jobs and not (config / "sessions").exists()
+        late.write_bytes(late_bytes)
+        return True
+
+    context = ToolContext(
+        cwd=str(config), session_id="synthetic-opencode-deep", request_approval=approve
+    )
+    preview = await _agent_call(context, {"op": "preview", **args})
+    assert not preview.is_error and not approvals
+    started = await _agent_call(
+        context,
+        {
+            "op": "import",
+            "confirm": True,
+            "preview_token": _details(preview)["preview_token"],
+            **args,
+        },
+    )
+    assert not started.is_error, started.text
+    job_id = _details(started)["job_id"]
+    job = jobs.get(job_id)
+    assert job is not None and job.task is not None
+    await job.task
+    status = await _agent_call(context, {"op": "status", "job_id": job_id})
+    result = _details(status)["result"]
+    assert result["state"] == "done", status.text
+    assert len(approvals) == 1 and "2 selected: OpenCode" in approvals[0]
+    assert {row["source_id"]: row["availability"] for row in _details(preview)["sessions"]} == {
+        selected_id: "unsupported",
+        _SID: "full",
+    }
+    assert {row["source_id"]: row["outcome"] for row in result["sessions"]} == {
+        selected_id: "metadata_only",
+        _SID: "imported",
+    }
+    assert {target.name for target in (config / "sessions").iterdir()} == {
+        target_session_id("opencode", _SID)
+    }
+    assert not outbound
+    rows = {row.source_id: row for row in OpenCodeAdapter(config).list_sessions()}
+    public = json.dumps(
+        [
+            _details(preview),
+            _details(started),
+            result,
+            approvals,
+            preview.text,
+            started.text,
+            status.text,
+        ]
+    )
+    assert all(
+        field not in public
+        for field in ("snapshot_digest", "snapshot_identities", marker, late_id, str(config))
+    )
+    for sid, path, raw in (
+        (_SID, sibling, sibling_bytes),
+        (selected_id, selected, selected_bytes),
+        (late_id, late, late_bytes),
+    ):
+        digest = hashlib.sha256(raw).hexdigest()
+        assert rows[sid].snapshot_digest == digest and digest not in public
+        assert path.read_bytes() == raw
+    for sid in (selected_id, late_id):
+        assert rows[sid].availability == "unsupported"
+        assert "opencode_tool_input_nesting_unsupported" in rows[sid].warnings
+
+
+@pytest.mark.asyncio
+async def test_tool_only_depth_boundary_and_worker_recheck(staged, monkeypatch):
+    config, sibling = staged
+    new_paths: dict[str, Path] = {}
+    for sid, depth in (("ses_at_depth", 192), ("ses_over_depth", 193)):
+        leaf: object = "terminal leaf"
+        for level in range(1, depth):
+            leaf = [leaf] if level % 2 else {"nested": leaf}
+        document = _read(sibling)
+        document["info"]["id"] = sid
+        document["messages"] = [
+            {
+                "id": "msg_tool_only",
+                "type": "assistant",
+                "time": {"created": 2, "completed": 3},
+                "content": [
+                    {
+                        "type": "tool",
+                        "name": "read",
+                        "id": "boundary",
+                        "state": {"status": "completed", "input": {"nested": leaf}},
+                    }
+                ],
+            }
+        ]
+        new_paths[sid] = _stage(sibling.with_name(f"{sid}.json"), document)
+    empty = _read(sibling)
+    empty["info"]["id"] = "ses_genuinely_empty"
+    empty["messages"] = []
+    empty_path = _stage(sibling.with_name("empty.json"), empty)
+    before = {path: path.read_bytes() for path in (sibling, empty_path, *new_paths.values())}
+    adapter = OpenCodeAdapter(config)
+    with monkeypatch.context() as discovery:
+        redact = Mock(side_effect=AssertionError("discovery must not redact tool arguments"))
+        discovery.setattr(opencode, "redact_value", redact)
+        rows = {row.source_id: row for row in adapter.list_sessions()}
+        redact.assert_not_called()
+    assert rows["ses_at_depth"].availability == "full"
+    assert rows["ses_over_depth"].availability == "unsupported"
+    assert rows["ses_genuinely_empty"].availability == "full"
+    assert rows["ses_genuinely_empty"].message_count == 0
+
+    scan = OpenCodeAdapter.scan
+
+    def misclassified(adapter, *, snapshot_ids):
+        result = scan(adapter, snapshot_ids=snapshot_ids)
+        # Simulate a classification bug without changing the digest or on-disk
+        # export. The worker must independently refuse before materialisation.
+        for row in result.sessions:
+            if row.source_id == "ses_over_depth":
+                row.availability = "full"
+        return result
+
+    monkeypatch.setattr(OpenCodeAdapter, "scan", misclassified)
+    result = await HarnessImportService(config).import_sessions(
+        _request("ses_at_depth", "ses_over_depth")
+    )
+    assert result.state == "done"
+    assert {row.source_id: row.outcome for row in result.sessions} == {
+        "ses_at_depth": "imported",
+        "ses_over_depth": "failed",
+    }
+    assert any(
+        warning.session_id == "ses_over_depth"
+        and "opencode_tool_input_nesting_unsupported" in warning.message
+        for warning in result.warnings
+    )
+    target = target_session_id("opencode", "ses_at_depth")
+    assert {p.name for p in (config / "sessions").iterdir()} == {target}
+    call, reply = _messages(Transcript(config / "sessions" / target).build_llm_history())
+    original = _read(new_paths["ses_at_depth"])["messages"][0]["content"][0]["state"]["input"]
+    assert call.tool_calls[0].arguments == original
+    assert reply.tool_call_id == call.tool_calls[0].id
+    assert all(path.read_bytes() == raw for path, raw in before.items())
 
 
 @pytest.mark.asyncio
