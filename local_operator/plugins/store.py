@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from local_operator.atomic_files import atomic_write_text
+from local_operator.config_writer import config_write_lock
 from local_operator.mcp.config import (
     MCPConfigWriteError,
     MCPServerConfig,
@@ -223,29 +224,33 @@ class PluginStore:
     def state_path(self) -> Path:
         return self.config_root / "plugins.json"
 
-    def load_state(self) -> PluginsState:
+    def _read_state(self, *, strict: bool) -> tuple[PluginsState, dict[str, Any]]:
         path = self.state_path
-        if not path.is_file():
-            return PluginsState()
+        if strict and path.is_symlink():
+            raise PluginStoreError("plugins.json is a symlink", code="read_failed")
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            logger.debug("Unreadable plugins.json at %s; using empty state", path, exc_info=True)
-            return PluginsState()
-        if not isinstance(raw, dict):
-            return PluginsState()
-        try:
-            return PluginsState.model_validate(raw)
-        except Exception:  # noqa: BLE001 — tolerate corrupt state without crashing startup
-            logger.debug(
-                "Invalid plugins.json schema at %s; using empty state", path, exc_info=True
-            )
-            return PluginsState()
+            return PluginsState.model_validate(raw), raw
+        except FileNotFoundError:
+            return PluginsState(), {}
+        except (OSError, ValueError) as exc:
+            # Tolerant discovery must not become permission to rewrite an
+            # unreadable file (potentially including existing OAuth settings).
+            if strict:
+                raise PluginStoreError("plugins.json is unreadable", code="read_failed") from None
+            logger.debug("Unreadable plugins.json at %s (%s)", path, type(exc).__name__)
+            return PluginsState(), {}
+
+    def load_state(self, *, strict: bool = False) -> PluginsState:
+        return self._read_state(strict=strict)[0]
 
     def save_state(self, state: PluginsState) -> Path:
+        return self._save_document(state.model_dump(mode="json"))
+
+    def _save_document(self, document: dict[str, Any]) -> Path:
         path = self.state_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(state.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
+        payload = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
         try:
             atomic_write_text(path, payload, mode=0o600)
         except OSError as exc:
@@ -794,6 +799,27 @@ class PluginStore:
         if changed:
             self.save_state(state)
         return changed
+
+    def ensure_builtin_enabled(self, plugin_id: str) -> bool:
+        """Enable a curated native plugin, returning whether its flag changed.
+
+        The short write lock covers read/merge/replace, not browser consent.
+        Absent/disabled and already-enabled are distinct; the latter never
+        rewrites operator configuration. No local bundle or MCP installer runs.
+        """
+        entry = get_curated_plugin(plugin_id)
+        if entry is None or entry.kind != "builtin":
+            raise PluginStoreError("Unknown built-in plugin", code="invalid_plugin")
+        with config_write_lock(self.config_root):
+            state, document = self._read_state(strict=True)
+            builtin = state.builtins.get(entry.id)
+            if builtin is not None and builtin.enabled:
+                return False
+            # Preserve unknown/forward-version fields and every unrelated
+            # setting instead of round-tripping through extra='ignore' models.
+            document.setdefault("builtins", {}).setdefault(entry.id, {})["enabled"] = True
+            self._save_document(document)
+            return True
 
     def set_enabled(
         self,

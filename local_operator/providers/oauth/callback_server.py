@@ -198,6 +198,10 @@ class LoginError(Exception):
     """Base error for interactive login failures."""
 
 
+class LoginDeniedError(LoginError):
+    """The provider returned a state-verified denial of authorization."""
+
+
 class LoginCancelledError(LoginError):
     """The user (or an abort signal) cancelled the login."""
 
@@ -826,7 +830,7 @@ class OAuthCallbackFlow(ABC):
         self._bound_port: int | None = None
         self._pending_auth_url: str | None = None
         self._captured: asyncio.Future[tuple[str, str]] | None = None
-        self._capture_error: asyncio.Future[str] | None = None
+        self._capture_error: asyncio.Future[str | LoginDeniedError] | None = None
         #: Resolved when a newer login asks this one to stand down over
         #: ``/cancel``. Separate from ``_capture_error`` because the outcome is
         #: a CANCELLATION, not a failure: hosts report the two differently, and
@@ -1114,7 +1118,7 @@ class OAuthCallbackFlow(ABC):
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
             elif error and denial is not None:
-                self._finish_error(denial)
+                self._finish_error(LoginDeniedError(denial) if error == "access_denied" else denial)
                 await self._respond(
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
@@ -1311,7 +1315,7 @@ class OAuthCallbackFlow(ABC):
         if self._captured and not self._captured.done():
             self._captured.set_result((code, state))
 
-    def _finish_error(self, message: str) -> None:
+    def _finish_error(self, message: str | LoginDeniedError) -> None:
         if self._capture_error and not self._capture_error.done():
             self._capture_error.set_result(message)
 
@@ -1588,7 +1592,7 @@ class OAuthCallbackFlow(ABC):
             # ``_captured`` and the manual-paste task both resolve to a
             # ``(code, state)`` tuple; only the string-valued futures below
             # describe a non-success.
-            if isinstance(task.result(), str):
+            if isinstance(task.result(), (str, LoginDeniedError)):
                 return 2 if task is self._cancelled else 1
             return 0
 
@@ -1599,6 +1603,8 @@ class OAuthCallbackFlow(ABC):
             if exc is not None:
                 raise exc
             result = task.result()
+            if isinstance(result, LoginDeniedError):
+                raise result
             if isinstance(result, str):
                 # Which future resolved decides the EXCEPTION TYPE: a
                 # superseded login is a cancellation (hosts report it quietly

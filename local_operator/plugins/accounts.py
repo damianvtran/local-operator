@@ -414,6 +414,7 @@ def upsert_plugin_account(
     *,
     label: str | None = None,
     make_default: bool | None = None,
+    preserve_existing: bool = False,
     config_root: Path | None = None,
     auth_store: AuthStore | None = None,
 ) -> PluginAccountSummary:
@@ -446,6 +447,12 @@ def upsert_plugin_account(
         ),
         None,
     )
+
+    if preserve_existing and existing_same is not None:
+        # Add-account is not reauthentication. An operator can choose the
+        # same identity in the browser; never replace its existing grant with
+        # this flow's (possibly narrower) tokens or change its label/default.
+        return summarize_credential_row(existing_same)
 
     email = str(payload.get("email") or "").strip()
     account_type = _coerce_account_type(payload.get("account_type"))

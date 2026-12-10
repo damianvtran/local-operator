@@ -2698,73 +2698,129 @@ class McpManager:
             self._rebuild_agent_names()
             return
 
+        declared: set[str] = set()
         disabled_servers, enabled_servers, virtual_overrides = load_mcp_server_filters(
-            self.cwd,
-            boundary=self._boundary,
+            self.cwd, boundary=self._boundary, declared_names=declared
         )
 
         for server in candidates:
             name = server.name
-            # Explicit user-configured server in mcp.json takes precedence.
-            if name in configs:
+            # An explicit MCP declaration owns the name even when disabled.
+            if name in configs or name in declared:
                 continue
             vcfg = self._build_virtual_server_config(server, virtual_overrides.get(name))
             if server_suppressed(name, vcfg, disabled=disabled_servers, enabled=enabled_servers):
                 continue
-
-            self._virtual_servers[name] = server
-            self._virtual_configs[name] = vcfg
-            self._sources[name] = f"builtin:{name}"
-            self._unregister_origins(name)
-
-            if server.status() != "connected":
-                self._tools_by_server.pop(name, None)
-                continue
-
-            prefix = mcp_tool_name_prefix(name)
-            try:
-                built_tools = server.build_tools(self._include_tool_intent)
-            except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
-                logger.warning("Virtual MCP server %r failed to build tools: %s", name, exc)
-                result.errors[name] = str(exc)
-                self._tools_by_server.pop(name, None)
-                continue
-
-            mounted: list[AgentTool] = []
-            for tool in built_tools:
-                raw_name = (
-                    tool.name[len(prefix) :]
-                    if tool.name.startswith(prefix) and len(tool.name) > len(prefix)
-                    else tool.name
-                )
-                if not tool_enabled_by_config(vcfg, raw_name):
-                    continue
-                origin = (name, raw_name)
-                wrapped = self._wrap_virtual_tool(name, raw_name, tool)
-                raw_vis = getattr(wrapped, "ui_visibility", None)
-                vis: tuple[str, ...] = DEFAULT_UI_VISIBILITY if raw_vis is None else tuple(raw_vis)
-                meta_entry: McpToolMeta = {
-                    "server_name": name,
-                    "mcp_tool_name": raw_name,
-                    "deferred": False,
-                    "virtual": True,
-                    "ui_resource_uri": wrapped.ui_resource_uri,
-                    "ui_visibility": vis,
-                }
-                if wrapped.mcp_meta:
-                    meta_entry["mcp_meta"] = wrapped.mcp_meta
-                self._meta_by_origin[origin] = meta_entry
-                self._origins_by_server.setdefault(name, set()).add(origin)
-                if "app" in vis:
-                    self._app_tools_by_server.setdefault(name, {})[raw_name] = wrapped
-                if "model" in vis:
-                    self._tool_by_origin[origin] = wrapped
-                    mounted.append(wrapped)
-
-            self._tools_by_server[name] = mounted
-            result.connected_servers.append(name)
+            self._register_virtual_server(server, vcfg, result)
 
         self._rebuild_agent_names()
+
+    def _register_virtual_server(
+        self, server: VirtualMcpServer, vcfg: VirtualMcpServerConfig, result: McpLoadResult
+    ) -> None:
+        """Register one native server through the same origin map as lazy MCP reads."""
+        name = server.name
+        self._virtual_servers[name] = server
+        self._virtual_configs[name] = vcfg
+        self._sources[name] = f"builtin:{name}"
+        self._unregister_origins(name)
+        self._tools_by_server.pop(name, None)
+        self._plugin_ui_cache.pop(name, None)
+
+        if server.status() != "connected":
+            return
+
+        prefix = mcp_tool_name_prefix(name)
+        try:
+            built_tools = server.build_tools(self._include_tool_intent)
+        except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
+            logger.warning(
+                "Virtual MCP server %r failed to build tools: %s", name, type(exc).__name__
+            )
+            result.errors[name] = "Native plugin failed to build tools"
+            return
+
+        mounted: list[AgentTool] = []
+        for tool in built_tools:
+            raw_name = (
+                tool.name[len(prefix) :]
+                if tool.name.startswith(prefix) and len(tool.name) > len(prefix)
+                else tool.name
+            )
+            if not tool_enabled_by_config(vcfg, raw_name):
+                continue
+            origin = (name, raw_name)
+            wrapped = self._wrap_virtual_tool(name, raw_name, tool)
+            raw_vis = getattr(wrapped, "ui_visibility", None)
+            vis: tuple[str, ...] = DEFAULT_UI_VISIBILITY if raw_vis is None else tuple(raw_vis)
+            meta_entry: McpToolMeta = {
+                "server_name": name,
+                "mcp_tool_name": raw_name,
+                "deferred": False,
+                "virtual": True,
+                "ui_resource_uri": wrapped.ui_resource_uri,
+                "ui_visibility": vis,
+            }
+            if wrapped.mcp_meta:
+                meta_entry["mcp_meta"] = wrapped.mcp_meta
+            self._meta_by_origin[origin] = meta_entry
+            self._origins_by_server.setdefault(name, set()).add(origin)
+            if "app" in vis:
+                self._app_tools_by_server.setdefault(name, {})[raw_name] = wrapped
+            if "model" in vis:
+                self._tool_by_origin[origin] = wrapped
+                mounted.append(wrapped)
+
+        self._tools_by_server[name] = mounted
+        result.connected_servers.append(name)
+
+    def native_plugin_mount(self, name: str, activate: bool = False) -> str:
+        """Inspect or refresh only one curated native mount; never connect a transport.
+
+        Check the live inventory AND disk: an MCP declaration added during OAuth
+        still owns its name. Only discover config here, not its tools or grants.
+        """
+        from local_operator.plugins.builtins import (
+            BUILTIN_PLUGIN_IDS,
+            create_builtin_virtual_server,
+        )
+
+        if self._disposed or name not in BUILTIN_PLUGIN_IDS:
+            return "unavailable"
+        config_root = Path(self.secret_base) if self.secret_base is not None else None
+        configs, _ = load_all_mcp_configs(
+            self.cwd, boundary=self._boundary, config_root=config_root
+        )
+        declared: set[str] = set()
+        disabled, enabled, overrides = load_mcp_server_filters(
+            self.cwd, boundary=self._boundary, config_root=config_root, declared_names=declared
+        )
+        if name in self._configs or name in configs or name in declared:
+            return "shadowed"
+        if any(server.name == name for server in self._explicit_virtual_servers):
+            return "shadowed"
+        server = create_builtin_virtual_server(name, config_root=config_root)
+        existing = self._virtual_servers.get(name)
+        if existing is not None and type(existing) is not type(server):
+            return "shadowed"
+        vcfg = self._build_virtual_server_config(server, overrides.get(name))
+        if server_suppressed(name, vcfg, disabled=disabled, enabled=enabled):
+            return "suppressed"
+        if not activate:
+            if existing is None:
+                return "available"
+            if existing.status() != "connected":
+                return "auth_required"
+            return "mounted" if self.get_server_tools(name) else "no_tools"
+        result = McpLoadResult()
+        self._register_virtual_server(server, vcfg, result)
+        self._rebuild_agent_names()
+        self._fire_tools_changed()
+        if name in result.errors:
+            return "unavailable"
+        if name not in result.connected_servers:
+            return "auth_required"
+        return "mounted" if self.get_server_tools(name) else "no_tools"
 
     async def _connect_round(
         self, configs: dict[str, MCPServerConfig], sources: dict[str, str]

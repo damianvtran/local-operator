@@ -1592,6 +1592,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # every interactive session while the stub-context QA passed. Appended last
     # for the same prefix reason as ``sessions``.
     "integrations",
+    # Owner-only lifecycle: the warm factory does not hold a live typed turn
+    # or the MCP manager that is later attached to this Session.
+    "plugins",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the
@@ -20525,6 +20528,47 @@ class Session:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
+    def _plugin_setup_authority(
+        self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
+    ) -> str:
+        """Use the current local owner's own request, not model assent or history."""
+        if not self._owner_prompt_consent or not self._profile_owner_consent():
+            return "not_requested"
+        if self._run_input_surface not in {"desktop", "tui"}:
+            return "local_browser_required"
+        if (
+            not self._has_local_foreground_approval_input()
+            or self._run_last_trigger != TRIGGER_TYPED
+            or not self._run_owner_texts
+            or self._run_owner_turn_admission is None
+            or self._run_owner_turn_admission != self._owner_turn_admission
+            or self._job_id is not None
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+        ):
+            return "not_requested"
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+        from local_operator.guardrails.provenance import session_lineage
+
+        query = self._run_owner_texts[-1]
+        requested = requested_plugin_setup(query).get(plugin_id)
+        if requested is None:
+            return "not_requested"
+        if operation == "connect" and (
+            requested.action == "install" or add_account != (requested.action == "add")
+        ):
+            return "not_requested"
+        if not requested.bundles.issuperset(bundles):
+            return "not_requested"
+        # An agent-opened session can otherwise carry a seemingly typed turn.
+        # Use the same durable lineage proof as the owner-turn witness.
+        _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
+        return "allowed" if operator_opened else "not_requested"
+
+    def _native_plugin_mount(self, plugin_id: str, activate: bool) -> str:
+        manager = self.mcp_manager
+        return manager.native_plugin_mount(plugin_id, activate) if manager else "unavailable"
+
     def _profile_owner_consent(self) -> bool:
         """Only a top-level owner's clean run may authorize account writes."""
         return bool(
@@ -29420,6 +29464,16 @@ class Session:
             note_waiting=self._note_waiting,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
+            plugin_setup_authority=(
+                self._plugin_setup_authority
+                if self._owner_prompt_consent
+                and not self._parent_session_id
+                and self._job_id is None
+                and self._confinement_root is None
+                and self._shell_write_root is None
+                else None
+            ),
+            native_plugin_mount=self._native_plugin_mount,
             cwd=self._cwd,
             # This builder is the real per-turn host boundary, including child
             # sessions. Repeated provider/tool batches share this one context;

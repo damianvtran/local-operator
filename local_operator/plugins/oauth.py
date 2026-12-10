@@ -95,9 +95,9 @@ DEFAULT_OAUTH_BROKER_URL = "https://api.radienthq.com"
 #: Public Google Desktop OAuth client ID (empty until pinned; broker mode lazily
 #: discovers the active client_id from ``GET {broker_url}/v1/oauth/broker/config``).
 DEFAULT_GOOGLE_WORKSPACE_CLIENT_ID = ""
-#: Public Microsoft Entra multi-tenant + personal Desktop client UUID (empty until
-#: pinned; overridable via ``LOCAL_OPERATOR_MS_OAUTH_CLIENT_ID`` or plugin settings).
-DEFAULT_MICROSOFT_365_CLIENT_ID = ""
+#: Public Radient Cloud Entra Desktop app in the Radient Customer Apps tenant.
+#: Its native redirect registration is ``http://localhost`` (root path).
+DEFAULT_MICROSOFT_365_CLIENT_ID = "ce6f7818-fa68-4063-ae88-5c4888bc4f9f"
 DEFAULT_MICROSOFT_TENANT_ID = "common"
 
 GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -231,6 +231,7 @@ class MicrosoftOAuthClient:
     token_url: str = ""
     jwks_url: str = MICROSOFT_JWKS_URL
     mode: Literal["public_pkce"] = "public_pkce"
+    callback_path: str = "/callback"
 
     def __post_init__(self) -> None:
         if not self.authorize_url:
@@ -549,6 +550,10 @@ async def fetch_broker_google_client_id(
     return client_id
 
 
+class GoogleBrokerDisabledError(ConfigurationError):
+    """The broker advertised the provider but has not enabled OAuth for it."""
+
+
 def _extract_broker_google_client_id(doc: Mapping[str, Any], base_url: str) -> str:
     providers = doc.get("providers")
     gw = providers.get("google-workspace") if isinstance(providers, Mapping) else None
@@ -559,7 +564,7 @@ def _extract_broker_google_client_id(doc: Mapping[str, Any], base_url: str) -> s
             "or configure BYO OAuth credentials in Google Workspace plugin settings."
         )
     if gw.get("enabled") is not True:
-        raise ConfigurationError(
+        raise GoogleBrokerDisabledError(
             f"Google Workspace OAuth broker at {base_url} is currently disabled. "
             f"Configure BYO Google OAuth credentials ({GOOGLE_OAUTH_CLIENT_ID_ENV} and "
             f"{GOOGLE_OAUTH_CLIENT_SECRET_ENV}) or enable the broker provider."
@@ -680,11 +685,8 @@ def resolve_microsoft_oauth_client(
     override_auth_url = str(override.get("authorize_url") or "").strip()
     override_jwks_url = str(override.get("jwks_url") or "").strip()
 
-    client_id = (
-        override_client_id
-        or os.environ.get(MS_OAUTH_CLIENT_ID_ENV, "").strip()
-        or DEFAULT_MICROSOFT_365_CLIENT_ID.strip()
-    )
+    custom_client_id = override_client_id or os.environ.get(MS_OAUTH_CLIENT_ID_ENV, "").strip()
+    client_id = custom_client_id or DEFAULT_MICROSOFT_365_CLIENT_ID.strip()
     if not client_id:
         raise ConfigurationError(
             "Microsoft 365 OAuth client_id is not configured. Set "
@@ -702,6 +704,8 @@ def resolve_microsoft_oauth_client(
     return MicrosoftOAuthClient(
         client_id=client_id,
         tenant_id=tenant_id,
+        # Preserve existing custom registrations; the packaged app uses root.
+        callback_path="/callback" if custom_client_id else "/",
         authorize_url=(
             _validate_endpoint_url(override_auth_url, label="Microsoft authorize URL")
             if override_auth_url
@@ -1185,6 +1189,7 @@ class GoogleWorkspaceOAuthFlow(OAuthCallbackFlow):
                 callback_hostname="127.0.0.1",
                 callback_path="/oauth2callback",
                 provider_label="Google Workspace",
+                callback_denial_message="Google did not authorize this sign-in.",
             ),
             callbacks,
             open_browser=open_browser,
@@ -1313,8 +1318,9 @@ class Microsoft365OAuthFlow(OAuthCallbackFlow):
             CallbackFlowOptions(
                 preferred_port=0,
                 callback_hostname="localhost",
-                callback_path="/callback",
+                callback_path=client.callback_path,
                 provider_label="Microsoft 365",
+                callback_denial_message="Microsoft did not authorize this sign-in.",
             ),
             callbacks,
             open_browser=open_browser,
@@ -1428,6 +1434,7 @@ async def connect_plugin_account(
     reauth_account_id: str | None = None,
     replace_bundles: bool = False,
     make_default: bool | None = None,
+    preserve_existing: bool = False,
     callbacks: LoginCallbacks | None = None,
     open_browser: Callable[[str], None] | None = None,
     signal: AbortSignal | None = None,
@@ -1441,8 +1448,9 @@ async def connect_plugin_account(
     callback listener or opening a browser. When ``reauth_account_id`` is set
     and ``replace_bundles=False`` (default), newly requested bundles are merged
     with the existing account's granted bundles so incremental scope upgrades
-    do not wipe previously consented permissions. Returns a strictly token-free
-    :class:`PluginAccountSummary`.
+    do not wipe previously consented permissions. Set ``preserve_existing`` for
+    add-only onboarding, where selecting an existing identity must not change its
+    grant. Returns a strictly token-free :class:`PluginAccountSummary`.
     """
     canonical = normalize_plugin_auth_provider(provider)
 
@@ -1521,6 +1529,7 @@ async def connect_plugin_account(
         credential,
         label=label,
         make_default=make_default,
+        preserve_existing=preserve_existing,
         config_root=config_root,
         auth_store=auth_store,
     )

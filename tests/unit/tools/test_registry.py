@@ -148,6 +148,9 @@ def _engine_context(**kwargs) -> ToolContext:
         # ``integrations`` (Team Integrations, RFC §8.1) is createIf-gated on
         # the session's consent seam — presence-only here, like the doors above.
         integration_consent=object(),
+        # Presence-only as with the other owner capabilities; no config writes.
+        plugin_setup_authority=lambda *_: "not_requested",
+        native_plugin_mount=lambda *_: "unavailable",
     )
     base.update(kwargs)
     return ToolContext(cwd=".", **base)
@@ -322,6 +325,12 @@ def test_default_set_drops_no_reply_without_the_quiet_end_door() -> None:
     assert without == [name for name in withdoor if name != "no_reply"]
 
 
+def test_plugins_follows_owner_capability() -> None:
+    """A normal default or a tools allowlist cannot invent host authority."""
+    assert [tool.name for tool in create_tools(_engine_context(), ["plugins"])] == ["plugins"]
+    assert not create_tools(_engine_context(plugin_setup_authority=None), ["plugins"])
+
+
 def test_notify_follows_the_inbox_door_and_nothing_else() -> None:
     """The door is the session's ONE availability fact for ``notify``.
 
@@ -362,19 +371,21 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
     opt-in builder-only tail. The async music tools (``generate_music``,
     ``modify_music``, ``music_status``) appended after that, then ``integrations``
     (Team Integrations provisioning, createIf-gated and deferred), and ``guard``
-    (Radient Guard, createIf-gated on Team + an org-raised prompt, deferred) is
-    the newest."""
-    assert list(TOOL_BUILDERS)[-1] == "guard"
-    assert DEFAULT_TOOL_NAMES[-1] == "guard"
-    assert list(TOOL_BUILDERS)[-2] == "integrations"
-    assert DEFAULT_TOOL_NAMES[-2] == "integrations"
-    music = ["generate_music", "modify_music", "music_status"]
-    assert list(TOOL_BUILDERS)[-5:-2] == music
-    assert DEFAULT_TOOL_NAMES[-5:-2] == music
-    builders = list(TOOL_BUILDERS)[:-5]
-    assert DEFAULT_TOOL_NAMES[-7:-5] == ["profile_proposal", "skill"]
-    assert builders[-2:] == ["profile_proposal", "skill"]
-    builders, defaults = builders[:-2], DEFAULT_TOOL_NAMES[:-7]
+    (Radient Guard, createIf-gated and deferred) preceded the newest tail,
+    ``plugins`` (deferred native provider onboarding)."""
+    tail = [
+        "profile_proposal",
+        "skill",
+        "generate_music",
+        "modify_music",
+        "music_status",
+        "integrations",
+        "guard",
+        "plugins",
+    ]
+    assert list(TOOL_BUILDERS)[-len(tail) :] == tail
+    assert DEFAULT_TOOL_NAMES[-len(tail) :] == tail
+    builders, defaults = list(TOOL_BUILDERS)[: -len(tail)], DEFAULT_TOOL_NAMES[: -len(tail)]
     assert defaults[-1] == "notify"
     assert builders[-1] == "notify"
     assert defaults[-2] == "artifact_data"

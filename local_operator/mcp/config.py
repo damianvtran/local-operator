@@ -541,12 +541,16 @@ def load_mcp_server_filters(
     *,
     boundary: Path | None = None,
     config_root: Path | None = None,
+    declared_names: set[str] | None = None,
 ) -> tuple[set[str], set[str], dict[str, dict[str, Any]]]:
     """Read ``disabledServers``, ``enabledServers``, and ``virtualServers`` overrides.
 
     Uses the exact same Local Operator config files and ``boundary`` clipping
     semantics as :func:`load_all_mcp_configs`, so virtual servers honor the
     same enable/disable/tool/ownTurnOnly controls as file-backed servers.
+    Optionally collect explicit Local Operator server names, including disabled
+    or invalid entries: a native plugin cannot take over that name just because
+    the declared server is not connected.
     """
     root = Path(cwd).expanduser()
     world: Path | None = None
@@ -585,6 +589,8 @@ def load_mcp_server_filters(
         doc = _read_json(path)
         if doc is None:
             continue
+        if declared_names is not None:
+            declared_names.update(_local_operator_servers(doc))
         disabled.update(_string_list(doc.get("disabledServers")))
         enabled.update(_string_list(doc.get("enabledServers")))
         raw_virtual = doc.get("virtualServers")

@@ -2683,6 +2683,17 @@ class ToolContext(BaseModel):
     # Resolve once at the host boundary so an injected/configured root cannot
     # drift to the process-global default on a later tool invocation.
     memory_config_dir: str | None = None
+    # Host-owned onboarding capability, absent on delegated/SDK/bounded runs.
+    # Arguments describe the requested effect; the host checks its own current
+    # typed input before authorizing any account-wide mutation.
+    plugin_setup_authority: Callable[[str, str, bool, tuple[str, ...]], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # Inspect (False) or activate (True) one native server in this session's
+    # existing lazy MCP registry; the tool cannot choose a manager or config.
+    native_plugin_mount: Callable[[str, bool], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     # Which BACKGROUND JOB this execution belongs to, so a host can scope an
     # approval decision to the work that provoked it instead of to every
     # request that follows. ``None`` is the foreground: the session's own turn.

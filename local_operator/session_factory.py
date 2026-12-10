@@ -4344,6 +4344,12 @@ def _is_recommendation_eligible(
     if not name:
         return True
     user_intent = _strip_generated_worker_preamble(query)
+    if name == "plugins" and kind in {"guide", "tool"}:
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+
+        return bool(requested_plugin_setup(user_intent)) and (
+            kind == "guide" or tool_names is None or "plugins" in tool_names
+        )
     if kind == "guide":
         if name == "inline-ui":
             return inline_ui_eligible
@@ -4784,6 +4790,20 @@ async def _select_knowledge_block(
     # not starve the line the trigger exists to deliver. Vendor answers keep
     # their own late-first order after it.
     answers: list[Any] = []
+    # Offer the native setup guide even if the semantic classifier is disabled
+    # or times out. The shared eligibility predicate also keeps both the guide
+    # and deferred tool out of ordinary mail reads/sends/reauth suggestions.
+    plugins_guide = hooks.guides_by_name.get("plugins")
+    if plugins_guide is not None and _eligible_resource(plugins_guide):
+        answers.append(
+            _DeterministicRecommendation(
+                resources=(
+                    _ClassificationCandidate(
+                        "guide", "plugins", plugins_guide.description, "guide://plugins"
+                    ),
+                )
+            )
+        )
     # Deliberate memory intent has a zero-provider fallback: the first save has no
     # bank to match, and classification may be disabled or unavailable. It rides
     # the same cap/dedupe and append-only state tail as every resource suggestion.
@@ -7266,26 +7286,36 @@ async def wire_mcp_into_session(
     # Once the manager exists, compaction-time reselection sees reloads. The
     # already frozen first-task block remains byte-stable until compaction.
     knowledge_hooks.mcp_catalogue = lambda query: render_mcp_catalogue(manager, query)
+
     # Same freshness, for the classification roster. ``_seed_mcp_routing`` fills
     # the names from the config before any connection work; the manager's own
     # list is the configured set as it stands NOW, so a reload between the two
     # cannot leave the catalogue naming a server the roster does not offer. The
     # roster's cache key includes these names, so the refresh is what rebuilds
     # it.
-    all_server_names = tuple(manager.get_all_server_names())
-    knowledge_hooks.mcp_server_names = all_server_names
-    get_server_cfg = getattr(manager, "get_server_config", None)
-    knowledge_hooks.deferred_mcp_server_names = tuple(
-        name
-        for name in all_server_names
-        if not bool(
-            getattr(
-                get_server_cfg(name) if callable(get_server_cfg) else None, "preload_tools", False
+    def refresh_catalogue_names() -> None:
+        # A native install can add a server name to a previously empty manager
+        # mid-turn. The live resolver sees it immediately; update future hints
+        # without reconnecting any transport or publishing extra schemas.
+        all_server_names = tuple(manager.get_all_server_names())
+        knowledge_hooks.mcp_server_names = all_server_names
+        get_server_cfg = getattr(manager, "get_server_config", None)
+        knowledge_hooks.deferred_mcp_server_names = tuple(
+            name
+            for name in all_server_names
+            if not bool(
+                getattr(
+                    get_server_cfg(name) if callable(get_server_cfg) else None,
+                    "preload_tools",
+                    False,
+                )
             )
         )
-    )
+
+    refresh_catalogue_names()
 
     def on_tools_changed(new_mcp_tools: list[AgentTool]) -> None:
+        refresh_catalogue_names()
         # Reconnects and tools/list_changed can replace AgentTool objects. Keep
         # the selected origins and swap in only their fresh schemas.
         # Preload FIRST, so a reconnect that brings a previously-deferred opted-in
