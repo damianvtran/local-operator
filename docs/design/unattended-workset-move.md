@@ -1,273 +1,405 @@
-# Unattended working-set move: design note (architect, lopdev)
+# Unattended working-set move: design note v2 (architect, lopdev)
 
 Base: `origin/main` @ `10edea9a3` (pyproject 0.120.2). Read-only: `git show`, no build, no tests, no
-session or grant touched. Project `mesh-unattended-workset-move`. Out of scope: #5080, #4403.
+session, grant or approval touched. Project `mesh-unattended-workset-move`. v1 is on
+`docs/unattended-workset-move-note` @ `f9260d342`. This v2 folds in the manager's six rulings.
+**Status: C4 initial RFC. It is not a go for code.** Out of scope: #5080, #4403.
 
-## 1. What refuses today, and the consent model as found
+**v1 pilot scope:**
+- **Covered:** Mac (presence-key operator) as source → a paired headless node as destination, moving
+  the agent's own session, started on the source.
+- **Not covered by standing authority:** reverse moves (headless source), recall (`--to local`) and
+  destination-initiated pulls. Each needs its own legitimate signer path first (§3.6).
 
-**The refusal is in the CLI, not on the owner.** `consent_declined.reason = "agent_shell"` is produced by
-`cli.py` alone, at three sites. Each returns `working_set_unconfirmed` with `changed:false`:
+## 1. As found
 
-| Site (origin/main) | Trigger |
-|---|---|
-| `cli.py:8163-8181` → `_sessions_move_agent_digest_declined` `:8566-8603` | `--confirm-working-set <digest>` from an agent shell when the destination-aware preflight shows the plan carries files, or cannot judge it |
-| `cli.py:8245-8277` → `_sessions_move_yes_declined` `:8427`, check `:8492-8494` | `--yes` from an agent shell, whatever the plan |
-| `cli.py:8278-8292` | y/N prompt in an agent shell when `carries_files` is set (an agent can fake a tty) |
+**The `agent_shell` refusal is a CLI hint, not enforcement.** `cli.py` produces
+`working_set_unconfirmed` (`changed:false`, `consent_declined.reason="agent_shell"`) at three sites:
+- `:8163-8181` → `_sessions_move_agent_digest_declined` `:8566-8603` (`--confirm-working-set`);
+- `:8245-8277` → `_sessions_move_yes_declined` `:8492-8494` (`--yes`);
+- `:8278-8292` (the tty prompt).
 
-`in_agent_shell()` (`agent_shell.py:194`) reads an environment marker. The code calls it **advisory**
-(`cli.py:8454-8463`): "defence in depth, never a security boundary; the receiver's own `workset_import`
-grant stays the enforcement point." `_sessions_move_declined` (`:8530-8555`) sets
-`operator_confirmation_required` only for `agent_shell` and points at three operator surfaces
-(`:8377-8396`): `desktop_move_card`, the operator's own `lop sessions move …`, and `--dry-run`. So today
-an agent can move a session only with `--without-working-set`, which leaves the files behind. Carrying the
-files always needs a human at the desktop card or a terminal.
+`in_agent_shell()` (`agent_shell.py:194`) reads an environment marker that any same-user process can
+unset. The code itself calls it "advisory … never a security boundary" (`cli.py:8454-8463`). This design
+neither relies on it nor strengthens it. **Old attended flows gain no stronger authorization from this
+work.**
 
-**The owner checks a digest, not who sent it.** `_workset_gate_full` (`mobility.py:5119-5226`) refuses
-`working_set_unconfirmed` when no `confirm` is given (`:5209`). It refuses `working_set_changed` when the
-digest does not match the current scope (`:5212`, with the narrowing rule) and `working_set_over_cap`
-when over the cap (`:5220`). The scope digest (design §3.5) "proves nothing about who sends it" and can be
-read by any `move`-capable destination. `consent.surface` (`mobility.py:295-303`, `:4793-4826`) is a
-claimed token used only to attribute the audit row. The gate runs at three points:
-- P1, before the retire (`:6179-6226`). This includes a queued move's resume, which reuses the consent
-  stored in the queue record (`move_queue.py:292-298`).
-- P3, on the quiet tree (`:6550-6560`).
-- A `session.workset.consent` audit row before staging (`:6562-6580`).
+**The owner checks a digest, not who sent it.** `_workset_gate_full` (`mobility.py:5119-5226`) does
+digest equality only (`:5209`, `:5212`, `:5220`). The scope digest is readable by any `move`-capable
+peer and "proves nothing about who sends it" (design §3.5). `consent.surface` is a claimed audit token
+(`mobility.py:295-303`). The gate runs at:
+- P1, before the retire (`:6179-6226`), including a queued resume that reuses the stored consent
+  (`move_queue.py:292-298`);
+- P3 (`:6550`);
+- the consent audit row (`:6562-6580`).
 
-**Import is a separate, unsigned grant.** `workset_import` is a member capability that the destination
-writes into its own record for the source device (`workset_move.py:103-166`; `types.py`
-`SELF_DECIDED_SCOPES`, `relay.set_member_capabilities` `:3137`). It is not implied by `admin`
-(`types.py:216-224`). Today it is granted only with `lop network member grant`; no desktop route does it.
-It is re-read before W1, each plan, each fetch and the restore (`destination_transfer` `:1206-1260`,
-`_import_still_authorised` `:1765-1790`).
+**The owner accepts a missing import answer as "yes".** It treats the destination's import answer as
+`raw_ws.get("import") is not False` (`mobility.py:6205`), so an absent answer counts as importable.
 
-**Owner-side egress is bound per move.** `_authorised_journal` (`workset_move.py:573-626`) checks the
-authenticated `to_device`, the lease epoch and the binding digest. `_audit_workset_serve` (`:758-800`)
-writes the required audit row before any byte, and each chunk re-checks `admits_required` (`:908-960`).
+**Import is a member-row capability.** `workset_import` is a `SELF_DECIDED_SCOPES` member capability
+that the destination writes into its own record (`workset_move.py:103-166`; `types.py:216-224`). It is
+granted by CLI only, unsigned. The destination re-reads it at W1, plan, fetch and restore
+(`destination_transfer` `:1206`, `_import_still_authorised` `:1765-1790`).
 
-**The agent tool cannot move a session to another device.** `sessions op=move` accepts only `cwd`
-(`tools/builtin.py:19486`, `_sessions_move` `:24287`).
+**The transaction gap, which corrects v1:**
+- W1-W5 (fetch and bundle verify into staging) run before commit.
+- `restore_arrived` runs **after `done`/commit** (`mobility.py:2862-2878`; design `move-working-set.md`
+  §4 phase 4, lines 382-390).
+- A restore failure becomes `pending_restore`, and **the engage still runs**: the active-arrival engage
+  at `:2896-2930` does not check it.
+- `serve_plan` *narrows* a history-secret worktree to `left_behind` and serves the rest
+  (`workset_move.py:629-730`).
+- So "every failure is `changed:false`" was false in v1.
 
-**No existing authority proves export:**
+**Existing signed machinery this design reuses:**
+- **Approvals spine.** Typed ops (`approval_ops.py:1-60`, `_PROVIDERS` `:75`), presence-gated
+  `approvals.sign_decision` (`:1131`), re-verified per use (`verify_for_run` `:2235`).
+- **Standing-permission precedent.** `credentials/inheritance.py` ("UNTIL REVOKED"; an agent may ask but
+  not approve).
+- **Root-owned operator anchor** (`operator/trust.py:1-40`). Installed on a node by the onboarding
+  runner's `anchor` step (`onboard.py:27,2018-2090`; needs sudo, `:1449`).
+- **Operator-signed statements verified by a node against that anchor.** The refresh-delegation
+  statement and its signed deny "can only reduce" (`operator/verify.py:406-470,591-640`).
+- **Onboarding `grants` step.** Runs `lop network member grant … approve unattended` on the node over
+  SSH from the signed `device_onboard` card (`onboard.py:2168-2230`; `what.grant`
+  `onboard_approvals.py:558`).
+
+**No existing grant's scope proves export:**
 - `move`: the `admin` role carries it.
 - `unattended`: means "start sessions here".
 - `workset_import`: the receiving side's decision.
-- `file_device_approval`: dormant, tied to the purpose `future_live_mentioned_file_access`
-  (`file_device_approval.py:47-49`).
-- Credential inheritance: its scope is a provider login.
-- The digest and the surface token: claimed, not verified.
+- `file_device_approval`: dormant and purpose-bound.
+- Inheritance: a login.
+- The node2 import "yes" is a destination grant, not a source export.
 
-## 2. State and authority table
+## 2. Authority table
 
-| Decision | Who decides | Per move or standing | Where it is recorded and signed | Agent alone |
+| Decision | Signer / decider | Per move or standing | Recorded where | Agent alone |
 |---|---|---|---|---|
-| Destination may receive files (import) | Destination operator | Standing until revoked | Destination's member row `workset_import` (unsigned record write); re-read at W1, plan, fetch and restore | Cannot use it to export. Could self-grant on its own host (pre-existing, §8 Q4) |
-| **Source may send files to D (export), new** | Source operator | **Standing until revoked** | Typed approval `workset_export` on the source, signed by the presence-gated operator key (`approvals.sign_decision`) | **Cannot sign. Can file the request card only** |
-| Move this session now, at the next safe point | Agent (tool) or a human surface | Per move | Owner's queue record plus an owner-local intent (§3) | Yes. That is the whole point |
-| Scope for this move | Owner (computed) | Per move, fixed at enqueue | Digest in the queue record and the consent audit row | Cannot widen it |
-| Single owner / handoff | Owner then destination | Per move | Lease epoch, journal, tombstone (`_EXCLUSIVE_MOVE_CAPABILITY` `mobility.py:1639`) | None |
+| **Move trust: source S → peer D, workspaces W** (one switch, one card) | S's operator, presence key (Touch ID) or certified phone (`verify_device_cert`). File-only keys refused | Standing until revoked | Typed approval `workset_move_trust` on S (signed `what`); applied slot with a generation on S | Cannot sign or file. Gets BLOCKED plus a setup pointer |
+| **D accepts S's files for W** (headless import) | The same signature, verified **by D** against D's installed anchor | Standing until revoked | D's own record: `workset_import` row **plus** a signed-statement slot; D's Ed25519-signed ack stored on S | None |
+| Revoke either half | S's operator (app switch off) or D locally | Immediate, dominant generation | Deny generation on S; deny statement to D plus ack | None |
+| Move this session now | Agent tool (own session) or an attended surface | Per move | Owner-local intent plus queue record (§3.3) | Yes, the request only |
+| Scope of this move | Owner computes it at queue time | Per move, frozen | Queue record (§3.4) | Cannot widen it |
+| Single owner / handoff | Owner, then D | Per move | Lease epoch, journal, tombstone (`mobility.py:1639`) | None |
 
-## 3. Design choice
+## 3. Design
 
-**Recommendation: one new typed approval op, `workset_export`, on the existing approvals spine. The
-owner's gate uses it in place of the per-move digest, strictly all-or-nothing.** This mechanism already
-signs standing, owner-local authority:
-- `approval_ops` registry (`approval_ops.py:1-60`, `_PROVIDERS` `:75`).
-- Presence-gated `sign_decision`, verified on every use. The precedents are
-  `credentials/inheritance.py` (a permission that lasts "UNTIL REVOKED", where "an agent can ask, and
-  cannot approve") and `consent.verified_permission` (`:711`).
-- The app already renders typed cards (`mesh-approvals-tray.tsx`) and signs them through
-  `/approve-operation`.
+### 3.1 Choice
 
-So this is a new **scope** on an existing operator-signed mechanism, not a new trust regime. I checked
-every existing grant (list at the end of §1); none of their scopes proves export.
+**One typed approval op, `workset_move_trust`, on the existing approvals spine.**
+- One presence signature on the source authorizes **both** halves:
+  - S's export, checked by S's owner gate;
+  - D's import, verified on D against its root-pinned anchor and acknowledged durably.
+- The per-move digest stays a **scope binder**, never authority.
+- Standing moves are strict: all files or nothing.
 
-Rejected alternatives:
-- **A member capability `workset_export`.** It is the smallest code change, but it is an unsigned record
-  write that any same-user process, including the agent's shell, can make. It fails "an agent's claim
-  cannot stand in".
-- **Letting `workset_import` plus `move` suffice.** Explicitly excluded.
-- **A digest the agent passes.** Same weakness as today's advisory marker.
+**Rejected alternatives:**
+- **Member capability `workset_export`.** Unsigned and agent-writable.
+- **`workset_import` + `move` as export.** Ruled out.
+- **An agent-passed digest.** Public.
+- **A device-wide grant.** Ruling 2.
+- **SSH-only onboarding `grants`.** It cannot revoke after onboarding, and it never reaches
+  already-paired nodes.
 
-**What the approval signs** (the immutable `what` block, digest-bound):
-- Source device id and network id.
-- Destination device id, its **full Ed25519 key** and its stable admission identity. The network epoch is
-  left out on purpose, so an unrelated member removal does not void the approval.
-- Purpose `session_move_workset_export` and the policy `strict`.
-- `file_only_signing = False`: a machine whose operator key is file-only cannot mint this approval
-  (fail closed).
+### 3.2 One-time setup, in the app (ruling 1)
 
-`apply` writes the current state, with a generation, to `<config>/network/workset-export.json`.
-Revocation writes a newer, dominant `revoked` generation, the way `file_device_approval` keeps a denial
-ahead of a rolled-back file. Revoke needs no signature, because it is the safe direction.
+The setup lives in **Device settings for an already-paired device** (`mesh-card.tsx` peer card). The same
+control is offered as the last step of trusted-device onboarding.
 
-**One-time setup, in the app, with no CLI:**
-1. The operator opens the destination's peer card (`mesh-card.tsx`) and switches on "Send working files
-   to node2 when a conversation moves there".
-2. That files the card; Touch ID (or a paired phone signer, `operator_device_pair`) signs it through
-   `/approve-operation`.
-3. Switching the toggle off revokes it.
+1. The operator turns on "Let conversations move to **node2** with their files", then ticks workspaces
+   by plain label ("local-operator", "local-operator-ui"). The app shows no git remotes and no paths.
+2. The backend files one `workset_move_trust` card. It is signed once through the existing
+   `/approve-operation` route (Touch ID, or the paired phone).
+3. `apply`:
+   - writes S's slot;
+   - sends the signed record to D over a new mesh op `net_workset_trust {grant}`;
+   - stores D's signed ack.
+   The switch reads "On: node2 confirmed at 14:02" only once that ack is held. Until then it reads
+   "Waiting for node2", never "granted".
+4. Turning it off writes S's deny generation and sends `{revoke}`. S's export authority ends at once,
+   whatever D answers. D's import ends when D acks.
 
-If the agent asks while no approval exists, the tool refuses with `export_not_approved` and files the same
-request card, so the next step is one tap in the Approvals tray. Nothing is signed by the agent.
+**During an authorized move there is no prompt, click or terminal.**
 
-**The agent's request.** `sessions op=move` accepts `to=<device>`, for its **own** session only:
-- The tool calls `mobility.request_move(own_id, to, queue=True, standing=True, consent_surface="agent-tool")`.
-- The owner relay records an **owner-local intent** for the attempt or request id. The invite's
-  `working_set` frame carries `mode:"standing"` only as a correlation marker.
-- `_source_prepare` uses standing authority only when the prepare matches an intent this owner created
-  locally. A destination-initiated pull can never use it.
-- The queue (`move_queue.enqueue` at `mobility.py:6388`) waits for the turn boundary, exactly as with
-  `--queue`.
+### 3.3 Workspace identity the agent cannot widen (ruling 2)
 
-**At enqueue (P1)** the owner:
-1. Loads and re-verifies the approval for the **authenticated link peer** (`link.device_id` plus the
-   link's key; never a frame field).
-2. Computes the manifest.
-3. Requires a **whole** carry:
-   - `carries_files` is true;
-   - no worktree is `left_behind`;
-   - `excluded` is empty;
-   - `cwd_gap` is false;
-   - not `over_cap`;
-   - the destination's prepare says `import ≠ false` and version ≥ `WORKSET_TRANSFER_MIN_VERSION`.
-4. Stores the scope digest **it computed** in its queue record.
+**What the app shows and sends.** The backend offers candidate workspaces it computed itself: the primary
+repositories of this device's sessions, under `mesh.move.working_set_roots`. Each is an opaque
+`workspace_id` with a label. The renderer sends only ids it was given. The backend resolves each id
+again from its own data when filing. So a renderer flag, name, path or URL cannot add a repository.
 
-Dependency-tree recipes (#4403) do not count as left-behind work.
+**What the card signs**, per workspace:
+- `primary` = the home-relative realpath of the repository's git common dir;
+- `anchor_commit` = a root commit (`rev-list --max-parents=0`) of the default branch at approval time;
+- the label, for display only.
 
-**Re-checks after queueing.** The same verification and the whole-carry check run at:
-- the resume P1;
-- P3 on the quiet tree, where the scope must equal the stored digest, otherwise `working_set_changed`;
-- each `serve_plan` (W2), where a history-secret or unscannable hit **refuses** in strict mode instead of
-  narrowing (today it narrows, at `workset_move.py:680-730`);
-- each `serve_fetch` chunk, beside `admits_required`.
+**What a worktree must satisfy, checked by the gate and by D:**
+1. Its `git rev-parse --git-common-dir` realpath equals the signed `primary`.
+2. `anchor_commit` exists in that repository.
+3. `anchor_commit` is an ancestor of the snapshot HEAD.
 
-The consent and serve audit rows gain `authority: "standing:<approval_id>@<generation>"`. That is written
-evidence, unlike today's claimed surface token.
+**Why this cannot be widened:**
+- The remote URL, repository name and path arguments are never consulted for authority.
+- A different repository, or a fork at another path, fails check 1.
+- A repository swapped in at the same path fails check 2.
+- An orphan or unrelated-history branch fails check 3, and the move is **blocked**, not widened.
+- New worktrees *of an approved repository* are in scope by design.
 
-**Carry and resume.** Unchanged PR B mechanics:
-- snapshot (P4), bundle and plan, audit before bytes, fetch;
-- commit and tombstone (single owner, the same session id);
-- promote, then `restore_arrived`, where the destination re-checks its own import grant;
-- the active-arrival engage and one continuation note (`_arrival_active` `mobility.py:5691`,
-  `_arrival_resume_note` `:3048`);
-- cwd retargeted to the restored worktree (`workset_move._retarget_cwd` `:1792`).
+Same-user filesystem tampering is outside the existing threat model (`approval_ops.py:28-31`;
+`file_device_approval.py` "not protection against … same OS account").
 
-The source worktree is marked, never deleted (§8.6). The CLI's agent-shell refusals stay as they are,
-because a digest is still not standing consent.
+### 3.4 Request, queue and what is frozen (rulings 2 and 3)
 
-## 4. Failure semantics: all refuse with `changed:false`, and the session and files stay on the source
+**The request.** `sessions op=move to=<device>` (adds `to` to `tools/builtin.py:19486`) applies to the
+calling session only. It queues through `request_move(queue=True)`. The owner records an
+**owner-local intent** (attempt plus request id). A peer frame can echo it but never create it, so
+standing authority never applies to a pull.
 
-| Case | Where it fails | Bytes | Surfaced |
-|---|---|---|---|
-| No approval / wrong signer / file-only key | Tool pre-check, then P1 (`export_not_approved`) | none | Tool result plus a request card in Approvals |
-| Revoked before resume | Resume P1 → queue `failed` | none | Queue record (`move_queue` FAILED detail), desktop queued-move chip, session notice (§8 Q5) |
-| Revoked mid-transfer | `serve_plan`/`serve_fetch` re-check → existing pre-commit rollback | only chunks served before the revoke | Same, plus audit |
-| Wrong destination (other id, rotated key, inactive or suspect member) | P1 identity binding (`not_authorised`) | none | Tool result or queue |
-| Stale scope (new worktree, new exclusion) | Resume P1 / P3 (`working_set_changed`) | none | Same; the agent may ask again |
-| Old destination build or no import grant | P1 (`working_set_unattended_blocked`, sub-reason `unsupported_by_peer`/`import_not_granted`). **Never narrowed** | none | Same |
-| Old owner relay | Unknown `standing` key → existing `working_set_unconfirmed` | none | Same |
-| Exclusions: protected/secret path, history secret, unscannable, over cap, contended, unmerged, LFS, submodule, outside home, cwd gap | Manifest at P1/P3 (`…_blocked` naming the reason); W2 backstop refuses before W3/W4 | **no working-set byte** (a W2 refusal rolls back the session copy staged at steps 7-9) | Same; the attended desktop card stays available |
+**Pre-checks on the source, before queueing:**
+- trust slot valid for D;
+- D's ack held and current;
+- every manifest worktree inside W;
+- destination build and probe OK.
+
+**On any failure there is one BLOCKED receipt, and nothing queues:**
+- The receipt is `{ok:false, code:"move_blocked", changed:false, blocked:{reason, device, workspaces,
+  setup_action}}`.
+- `reason` is one of: `trust_not_set_up`, `import_not_confirmed`, `workspace_not_included`,
+  `trust_revoked`, `destination_outdated`, `excluded:<why>`, `over_cap`.
+- `setup_action` deep-links to Device settings, or to the **existing** pending card (one per
+  (S, D), deduplicated).
+- The tool never files cards, so autonomous retries cause no approval spam.
+- It never says "granted".
+
+**Frozen at queue time** (written by the owner into the queue record):
+- trust approval id, generation and `what` digest;
+- D's device id, full Ed25519 key, admission identity and import-ack generation;
+- the workspace ids;
+- the strict scope digest (`carries_files:true`, the per-worktree rows (path, primary, branch,
+  workspace), and an exclusion set that must be **empty**);
+- the session id and request id.
+
+**Allowed to change before the safe point:** file contents, staged, unstaged and untracked state, and
+commits on the frozen branches. These are the ordinary in-scope final edits. Size is not frozen; it is
+re-measured.
+
+**Re-checked before egress** (resume P1, P3 on the quiet tree, the global fence, every chunk):
+- trust signature, and generation not revoked;
+- link id and key equal the frozen ones;
+- D's prepare carries **affirmative** import proof `{granted:true, generation:g, ack_digest}` equal to
+  the stored ack;
+- every worktree passes §3.3;
+- the recomputed scope digest equals the frozen one;
+- exclusions and history scan are clean;
+- size is under the cap;
+- D's build is at or above `WORKSET_TRANSFER_MIN_VERSION`.
+
+Any mismatch refuses. A move is **never retried with a widened scope**.
+
+### 3.5 Transaction: a pre-commit fence (ruling 5)
+
+**Owner, global inspection.** In strict mode `serve_plan` plans **all** worktrees in one call. If any
+is left behind, unscannable or over the cap, it **refuses**; there is no narrowing. Only then does it
+journal `inspected:true`. `serve_fetch` serves no chunk unless the journal holds `inspected:true` for
+the whole set. After that come the existing required audit (before bytes) and the per-chunk re-check
+(`workset_move.py:758-960`), now including trust generation.
+
+**Destination, a new W6 "stage restore" before `ready`.** For every worktree:
+- materialize the snapshot index and worktree into `staging/<sid>.workset/trees/<n>`;
+- verify the tree digests;
+- check target-path policy and conflicts (§7.3), the branch decision (§5.2), free space, and
+  affirmative import.
+
+Any failure goes to the existing rollback (`_roll_back_destination`). That is **case (a): a pre-commit
+refusal, with the source unchanged** (journal released, session still owned by S, worktrees untouched).
+
+**After commit**, only registration remains: rename each staged tree into place, then
+`git worktree repair`, plus the ref update.
+
+**Case (b): committed but pending restore.** The rename or registration failed:
+- the session is on D (same id, single owner);
+- the verified artifacts and staged trees are kept;
+- **the engage is suppressed**, and the cwd is not retargeted, so nothing runs in a wrong or empty
+  directory;
+- the app shows the status "Files arriving on node2";
+- `resume_pending` (`workset_move.py:2036`) retries idempotently at relay start and on an in-app
+  "Retry" action (a desktop route, not a terminal);
+- when restore succeeds: retarget, engage, continuation note;
+- a permanent conflict ends in an app-visible outcome: restored to the §7.3 alternate sibling path,
+  with that path reported;
+- the source worktree is still intact and marked (§8.6), so nothing is lost and nothing is falsely
+  reported as successful.
+
+**Revocation.** No chunk is served after the revoke is observed. **Bytes already served cannot be
+recalled.** D discards its staging on rollback, but that is D's cooperation, not a guarantee.
+
+**Dependencies.** `node_modules` and similar trees stay classified as dependency `left_behind` with
+recipes (`workset.py:1385`). They are honestly labelled "rebuildable, not carried". Nothing is ever
+installed implicitly, and they do not block strict mode because they are not work.
+
+**One final notice.** A queued move that ends in refusal sends **exactly one** typed session notice,
+`move_blocked` (deduplicated by request id), plus the desktop status. The queue record ends `failed`
+with that sentence.
+
+### 3.6 Headless destination import (ruling 4)
+
+**The path** (Device settings, the same card as §3.2):
+1. S sends `net_workset_trust {action:"grant", record}`. The record is the signed approval record:
+   `what` plus the `APPROVAL_DOMAIN` decision signature.
+2. D verifies:
+   - the signature against **its own root-pinned anchor** (or a device certificate under it);
+   - `kind == workset_move_trust`;
+   - `what.destination == D's own id and key`;
+   - `what.source == the authenticated link`;
+   - the network and a monotone generation.
+3. D writes, in its own record, a statement slot plus the `workset_import` row for S, scoped to W.
+4. D returns a **durable ack** signed with D's mesh Ed25519 key over (statement digest, generation,
+   state). S stores the ack.
+5. Revoke works the same way: a `{revoke, generation}` frame from the authenticated S, or D's own
+   local revoke. It can only reduce, following the refresh-deny precedent.
+6. At move time:
+   - D's `import_authority` for **standing** moves requires the statement slot, not only the row;
+   - S requires D's prepare proof to equal the stored ack;
+   - a missing, unknown or stale proof fails closed.
+
+**Who signs and why.** The operator whose key D pinned at onboarding. The import decision is D's
+operator's own decision (`SELF_DECIDED_SCOPES`). D accepts it only from the key it already trusts for
+operator authority. Mesh `admin` cannot do this: no wire op writes another device's record
+(`types.py:100-114`). The new op is bounded to this one scope for the signer-named source.
+
+**Missing prerequisite and split claim.** The path needs **D to hold an installed operator anchor**.
+The onboarding `anchor` step needs sudo (`onboard.py:1449`). I could not check node2.
+- **Claim A** (onboarding-grade import) holds only for anchored nodes.
+- If node2 has no anchor, node2 falls under **Claim B**: its existing CLI grant may stand in for ONE
+  isolated test cell (marked "not onboarding proof"). App setup then reports `import_not_confirmed`
+  until node2 is anchored through the app's onboarding.
+- Evidence to settle it: a read-only `lop operator status` on node2.
+
+## 4. Failure matrix (where it stops, bytes, what the user sees)
+
+| Case | Stops at | State | WS bytes | Surfaced |
+|---|---|---|---|---|
+| No trust, not confirmed, workspace not included | Tool pre-check | (a) | 0 | BLOCKED receipt plus setup action |
+| Revoked while queued | Resume P1 | (a) | 0 | One notice; queue `failed` |
+| Revoked mid-fetch | Per-chunk re-check → rollback | (a) | Bytes already served, not recallable | Notice plus audit |
+| Wrong destination (id or key, inactive, suspect) | P1 identity | (a) | 0 | BLOCKED |
+| Stale scope (new worktree or exclusion) | Resume P1 / P3 | (a) | 0 | Notice (`working_set_changed`) |
+| Old destination, unknown or stale import proof | P1 (affirmative check) | (a) | 0 | BLOCKED (`destination_outdated` / `import_not_confirmed`) |
+| Exclusions (secret path, history, unscannable, over cap, contended, unmerged, LFS, submodule, outside home, cwd gap) | P1/P3; W2 global fence backstop | (a) | 0 | BLOCKED / notice naming the reason |
+| Failure after stage, before commit (W6) | Destination rollback | (a) | Fetched, then discarded | Notice |
+| Failure at restore (after commit) | Registration | (b) | Delivered and kept | "Files arriving", Retry, alternate-path outcome; no engage |
 
 ## 5. Approval class
 
-The change classes are not defined in `AGENTS.md` or `docs/` (I grepped both). The operator's standing
-policy defines them: C3/C4 major launches and rare C5 foundational redesigns need initial RFC/CTO
-approval; C0-C2 and C7 do not. Repo precedents:
-- `mesh-consent-provisioning.md:861-864`: a "foundational security/data change" (the first
-  secret-copying code) is C5.
-- `remote-team-auto-follow.md:93-95`: a "C4 major trust/lifecycle feature".
-- `mesh-credential-lifecycle.md:3`: a C5 authority/data-model hold.
+The change classes are defined by the operator's standing policy, not in `AGENTS.md` or `docs/`. Repo
+precedents:
+- `remote-team-auto-follow.md:93-95`: C4 trust/lifecycle.
+- `mesh-consent-provisioning.md:861-864`: C5 for the first secret copying.
+- `mesh-refresh-delegation.md:3-4`: an operator-signed statement verified on a node is "C5-scoped".
 
-**Verdict: C4.** It is a new standing egress authority that replaces the 2026-11-21 security ruling's
-per-move operator consent. That needs initial RFC/CTO approval, with this note as the RFC. It is not C5:
-- no new signer, store or transport;
-- no change to the trust or data model foundations or to credentials;
-- fail-closed by absence of the approval.
+**Verdict: C4 initial RFC, with a security-lead sign-off gate on PR 2** (the new mesh op and
+node-applied statement) before it lands.
 
-It becomes **C5** if any of these is chosen: `file_only_signing=true`, allowing destination-initiated
-pulls, or relaxing strict mode so work is left behind. After approval, independent agent review (including
-a security-lead pass on PR 1) and required CI are the terminal gates.
+**Why it stays C4:**
+- no new signer, anchor, store or transport;
+- it reuses the approvals spine and the anchor model;
+- it moves no credentials;
+- it is fail-closed by absence.
 
-## 6. Smallest staged path
+**When it escalates to C5:** if that reviewer rules the remote trust write foundational. Then only
+PR 2 escalates, and the release claim splits: Claim B ships without onboarding-grade import. It also
+escalates if anyone proposes file-only signing, pulls or recall, or non-strict carrying.
 
-1. **PR 1 (core): authority, dormant.**
-   - New `network/workset_export.py`: an `ApprovalOp` (`intent`/`disclosure`/`expected`/`apply`),
-     `export_authority(root, link) -> Standing|None`, `revoke()`, and the generation file.
-   - Register it in `approval_ops._PROVIDERS`; add a kind and subject block in `approvals.KINDS` /
-     `_SUBJECT_BLOCKS`.
-   - Desktop routes `POST/DELETE /v1/desktop/peers/{device}/workset-export` (file or revoke) and a
-     `PeerList` row state.
-   - Feature key `session_transfer_standing_export`.
-   - No caller consults it yet.
-2. **PR 2 (core): owner gate in strict standing mode.**
-   - `mobility._consent_frame` gains `mode`.
-   - Owner-local intent in `_offload` and the queue record.
-   - A `standing` branch in `_workset_gate_full` that never narrows.
-   - Re-checks in `_source_prepare` (P1, resume, P3), `workset_move.serve_plan`/`serve_fetch`.
-   - Audit fields; `CONSENT_SURFACES += {"agent-tool"}`; the new refusal codes added to
-     `WORKSET_REFUSAL_CODES`.
-   - Update design §8.2 and §11.
-3. **PR 3 (core): agent tool.**
-   - `_SESSIONS_OP_FIELDS["move"] += "to"`; a branch in `_sessions_move` that queues the standing
-     request.
-   - Model-facing results, and the failure notice (§8 Q5).
-4. **PR 4 (local-operator-ui):**
-   - Peer-card toggle (file, sign, revoke) in `mesh-card.tsx`.
-   - `workset_export` card in `mesh-approvals.ts` and the tray.
-   - A queued, standing move state in `chat-header-device.tsx`.
-   - Gated on the feature key; design and UX review apply.
+## 6. Staged PR path
 
-**Off by default:** no approval exists anywhere until an operator signs one. File-only signing is
-refused. Destination-initiated pulls and recalls (`--to local`) never use standing authority in v1.
-Strict mode cannot be turned off.
+1. **PR 1, trust card (core, dormant).**
+   - `network/workset_trust.py`: `ApprovalOp` (`intent`/`disclosure`/`expected`/`apply`), with
+     `file_only_signing=False` and `cli_approvable=False`.
+   - The workspace resolver (§3.3); the slot and deny generation; `export_authority()`.
+   - Register in `approval_ops._PROVIDERS`; add the `approvals.KINDS` and `_SUBJECT_BLOCKS` row.
+   - Desktop routes: `GET …/peers/{d}/move-trust` (state, candidate workspaces) and
+     `POST`/`DELETE` (file or revoke); deduplicated pending card.
+2. **PR 2, headless import (core, security sign-off).**
+   - `net_workset_trust` handler (`relay.py` op table, `types.OP_CAPABILITY`).
+   - Anchor verification via `operator/verify.py`; D's slot; the signed ack.
+   - `workset_move.import_authority` standing variant.
+   - The prepare's affirmative proof (`mobility.py:2242`, `:6205`).
+3. **PR 3, strict standing gate plus transaction.**
+   - In `_source_prepare`/`_workset_gate_full`: owner-local intent, frozen record
+     (`move_queue.enqueue`), re-checks.
+   - `serve_plan` strict plus `inspected`; `serve_fetch` fence.
+   - W6 in `destination_transfer`.
+   - Post-commit registration-only; engage suppressed on `pending_restore` (`mobility.py:2862-2930`).
+   - The `move_blocked` notice; refusal codes.
+4. **PR 4, agent tool.** `sessions op=move to=`, the BLOCKED receipt, model-facing text.
+5. **PR 5, local-operator-ui** (design, UX and i18n review).
+   - Device-settings switch with workspace labels and ack state; onboarding last step.
+   - Approvals card for `workset_move_trust`.
+   - BLOCKED setup link; "Files arriving" plus Retry.
 
-## 7. Test plan
+**Off by default:** no trust exists until an operator signs. Strict mode cannot be disabled. Pull,
+recall and reverse moves are excluded.
 
-- **Unit (PR 1/2)**, using the synthetic presence-signer seam from `test_file_device_approval.py:118-143`:
-  - signing and verification;
-  - file-only key refused;
-  - revoke dominates a restored older current file;
-  - wrong id or key, and an inactive member;
-  - a frame-claimed `mode` with no owner intent is refused;
-  - each strict sub-reason;
-  - W2 history-secret refuses (no narrowing).
-- **Real two-relay loopback (design §14.1 rig, isolated HOME/config, exact-PGID reap)**, with no operator
-  reply and no terminal:
-  1. Setup: one card signed by a **rig-level** presence shim (a harness shim, not product code) and the
-     import grant on B.
-  2. Synthetic session with cwd in `~/proj/.worktrees/feat`: 1 unpushed commit, staged, unstaged (incl.
-     a deletion) and untracked changes.
-  3. The agent tool queues the move mid-turn.
-  4. Check: index ≠ worktree ≠ HEAD restored exactly on B; same session id; one owner (tombstone on A,
-     engaged on B); cwd retargeted; `session.workset.serve` audit seq is before the first chunk; A's
-     worktree untouched plus `lop-moved.json`.
-- **Negative rows, each asserting zero serve audit rows and an unchanged source:**
-  - no approval;
-  - revoked between enqueue and resume;
-  - third relay C as destination;
-  - B's key rotated;
-  - new worktree after enqueue (stale);
-  - B pinned to an old build or without import;
-  - `.env.local`, a history secret and a 1 KiB cap (exclusions).
-- **Installed Mac → node2 fixture (preview build):** a disposable synthetic session like 5fb65400303f's
-  shape; the agent tool only. Expect `resumed` on node2, the source worktree kept, and no per-move
-  question to Damian. The one-time export toggle on the Mac (Touch ID) is the single setup gesture
-  (§8 Q1).
+**Separate bounded legacy-hardening item** (not this RFC): attended consent today is a public digest
+that any same-user, `move`-capable path can present. Binding it to an operator surface is a separate
+hardening ticket.
 
-## 8. Open questions for the manager, each with a recommendation
+## 7. Test matrix
 
-1. **Does the Mac fixture's one-time Touch ID setup count as "no new question"?** No existing approval
-   proves export, so one signature is unavoidable. **Recommend:** yes. Get it once, in-app, before the
-   fixture, and offer the toggle in future pairing flows.
-2. **Should standing approvals be limited to particular repos?** **Recommend:** no (device pair only, plus
-   the existing cap and strict mode) for non-technical users. Revisit if the security lead asks.
-3. **If no approval exists, should the request wait for the card instead of refusing?** **Recommend:**
-   refuse and file the card in v1 (no new queue phase); add waiting later if users ask.
-4. **In-app import toggle on the destination (`workset_import` is CLI-only today, and the record write is
-   unsigned).** **Recommend:** a desktop route for the SELF_DECIDED grant in PR 4. Headless nodes stay on
-   the existing grant (already set on node2).
-5. **How a failure after queueing reaches the session.** I did not find a session notice for a `failed`
-   queue record. **Recommend:** PR 3 verifies, and adds one model-facing notice if none exists.
-6. **Headless sources (node2 → Mac).** There is no presence key there, so no standing export.
-   **Recommend:** accept this for v1 (attended path); decide later whether a paired-phone signer may sign
-   for a headless host.
+**Unit** (synthetic presence signer seam, `test_file_device_approval.py:118-143`):
+- signature and anchor verification;
+- file-only refused;
+- deny dominance;
+- workspace binding: same name or URL elsewhere, a repository swapped at the same path, an orphan
+  branch;
+- frame-claimed intent refused;
+- every BLOCKED reason;
+- deduplicated card.
+
+**Two real isolated relays** (A = source, B = headless destination; the §14.1 rig; isolated
+HOME/config; exact-PGID reap; **no operator reply and no terminal**):
+- **Synthetic operator-policy setup:** a rig-level shim, **not product code**. It gives A a synthetic
+  presence signer and B a synthetic anchor for the same key. It signs one `workset_move_trust` card via
+  the real routes, and B returns its real ack.
+- **Negative control:** without the shim, the move returns BLOCKED `trust_not_set_up`.
+- **Happy path:**
+  - a synthetic session, cwd in `~/proj/.worktrees/feat`, with 1 unpushed commit, staged, unstaged
+    (including a deletion) and untracked changes;
+  - the agent tool queues mid-turn, and the agent edits again before the turn ends;
+  - assert on B: index ≠ worktree ≠ HEAD restored exactly, including the final edits;
+  - same session id, tombstone on A, one owner, cwd retargeted, engaged with one note;
+  - serve audit sequence before the first chunk;
+  - A's worktree untouched plus `lop-moved.json`.
+- **Every §4 failure cell**, each asserting the expected state ((a) or (b)), the worktree-byte count
+  and one notice, including:
+  - revoked while queued;
+  - revoked mid-fetch: no chunk after the revoke;
+  - B's key rotated, and a third relay C;
+  - a new worktree after queueing;
+  - B on an old build, and B's ack missing or stale;
+  - `.env.local`, a history secret, a 1 KiB cap;
+  - an unapproved repository;
+  - **failure after stage, before commit** (fault injected at W6): S unchanged;
+  - **failure at restore** (target made occupied after `ready`): (b), no engage, Retry → restored or
+    alternate path.
+
+**Installed Mac → node2 fixture (preview build).** It runs only after the **one initial real trust
+authorization** is permitted (and node2 is anchored, or it is marked Claim B):
+- disposable synthetic session;
+- agent tool only;
+- expect `resumed` on node2 with the source worktree kept;
+- no new question to Damian.
+
+Real app onboarding (switch, card, ack on a fresh node) is a **separate** proof.
+
+## 8. Open questions for the manager (each with a recommendation)
+
+1. **Is node2 anchored?** Recommend a read-only check before any fixture. If not, run Claim B for one
+   test cell and schedule app re-onboarding.
+2. **Should W6 (pre-commit stage restore) also apply to attended moves?** Recommend yes, but as a
+   follow-up PR after PR 3. It changes the attended path's behaviour.
+3. **The workspace candidate source.** Recommend this device's session primaries under
+   `working_set_roots`. Revisit if users want to add folders that were never used.
+4. **One signature for both halves (approval decision verified on D) or two domains?** Recommend one,
+   for a single Touch ID. The security reviewer decides in PR 2.
