@@ -27294,14 +27294,20 @@ class Session:
         replay, the preview and compaction never see the note. It is the LAST
         message and flagged ``_ephemeral``, so the prompt-cache breakpoint stays
         on the persistent message before it and the cached prefix is identical
-        with and without the note. A newer user message (a steer, an injected
-        prompt) displaces the dictated one and the note with it.
+        with and without the note. Only newer real input (a steer, an injected
+        prompt) displaces the dictated turn; an earlier transform's ephemeral
+        user-role hint is not new input.
         """
         armed = self._voice_note_for
         if armed is None:
             return messages
         newest = next(
-            (m for m in reversed(messages) if isinstance(m, Message) and m.role == "user"), None
+            (
+                m
+                for m in reversed(messages)
+                if isinstance(m, Message) and m.role == "user" and not m._ephemeral
+            ),
+            None,
         )
         if newest is None or newest.id != armed:
             return messages

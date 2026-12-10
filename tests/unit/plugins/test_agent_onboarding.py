@@ -1400,6 +1400,34 @@ async def test_gcloud_guide_pin_requires_current_local_operator(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_dictated_gcloud_setup_keeps_the_voice_note(tmp_path, monkeypatch):
+    from local_operator.voice import slot as voice_slot
+    from local_operator.voice.summary_note import VOICE_SUMMARY_NOTE
+
+    async with _gcloud_session(tmp_path, monkeypatch) as (session, script):
+        voice_slot.enable(session._config_dir, session._session_id)
+        # Exercise the composed context both before and after a tool call,
+        # without running gcloud or opening a consent flow.
+        script.calls.append(("read", {"path": _GCLOUD_GUIDE}))
+        await session.prompt(
+            _GCLOUD_DRAFT, input_surface="desktop", input_mode="dictated", input_path="qwen_s2s"
+        )
+        initial, after_read = _turn_requests(script)
+        for request in (initial, after_read):
+            cloud, spoken = request.messages[-2:]
+            assert spoken.text == VOICE_SUMMARY_NOTE
+            assert _GCLOUD_HINT in cloud.text
+            assert all(row.role == "user" and row._ephemeral for row in (cloud, spoken))
+            system = "\n".join(request.system_blocks)
+            assert _GCLOUD_HINT not in system
+            assert VOICE_SUMMARY_NOTE not in system
+        journal = (session._transcript.directory / "transcript.jsonl").read_text(encoding="utf-8")
+        assert _GCLOUD_DRAFT in journal
+        assert _GCLOUD_HINT not in journal
+        assert VOICE_SUMMARY_NOTE not in journal
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
 async def test_gcloud_hint_never_replays_after_the_owner_turn(tmp_path, monkeypatch, warm):
     async with _gcloud_session(tmp_path, monkeypatch) as (session, script):
