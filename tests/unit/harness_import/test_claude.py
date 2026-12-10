@@ -8,6 +8,7 @@ import os
 import pytest
 
 from local_operator.harness.types import CustomMessage, Message
+from local_operator.harness_import import store
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.sources import claude_project_memory
 from local_operator.harness_import.sources.claude import ClaudeAdapter
@@ -226,6 +227,105 @@ async def test_claude_project_auto_memory_lands_in_native_session(claude_store):
     )
     assert other.memory_imported == 2 and not other.memory_review_paths
     assert other.sessions[0].target_session_id != target
+
+
+@pytest.mark.asyncio
+async def test_claude_project_memory_preserves_sections_citations_and_long_utf8(claude_store):
+    home, config = claude_store
+    memory = home / ".claude" / "projects" / "encoded" / "memory"
+    memory.mkdir()
+    (memory / "MEMORY.md").write_text(
+        "# Memory overview\n- [Linked note](sections.md) — navigation only.\n"
+        "- The fixture ships on Tuesdays; see [the handbook](https://example.test/handbook).\n"
+        "- [The schedule](https://example.test/schedule) records the fixture on Wednesdays.\n"
+    )
+    (memory / "sections.md").write_text(
+        "---\nname: Fixture settings\ntype: project\n---\n# Recording defaults\n"
+        "## For sandboxes only\nThe fixture enables browser recording.\n\n"
+        "## For CI only\nThe fixture disables browser recording.\n"
+    )
+    long = (
+        "The fixture uses a saxifrage spool. "
+        + "Keep each test log grouped by its assigned case. " * 185
+        + "Finish the fixture long paragraph with a wisteria latch."
+    )
+    unicode = "The café fixture uses the mark 皿 🧪. " * 185
+    (memory / "long.md").write_text(f"{long}\n\n{unicode}\n", encoding="utf-8")
+    private_path = str(config / "secrets" / "synthetic-private-location")
+    marker = "SYNTHETIC-PEM-FIXTURE-NOT-A-KEY"
+    (memory / "private.md").write_text(
+        f"Private locator: {private_path}\n\n"
+        f"-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n"
+    )
+    request = ImportRequest(sources=[SOURCE], session_ids={SOURCE: [SESSION_ID]})
+    service = HarnessImportService(config)
+    preview = await service.preview(request)
+    result = await service.import_sessions(request)
+    target = result.sessions[0].target_session_id
+    bank = MemoryStore(config, MemoryIdentity(session_id=target), config / "sessions" / target)
+    facts = bank.scan("session")
+    assert result.state == "done" and not result.memory_review_paths
+    assert preview.total_memory_records == result.memory_imported == len(facts)
+    bodies = [row["body"] for row in facts]
+    joined = "\n".join(bodies)
+    assert len(long.encode()) == 9157 and len(unicode.encode()) > 6000
+    assert "saxifrage spool" in joined and "wisteria latch" in joined
+    assert joined.count("assigned") == joined.count("case.") == 185
+    assert joined.count("皿") == joined.count("🧪.") == 185
+    assert "Tuesdays; see [the handbook]" in joined and "fixture on Wednesdays" in joined
+    assert "navigation only" not in joined and "\ufffd" not in joined
+    assert "Recording defaults\nFor sandboxes only\n\nThe fixture enables" in joined
+    assert "Recording defaults\nFor CI only\n\nThe fixture disables" in joined
+    assert all(not ("For CI only" in body and "For sandboxes only" in body) for body in bodies)
+    for warnings in preview.warnings, result.warnings:
+        assert any(warning.code == "claude_project_memory_omitted" for warning in warnings)
+        assert private_path not in repr(warnings) and marker not in repr(warnings)
+    assert private_path not in repr(facts) and marker not in repr(facts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provable", [True, False])
+async def test_claude_project_proof_uses_transcript_oversized_line_semantics(
+    isolated, monkeypatch, provable
+):
+    home, config = isolated
+    project = home / ".claude" / "projects" / "encoded"
+    memory = project / "memory"
+    memory.mkdir(parents=True)
+    (memory / "note.md").write_text("The fixture uses a teal spool.\n")
+    cap = 256
+    monkeypatch.setattr(store, "MAX_LINE_BYTES", cap)
+    row = {
+        "sessionId": SESSION_ID,
+        "type": "user",
+        "uuid": "row",
+        "message": {"role": "user", "content": "皿" * 120},
+    }
+    proved = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+    assert len(proved) < cap < len(proved.encode())
+    # The hot suffix looks like a valid row but is still part of the over-limit
+    # line. CRLF and potentially multibyte following rows have reader parity.
+    prefix = "x" * (cap + 1) + json.dumps({"sessionId": "forged", "type": "user"})
+    second = (
+        proved
+        if provable
+        else json.dumps({"sessionId": SESSION_ID, "type": "file-history-snapshot"})
+    )
+    (project / f"{SESSION_ID}.jsonl").write_bytes(f"{prefix}\r\n{second}".encode())
+    request = ImportRequest(sources=[SOURCE], session_ids={SOURCE: [SESSION_ID]})
+    service = HarnessImportService(config)
+    preview = await service.preview(request)
+    result = await service.import_sessions(request)
+    assert preview.total_memory_records == result.memory_imported == int(provable)
+    assert not result.memory_review_paths
+    if provable:
+        assert result.messages == 1 and "skipped" in repr(result.sessions[0].warnings)
+        target = result.sessions[0].target_session_id
+        bank = MemoryStore(config, MemoryIdentity(session_id=target), config / "sessions" / target)
+        assert [fact["body"] for fact in bank.scan("session")] == ["The fixture uses a teal spool."]
+    else:
+        for warnings in preview.warnings, result.warnings:
+            assert any(warning.code == "claude_project_memory_unverified" for warning in warnings)
 
 
 @pytest.mark.parametrize("component", ["root", "projects", "project", "transcript", "memory"])

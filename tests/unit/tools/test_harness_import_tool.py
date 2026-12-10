@@ -865,6 +865,125 @@ async def test_one_approval_imports_only_selected_claude_project_memory(import_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutation", ["replacement", "duplicate", "same-name", "ambiguous-preview", "shared-claim"]
+)
+async def test_approved_claude_memory_refuses_only_the_changed_project(import_home, mutation: str):
+    home, config = import_home
+    projects = home / ".claude" / "projects"
+    original = projects / "a-original-project"
+    unexpected = projects / "z-unexpected-project"
+    stable = projects / "stable-project"
+    sid = "selected-fixture"
+    stable_id = "stable-fixture"
+
+    def add_project(project: Path, session_id: str, memory: str) -> None:
+        target = project / "memory"
+        target.mkdir(parents=True)
+        (target / "note.md").write_text(memory)
+        (project / f"{session_id}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": session_id,
+                    "uuid": session_id,
+                    "message": {"role": "user", "content": f"Fixture transcript from {memory}"},
+                }
+            )
+            + "\n"
+        )
+
+    add_project(original, sid, "The fixture uses an amber clamp.")
+    add_project(stable, stable_id, "The fixture uses a lilac seal.")
+    ids = [sid, stable_id]
+    if mutation == "shared-claim":
+        sibling = "shared-project-fixture"
+        original_jsonl = (original / f"{sid}.jsonl").read_text()
+        (original / f"{sibling}.jsonl").write_text(original_jsonl.replace(sid, sibling))
+        ids.append(sibling)
+    if mutation == "ambiguous-preview":
+        add_project(unexpected, sid, "The fixture uses a plum panel.")
+    cards: list[str] = []
+
+    def source_snapshot() -> dict[Path, tuple[str, int]]:
+        return {
+            path: (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+            for path in projects.rglob("*")
+            if path.is_file()
+        }
+
+    after_approval: dict[Path, tuple[str, int]] = {}
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import" and not JOBS.jobs and not list(config.iterdir())
+        cards.append(summary)
+        if mutation in ("replacement", "same-name"):
+            original.rename(home / "displaced-synthetic-project")
+        if mutation == "shared-claim":
+            (original / f"{sid}.jsonl").rename(home / "displaced-synthetic-transcript.jsonl")
+        if mutation != "ambiguous-preview":
+            target = original if mutation == "same-name" else unexpected
+            add_project(target, sid, "The fixture uses a plum panel.")
+        after_approval.update(source_snapshot())
+        return True
+
+    context = ToolContext(cwd=str(home), session_id="claude-pin-test", request_approval=approve)
+    selector = {"session_ids": {"claude": ids}}
+    previews, preview_wire = await _agent_wire(context, {"op": "preview", **selector})
+    (preview,) = previews
+    assert not preview.is_error and not cards
+    details = _details(preview)
+    ambiguous = mutation in ("ambiguous-preview", "duplicate")
+    assert details["total_memory_records"] == (1 if mutation == "ambiguous-preview" else 2)
+    if mutation == "ambiguous-preview":
+        assert "multiple projects claim this session" in preview_wire["call-1"]
+    job_id = await _wait_for_job(
+        await _agent_call(
+            context,
+            {
+                "op": "import",
+                **selector,
+                "confirm": True,
+                "preview_token": details["preview_token"],
+            },
+        )
+    )
+    statuses, status_wire = await _agent_wire(context, {"op": "status", "job_id": job_id})
+    (status,) = statuses
+    assert not status.is_error and len(cards) == 1 and len(JOBS.jobs) == 1
+    result = _details(status)["result"]
+    assert result["state"] == "done" and result["memory_imported"] == 1
+    assert not result["memory_review_paths"]
+    code = "ambiguous" if ambiguous else "changed"
+    assert any(
+        warning["session_id"] == sid and warning["code"] == f"claude_project_memory_{code}"
+        for warning in result["warnings"]
+    )
+    assert "Claude project memory omitted" in status_wire["call-1"]
+    exposed = repr((details, preview_wire, cards, result, status_wire))
+    assert "claude_project_pins" not in exposed
+    for project in original, unexpected, stable:
+        assert project.name not in exposed
+        assert hashlib.sha256(project.name.encode()).hexdigest()[:24] not in exposed
+    for row in result["sessions"]:
+        target_id = row["target_session_id"]
+        if not target_id:
+            continue
+        bank = MemoryStore(
+            config, MemoryIdentity(session_id=target_id), config / "sessions" / target_id
+        )
+        bodies = {hit["body"] for hit in bank.search("fixture", scope="session")}
+        assert bodies == (
+            {"The fixture uses a lilac seal."} if row["source_id"] == stable_id else set()
+        )
+        assert not bank.search("fixture", scope="global")
+    assert any(
+        row["source_id"] == stable_id and row["target_session_id"] for row in result["sessions"]
+    )
+    assert source_snapshot() == after_approval
+
+
+@pytest.mark.asyncio
 async def test_two_sources_keep_colliding_memory_targets_and_artifacts_separate(import_home):
     home, config = import_home
     claude, omp = _two_sources(home)

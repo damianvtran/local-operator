@@ -1476,14 +1476,13 @@ def validate_fact(raw: Any) -> dict[str, Any]:
     # so the envelope (source, timestamps, status keys) is never charged to them;
     # wire BYTES are what storage, the session export and the mesh carry. Each
     # refusal names its bound and the overage — counts only, so it stays value-free.
-    # A title that merely repeats the body's opening (the plain-text tool derives it
-    # from the first line) adds no content, so it is not charged a second time:
-    # otherwise a single-line store paid ~27 tokens for its own first 100 characters.
-    title = "" if fact["body"].lstrip().startswith(fact["title"].strip()) else fact["title"]
-    # Empty parts are dropped before joining: each would add a separator token,
-    # and a text measured at exactly the limit must not be refused at limit + 2.
-    parts = [title, fact["body"], fact["subject"], *fact["tags"], *fact["aliases"]]
-    content = count_text_tokens("\n".join(part for part in parts if part))
+    content = fact_content_tokens(
+        fact["title"],
+        fact["body"],
+        subject=fact["subject"],
+        tags=fact["tags"],
+        aliases=fact["aliases"],
+    )
     if content > ITEM_TOKENS:
         raise MemoryError(
             f"Memory item is {content} content tokens; the limit is {ITEM_TOKENS} "
@@ -1496,6 +1495,23 @@ def validate_fact(raw: Any) -> dict[str, Any]:
             f"({size - ITEM_BYTES} over). Split it into atomic facts or shorten it."
         )
     return fact
+
+
+def fact_content_tokens(
+    title: str,
+    body: str,
+    *,
+    subject: str = "",
+    tags: Iterable[str] = (),
+    aliases: Iterable[str] = (),
+) -> int:
+    """Use the bank's content budget when preparing or validating a fact."""
+    # A title derived from the first line is not additional content. Empty
+    # parts are not charged separator tokens either.
+    title = "" if body.lstrip().startswith(title.strip()) else title
+    return count_text_tokens(
+        "\n".join(part for part in (title, body, subject, *tags, *aliases) if part)
+    )
 
 
 def validate_op(op: Any, *, allow_redacted: bool = False) -> dict[str, Any]:

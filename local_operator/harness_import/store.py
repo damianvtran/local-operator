@@ -25,7 +25,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 #: A single JSONL line larger than this is skipped rather than materialised.
 MAX_LINE_BYTES = 16 * 1024 * 1024
@@ -172,24 +172,49 @@ def iter_jsonl(
     if size > MAX_SOURCE_BYTES:
         raise ValueError(f"source exceeds the {MAX_SOURCE_BYTES} byte import cap")
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for number, line in enumerate(handle, 1):
-            if len(line) > MAX_LINE_BYTES:
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                value = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
-                continue
-            if isinstance(value, dict):
-                yield number, value
+        yield from iter_jsonl_stream(handle, stats=stats)
+
+
+def iter_jsonl_stream(
+    handle: TextIO, *, stats: dict[str, int] | None = None, max_chars: int | None = None
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Parse the same logical lines from paths and already-confined descriptors."""
+
+    def readline() -> str:
+        nonlocal max_chars
+        # Use the historical decoded-line limit, not a second UTF-8 byte cap.
+        # A confined caller may separately bound the read even if the file grows.
+        cap = MAX_LINE_BYTES + 1
+        if max_chars is None:
+            return handle.readline(cap)
+        line = handle.readline(min(cap, max_chars))
+        max_chars -= len(line)
+        return line
+
+    number = 0
+    while line := readline():
+        number += 1
+        if len(line) > MAX_LINE_BYTES:
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
+            # Drain only this line in bounded pieces. Its suffix may itself
+            # look like a valid JSON row; never mistake it for the next line.
+            while line and not line.endswith("\n"):
+                line = readline()
+            continue
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
+            continue
+        if isinstance(value, dict):
+            yield number, value
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
