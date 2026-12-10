@@ -376,7 +376,7 @@ def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monke
     client = TestClient(build_app(daemon), follow_redirects=False)
     session_url = f"/api/sessions/{session_id}"
 
-    def image(row, index=0, *, sid=session_id):
+    def image(row, index: int | str = 0, *, sid=session_id):
         return client.get(f"/api/sessions/{sid}/image", params={"entry": row, "i": index})
 
     assert image(retained_row).status_code == 401
