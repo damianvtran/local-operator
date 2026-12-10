@@ -256,7 +256,7 @@ async def test_execute_bash_re_redacts_ansi_adjacent_and_ansi_split_credentials(
         'sys.stdout.write("\\x1b[32m" + a + "\\x1b[0m\\n"); '
         'sys.stdout.write(a[:4] + "\\x1b[31m" + a[4:12] + "\\x1b[0m" + a[12:] + "\\n"); '
         'sys.stdout.write("\\x1b[33m" + b + "\\x1b[0m\\n"); '
-        'sys.stdout.write(("x" * 100 + "\\n") * 120)'
+        'sys.stdout.write("".join(f"line-{i:04d}-" + "x" * 90 + "\\n" for i in range(120)))'
         "'"
     )
     res = await execute_bash("tc-ansi-split", {"command": cmd}, None, None, ctx)
@@ -272,3 +272,21 @@ async def test_execute_bash_re_redacts_ansi_adjacent_and_ansi_split_credentials(
     spill_text = "\n".join(spill_lines)
     assert ghp_tok not in spill_text
     assert akia_tok not in spill_text
+
+
+def test_clean_terminal_output_collapses_repeated_runs_idempotently() -> None:
+    """Runs of 4+ consecutive identical non-empty lines collapse cleanly and
+    idempotently while 1-3 repeats and blank lines stay byte-identical."""
+    from local_operator.tools.result_normalize import clean_terminal_output
+
+    three_repeats = "warn: same\nwarn: same\nwarn: same\ndone"
+    assert clean_terminal_output(three_repeats) == three_repeats
+
+    blanks = "a\n\n\n\n\nb"
+    assert clean_terminal_output(blanks) == blanks
+
+    noisy = "start\n" + ("GTK-WARNING: noisy\n" * 6) + "end"
+    cleaned = clean_terminal_output(noisy)
+    assert cleaned == "start\nGTK-WARNING: noisy\n[... 5 repeated lines omitted ...]\nend"
+    # Strictly idempotent.
+    assert clean_terminal_output(cleaned) == cleaned

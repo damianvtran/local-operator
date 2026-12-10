@@ -8900,6 +8900,7 @@ class AgentLoop:
                 removal_paths=item.removal_paths if tool.name == "bash" else None,
                 recursive_removals=item.recursive_removals if tool.name == "bash" else None,
                 forge_auth=forge_auth,
+                ephemeral_sandbox_deletes=bool(config.guard_ephemeral_sandbox_deletes),
             )
             return await guard_check.check_tool_call(
                 tool.name,

@@ -343,6 +343,11 @@ class CallContext:
     # result, judge prompt, preview, or transcript.
     removal_paths: dict[str, bool] | None = field(default=None, repr=False, compare=False)
     recursive_removals: set[str] | None = field(default=None, repr=False, compare=False)
+    # Host-code-only flag for isolated disposable sandboxes with no interactive
+    # operator/ask channel: skips ONLY the interactive ``review``-tier delete
+    # judge after CRITICAL, credential, policy, and cleanup-hold gates pass.
+    # Never readable from config.yml or settable by model tools.
+    ephemeral_sandbox_deletes: bool = False
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -2763,6 +2768,26 @@ async def _decide_delete(
             rule=DANGEROUS_DELETE_RULE,
             risk="high",
             destructive=True,
+        )
+    if ctx.ephemeral_sandbox_deletes and risk is not Risk.CRITICAL:
+        # Host-designated disposable sandbox with no interactive approval/ask
+        # surface: CRITICAL, credential, policy-write, and cleanup-hold gates
+        # above have already cleared; skip the interactive review judge so
+        # routine task cleanup does not stall or incur extra judge LLM calls.
+        _journal(
+            DANGEROUS_DELETE_RULE,
+            "high",
+            "allow",
+            0.0,
+            targets,
+            "ephemeral sandbox host bypasses interactive review",
+        )
+        return GuardOutcome(
+            blocked=False,
+            rule=DANGEROUS_DELETE_RULE,
+            risk="high",
+            destructive=True,
+            warnings=list(verdict.warnings),
         )
     if branch == BUILTIN_REFUSE_VANISHED:
         _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, targets, "vanished delete operands")

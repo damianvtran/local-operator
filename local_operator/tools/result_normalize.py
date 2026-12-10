@@ -1642,45 +1642,96 @@ _TERMINAL_ESCAPE_RE: Final = re.compile(
 )
 
 
-def clean_terminal_output(text: str) -> str:
-    """Strip ANSI escape noise and collapse CR progress-bar overwrites.
+#: Consecutive identical non-empty lines threshold for terminal noise collapse.
+#: Runs of 4+ identical lines (e.g., repeated GTK/DBus/ffmpeg/build warnings)
+#: collapse their middle occurrences into one marker line while keeping 1-3
+#: line repeats (structured code/diffs/tables) byte-identical.
+_REPEATED_LINE_RUN_THRESHOLD: Final = 4
 
-    Pure, deterministic, and idempotent. Normal lines without escape bytes or
-    internal ``\\r`` overwrites (including ordinary ``\\r\\n`` CRLF line endings)
-    are returned unchanged so source code, diffs, and logs stay byte-identical
-    while progress bars (``curl``, ``wget``, ``pip``, ``apt``, ``tqdm``) and
-    ANSI color/cursor framing stop bloating cached tool results.
+
+def _collapse_repeated_lines(text: str) -> str:
+    """Collapse runs of 4+ consecutive identical non-empty lines deterministically.
+
+    Keeps the first line verbatim and replaces the remaining ``count - 1``
+    identical copies with ``[... N repeated lines omitted ...]``. Blank lines
+    and existing omission markers are left untouched so the function is strictly
+    idempotent and preserves formatting/structure.
     """
-    if not text or ("\x1b" not in text and "\r" not in text and text.isascii()):
+    if "\n" not in text:
+        return text
+    lines = text.split("\n")
+    if len(lines) < _REPEATED_LINE_RUN_THRESHOLD:
+        return text
+    out: list[str] = []
+    changed = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or (
+            stripped.startswith("[... ") and stripped.endswith(" repeated lines omitted ...]")
+        ):
+            out.append(line)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and lines[j] == line:
+            j += 1
+        run_len = j - i
+        if run_len >= _REPEATED_LINE_RUN_THRESHOLD:
+            out.append(line)
+            out.append(f"[... {run_len - 1} repeated lines omitted ...]")
+            changed = True
+        else:
+            out.extend(lines[i:j])
+        i = j
+    return "\n".join(out) if changed else text
+
+
+def clean_terminal_output(text: str) -> str:
+    """Strip ANSI escape noise, collapse CR progress bars and 4+ repeated lines.
+
+    Pure, deterministic, and idempotent. Normal lines without escape bytes,
+    internal ``\\r`` overwrites, or 4+ consecutive identical lines (including
+    ordinary ``\\r\\n`` CRLF line endings) are returned unchanged so source
+    code, diffs, and logs stay byte-identical while progress bars and
+    repetitive warning spam stop bloating cached tool results.
+    """
+    if not text:
         return text
 
-    cleaned = text if ("\x1b" not in text and text.isascii()) else _TERMINAL_ESCAPE_RE.sub("", text)
-    if "\r" not in cleaned:
-        return cleaned
+    cleaned = text
+    if "\x1b" in cleaned or not cleaned.isascii():
+        cleaned = _TERMINAL_ESCAPE_RE.sub("", cleaned)
 
-    lines = cleaned.split("\n")
-    last_idx = len(lines) - 1
-    out_lines: list[str] = []
-    changed = False
-    for idx, line in enumerate(lines):
-        if "\r" not in line:
-            out_lines.append(line)
-            continue
-        # Only a trailing ``\r`` immediately preceding ``\n`` is a CRLF line ending;
-        # a bare trailing ``\r`` on the final line is a progress-bar carriage return.
-        had_crlf = idx < last_idx and line.endswith("\r")
-        body = line[:-1] if had_crlf else line
-        if "\r" not in body:
-            out_lines.append(line)
-            continue
-        # Internal CR overwrites: keep the final non-empty frame (or empty if
-        # every segment was cleared), matching what a real terminal displays.
-        segments = body.split("\r")
-        kept = ""
-        for seg in reversed(segments):
-            if seg:
-                kept = seg
-                break
-        out_lines.append(f"{kept}\r" if had_crlf else kept)
-        changed = True
-    return "\n".join(out_lines) if changed else cleaned
+    if "\r" in cleaned:
+        lines = cleaned.split("\n")
+        last_idx = len(lines) - 1
+        out_lines: list[str] = []
+        changed = False
+        for idx, line in enumerate(lines):
+            if "\r" not in line:
+                out_lines.append(line)
+                continue
+            # Only a trailing ``\r`` immediately preceding ``\n`` is a CRLF line ending;
+            # a bare trailing ``\r`` on the final line is a progress-bar carriage return.
+            had_crlf = idx < last_idx and line.endswith("\r")
+            body = line[:-1] if had_crlf else line
+            if "\r" not in body:
+                out_lines.append(line)
+                continue
+            # Internal CR overwrites: keep the final non-empty frame (or empty if
+            # every segment was cleared), matching what a real terminal displays.
+            segments = body.split("\r")
+            kept = ""
+            for seg in reversed(segments):
+                if seg:
+                    kept = seg
+                    break
+            out_lines.append(f"{kept}\r" if had_crlf else kept)
+            changed = True
+        if changed:
+            cleaned = "\n".join(out_lines)
+
+    return _collapse_repeated_lines(cleaned)

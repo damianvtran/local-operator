@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -885,3 +887,53 @@ async def test_late_inspection_requires_actual_image_delivery(
                     assert "wall" in result.caps_hit
         finally:
             await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_live_vision_acceptance_unblocks_verifier_when_catalog_lookup_omits_stated_flag(
+    tmp_path: Path,
+) -> None:
+    """When an aggregator catalog lookup timed out on startup
+    (``supports_images=True, supports_images_stated=False``) but the parent
+    session already proved live vision acceptance without rejection,
+    ``verify_completion`` promotes ``supports_images_stated=True`` on the
+    verifier child spec; ``set_model`` resets the live proof."""
+    seen_models: list[Any] = []
+
+    def handler(req: Any) -> list[Any]:
+        seen_models.append(req.model)
+        return text_turn(payload(row("visual check", modality="image", refs=("frame:1",))))
+
+    parent = make_parent(tmp_path, TreeStream(handler))
+    try:
+        parent._model = parent.model.model_copy(
+            update={"supports_images": True, "supports_images_stated": False}
+        )
+        # Before any live vision proof, verify_completion still fails closed.
+        before = await parent.verify_completion(
+            request="Check screen",
+            claim="Done",
+            typed_evidence=VerifierEvidence((VerifierEvidenceItem("frame:1", image()),)),
+        )
+        assert before.status == "INCONCLUSIVE"
+        assert "cannot be served" in before.findings
+        assert seen_models == []
+
+        # After live vision acceptance on the active model, verifier proceeds.
+        parent._images_accepted_live = True
+        after = await parent.verify_completion(
+            request="Check screen",
+            claim="Done",
+            typed_evidence=VerifierEvidence((VerifierEvidenceItem("frame:1", image()),)),
+        )
+        assert after.status == "PASS", after
+        assert len(seen_models) == 1 and seen_models[0].supports_images_stated is True
+
+        # Switching models clears the live proof so an unverified text model cannot ride it.
+        other = parent.model.model_copy(
+            update={"model_id": "other-unverified-model", "supports_images_stated": False}
+        )
+        parent.set_model(other)
+        assert parent._images_accepted_live is False
+    finally:
+        await parent.dispose()
