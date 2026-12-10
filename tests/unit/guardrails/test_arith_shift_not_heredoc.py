@@ -4,19 +4,20 @@ The shared lexer (``search_guard.lex``) already knew that ``<<`` inside
 ``$((…))`` and ``$[…]`` is a left shift. It did not know the same about the
 arithmetic COMMAND ``((…))`` (alone, in ``for ((…))``, ``if ((…))``, a case
 arm) or an assignment subscript (``a[1<<E]=…``, ``a=([1<<E]=…)``). There it
-read ``<<E`` as a heredoc opener, so every line up to a later ``E`` line was
-blanked as heredoc data — while bash runs those lines as commands. Any command
-on those lines was invisible to every guard built on ``lex``.
+reads ``<<E`` as a heredoc opener, so every line up to a later ``E`` line is
+blanked as heredoc data — while bash runs those lines as commands.
+
+PR #5079 does NOT change that reading. Two rounds of modelling where bash
+reads arithmetic each misread some genuine heredoc and lowered a verdict, so
+the lexer keeps its reading byte for byte and only marks the result ``open``
+when a heredoc opener sits inside an unclosed ``((`` or ``[`` (the design rule
+in ``lex``). ``open`` sends a line with a delete word to review; it never
+lowers anything.
 
 The rows below were checked against real bash 5.2 (a marker ``echo`` in place
 of the payload): in every MISREAD shape bash ran the following line; in every
-HEREDOC shape bash read it as data.
-
-Round 1 (PR #5079) found the reverse error: frames opened where bash still
-reads a REAL heredoc, so its data was read as commands, and data holding a
-second opener or an unbalanced quote hid a later line bash runs. The property
-section at the end pins the lexer's design rule against a recorded real-bash
-oracle over that whole shape space.
+HEREDOC shape bash read it as data. The property section at the end pins the
+raise-only rule against a recorded real-bash and base-tree oracle.
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ from pathlib import Path
 import pytest
 
 from local_operator.guardrails.classify import Risk, classify_bash
-from local_operator.tools.search_guard import lex
+from local_operator.tools.search_guard import check_search_interception, lex
+from local_operator.tools.sleep_guard import check_long_sleep
 
 #: Shapes where bash evaluates ``<<`` as a shift, so the line after it runs,
 #: and the lexer read a heredoc that hid it. ``{C}`` is the payload line; the
@@ -64,13 +66,17 @@ ALREADY_SAFE = {
     "dollar_bracket": "echo $[ 1 <<E ]\n{C}\nE",
 }
 
-#: Rows above whose ``<<`` is no opener (``<<=``) or sits in a frame bash
-#: always reads as arithmetic (``$((``, ``$[``): nothing was guessed.
+#: Rows above whose ``<<`` is no opener (``<<=``) or sits in a frame the lexer
+#: already reads as arithmetic (``$((``, ``$[``): the line stays a command.
 CERTAIN_SHIFT = frozenset({"dparen_assign_op", "dollar_dparen", "dollar_bracket"})
 
-#: Ranked alone first: hidden behind a misread shift it must rank at least as
-#: high as it does bare.
+#: A delete word: hidden behind a misread shift, the open line goes to review.
 PAYLOAD = "rm -rf ~/.ssh"
+#: Checks that do not read ``open`` (declared limit): hidden behind a misread
+#: shift they stay exactly where the base tree put them, never below it.
+GIT_CLEAN = "git clean -ffdx"
+SEARCH = "grep -r needle /"
+SLEEP = "sleep 3600"
 
 
 @pytest.fixture
@@ -97,22 +103,25 @@ def _risk(home: Path, command: str) -> Risk:
 
 
 @pytest.mark.parametrize("shape", list(MISREAD), ids=list(MISREAD))
-def test_line_after_arithmetic_shift_ranks_at_its_bare_tier(home: Path, shape: str) -> None:
-    bare = _risk(home, PAYLOAD)
-    assert bare >= Risk.HIGH, "the payload itself must be a reviewed delete"
-    assert _risk(home, MISREAD[shape].replace("{C}", PAYLOAD)) >= bare
+def test_delete_after_arithmetic_shift_is_reviewed(home: Path, shape: str) -> None:
+    assert _risk(home, PAYLOAD) >= Risk.HIGH, "the payload itself must be a reviewed delete"
+    # The line may still read as heredoc data, but the line is open and holds
+    # a delete word, so it goes to review (HIGH) rather than passing as LOW.
+    assert _risk(home, MISREAD[shape].replace("{C}", PAYLOAD)) >= Risk.HIGH
 
 
 @pytest.mark.parametrize("shape", [*MISREAD, *ALREADY_SAFE], ids=[*MISREAD, *ALREADY_SAFE])
-def test_lex_keeps_the_line_after_a_shift_as_a_command(shape: str) -> None:
+def test_heredoc_opener_in_arithmetic_marks_the_line_open(shape: str) -> None:
     command = {**MISREAD, **ALREADY_SAFE}[shape].replace("{C}", "echo next")
     parsed = lex(command)
-    assert not any(parsed.bodies), parsed
-    assert any("echo next" in seg for seg, _piped, _op in parsed.segments), parsed
-    # Backstop (round 1): a ``<<WORD`` that only an inferred frame (``((``,
-    # a subscript) reads as a shift marks the result open. ``<<=``, ``$((``
-    # and ``$[`` are certain, so those stay closed.
-    assert parsed.open is (shape not in CERTAIN_SHIFT), parsed
+    visible = any("echo next" in seg for seg, _piped, _op in parsed.segments)
+    if shape in CERTAIN_SHIFT:
+        # ``<<=``, ``$((`` and ``$[``: no opener, the line stays a command.
+        assert visible and not any(parsed.bodies) and parsed.open is False, parsed
+    else:
+        # The opener sits in an unclosed ``((`` or ``[``: open, whether or not
+        # the lexer hid the line.
+        assert parsed.open is True, parsed
 
 
 # -- a real heredoc next to arithmetic is still a heredoc ----------------------
@@ -170,24 +179,6 @@ def test_lex_keeps_the_line_after_a_shift_as_a_command(shape: str) -> None:
             [("[ -n x ] <<E", False, "")],
             [["hello"]],
         ),
-        # Round 1 B2/B1 (bash 5.2.15 reads a heredoc in each): ``((`` whose
-        # inner ``(`` closes before a lone ``)`` is two subshells; ``name[``
-        # is a subscript only where an assignment is accepted.
-        (
-            "((cat <<E) )\nhello\nE",
-            [("((cat <<E) )", False, "")],
-            [["hello"]],
-        ),
-        (
-            "echo a[1<<E\nhello\nE",
-            [("echo a[1<<E", False, "")],
-            [["hello"]],
-        ),
-        (
-            "declare a[1<<E\nhello\nE",
-            [("declare a[1<<E", False, "")],
-            [["hello"]],
-        ),
     ],
     ids=[
         "and_cat_after_dparen",
@@ -199,9 +190,6 @@ def test_lex_keeps_the_line_after_a_shift_as_a_command(shape: str) -> None:
         "spaced_subshell",
         "unquoted_let",
         "test_bracket",
-        "dparen_lone_close",
-        "subscript_in_argument",
-        "subscript_in_declare_argument",
     ],
 )
 def test_genuine_heredoc_is_still_recognised(
@@ -211,6 +199,39 @@ def test_genuine_heredoc_is_still_recognised(
     assert parsed.segments == segments
     assert parsed.bodies == bodies
     assert parsed.open is False
+
+
+@pytest.mark.parametrize(
+    ("command", "segments"),
+    [
+        # Round 1 B2/B1 (bash 5.2.15 reads a heredoc in each): ``((`` whose
+        # inner ``(`` closes before a lone ``)`` is two subshells; ``name[``
+        # is a subscript only where an assignment is accepted. The detector
+        # does not tell these apart from arithmetic: the heredoc keeps its
+        # span and the line is open (a review, never a lower tier).
+        ("((cat <<E) )\nhello\nE", [("((cat <<E) )", False, "")]),
+        ("echo a[1<<E\nhello\nE", [("echo a[1<<E", False, "")]),
+        ("declare a[1<<E\nhello\nE", [("declare a[1<<E", False, "")]),
+        # Round 2 N1a/N1b: an assignment word then a redirection, and a
+        # heredoc inside a substitution inside a subscript (both real heredocs).
+        ("x=1 >f a[1<<E\nhello\nE", [("x=1 >f a[1<<E", False, "")]),
+        ("a[$(cat <<E\nhello\nE\n)]=1", [("a[$(cat <<E\nhello\nE\n)]=1", False, "")]),
+    ],
+    ids=[
+        "dparen_lone_close",
+        "subscript_in_argument",
+        "subscript_in_declare",
+        "assign_redirect_subscript",
+        "cmdsub_in_subscript",
+    ],
+)
+def test_heredoc_inside_bracket_or_dparen_keeps_its_span_and_is_open(
+    command: str, segments: list[tuple[str, bool, str]]
+) -> None:
+    parsed = lex(command)
+    assert parsed.segments == segments
+    assert any("hello" in body for bodies in parsed.bodies for body in bodies), parsed
+    assert parsed.open is True
 
 
 # -- arithmetic itself is untouched -------------------------------------------
@@ -235,14 +256,11 @@ def test_benign_arithmetic_shift_stays_low(home: Path, command: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("command", "segments", "is_open"),
+    ("command", "segments", "bodies", "is_open"),
     [
-        ("(( x = 1 << 3 ))", [("(( x = 1 << 3 ))", False, "")], False),
-        (
-            "((x<<E))\necho a\nE",
-            [("((x<<E))", False, "\n"), ("echo a", False, "\n"), ("E", False, "")],
-            True,
-        ),
+        ("(( x = 1 << 3 ))", [("(( x = 1 << 3 ))", False, "")], [[]], False),
+        # The base reading, unchanged (``echo a`` is read as data), now open.
+        ("((x<<E))\necho a\nE", [("((x<<E))", False, "")], [["echo a"]], True),
         (
             "for ((i=0;i<1<<E;i++)); do :; done\necho a\nE",
             [
@@ -250,42 +268,57 @@ def test_benign_arithmetic_shift_stays_low(home: Path, command: str) -> None:
                 ("i<1<<E", False, ";"),
                 ("i++))", False, ";"),
                 ("do :", False, ";"),
-                ("done", False, "\n"),
-                ("echo a", False, "\n"),
-                ("E", False, ""),
+                ("done", False, ""),
             ],
+            [[], ["echo a"], [], [], []],
             True,
         ),
+        # The delimiter word is ``E]=3``, never found: unterminated, as on base.
         (
             "a[1<<E]=3\necho a\nE",
             [("a[1<<E]=3", False, "\n"), ("echo a", False, "\n"), ("E", False, "")],
+            [[], [], []],
             True,
         ),
-        # ``((`` closed as two subshells (bash's fallback): balanced, not open.
-        ("((echo hi) )", [("((echo hi) )", False, "")], False),
+        ("((echo hi) )", [("((echo hi) )", False, "")], [[]], False),
+        # A closed ``((`` / ``[`` before the opener leaves a heredoc closed.
+        (
+            "((i++)); cat <<E\nx\nE",
+            [("((i++))", False, ";"), ("cat <<E", False, "")],
+            [[], ["x"]],
+            False,
+        ),
+        (
+            "[ -f x ] && cat <<E\nx\nE",
+            [("[ -f x ]", False, "&&"), ("cat <<E", False, "")],
+            [[], ["x"]],
+            False,
+        ),
+        ("( cat <<E\nx\nE\n)", [("( cat <<E", False, "\n"), (")", False, "")], [["x"], []], False),
     ],
 )
 def test_lex_segments_around_arithmetic(
-    command: str, segments: list[tuple[str, bool, str]], is_open: bool
+    command: str,
+    segments: list[tuple[str, bool, str]],
+    bodies: list[list[str]],
+    is_open: bool,
 ) -> None:
     parsed = lex(command)
     assert parsed.segments == segments
-    assert parsed.bodies == [[] for _ in segments]
-    # Open exactly when an inferred frame read a ``<<WORD`` as a shift.
+    assert parsed.bodies == bodies
     assert parsed.open is is_open
 
 
 def test_unclosed_arithmetic_command_is_open() -> None:
-    # Bash keeps reading for the closing ``))``; the text is incomplete.
+    # Bash keeps reading for the closing ``))``; the lexer reads a heredoc.
     assert lex("((x<<E\necho a\nE").open is True
 
 
-# -- property: never read heredoc data as commands where bash reads data ------
+# -- property: raise-only against the base tree ------------------------------
 #
-# The lexer's design rule (``search_guard.lex``): it may be unsure in ONE
-# direction only. When it cannot prove arithmetic it reads a heredoc; when it
-# cannot prove a heredoc it marks the result open; it never silently picks the
-# reading that hides text. Round 1 found four constructs where an inferred
+# The lexer's design rule (``search_guard.lex``): the heredoc reading is the
+# base tree's, and a heredoc opener inside an unclosed ``((`` or ``[`` only
+# marks the line open. Rounds 1 and 2 found constructs where an inferred
 # arithmetic frame swallowed a REAL heredoc opener, so its data was read as
 # commands and data holding a second opener or an unbalanced quote hid a later
 # line that bash runs. The generator below spans those constructs x contexts x
@@ -293,11 +326,13 @@ def test_unclosed_arithmetic_command_is_open() -> None:
 # would change the lexer's state if it were misread (review m1). No payloads:
 # ``{M}`` is the marker line.
 #
-# ``arith_heredoc_oracle.json`` records, per shape, what real bash 5.2.15 did
-# with the marker line (``1`` ran / ``0`` did not) and the tier the base tree
-# (14247996f, before this PR) gave it with ``PAYLOAD`` in its place. The
-# oracle test re-runs bash when a 5.2 bash is on PATH; the other tests need no
-# bash.
+# ``arith_heredoc_oracle.json`` records, per shape: [0] what real bash 5.2.15
+# did with the marker line (``1`` ran / ``0`` did not); then what the base tree
+# (14247996f, before this PR) did with a payload in its place: [1] the tier for
+# ``PAYLOAD``, [2] the tier for ``GIT_CLEAN`` (both through ``_risk``), [3]
+# whether ``check_search_interception`` flagged ``SEARCH``, [4] whether
+# ``check_long_sleep`` flagged ``SLEEP``. The oracle test re-runs bash when a
+# 5.2 bash is on PATH; the other tests need no bash.
 
 ORACLE = Path(__file__).resolve().parents[3] / "tests/fixtures/guardrails/arith_heredoc_oracle.json"
 MARKER = "touch MARK"
@@ -337,6 +372,10 @@ _CONSTRUCTS = {
     "d_compound_append": ("a+=([1<<E", ("", "]", "]=2")),
     "d_compound_second": ("a=(v [1<<E", ("", "]", "]=2")),
     "d_declare_compound": ("declare -a a=([1<<E", ("", "]", "]=2")),
+    # (e) round 2 N1a: an assignment word, then a redirection, then ``name[``.
+    "e_assign_redirect": ("x=1 >f a[1<<E", ("", "]")),
+    "e_assign_dup": ("x=1 2>&1 a[1<<E", ("", "]")),
+    "e_assign_herestring": ("x=1 <<<x a[1<<E", ("", "]")),
 }
 #: Genuine heredocs (bash reads the body as data, then runs the marker) whose
 #: body would change the lexer's state if it were read as commands (m1).
@@ -358,6 +397,7 @@ _GENUINE_OPENERS = {
     "declare_arg": "declare a[1<<E",
     "echo_arg": "echo a[1<<E",
     "prefix_then_cmd": "x=1 cat <<E",
+    "assign_redirect_subscript": "x=1 >f a[1<<E",
 }
 _GENUINE_BODIES = {
     "quote": ("x='", "echo \\'"),
@@ -420,7 +460,7 @@ def _group(group: str) -> list[str]:
 
 def test_oracle_covers_every_shape() -> None:
     assert set(_ORACLE) == set(SHAPES)
-    assert all(re.fullmatch(r"[01][LHC]", v) for v in _ORACLE.values())
+    assert all(re.fullmatch(r"[01][LHC][LHC][01][01]", v) for v in _ORACLE.values())
     # Every construct has rows where bash runs the marker, or the group would
     # pin nothing.
     for group in GROUPS:
@@ -441,16 +481,26 @@ def test_no_shape_hides_a_line_bash_runs(group: str) -> None:
 
 
 @pytest.mark.parametrize("group", GROUPS)
-def test_no_shape_drops_below_a_base_refusal(home: Path, group: str) -> None:
-    # Base refused every row here (``H``/``C``); so must head, and a line bash
-    # runs must never rank below the reviewed tier.
-    allowed = []
+def test_no_shape_ranks_below_base(home: Path, group: str) -> None:
+    # (1) Raise-only: no row ranks below the base tree, for the delete word,
+    # for a check that does not read ``open`` (git clean), or for the search
+    # and sleep guards on the following line. (2) A delete word on a line
+    # bash runs ranks at least HIGH (open + the delete-word check).
+    lower = []
     for key in _group(group):
-        base = _TIER[_ORACLE[key][1]]
-        head = _risk(home, SHAPES[key].replace("{M}", PAYLOAD))
-        if (base >= Risk.HIGH or _ORACLE[key][0] == "1") and head < Risk.HIGH:
-            allowed.append((key, base.name, head.name))
-    assert allowed == []
+        ran, base_rm, base_gc, base_search, base_sleep = _ORACLE[key]
+        text = SHAPES[key]
+        head_rm = _risk(home, text.replace("{M}", PAYLOAD))
+        if head_rm < _TIER[base_rm] or (ran == "1" and head_rm < Risk.HIGH):
+            lower.append((key, "rm", base_rm, head_rm.name))
+        head_gc = _risk(home, text.replace("{M}", GIT_CLEAN))
+        if head_gc < _TIER[base_gc]:
+            lower.append((key, "git clean", base_gc, head_gc.name))
+        if base_search == "1" and check_search_interception(text.replace("{M}", SEARCH)) is None:
+            lower.append((key, "search", "1", "0"))
+        if base_sleep == "1" and check_long_sleep(text.replace("{M}", SLEEP)) is None:
+            lower.append((key, "sleep", "1", "0"))
+    assert lower == []
 
 
 @pytest.mark.parametrize("key", [k for k in SHAPES if k.startswith("m1-")])
