@@ -444,75 +444,141 @@ def _native_grants(root: Path, gate: Gate) -> list[Grant]:
     )
 
 
+type _NativeScope = tuple[str, str]
+type _NativeScopeEvidence = tuple[dict[_NativeScope, int], set[_NativeScope]]
+
+
 def _confirm_native_scopes(
     root: Path,
     gate: Gate,
     candidates: list[Grant],
     seed: bytes,
     client_factory: Callable[[Path], VaultClient | None],
-) -> tuple[list[Grant], str]:
+    *,
+    reconcile_cache: bool = False,
+) -> tuple[list[Grant], str, list[Grant]]:
+    """Return verified reads, status, and (only for connect) a safe cache to write."""
     from local_operator.vault_agent import eligibility
     from local_operator.vault_agent.resolve import (
         NativeChallengeEpochMismatch,
+        NativeScopeDenied,
         VaultAgentRefusal,
         native_resolve_bootstrap,
         native_resolve_challenge,
     )
 
-    # By the native wire bound: at most 16 grants with at most 16 vaults each.
-    # Reuse one verified bootstrap and attempt each pair once. A transport,
-    # trust or gate failure stops the sweep; a scope denial need not.
     limit = eligibility.NATIVE_GRANT_LIMIT
-    if not 1 <= len(candidates) <= limit or any(
-        not 1 <= len(g.vault_ids) <= limit or len(set(g.vault_ids)) != len(g.vault_ids)
-        for g in candidates
-    ):
-        return [], "unknown"
+
+    def bounded(batch: list[Grant]) -> bool:
+        return 1 <= len(batch) <= limit and all(
+            1 <= len(g.vault_ids) <= limit and len(set(g.vault_ids)) == len(g.vault_ids)
+            for g in batch
+        )
+
+    if not bounded(candidates):
+        return [], "unknown", []
     try:
         client = client_factory(root)
         if client is None or eligibility.gate(root) != gate:
-            return [], "unknown"
+            return [], "unknown", []
         admission = native_resolve_bootstrap(root, client)
-        checked: list[tuple[Grant, list[tuple[str, int]]]] = []
-        for grant in candidates:
-            scopes: list[tuple[str, int]] = []
-            for vault_id in grant.vault_ids:
-                if eligibility.gate(root) != gate:
-                    return [], "unknown"
-                if eligibility.grant_expired(grant):
-                    break
-                try:
-                    # This is a signed read admission, not a resolve or a share.
-                    _, challenge = native_resolve_challenge(
-                        root,
-                        gate=gate,
-                        grant=grant,
-                        seed=seed,
-                        client=client,
-                        vault_id=vault_id,
-                        admission=admission,
+
+        def sweep(batch: list[Grant], client: VaultClient) -> _NativeScopeEvidence | None:
+            # Each bounded batch checks a distinct set of pairs, using one verified
+            # bootstrap and signed read admission, never a resolve or share.
+            admitted: dict[_NativeScope, int] = {}
+            denied: set[_NativeScope] = set()
+            for grant in batch:
+                for vault_id in grant.vault_ids:
+                    if eligibility.gate(root) != gate:
+                        return None
+                    if eligibility.grant_expired(grant):
+                        break
+                    scope = (grant.delegation_id, vault_id)
+                    try:
+                        _, challenge = native_resolve_challenge(
+                            root,
+                            gate=gate,
+                            grant=grant,
+                            seed=seed,
+                            client=client,
+                            vault_id=vault_id,
+                            admission=admission,
+                        )
+                    except NativeScopeDenied:
+                        denied.add(scope)
+                    except VaultAgentRefusal as exc:
+                        if exc.code not in ("delegation_required", "vault_no_access"):
+                            raise
+                    else:
+                        admitted[scope] = challenge.exp_unix
+            return (admitted, denied) if eligibility.gate(root) == gate else None
+
+        def verified_reads(admitted: dict[_NativeScope, int], now: float) -> list[Grant]:
+            return [
+                replace(grant, vault_ids=live)
+                for grant in candidates
+                if not eligibility.grant_expired(grant, now=now)
+                and (
+                    live := tuple(
+                        v
+                        for v in grant.vault_ids
+                        if now < admitted.get((grant.delegation_id, v), 0)
                     )
-                except NativeChallengeEpochMismatch:
-                    return [], "enroll_required"
-                except VaultAgentRefusal as exc:
-                    if exc.code not in ("delegation_required", "vault_no_access"):
-                        raise
-                else:
-                    scopes.append((vault_id, challenge.exp_unix))
-            if scopes:
-                checked.append((grant, scopes))
-        if eligibility.gate(root) != gate:
-            return [], "unknown"
-        now = time.time()
-        verified = [
-            replace(grant, vault_ids=live)
-            for grant, scopes in checked
-            if not eligibility.grant_expired(grant, now=now)
-            and (live := tuple(vault for vault, expires in scopes if now < expires))
-        ]
-        return verified, "open" if verified else "unknown"
+                )
+            ]
+
+        incoming = sweep(candidates, client)
+        if incoming is None:
+            return [], "unknown", []
+        verified = verified_reads(incoming[0], time.time())
+        if not verified or not reconcile_cache:
+            return verified, "open" if verified else "unknown", []
+
+        # Omission is not revocation. Ordinarily leave independent candidates alone;
+        # only an overflowing merge needs another bounded sweep for explicit denials.
+        mentioned = {g.delegation_id for g in candidates}
+        kept = [g for g in _native_grants(root, gate) if g.delegation_id not in mentioned]
+        if len(verified) + len(kept) > limit:
+            rechecked = sweep(kept, client) if bounded(kept) else None
+            if rechecked is None:
+                return [], "unknown", []
+            now = time.time()
+            _, bootstrap = admission
+            bootstrap.check_valid_at(now, cert=bootstrap.cert_for("resolve-op"))
+
+            def incomplete(batch: list[Grant], evidence: _NativeScopeEvidence) -> bool:
+                admitted, denied = evidence
+                return any(
+                    not eligibility.grant_expired(g, now=now)
+                    and any(
+                        (scope := (g.delegation_id, v)) not in denied
+                        and now >= admitted.get(scope, 0)
+                        for v in g.vault_ids
+                    )
+                    for g in batch
+                )
+
+            # An expired challenge or a partial sweep cannot prove revocation.
+            if incomplete(candidates, incoming) or incomplete(kept, rechecked):
+                return [], "unknown", []
+            denied = rechecked[1]
+            kept = [
+                replace(g, vault_ids=remaining)
+                for g in kept
+                if not eligibility.grant_expired(g, now=now)
+                and (
+                    remaining := tuple(v for v in g.vault_ids if (g.delegation_id, v) not in denied)
+                )
+            ]
+            verified = verified_reads(incoming[0], now)
+            if not verified or len(verified) + len(kept) > limit:
+                return [], "unknown", []
+        return verified, "open", [*verified, *kept]
+    except NativeChallengeEpochMismatch:
+        return [], "enroll_required", []
     except Exception:  # noqa: BLE001 - no valid Authority evidence is not a positive probe
-        return [], "unknown"
+        return [], "unknown", []
 
 
 def _print_native_verified(grants: list[Grant], *, out: Any) -> None:
@@ -596,7 +662,9 @@ def _connect_native(
         # An empty snapshot and a missing reply both preserve independent candidates.
         print(_t(_v.sync_empty(command=command)), file=err)
         return EXIT_NOT_CONNECTED
-    verified, state = _confirm_native_scopes(root, gate, candidates, seed, client_factory)
+    verified, state, merged = _confirm_native_scopes(
+        root, gate, candidates, seed, client_factory, reconcile_cache=True
+    )
     if not verified:
         print(
             (
@@ -607,12 +675,7 @@ def _connect_native(
             file=err,
         )
         return EXIT_NOT_CONNECTED
-    mentioned = {g.delegation_id for g in candidates}
-    # Replace tested candidates with admitted scopes. We did not check a row that
-    # was absent from this snapshot, so keep it for its next Authority-checked use.
-    kept = [g for g in _native_grants(root, gate) if g.delegation_id not in mentioned]
-    merged = [*verified, *kept]
-    if len(merged) > eligibility.NATIVE_GRANT_LIMIT or eligibility.gate(root) != gate:
+    if eligibility.gate(root) != gate:
         print(_t(_v.sync_unverified(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     try:
@@ -879,7 +942,7 @@ def status(
             cached = _native_grants(root, gate)
             native_state = "awaiting_sync"
             if cached:
-                grants, native_state = _confirm_native_scopes(
+                grants, native_state, _ = _confirm_native_scopes(
                     root, gate, cached, seed, client_factory or default_client_factory
                 )
                 grant = grants[0] if grants else None

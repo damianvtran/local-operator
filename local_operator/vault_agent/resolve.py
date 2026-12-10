@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.parse import unquote, urlsplit
 
+from local_operator.clients._http import APIError
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import (
     AUTHORITY_CHALLENGE_RE,
@@ -532,6 +533,10 @@ class NativeChallengeEpochMismatch(VaultAgentRefusal):
     """Only authenticated, current Authority evidence can diagnose a stale activation."""
 
 
+class NativeScopeDenied(VaultAgentRefusal):
+    """An explicit Authority refusal of this signed (delegation, vault) probe."""
+
+
 def native_resolve_bootstrap(
     config_dir: Path,
     client: VaultClient,
@@ -618,7 +623,16 @@ def native_resolve_challenge(
             }
         )
     except Exception as exc:  # noqa: BLE001
-        raise refusal_for(config_dir, exc, operation="resolve", native=True) from None
+        refusal = refusal_for(config_dir, exc, operation="resolve", native=True)
+        # Local preconditions can also say delegation_required. Only the ordinary
+        # per-scope HTTP refusal to our signed request is evidence of denial.
+        if (
+            isinstance(exc, APIError)
+            and exc.status_code == 403
+            and refusal.code in ("delegation_required", "vault_no_access")
+        ):
+            raise NativeScopeDenied(refusal.code, str(refusal)) from None
+        raise refusal from None
 
     try:
         chal = anchor.verify_challenge_response(

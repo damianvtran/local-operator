@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import time
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -452,6 +454,195 @@ def test_native_cli_handoff_checks_authority_before_connected(
     assert cache_path.read_bytes() == saved
     assert not transport.answers
     assert all("/vault-delegations" not in call["url"] for call in transport.calls)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "unchanged",
+        "rotated",
+        "still_authorized",
+        "mixed_retained",
+        "partial_timeout",
+        "expired_challenge",
+        "epoch_mismatch",
+        "not_a_scope_denial",
+        "gate_changed",
+        "below_cap",
+    ],
+)
+def test_native_sync_reconciles_only_overflowing_cache(
+    config_dir: Path, signed_gen2_person: Transport, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from .test_agent_handoff import seal
+
+    auth = FixtureAuthority()
+    now = int(time.time())
+    fingerprint = keys.fingerprint_for_seed(auth.dev_seed)
+    expires_at = datetime.fromtimestamp(now + 3600, timezone.utc).isoformat()
+    grants = [
+        eligibility.Grant(
+            f"vdl_{i:032x}",
+            expires_at,
+            TENANT_V2,
+            EID_V2,
+            fingerprint,
+            (f"vlt_{i:024x}",),
+            ae=1,
+            tm_inc=1,
+            generation=2,
+        )
+        for i in range(17)
+    ]
+    other_vault = "vlt_" + "f" * 24
+    omitted = replace(
+        grants[15],
+        vault_ids=(other_vault, *grants[15].vault_ids),
+        write=True,
+        max_share_ttl_seconds=600,
+    )
+    # The same vault can be denied under one grant but admitted under another.
+    revoked = replace(grants[14], vault_ids=grants[15].vault_ids)
+    recheck: list[eligibility.Grant] = []
+    if outcome == "unchanged":
+        cached = incoming = grants[:16]
+    elif outcome == "below_cap":
+        cached, incoming = [grants[0], omitted], grants[:1]
+    elif outcome in ("rotated", "still_authorized"):
+        recheck = [omitted]
+        cached, incoming = [*grants[:15], *recheck], [*grants[:15], grants[16]]
+    else:
+        # One explicit revocation would make the merge fit, but it must not be
+        # applied if the sweep never resolves the other omitted candidate.
+        recheck = [revoked, omitted]
+        cached, incoming = [*grants[:14], *recheck], [*grants[:14], grants[16]]
+    eligibility.write_grant(config_dir, cached[0], grants=cached)
+    cache = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
+    before = cache.read_bytes()
+
+    def admitted(vault: str, *, ae: int = 1, expires_in: int = 60):
+        return 200, auth.sign_challenge(
+            op_kind="resolve", vault=vault, ae=ae, exp_unix=now + expires_in
+        )
+
+    transport = signed_gen2_person
+    transport.answers.extend(
+        [
+            (200, _native_status_body()),
+            (200, auth.make_bootstrap(include_beacon=False, valid_until=now + 600)),
+            *(admitted(grant.vault_ids[0]) for grant in incoming),
+        ]
+    )
+    if recheck:
+        if revoked in recheck:
+            transport.answers.append((403, {"code": "delegation_required"}))
+        transport.answers.append((403, {"code": "vault_no_access"}))
+        live_vault = omitted.vault_ids[1]
+        last = {
+            "rotated": (403, {"code": "delegation_required"}),
+            "expired_challenge": admitted(live_vault, expires_in=-1),
+            "epoch_mismatch": admitted(live_vault, ae=2),
+            "not_a_scope_denial": (500, {"code": "delegation_required"}),
+        }
+        transport.answers.append(last.get(outcome, admitted(live_vault)))
+    if outcome in ("partial_timeout", "gate_changed"):
+        request = requests.Session.request
+
+        def interrupt_last_check(session, method, url, **kwargs):
+            response = request(session, method, url, **kwargs)
+            payload = kwargs.get("json") or {}
+            if (
+                payload.get("delegation") == omitted.delegation_id
+                and payload.get("vault") == omitted.vault_ids[1]
+            ):
+                if outcome == "partial_timeout":
+                    raise requests.exceptions.Timeout
+                eligibility.close(config_dir, reason="fixture gate changed")
+            return response
+
+        monkeypatch.setattr(requests.Session, "request", interrupt_last_check)
+    monkeypatch.setattr(trust.TrustAnchor, "default", classmethod(lambda cls: auth.anchor()))
+
+    def browser_fixture(url: str) -> bool:
+        request = json.loads(crypto.b64url_decode_strict(urlsplit(url).fragment.split("=", 1)[1]))
+        rows = [
+            {
+                "id": grant.delegation_id,
+                "eid": EID_V2,
+                "ae": 1,
+                "tm_inc": 1,
+                "fingerprint": fingerprint,
+                "vaults": list(grant.vault_ids),
+                "write": False,
+                "max_ttl": 0,
+                "state": "active",
+                "created_at": now,
+                "expires_at": now + 3600,
+            }
+            for grant in incoming
+        ]
+        origin = f"http://127.0.0.1:{request['port']}"
+        with httpx.Client(trust_env=False) as client:
+            response = client.post(
+                f"{origin}/radient-vault/agent-connect",
+                content=seal(request, rows),
+                headers={"Origin": origin, "Content-Type": "application/jose"},
+            )
+        assert response.status_code == 200
+        return True
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli.connect(config_dir, sync=True, opener=browser_fixture, timeout=10, out=out, err=err)
+    paths = [call["url"].removeprefix(BASE) for call in transport.calls]
+    assert paths[:3] == ["/me/memberships", "/vaults/status", "/vaults/agent/bootstrap"]
+    probes = [call["json"] for call in transport.calls[3:]]
+    assert [(p["delegation"], p["vault"]) for p in probes[: len(incoming)]] == [
+        (grant.delegation_id, grant.vault_ids[0]) for grant in incoming
+    ]
+    if outcome in ("unchanged", "rotated", "mixed_retained", "below_cap"):
+        assert rc == cli.EXIT_OK, err.getvalue()
+        expected = list(incoming)
+        if outcome == "mixed_retained":
+            expected.append(replace(omitted, vault_ids=omitted.vault_ids[1:]))
+        if outcome == "below_cap":
+            expected.append(omitted)
+        assert (
+            eligibility.read_grants(
+                config_dir,
+                tenant_id=TENANT_V2,
+                endpoint_id=EID_V2,
+                fingerprint=fingerprint,
+                expected_ae=1,
+                expected_tm_inc=1,
+                min_generation=2,
+            )
+            == expected
+        )
+        assert len(json.loads(cache.read_bytes())["grants"]) == len(expected)
+    else:
+        assert rc == cli.EXIT_NOT_CONNECTED
+        assert "Verified read access" not in out.getvalue()
+        assert cache.read_bytes() == before
+        if outcome == "epoch_mismatch":
+            assert "lop vault enroll" in err.getvalue()
+
+    rechecked = [(grant.delegation_id, vault) for grant in recheck for vault in grant.vault_ids]
+    assert paths[3:] == ["/vaults/agent/challenge"] * (len(incoming) + len(rechecked))
+    assert [(p["delegation"], p["vault"]) for p in probes[len(incoming) :]] == rechecked
+    for proof in probes:
+        assert proof["op_kind"] == "resolve"
+        assert crypto.verify_ed25519_strict(
+            auth.dev_pk,
+            wire.challenge_req_sig_message(
+                op_kind="resolve",
+                vault=proof["vault"],
+                delegation_id=proof["delegation"],
+                eid=EID_V2,
+                ts_unix=proof["ts"],
+            ),
+            crypto.b64url_decode_strict(proof["sig"]),
+        )
+    assert not transport.answers
 
 
 @pytest.mark.parametrize(
