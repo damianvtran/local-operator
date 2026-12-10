@@ -35,6 +35,7 @@ from typing import Any, Final
 
 from local_operator.library import classify, identity
 from local_operator.library import index as library_index
+from local_operator.library import previews as library_previews
 from local_operator.library import store as library_store
 from local_operator.library.atomic import unique_temp
 from local_operator.library.indexer import ensure_started
@@ -69,6 +70,12 @@ SCOPES: Final = ("all", "final")
 SESSION_ID_SHAPE: Final = re.compile(r"^[a-f0-9]{12}$")
 
 THUMB_MAX_WIDTH: Final = 480
+#: Hard bounds for read-only in-memory preview extraction on cold list misses.
+_FAST_PREVIEW_MAX_ROWS: Final = 12
+_FAST_PREVIEW_BUDGET_S: Final = 0.015
+#: Listing pages return the 5 most recent occurrences; detail caps defensively at 200.
+LIST_OCCURRENCE_CAP: Final = 5
+DETAIL_OCCURRENCE_CAP: Final = 200
 
 #: Re-exported so a route validates against the SAME vocabulary the service
 #: filters with; a second tuple in the route is how a filter it accepts starts
@@ -187,7 +194,9 @@ def _effective(metadata: dict[str, Any] | None, derived: str, field: str) -> str
     return derived or ""
 
 
-def _preview(asset: library_index.Asset) -> dict[str, Any]:
+def _preview(
+    asset: library_index.Asset, stored_preview: dict[str, Any] | None = None
+) -> dict[str, Any]:
     ready = asset.kind in (
         "image",
         "audio",
@@ -200,24 +209,122 @@ def _preview(asset: library_index.Asset) -> dict[str, Any]:
         "text",
         "code",
     )
+    snippet: str | None = None
+    meta: dict[str, Any] | None = None
+    pages: int | None = None
+    has_thumb = asset.kind == "image"
+    if stored_preview is not None:
+        raw_snippet = stored_preview.get("snippet")
+        if isinstance(raw_snippet, str) and raw_snippet:
+            snippet = raw_snippet
+        raw_meta = stored_preview.get("meta")
+        if isinstance(raw_meta, dict) and raw_meta:
+            meta = raw_meta
+        raw_pages = stored_preview.get("pages")
+        if isinstance(raw_pages, int) and not isinstance(raw_pages, bool):
+            pages = raw_pages
+        if asset.kind in ("pptx", "docx") and stored_preview.get("has_thumb"):
+            has_thumb = True
     return {
         "state": "ready" if ready else "unsupported",
         "mime_type": asset.content_type,
-        "pages": None,
+        "pages": pages,
+        "snippet": snippet,
+        "meta": meta,
+        "has_thumbnail": has_thumb,
     }
 
 
-def _exists(config_dir: Path, asset: library_index.Asset) -> bool:
+def _exists(
+    config_dir: Path,
+    asset: library_index.Asset,
+    *,
+    attachments: AttachmentStore | None = None,
+    now: float | None = None,
+) -> bool:
     if asset.remote is not None:
         # The owner listed it; whether its bytes are cached HERE is not existence,
         # and asking the owner per row is the per-view fetch §5 forbids.
         return True
     if asset.digest:
-        return AttachmentStore(Path(config_dir) / "attachments").path_for(asset.digest).exists()
+        store = attachments or AttachmentStore(Path(config_dir) / "attachments")
+        facts = files_service.stat_path(str(store.path_for(asset.digest)), now=now)
+        return bool(facts.exists)
     if not asset.path:
         return False
-    facts = files_service.stat_path(asset.path)
+    facts = files_service.stat_path(asset.path, now=now)
     return bool(facts.exists and facts.size is not None)
+
+
+def _cold_fast_previews(
+    config: Path,
+    assets: list[library_index.Asset],
+    stored: dict[str, dict[str, Any]],
+    *,
+    attachments: AttachmentStore,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Bounded read-only in-memory preview fallback for cold local misses.
+
+    Never writes SQLite (preserves single-writer flock discipline); enqueues
+    all missing existing previewable ids to the background worker for durable
+    storage. Reuses ``files_service.stat_path`` (already cached for ``_exists``)
+    so missing or oversized files never pay denylist or open() overhead.
+    """
+    missing_ids: list[str] = []
+    fast_candidates: list[tuple[library_index.Asset, Path]] = []
+    for asset in assets:
+        if asset.remote is not None or asset.kind not in library_previews.PREVIEWABLE_KINDS:
+            continue
+        if asset.id in stored:
+            continue
+        local_path = (
+            attachments.path_for(asset.digest)
+            if asset.digest
+            else (Path(asset.path) if asset.path else None)
+        )
+        if local_path is None:
+            continue
+        facts = files_service.stat_path(str(local_path), now=now)
+        if not facts.exists or facts.size is None:
+            continue
+        missing_ids.append(asset.id)
+        if (
+            len(fast_candidates) < _FAST_PREVIEW_MAX_ROWS
+            and facts.size <= library_previews.MAX_FAST_FILE_BYTES
+            and library_previews.is_fast_previewable(asset.kind, asset.derived_name)
+        ):
+            fast_candidates.append((asset, local_path))
+    if missing_ids:
+        with suppress(Exception):
+            worker = ensure_started(config)
+            enqueue = getattr(worker, "enqueue_previews", None)
+            if callable(enqueue):
+                enqueue(missing_ids, priority=True)
+    if not fast_candidates:
+        return {}
+    deny = files_service.make_deny(config)
+    deadline = time.monotonic() + _FAST_PREVIEW_BUDGET_S
+    ephemeral: dict[str, dict[str, Any]] = {}
+    for asset, local_path in fast_candidates:
+        if time.monotonic() >= deadline:
+            break
+        extracted = library_previews.extract_preview(
+            local_path,
+            asset.kind,
+            asset.derived_name,
+            config_dir=config,
+            deny=deny,
+            allow_heavy=False,
+        )
+        if extracted is not None:
+            ephemeral[asset.id] = {
+                "snippet": extracted.snippet,
+                "meta": extracted.meta,
+                "pages": extracted.pages,
+                "has_thumb": False,
+            }
+    return ephemeral
 
 
 def _occurrence_row(
@@ -251,6 +358,9 @@ def _row(
     *,
     display: bool,
     home: str,
+    stored_preview: dict[str, Any] | None = None,
+    attachments: AttachmentStore | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
     name = _effective(metadata, asset.derived_name, "name")
     description = _effective(metadata, "", "description")
@@ -296,13 +406,13 @@ def _row(
         "created_at": asset.first_ts,
         "modified_at": asset.last_ts,
         "last_seen_at": asset.last_ts,
-        "exists": _exists(config_dir, asset),
+        "exists": _exists(config_dir, asset, attachments=attachments, now=now),
         "highlighted": asset.highlighted,
         "highlight_why": None,
         "occurrences": [_occurrence_row(occurrence, asset) for occurrence in asset.occurrences],
-        "session_count": len({occurrence.session_id for occurrence in asset.occurrences}),
+        "session_count": asset.session_count,
         "chat": chat,
-        "preview": _preview(asset),
+        "preview": _preview(asset, stored_preview),
         "organized": organized,
         "locked": bool(metadata.get("locked")) if metadata else False,
         "favorite": bool(metadata.get("favorite")) if metadata else False,
@@ -503,6 +613,23 @@ def list_assets(
             return empty_listing("building")
 
 
+def librarian_stats(config_dir: str | Path) -> dict[str, Any]:
+    """O(1) catalog total + unorganized count + state for ``/v1/desktop/librarian``."""
+    config = Path(config_dir)
+    ensure_started(config)
+    store = LibraryStore(config)
+    try:
+        return store.librarian_counts()
+    except library_store.IndexUnavailable:
+        time.sleep(INDEX_RETRY_S)
+        try:
+            return store.librarian_counts()
+        except library_store.IndexUnavailable as error:
+            if getattr(error, "corrupt", True) and _recover_index(config):
+                return {"total": 0, "unorganized": 0, "state": "building"}
+            raise LibraryUnavailable(str(config)) from None
+
+
 def _list(
     config: Path,
     store: LibraryStore,
@@ -511,29 +638,31 @@ def _list(
     display: bool,
     home: str,
 ) -> dict[str, Any]:
-    metadata = MetadataStore(config)
-    # The cursor binds to BOTH halves: journals (the derived index) and the
-    # metadata revision (names/descriptions/tags). A metadata edit moves a row
-    # across a page boundary with no journal change at all.
-    revision = store.revision() + metadata.metadata_revision()
-    offset, reset = (0, False)
-    if query.cursor:
-        offset, reset = _read_cursor(query.cursor, query, revision)
-    assets, total = store.query_page(query, offset=offset, limit=query.limit)
-    page_ids = [asset.id for asset in assets]
-    # Hydration is scoped to the PAGE. Materialising metadata, tags, chats and
-    # occurrences for the whole catalog was what made a warm list take seconds.
-    occurrences = store.occurrences(page_ids)
-    for asset in assets:
-        asset.occurrences = occurrences.get(asset.id, [])
-    metas = store.metadata_rows(page_ids)
-    tag_map = store.page_tags(page_ids)
-    primary_map = store.primary_tags(page_ids)
-    chats = metadata.chats_for_assets(page_ids)
+    # Single read snapshot: revision, cursor check, page rows, capped
+    # occurrences, metadata, tags, primary tags, chats, previews, counts,
+    # tag vocabulary, and build progress all come from ONE SQLite connection.
+    def _resolve(revision: int) -> tuple[int, bool]:
+        if not query.cursor:
+            return 0, False
+        return _read_cursor(query.cursor, query, revision)
+
+    bundle = store.list_bundle(
+        query,
+        offset=0,
+        limit=query.limit,
+        occurrence_cap=LIST_OCCURRENCE_CAP,
+        cursor_resolver=_resolve,
+    )
+    attachments = AttachmentStore(config / "attachments")
+    clock = time.monotonic()
+    ephemeral_previews = _cold_fast_previews(
+        config, bundle.assets, bundle.previews, attachments=attachments, now=clock
+    )
+    stale_chats: list[str] = []
     rows: list[dict[str, Any]] = []
-    for asset in assets:
+    for asset in bundle.assets:
         chat = None
-        link = chats.get(asset.id)
+        link = bundle.chats.get(asset.id)
         if link:
             session_id = str(link.get("session_id") or "")
             session_dir = config / "sessions" / session_id
@@ -544,35 +673,46 @@ def _list(
                     "updated_at": float(link.get("last_used_at") or 0.0),
                 }
             else:
-                metadata.clear_chat(asset.id)
+                stale_chats.append(asset.id)
+        stored_preview = bundle.previews.get(asset.id) or ephemeral_previews.get(asset.id)
         rows.append(
             _row(
                 config,
                 asset,
-                metas.get(asset.id),
-                tag_map.get(asset.id, []),
-                primary_map.get(asset.id),
+                bundle.metas.get(asset.id),
+                bundle.tag_map.get(asset.id, []),
+                bundle.primary_map.get(asset.id),
                 chat,
                 display=display,
                 home=home,
+                stored_preview=stored_preview,
+                attachments=attachments,
+                now=clock,
             )
         )
-    state, scanned, sessions_total = store.listing_state()
+    if stale_chats:
+        metadata = MetadataStore(config)
+        for stale_id in stale_chats:
+            metadata.clear_chat(stale_id)
+    next_offset = bundle.offset + query.limit
     return {
-        "state": state,
-        "revision": revision,
-        "total": total,
+        "state": bundle.state,
+        "revision": bundle.revision,
+        "total": bundle.total,
         # Counts are wide within the request's scope on purpose: the filter rail
         # must not empty itself while the user is narrowing a search. They come
         # from ``idx_counts``, which triggers keep exact as rows move.
-        "counts": store.counts(query.scope),
-        "tags": metadata.list_tags() if query.scope != "final" else store.scoped_tags("final"),
+        "counts": bundle.counts,
+        "tags": bundle.tags,
         "rows": rows,
         "next_cursor": (
-            _cursor(query, revision, offset + query.limit) if offset + query.limit < total else None
+            _cursor(query, bundle.revision, next_offset) if next_offset < bundle.total else None
         ),
-        "cursor_reset": reset,
-        "scan": {"sessions_total": sessions_total, "sessions_scanned": scanned},
+        "cursor_reset": bundle.cursor_reset,
+        "scan": {
+            "sessions_total": bundle.sessions_total,
+            "sessions_scanned": bundle.sessions_scanned,
+        },
     }
 
 
@@ -583,40 +723,52 @@ def get_asset(
     display: bool = False,
     home: str | None = None,
 ) -> dict[str, Any]:
-    """One asset row with its tags, chat and preview. Raises :class:`AssetNotFound`."""
+    """One asset row with its tags, chat and preview. Raises :class:`AssetNotFound`.
+
+    Pure read: never inserts a derived stub into authoritative ``assets``.
+    """
     if not identity.is_asset_id(asset_id):
         raise AssetNotFound(asset_id)
     config = Path(config_dir)
     home = home or str(Path.home())
-    # One indexed row, its occurrences, and nothing else. The old miss rule
-    # rebuilt the whole catalog here "in case the index was stale"; the index is
-    # now kept fresh by a watcher, so a miss is a genuinely unknown id.
     try:
-        asset = LibraryStore(config).asset(asset_id)
+        bundle = LibraryStore(config).asset_detail_bundle(
+            asset_id, occurrence_cap=DETAIL_OCCURRENCE_CAP
+        )
     except library_store.IndexUnavailable as error:
-        # Recover if we can, but do not pretend the row is missing: it is the
-        # index that cannot answer yet. Only DAMAGE licenses a rebuild — a busy
-        # lock or an I/O hiccup must not discard a healthy index (R4-5).
         if error.corrupt:
             _recover_index(config)
         raise LibraryUnavailable(asset_id) from None
-    if asset is None:
+    if bundle is None:
         raise AssetNotFound(asset_id)
-    store = MetadataStore(config)
-    store.ensure_asset(asset_id, asset.key, derived_name=asset.derived_name)
-    metadata = store.asset(asset_id)
-    tags = store.asset_tags(asset_id)
-    primary = store.primary_tags([asset_id]).get(asset_id)
-    chat = _chat_projection(config, store, asset_id)
+    chat = None
+    if bundle.chat:
+        session_id = str(bundle.chat.get("session_id") or "")
+        session_dir = config / "sessions" / session_id
+        if SESSION_ID_SHAPE.match(session_id) and session_dir.is_dir():
+            chat = {
+                "session_id": session_id,
+                "title": _session_title(session_dir),
+                "updated_at": float(bundle.chat.get("last_used_at") or 0.0),
+            }
+        else:
+            MetadataStore(config).clear_chat(asset_id)
+    attachments = AttachmentStore(config / "attachments")
+    stored_preview = bundle.preview
+    if stored_preview is None:
+        ephemeral = _cold_fast_previews(config, [bundle.asset], {}, attachments=attachments)
+        stored_preview = ephemeral.get(asset_id)
     return _row(
         config,
-        asset,
-        metadata,
-        tags,
-        primary,
+        bundle.asset,
+        bundle.metadata,
+        bundle.tags,
+        bundle.primary,
         chat,
         display=display,
         home=home,
+        stored_preview=stored_preview,
+        attachments=attachments,
     )
 
 
@@ -625,25 +777,28 @@ def get_asset(
 # ---------------------------------------------------------------------------
 
 
-def _known_asset(config_dir: Path, asset_id: str) -> library_index.Asset:
+def _known_asset(
+    config_dir: Path, asset_id: str, *, ensure_metadata: bool = True
+) -> library_index.Asset:
     """Resolve an id against the derived catalog; writes may not invent assets.
 
     A syntactically valid id that names nothing is a 404, not a metadata row:
     otherwise a typo would create a permanent orphan the Librarian keeps seeing.
+    ``ensure_metadata=True`` creates the ``assets`` row lazily at real write
+    boundaries; read-only/delete helpers pass ``ensure_metadata=False``.
     """
     if not identity.is_asset_id(asset_id):
         raise AssetNotFound(asset_id)
     try:
-        asset = LibraryStore(config_dir).asset(asset_id)
+        asset = LibraryStore(config_dir).asset(asset_id, occurrence_cap=0)
     except library_store.IndexUnavailable as error:
         if error.corrupt:
             _recover_index(config_dir)
         raise LibraryUnavailable(asset_id) from None
     if asset is None:
         raise AssetNotFound(asset_id)
-    # Writes key on the SQLite row; a detail/list read creates it for most
-    # assets, but a PATCH directly after indexing must not lose the edit.
-    MetadataStore(config_dir).ensure_asset(asset_id, asset.key, derived_name=asset.derived_name)
+    if ensure_metadata:
+        MetadataStore(config_dir).ensure_asset(asset_id, asset.key, derived_name=asset.derived_name)
     return asset
 
 
@@ -724,9 +879,8 @@ def set_tags(
     ``source`` defaults to ``actor`` for the same reason as :func:`update_asset`.
     """
     config = Path(config_dir)
-    asset = _known_asset(config, asset_id)
+    _known_asset(config, asset_id, ensure_metadata=True)
     store = MetadataStore(config)
-    store.ensure_asset(asset_id, asset.key, derived_name=asset.derived_name)
     store.set_asset_tags(
         asset_id,
         tag_ids,
@@ -744,7 +898,7 @@ def set_tags(
 
 def chat_link(config_dir: str | Path, asset_id: str) -> dict[str, Any] | None:
     config = Path(config_dir)
-    _known_asset(config, asset_id)
+    _known_asset(config, asset_id, ensure_metadata=False)
     return _chat_projection(config, MetadataStore(config), asset_id)
 
 
@@ -756,7 +910,7 @@ def set_chat_link(config_dir: str | Path, asset_id: str, session_id: str) -> dic
     creation path per surface (and no second runner in the library route).
     """
     config = Path(config_dir)
-    _known_asset(config, asset_id)
+    _known_asset(config, asset_id, ensure_metadata=True)
     if not SESSION_ID_SHAPE.match(session_id or ""):
         raise TagRefused("bad_session_id", (session_id or "")[:40])
     if not (config / "sessions" / session_id).is_dir():
@@ -767,7 +921,7 @@ def set_chat_link(config_dir: str | Path, asset_id: str, session_id: str) -> dic
 
 def clear_chat_link(config_dir: str | Path, asset_id: str) -> bool:
     config = Path(config_dir)
-    _known_asset(config, asset_id)
+    _known_asset(config, asset_id, ensure_metadata=False)
     return MetadataStore(config).clear_chat(asset_id)
 
 
@@ -787,20 +941,17 @@ class ContentRef:
     #: cache), so ``content_type`` is the owner's declaration, not ours. The
     #: content route must serve it the way it serves an uncached remote open.
     remote: bool = False
+    #: Resolved file size from the worker-thread ``stat()`` so async routes never
+    #: call ``Path.stat()`` on the event loop.
+    size_bytes: int | None = None
 
 
 def _catalog_asset(config: Path, asset_id: str) -> library_index.Asset:
-    """Resolve an id for a content/thumbnail read.
-
-    The cached/persisted aggregate answers the normal path without a scan. A
-    MISS may mean an asset was indexed since the last index write, so refresh
-    once (bounded by the request budget) before refusing — the old behaviour,
-    without putting a scan on every hit.
-    """
+    """Resolve an id header for content/waveform reads without fetching occurrences."""
     if not identity.is_asset_id(asset_id):
         raise AssetNotFound(asset_id)
     try:
-        asset = LibraryStore(config).asset(asset_id)
+        asset = LibraryStore(config).asset(asset_id, occurrence_cap=0)
     except library_store.IndexUnavailable as error:
         if error.corrupt:
             _recover_index(config)
@@ -810,19 +961,29 @@ def _catalog_asset(config: Path, asset_id: str) -> library_index.Asset:
     return asset
 
 
-def resolve_content(config_dir: str | Path, asset_id: str) -> ContentRef:
-    """Resolve an asset id to bytes ON THIS DEVICE. Never accepts a caller path."""
-    config = Path(config_dir)
-    asset = _catalog_asset(config, asset_id)
+def _resolve_content_for_asset(config: Path, asset: library_index.Asset) -> ContentRef:
+    """Resolve a previously loaded asset header to local bytes without re-querying SQLite."""
     name = asset.derived_name or asset.id
     if asset.digest:
         root = AttachmentStore(config / "attachments")
         path = root.path_for(asset.digest)
-        if not path.is_file():
+        try:
+            info = path.stat()
+            is_reg = stat.S_ISREG(info.st_mode)
+        except OSError:
+            info = None
+            is_reg = False
+        if not is_reg or info is None:
             from local_operator.remote_files.cache import cache_root
 
             cached = cache_root(config) / f"{asset.digest}.bin"
-            if cached.is_file():
+            try:
+                cached_info = cached.stat()
+                cached_reg = stat.S_ISREG(cached_info.st_mode)
+            except OSError:
+                cached_info = None
+                cached_reg = False
+            if cached_reg and cached_info is not None:
                 # Thumbnails and waveforms read the cached bytes without dialing;
                 # the content ROUTE sees ``remote`` and takes the remote path.
                 return ContentRef(
@@ -830,10 +991,11 @@ def resolve_content(config_dir: str | Path, asset_id: str) -> ContentRef:
                     content_type=asset.content_type,
                     name=name,
                     digest=True,
-                    modified_at=cached.stat().st_mtime,
+                    modified_at=cached_info.st_mtime,
                     remote=True,
+                    size_bytes=cached_info.st_size,
                 )
-            elif _remote_occurrence(config, asset_id) is not None:
+            elif _remote_occurrence(config, asset.id) is not None:
                 # Not here; a peer session holds it. The ROUTE fetches (async, §1),
                 # never this resolver, so a thumbnail or list read can never dial.
                 raise ContentUnavailable("content_remote")
@@ -844,7 +1006,8 @@ def resolve_content(config_dir: str | Path, asset_id: str) -> ContentRef:
             content_type=asset.content_type,
             name=name,
             digest=True,
-            modified_at=path.stat().st_mtime,
+            modified_at=info.st_mtime,
+            size_bytes=info.st_size,
         )
     if not asset.path:
         if asset.key.startswith("r:"):
@@ -871,7 +1034,15 @@ def resolve_content(config_dir: str | Path, asset_id: str) -> ContentRef:
         name=name,
         digest=False,
         modified_at=info.st_mtime,
+        size_bytes=info.st_size,
     )
+
+
+def resolve_content(config_dir: str | Path, asset_id: str) -> ContentRef:
+    """Resolve an asset id to bytes ON THIS DEVICE. Never accepts a caller path."""
+    config = Path(config_dir)
+    asset = _catalog_asset(config, asset_id)
+    return _resolve_content_for_asset(config, asset)
 
 
 def _remote_occurrence(config: Path, asset_id: str) -> dict[str, Any] | None:
@@ -895,15 +1066,12 @@ def remote_occurrence(config_dir: str | Path, asset_id: str) -> dict[str, Any] |
 
 
 def thumbnail(config_dir: str | Path, asset_id: str, width: int = THUMB_MAX_WIDTH) -> ContentRef:
-    """Best-effort image thumbnail. ``ContentUnavailable`` for non-images.
+    """Best-effort raster thumbnail (images + cached OOXML ``docProps/thumbnail``).
 
-    NEVER resizes here. A live cached WebP is served; otherwise the ORIGINAL is
-    returned immediately and the indexer's thumbnail thread is asked for a
-    resized copy, which the next render picks up. Resizing inline put Pillow's
-    decode of a 4 MB image on the grid's critical path for every cold tile.
-
-    SVG and GIF are served ORIGINAL: rasterising an animated GIF or a vector
-    loses the thing the user wants, and both are small enough to render as-is.
+    Single SQLite read: fetches asset header + ``idx_thumbnails`` together and
+    never fetches ``idx_occurrences``. NEVER resizes inline: a live cached WebP
+    (or raw JPEG/PNG for OOXML when Pillow is absent) is served immediately;
+    cold images return the original while nudging the background worker.
     """
     config = Path(config_dir)
     width = max(1, min(int(width), THUMB_MAX_WIDTH))
@@ -911,27 +1079,34 @@ def thumbnail(config_dir: str | Path, asset_id: str, width: int = THUMB_MAX_WIDT
         raise AssetNotFound(asset_id)
     store = LibraryStore(config)
     try:
-        asset = store.asset(asset_id)
-        live = store.thumb_is_live(asset_id, width)
+        lookup = store.thumb_lookup(asset_id, width)
     except library_store.IndexUnavailable as error:
         if error.corrupt:
             _recover_index(config)
         raise LibraryUnavailable(asset_id) from None
-    if asset is None:
+    if lookup is None:
         raise AssetNotFound(asset_id)
+    asset = lookup.asset
+    if lookup.live_path is not None:
+        try:
+            info = lookup.live_path.stat()
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode):
+            ext = lookup.live_path.suffix or ".webp"
+            return ContentRef(
+                path=lookup.live_path,
+                content_type=lookup.live_content_type or "image/webp",
+                name=f"{Path(asset.derived_name or asset.id).stem}{ext}",
+                digest=asset.digest is not None,
+                modified_at=info.st_mtime,
+                size_bytes=info.st_size,
+            )
     if asset.kind != "image":
         raise ContentUnavailable("not_an_image")
-    if live is not None:
-        return ContentRef(
-            path=live,
-            content_type="image/webp",
-            name=f"{Path(asset.derived_name or asset.id).stem}.webp",
-            digest=asset.digest is not None,
-            modified_at=live.stat().st_mtime,
-        )
     ensure_started(config).enqueue_thumbnail(asset_id, width)
     try:
-        return resolve_content(config, asset_id)
+        return _resolve_content_for_asset(config, asset)
     except ContentUnavailable as error:
         # A peer's image whose bytes are not here yet is the designed 404 (the card
         # shows its glyph): a thumbnail read never dials the owner (§5, I5-2).
@@ -1066,7 +1241,7 @@ def waveform(config_dir: str | Path, asset_id: str) -> dict[str, Any]:
             raise ContentUnavailable("content_missing")
         return payload
 
-    source = resolve_content(config, asset_id)
+    source = _resolve_content_for_asset(config, asset)
     stamp = int(source.modified_at or 0)
     cache_dir = config / "cache" / "library" / "peaks"
     target = cache_dir / f"{asset.id}-{stamp}.json"
@@ -1129,6 +1304,7 @@ __all__ = [
     "clear_chat_link",
     "empty_listing",
     "get_asset",
+    "librarian_stats",
     "list_assets",
     "parse_csv",
     "resolve_content",

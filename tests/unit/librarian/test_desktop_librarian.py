@@ -197,3 +197,48 @@ def test_the_capability_map_advertises_her() -> None:
     from local_operator.server.features import feature_flags
 
     assert feature_flags()["librarian"] == 1
+
+
+@pytest.mark.asyncio
+async def test_librarian_route_uses_o1_stats_and_does_not_block_event_loop(
+    client, isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /v1/desktop/librarian must never call list_assets() and runs off the event loop."""
+    import asyncio
+    import time
+
+    from local_operator.library import service as library_service
+    from local_operator.server.routes import desktop_librarian
+
+    def forbidden_list_assets(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("desktop_librarian must use librarian_stats(), not list_assets()")
+
+    monkeypatch.setattr(library_service, "list_assets", forbidden_list_assets)
+
+    real_state = desktop_librarian._state
+
+    def slow_state(root: Path) -> desktop_librarian.LibrarianState:
+        time.sleep(0.08)
+        return real_state(root)
+
+    monkeypatch.setattr(desktop_librarian, "_state", slow_state)
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    async with client as http:
+        task = asyncio.create_task(ticker())
+        try:
+            response = await http.get("/v1/desktop/librarian")
+        finally:
+            stop.set()
+            await task
+
+    assert response.status_code == 200, response.text
+    assert ticks >= 3, f"event loop stalled while _state ran (only {ticks} ticks)"

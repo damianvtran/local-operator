@@ -133,7 +133,6 @@ def list_all(
 
 def feed(indexer: Any, *, catalogue: list[dict[str, Any]] | None = None) -> int:
     """One pass over the remote catalogue. Returns how many sessions were (re)indexed."""
-    from local_operator.library.metadata import MetadataStore
     from local_operator.network.types import MeshRefusal
     from local_operator.server.utils import desktop_mesh
 
@@ -186,9 +185,6 @@ def feed(indexer: Any, *, catalogue: list[dict[str, Any]] | None = None) -> int:
             continue
         rows = occurrence_rows(session_id, title, device_id, device_name, owner_rows)
         assets = {r["asset_id"]: (r["key"], r["name"]) for r in rows}
-        MetadataStore(config_dir).ensure_assets(
-            (asset_id, key, name or None) for asset_id, (key, name) in assets.items()
-        )
         with store.write() as connection:
             affected = store.replace_session_occurrences(connection, session_id, rows)
             store.recompute_assets(connection, affected)

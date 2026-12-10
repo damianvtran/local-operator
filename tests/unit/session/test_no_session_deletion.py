@@ -4408,6 +4408,37 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "WebP under <config>/cache/library/thumbs); never sessions/",
     ),
     (
+        "local_operator/library/store.py::LibraryStore.ensure_thumbnail",
+        "<path>.rmdir",
+        "non-recursive rmdir of the empty 2-char shard dir created under "
+        "<config>/cache/library/thumbs/<shard>/ on a failed encode; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "os.replace",
+        "publishes atomic.unique_temp OOXML thumbnail FILE under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "<path>.unlink",
+        "removes only its OWN failed-encode temp (atomic.unique_temp) under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.unlink",
+        "removes only non-symlink unreferenced thumbnail files whose resolved path "
+        "stays strictly inside <config>/cache/library/thumbs and older than grace_s; "
+        "never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.rmdir",
+        "non-recursive rmdir of empty non-symlink 2-char shard directories strictly "
+        "inside <config>/cache/library/thumbs; never sessions/",
+    ),
+    (
         "local_operator/library/store.py::LibraryStore._swap_in_database",
         "os.replace",
         "a fresh copy of <config>/library/library.sqlite3 replaces the unreadable "

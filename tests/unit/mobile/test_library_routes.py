@@ -452,3 +452,26 @@ def test_an_unreadable_index_is_a_503_not_a_500(library: dict[str, Any], monkeyp
     response = _client().get("/api/library/assets")
     assert response.status_code == 503, response.text
     assert response.json()["code"] == "library_store_busy"
+
+
+def test_mobile_library_forwards_and_validates_scope(library: Any) -> None:
+    """Mobile /api/library/assets forwards scope=final/all and rejects invalid scope."""
+    # Mark only photo.png as final so scope=final vs scope=all is distinguishable.
+    with LibraryStore(config_dir()).write() as conn:
+        conn.execute(
+            "UPDATE idx_assets SET is_final = "
+            "CASE WHEN derived_name = 'photo.png' THEN 1 ELSE 0 END"
+        )
+
+    client = _client()
+    all_resp = client.get("/api/library/assets?scope=all")
+    assert all_resp.status_code == 200, all_resp.text
+    assert all_resp.json()["total"] == 4
+
+    final_resp = client.get("/api/library/assets?scope=final")
+    assert final_resp.status_code == 200, final_resp.text
+    assert final_resp.json()["total"] == 1
+    assert final_resp.json()["rows"][0]["derived_name"] == "photo.png"
+
+    bad_resp = client.get("/api/library/assets?scope=bogus")
+    assert bad_resp.status_code == 422, bad_resp.text
