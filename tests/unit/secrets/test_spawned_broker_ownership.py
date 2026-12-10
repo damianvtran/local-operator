@@ -396,6 +396,7 @@ def test_ensure_broker_reaps_failed_child_and_waits_only_for_possible_starter(
     monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
 
     with owned_broker_children() as children:
+
         def spawn(base: Path) -> subprocess.Popen[bytes]:
             del base
             earlier = overlap and not children

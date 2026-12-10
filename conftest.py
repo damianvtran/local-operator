@@ -234,6 +234,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -292,7 +293,7 @@ class RealStoreTouched(RuntimeError):
     """A test tried to remove, rename or replace something under the real store."""
 
 
-def _under_real_store(candidate: object) -> bool:
+def _under_real_store(candidate: object, *, descriptor_relative: bool = False) -> bool:
     if _REAL_STORE is None:
         return False
     try:
@@ -310,8 +311,20 @@ def _under_real_store(candidate: object) -> bool:
         # ``realpath`` touches only ``os.lstat``/``os.readlink``, which tests do
         # not patch to perform file ops, and it keeps the check fully active
         # (no re-entry pass-through that could let a nested write slip by).
-        resolved = pathlib.Path(os.path.realpath(os.fsdecode(candidate)))
-    except (TypeError, ValueError, OSError, RuntimeError):
+        path = os.fsdecode(candidate)
+        resolved = pathlib.Path(os.path.realpath(path))
+        if resolved == _REAL_STORE or _REAL_STORE in resolved.parents:
+            return True
+        if descriptor_relative and os.path.islink(path):
+            # A descriptor-relative unlink or rename may mutate the symlink
+            # entry itself, not the unrelated destination it points to.
+            parent = pathlib.Path(os.path.realpath(os.path.dirname(path)))
+            return parent == _REAL_STORE or _REAL_STORE in parent.parents
+    except (TypeError, ValueError, OSError, RuntimeError) as exc:
+        if descriptor_relative:
+            raise RealStoreTouched(
+                f"refusing an unverified descriptor-relative target: {candidate!s}"
+            ) from exc
         # ``RuntimeError`` is what ``Path.resolve`` raises for a symlink LOOP,
         # and this guard is deciding whether a path is the real store — a
         # question it must answer rather than raise on. Without this, a test that
@@ -319,7 +332,7 @@ def _under_real_store(candidate: object) -> bool:
         # traceback about the harness, not the behaviour under test (found while
         # covering ``update._remove_tree``'s own loop case, review round 5 R5-2).
         return False
-    return resolved == _REAL_STORE or _REAL_STORE in resolved.parents
+    return False
 
 
 #: Marker attribute set on every wrapper :func:`_guarded` installs. It is what
@@ -333,26 +346,56 @@ def _under_real_store(candidate: object) -> bool:
 _GUARD_MARKER = "_local_operator_real_store_guard"
 
 
-def _guarded(original, *, positions: tuple[int, ...]):
-    """Wrap ``original`` so the arguments at ``positions`` are checked first."""
+def _descriptor_guard_path(path: str, fd: int) -> str:
+    """Get a verified directory name for a relative mutation, or refuse it."""
+    from tests.ci_test_cache import _resolve_fd_path
+
+    try:
+        base = _resolve_fd_path(fd)
+        if base is not None and os.path.isabs(base):
+            named = os.stat(base)
+            if stat.S_ISDIR(named.st_mode) and os.path.samestat(named, os.fstat(fd)):
+                return os.path.join(base, path)
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
+    # An unnameable, stale or replaced directory cannot be classified by
+    # checking the same relative spelling against cwd.
+    raise RealStoreTouched(f"refusing {path!r}: cannot verify directory descriptor {fd!r}")
+
+
+def _guarded(original, *, paths: tuple[str, ...], dir_fds: tuple[str, ...] = ()):
+    """Check each leading path operand, in the namespace the call will use."""
+    assert not dir_fds or len(dir_fds) == len(paths)
 
     @functools.wraps(original)
     def wrapper(*args, **kwargs):
-        for index in positions:
-            if index < len(args) and _under_real_store(args[index]):
+        for index, name in enumerate(paths):
+            path = args[index] if index < len(args) else kwargs.get(name)
+            candidate = path
+            scoped = False
+            fd = kwargs.get(dir_fds[index]) if dir_fds else None
+            if (
+                _REAL_STORE is not None
+                and fd is not None
+                and isinstance(path, (str, bytes, os.PathLike))
+            ):
+                decoded = os.fsdecode(path)
+                scoped = not os.path.isabs(decoded)
+                if scoped:
+                    candidate = _descriptor_guard_path(decoded, fd)
+            if _under_real_store(candidate, descriptor_relative=scoped):
                 raise RealStoreTouched(
-                    f"refusing {original.__module__}.{original.__name__} on {args[index]!s}: "
+                    f"refusing {original.__module__}.{original.__name__} on {candidate!s}: "
                     f"it is under the operator's real session store {_REAL_STORE}. "
                     "Tests must never touch it; fix the test's isolation."
                 )
         return original(*args, **kwargs)
 
     setattr(wrapper, _GUARD_MARKER, True)
-    # os.supports_dir_fd is keyed by callable identity. Preserve the native
-    # capability for a forwarding wrapper, or arming the test guard alone
-    # makes callers refuse their secure descriptor-relative paths. Keep the
-    # native entry for callers that already hold it; never invent support.
-    if original in os.supports_dir_fd:
+    # os.supports_dir_fd is keyed by callable identity. Preserve native entries
+    # and advertise only wrappers with both native and descriptor-path support
+    # (procfs on Linux, F_GETPATH on macOS).
+    if dir_fds and sys.platform in {"linux", "darwin"} and original in os.supports_dir_fd:
         os.supports_dir_fd.add(wrapper)
     return wrapper
 
@@ -391,23 +434,22 @@ def _install_real_store_guard() -> None:
         return
     # Both the source (a session directory being moved away) and the target
     # (something being moved onto it) are checked for the two-argument forms.
-    shutil.rmtree = _guarded(shutil.rmtree, positions=(0,))
-    shutil.move = _guarded(shutil.move, positions=(0, 1))
-    os.rmdir = _guarded(os.rmdir, positions=(0,))
-    os.removedirs = _guarded(os.removedirs, positions=(0,))
-    os.rename = _guarded(os.rename, positions=(0, 1))
-    os.replace = _guarded(os.replace, positions=(0, 1))
-    os.renames = _guarded(os.renames, positions=(0, 1))
-    # ``Path`` methods take ``self`` at position 0 and the target at 1.
-    pathlib.Path.rmdir = _guarded(pathlib.Path.rmdir, positions=(0,))
-    pathlib.Path.rename = _guarded(pathlib.Path.rename, positions=(0, 1))
-    pathlib.Path.replace = _guarded(pathlib.Path.replace, positions=(0, 1))
+    shutil.rmtree = _guarded(shutil.rmtree, paths=("path",), dir_fds=("dir_fd",))
+    shutil.move = _guarded(shutil.move, paths=("src", "dst"))
+    os.rmdir = _guarded(os.rmdir, paths=("path",), dir_fds=("dir_fd",))
+    os.removedirs = _guarded(os.removedirs, paths=("name",))
+    os.rename = _guarded(os.rename, paths=("src", "dst"), dir_fds=("src_dir_fd", "dst_dir_fd"))
+    os.replace = _guarded(os.replace, paths=("src", "dst"), dir_fds=("src_dir_fd", "dst_dir_fd"))
+    os.renames = _guarded(os.renames, paths=("old", "new"))
+    pathlib.Path.rmdir = _guarded(pathlib.Path.rmdir, paths=("self",))
+    pathlib.Path.rename = _guarded(pathlib.Path.rename, paths=("self", "target"))
+    pathlib.Path.replace = _guarded(pathlib.Path.replace, paths=("self", "target"))
     # File removers too (QA round 1, Q5): a test that unlinks a transcript
     # inside a real session directory empties the session without changing
     # the entry count, so the tripwire below would never notice.
-    os.unlink = _guarded(os.unlink, positions=(0,))
-    os.remove = _guarded(os.remove, positions=(0,))
-    pathlib.Path.unlink = _guarded(pathlib.Path.unlink, positions=(0,))
+    os.unlink = _guarded(os.unlink, paths=("path",), dir_fds=("dir_fd",))
+    os.remove = _guarded(os.remove, paths=("path",), dir_fds=("dir_fd",))
+    pathlib.Path.unlink = _guarded(pathlib.Path.unlink, paths=("self",))
 
 
 _install_real_store_guard()

@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -373,7 +373,9 @@ def test_reparented_script_is_denied(
     broker: SecretBroker, session: list[tuple[str, bytes]], config_root: Path, tmp_path: Path
 ) -> None:
     """(b) Losing the registered ancestry must revoke access for a real peer."""
-    text = _run_reparented_probe(tmp_path, textwrap.dedent(f"""
+    text = _run_reparented_probe(
+        tmp_path,
+        textwrap.dedent(f"""
         import sys
         sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
         from pathlib import Path
@@ -383,7 +385,8 @@ def test_reparented_script_is_denied(
             print(f"LEAKED {{value.decode()}}")
         except client.BrokerDenied:
             print("DENIED BrokerDenied")
-        """))
+        """),
+    )
     assert text.strip() == "DENIED BrokerDenied"
 
 
@@ -750,45 +753,97 @@ def test_an_oversized_frame_is_refused(broker: SecretBroker) -> None:
 # --- lazy start (#401) ------------------------------------------------------
 
 
-def test_concurrent_lazy_starts_produce_one_broker(
-    config_root: Path, broker_store: SecretStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Ten sessions racing must produce ONE broker, none blocking on the lock.
-
-    ``AGENTS.md`` #401: a blocking ``flock`` deadlocked the event loop, and
-    this runs on the session's thread. The lock is ``LOCK_NB``; losers poll for
-    the winner's socket instead of waiting.
-    """
+def _exercise_concurrent_lazy_starts(config_root: Path) -> None:
     spawn = client._spawn_broker
+    ready = threading.Barrier(10)
+    observed: list[tuple[bool, float]] = []
 
-    def race() -> tuple[bool, float]:
+    def race() -> None:
+        ready.wait()
         started = time.monotonic()
-        return client.ensure_broker(config_root), time.monotonic() - started
+        ok = client.ensure_broker(config_root)
+        observed.append((ok, time.monotonic() - started))
 
-    with owned_broker_children() as children:
+    with pytest.MonkeyPatch.context() as patch, owned_broker_children() as children:
+
         def spawn_owned(base: Path | None) -> subprocess.Popen[bytes]:
             child = spawn(base)
             children.append(child)
             return child
 
-        monkeypatch.setattr(client, "_spawn_broker", spawn_owned)
-        monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
-        # Join every contender before reaping: none can start another daemon
-        # after the owning scope has stopped its children.
-        with ThreadPoolExecutor(max_workers=10) as worker:
-            results = [worker.submit(race) for _ in range(10)]
-            observed = [result.result() for result in results]
+        # Detachment is not under test. Keep brokers in the worker's own group
+        # for the failure path; watching socket PIDs would not find an unbound child.
+        patch.setattr(client, "detached_popen_kwargs", dict)
+        patch.setattr(client, "_spawn_broker", spawn_owned)
+        racers = [threading.Thread(target=race) for _ in range(ready.parties)]
+        for racer in racers:
+            racer.start()
+        # Only the supervised interpreter can wait here. On the healthy path
+        # no contender may spawn after exact-child teardown has begun.
+        for racer in racers:
+            racer.join()
 
-        assert all(ok for ok, _ in observed), observed
+        assert len(observed) == ready.parties and all(ok for ok, _ in observed), observed
         longest = max(duration for _, duration in observed)
         assert longest < 20, f"a racer blocked for {longest:.1f}s"
         [owned] = children
         status = client.broker_status(config_root)
         assert status is not None and status["pid"] == owned.pid
+        assert os.getpgid(owned.pid) == os.getpgrp(), "broker left its fixture's group"
 
     assert not client.is_running(config_root)
     with pytest.raises(ChildProcessError):
         os.waitpid(owned.pid, os.WNOHANG)
+
+
+def _wait_for_broker_race(worker: subprocess.Popen[bytes]) -> None:
+    try:
+        # The original join bound still leaves room above the per-racer budget
+        # for interpreter startup and ordinary child teardown.
+        assert worker.wait(timeout=60) == 0, "broker race or its normal teardown failed"
+    except subprocess.TimeoutExpired:
+        pytest.fail("broker race did not finish before its supervision deadline")
+    finally:
+        if worker.returncode is None:
+            # Signal only the group this Popen created, before reaping its leader.
+            with suppress(ProcessLookupError):
+                os.killpg(worker.pid, signal.SIGKILL)
+            worker.wait(timeout=5)
+
+
+def test_concurrent_lazy_starts_produce_one_broker(
+    config_root: Path, broker_store: SecretStore
+) -> None:
+    """Ten callers must produce ONE broker, none blocking on the lock (#401)."""
+    worker = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.unit.secrets.test_broker import _exercise_concurrent_lazy_starts; "
+            "_exercise_concurrent_lazy_starts(Path(sys.argv[1]))",
+            str(config_root),
+        ],
+        process_group=0,
+    )
+    _wait_for_broker_race(worker)
+
+
+def test_a_blocked_broker_race_fails_and_reaps_its_own_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Model the deadline at the Popen boundary: no stalled workers or live
+    # process signals are needed to exercise the supervisor's failure path.
+    from unittest.mock import Mock, call
+
+    worker = Mock(spec=subprocess.Popen, pid=42, returncode=None)
+    worker.wait.side_effect = [subprocess.TimeoutExpired("race", 60), -signal.SIGKILL]
+    kill_group = Mock()
+    monkeypatch.setattr(os, "killpg", kill_group)
+    with pytest.raises(pytest.fail.Exception, match="deadline"):
+        _wait_for_broker_race(worker)
+    assert worker.wait.call_args_list == [call(timeout=60), call(timeout=5)]
+    kill_group.assert_called_once_with(worker.pid, signal.SIGKILL)
 
 
 # --- socket path length (sun_path) ------------------------------------------
