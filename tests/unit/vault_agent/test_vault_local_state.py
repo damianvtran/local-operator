@@ -1,4 +1,4 @@
-"""Reader-first Vault state: fixtures, not any product writer, install schema 2."""
+"""Vault schema-2 reader and forget contracts, seeded directly on disk."""
 
 from __future__ import annotations
 
@@ -455,7 +455,9 @@ def test_refresh_refuses_legacy_after_concurrent_first_pin(config_dir, monkeypat
         ("legacy", "none"),
         ("legacy", "hwm_lock"),
         ("legacy", "truncated_sidecar"),
+        ("legacy", "grant_revision"),
         ("embedded", "none"),
+        ("embedded", "grant_revision"),
         ("embedded", "hwm_lock"),
         ("embedded", "conflict"),
         ("embedded", "unknown"),
@@ -493,7 +495,12 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     stop_before = stop.read_bytes()
     revision = eligibility.grant_cache_revision(config_dir)
     before = trust.read_hwm(config_dir)
-    if fault == "hwm_lock":
+    revision_path = path.parent / eligibility._GRANT_REVISION_NAME
+    grant_path = path.parent / eligibility.GRANT_NAME
+    saved_grant = grant_path.read_bytes()
+    if fault == "grant_revision":
+        revision_path.write_bytes(b'{"schema":1,"revision":')
+    elif fault == "hwm_lock":
         trust._hwm_lock_path(config_dir).unlink(missing_ok=True)
         trust._hwm_lock_path(config_dir).mkdir()
     elif fault == "truncated_sidecar":
@@ -517,16 +524,25 @@ def test_disconnect_through_cli_preserves_trust_and_erases_signer(
     saved = path.read_bytes()
     sidecar_before = sidecar.read_bytes() if sidecar.exists() else None
 
-    complete = layout == "legacy" or fault == "none"
+    complete = (layout == "legacy" or fault == "none") and fault != "grant_revision"
     cleared = complete or fault == "stop_unlink"
     args = build_cli_parser().parse_args(["vault", "disconnect"])
     assert cli.main(args) == (cli.EXIT_OK if complete else cli.EXIT_NOT_CONNECTED)
     assert keys.load_seed(EID_V2, config_dir) is None
     captured = capsys.readouterr()
     assert eligibility.is_floor_pinned_gen2(config_dir)
-    assert eligibility.grant_cache_revision(config_dir) == revision + 1
-    assert not eligibility.write_grant(config_dir, grant, expected_revision=revision)
-    assert not (path.parent / eligibility.GRANT_NAME).exists()
+    if fault == "grant_revision":
+        # An unknown CAS must not stop signer erasure or be reinitialized to
+        # complete cleanup. Retain the grant, stop and floors for that refusal.
+        assert revision_path.read_bytes() == b'{"schema":1,"revision":'
+        assert grant_path.read_bytes() == saved_grant
+        assert trust.read_hwm(config_dir) == before
+        with pytest.raises(OSError, match="Invalid grant cache revision"):
+            eligibility.write_grant(config_dir, grant, expected_revision=revision)
+    else:
+        assert eligibility.grant_cache_revision(config_dir) == revision + 1
+        assert not eligibility.write_grant(config_dir, grant, expected_revision=revision)
+        assert not grant_path.exists()
     guidance = [
         "To revoke the access you gave, open Agent access in the console:",
         "https://console.radienthq.com/dashboard/vaults/agents",

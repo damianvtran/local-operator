@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.providers.oauth.pkce import create_pkce_pair
+from local_operator.secrets.errors import SecretExists
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import VaultClient
 
@@ -109,6 +110,217 @@ class EnrolResult:
     enrollment: eligibility.Enrollment
     intake_id: str
     receipt: trust.VerifiedEndpointReceipt
+
+
+@dataclass(frozen=True)
+class GuidedEnrollmentAttempt:
+    """Binding frozen at authorization, never reconstructed from the final receipt."""
+
+    selected_tenant: str
+    access_revision: int
+    pk32: bytes
+    issued_at: int
+    expires_at: int
+
+
+def _require_empty_guided_target(config_dir: Path) -> None:
+    # Even unreadable records and dangling links occupy their target. Guided
+    # setup is not a repair, replacement, or local resume path.
+    directory = eligibility.vault_dir(config_dir)
+    for name in (eligibility.ENROLLMENT_NAME, eligibility.GRANT_NAME, eligibility.LOCAL_STOP_NAME):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise EnrolError("guided_local_state_exists", "Guided enrolment needs empty local state.")
+
+
+def install_guided_enrollment(
+    config_dir: Path,
+    *,
+    attempt: GuidedEnrollmentAttempt,
+    seed: bytes,
+    raw_receipt: Mapping[str, Any],
+    anchor: trust.TrustAnchor,
+    bootstrap_bundle: Mapping[str, Any],
+    label: str = "",
+    claimed_bridge_hint: str = "",
+    clock: Callable[[], float] = time.time,
+) -> eligibility.Enrollment:
+    """Complete the local half of a guided enrolment, without creating any grant.
+
+    Deliberately unwired. Before remote activation the caller must bind the
+    authorized Team and a fresh device key to the original attempt window.
+    Neither the bootstrap nor the signed receipt can extend that authorization.
+    """
+    if (
+        not isinstance(attempt.selected_tenant, str)
+        or not attempt.selected_tenant
+        or type(attempt.access_revision) is not int
+        or attempt.access_revision < 0
+        or type(attempt.issued_at) is not int
+        or type(attempt.expires_at) is not int
+        or not 0 <= attempt.issued_at < attempt.expires_at
+    ):
+        raise EnrolError("guided_attempt_invalid", "Invalid guided enrolment context.")
+    if (
+        not isinstance(seed, bytes)
+        or len(seed) != 32
+        or not isinstance(attempt.pk32, bytes)
+        or not hmac.compare_digest(keys.public_key_from_seed(seed), attempt.pk32)
+    ):
+        raise EnrolError("guided_seed_mismatch", "The device key does not match the attempt.")
+
+    def require_window(now: float) -> None:
+        if not attempt.issued_at <= now < attempt.expires_at:
+            raise EnrolError("guided_attempt_stale", "The guided enrolment attempt is not current.")
+
+    now = clock()
+    require_window(now)
+    try:
+        # No config_dir here: even a valid bootstrap cannot pin the trust floor
+        # before the device and its minima can be published together.
+        bootstrap = anchor.verify_bootstrap(
+            bootstrap_bundle, now=now, required_purposes=("endpoint-receipt",), persist_hwm=False
+        )
+        if not isinstance(raw_receipt, Mapping):
+            raise EnrolError("trust_invalid_object", "Invalid guided enrolment receipt.")
+        receipt = anchor.verify_endpoint_receipt(
+            raw_receipt,
+            bootstrap=bootstrap,
+            expected_pk32=attempt.pk32,
+            expected_tenant=attempt.selected_tenant,
+            now=now,
+        )
+        if receipt.state != "active" or receipt.generation < 2:
+            raise EnrolError(
+                "guided_endpoint_inactive", "Guided enrolment needs an active Gen 2 device."
+            )
+        if not attempt.issued_at <= receipt.authority_time < attempt.expires_at:
+            raise EnrolError("guided_receipt_stale", "The receipt is outside the attempt window.")
+        # The verifier rejects epochs newer than the signed bootstrap. Refuse
+        # older ones too; we did not pre-pin the bootstrap's minima on disk.
+        if (
+            receipt.krl_epoch < bootstrap.krl.krl_epoch
+            or receipt.floor_serial < bootstrap.floor.serial
+        ):
+            raise trust.TrustError(
+                "trust_hwm_rollback", "The receipt predates the verified bootstrap."
+            )
+        cert = bootstrap.cert_for("endpoint-receipt", receipt.kid)
+
+        def require_current() -> None:
+            checked_at = clock()
+            require_window(checked_at)
+            bootstrap.check_valid_at(checked_at, cert=cert)
+
+        enrollment = eligibility.Enrollment(
+            eid=receipt.eid,
+            tenant_id=receipt.tenant,
+            ae=receipt.ae,
+            row_rev=receipt.row_rev,
+            tm_inc=receipt.tm_inc,
+            generation=receipt.generation,
+            key_fingerprint=wire.key_fingerprint(receipt.pk32),
+            state=receipt.state,
+            label=sanitize_device_label(label) if label else "",
+            claimed_bridge_hint=claimed_bridge_hint,
+            authority_time=receipt.authority_time,
+            krl_epoch=receipt.krl_epoch,
+            floor_serial=receipt.floor_serial,
+        )
+        _publish_guided_enrollment(
+            config_dir, enrollment, seed, attempt.access_revision, require_current
+        )
+    except SecretExists:
+        raise EnrolError("guided_seed_exists", "The Vault endpoint key already exists.") from None
+    except trust.TrustError as exc:
+        raise EnrolError(exc.code, "Cannot verify the guided enrolment receipt.") from None
+    return enrollment
+
+
+def _publish_guided_enrollment(
+    config_dir: Path,
+    enrollment: eligibility.Enrollment,
+    seed: bytes,
+    revision: int,
+    require_current: Callable[[], None],
+) -> None:
+    # All access mutations, including the disconnect signer sweep, observe the
+    # grant lock first. Trust-only advances use the HWM lock and retain layout.
+    with eligibility._grant_lock(config_dir), trust._hwm_lock(config_dir):
+        if eligibility._read_grant_revision(config_dir) != revision:
+            raise EnrolError(
+                "guided_local_state_changed", "Local Vault access changed during enrolment."
+            )
+        _require_empty_guided_target(config_dir)
+        prior = trust._read_hwm_snapshot(config_dir)
+        if prior.enrollment is not None:
+            raise EnrolError(
+                "guided_local_state_exists", "Guided enrolment needs empty local state."
+            )
+        hwm = trust._check_and_advance_hwm_unlocked(
+            config_dir,
+            krl_epoch=enrollment.krl_epoch,
+            floor_serial=enrollment.floor_serial,
+            generation=enrollment.generation,
+            eid=enrollment.eid,
+            row_rev=enrollment.row_rev,
+            ae=enrollment.ae,
+            persist=False,
+        )
+        target = trust._HwmSnapshot(hwm, trust._HWM_ENVELOPE_SCHEMA, enrollment)
+        # Do not stage against floors that cannot be represented in schema 2.
+        trust._parse_hwm_snapshot(config_dir, trust._hwm_payload(target))
+        require_current()
+        retain_seed = False
+
+        def authorize_replace() -> None:
+            nonlocal retain_seed
+            if (
+                eligibility._read_grant_revision(config_dir) != revision + 1
+                or trust._read_hwm_snapshot(config_dir) != prior
+            ):
+                raise EnrolError(
+                    "guided_local_state_changed", "Local Vault access changed during enrolment."
+                )
+            _require_empty_guided_target(config_dir)
+            # For an accepted publish, this last clock sample after temp fsync
+            # is its authorization linearization point. The kernel can expose
+            # the rename later; neither a post-rename expiry check nor a reverse
+            # rename can undo that decision.
+            require_current()
+            retain_seed = True
+
+        with keys._staged_seed(
+            enrollment.eid,
+            seed,
+            config_dir,
+            reserve_revision=lambda: eligibility._advance_grant_revision(config_dir, revision),
+            retain_on_error=lambda: retain_seed,
+        ):
+            try:
+                trust._write_hwm(config_dir, target, before_replace=authorize_replace)
+            except BaseException as exc:
+                if not retain_seed:
+                    raise  # Never authorized replacement; the staged row is not referenced.
+                try:
+                    observed = trust._read_hwm_snapshot(config_dir)
+                except (trust.TrustError, OSError):
+                    observed = None
+                if observed == prior:
+                    retain_seed = False  # Definitive nonpublication under both locks.
+                    raise
+                if not isinstance(exc, Exception):
+                    raise  # Keep the signer, but don't turn an interruption into success.
+                if observed != target:
+                    raise EnrolError(
+                        "guided_publication_uncertain",
+                        "Cannot confirm guided enrolment publication.",
+                    ) from exc
+                # Exact target is already committed. Keep the signer and finish
+                # normally even though the atomic writer reported an error.
+        eligibility.clear_eligibility(config_dir)
 
 
 def build_google_profile(*, client_id: str = DEFAULT_GOOGLE_CLIENT_ID) -> ProviderProfile:
