@@ -27,6 +27,7 @@ recovery path) as takeable as it was.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -398,27 +399,113 @@ def _birth_fields(owner_pid: int) -> dict[str, str]:
     return {"birth_scheme": scheme, "birth_token": token}
 
 
+@contextmanager
+def _stage_claim(path: Path, generation: str, payload: bytes) -> Iterator[Path]:
+    """Finish the candidate before it can become authority or displace a stale claim."""
+    # Same directory for hard-link publication. A crash may leave this .tmp
+    # sibling, but it is not a claim (and session sync excludes root .tmp files).
+    staged = path.with_name(f"{path.name}.{generation}.tmp")
+    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
+    try:
+        try:
+            remaining = memoryview(payload)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise OSError(errno.EIO, "execution lease write made no progress", staged)
+                remaining = remaining[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        yield staged
+    finally:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+
+
+def _inspect_stale_claim(path: Path) -> Claim:
+    inspected = _read_claim(path)
+    if inspected.pid is None or _pid_state(inspected.pid, expected_birth=inspected.birth) != "dead":
+        raise SessionLeaseHeldError(path.parent, inspected.pid)
+    return inspected
+
+
+def _publish_claim(path: Path, staged: Path, inspected: Claim | None) -> None:
+    # Like session creation metadata, a hard link publishes complete bytes
+    # only if the destination is absent. An unsupported filesystem must fail
+    # closed: replace could overwrite a competing writer (including an old build).
+    try:
+        os.link(staged, path)
+        return
+    except FileExistsError:
+        pass
+
+    session_dir = path.parent
+    if inspected is None:
+        inspected = _inspect_stale_claim(path)
+    with _stale_recovery_right(session_dir) as may_recover:
+        if not may_recover:
+            # A live recoverer is indistinguishable from ownership until
+            # it publishes its successor. Fail closed instead of racing it.
+            raise SessionLeaseHeldError(session_dir, _read_claim(path).pid)
+        current = _read_claim(path)
+        if (
+            current != inspected
+            or current.pid is None
+            or _pid_state(current.pid, expected_birth=current.birth) != "dead"
+        ):
+            # The whole claim changed — generation, pid OR birth token —
+            # or became live, or cannot still be proven dead. A changed
+            # token is a changed WRITER (a successor that took the claim
+            # and re-used the pid), not a new number to steal, so the
+            # refusal stands and this recoverer yields to it.
+            raise SessionLeaseHeldError(session_dir, current.pid)
+        tombstone = session_dir / f"{LEASE_NAME}.stale.{secrets.token_hex(8)}"
+        try:
+            os.replace(path, tombstone)
+        except OSError:
+            # A rename denial (e.g. Windows) cannot grant ownership.
+            raise SessionLeaseHeldError(session_dir, current.pid) from None
+        try:
+            # A fresh contender may publish while the name is absent;
+            # recovery gets no right to overwrite that contender.
+            os.link(staged, path)
+        except FileExistsError:
+            raise SessionLeaseHeldError(session_dir, current.pid) from None
+        finally:
+            try:
+                tombstone.unlink()
+            except OSError:
+                pass
+
+
+def _check_legacy_mirror(mirror: Path) -> None:
+    # When the claim is absent, an old writer with only the pid mirror is
+    # authoritative if live or uncertain. The mirror stays a bare pid for
+    # old readers; there is no birth token to check without a claim.
+    try:
+        legacy_pid = int(mirror.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if _pid_state(legacy_pid) != "dead":
+        raise SessionLeaseHeldError(mirror.parent, legacy_pid)
+
+
 def acquire_session_lease(session_dir: Path, pid: int | None = None) -> SessionLease:
     """Atomically acquire sole-writer ownership, recovering proven-dead claims."""
     owner_pid = os.getpid() if pid is None else pid
     session_dir.mkdir(parents=True, exist_ok=True)
     path = session_dir / LEASE_NAME
     mirror = session_dir / MIRROR_NAME
-    # During mixed-version rollout an old writer has only the pid mirror. It is
-    # still authoritative when live or uncertain; otherwise a new binary could
-    # acquire a lease beside an old binary that knows nothing about leases.
-    # No birth token is available on this path by construction: the claim does not
-    # exist yet, so there is nothing that recorded the writer's identity. The
-    # mirror stays a bare pid (it is read by `resume`, `retention` and `cleanup`
-    # as an int, where an unparseable value reads as "no owner" — a second writer
-    # against a live one), and identity is recorded in the CLAIM below instead.
-    if not path.exists():
-        try:
-            legacy_pid = int(mirror.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            legacy_pid = None
-        if legacy_pid is not None and _pid_state(legacy_pid) != "dead":
-            raise SessionLeaseHeldError(session_dir, legacy_pid)
+    inspected = None
+    if path.exists():
+        # Refuse existing live or uncertain claims without first needing to
+        # write a candidate (e.g. if the session's disk is already full).
+        inspected = _inspect_stale_claim(path)
+    else:
+        _check_legacy_mirror(mirror)
     generation = secrets.token_hex(16)
     payload = json.dumps(
         {
@@ -436,53 +523,15 @@ def acquire_session_lease(session_dir: Path, pid: int | None = None) -> SessionL
         separators=(",", ":"),
     ).encode()
 
-    while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
-        except FileExistsError:
-            inspected = _read_claim(path)
-            if (
-                inspected.pid is None
-                or _pid_state(inspected.pid, expected_birth=inspected.birth) != "dead"
-            ):
-                raise SessionLeaseHeldError(session_dir, inspected.pid)
-            with _stale_recovery_right(session_dir) as may_recover:
-                if not may_recover:
-                    # A live recoverer is indistinguishable from ownership until
-                    # it publishes its successor. Fail closed instead of racing it.
-                    raise SessionLeaseHeldError(session_dir, _read_claim(path).pid)
-                current = _read_claim(path)
-                if (
-                    current != inspected
-                    or current.pid is None
-                    or _pid_state(current.pid, expected_birth=current.birth) != "dead"
-                ):
-                    # The whole claim changed — generation, pid OR birth token —
-                    # or became live, or cannot still be proven dead. A changed
-                    # token is a changed WRITER (a successor that took the claim
-                    # and re-used the pid), not a new number to steal, so the
-                    # refusal stands and this recoverer yields to it.
-                    raise SessionLeaseHeldError(session_dir, current.pid)
-                tombstone = session_dir / f"{LEASE_NAME}.stale.{secrets.token_hex(8)}"
-                try:
-                    os.replace(path, tombstone)
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
-                except OSError:
-                    # Windows rename denial and any unexpected successor both
-                    # stay closed; neither permits speculative ownership.
-                    raise SessionLeaseHeldError(session_dir, current.pid) from None
-                finally:
-                    try:
-                        tombstone.unlink()
-                    except OSError:
-                        pass
-        try:
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            mirror.write_text(str(owner_pid), encoding="utf-8")
-        except OSError:
-            pass
-        return SessionLease(session_dir, generation, owner_pid)
+    with _stage_claim(path, generation, payload) as staged:
+        # A mirror-only writer may have started during the staging I/O. Check
+        # again before publication, without treating a stale claim's mirror as
+        # authority while that claim still exists.
+        if not path.exists():
+            _check_legacy_mirror(mirror)
+        _publish_claim(path, staged, inspected)
+    try:
+        mirror.write_text(str(owner_pid), encoding="utf-8")
+    except OSError:
+        pass
+    return SessionLease(session_dir, generation, owner_pid)

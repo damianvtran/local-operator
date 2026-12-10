@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import multiprocessing
 import os
@@ -17,6 +18,7 @@ from local_operator.session_lease import (
     SessionLease,
     SessionLeaseHeldError,
     acquire_session_lease,
+    lease_holder,
     reap_proven_dead_session_claim,
 )
 
@@ -75,6 +77,162 @@ def _write_stale_claim(session_dir: Path, pid: int = 2_147_483_646) -> None:
         encoding="utf-8",
     )
     (session_dir / ".session.pid").write_text(str(pid), encoding="utf-8")
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])
+@pytest.mark.parametrize("partial", [False, True], ids=["empty-write", "partial-write"])
+def test_failed_claim_write_never_changes_authority(
+    tmp_path: Path, monkeypatch, stale: bool, partial: bool
+) -> None:
+    session_dir = tmp_path / "same"
+    path = session_dir / LEASE_NAME
+    if stale:
+        _write_stale_claim(session_dir)
+    before = path.read_bytes() if stale else None
+    original_write = os.write
+    claim_fd = None
+
+    def fail_claim_write(fd: int, data: bytes | memoryview) -> int:
+        nonlocal claim_fd
+        # Leave the recovery lock's diagnostic write alone. A partial write
+        # succeeds first, then the next syscall (needed to complete it) fails.
+        if bytes(data).startswith(b'{"schema":'):
+            claim_fd = fd
+            if partial:
+                return original_write(fd, data[:8])
+        if fd == claim_fd:
+            raise OSError(errno.ENOSPC, "injected claim write failure")
+        return original_write(fd, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lease_mod.os, "write", fail_claim_write)
+        with pytest.raises(OSError, match="injected claim write failure") as exc:
+            acquire_session_lease(session_dir)
+    assert exc.value.errno == errno.ENOSPC
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert sorted(child.name for child in session_dir.iterdir()) == (
+        [LEASE_NAME, ".session.pid"] if stale else []
+    )
+    lease = acquire_session_lease(session_dir)
+    assert lease_holder(session_dir) == (lease.pid, "live")
+    lease.release()
+
+
+def test_claim_is_synced_before_it_becomes_authoritative(tmp_path: Path, monkeypatch) -> None:
+    session_dir = tmp_path / "same"
+    path = session_dir / LEASE_NAME
+    original_fsync = os.fsync
+    synced = []
+
+    def sync_before_publication(fd: int) -> None:
+        assert not path.exists(), "authority became visible before its claim was synced"
+        original_fsync(fd)
+        synced.append(fd)
+
+    monkeypatch.setattr(lease_mod.os, "fsync", sync_before_publication)
+    lease = acquire_session_lease(session_dir)
+    claim = json.loads(path.read_bytes())
+    assert len(synced) == 1
+    assert claim["generation"] == lease.generation
+    assert claim["pid"] == lease.pid
+    assert sorted(child.name for child in session_dir.iterdir()) == [LEASE_NAME, ".session.pid"]
+    lease.release()
+
+
+def test_legacy_mirror_written_during_staging_is_respected(tmp_path: Path, monkeypatch) -> None:
+    mirror = tmp_path / ".session.pid"
+    original_fsync = os.fsync
+
+    def sync_and_start_legacy_writer(fd: int) -> None:
+        original_fsync(fd)
+        mirror.write_text(str(os.getpid()), encoding="utf-8")
+
+    monkeypatch.setattr(lease_mod.os, "fsync", sync_and_start_legacy_writer)
+    with pytest.raises(SessionLeaseHeldError) as exc:
+        acquire_session_lease(tmp_path)
+    assert exc.value.pid == os.getpid()
+    assert list(tmp_path.iterdir()) == [mirror]
+
+
+@pytest.mark.parametrize("content", [b"", b'{"schema":1,'], ids=["empty", "truncated"])
+def test_unparseable_claim_stays_contended(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / LEASE_NAME
+    path.write_bytes(content)
+    # Even a dead legacy mirror cannot authorize taking an unparseable claim.
+    mirror = tmp_path / ".session.pid"
+    mirror.write_text("2147483646", encoding="utf-8")
+    assert lease_holder(tmp_path) == (None, "uncertain")
+    with pytest.raises(SessionLeaseHeldError) as exc:
+        acquire_session_lease(tmp_path)
+    assert exc.value.pid is None
+    assert path.read_bytes() == content
+    assert mirror.read_text(encoding="utf-8") == "2147483646"
+    assert sorted(child.name for child in tmp_path.iterdir()) == [LEASE_NAME, ".session.pid"]
+
+
+def test_unreadable_claim_stays_contended(tmp_path: Path, monkeypatch) -> None:
+    _write_stale_claim(tmp_path)
+    path = tmp_path / LEASE_NAME
+    before = path.read_bytes()
+    original_read_text = Path.read_text
+
+    def unreadable(claim_path: Path, *args, **kwargs) -> str:
+        if claim_path == path:
+            raise PermissionError(errno.EACCES, "injected unreadable claim")
+        return original_read_text(claim_path, *args, **kwargs)
+
+    def no_space(_fd: int, _data: bytes | memoryview) -> int:
+        raise OSError(errno.ENOSPC, "injected full disk")
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    monkeypatch.setattr(lease_mod.os, "write", no_space)
+    assert lease_holder(tmp_path) == (None, "uncertain")
+    with pytest.raises(SessionLeaseHeldError) as exc:
+        acquire_session_lease(tmp_path)
+    assert exc.value.pid is None
+    assert path.read_bytes() == before
+    assert sorted(child.name for child in tmp_path.iterdir()) == [LEASE_NAME, ".session.pid"]
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])
+def test_unsupported_hard_links_fail_closed(tmp_path: Path, monkeypatch, stale: bool) -> None:
+    if stale:
+        _write_stale_claim(tmp_path)
+    before = {child.name: child.read_bytes() for child in tmp_path.iterdir()}
+
+    def unsupported_link(_source: Path, _destination: Path) -> None:
+        raise OSError(errno.ENOTSUP, "hard links unavailable")
+
+    monkeypatch.setattr(lease_mod.os, "link", unsupported_link)
+    with pytest.raises(OSError, match="hard links unavailable") as exc:
+        acquire_session_lease(tmp_path)
+    assert exc.value.errno == errno.ENOTSUP
+    assert {child.name: child.read_bytes() for child in tmp_path.iterdir()} == before
+
+
+def test_stale_recovery_preserves_exclusive_open_winner(tmp_path: Path, monkeypatch) -> None:
+    _write_stale_claim(tmp_path)
+    path = tmp_path / LEASE_NAME
+    successor = json.dumps({"schema": 1, "generation": "old-build", "pid": os.getpid()}).encode()
+    original_replace = os.replace
+
+    def publish_successor_before_recovery(source: Path, destination: Path) -> None:
+        original_replace(source, destination)
+        # An older build can win the window after the stale name is vacated.
+        # The new claimant must contend with its O_EXCL, not replace its bytes.
+        with path.open("xb") as claim:
+            claim.write(successor)
+
+    monkeypatch.setattr(lease_mod.os, "replace", publish_successor_before_recovery)
+    with pytest.raises(SessionLeaseHeldError):
+        acquire_session_lease(tmp_path)
+    assert path.read_bytes() == successor
+    assert lease_holder(tmp_path) == (os.getpid(), "live")
+    assert sorted(child.name for child in tmp_path.iterdir()) == [
+        LEASE_NAME,
+        lease_mod.RECOVERY_LOCK_NAME,
+        ".session.pid",
+    ]
 
 
 def test_two_stale_recoverers_cannot_replace_a_fresh_successor(tmp_path: Path, monkeypatch) -> None:
