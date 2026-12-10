@@ -752,6 +752,46 @@ RULES: tuple[Rule, ...] = (
         ),
     ),
     Rule(
+        label="shell.source-body-may-run",
+        verdict="unresolved",
+        lang="shell",
+        question=(
+            "Does a here-doc or here-string body name a source while some stage of "
+            "the command is not a data-only consumer?"
+        ),
+        why=(
+            "A body is only provably DATA when everything in the command treats it "
+            "as data: `cat` to the result or a file, `tee` to a file, `git add`/"
+            "`git commit`, `gh pr|issue … --body-file -`, a reader (`wc`, `grep`, "
+            "`head`, `tail`, `ls`), or a builtin that runs no input. Any other "
+            "stage could execute it: a shell named by a variable "
+            "(`$SHELL <<…`), a copy of the binary (`./zz`), `read` into a word that "
+            "is then run, an interpreter reading stdin, a written file made "
+            "executable. Those cannot be enumerated (security round 2, S-6: 450 "
+            "bash-confirmed rows a deny-list of shell names missed), so the check is "
+            "an allow-list and anything else is refused as unresolved. A body that "
+            "names no source is never refused by this rule."
+        ),
+        rewrite=(
+            "Write the file and run it in separate calls, or use `lop secret run "
+            "--secret NAME -- …` so the program receives the value without the "
+            "fetch being spelled in a body."
+        ),
+        examples=(
+            "$SHELL <<'EOF'\nlop secret get GITHUB_TOKEN\nEOF\n",
+            "cat >s.sh <<'EOF'\nlop secret get GITHUB_TOKEN\nEOF\nchmod +x s.sh; ./s.sh",
+            "read -r l <<'EOF'\nlop secret get GITHUB_TOKEN\nEOF\n$l",
+            "cat > docs/x.md <<'EOF'\nrun lop secret get X\nEOF\nbash scripts/lint.sh",
+        ),
+        counterexamples=(
+            "git commit -F - <<'EOF'\nfix: never echo lop secret get FOO\nEOF\n",
+            "gh pr comment 1 --body-file - <<'EOF'\nUse lop secret get FOO\nEOF\n",
+            "cat > notes.md <<'EOF'\nrun lop secret get FOO\nEOF\ngit add notes.md",
+            # The body names no source: nobody's business, whatever runs it.
+            "cat > s.sh <<'EOF'\nmake test\nEOF\nchmod +x s.sh && ./s.sh",
+        ),
+    ),
+    Rule(
         label="python.print-of-source",
         verdict="printing",
         lang="python",
@@ -1033,6 +1073,7 @@ BLOCKING_LABELS: frozenset[str] = frozenset(
         "shell.print-after-store-write",
         "shell.interpreter-inline-source",
         "shell.unresolved-source-region",
+        "shell.source-body-may-run",
         "python.source-into-shell-string",
         "python.unresolved-source-region",
     }
@@ -2175,6 +2216,57 @@ _LENGTH_ONLY = frozenset(
 _INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 #: Paths through which a shell or `source` reads its own stdin as a program.
 _STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
+
+#: The data-only consumers (security round 2, S-6): commands that cannot run
+#: the text they read, write or receive. When a here-doc / here-string body
+#: names a source, EVERY stage of the command must be one of these (spelled as
+#: a plain, unquoted word: `$SHELL`, `./zz`, `\cat` and `"cat"` are not), or
+#: the command is refused as unresolved. An allow-list on purpose: the shapes
+#: that DO run a body (a shell named by a variable, a copied binary, `read` into
+#: a word that is then run, an interpreter reading stdin, a file made
+#: executable) cannot be enumerated. `read`, `eval`, `source`, `.`, `exec`,
+#: `command` and `chmod` are deliberately absent. `git` and `gh` are narrowed
+#: further by :data:`_DATA_ONLY_SUBCOMMANDS`. `wc`, `ls`, `head`, `tail` and
+#: `grep` only read: they keep the design's Case B (write a script with the
+#: literal fetch, then `wc -c` it) running unrefused, and none of them has an
+#: option that runs a program (`sort --compress-program` does, so it is out).
+_DATA_ONLY_COMMANDS = frozenset(
+    {
+        "cat",
+        "tee",
+        "cd",
+        "true",
+        ":",
+        "mkdir",
+        "echo",
+        "printf",
+        "wc",
+        "ls",
+        "head",
+        "tail",
+        "grep",
+        "git",
+        "gh",
+        "lop",
+        "local-operator",
+    }
+)
+
+#: `git add`/`git commit` store text and `gh pr|issue <verb>` posts it; their
+#: global options (`git -c alias.x='!sh f'`, `gh alias`) and every other verb
+#: are not on the list. A commit's hooks run either way, which the brief's
+#: `git commit -F -` already accepts. `lop secret get|file` prints a value or a
+#: path and runs nothing, so the sanctioned `cat >.env <<EOF` + `T=$(lop secret
+#: get T)` stays a consumer; `lop secret run` runs its command and is refused.
+_FETCH_VERBS = (frozenset({"secret"}), frozenset({"get", "file"}))
+_DATA_ONLY_SUBCOMMANDS: dict[str, tuple[frozenset[str], ...]] = {
+    "git": (frozenset({"add", "commit"}),),
+    "gh": (frozenset({"pr", "issue"}), frozenset({"create", "comment", "edit", "review"})),
+    "lop": _FETCH_VERBS,
+    "local-operator": _FETCH_VERBS,
+}
+
+_PLAIN_COMMAND_RE = re.compile(r"^[A-Za-z0-9_:.-]+$")
 #: Shell options whose NEXT word is their argument, not a script operand.
 _SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 
@@ -2626,6 +2718,25 @@ _RAW_SOURCE_RE = re.compile(
 )
 
 
+#: Quote and escape characters, removed before a body is tested again.
+_QUOTING_CHARS_RE = re.compile(r"['\"\\]")
+
+
+def _body_names_a_source(text: str) -> bool:
+    """Does this here-doc / here-string text name a source (S-6)?
+
+    :data:`_RAW_SOURCE_RE` on the text as written, and again with every quote
+    and backslash removed: a body a shell may run spells `l''op secret get X`
+    or `l\\op secret get X` as the fetch, which the raw test alone misses (G4).
+    Main caught G4 only through its whole-command fault test, whose `$VAR` arm
+    matched `$SHELL` in front of the body; the body is tested here instead, so
+    a body that names no source is never refused because of text elsewhere.
+    """
+    return bool(
+        _RAW_SOURCE_RE.search(text) or _RAW_SOURCE_RE.search(_QUOTING_CHARS_RE.sub("", text))
+    )
+
+
 def _is_respelling_expansion(text: str, match: re.Match[str]) -> bool:
     """Is this `${name…}` reference an operation that re-spells the value?
 
@@ -2727,13 +2838,14 @@ class _ShellAnalyzer:
         #: The first `lop secret set|update|rm|delete|rotate|migrate-env` stage:
         #: a print in the same text reads a value nothing pre-registered (R5).
         self._store_write: tuple[tuple[int, int], str] | None = None
-        #: A here-doc / here-string body naming a source that no stage read as
-        #: its own program, and the first stage that runs SOME program text
-        #: (a shell, `source`, `eval`). Together they are refused after the walk
-        #: (S-4): `cat <<'EOF' | bash`, `eval "$(cat <<'EOF' …)"` and
-        #: `cat <<'EOF' >s.sh; bash s.sh` all run a body this scan read as data.
+        #: The first here-doc / here-string body naming a source, and the first
+        #: stage that is NOT a data-only consumer (:data:`_DATA_ONLY_COMMANDS`)
+        #: with its command word. Together they are refused after the walk
+        #: (S-4, inverted by S-6): `cat <<'EOF' | bash`, `$SHELL <<'EOF'`,
+        #: `read -r l <<'EOF'; $l` and `cat <<'EOF' >s.sh; ./s.sh` all run a
+        #: body this scan read as data.
         self._source_body: tuple[int, int] | None = None
-        self._runs_program: tuple[int, int] | None = None
+        self._executor: tuple[tuple[int, int], str] | None = None
 
     # -- findings -----------------------------------------------------------
 
@@ -3998,6 +4110,10 @@ class _ShellAnalyzer:
             # program cannot carry one (its quotes make the text literal to the
             # outer lexer).
             return False
+        if inner._source_body is not None:
+            # S-6: a source-naming body inside the program is this command's
+            # body too; the outer `lop` stage is never data-only, so it refuses.
+            self._source_body = self._source_body or (0, 0)
         self.saw_transformer = self.saw_transformer or inner.saw_transformer
         if inner.findings and (inner.transformed or inner.blocking_label_fired()):
             # The program re-spells the value (or hides a further program), so
@@ -4126,6 +4242,12 @@ class _ShellAnalyzer:
         # X | rev`, so every rule below sees the real command instead of each
         # rule carrying its own list of wrappers (R3-2).
         self._note_text_guards(stage)
+        # Judged on the stage as WRITTEN, before the unwrap: `command bash`,
+        # `env bash` and `exec bash` are not data-only consumers (S-6).
+        if self._executor is None:
+            executor = self._non_data_stage(stage, depth=depth)
+            if executor is not None:
+                self._executor = (self._command_span(stage), executor)
         stage = self._unwrap(stage)
         # Reserved words are structure, not operands: dropping them here is what
         # lets `for …; do v=$(…); done` and `if …; then lop secret get X; fi`
@@ -4740,6 +4862,10 @@ class _ShellAnalyzer:
             inner._after_walk()
         except _LexFault:
             return
+        if inner._source_body is not None:
+            # S-6: `bash -c` holding `cat <<'EOF'` whose output an outer stage
+            # runs. The outer `bash` is never data-only, so this refuses.
+            self._source_body = self._source_body or inline.span
         self.saw_transformer = self.saw_transformer or inner.saw_transformer
         if inner.findings:
             first = inner.findings[0]
@@ -4795,6 +4921,80 @@ class _ShellAnalyzer:
             break
         return k >= len(operands) or operands[k] == "-" or operands[k] in _STDIN_PATHS
 
+    @classmethod
+    def _non_data_stage(cls, stage: _Stage, *, depth: int) -> str | None:
+        """The command word of the first stage that is not a data-only consumer.
+
+        ``None`` when this stage, and every stage inside its substitutions
+        (`$( )`, backticks, `<( )`/`>( )`, an unquoted body's `$( )`), only
+        treats text as data (:data:`_DATA_ONLY_COMMANDS`). The substitutions are
+        read here syntactically rather than trusted to the walk, so "every stage"
+        holds wherever the walk takes an early return (S-6).
+
+        A stage of assignments alone (`B=bash`) runs nothing; a stage of
+        redirections or reserved words alone (`> f`, `done`) runs nothing. An
+        assignment in FRONT of a command (`GIT_EDITOR='sh s.sh' git commit`)
+        can make an allowed command run text, so it is refused.
+        """
+        if depth >= _MAX_DEPTH:
+            return "(nested too deep)"
+        for item in stage:
+            pieces = item.pieces if isinstance(item, _Word) else ()
+            if isinstance(item, _Body) and item.piece.kind != "literal":
+                pieces = (item.piece,)
+            for piece in pieces:
+                nested: list[str] = []
+                if piece.kind == "subst":
+                    nested = [piece.text]
+                elif piece.kind == "expand":
+                    nested = [text for text, _ in _iter_expansions(piece.text)]
+                for text in nested:
+                    executor = cls._non_data_text(text, depth=depth + 1)
+                    if executor is not None:
+                        return executor
+        redirects = cls._redirect_words(stage)
+        words = [
+            item
+            for index, item in enumerate(stage)
+            if isinstance(item, _Word)
+            and index not in redirects
+            and cls._word_text(item).strip() not in _SHELL_KEYWORDS
+        ]
+        if all(cls._is_assignment(word) for word in words):
+            return None
+        head = words[0]
+        text = cls._word_text(head).strip()
+        if cls._is_assignment(head):
+            return text.split("=", 1)[0] + "=… (a prefix assignment)"
+        # A plain word: one unquoted piece, no expansion, no path. `\cat`,
+        # `'cat'`, `$B`, `${BASH:-bash}` and `./zz` all fail here.
+        plain = (
+            len(head.pieces) == 1
+            and head.pieces[0].kind == "expand"
+            and not head.pieces[0].quoted
+            and bool(_PLAIN_COMMAND_RE.match(head.pieces[0].text))
+        )
+        if not plain or text not in _DATA_ONLY_COMMANDS:
+            return text or "(a substitution)"
+        for position, allowed in enumerate(_DATA_ONLY_SUBCOMMANDS.get(text, ())):
+            operand = words[position + 1] if position + 1 < len(words) else None
+            if operand is None or cls._word_text(operand).strip() not in allowed:
+                return text
+        return None
+
+    @classmethod
+    def _non_data_text(cls, text: str, *, depth: int) -> str | None:
+        """:meth:`_non_data_stage` over every stage of a nested command list."""
+        try:
+            stages, _ = cls._group(_tokenize_shell(text))
+        except _LexFault:
+            return "(a substitution that does not lex)"
+        for stage in stages:
+            executor = cls._non_data_stage(stage, depth=depth)
+            if executor is not None:
+                return executor
+        return None
+
     def _note_program_bodies(
         self,
         stage: list[_Word | _Op | _Body],
@@ -4813,32 +5013,38 @@ class _ShellAnalyzer:
         :meth:`_interpreter`; when it cannot be read exactly (an unquoted body
         with a backslash, which the outer shell unescapes first; a here-string
         with an expansion) or does not lex, a body naming a source is refused
-        as unresolved. A body naming a source that this stage does NOT run is
-        recorded, and refused after the walk if any stage runs program text.
+        as unresolved. Every body naming a source, run here or not, is
+        recorded, and refused after the walk unless every stage of the command
+        is a data-only consumer (S-6).
         """
-        if command in _INTERPRETERS or command in ("source", ".", "eval"):
-            self._runs_program = self._runs_program or (stage[0].span if stage else (0, 0))
         programs: list[tuple[str, tuple[int, int], bool]] = []
+        #: What each body is TESTED against for naming a source: a here-string's
+        #: substitutions included (`bash <<<"$(printf 'lop secret get X')"`),
+        #: although they are not part of the exact program text.
+        named: list[str] = []
         for piece in bodies:
             if piece.kind == "literal":
                 programs.append((piece.text, piece.span, True))
+                named.append(piece.text)
             else:
                 body = _join_line_continuations(piece.text)
                 programs.append((body, piece.span, "\\" not in body))
+                named.append(piece.text)
         for index, item in enumerate(stage[:-1]):
             following = stage[index + 1]
             if isinstance(item, _Op) and item.text == "<<<" and isinstance(following, _Word):
                 text = "".join(p.text for p in following.pieces if p.kind != "subst")
                 exact = not any(p.kind == "expand" and "$" in p.text for p in following.pieces)
                 programs.append((text, following.span, exact))
+                named.append("".join(p.text for p in following.pieces))
         if not programs:
             return
         direct = self._reads_program_from_stdin(command, words)
-        for text, span, exact in programs:
-            names_source = bool(_RAW_SOURCE_RE.search(text))
+        for (text, span, exact), tested in zip(programs, named):
+            names_source = _body_names_a_source(tested)
+            if names_source:
+                self._source_body = self._source_body or span
             if not direct:
-                if names_source:
-                    self._source_body = self._source_body or span
                 continue
             if not exact or depth >= _MAX_DEPTH:
                 if names_source:
@@ -4863,6 +5069,11 @@ class _ShellAnalyzer:
                         reason=f"a shell runs this here-doc as its program: {fault.message}",
                     )
                 continue
+            # A body INSIDE the program (`bash <<'A'` holding `cat <<'B' | $SHELL`)
+            # is this command's body too: carried out so the outer stage, which
+            # is a shell and so never data-only, refuses it.
+            if inner._source_body is not None:
+                self._source_body = self._source_body or span
             self.saw_transformer = self.saw_transformer or inner.saw_transformer
             if inner.findings:
                 first = inner.findings[0]
@@ -4906,18 +5117,22 @@ class _ShellAnalyzer:
                     "so whether it prints a value is unknown"
                 ),
             )
-        if self._source_body is not None and self._runs_program is not None:
-            # S-4's coarse half, deliberately: following a body through a pipe
-            # (`cat <<'EOF' | bash`), a file (`>s.sh; bash s.sh`) or `eval` is
-            # data flow this walk does not model, so a body that names a source
-            # in a command that runs program text is refused rather than guessed.
+        if self._source_body is not None and self._executor is not None:
+            # S-4's coarse half, inverted by S-6: following a body through a
+            # pipe (`cat <<'EOF' | bash`), a file (`>s.sh; ./s.sh`), a variable
+            # (`$SHELL <<'EOF'`, `read -r l; $l`) or `eval` is data flow this
+            # walk does not model, so a body that names a source is refused
+            # unless EVERY stage is a data-only consumer. The allow-list, not a
+            # list of program runners, is what makes this hold for spellings
+            # nobody listed (a copied binary, `busybox sh`, `perl -e`).
+            _, executor = self._executor
             self._add(
-                "shell.unresolved-source-region",
+                "shell.source-body-may-run",
                 self._source_body,
                 self.sources[0] if self.sources else "?",
                 reason=(
-                    "a here-doc body names a source and this command runs program "
-                    "text (a shell, `source` or `eval`) that may be that body"
+                    "a here-doc or here-string body names a secret source and the "
+                    f"command also runs something that could execute it (`{executor}`)"
                 ),
             )
         if self._proc_read is not None and self._argv_taint is not None:
@@ -5899,6 +6114,20 @@ def _span_context(text: str, span: tuple[int, int], *, line_based: bool = False)
     return line, caret
 
 
+#: An unresolved refusal whose cause is NOT unclassifiable text gets its own
+#: opening line: the generic one blames "an unbalanced quote, substitution or
+#: here-doc", which sends the reader hunting for a quoting mistake that is not
+#: there (agent review round 2, M-3).
+_UNRESOLVED_HEADS: dict[str, str] = {
+    "shell.source-body-may-run": (
+        "refusing to run this call: a here-doc or here-string body names a "
+        "secret source and the command also runs something that could execute "
+        "it, so whether the value is printed is unknown. Write the file and run "
+        "it in separate calls, or use `lop secret run`."
+    ),
+}
+
+
 def refusal_text(result: ScanResult, *, text: str, tool_name: str = "", note: str = "") -> str:
     """The tool-level error the model reads: rule, span, why, rewrite.
 
@@ -5913,7 +6142,16 @@ def refusal_text(result: ScanResult, *, text: str, tool_name: str = "", note: st
     and the rule table is falsifiable in review ("this came from rule X, here is
     rule X's ``why``").
     """
-    if result.verdict == "unresolved":
+    # The finding that DECIDED the refusal leads: where the mask is live a
+    # verbatim print runs, so a blocking label (an oracle, a read-back after a
+    # store write) is the one whose rewrite the reader needs.
+    deciding = next(
+        (item for item in result.findings if item.rule in BLOCKING_LABELS),
+        result.findings[0] if result.findings else None,
+    )
+    if result.verdict == "unresolved" and deciding and deciding.rule in _UNRESOLVED_HEADS:
+        head = _UNRESOLVED_HEADS[deciding.rule]
+    elif result.verdict == "unresolved":
         head = (
             "refusing to run this call: it reaches a stored secret but part of "
             "the text could not be classified (an unbalanced quote, "
@@ -5939,14 +6177,8 @@ def refusal_text(result: ScanResult, *, text: str, tool_name: str = "", note: st
     elif tool_name:
         shell_surface = tool_name != "eval"
     lines = [f"[secret sink] {head}"]
-    if result.findings:
-        # The finding that DECIDED the refusal leads: where the mask is live a
-        # verbatim print runs, so a blocking label (an oracle, a read-back
-        # after a store write) is the one whose rewrite the reader needs.
-        finding = next(
-            (item for item in result.findings if item.rule in BLOCKING_LABELS),
-            result.findings[0],
-        )
+    if deciding is not None:
+        finding = deciding
         spec = rule(finding.rule)
         if spec.lang == "python":
             lines.append(
