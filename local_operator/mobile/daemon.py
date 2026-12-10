@@ -5010,6 +5010,32 @@ def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[byte
     return _attachment_bytes(record, entry_id, index, "image")
 
 
+def _retained_image_bytes(
+    root: Path, session_id: str, entry_id: str, index: int
+) -> tuple[bytes, str] | None:
+    from local_operator.session.compression import ArchiveError
+    from local_operator.session.media import session_media
+
+    try:
+        media = session_media(root, session_id, entry_id, index, "image")
+        if media is None:
+            return None
+        # Use the verified read, not the path: a store object can disappear or
+        # change after the resolver checked its digest.
+        data = media.read(0, media.total)
+    except (ArchiveError, OSError):
+        return None
+    if len(data) != media.total:
+        return None
+    # A retained/imported block is not authority to serve a non-image document
+    # from the relay's origin. Keep image subtypes for legacy renderer support;
+    # the route sandboxes even an SVG if opened as a top-level document.
+    mime = media.mime
+    if not re.fullmatch(r"image/[a-z0-9][a-z0-9._+-]*", mime, re.IGNORECASE | re.ASCII):
+        mime = "application/octet-stream"
+    return data, mime
+
+
 def _attachment_bytes(
     record: SessionRecord, entry_id: str, index: int, kind: str
 ) -> tuple[bytes, str] | None:
@@ -5033,7 +5059,8 @@ def _attachment_bytes(
     from local_operator.paths import config_dir
     from local_operator.session.attachments import AttachmentStore
 
-    directory = config_dir() / "sessions" / record.session_id
+    root = config_dir()
+    directory = root / "sessions" / record.session_id
     from local_operator.session import compression
 
     if not compression.has_transcript(directory):
@@ -5070,7 +5097,14 @@ def _attachment_bytes(
                 ),
                 None,
             )
-    if message is None or not isinstance(message.content, list):
+    if message is None:
+        if kind == "image" and index >= 0:
+            # Cursor pages can publish rows older than the replay window.
+            # Resolve that journal identity within this same admitted session;
+            # the retained-media reader also denies explicitly pruned rows.
+            return _retained_image_bytes(root, record.session_id, entry_id, index)
+        return None
+    if not isinstance(message.content, list):
         return None
     # ``index`` is the position among blocks of ``kind`` (what the family's
     # refs walk emits), not among all content blocks — text blocks do not
@@ -10513,9 +10547,9 @@ def build_app(daemon: MobileDaemon):
 
         The projection carries only lightweight image REFERENCES (entry id +
         block index + mime) so a per-token repaint stays small; the pixels are
-        served here on demand. The bytes come from the on-disk transcript
-        (which resolves the attachment store back to inline base64), so this
-        works for history the live fold long dropped as well as the tail.
+        served here on demand. The cached replay handles the tail; on a row
+        miss, the retained journal can still resolve images that cursor pages
+        expose from before compaction.
 
         Cacheable and immutable: the true content key is the ``entry`` id — a
         globally-unique message uuid — plus the image-only ``i``. The ``pid``
@@ -10552,7 +10586,11 @@ def build_app(daemon: MobileDaemon):
         return Response(
             content=data,
             media_type=mime_type,
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
         )
 
     async def api_session_bridge_card_body(request: Request) -> Response:

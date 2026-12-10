@@ -45,10 +45,10 @@ def _isolate_attachments(tmp_path, monkeypatch):
     return store_root
 
 
-#: A 73-byte 1x1 PNG — real bytes for real resolution.
+#: A 70-byte 1x1 PNG with one opaque green pixel, decodable for browser fixtures.
 PNG_1X1 = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d49444154789c626001000000ffff03000006000557bfabd4"
+    "0000000d49444154789c63b05898f91f00049902426dd880f6"
     "0000000049454e44ae426082"
 )
 
@@ -288,6 +288,162 @@ def test_daemon_image_endpoint_index_matches_refs_walk(tmp_path, monkeypatch):
 #: embeds a real decodable clip instead, because the browser is the decoder
 #: there.
 MP4_HEADER = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 48
+GIF_1X1_BASE64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+
+async def _write_compacted_image_journal(directory):
+    from local_operator.session.transcript import Transcript
+
+    directory.mkdir(parents=True)
+    transcript = Transcript(directory)
+    png = cache_media(PNG_1X1, "image/png")
+    video = cache_media(MP4_HEADER, "video/mp4", kind="video")
+    assert png is not None and png.attachment and video is not None
+    gif = ImageContent(data=GIF_1X1_BASE64, mime_type="image/gif")
+
+    async def append_tool(call_id, content):
+        call = ToolCall(id=call_id, name="generate_image", arguments={})
+        assistant = Message.assistant("", tool_calls=[call])
+        result = Message.tool_result(
+            ToolResult(tool_call_id=call.id, tool_name=call.name, content=content)
+        )
+        await transcript.append_message(assistant)
+        await transcript.append_message(result)
+        return f"{assistant.id}:{call.id}", result.id
+
+    await transcript.append_message(Message.user("Make two pictures"))
+    retained = await append_tool("retained:call", [TextContent(text="Two images"), png, video, gif])
+    pruned = await append_tool("pruned-call", [png])
+    await transcript.append_prune(pruned[1], "[discarded]")
+    # Make the excluded rows older than the cold reader's 1 MiB chunk, not
+    # merely outside the replayed rows of a scan that still reached byte zero.
+    await transcript.append_custom("fixture-padding", {"pad": "x" * (1 << 20)})
+    kept = Message.user("Make another picture")
+    await transcript.append_message(kept)
+    current = await append_tool("current-call", [png])
+    await transcript.append_compaction("Summary", kept.id, tokens_before=100)
+    return retained, pruned, current, kept.id, png.attachment
+
+
+def test_history_cursor_images_remain_fetchable_after_compaction(tmp_path, monkeypatch):
+    """A phone can discover an older tool row even when the image fold cannot."""
+    from starlette.testclient import TestClient
+
+    from local_operator.mobile.daemon import (
+        MobileDaemon,
+        SessionEntry,
+        _durable_fold_cache,
+        build_app,
+    )
+    from local_operator.mobile.types import SessionRecord
+    from local_operator.session.attachments import store_for_transcript_dir
+    from local_operator.session.media import session_media
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    session_id = "sess-retained-images"
+    other_id = "sess-other-images"
+    directory = tmp_path / "sessions" / session_id
+    retained, pruned, current, cursor, artifact_digest = asyncio.run(
+        _write_compacted_image_journal(directory)
+    )
+    retained_row, retained_result = retained
+    pruned_row, pruned_result = pruned
+    current_row, current_result = current
+    folded = _durable_fold_cache().load(directory)
+    assert not folded.scan_from_bof
+    folded_ids = {msg.id for msg in folded.history}
+    assert retained_result not in folded_ids and pruned_result not in folded_ids
+    assert current_result in folded_ids
+
+    other_dir = tmp_path / "sessions" / other_id
+    other_dir.mkdir()
+    asyncio.run(Transcript(other_dir).append_message(Message.user("Unrelated session")))
+    daemon = MobileDaemon(port=0, password="pw123")
+    for pid, live_id in enumerate((session_id, other_id), start=7):
+        daemon.table.entries[pid] = SessionEntry(
+            SessionRecord(
+                pid=pid,
+                kind="daemon",
+                session_id=live_id,
+                conversation_name="",
+                cwd=str(tmp_path),
+                model_label="",
+                control_port=0,
+                control_key="k",
+            )
+        )
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    session_url = f"/api/sessions/{session_id}"
+
+    def image(row, index: int | str = 0, *, sid=session_id):
+        return client.get(f"/api/sessions/{sid}/image", params={"entry": row, "i": index})
+
+    assert image(retained_row).status_code == 401
+    assert client.post("/login", data={"password": "pw123"}).status_code == 303
+    page = client.get(f"{session_url}/history", params={"before": cursor})
+    assert page.status_code == 200
+    rows = {row["id"]: row for row in page.json()["entries"]}
+    refs = rows[retained_row]["images"]
+    assert refs == [{"index": 0, "mime_type": "image/png"}, {"index": 1, "mime_type": "image/gif"}]
+    assert not rows[pruned_row].get("images")
+
+    for row in (retained_row, "tc-retained:call", retained_result):
+        for ref, expected in zip(refs, (PNG_1X1, base64.b64decode(GIF_1X1_BASE64)), strict=True):
+            response = image(row, ref["index"])
+            assert response.status_code == 200, response.text
+            assert response.content == expected
+            assert response.headers["content-type"] == ref["mime_type"]
+            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["content-security-policy"] == "default-src 'none'; sandbox"
+
+    current = image(current_row)
+    assert (current.status_code, current.content) == (200, PNG_1X1)
+    for row in (pruned_row, "tc-pruned-call", pruned_result, "wrong-parent:retained:call"):
+        assert image(row).status_code == 404
+    assert image(retained_row, sid=other_id).status_code == 404
+    assert image(retained_row, -1).status_code == 404
+    assert image(retained_row, 2).status_code == 404
+    assert image(retained_row, "bad").status_code == 400
+
+    def change_verified_blob(*args):
+        media = session_media(*args)
+        assert media is not None
+        path = store_for_transcript_dir(directory).path_for(artifact_digest)
+        assert media.path == path
+        path.write_bytes(b"damaged")
+        return media
+
+    # Fail closed both for an object changed between verification and the read,
+    # and for an already-damaged object on the next fetch.
+    with monkeypatch.context() as changed:
+        changed.setattr("local_operator.session.media.session_media", change_verified_blob)
+        # A hit on the current row doesn't fall through on an invalid index.
+        assert image(current_row, 1).status_code == 404
+        assert image(retained_row).status_code == 404
+    assert image(retained_row).status_code == 404
+    # Loss of the store object must not affect the neighbouring inline image.
+    assert image(retained_row, 1).content == base64.b64decode(GIF_1X1_BASE64)
+    # The retained lookup is not a new admission path for dormant sessions.
+    daemon.table.entries[7].ended = True
+    assert image(retained_row, 1).json() == {"error": "unknown session"}
+
+
+def test_retained_image_mime_fails_closed_for_non_image_label(tmp_path):
+    from local_operator.mobile.daemon import _retained_image_bytes
+    from local_operator.session.transcript import Transcript
+
+    directory = tmp_path / "sessions" / "session"
+    message = Message.user(
+        "Fixture", images=[ImageContent(data=GIF_1X1_BASE64, mime_type="text/html")]
+    )
+    asyncio.run(Transcript(directory).append_message(message))
+    # Preserve the bytes without allowing a journal field to declare a document.
+    assert _retained_image_bytes(tmp_path, directory.name, message.id, 0) == (
+        base64.b64decode(GIF_1X1_BASE64),
+        "application/octet-stream",
+    )
 
 
 def test_video_refs_count_kind_video_artifacts_on_their_own_index():
