@@ -354,9 +354,9 @@ def commit(
         or len({g.delegation_id for g in candidates}) != len(candidates)
     ):
         return []
-    # Only this commit nests locks: grant -> HWM. Trust verifiers release the
-    # HWM lock before publishing enrollment or taking any other grant lock.
-    # Neither lock is held for browser, standing, bootstrap or challenge I/O.
+    # Like enrollment mutations, this commit nests locks grant -> HWM. Trust
+    # verifiers release the HWM lock before taking any grant lock. Neither lock
+    # is held for browser, standing, bootstrap or challenge I/O.
     with access._grant_lock(config_dir), trust._hwm_lock(config_dir):
         if access._read_grant_revision(config_dir) != revision or access.gate(config_dir) != gate:
             return []
