@@ -10455,7 +10455,18 @@ class RelayServer:
         return (sessions_ns, registry_ns, archived_ns)
 
     def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
-        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs.
+
+        A single-row read may pay its own (at most one) refusal-receipt read:
+        see :meth:`_apply_team_refusal_receipts`.
+        """
+        row = self._unstamped_single_local_session_row(session_id)
+        if row is not None:
+            self._apply_team_refusal_receipts([row])
+        return row
+
+    def _unstamped_single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """:meth:`_single_local_session_row` before the per-listing receipt pass."""
         from local_operator import resume
         from local_operator.session import temporary
         from local_operator.session.archived import archived_ids
@@ -10792,6 +10803,8 @@ class RelayServer:
                         **self._boot_row_state(sid),
                     }
                 )
+        # ONE receipt read for the page, never one per hydrated row.
+        self._apply_team_refusal_receipts(page)
         return page, start, len(ordered_stubs)
 
     def _rows_for_viewer(
@@ -10982,6 +10995,9 @@ class RelayServer:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        # ONE receipt read for the whole listing (node2: ~266 rows), stamped
+        # before caching so a cached copy carries the same binding.
+        self._apply_team_refusal_receipts(rows)
         if CATALOG_CACHE_S > 0:
             cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
             return [dict(row) for row in rows]
@@ -11029,6 +11045,12 @@ class RelayServer:
         same "no claim" an owner on an older build sends, never a guess. A
         stored row reports its runtime's last observation; the next resume
         re-verifies and rewrites it. One more ``stat`` per teamed row, cached.
+
+        A row whose session has NO record about its team may still be stamped
+        ``team_attached: false`` afterwards from the owner's live refusal
+        receipt, once per listing, by :meth:`_apply_team_refusal_receipts`.
+        This helper stays receipt-free so a listing never pays a store read per
+        row; every row producer runs that pass over its rows.
         """
         from local_operator.resume import read_session_attachment, read_team_state
 
@@ -11044,6 +11066,80 @@ class RelayServer:
             if state is not None and state.team == team:
                 binding["team_attached"] = state.attached
         return binding
+
+    def _apply_team_refusal_receipts(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Stamp ``team_attached: false`` from a live refusal receipt, where no record speaks.
+
+        WHY (operator, 2026-12-07: "This must be automatic ... should
+        automatically reattach"). ``team-state.json`` is written only by a
+        session PROCESS on a build that has :func:`resume.write_team_state`
+        (#5040). A session detached by a team edit BEFORE that release, and not
+        resumed since, has no record, so :meth:`_row_binding` listed it as a
+        plain ``team: lopdev`` — exactly the detached population a coordinator
+        must see. The owner already holds independent, current evidence: its
+        refusal receipt (``NotificationStore.record_team_restore_refusal``),
+        cleared only by a successful reattach
+        (``Session._write_team_restore_updates`` -> ``clear_team_restore_refusal``).
+        Reading, dismissing or pruning the inbox item never clears it, so an
+        operator action cannot fake an attach. The typed current claim (code +
+        team id in the receipt itself) exists only from 0.118.42 (#5017)
+        onward; a 0.118.38–0.118.41 (#5007) receipt names its team only through
+        its still-retained item, which ``current_team_restore_claims`` reads as
+        its pre-V2 fallback. A refusal older than that has no receipt and
+        stays no claim.
+
+        The rules (coordinator ruling, hold exactly):
+
+        * Only a row with a team and NO ``team_attached`` yet: any record
+          about that team (true or false) already decided it and always wins,
+          even over a stale receipt.
+        * Only a CURRENT, UNRESOLVED receipt whose team is the row's team. The
+          receipt carries a stable ``Team.id`` and the row a NAME; they are
+          joined exactly as the receipt's writer joined them
+          (``TeamRestoreRefusal.capture``): ``recorded_team_restore_id`` reads
+          the session's own recorded binding (``local-team-binding.json``) and
+          yields its id ONLY when that binding names this very team. A legacy
+          sidecar with no recorded binding resolves to ``""`` and never matches.
+        * NEVER ``true``: absence of a receipt is not evidence of attachment, so
+          the key stays omitted (no claim).
+
+        COST: one store read for the whole ``rows`` sequence, and none at all
+        when no row qualifies; the per-row id resolution runs only for the rare
+        row that holds a receipt. Never raises: an unreadable store or binding
+        is no claim, like an absent record.
+        """
+        candidates = {
+            str(row["session_id"]): row
+            for row in rows
+            if isinstance(row.get("binding"), dict)
+            and row["binding"].get("team")
+            and "team_attached" not in row["binding"]
+            and row.get("session_id")
+        }
+        if not candidates:
+            return
+        from local_operator.network.move_team import recorded_team_restore_id
+        from local_operator.notifications.store import NotificationStore
+
+        try:
+            claims = NotificationStore(self.root).current_team_restore_claims(list(candidates))
+        except Exception:  # noqa: BLE001 — an unavailable receipt read is no claim
+            return
+        for session_id, claim in claims.items():
+            row = candidates.get(session_id)
+            if row is None:
+                continue
+            binding = row["binding"]
+            try:
+                team_id = recorded_team_restore_id(
+                    self.root / "sessions" / session_id, str(binding["team"])
+                )
+            except Exception:  # noqa: BLE001 — an unreadable binding is no claim
+                continue
+            if team_id and claim.team_id == team_id:
+                # A fresh dict: a cached listing row's binding is shared with
+                # the cache's shallow copies, so never mutate it in place.
+                row["binding"] = {**binding, "team_attached": False}
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.
