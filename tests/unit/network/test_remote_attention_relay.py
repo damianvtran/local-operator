@@ -945,10 +945,12 @@ async def test_network_team_restore_phone_checks_cold_and_expired_receipts_once(
     from local_operator.session.transcript import Transcript
 
     owner, head, host, port = pair
-    # Only the fixture restores the transport. Both relays still authenticate and
-    # maintain membership normally; neither background dial can win the gap.
+    # The fixture owns the disconnect and reconnect. Outside scheduled redials,
+    # the owner's post-pair contact sweep can cross-dial while _live_link dials
+    # the owner. Keep its membership refresh, but not the dial that masks the drop.
     monkeypatch.setattr(owner.redial, "due", lambda: [])
     monkeypatch.setattr(head.redial, "due", lambda: [])
+    monkeypatch.setattr(owner, "contact_peers", owner.refresh_membership)
     network, link = await asyncio.to_thread(_live_link, pair, monkeypatch)
     await asyncio.to_thread(_bind_team_restore_head, pair, link, monkeypatch)
     _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
