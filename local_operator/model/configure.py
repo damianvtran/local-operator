@@ -72,6 +72,7 @@ from local_operator.model.defaults import (
     suggested_model_for,
 )
 from local_operator.model.effort import (
+    AUTO_EFFORT,
     default_effort,
     is_effort_sentinel,
     resolve_configured_effort_in,
@@ -754,6 +755,22 @@ def aggregator_router_effort_default(provider: str, model_id: str) -> str | None
     if provider in AGGREGATOR_PROVIDERS and model_id in AGGREGATOR_ROUTER_MODEL_IDS:
         return ROUTER_EFFORT_DEFAULTS.get(provider, ROUTER_EFFORT_FALLBACK_DEFAULT)
     return None
+
+
+def is_switch_into_auto_router(
+    current: tuple[str, str] | None, provider: str, model_id: str
+) -> bool:
+    """A genuine selection change to a router that defaults to server-managed effort.
+
+    A re-pick is not a new choice: it keeps the user's explicit depth for this
+    router. Callers must check that the resolved ladder actually offers Auto and
+    give any explicitly requested effort precedence.
+    """
+    return (
+        current is not None
+        and current != (provider, model_id)
+        and aggregator_router_effort_default(provider, model_id) == AUTO_EFFORT
+    )
 
 
 def reasoning_echo_required(provider: str, model_id: str) -> bool:

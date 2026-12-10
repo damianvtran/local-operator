@@ -48748,16 +48748,12 @@ class OperatorApp(App[None]):
             #     deliberately FORGETS a pick the new model cannot take — that
             #     behaviour is pinned, and the clamp is a sibling for the case
             #     where dropping the value silently is the failure.
-            if persist_default:
-                live_spec = self._spec_with_clamped_effort(spec, saved_effort or None)
-            elif apply_effort_override:
-                live_spec = self._spec_with_clamped_effort(spec, override_effort)
+            if persist_default or apply_effort_override:
+                level = (saved_effort or None) if persist_default else override_effort
+                live_spec = self._spec_with_clamped_effort(spec, level)
+                session.set_model(self._spec_with_chosen_fast_mode(live_spec), explicit=True)
             else:
-                live_spec = self._spec_with_chosen_effort(spec)
-            session.set_model(
-                self._spec_with_chosen_fast_mode(live_spec),
-                explicit=True,
-            )
+                self._switch_model_with_chosen_effort(session, spec)
             self._probe_quota_after_switch(session)
             # A text-only model renders the history WITHOUT its images (see
             # ``Session._render_history``), so the estimate painted for the
@@ -48788,7 +48784,7 @@ class OperatorApp(App[None]):
         # live spec actually carries, read BACK from the spec so a target with no
         # ladder clears the choice rather than remembering a level it cannot
         # express. The ordinary switch leaves `_effort_choice` to
-        # `_spec_with_chosen_effort`, which owns it.
+        # `_switch_model_with_chosen_effort`, which owns it.
         if persist_default and not write_only:
             self._effort_choice = saved_effort or None
         elif apply_effort_override:
@@ -49887,6 +49883,33 @@ class OperatorApp(App[None]):
         if resolved is None or resolved == getattr(spec, "reasoning_effort", None):
             return spec
         return spec.model_copy(update={"reasoning_effort": resolved})
+
+    def _switch_model_with_chosen_effort(self, session: Any, spec: Any) -> None:
+        """Apply a deliberate model pick (including the phone's `/model` hop)."""
+        from local_operator.model.configure import is_switch_into_auto_router
+        from local_operator.model.effort import AUTO_EFFORT
+
+        current = getattr(session, "model", None)
+        if (
+            getattr(spec, "reasoning_default_effort", None) == AUTO_EFFORT
+            and AUTO_EFFORT in spec.reasoning_efforts
+            and is_switch_into_auto_router(
+                (current.provider, current.model_id) if current is not None else None,
+                spec.provider,
+                spec.model_id,
+            )
+        ):
+            # Withdraw both the owner's durable choice and the terminal's local
+            # memory; otherwise it would reappear on the next ordinary switch.
+            session.set_model(
+                self._spec_with_chosen_fast_mode(spec), explicit=True, effort_choice=None
+            )
+            self._effort_choice = None
+            return
+        session.set_model(
+            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
+            explicit=True,
+        )
 
     def _spec_with_chosen_effort(self, spec: Any) -> Any:
         """``spec`` carrying the level the user picked, when the model takes it.
@@ -63035,10 +63058,7 @@ class OperatorApp(App[None]):
         # label — same reason as in ``_cmd_model``: a ``AttachedSession`` applies
         # ``set_model`` asynchronously and its label follows the owner's sync.
         new_label = f"{spec.provider}/{spec.model_id}"
-        session.set_model(
-            self._spec_with_chosen_fast_mode(self._spec_with_chosen_effort(spec)),
-            explicit=True,
-        )
+        self._switch_model_with_chosen_effort(session, spec)
         self._probe_quota_after_switch(session)
         self._effort_refusal_shown = None
         self._warm_usage_background()

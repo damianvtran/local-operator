@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from local_operator.model import configure
+from local_operator.model import configure, discovery
 from local_operator.providers import shared_catalogue
 from local_operator.server.utils import settings_intents as si
 from local_operator.session.model_selection import read_model_selection
@@ -37,6 +37,42 @@ def _init_session(root: Path, sid: str) -> Path:
     }
     jpath.write_bytes((json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8"))
     return sdir
+
+
+def test_a_parked_model_pick_journals_auto_only_on_entry(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    sdir = _init_session(tmp_path, SID_COLD)
+    cache = tmp_path / ".local-operator" / "cache"
+    cache.mkdir(parents=True)
+    (cache / "radient.listing.json").write_text(
+        json.dumps(
+            {
+                "fetched_at": time.time(),
+                "payload": {
+                    "capture": discovery.listing_capture_version("radient"),
+                    "models": [
+                        {
+                            "id": "auto",
+                            "context_window": 128_000,
+                            "reasoning_efforts": ["minimal", "low", "high"],
+                        }
+                    ],
+                },
+            }
+        )
+    )
+    for value, effort, want in (
+        ("anthropic/claude-opus-5", "low", "low"),
+        ("radient/auto", None, "auto"),
+        ("anthropic/claude-opus-5", "low", "low"),
+        ("radient/auto", "high", "high"),
+        ("radient/auto", None, "high"),
+    ):
+        outcome = si._try_apply_cold_local(tmp_path, SID_COLD, "model", value, effort)
+        assert outcome is not None and outcome.status == "applied", outcome
+        selected = read_model_selection(sdir, read_only=True)
+        assert selected is not None and (selected.selector, selected.effort) == (value, want)
 
 
 # ---------------------------------------------------------------------------

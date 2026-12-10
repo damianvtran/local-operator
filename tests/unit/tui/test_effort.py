@@ -1344,6 +1344,45 @@ async def test_the_viewer_slash_result_refuses_a_decision_only_provider() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["mobile", "routed"])
+async def test_switching_to_automatic_withdraws_the_previous_effort(surface: str) -> None:
+    from local_operator.mobile.tui_handle import TuiSessionHandle
+    from local_operator.session.frontend_state import SlashResult
+
+    class RouterController(EffortProviderController):
+        def login_providers(self):
+            return [*super().login_providers(), _FakeDef("radient", "Radient", None, ("auto",))]
+
+    session = EffortSession()
+    app = OperatorApp(lambda: _factory(session), provider_controller=RouterController())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        await _submit(pilot, app, "/effort low")
+        handle = TuiSessionHandle(app) if surface == "mobile" else None
+
+        async def pick_router() -> None:
+            if handle is not None:
+                await handle.set_model_effort("radient", "auto", None)
+            else:
+                await app._model_slash_result("radient/auto", SlashResult)
+
+        await pick_router()
+        assert session.model_label == "radient/auto"
+        assert _level(app) == "auto"
+        assert app._effort_choice is None
+        assert session.last_effort_choice is None
+
+        await _submit(pilot, app, "/effort high")
+        await pick_router()
+        assert app._effort_choice == _level(app) == "high"
+
+        if handle is not None:
+            await _submit(pilot, app, "/model anthropic/claude-opus-5")
+            await handle.set_model_effort("radient", "auto", "low")
+            assert app._effort_choice == _level(app) == "low"
+
+
+@pytest.mark.asyncio
 async def test_bare_effort_lists_the_auto_rung_once_on_a_router_ladder() -> None:
     """On the Radient router ladder ``auto`` is ALREADY a member, so the bare
     listing must not prepend a second one.
