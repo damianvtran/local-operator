@@ -19,8 +19,13 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from local_operator.browser_bridge import state as state_store
-from local_operator.browser_bridge.backend import BridgeClient, BridgeError
+from local_operator.browser_bridge.backend import (
+    BridgeClient,
+    BridgeError,
+    BridgeUnreachable,
+)
 from local_operator.browser_bridge.protocol import (
+    COMMAND_TIMEOUTS,
     OWNERSHIP_MIN_EXTENSION_VERSION,
     ErrorCode,
     extension_older,
@@ -1789,28 +1794,56 @@ class BrowserResource:
                 self.record.pop(field, None)
         self._save()
 
-    def handoff_reference(self, *, for_canvas: bool = False) -> dict[str, Any] | None:
-        """The redacted reopen reference, plus optional explicit shortcut metadata.
-
-        The reopen floor records origin and public label only (see
-        ``HANDOFF_REFS_FIELD``). The canvas shortcut additionally fingerprints
-        the owned desktop handle; neither reference exposes the live capability.
-        """
+    def handoff_reference(self) -> dict[str, Any] | None:
+        """The legacy reopen reference to the last page the agent observed."""
         from local_operator.browser_bridge.handoff import public_surface_label
 
         surface = str(self.record.get("surface_id", ""))
-        url = str(self.record.get(SURFACE_URL_FIELD, ""))
-        origin = url_origin(url)
+        origin = url_origin(self.record.get(SURFACE_URL_FIELD, ""))
         if not surface or not origin:
             return None
-        reference: dict[str, Any] = {"origin": origin, "surface": public_surface_label(surface)}
-        if for_canvas and self.record.get("state") == "owned":
-            from local_operator.asks.browser_handoff import for_owned_tab
+        return {"origin": origin, "surface": public_surface_label(surface)}
 
-            handoff = for_owned_tab(surface, url)
-            if handoff is not None:
-                reference["browser_handoff"] = handoff
-        return reference
+    async def canvas_handoff(self, surface: str) -> dict[str, str] | None:
+        """Read live desktop metadata for this exact allocation, not the reopen cache."""
+        from local_operator.asks.browser_handoff import for_owned_tab, owned_tab_label
+
+        if (
+            not owned_tab_label(surface)
+            or self.record.get("surface_id") != surface
+            or self.record.get("terminal")
+        ):
+            return None
+        try:
+            # Desktop `tabs` accepts the normal exact-tab ownership fence and
+            # returns the full token only for tabs this session may drive. Its
+            # URL is host metadata, not a page read or an origin grant. Use the
+            # command budget without the normal client margin for human prompts.
+            # The native shortcut still rejects loading/failed pages and origin
+            # drift; this listing is not a document-commit or activation proof.
+            async with asyncio.timeout(COMMAND_TIMEOUTS["tabs"]):
+                result = await self.client().call("tabs", {**self.params(), "tab": surface})
+            self.assert_current()
+        except (BridgeError, BridgeUnreachable, BrowserOwnershipError, OSError, ValueError):
+            # Host errors can include a private URL; do not render or log them.
+            return None
+        if self.record.get("surface_id") != surface or self.record.get("terminal"):
+            return None
+        tabs = result.get("tabs")
+        if not isinstance(tabs, list):
+            return None
+        # Never use a public label, the active tab, or the last local lifecycle
+        # result (retained/released tabs can still be live and session-owned).
+        matches = [row for row in tabs if isinstance(row, dict) and row.get("tab") == surface]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if row.get("owner") != "agent" and not (
+            row.get("owner") == "user" and row.get("handed_to_you") is True
+        ):
+            return None
+        url = row.get("url")
+        return for_owned_tab(surface, url) if isinstance(url, str) else None
 
     def record_handoff_ref(self, ask_id: str) -> None:
         """Keep the private reopen target for ``ask_id`` (full URL, host lane)."""

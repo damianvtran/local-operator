@@ -40962,19 +40962,27 @@ async def execute_ask(
                 from local_operator.browser_bridge.resources import BrowserResource
 
                 if isinstance(ref_resource, BrowserResource):
-                    # Only fingerprint the current handle in the private owned
-                    # resource. The tool argument is an opt-in, not tab data.
-                    browser_ref = ref_resource.handoff_reference(
-                        for_canvas=params.browser_handoff
+                    handoff = None
+                    if (
+                        params.browser_handoff
                         and context is not None
                         and ref_resource.session_id == context.session_id
-                        and ref_resource.record.get("surface_id") == surface_now
-                    )
-                elif (ref := ref_resource.handoff_reference()):
+                        and isinstance(surface_now, str)
+                        # An embedded tab exists outside the episode sandbox.
+                        and confinement_of(context) is None
+                    ):
+                        handoff = await ref_resource.canvas_handoff(surface_now)
+                    if getattr(browser_now, "surface_id", "") == surface_now:
+                        # The legacy floor stays last-observed; don't write
+                        # the fresh browser URL into it or the resource.
+                        browser_ref = ref_resource.handoff_reference()
+                        if handoff is not None:
+                            browser_ref = {**(browser_ref or {}), "browser_handoff": handoff}
+                elif ref := ref_resource.handoff_reference():
                     # Nonstandard hosts still get the legacy reopen floor only.
                     browser_ref = {k: ref.get(k, "") for k in ("origin", "surface")}
             except Exception:  # noqa: BLE001 - a reference must never cost the ask
-                logger.warning("ask handoff reference not computed", exc_info=True)
+                logger.warning("ask handoff reference not computed")
         outcome: Any = (
             enqueue(questions, params.timeout, tool_call_id=tool_call_id, browser_ref=browser_ref)
             if browser_ref
@@ -40998,6 +41006,8 @@ async def execute_ask(
             from local_operator.browser_bridge.resources import BrowserOwnershipError
 
             try:
+                if getattr(browser_now, "surface_id", "") != surface_now:
+                    raise BrowserOwnershipError("the browser tab changed while queuing this ask")
                 handoff_resource.bind_ask_handoff(
                     str(details.get("ask_id", "")), details.get("expires_at")
                 )

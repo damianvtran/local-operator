@@ -45,18 +45,22 @@ def _http_origin(url: str) -> str:
     return f"{scheme}://{host}" + (f":{port}" if port is not None and port != default else "")
 
 
+def owned_tab_label(handle: str) -> str:
+    """Validate the private embedded-browser handle before an ownership read."""
+    match = _UI_HANDLE.fullmatch(handle)
+    return match[1] if match is not None and _valid_surface(match[1]) else ""
+
+
 def for_owned_tab(handle: str, observed_url: str) -> dict[str, str] | None:
     """Build only from a private embedded-browser handle and its observed page."""
-    match = _UI_HANDLE.fullmatch(handle)
-    if match is None or not _valid_surface(match[1]):
-        return None
-    origin = _http_origin(observed_url)
+    surface = owned_tab_label(handle)
+    origin = _http_origin(observed_url) if surface else ""
     if not origin:
         return None
     # The fingerprint distinguishes recycled tab IDs; it never drives or opens
     # a tab. The desktop must independently match the live owner, tab and origin.
     return {
-        "surface": match[1],
+        "surface": surface,
         "origin": origin,
         "key": sha256(handle.encode("utf-8")).hexdigest(),
     }

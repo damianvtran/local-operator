@@ -568,8 +568,8 @@ class AskQueue:
 
         ``browser_ref`` is the redacted reopen reference to the session's tab
         (``browser_bridge.resources.HANDOFF_REFS_FIELD``). Only an explicit
-        desktop handoff carries shortcut metadata, recorded separately so the
-        legacy reopen reference still has exactly the same two keys.
+        desktop handoff carries shortcut metadata, recorded separately even if
+        there is no legacy reopen reference (it still has exactly two keys).
 
         ``consent`` is HOST-ONLY (see ``store.EVENT_CONSENT_USED``): the account
         write an affirmative answer to this ask authorises. Keyword-only and never
@@ -648,9 +648,10 @@ class AskQueue:
         if consent is not None:
             record["consent"] = dict(consent)
         if browser_ref:
-            record["browser_ref"] = {
-                k: str(browser_ref.get(k, "")) for k in ("origin", "surface")
-            }
+            if "origin" in browser_ref and "surface" in browser_ref:
+                record["browser_ref"] = {
+                    k: str(browser_ref.get(k, "")) for k in ("origin", "surface")
+                }
             handoff = store.browser_handoff_for_questions(
                 browser_ref.get("browser_handoff"), shapes
             )
