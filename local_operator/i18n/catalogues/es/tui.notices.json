@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "este chat está vinculado a un proyecto, así que no puede volverse temporal — desvincúlalo primero",
   "tui.notices.temporary_deleted": "el chat temporal {session_id} se eliminó tras quedar inactivo. Inicia uno nuevo: lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [mensaje] inicia un chat temporal que queda fuera del historial y se elimina al quedar inactivo",
-  "tui.notices.temporary_refused": "este chat no puede volverse temporal: {reason}"
+  "tui.notices.temporary_refused": "este chat no puede volverse temporal: {reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Completa el inicio de sesión en tu navegador. Para cancelar, selecciona “Detener” aquí.",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}: Completa el inicio de sesión en tu navegador. Pulsa Ctrl+C aquí para cancelar.",
+  "tui.notices.plugin_oauth_not_completed": "No se pudo completar el inicio de sesión. Cierra esta pestaña y vuelve a Local Operator."
 }

@@ -2806,6 +2806,13 @@ class McpManager:
         vcfg = self._build_virtual_server_config(server, overrides.get(name))
         if server_suppressed(name, vcfg, disabled=disabled, enabled=enabled):
             return "suppressed"
+        from local_operator.plugins.store import PluginStore
+
+        # Recheck settings immediately before registering a native server. An
+        # operator may have disabled it while the OAuth browser was pending.
+        flag = PluginStore(config_root).load_state(strict=True).builtins.get(name)
+        if flag is not None and not flag.enabled:
+            return "disabled"
         if not activate:
             if existing is None:
                 return "available"

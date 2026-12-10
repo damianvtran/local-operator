@@ -16,7 +16,6 @@ from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
     AgentToolUpdate,
-    TextContent,
     ToolContext,
     ToolResult,
 )
@@ -80,7 +79,9 @@ def _describe_approval(args: dict[str, Any], _cwd: str) -> str:
 
 
 def _result(tool_call_id: str, payload: dict[str, Any]) -> ToolResult:
-    body = json.dumps(payload, ensure_ascii=False)
+    # Keep a readable outcome above the machine receipt; structured consumers
+    # get exactly the same fields in ToolResult.details.
+    body = f"{payload['message']}\n\n{json.dumps(payload, ensure_ascii=False)}"
     if payload["state"] in {"listed", "installed", "connected", "needs_oauth", "in_progress"}:
         return _text(tool_call_id, _NAME, body, details=payload)
     return _error(tool_call_id, _NAME, body, details=payload)
@@ -148,55 +149,60 @@ async def _execute(
                 },
             )
         assert p.plugin is not None
-        authority = context.plugin_setup_authority(
-            p.plugin, p.op, p.add_account, tuple(p.optional_bundles)
-        )
-        if authority == "local_browser_required":
-            return _result(
-                tool_call_id, {"state": "unavailable_browser", "message": LOCAL_BROWSER_REQUIRED}
-            )
-        if authority != "allowed":
+        plugin = p.plugin
+        prove_authority = context.plugin_setup_authority
+        provider = "Gmail" if plugin == "google-workspace" else "Outlook"
+
+        def refusal() -> ToolResult | None:
+            authority = prove_authority(plugin, p.op, p.add_account, tuple(p.optional_bundles))
+            if authority == "local_browser_required" or not _browser_on_this_host():
+                return _result(
+                    tool_call_id,
+                    {"state": "unavailable_browser", "message": LOCAL_BROWSER_REQUIRED},
+                )
+            if authority == "allowed":
+                return None
             return _result(
                 tool_call_id,
                 {
                     "state": "not_authorized",
                     "message": (
-                        "The current owner prompt did not explicitly request this setup and "
-                        "its options. Ask the owner to type the intended service and access "
-                        "in their own local conversation."
+                        "No plugin settings were changed and no sign-in was started. When ready, "
+                        f"type exactly ‘Connect my {provider}’ for mail, or ‘Install {provider}’ "
+                        "to enable without sign-in. Name any extra access in that same request."
                     ),
                 },
             )
 
-        def browser_opened() -> None:
-            if on_update is None:
-                return
-            from local_operator.i18n.keys.tui_app import signin_finished_hint
-            from local_operator.i18n.text import tr
+        if denied := refusal():
+            return denied
+        if context.await_native_plugin_mcp is not None:
+            await context.await_native_plugin_mcp(signal)
+            # A newer owner input during deferred startup can supersede the
+            # authorization we sampled before the wait.
+            if denied := refusal():
+                return denied
 
-            # Keep the frontend responsive during the shared callback timeout.
-            # The same progress event works in an attached TUI and Desktop; no
-            # job id, URL, nonce or callback is sent to either tool output lane.
-            try:
-                on_update(
-                    AgentToolUpdate(
-                        content=[TextContent(text=tr("tui.app")(signin_finished_hint()))],
-                        details={"state": "awaiting_oauth"},
-                    )
-                )
-            except Exception:  # noqa: BLE001 — drawing status cannot cost a sign-in
-                logger.debug("Could not show native OAuth progress")
+        async def browser_opened() -> None:
+            if context.native_plugin_oauth_waiting is not None:
+                try:
+                    await context.native_plugin_oauth_waiting(plugin)
+                except Exception:  # noqa: BLE001 — drawing status cannot cost a sign-in
+                    logger.debug("Could not show native OAuth notice")
 
         receipt = await setup_native_plugin(
-            p.plugin,
+            plugin,
             operation=p.op,
             config_root=root,
             inspect_mcp=context.native_plugin_mount,
-            open_browser=_open_browser if _browser_on_this_host() else None,
+            open_browser=_open_browser,
             add_account=p.add_account,
             optional_bundles=p.optional_bundles,
             signal=signal,
             on_browser_opened=browser_opened,
+            validate_current_owner=lambda: (
+                prove_authority(plugin, p.op, p.add_account, tuple(p.optional_bundles)) == "allowed"
+            ),
         )
         return _result(tool_call_id, receipt)
     except Exception as exc:  # noqa: BLE001 — do not replay OAuth/config errors

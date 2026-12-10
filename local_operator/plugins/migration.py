@@ -2223,13 +2223,14 @@ def apply_harness_migration(
         # Record catalog provenance when matched.
         if pub.catalog_id is not None:
             try:
-                state = plugin_store.load_state()
-                state.mcp_provenance[target_name] = McpServerProvenance(
-                    plugin_id=pub.catalog_id,
-                    marketplace_id="local-operator-curated",
-                    scope=scope,
+                plugin_store.record_mcp_provenance(
+                    target_name,
+                    McpServerProvenance(
+                        plugin_id=pub.catalog_id,
+                        marketplace_id="local-operator-curated",
+                        scope=scope,
+                    ),
                 )
-                plugin_store.save_state(state)
             except Exception:  # noqa: BLE001 — provenance is advisory after durable mcp.json write
                 logger.debug("Failed recording migration provenance for %s", target_name)
 

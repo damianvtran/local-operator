@@ -14365,6 +14365,7 @@ async def spawn_owned_session(
         # request may save an account profile, and anything else is asked on
         # this runtime's approval card (``Session._authorize_account_profile_write``).
         owner_prompt_consent=True,
+        local_plugin_setup_host=True,
         # MCP WIRING RIDES THE RECORD, NOT THE BOOT PATH. Everything this
         # session does before ``RecordPublisher`` runs (``process.amain``:
         # spawn_owned_session -> _drain_inbox_into -> async_init ->

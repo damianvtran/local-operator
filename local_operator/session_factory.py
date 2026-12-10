@@ -7796,6 +7796,7 @@ async def create_session(
     defer_mcp_wiring: bool = False,
     mcp_publication_gate: "PublicationGate | None" = None,
     owner_prompt_consent: bool = False,
+    local_plugin_setup_host: bool = False,
     include_tool_intent: bool = True,
     include_resources_catalog: bool = True,
 ) -> "SessionProtocol":
@@ -7994,6 +7995,8 @@ async def create_session(
         # headless run, the runtime behind the TUI/desktop/phone) opt in; the
         # SDK keeps the ``no_seam`` refusal. See ``Session.__init__``.
         plan.session_kwargs["owner_prompt_consent"] = True
+    if local_plugin_setup_host:
+        plan.session_kwargs["local_plugin_setup_host"] = True
     try:
         session = Session(**plan.session_kwargs)
     except BaseException:
@@ -8111,11 +8114,11 @@ async def create_session(
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
             # worker thread is what makes the saving reach the user. Skip the
             # thread hop altogether when every module is already resident.
-            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
-                name not in sys.modules for name in _MCP_WIRING_IMPORTS
-            ):
-                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
+                if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                    name not in sys.modules for name in _MCP_WIRING_IMPORTS
+                ):
+                    await asyncio.to_thread(_warm_mcp_wiring_imports)
                 manager = await wire_mcp_into_session(
                     session,
                     list(plan.session_kwargs["tools"]),
@@ -8135,6 +8138,8 @@ async def create_session(
                 logger.warning("background MCP wiring failed", exc_info=True)
 
         wiring_task = asyncio.get_running_loop().create_task(_wire_mcp_background())
+        if local_plugin_setup_host:
+            session.native_plugin_mcp_wiring = wiring_task
         # Dispose-during-wiring cancels the task. Folded as a hook rather than
         # tracking the task on the Session: every front end already calls
         # ``session.dispose()`` once, so this is the one place teardown can

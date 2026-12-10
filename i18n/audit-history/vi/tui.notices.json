@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.notices",
-  "history_sha256": "f4390156b9d24af42e87cb9beb27f314052112b0221308319a13db93a4241963",
+  "history_sha256": "1715436df0cd420d601efde71a004230d734f3e1dfbbfd84541bb4cdc7739d32",
   "entries": [
     {
       "locale": "vi",
@@ -101,6 +101,25 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 72bd05be48678c23a0fc38e357cdee6fd10d6e4c0aedba1b76ee84b092c1a549 and target 61a8c6cb4daf64cc711a52bce32dce76ddc95aba37fb54c619cda0da730c5bb7 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/vi/tui.notices/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #5051: 3 plugin OAuth notices; direct native phrasing, exact composer Dừng, NFC and literal Ctrl+C. Catalogue audit only."
     }
   ]
 }

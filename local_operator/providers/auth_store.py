@@ -2691,7 +2691,14 @@ class AuthStore:
             return self._upsert_google_ai_ultra(credential)
         if self._storage_id(provider) == "bedrock":
             return self._upsert_bedrock_credential(credential)
-        if self._storage_id(provider) != "meta-muse":
+        storage_id = self._storage_id(provider)
+        if storage_id.startswith("plugin:"):
+            # Reserve before the identity lookup, including for explicit plugin
+            # reauth. It must not race an add-only onboarding insert.
+            with self._conn.transaction():
+                stored = self._upsert_credential_metadata(provider, credential, _notify=False)
+            return self._after_credential_write(storage_id, stored.id)
+        if storage_id != "meta-muse":
             return self._upsert_credential_metadata(provider, credential)
         from local_operator.providers.meta_muse_credentials import (
             delete_key,
@@ -2716,6 +2723,44 @@ class AuthStore:
             if old.id == row.id:
                 delete_key(old.data, self._config_dir or self._db_path.parent)
         return row
+
+    def add_plugin_oauth_credential(
+        self,
+        provider: str,
+        credential: dict[str, Any],
+        *,
+        validate_new: Callable[[], None],
+    ) -> tuple[StoredCredential, bool]:
+        """Add a verified plugin identity, or return its unchanged row and False."""
+        provider = self._storage_id(provider)
+        if not provider.startswith("plugin:") or credential.get("type") != "oauth":
+            raise AuthStoreError("Add-only credentials require a verified plugin OAuth identity")
+        identity = _identity_key_for(provider, credential)
+        assert identity is not None
+        # The reservation owns both lookup and insert. A disabled row, a revoked
+        # grant or a legacy encoding still binds that identity; never run login
+        # replacement, default updates or notification on the existing row.
+        with self._conn.transaction():
+            rows = self.list_credentials(provider, include_disabled=True)
+            for row in rows:
+                if row.identity_key == identity or (
+                    row.credential_type == "oauth"
+                    and str(row.data.get("account_id") or "").strip() == identity
+                ):
+                    self._conn.commit()
+                    return row, False
+            validate_new()
+            payload = {
+                **credential,
+                "is_default": not any(
+                    row.credential_type == "oauth"
+                    and row.disabled_cause is None
+                    and row.data.get("is_default") is True
+                    for row in rows
+                ),
+            }
+            stored = self._upsert_credential_metadata(provider, payload, _notify=False)
+        return self._after_credential_write(provider, stored.id), True
 
     def _upsert_google_ai_ultra(self, credential: dict[str, Any]) -> StoredCredential:
         from local_operator.providers.google_ai_ultra_credentials import (

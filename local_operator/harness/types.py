@@ -2694,6 +2694,14 @@ class ToolContext(BaseModel):
     native_plugin_mount: Callable[[str, bool], str] | None = Field(
         default=None, exclude=True, repr=False
     )
+    # Joining deferred MCP startup is opt-in and cannot cancel session wiring.
+    await_native_plugin_mcp: Callable[[AbortSignal | None], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # A session notice is visible even if the frontend folds tool progress.
+    native_plugin_oauth_waiting: Callable[[str], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     # Which BACKGROUND JOB this execution belongs to, so a host can scope an
     # approval decision to the work that provoked it instead of to every
     # request that follows. ``None`` is the foreground: the session's own turn.

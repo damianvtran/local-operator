@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.notices",
-  "history_sha256": "4c7dc8594da4a1c4331e2ac550fad3733a56abb84ff942d9bae0031b9cafb210",
+  "history_sha256": "e92361c3d51e41438afc3d7c8e7f7ad4f21e39220ae39b965bfc62826942a28d",
   "entries": [
     {
       "locale": "zh-CN",
@@ -101,6 +101,25 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 72bd05be48678c23a0fc38e357cdee6fd10d6e4c0aedba1b76ee84b092c1a549 and target 29b83641926757238579a0074857d199861ce4aee0adc410d8c8b1a6e6e2c88e recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/zh-CN/tui.notices/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #5051: 3 plugin OAuth notices; natural 请 directives, full-width prose punctuation, exact composer 停止, literal Ctrl+C. Catalogue audit only."
     }
   ]
 }

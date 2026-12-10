@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import hashlib
 import json
+import sqlite3
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -18,24 +22,36 @@ import httpx
 import pytest
 
 from local_operator import session_factory as factory
+from local_operator.agents import AgentRegistry
+from local_operator.config import ConfigManager
+from local_operator.config_writer import ConfigWriteLockTimeout, config_write_lock
 from local_operator.guides.discovery import discover_guides, make_guide_resolver
 from local_operator.harness.types import (
     ModelSpec,
+    NoticeEvent,
     StreamEndEvent,
     StreamTextDelta,
     StreamToolCallDelta,
     ToolContext,
     ToolExecutionEndEvent,
-    ToolExecutionUpdateEvent,
+    ToolResult,
 )
+from local_operator.i18n.text import set_active_locale
 from local_operator.plugins import oauth, onboarding
 from local_operator.plugins.accounts import (
+    MICROSOFT_365_AUTH_PROVIDER,
     MICROSOFT_PERSONAL_TENANT_ID,
     get_account_row,
     list_accounts,
+    open_plugin_auth_store,
 )
+from local_operator.plugins.store import McpServerProvenance, PluginStore
+from local_operator.providers.auth_store import AuthStore
+from local_operator.session.runtime.publication import PublicationGate
+from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
+from local_operator.skills.discovery import Skill
 from local_operator.tools import plugins_tool
 from local_operator.tools.registry import create_tools
 from tests.unit.plugins.test_oauth_and_accounts import (
@@ -79,9 +95,10 @@ class Script:
 
     def event(self, event: Any) -> None:
         self.events.append(event)
-        if isinstance(event, ToolExecutionUpdateEvent) and event.tool_name == "plugins":
-            if (event.partial_result.details or {}).get("state") == "awaiting_oauth":
-                self.browser_pending.set()
+        if isinstance(event, NoticeEvent) and (event.code or "").startswith(
+            "tui.notices.plugin_oauth_waiting"
+        ):
+            self.browser_pending.set()
 
     async def stream(self, request: Any, _signal: Any) -> AsyncIterator[Any]:
         self.requests.append(request)
@@ -96,12 +113,17 @@ class Script:
             yield StreamTextDelta(delta="Finished checking setup.")
             yield StreamEndEvent(stop_reason="stop")
 
-    def result(self, name: str = "plugins"):
+    def result(self, name: str = "plugins") -> ToolResult:
         return next(
             event.result
             for event in reversed(self.events)
             if isinstance(event, ToolExecutionEndEvent) and event.tool_name == name
         )
+
+    def details(self) -> dict[str, Any]:
+        receipt = self.result()
+        assert receipt.details is not None, receipt.text
+        return receipt.details
 
 
 @asynccontextmanager
@@ -116,7 +138,7 @@ async def owner_session(
     cwd.mkdir(exist_ok=True)
     script = Script()
     guides = {g.name: g for g in discover_guides()}
-    hooks = factory._KnowledgeHooks(guides_by_name=guides)
+    hooks = factory._KnowledgeHooks(guides_by_name=dict[str, Skill](guides))
 
     def resolve(url: str) -> str | None:
         if url.startswith("mcp://") and hooks.mcp_resolver is not None:
@@ -131,6 +153,7 @@ async def owner_session(
         transcript=Transcript(directory),
         system_blocks_provider=lambda: ["Test operator session"],
         owner_prompt_consent=True,
+        local_plugin_setup_host=True,
         parent_session_id=parent,
         cwd=str(cwd),
         construction_tools=frozenset(enabled) if enabled is not None else None,
@@ -238,7 +261,10 @@ class Provider:
                 "access_token": f"{_ACCESS}-{self.subject}",
                 "refresh_token": f"{_REFRESH}-{self.subject}",
                 "expires_in": 3600,
-                "scope": "openid email profile" if self.mode == "no_mail" else self.params["scope"],
+                "scope": {
+                    "no_mail": "openid email profile",
+                    "empty_scope": "",
+                }.get(self.mode, self.params["scope"]),
                 "id_token": _sign_id_token(self.private_key, claims),
             },
         )
@@ -266,15 +292,15 @@ class Provider:
             if self.mode in {"denied", "wrong_state"}
             else {"state": state, "code": _CODE}
         )
-        await loopback_get(self.callback + "?" + urlencode(params))
+        self.callback_reply = await loopback_get(self.callback + "?" + urlencode(params))
         return True
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def connect(provider: str, **kwargs: Any):
             async with httpx.AsyncClient(transport=httpx.MockTransport(self.transport)) as http:
-                return await oauth.connect_plugin_account(provider, http_client=http, **kwargs)
+                return await oauth.connect_new_plugin_account(provider, http_client=http, **kwargs)
 
-        monkeypatch.setattr(onboarding, "connect_plugin_account", connect)
+        monkeypatch.setattr(onboarding, "connect_new_plugin_account", connect)
         monkeypatch.setattr(plugins_tool, "_open_browser", self.browser)
 
 
@@ -303,8 +329,10 @@ async def test_real_turn_connects_and_discovers_tools(
         )
         await session.prompt(prompt, input_surface=surface)
         assert "plugins" not in {tool.name for tool in script.requests[0].tools}
-        assert script.result().details["state"] == "connected", script.result().text
-        assert script.result().details["mcp_resource"] == f"mcp://{provider}"
+        details = script.details()
+        assert details["state"] == "connected", script.result().text
+        assert details["mcp_resource"] == f"mcp://{provider}"
+        assert script.result().text.splitlines()[0] == details["message"]
         assert script.browser_pending.is_set()
         assert urlsplit(fake.callback).path == path
         client_id = _GOOGLE_ID if provider == GOOGLE else oauth.DEFAULT_MICROSOFT_365_CLIENT_ID
@@ -322,7 +350,8 @@ async def test_real_turn_connects_and_discovers_tools(
             if (manager.get_tool_meta(item.name) or {}).get("mcp_tool_name") == tool
         )
         assert mcp_tool in info
-        assert session._fallback_tool_resolver(mcp_tool) is not None
+        fallback = session._fallback_tool_resolver
+        assert fallback is not None and fallback(mcp_tool) is not None
         assert provider in hooks.deferred_mcp_server_names
         assert len(list_accounts(provider, config_root=tmp_path / "config")) == 1
         assert not any(
@@ -341,23 +370,38 @@ async def test_real_turn_connects_and_discovers_tools(
         ("unreachable", "unavailable_browser"),
         ("exchange_error", "failed"),
         ("no_mail", "needs_oauth"),
+        ("empty_scope", "needs_oauth"),
         ("broker_disabled", "unavailable_config"),
     ],
 )
 async def test_failed_or_partial_oauth_is_not_ready(tmp_path, monkeypatch, caplog, mode, state):
     fake = Provider(GOOGLE, enabled=mode != "broker_disabled", mode=mode)
     fake.install(monkeypatch)
+    if mode == "denied":
+        set_active_locale("ur")
     async with owner_session(tmp_path) as (session, script, _, _):
         script.calls.append(("plugins", {"op": "connect", "plugin": GOOGLE}))
         await session.prompt("Connect my Gmail", input_surface="tui")
         receipt = script.result()
-        assert receipt.details["state"] == state, receipt.text
+        details = script.details()
+        assert details["state"] == state, receipt.text
         if mode == "broker_disabled":
-            assert receipt.details["reason"] == "broker_disabled" and not fake.browser_urls
+            assert details["reason"] == "broker_disabled" and not fake.browser_urls
+        if mode == "denied":
+            assert b'<p class=\'detail\' lang="ur" dir="auto">' in fake.callback_reply
+            assert _CODE.encode() not in fake.callback_reply
+        if mode in {"no_mail", "empty_scope"}:
+            assert details["missing_bundles"] == ["gmail_read_draft"]
+        root = tmp_path / "config"
+        assert not list_accounts(GOOGLE, config_root=root)
+        assert not (root / "plugins.json").exists()
+        assert not details["enabled"] and details["mount"] == "available"
         if mode == "no_mail":
-            assert receipt.details["missing_bundles"] == ["gmail_read_draft"]
-        else:
-            assert not list_accounts(GOOGLE, config_root=tmp_path / "config")
+            fake.mode = "success"
+            script.calls.append(("plugins", {"op": "connect", "plugin": GOOGLE}))
+            await session.prompt("Connect my Gmail", input_surface="tui")
+            assert script.details()["state"] == "connected"
+            assert len(list_accounts(GOOGLE, config_root=root)) == 1
         assert not any(
             secret in receipt.model_dump_json() + caplog.text
             for secret in (_CODE, _ACCESS, _REFRESH)
@@ -380,15 +424,15 @@ async def test_installs_idempotently_and_selects_another_account_without_replace
         async def call(prompt, op="connect", **args):
             script.calls.append(("plugins", {"op": op, "plugin": MICROSOFT, **args}))
             await session.prompt(prompt, input_surface="tui")
-            return script.result().details
+            return script.details()
 
         first = await call("Enable my Outlook plugin", "install")
         assert first["state"] == "installed" and first["account_state"] == "needs_oauth"
         assert not fake.calls and not fake.browser_urls
-        assert json.loads(settings.read_text()) == {
-            **untouched,
-            "builtins": {GOOGLE: {"enabled": False}, MICROSOFT: {"enabled": True}},
-        }
+        written = json.loads(settings.read_text())
+        assert written["extra_key"] == untouched["extra_key"]
+        assert written["builtins"][GOOGLE] == untouched["builtins"][GOOGLE]
+        assert written["builtins"][MICROSOFT]["enabled"] is True
         stamp = settings.stat().st_mtime_ns
         assert not (await call("Enable Outlook", "install"))["installed_now"]
         assert settings.stat().st_mtime_ns == stamp
@@ -401,6 +445,10 @@ async def test_installs_idempotently_and_selects_another_account_without_replace
         assert (await call("Connect Outlook"))["state"] == "connected" and len(
             fake.browser_urls
         ) == 1
+        missing = await call("Connect Outlook including OneDrive", optional_bundles=["onedrive"])
+        assert missing["state"] == "connected" and missing["missing_bundles"] == ["onedrive"]
+        assert "This tool cannot upgrade a grant" in missing["message"]
+        assert len(fake.browser_urls) == 1
         same = await call("Add a second Outlook account", add_account=True)
         assert same["existing_account"]
         assert (
@@ -416,23 +464,32 @@ async def test_installs_idempotently_and_selects_another_account_without_replace
 
 
 @pytest.mark.asyncio
-async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, monkeypatch):
+@pytest.mark.parametrize("surface", ["tui", "desktop"])
+async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, monkeypatch, surface):
     fake = Provider(MICROSOFT, mode="wait")
     fake.install(monkeypatch)
     async with owner_session(tmp_path) as (session, script, manager, _):
         script.calls.append(("plugins", {"op": "connect", "plugin": MICROSOFT}))
-        task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface="tui"))
+        handle = object.__new__(ServingSessionHandle)
+        handle._session = session
+        frames = []
+        unsub = handle.subscribe_events(frames.append)
+        set_active_locale("fr")
+        task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface=surface))
         try:
             await asyncio.wait_for(script.browser_pending.wait(), 5)
             assert not task.done()
-            assert (
-                "browser"
-                in next(
-                    e.partial_result.content[0].text
-                    for e in script.events
-                    if isinstance(e, ToolExecutionUpdateEvent) and e.tool_name == "plugins"
-                ).lower()
-            )
+            code = f"tui.notices.plugin_oauth_waiting_{surface}"
+            notice = next(e for e in script.events if isinstance(e, NoticeEvent) and e.code == code)
+            frame = next(f for f in frames if f.get("code") == code)
+            assert frame["type"] == "notice" and frame["kind"] == "info"
+            assert "Outlook" in frame["text"] and "navigateur" in frame["text"]
+            assert ("Ctrl+C" in frame["text"]) == (surface == "tui")
+            assert "Finish sign-in in your browser" in notice.text
+            assert frame["params"] == notice.params == {"provider": "Outlook"}
+            assert not any(secret in str(frame) for secret in (_CODE, fake.callback))
+            assert not (tmp_path / "config" / "plugins.json").exists()
+            assert manager.native_plugin_mount(MICROSOFT) == "available"
             other = await onboarding.setup_native_plugin(
                 GOOGLE,
                 operation="install",
@@ -442,10 +499,13 @@ async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, mon
             assert other["state"] == "in_progress"
             await loopback_get(fake.browser_urls[0].removesuffix("launch") + "cancel")
             await asyncio.wait_for(task, 5)
-            assert script.result().details["state"] == "cancelled"
+            assert script.details()["state"] == "cancelled"
+            assert not script.details()["enabled"]
+            assert not (tmp_path / "config" / "plugins.json").exists()
             with pytest.raises(OSError):
                 await loopback_get(fake.browser_urls[0])
         finally:
+            unsub()
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -457,6 +517,27 @@ async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, mon
     [
         ("Search my Gmail inbox", "tui", {}, "not_authorized"),
         ("Connect my Gmail", "mobile", {}, "unavailable_browser"),
+        ("Install Gmail", "remote", {"op": "install"}, "unavailable_browser"),
+        (
+            "Connect Gmail? Do not start sign-in yet; just explain the steps",
+            "tui",
+            {},
+            "not_authorized",
+        ),
+        ("Connect Gmail. I only want instructions", "tui", {"op": "install"}, "not_authorized"),
+        ("Connect Gmail", "tui", {"op": "install"}, "not_authorized"),
+        (
+            "Connect Gmail including calendar. Actually, only grant mail access",
+            "tui",
+            {"optional_bundles": ["calendar"]},
+            "not_authorized",
+        ),
+        (
+            "Connect Gmail including calendar. Actually, only grant mail access",
+            "tui",
+            {},
+            "not_authorized",
+        ),
         ("Install Gmail", "tui", {}, "not_authorized"),
         ("Connect Outlook", "tui", {}, "not_authorized"),
         ("Connect my Gmail", "tui", {"add_account": True}, "not_authorized"),
@@ -482,10 +563,340 @@ async def test_untrusted_or_unrequested_writes_leave_no_config(
     async with owner_session(tmp_path) as (session, script, _, _):
         script.calls.append(("plugins", {"op": "connect", "plugin": GOOGLE, **args}))
         await session.prompt(prompt, input_surface=surface)
-        assert script.result().details["state"] == expected, script.result().text
+        assert script.details()["state"] == expected, script.result().text
+        if expected == "not_authorized":
+            assert "Connect my Gmail" in script.details()["message"]
         assert not fake.calls and not fake.browser_urls
         assert not (tmp_path / "config" / "plugins.json").exists()
         assert not (tmp_path / "config" / ".plugin-onboarding.lock").exists()
+
+
+def _script_factory(monkeypatch, script: Script) -> argparse.Namespace:
+    original = factory._prepare
+
+    async def prepare(*args, **kwargs):
+        plan = await original(*args, **kwargs)
+        real_stream = plan.session_kwargs["stream_fn"]
+
+        class Stream:
+            __call__ = staticmethod(script.stream)
+            close = staticmethod(real_stream.close)
+
+        plan.session_kwargs["stream_fn"] = Stream()
+        return plan
+
+    monkeypatch.setattr(factory, "_prepare", prepare)
+    return argparse.Namespace(
+        hosting="test", model="mock", agent_name=None, agent_id=None, yolo=True, train=False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wiring", ["ready", "unavailable", "starting"])
+async def test_first_setup_joins_real_deferred_factory_wiring(tmp_path, monkeypatch, wiring):
+    from local_operator.session import declared_mcp_ready
+
+    root = tmp_path / "config"
+    project = tmp_path / "project"
+    project.mkdir()
+    fake = Provider(MICROSOFT)
+    fake.install(monkeypatch)
+    gate = PublicationGate()
+    script = Script()
+    args = _script_factory(monkeypatch, script)
+    if wiring == "unavailable":
+
+        async def unavailable(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(factory, "wire_mcp_into_session", unavailable)
+    if wiring == "starting":
+        monkeypatch.setattr(declared_mcp_ready, "DECLARED_MCP_READY_TIMEOUT_S", 0)
+    session = await factory.create_session(
+        args,
+        ConfigManager(root),
+        AgentRegistry(root),
+        cwd=str(project),
+        defer_mcp_wiring=True,
+        mcp_publication_gate=gate,
+        owner_prompt_consent=True,
+        local_plugin_setup_host=True,
+    )
+    assert isinstance(session, Session)
+    session.subscribe(script.event)
+    entered = asyncio.Event()
+    original = session._await_native_plugin_mcp
+
+    async def wait_mcp(signal):
+        entered.set()
+        await original(signal)
+
+    monkeypatch.setattr(session, "_await_native_plugin_mcp", wait_mcp)
+    task = None
+    try:
+        assert session.mcp_manager is None
+        assert session._native_plugin_mount(MICROSOFT, False) == "starting"
+        script.calls.append(("plugins", {"op": "connect", "plugin": MICROSOFT}))
+        task = asyncio.create_task(session.prompt("Connect to my Outlook", input_surface="desktop"))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not fake.browser_urls and not (root / "plugins.json").exists()
+        if wiring != "starting":
+            assert not task.done()
+            gate.set()
+        await asyncio.wait_for(task, 5)
+        if wiring == "ready":
+            assert script.details()["state"] == "connected"
+            assert script.details()["mcp_resource"] == f"mcp://{MICROSOFT}"
+        else:
+            assert script.details()["state"] == wiring
+            assert not fake.browser_urls and not (root / "plugins.json").exists()
+        if wiring == "starting":
+            assert session.native_plugin_mcp_wiring is not None
+            assert not session.native_plugin_mcp_wiring.done()
+            gate.set()
+            await asyncio.wait_for(session.native_plugin_mcp_wiring, 5)
+            assert session._native_plugin_mount(MICROSOFT, False) == "available"
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await factory.await_store_maintenance_for_tests()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_no_tui_repl_refuses_install_and_connect(tmp_path, monkeypatch):
+    from local_operator import cli
+
+    root = tmp_path / "config"
+    monkeypatch.chdir(tmp_path)
+    script = Script()
+    args = _script_factory(monkeypatch, script)
+    fake = Provider(MICROSOFT)
+    fake.install(monkeypatch)
+    script.calls.extend(
+        ("plugins", {"op": op, "plugin": MICROSOFT}) for op in ("install", "connect")
+    )
+    pending = iter(("Install Outlook", "Connect my Outlook"))
+
+    def read_line(_prompt):
+        line = next(pending, None)
+        if line is None:
+            raise EOFError
+        return line
+
+    real_create = cli.create_session
+
+    async def attach_script(*args, **kwargs):
+        session = await real_create(*args, **kwargs)
+        session.subscribe(script.event)
+        return session
+
+    monkeypatch.setattr("builtins.input", read_line)
+    monkeypatch.setattr(cli, "create_session", attach_script)
+    assert await cli._run_headless_repl(args, ConfigManager(root), AgentRegistry(root)) == 0
+    outcomes = [
+        (event.result.details or {}).get("state")
+        for event in script.events
+        if isinstance(event, ToolExecutionEndEvent) and event.tool_name == "plugins"
+    ]
+    assert outcomes == ["unavailable_browser", "unavailable_browser"]
+    assert not fake.calls and not fake.browser_urls
+    assert not (root / "plugins.json").exists() and not (root / ".plugin-onboarding.lock").exists()
+
+
+async def _complete_pending_oauth(fake: Provider) -> None:
+    await loopback_get(
+        fake.callback + "?" + urlencode({"state": fake.params["state"], "code": _CODE})
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially_disabled", [False, True])
+async def test_later_disable_wins_even_when_it_repeats_a_disabled_flag(
+    tmp_path, monkeypatch, initially_disabled
+):
+    root = tmp_path / "config"
+    store = PluginStore(root)
+    if initially_disabled:
+        store.set_enabled(MICROSOFT, False)
+    fake = Provider(MICROSOFT, mode="wait")
+    fake.install(monkeypatch)
+    async with owner_session(tmp_path) as (session, script, manager, _):
+        script.calls.append(("plugins", {"op": "connect", "plugin": MICROSOFT}))
+        task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface="desktop"))
+        try:
+            await asyncio.wait_for(script.browser_pending.wait(), 5)
+            # The browser is pending outside the settings lock. An explicit
+            # disable and unrelated settings/provenance must all survive it.
+            store.set_enabled(MICROSOFT, False)
+            store.update_settings(MICROSOFT, confirm_before_send=True)
+            provenance = McpServerProvenance(plugin_id="other")
+            store.record_mcp_provenance("other", provenance)
+            before = store.state_path.read_bytes()
+            await _complete_pending_oauth(fake)
+            await asyncio.wait_for(task, 5)
+            receipt = script.details()
+            assert receipt["state"] == receipt["mount"] == "disabled"
+            assert receipt["account_state"] == "connected" and not receipt["enabled"]
+            assert "mcp_resource" not in receipt and not receipt["installed_now"]
+            assert store.state_path.read_bytes() == before
+            assert len(list_accounts(MICROSOFT, config_root=root)) == 1
+            assert not manager.get_server_tools(MICROSOFT)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_state", ["disabled", "revoked", "connected"])
+async def test_oauth_race_preserves_the_matching_row_bytes(tmp_path, monkeypatch, stored_state):
+    from local_operator.plugins.accounts import upsert_plugin_account
+
+    root = tmp_path / "config"
+    fake = Provider(MICROSOFT, mode="wait")
+    fake.install(monkeypatch)
+
+    def original_record():
+        with sqlite3.connect(root / "auth.db") as db:
+            return db.execute(
+                "SELECT * FROM auth_credentials WHERE provider = ?",
+                (MICROSOFT_365_AUTH_PROVIDER,),
+            ).fetchall()
+
+    async with owner_session(tmp_path) as (session, script, _, _):
+        script.calls.append(("plugins", {"op": "connect", "plugin": MICROSOFT}))
+        task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface="tui"))
+        try:
+            await asyncio.wait_for(script.browser_pending.wait(), 5)
+            auth = open_plugin_auth_store(config_root=root)
+            assert auth is not None
+            summary = upsert_plugin_account(
+                MICROSOFT,
+                {
+                    "account_id": f"{MICROSOFT_PERSONAL_TENANT_ID}:{fake.subject}",
+                    "access": "older-synthetic-bearer",
+                    "refresh": "older-synthetic-refresh",
+                    "bundles": ["mail_read_draft"],
+                },
+                auth_store=auth,
+            )
+            if stored_state == "disabled":
+                auth.disable_credential(summary.credential_id, "logged-out")
+            elif stored_state == "revoked":
+                assert auth._mark_grant_dead(
+                    summary.credential_id, rejected_refresh_token="older-synthetic-refresh"
+                )
+            before = original_record()
+            assert len(before) == 1
+            await _complete_pending_oauth(fake)
+            await asyncio.wait_for(task, 5)
+            assert original_record() == before
+            assert script.details()["existing_account"] is True
+            assert script.details()["account_state"] == (
+                "needs_reauth" if stored_state == "revoked" else stored_state
+            )
+            if stored_state != "connected":
+                assert script.details()["state"] == "needs_oauth"
+                assert not (root / "plugins.json").exists()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+def test_plugin_writers_merge_against_the_committed_document(tmp_path, monkeypatch):
+    root = tmp_path / "config"
+    migration_store = PluginStore(root)
+    settings_store = PluginStore(root)
+    at_replace = threading.Event()
+    contending = threading.Event()
+    release = threading.Event()
+    save = migration_store._save_document
+
+    def pause_replace(document):
+        at_replace.set()
+        assert release.wait(5)
+        return save(document)
+
+    def write_settings():
+        try:
+            # The actual provenance write holds the same cross-process lock
+            # that settings and onboarding use, even before atomic replace.
+            with pytest.raises(ConfigWriteLockTimeout), config_write_lock(root, wait=0):
+                pass
+        finally:
+            contending.set()
+        return settings_store.set_enabled(MICROSOFT, False)
+
+    monkeypatch.setattr(migration_store, "_save_document", pause_replace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        provenance = McpServerProvenance(plugin_id="catalog-entry")
+        first = pool.submit(migration_store.record_mcp_provenance, "server", provenance)
+        try:
+            assert at_replace.wait(5)
+            second = pool.submit(write_settings)
+            assert contending.wait(5)
+        finally:
+            release.set()
+        first.result(timeout=5)
+        assert second.result(timeout=5).enabled is False
+    state = migration_store.load_state(strict=True)
+    assert not state.builtins[MICROSOFT].enabled
+    assert state.mcp_provenance == {"server": provenance}
+
+    # Changing an independent safety setting is not an explicit disable.
+    baseline = state.builtins[MICROSOFT]
+    settings_store.update_settings(MICROSOFT, confirm_before_send=True)
+    assert settings_store.enable_builtin_for_setup(MICROSOFT, baseline=baseline) == (True, True)
+    committed = settings_store.load_state(strict=True)
+    assert committed.builtins[MICROSOFT].confirm_before_send
+    assert committed.mcp_provenance == {"server": provenance}
+
+
+def test_add_only_identity_decision_serializes_two_sqlite_connections(tmp_path):
+    path = tmp_path / "auth.db"
+    first, second = AuthStore(path), AuthStore(path)
+    validating = threading.Event()
+    second_started = threading.Event()
+    release = threading.Event()
+    credential = {"type": "oauth", "account_id": "verified-subject", "access": "test-first"}
+
+    def validate_first():
+        validating.set()
+        assert release.wait(5)
+
+    def insert_second():
+        second_started.set()
+        return second.add_plugin_oauth_credential(
+            MICROSOFT_365_AUTH_PROVIDER,
+            {**credential, "access": "test-second"},
+            validate_new=lambda: pytest.fail("a losing identity must not validate a replacement"),
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(
+                first.add_plugin_oauth_credential,
+                MICROSOFT_365_AUTH_PROVIDER,
+                credential,
+                validate_new=validate_first,
+            )
+            try:
+                assert validating.wait(5)
+                b = pool.submit(insert_second)
+                assert second_started.wait(5)
+            finally:
+                release.set()
+            row, added = a.result(timeout=5)
+            same_row, matched_new = b.result(timeout=5)
+            assert added and not matched_new
+            assert row == same_row and row.data["access"] == "test-first"
+            assert first.list_credentials(MICROSOFT_365_AUTH_PROVIDER) == [row]
+    finally:
+        first.close()
+        second.close()
 
 
 @pytest.mark.asyncio
@@ -500,7 +911,7 @@ async def test_same_name_declaration_is_not_overridden(tmp_path, monkeypatch):
         config.write_text(raw)
         script.calls.append(("plugins", {"op": "connect", "plugin": GOOGLE}))
         await session.prompt("Connect my Gmail", input_surface="desktop")
-        assert script.result().details["state"] == "shadowed"
+        assert script.details()["state"] == "shadowed"
         assert config.read_text() == raw and not fake.calls and not fake.browser_urls
         assert not (tmp_path / "config" / "plugins.json").exists()
         assert not manager.get_server_tools(GOOGLE)
@@ -512,17 +923,22 @@ async def test_same_name_declaration_is_not_overridden(tmp_path, monkeypatch):
 async def test_plugins_respects_delegation_and_declared_inventory(tmp_path, parent, enabled):
     async with owner_session(tmp_path, parent=parent, enabled=enabled) as (session, _, _, _):
         assert "plugins" not in {tool.name for tool in session._tools}
-        assert "Unknown tool" in session._skill_resolver("tool://plugins")
+        assert "Unknown tool" in (session._skill_resolver("tool://plugins") or "")
 
 
 @pytest.mark.asyncio
 async def test_setup_guide_offline_and_not_for_reads_sends_or_reauth():
     guide = next(g for g in discover_guides() if g.name == "plugins")
     assert "Google Workspace" in guide.description and "Microsoft 365" in guide.description
-    assert "tool://plugins" in make_guide_resolver({"plugins": guide})("guide://plugins")
+    assert "tool://plugins" in (make_guide_resolver({"plugins": guide})("guide://plugins") or "")
     for index, (query, expected) in enumerate(
         [
             ("Can you set up my Gmail?", True),
+            ("Hey, can you connect my Gmail?", True),
+            ("Connect to my Gmail inbox", True),
+            ("setup my gmail", True),
+            ("Connect my Outlook email", True),
+            ("Connect my Outlook mail integration", True),
             ("Link my Outlook account", True),
             ("Enable Microsoft 365", True),
             ("Add a second Outlook account", True),

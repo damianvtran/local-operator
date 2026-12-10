@@ -43,6 +43,7 @@ from typing import Any, Awaitable, Callable, NoReturn, TypeVar
 
 from local_operator.callback_page import Tone, render_callback_page
 from local_operator.harness.types import AbortSignal
+from local_operator.i18n.messages import RenderedMessage
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
 
@@ -771,7 +772,7 @@ class CallbackFlowOptions:
     provider_label: str | None = None
     #: Strict callbacks authenticate denials too and never relay arbitrary query
     #: values to a host or to the browser (where they could expose a credential).
-    callback_denial_message: str | None = None
+    callback_denial_message: str | RenderedMessage | None = None
 
     def __post_init__(self) -> None:
         # A port ladder and a pinned literal URI are mutually exclusive by
@@ -1096,6 +1097,7 @@ class OAuthCallbackFlow(ABC):
         opts = self.options
         if path == opts.callback_path and method == "GET":
             denial = opts.callback_denial_message
+            denial_text = denial.text if isinstance(denial, RenderedMessage) else denial
             fields = urllib.parse.parse_qsl(
                 urllib.parse.urlsplit(target).query, keep_blank_values=denial is not None
             )
@@ -1118,7 +1120,10 @@ class OAuthCallbackFlow(ABC):
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
             elif error and denial is not None:
-                self._finish_error(LoginDeniedError(denial) if error == "access_denied" else denial)
+                assert denial_text is not None
+                self._finish_error(
+                    LoginDeniedError(denial_text) if error == "access_denied" else denial_text
+                )
                 await self._respond(
                     writer, 200, self._page("Sign-in failed", denial, tone="danger")
                 )
@@ -1259,7 +1264,7 @@ class OAuthCallbackFlow(ABC):
     def _page(
         self,
         title: str,
-        detail: str,
+        detail: str | RenderedMessage,
         *,
         tone: Tone = "neutral",
         provider_message: str | None = None,
@@ -1278,13 +1283,16 @@ class OAuthCallbackFlow(ABC):
         provider trough would read as if something happened with that provider
         (F2/D2, PR #177 round 1).
         """
+        localized = detail if isinstance(detail, RenderedMessage) else None
         return render_callback_page(
             title,
-            detail,
+            detail.text if isinstance(detail, RenderedMessage) else detail,
             tone=tone,
             provider=self.options.provider_label if show_provider else None,
             provider_message=provider_message,
-            closable=closable,
+            # The native denial detail already tells the user to close the tab.
+            closable=closable and localized is None,
+            detail_locale=localized.source_locale if localized is not None else None,
         ).encode()
 
     async def _respond(

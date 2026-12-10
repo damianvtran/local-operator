@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.config_writer import nonblocking_file_claim
-from local_operator.plugins.accounts import list_accounts
+from local_operator.plugins.accounts import PluginAccountError, list_accounts
 from local_operator.plugins.builtins import BUILTIN_PLUGIN_IDS
 from local_operator.plugins.catalog import get_curated_plugin
 from local_operator.plugins.oauth import (
     GoogleBrokerDisabledError,
-    connect_plugin_account,
+    connect_new_plugin_account,
 )
 from local_operator.plugins.store import PluginStore, PluginStoreError
 from local_operator.providers.oauth.callback_server import (
@@ -56,6 +56,7 @@ _MOUNT_CONFLICTS = {
         "This session cannot mount native MCP tools. "
         "Try in a local desktop/TUI session with MCP enabled."
     ),
+    "starting": "MCP tools are still starting. Ask to run setup again when the session is ready.",
 }
 LOCAL_BROWSER_REQUIRED = (
     "No sign-in is waiting. Open a local Local Operator desktop or TUI session on the machine "
@@ -122,7 +123,8 @@ async def setup_native_plugin(
     add_account: bool = False,
     optional_bundles: Sequence[str] = (),
     signal: AbortSignal | None = None,
-    on_browser_opened: Callable[[], None] | None = None,
+    on_browser_opened: Callable[[], Awaitable[None]] | None = None,
+    validate_current_owner: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Enable just the requested built-in and, when asked, add one OAuth account.
 
@@ -169,12 +171,14 @@ async def setup_native_plugin(
                 optional_bundles,
                 signal,
                 on_browser_opened,
+                validate_current_owner,
             )
     except PluginStoreError:
         return _reply(
             plugin_id,
             "failed",
-            "Could not safely read or update the plugin settings. No account sign-in was started.",
+            "Could not safely read or update the plugin settings. See guide://plugins before "
+            "retrying.",
         )
     except Exception as exc:  # noqa: BLE001 — never emit OAuth/config exception text
         logger.debug("Native plugin setup failed (%s)", type(exc).__name__)
@@ -194,54 +198,81 @@ async def _setup_claimed(
     add_account: bool,
     optional_bundles: Sequence[str],
     signal: AbortSignal | None,
-    on_browser_opened: Callable[[], None] | None,
+    on_browser_opened: Callable[[], Awaitable[None]] | None,
+    validate_current_owner: Callable[[], bool] | None,
 ) -> dict[str, Any]:
+    store = PluginStore(root)
+    baseline = store.load_state(strict=True).builtins.get(plugin_id)
     accounts = list_accounts(plugin_id, config_root=root)
-    requested = [DEFAULT_MAIL_BUNDLES[plugin_id], *dict.fromkeys(optional_bundles)]
-    connected = [account for account in accounts if account.status == "connected"]
-    needs_browser = operation == "connect" and (not connected or add_account)
-    if needs_browser and open_browser is None:
-        return _reply(plugin_id, "unavailable_browser", LOCAL_BROWSER_REQUIRED)
-    changed = PluginStore(root).ensure_builtin_enabled(plugin_id)
-    mount = inspect_mcp(plugin_id, True)
+    minimum = DEFAULT_MAIL_BUNDLES[plugin_id]
+    requested = [minimum, *dict.fromkeys(optional_bundles)]
+    usable = [a for a in accounts if a.status == "connected" and minimum in a.bundles]
 
-    def result(state: str, message: str, **facts: Any) -> dict[str, Any]:
+    def result(state: str, message: str, *, changed: bool = False, **facts: Any) -> dict[str, Any]:
+        flag = store.load_state(strict=True).builtins.get(plugin_id)
+        enabled = (
+            flag.enabled if flag is not None else bool(list_accounts(plugin_id, config_root=root))
+        )
+        mount = inspect_mcp(plugin_id, False)
         return _reply(
             plugin_id,
             state,
             message,
-            enabled=True,
-            installed_now=changed,
+            enabled=enabled,
+            installed_now=changed and enabled,
             **_mount_facts(plugin_id, mount),
             **facts,
         )
 
-    if mount in _MOUNT_CONFLICTS:
-        return result(mount, _MOUNT_CONFLICTS[mount])
+    def finish(state: str, message: str, **facts: Any) -> dict[str, Any]:
+        prefix = "" if state == "installed" else f"{message} "
+        mount = inspect_mcp(plugin_id, False)
+        if mount in _MOUNT_CONFLICTS:
+            return result(mount, f"{prefix}{_MOUNT_CONFLICTS[mount]}", **facts)
+        enabled, changed = store.enable_builtin_for_setup(plugin_id, baseline=baseline)
+        # Verify with the registry too: Settings, or a higher-priority MCP
+        # declaration, may have changed since we last looked.
+        if enabled:
+            mount = inspect_mcp(plugin_id, True)
+        if not enabled or mount == "disabled":
+            return result(
+                "disabled",
+                f"{prefix}The plugin is disabled in Settings; no native tools were mounted.",
+                **facts,
+            )
+        if mount in _MOUNT_CONFLICTS:
+            return result(mount, f"{message} {_MOUNT_CONFLICTS[mount]}", changed=changed, **facts)
+        return result(state, message, changed=changed, **facts)
+
     if operation == "install":
-        ready = any(DEFAULT_MAIL_BUNDLES[plugin_id] in account.bundles for account in connected)
-        return result(
+        return finish(
             "installed",
             "Built-in plugin enabled.",
-            account_state="connected" if ready else "needs_oauth",
+            account_state="connected" if usable else "needs_oauth",
         )
-    if not needs_browser:
-        # Do not silently repair or upgrade a stored account. Report the
-        # default's actual permissions; the caller may select another account.
+    if usable and not add_account:
+        # Report the default's actual permissions; do not silently repair it,
+        # upgrade a grant, or switch the operator's default account.
         default = accounts[0]
         missing = [bundle for bundle in requested if bundle not in default.bundles]
-        if default.status != "connected" or DEFAULT_MAIL_BUNDLES[plugin_id] in missing:
-            return result(
+        if default.status != "connected" or minimum in missing:
+            return finish(
                 "needs_oauth",
-                "A grant already exists, but the default account does not have usable mail "
-                "access. No grant was changed.",
+                "The default account lacks usable mail access. Select a different connected "
+                "account that has mail access. No grant was changed.",
+                account_state=default.status,
                 missing_bundles=missing,
             )
-        return result(
-            "connected",
-            "A connected account already exists; no sign-in was started.",
-            missing_bundles=missing,
-        )
+        message = "A connected account already exists; no sign-in was started."
+        if missing:
+            message += (
+                " Use a different account with that access, or explicitly ask to connect "
+                "another account and name the missing access. This tool cannot upgrade a grant."
+            )
+        return finish("connected", message, account_state=default.status, missing_bundles=missing)
+
+    if open_browser is None:
+        return result("unavailable_browser", LOCAL_BROWSER_REQUIRED)
 
     callback_launch_url: str | None = None
 
@@ -253,22 +284,25 @@ async def _setup_claimed(
     # state/challenge in the launcher's argv or any intermediate tool event.
     async def launch(_auth_url: str, **_: Any) -> None:
         assert open_browser is not None
-        if signal is not None and signal.aborted:
+        if (signal is not None and signal.aborted) or (
+            validate_current_owner is not None and not validate_current_owner()
+        ):
             raise LoginCancelledError()
         if callback_launch_url is None or not await open_browser(callback_launch_url):
             raise _BrowserNotOpened()
         if on_browser_opened is not None:
-            on_browser_opened()
+            await on_browser_opened()
 
     try:
-        account = await connect_plugin_account(
+        addition = await connect_new_plugin_account(
             plugin_id,
             bundles=requested,
-            preserve_existing=True,
+            required_bundle=minimum,
             callbacks=LoginCallbacks(on_flow_details=remember_launch, on_auth_url=launch),
             # This browser path fails fast if no launcher is available; don't
             # fall back to the base flow's best-effort synchronous opener.
             open_browser=lambda _url: None,
+            validate_current_owner=validate_current_owner,
             config_root=root,
             signal=signal,
         )
@@ -277,8 +311,8 @@ async def _setup_claimed(
     except GoogleBrokerDisabledError:
         return result(
             "unavailable_config",
-            "The Google Workspace OAuth broker is disabled. No sign-in was started. "
-            "See guide://plugins.",
+            "Gmail sign-in isn’t available in this installation. No browser was opened. "
+            "See guide://plugins for administrator setup options.",
             reason="broker_disabled",
         )
     except ConfigurationError:
@@ -291,6 +325,15 @@ async def _setup_claimed(
         )
     except LoginCancelledError:
         return result("cancelled", "Sign-in was cancelled. No new account was connected.")
+    except PluginAccountError as exc:
+        if exc.code != "insufficient_mail_grant":
+            raise
+        return result(
+            "needs_oauth",
+            "The provider did not grant the mail access needed to connect. No account was "
+            "saved. Ask to connect again and allow the required mail access.",
+            missing_bundles=[minimum],
+        )
     except LoginTimeoutError:
         return result(
             "failed",
@@ -305,21 +348,29 @@ async def _setup_claimed(
             "guide://plugins before retrying.",
         )
 
-    mount = inspect_mcp(plugin_id, True)
+    account = addition.summary
     missing = [bundle for bundle in requested if bundle not in account.bundles]
-    existing = any(previous.account_id == account.account_id for previous in accounts)
+    facts: dict[str, Any] = {
+        "existing_account": not addition.added,
+        "account_state": "disabled" if addition.disabled else account.status,
+        "missing_bundles": missing,
+    }
+    if account.status != "connected" or minimum in missing:
+        return result(
+            "needs_oauth",
+            "The selected account does not have usable mail access. Its existing grant was "
+            "not replaced. To connect a different account, ask for another account and choose "
+            "a different sign-in in the browser.",
+            **facts,
+        )
     message = (
-        "Selected account already exists; its grant was not replaced."
-        if existing
-        else "Provider sign-in finished."
+        "Provider sign-in finished."
+        if addition.added
+        else "Selected account already exists; its grant was not replaced."
     )
-    state = (
-        "connected"
-        if account.status == "connected" and DEFAULT_MAIL_BUNDLES[plugin_id] not in missing
-        else "needs_oauth"
-    )
-    if state == "needs_oauth":
-        message += " No usable default mail grant for that account was confirmed."
-    if mount in _MOUNT_CONFLICTS:
-        message += " Native tools are not available in this session; check the mount status."
-    return result(state, message, existing_account=existing, missing_bundles=missing)
+    if missing:
+        message += (
+            " Use a different account with that access, or explicitly ask to connect "
+            "another account and name the missing access. This tool cannot upgrade a grant."
+        )
+    return finish("connected", message, **facts)

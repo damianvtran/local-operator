@@ -50,6 +50,10 @@ import pytest
 #: variable names a session, window, socket, directory or credential.
 _AMBIENT_VARS = (
     "LOCAL_OPERATOR_CONFIG_DIR",
+    # Native plugin setup must not mistake the test runner's inherited GUI
+    # session for a synthetic local owner/browser endpoint.
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
     # The community pilot switch (``community.community_enabled``). Inherited
     # from a pilot machine's shell it would light ``/v1/desktop/community/*``,
     # the relay door and ``features.community`` in every cell, so the dark-by-
