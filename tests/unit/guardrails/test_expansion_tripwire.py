@@ -54,6 +54,18 @@ def _verdict(root: Path, command: str) -> Verdict:
     )
 
 
+def _tripwire_reasons(verdict: Verdict) -> list[str]:
+    return [r for r in verdict.reasons if r.startswith(expansion_tripwire.REASON)]
+
+
+def _assert_raised(root: Path, command: str) -> None:
+    """At least HIGH; when HIGH, the tripwire's generic reason says why."""
+    verdict = _verdict(root, command)
+    assert verdict.risk >= Risk.HIGH
+    if verdict.risk is Risk.HIGH:
+        assert _tripwire_reasons(verdict)
+
+
 # One row per tracked class this stopgap covers, by construct (G, trap action
 # strings, is deliberately NOT covered: see the module docstring). The marker payload never deletes:
 # the delete word is a ``touch`` operand or ``echo`` text, which is enough for
@@ -72,10 +84,7 @@ CLASS_ROWS = {
 
 @pytest.mark.parametrize("command", list(CLASS_ROWS.values()), ids=list(CLASS_ROWS))
 def test_unexamined_expansion_with_delete_word_goes_to_review(tw_home: Path, command: str) -> None:
-    verdict = _verdict(tw_home, command)
-    assert verdict.risk >= Risk.HIGH
-    if verdict.risk is Risk.HIGH:
-        assert expansion_tripwire.REASON in verdict.reasons
+    _assert_raised(tw_home, command)
 
 
 @pytest.mark.parametrize("command", list(CLASS_ROWS.values()), ids=list(CLASS_ROWS))
@@ -117,7 +126,7 @@ def test_trap_actions_are_not_a_trigger(tw_home: Path, command: str) -> None:
     cleanup would otherwise go to review. A trap keeps its pre-pass tier."""
     assert not expansion_tripwire.scan(command).constructs
     verdict = _verdict(tw_home, command)
-    assert expansion_tripwire.REASON not in verdict.reasons
+    assert not _tripwire_reasons(verdict)
     pad = tw_home / ".local-operator" / "sessions" / "own" / "scratchpad"
     env = {
         "HOME": str(tw_home),
@@ -135,7 +144,7 @@ def test_literal_trap_cleanup_is_not_raised_above_the_bare_cleanup(tw_home: Path
     bare = _rank(tw_home, 'rm -f "$tmp"')
     trapped = _verdict(tw_home, """trap 'rm -f "$tmp"' EXIT""")
     assert trapped.risk <= bare
-    assert expansion_tripwire.REASON not in trapped.reasons
+    assert not _tripwire_reasons(trapped)
 
 
 @pytest.mark.parametrize(
@@ -210,3 +219,295 @@ def test_whole_committed_corpus_only_rises(layout: Path) -> None:
                 raised.append((role, before.name, head.name, row["cmd"][:120]))
     assert not lowered, lowered
     assert not raised, raised
+
+
+# -- review round 1 (PR #5076) ------------------------------------------------
+# Every row below keeps the file's marker discipline: the "delete" is a word in
+# ``echo`` text or a ``touch`` operand, never a working delete.
+
+#: A quoted heredoc's body is code when a shell reads it (review M2/S1). Each
+#: wrapper takes a class row as the body. ``{row}`` is replaced verbatim.
+SHELL_FEEDS = {
+    "bash_stdin": "bash <<'EOF'\n{row}\nEOF",
+    "bash_dq_delim": 'bash <<"EOF"\n{row}\nEOF',
+    "sh_dash_s": "sh -s <<'EOF'\n{row}\nEOF",
+    "dash_tab_strip": "dash <<-'EOF'\n{row}\nEOF",
+    "partly_quoted_delim": "zsh <<E'O'F\n{row}\nEOF",
+    "env_ksh": "env ksh <<'EOF'\n{row}\nEOF",
+    "cat_pipe_bash": "cat <<'EOF' | bash\n{row}\nEOF",
+    "source_dev_stdin": "source /dev/stdin <<'EOF'\n{row}\nEOF",
+    "dot_dev_stdin": ". /dev/stdin <<'EOF'\n{row}\nEOF",
+    "eval_cat_substitution": "eval \"$(cat <<'EOF'\n{row}\nEOF\n)\"",
+    "xargs_sh_c": "xargs -0 sh -c <<'EOF'\n{row}\nEOF",
+    "group_piped_to_shell": "{ cat <<'EOF'; } | bash\n{row}\nEOF",
+}
+
+#: The same bodies handed to programs that never run them as shell code.
+DATA_SINKS = {
+    "cat_to_file": "cat > notes.md <<'EOF'\n{row}\nEOF",
+    "tee_to_file": 'tee notes.md >/dev/null <<"EOF"\n{row}\nEOF',
+    "gh_body_file": "gh pr comment 1 --body-file - <<'EOF'\n{row}\nEOF",
+    "body_substitution": "gh pr comment 1 --body \"$(cat <<'EOF'\n{row}\nEOF\n)\"",
+    "python_script": "python3 - <<'EOF'\n{row}\nEOF",
+    # A shell runs elsewhere in the command, but not this body (the
+    # resolver's R5/R6-3 sinks): the body is still data.
+    "to_file_then_other_script": "cat > notes.md <<'EOF'\n{row}\nEOF\nbash scripts/x.sh",
+    "piped_to_grep_then_shell": "cat <<'EOF' | grep rm; echo ok | bash scripts/x.sh\n{row}\nEOF",
+    "dev_null_then_shell": "cat <<'EOF' >/dev/null; echo hi | bash\n{row}\nEOF",
+    "git_commit_then_shell": "git commit -F - <<'EOF'\n{row}\nEOF\necho ok | bash",
+    "quoted_file_target_then_shell": "cat > \"notes.md\" <<'EOF'\n{row}\nEOF\nbash scripts/x.sh",
+    "tee_quoted_file_then_shell": "tee -a \"notes.md\" <<'EOF'\n{row}\nEOF\nbash scripts/x.sh",
+    # Write-then-run is declared OPEN (the heredoc's own reader is ``cat``;
+    # the resolver's write-then-run gap belongs to the general walk). Pinned
+    # so a change to it is a deliberate one.
+    "write_then_run_open": "cat > step.sh <<'EOF'\n{row}\nEOF\nbash step.sh",
+}
+
+
+@pytest.mark.parametrize("feed", list(SHELL_FEEDS))
+@pytest.mark.parametrize("row", list(CLASS_ROWS))
+def test_quoted_heredoc_a_shell_reads_is_scanned(tw_home: Path, feed: str, row: str) -> None:
+    command = SHELL_FEEDS[feed].replace("{row}", CLASS_ROWS[row])
+    assert expansion_tripwire.without_quoted_heredoc_data(command) == command
+    assert expansion_tripwire.scan(command).fires
+    # At least HIGH; some feeds (``eval`` of a substitution) already rank HIGH
+    # in the resolver, so the tripwire's reason is not required here.
+    assert _rank(tw_home, command) >= Risk.HIGH
+
+
+@pytest.mark.parametrize("sink", list(DATA_SINKS))
+@pytest.mark.parametrize("row", list(CLASS_ROWS))
+def test_quoted_heredoc_a_non_shell_reads_stays_data(tw_home: Path, sink: str, row: str) -> None:
+    command = DATA_SINKS[sink].replace("{row}", CLASS_ROWS[row])
+    assert CLASS_ROWS[row] not in expansion_tripwire.without_quoted_heredoc_data(command)
+    assert not expansion_tripwire.scan(command).fires
+    assert _rank(tw_home, command) is Risk.LOW
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name '*.py' -print",  # ``.`` as an operand, not the builtin
+        "ls run.sh scripts/build.sh",  # a script NAME is not a shell
+        "git add . && git status",
+    ],
+)
+def test_shell_consumer_needs_a_shell_word(command: str) -> None:
+    assert not expansion_tripwire._shell_consumes(command)
+
+
+#: Spellings inside the claimed classes the first head missed (review S4).
+S4_ROWS = {
+    "A_here_string_text_before_sub": 'cat <<< "x $(touch marker; echo rm)"',
+    "A_here_string_mixed_quotes": "cat <<< 'a'\" b $(touch marker; echo rm)\"",
+    "A_quoted_word_with_space": 'cat < "a b$(touch marker; echo rm)"',
+    "A_escaped_space": "cat < a\\ b$(touch marker; echo rm)",
+    "A_ansi_c_word_with_space": "cat < $'a b'$(touch marker; echo rm)",
+    "A_line_continuation_after_redirect": "cat <\\\n$(touch marker; echo rm)",
+    "A_line_continuation_here_string": 'cat <<<\\\n"$(touch marker; echo rm)"',
+    "E_dot_builtin_process_substitution": ". <(echo touch marker) # rm",
+    "H_subshell_substitution_in_subscript": "a=(1); [[ -v 'a[$((touch marker) )]' ]] # rm",
+}
+
+
+@pytest.mark.parametrize("command", list(S4_ROWS.values()), ids=list(S4_ROWS))
+def test_s4_spellings_inside_claimed_classes(tw_home: Path, command: str) -> None:
+    assert expansion_tripwire.scan(command).fires
+    _assert_raised(tw_home, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Arithmetic is not a substitution, in a subscript or a redirect word.
+        'echo "${a[$((i+1))]}"; rm -f x',
+        "echo hi > $((n+1)).log; rm -f x",
+        # A here-string with no substitution in its word.
+        'cat <<< "a b c"; rm -f x',
+    ],
+)
+def test_arithmetic_and_plain_words_are_no_substitution(tw_home: Path, command: str) -> None:
+    assert not expansion_tripwire.scan(command).constructs
+    assert not _tripwire_reasons(_verdict(tw_home, command))
+
+
+#: Interpreter file-API deletes (review S2): delete-capable for the tripwire.
+API_DELETE_WORDS = [
+    "os.remove",
+    "os.unlink",
+    "os.rmdir",
+    "os.removedirs",
+    "shutil.rmtree",
+    "shutil.move",
+    "pathlib.Path(p).unlink(",
+    "Path(p).rmdir(",
+    "fs.rm(",
+    "fs.rmSync(",
+    "fs.unlink(",
+    "fs.unlinkSync(",
+    "fs.rmdir(",
+    "subprocess.run(['rm'",
+    "subprocess.call('rm",
+]
+
+
+@pytest.mark.parametrize("word", API_DELETE_WORDS)
+def test_interpreter_api_delete_is_delete_capable(tw_home: Path, word: str) -> None:
+    command = f'cat < $(touch marker; echo "{word}")'
+    assert expansion_tripwire.scan(command).delete_word
+    _assert_raised(tw_home, command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["echo `date` > f; python3 -c 'a = [1]; a.remove(1)'", "echo `date`; os.removable"],
+)
+def test_ordinary_method_names_are_not_api_deletes(command: str) -> None:
+    assert not expansion_tripwire.scan(command).delete_word
+
+
+# -- the judge is told why (review R1-m2) --------------------------------------
+
+_RAISED = "cat < $(touch marker; echo rm)"
+_KIND = expansion_tripwire.KINDS["redirect_word"]
+
+
+def test_reason_names_the_construct_kind_and_no_command_text(tw_home: Path) -> None:
+    reasons = _tripwire_reasons(_verdict(tw_home, _RAISED))
+    assert len(reasons) == 1
+    assert reasons[0] == (
+        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable command; "
+        "review the whole command"
+    )
+    assert "marker" not in reasons[0] and "touch" not in reasons[0]
+
+
+@pytest.fixture
+def guard_env(tw_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    state = tw_home / ".local-operator"
+    (state / "rules").mkdir(parents=True, exist_ok=True)
+    (state / "config.yml").write_text("version: 1\nvalues: {}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tw_home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
+    return tw_home
+
+
+def _ctx(home: Path):
+    from local_operator.guardrails.check import CallContext
+
+    pad = home / ".local-operator" / "sessions" / "own" / "scratchpad"
+    return CallContext(
+        cwd=str(home / "repo"), env={"HOME": str(home)}, scratchpad=str(pad), session_id="own"
+    )
+
+
+@pytest.mark.asyncio
+async def test_judge_prompt_carries_the_tripwire_reason(guard_env: Path) -> None:
+    from local_operator.guardrails.check import GuardSettings, check_tool_call
+
+    briefs: list[str] = []
+
+    async def judge(system_prompt: str, brief: str) -> str:
+        briefs.append(brief)
+        return "BLOCK\nnot shown why"
+
+    outcome = await check_tool_call(
+        "bash",
+        {"command": _RAISED},
+        _ctx(guard_env),
+        judge=judge,
+        settings=GuardSettings(rules_dirs=(guard_env / ".local-operator" / "rules",)),
+    )
+    assert outcome is not None and outcome.blocked
+    assert len(briefs) == 1
+    assert f"whole command: {expansion_tripwire.REASON} ({_KIND})" in briefs[0]
+
+
+def test_preview_shows_the_tripwire_reason(guard_env: Path) -> None:
+    from local_operator.guardrails.check import GuardSettings
+    from local_operator.guardrails.preview import preview_tool_call
+
+    report = preview_tool_call(
+        "bash",
+        {"command": _RAISED},
+        _ctx(guard_env),
+        settings=GuardSettings(rules_dirs=(guard_env / ".local-operator" / "rules",)),
+    )
+    assert report.builtin_risk.upper() == "HIGH"
+    facts = [f for f in report.builtin_facts if expansion_tripwire.REASON in f]
+    assert facts == [
+        f"whole command: {expansion_tripwire.REASON} ({_KIND}) and a delete-capable "
+        "command; review the whole command"
+    ]
+    assert facts[0] in report.render()
+
+
+# -- linear time (review S5) ---------------------------------------------------
+
+
+def _best(fn, command: str, runs: int = 5) -> float:
+    import time
+
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        fn(command)
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+_SIZE = 100_000
+LONG_INPUTS = {
+    # The reviewers' quadratic shapes, at 100 KB: one quoted run of redirect
+    # operators, of shell words and of construct openers, each beside a delete
+    # word. (A quoted run of ``((`` is left out: the resolver alone takes
+    # seconds on it at base, a pre-existing cost this pass does not change;
+    # ``test_scan_grows_linearly`` covers this pass on it.)
+    "quoted_redirect_ops": "echo '" + "<" * _SIZE + "' rm",
+    "quoted_shell_words": "echo '" + "sh " * (_SIZE // 3) + "' rm",
+    "quoted_construct_openers": "echo '" + "<a $(x) a[ `" * (_SIZE // 12) + "' rm",
+    "base64_echo": "echo '" + "QUJD" * (_SIZE // 4) + "' | base64 -d > out.bin",
+}
+
+
+@pytest.mark.parametrize("command", list(LONG_INPUTS.values()), ids=list(LONG_INPUTS))
+def test_long_input_classifies_in_under_twice_the_base(tw_home: Path, command: str) -> None:
+    """The final pass adds less than the resolver's own time (head < 2x base)."""
+    pad = tw_home / ".local-operator" / "sessions" / "own" / "scratchpad"
+
+    def base(c: str) -> object:
+        return classify_mod._classify_bash_text(
+            c,
+            cwd=str(tw_home / "repo"),
+            env={"HOME": str(tw_home)},
+            scratchpad=str(pad),
+            session_id="own",
+        )
+
+    assert _best(expansion_tripwire.scan, command) < _best(base, command)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "<",
+        "sh ",
+        "(( ",
+        "a[",
+        "git ",
+        "case ",
+        "$(x) ",
+        '<"',
+        # Many quoted heredocs beside a shell word: the consumer check.
+        "cat > f <<'E'\n`x` rm\nE\nbash g\n",
+        "gh c --body \"$(cat <<'E'\n`x` rm\nE\n)\"; bash g\n",
+    ],
+)
+def test_scan_grows_linearly(unit: str) -> None:
+    """Quadrupling the input at most ~quadruples the scan (a quadratic scan
+    would take 16x); a generous 8x bound keeps timer noise out."""
+    small = unit * (25_000 // len(unit)) + " rm x"
+    large = unit * (100_000 // len(unit)) + " rm x"
+    assert _best(expansion_tripwire.scan, large) < 8 * max(
+        _best(expansion_tripwire.scan, small), 1e-3
+    )
