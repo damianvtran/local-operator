@@ -660,7 +660,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: filter it can see, an open name pattern (`*`). A `.py` filter in an imported
 #: predicate or another file's caller would make one a product scanner (see
 #: the section comment in scripts/affected_tests.py). Counted 2026-12-10.
-_UNSEEN_WALKS = 415
+#: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
+#: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
+#: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
+_UNSEEN_WALKS = 416
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
