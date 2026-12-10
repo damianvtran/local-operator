@@ -253,6 +253,11 @@ _HEREDOC_START_RE = re.compile(r"<<-?\s*(?=['\"]?[A-Za-z_])")
 #: Bash metacharacters: an unquoted one ends the delimiter word.
 _WORD_END = frozenset(" \t\n|&;()<>")
 
+#: An array-assignment subscript opening at a word start: ``name[`` or a bare
+#: ``[`` (a compound element ``([k]=v)``). Not ``[ `` (the test command) and
+#: not ``[[``. Read by :func:`lex` as an arithmetic frame.
+_SUBSCRIPT_START_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*)?\[(?![\s\[])")
+
 #: Returned by :func:`heredoc_opener` for an opener whose delimiter word this
 #: reader will not guess at (expansion syntax, a backslash, an unclosed quote).
 HEREDOC_UNREADABLE = ""
@@ -371,7 +376,7 @@ class _FrameStack(list[str]):
             self.quotes += step
         elif frame in ("$(", "`"):
             self.subs += step
-        elif frame in ("$((", "${", "$["):
+        elif frame in ("$((", "${", "$[", "((", "a["):
             self.arith += step
 
     def append(self, frame: str) -> None:
@@ -413,9 +418,14 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     - ``#`` starts a comment (to the newline) only with an EMPTY stack, at the
       start of a word (input start, or after unescaped whitespace or one of
       ``; & | (``).
+    - ``((`` (the arithmetic COMMAND, alone or in ``for``/``if``/``while``)
+      and an assignment subscript ``name[`` / ``[`` (``a[1<<2]=x``,
+      ``a=([1<<2]=x)``) are arithmetic frames too: bash reads ``<<`` there as
+      a shift, so the lines after it are commands, never heredoc data.
     - ``<<WORD`` opens a heredoc only with no quote frame and outside
-      ``$((``/``${``/``$[``; its body is captured at the next newline and blanked
-      from the segment text (data is never read as commands), the opener kept.
+      ``$((``/``${``/``$[``/``((``/subscripts; its body is captured at the next
+      newline and blanked from the segment text (data is never read as
+      commands), the opener kept.
       An opener with no delimiter line leaves the text in place and marks the
       result ``open`` (fail closed).
     """
@@ -433,6 +443,10 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     unterminated_heredoc = False
     i = 0
     n = len(command)
+    # A subscript frame only opens when a ``]`` exists later in the text, so
+    # a lone ``[`` in a glob or argument (``echo a[``) never leaves the line
+    # ``open``. Computed once: a per-word search would be O(n^2).
+    last_rbracket = command.rfind("]")
 
     def quoted() -> bool:
         return stack.quotes > 0
@@ -499,6 +513,32 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             i += 3
             word_start = False
             continue
+        if command.startswith("((", i):
+            # The arithmetic command ``((x=1<<E))`` (alone, ``for ((``, ``if
+            # ((``, a case arm): bash reads ``<<`` in it as a shift, so a
+            # heredoc misread here blanked the following lines as data while
+            # bash ran them. ``$((`` was consumed above. Matched anywhere, not
+            # just at command position: elsewhere bash rejects ``((`` or falls
+            # back to two subshells, and over-reading as arithmetic only ever
+            # exposes more lines as commands (fail closed).
+            stack.append("((")
+            buf.append("((")
+            i += 2
+            word_start = False
+            continue
+        if word_start and top not in ("$[", "[", "a[") and i < last_rbracket:
+            m = _SUBSCRIPT_START_RE.match(command, i)
+            if m is not None:
+                # Assignment subscript ``a[1<<E]=3`` / ``a=([1<<E]=3)``: bash
+                # parses the brackets as arithmetic, ``<<`` included. Taken at
+                # any word start (``declare a[…]`` is a heredoc in bash), which
+                # again only exposes lines; ``$(…)`` and quotes inside stay
+                # their own frames, so a ``]`` in them does not end it.
+                stack.append("a[")
+                buf.append(m.group())
+                i = m.end()
+                word_start = False
+                continue
         if command.startswith("$[", i):
             # Legacy arithmetic ``$[1<<2]`` (round 2 M1, PR #3962): its ``<<``
             # is a shift, exactly like ``$((``; reading it as a heredoc opener
@@ -528,12 +568,12 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             buf.append(ch)
             i += 1
             continue
-        if top == "$((" and command.startswith("))", i):
+        if top in ("$((", "((") and command.startswith("))", i):
             stack.pop()
             buf.append("))")
             i += 2
             continue
-        if top in ("$[", "[") and ch in "[]":
+        if top in ("$[", "[", "a[") and ch in "[]":
             # A subscript ``$[a[1]<<2]`` nests ``[``; only the matching ``]``
             # ends the arithmetic.
             if ch == "[":
@@ -547,6 +587,11 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             stack.append("(")
         elif ch == ")" and top in ("$(", "("):
             stack.pop()
+        elif ch == ")" and top == "((":
+            # ``((cmd) )``: closed by a lone ``)``, bash takes it as two nested
+            # subshells. One ``(`` is still open; ``(`` frames track it.
+            stack.pop()
+            stack.append("(")
         if command.startswith("<<<", i):
             buf.append("<<<")
             i += 3
