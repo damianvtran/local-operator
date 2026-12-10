@@ -144,29 +144,21 @@ QUIET_CLAUSE = (
     "nothing else."
 )
 
-#: The cadence self-prompt. It carries the two rules the engine cannot enforce
-#: on her behalf: report only what needs action (the anti-spam half of R16),
-#: and route escalation requests through the tray rather than arming wakes
-#: directly (so the engine keeps its single-writer property).
+#: The self-prompt shares the wake message limit with the optional onboarding
+#: nudge and quiet-day tip. The seed carries the full operating policy; leave
+#: room here for those clauses so the ordinary wake writer can still arm it.
 CADENCE_MESSAGE = (
-    "Configured cadence check-in. Review the operator's current state — active and "
-    "stale sessions, projects and workstreams, scheduled wakes, usage signals, and "
-    "anything you started earlier that is still in flight. Actively unblock stuck "
-    "or circularly-blocked sessions rather than merely reporting them blocked: "
-    "check whether blockers cleared, resolve cross-session dependencies or routing "
-    "questions, and escalate genuine operator gates (never passively accept "
-    "'blocked'). Prioritize open tracked PRs/MRs in active or stale projects: verify "
-    "live ownership, policy, review/CI and holds. Have the owning session finish "
-    "delivery and evidence or close legitimately obsolete work, and withdraw its own "
-    "moot asks. Never answer for the operator, bypass required controls, change policy, "
-    "or close someone else's work. Report ONLY what "
-    "needs the operator's action, in a few short lines. Lead with ONE short "
-    "sentence that fits a notification body (about 120 characters) — it is what "
-    "the operator sees first — and put the details after it. If there is nothing "
-    "actionable, give the one quiet-day tip below in a sentence when this message "
-    f'carries one, otherwise reply with exactly "{QUIET_REPLY}" and nothing '
-    "else. To schedule a follow-up check, write it to the escalation tray described in your "
-    "instructions instead of arming wakes directly."
+    "Configured cadence check-in. Review sessions, projects, wakes, usage and "
+    "your unfinished work. Prioritize open tracked PRs/MRs: verify ownership, "
+    "live policy, review/CI and holds. Have the owning session finish delivery "
+    "or legitimately close work, record evidence and milestones, and withdraw its "
+    "own moot asks. Diagnose stale, stuck or circular work; verify blockers, "
+    "route dependencies and escalate real operator gates. Never answer for the "
+    "operator, change policy, bypass controls or close someone else's work. "
+    "Report ONLY what needs the operator's action. Lead with one short notification "
+    "sentence (about 120 characters). If nothing is actionable, give the quiet-day "
+    f'tip below if present; otherwise reply with exactly "{QUIET_REPLY}". '
+    "Schedule follow-ups through your escalation tray, not direct wakes."
 )
 
 #: The self-prompt an escalation request without its own message gets. The tray
