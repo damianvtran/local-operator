@@ -930,8 +930,8 @@ def test_q3_listing_age_answers_only_for_the_tuple_it_handed_out(root: Path) -> 
         assert peer_rows.listing_read_at_ms(root, ()) is None
         peer_rows.seed_peer_row(root, _row())
         seeded = peer_rows._CACHE[str(root)]
-        assert peer_rows.listing_read_at_ms(root, seeded[1]) == 0, "a create is not a listing"
-        assert peer_rows.listing_read_at_ms(root, list(seeded[1])) is None
+        assert peer_rows.listing_read_at_ms(root, seeded.rows) == 0, "a create is not a listing"
+        assert peer_rows.listing_read_at_ms(root, list(seeded.rows)) is None
     finally:
         peer_rows.clear_cache()
 

@@ -26,7 +26,7 @@ from local_operator.network.types import MeshRefusal
 if TYPE_CHECKING:
     from local_operator.resume import SessionRow
     from local_operator.session.attached import AttachedSession
-    from local_operator.session.peer_rows import UnansweredPeer
+    from local_operator.session.peer_rows import ListingSnapshot, UnansweredPeer
 
 
 def unreachable_peer_sentence(session_id: str, row: "SessionRow") -> str:
@@ -187,7 +187,7 @@ class PeerOwnerCandidate(NamedTuple):
 class PeerSessionAmbiguous(MeshRefusal):
     """Multiple known holders: not a miss, and never permission to pick one."""
 
-    def __init__(self, session_id: str, holders: Sequence["SessionRow"]) -> None:
+    def __init__(self, session_id: str, holders: Sequence[PeerOwnerCandidate]) -> None:
         import json
 
         from local_operator.ansi import sanitize_prompt_line
@@ -197,12 +197,12 @@ class PeerSessionAmbiguous(MeshRefusal):
         # the refusal boundary. Membership names are free text, not markup or
         # control sequences; identical or missing names still have distinct IDs.
         candidates: list[PeerOwnerCandidate] = []
-        for row in sorted(holders, key=lambda row: row.owner_device):
+        for device_id, label in sorted(holders):
             # Reject unpaired surrogates as well: JSON's ASCII escape can carry
             # one into Python, but a UTF-8 refusal must still be serializable.
-            name = sanitize_prompt_line(row.owner_device_name or "")
+            name = sanitize_prompt_line(label or "")
             name = name.encode("utf-8", errors="replace").decode("utf-8")
-            candidates.append(PeerOwnerCandidate(row.owner_device, name or row.owner_device))
+            candidates.append(PeerOwnerCandidate(device_id, name or device_id))
         self.candidates = tuple(candidates)
         labels = ", ".join(
             (
@@ -213,21 +213,36 @@ class PeerSessionAmbiguous(MeshRefusal):
             for device_id, name in self.candidates
         )
         code = "session_ambiguous"
-        super().__init__(code, f"{code}: {labels}")
+        super().__init__(code, f"{code}: {labels}" if labels else code)
 
     def candidate_payload(self) -> list[dict[str, str]]:
         return [{"device_id": device_id, "name": name} for device_id, name in self.candidates]
 
 
 def _unique_holder(
-    session_id: str, holders: Sequence["SessionRow"], owner_device: str = ""
-) -> "SessionRow | None":
+    session_id: str, listing: ListingSnapshot, owner_device: str
+) -> SessionRow | None:
+    from local_operator.session.peer_rows import session_holders
+
+    holders = session_holders(session_id, listing.rows)
     if owner_device:
         # Only an already owner-bound caller may narrow the address. A wrong
         # owner is a miss, never consent to route to a different device.
         return next((row for row in holders if row.owner_device == owner_device), None)
-    if len(holders) > 1:
-        raise PeerSessionAmbiguous(session_id, holders)
+    current_devices = {row.owner_device for row in holders}
+    pending = listing.unconfirmed.get(session_id, frozenset()) - current_devices
+    if len(holders) + len(pending) > 1:
+        # The veto can outlive a reply, but its labels cannot. Only name
+        # devices the current listing shows, never a remembered row or title.
+        candidates = [
+            PeerOwnerCandidate(row.owner_device, row.owner_device_name) for row in holders
+        ]
+        candidates.extend(
+            PeerOwnerCandidate(peer.device_id, peer.name)
+            for peer in listing.unanswered
+            if peer.device_id in pending
+        )
+        raise PeerSessionAmbiguous(session_id, candidates)
     return holders[0] if holders else None
 
 
@@ -250,34 +265,35 @@ def remote_row_and_silence(
 
     Fresh cache first, and ONE genuine read (``ttl_s=0``) on expiry or a miss
     when there is no local directory. An expired or seeded-only catalogue
-    cannot establish that a holder is unique. Both paths consider all holders
-    in their snapshot before selecting a row. Silence alone is not evidence of
-    a second holder, just as it isn't proof of absence. A known conflict must
-    not become ``None``, which callers could take as permission to open locally.
-    ``owner_device`` is only
-    for an existing owner-bound address (e.g. an indexed attachment); it does
-    not grant access and limits both the returned row and any silence.
+    cannot establish that a holder is unique. A previously observed holder
+    can still veto the choice if it did not answer; only a row from the listing
+    can be selected. A known conflict must not become ``None``, which callers
+    could take as permission to open locally. ``owner_device`` is only for an
+    existing owner-bound address (e.g. an indexed attachment); it does not
+    grant access and limits both the returned row and any silence.
 
     Blocking: call off the loop.
     """
     from local_operator.session.peer_rows import (
-        cached_listing,
-        read_listing,
-        session_holders,
+        cached_listing_snapshot,
+        read_listing_snapshot,
     )
 
     root = Path(root)
     # An exact address does not depend on catalogue-wide uniqueness. It still
     # needs a genuine read on a miss, for that owner's absence versus silence.
-    cached = cached_listing(root, fresh_only=not owner_device)
-    if cached is not None:
-        row = _unique_holder(session_id, session_holders(session_id, cached[0]), owner_device)
+    cached = cached_listing_snapshot(root, fresh_only=not owner_device)
+    # A cached empty fallback supplies no current visibility; pay the normal
+    # miss refresh before issuing an unnamed veto.
+    if cached is not None and (cached.rows or cached.unanswered):
+        row = _unique_holder(session_id, cached, owner_device)
         if row is not None:
             return row, ()
     if (root / "sessions" / session_id).is_dir():
         return None, ()
-    rows, unanswered = read_listing(root, ttl_s=0)
-    row = _unique_holder(session_id, session_holders(session_id, rows), owner_device)
+    listing = read_listing_snapshot(root, ttl_s=0)
+    unanswered = listing.unanswered
+    row = _unique_holder(session_id, listing, owner_device)
     if row is not None:
         return row, ()
     if owner_device:

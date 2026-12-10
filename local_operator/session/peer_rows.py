@@ -47,6 +47,8 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from time import time as _wall_time
 from typing import Any, NamedTuple
@@ -69,18 +71,28 @@ _TTL_S = 20.0
 #: :func:`listing_age_s` rather than letting a read dial inline.
 LISTING_TTL_S = _TTL_S
 
-#: ``config root`` → ``(monotonic read time, rows, unanswered peers, wall-clock
-#: read start in ms)``. The wall-clock half exists for ONE reader,
-#: :func:`listing_read_at_ms`: the inbox forwarder compares it with its own
-#: rows' ``updated_at`` (QA round 2, Q3), which the monotonic clock cannot be
-#: compared with. Keyed by
-#: root so an isolated ``LOCAL_OPERATOR_CONFIG_DIR`` (every test and capture)
-#: cannot read a real install's answer, and module-level so the sidebar's poll
-#: thread and the app's own guard share ONE read rather than two. The unanswered
-#: peers ride in the same entry because they are one answer: the relay reports
-#: the device that did not reply WITH the rows the others did, and a second read
-#: for the second half would be the second staleness rule this module avoids.
-_CACHE: dict[str, tuple[float, tuple[SessionRow, ...], tuple[UnansweredPeer, ...], int]] = {}
+
+@dataclass(frozen=True)
+class ListingSnapshot:
+    """One answer shared by list polls and Open, including routing-only evidence."""
+
+    started: float
+    rows: tuple[SessionRow, ...]
+    unanswered: tuple[UnansweredPeer, ...]
+    # The inbox compares wall-clock read start to its rows' updated_at; the
+    # monotonic clock above is only for TTL.
+    read_at_ms: int
+    # Session id -> previously seen devices not settled by this read. No rows
+    # or old labels ride here: this can veto an ID-only selection, never grant it.
+    unconfirmed: Mapping[str, frozenset[str]] = dataclass_field(default_factory=dict)
+    read_order: int = 0
+
+
+# Keyed by config root; a poll and Open share one publication, never a second
+# discovery or a separate freshness rule for the routing evidence.
+_CACHE: dict[str, ListingSnapshot] = {}
+_READ_ORDER = count(1)
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -97,12 +109,11 @@ class TeamRestorePull:
 
 
 _TYPED_PULLS: dict[str, TeamRestorePull] = {}
-_TYPED_LOCK = threading.Lock()
 
 
 def take_team_restore_pull(root: Path, rows: object) -> TeamRestorePull | None:
     """Each genuine pull authorizes one attempt, even across local watchers."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         pull = _TYPED_PULLS.get(str(root))
         if pull is None or not pull.claims or pull.listing is not rows or pull.attempted:
             return None
@@ -114,7 +125,7 @@ def current_team_restore_pull(
     root: Path, pull: TeamRestorePull, *, session_id: str, holder: str
 ) -> bool:
     """A newer read or an independently observed conflict can veto, not grant."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         return _TYPED_PULLS.get(str(root)) is pull and not any(
             row.id == session_id and row.owner_device != holder for row in pull.listing
         )
@@ -135,19 +146,19 @@ class HeldTeamRestoreView(NamedTuple):
 def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeamRestoreView:
     """Peek at exact VIEW evidence; no answer from the issuer is not a denial."""
     key = str(root)
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached, pull = _CACHE.get(key), _TYPED_PULLS.get(key)
         if cached is None:
             return HeldTeamRestoreView()
         if pull is not None and (session_id, issuer) in pull.refused_views:
             return HeldTeamRestoreView(denied=True)
-        fresh = time.monotonic() - cached[0] < _TTL_S
-        rows = [row for row in cached[1] if row.id == session_id]
-        if (fresh or cached[0] == float("-inf")) and any(
+        fresh = time.monotonic() - cached.started < _TTL_S
+        rows = [row for row in cached.rows if row.id == session_id]
+        if (fresh or cached.started == float("-inf")) and any(
             row.owner_device != issuer for row in rows
         ):
             return HeldTeamRestoreView(denied=True)
-        if pull is None or pull.listing is not cached[1]:
+        if pull is None or pull.listing is not cached.rows:
             return HeldTeamRestoreView()
         source = next(
             (
@@ -168,7 +179,7 @@ def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeam
 
 def refuse_team_restore_view(view: TeamRestoreView) -> None:
     """An explicit refusal supersedes this held snapshot, not a later genuine poll."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         view.pull.refused_views.add((view.row.id, view.source.device_id))
 
 
@@ -184,7 +195,7 @@ def _wall_ms() -> int:
 
 def clear_cache() -> None:
     """Forget every cached read. For tests: a fixture's rows must not leak on."""
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         _CACHE.clear()
         _TYPED_PULLS.clear()
 
@@ -238,11 +249,23 @@ def read_listing(
     :func:`peer_session_rows` and :func:`unanswered_peers`, which are now this
     function's two projections.
     """
+    snapshot = read_listing_snapshot(root, now=now, ttl_s=ttl_s, catalog=catalog)
+    return snapshot.rows, snapshot.unanswered
+
+
+def read_listing_snapshot(
+    root: Path | None = None,
+    *,
+    now: float | None = None,
+    ttl_s: float = _TTL_S,
+    catalog: object | None = None,
+) -> ListingSnapshot:
+    """Read the listing and its routing vetoes as a single snapshot."""
     key = "" if root is None else str(root)
     moment = time.monotonic() if now is None else now
     cached = _CACHE.get(key)
-    if cached is not None and ttl_s > 0 and moment - cached[0] < ttl_s:
-        return cached[1], cached[2]
+    if cached is not None and ttl_s > 0 and moment - cached.started < ttl_s:
+        return cached
     return _read_all(root, catalog, moment, key)
 
 
@@ -259,7 +282,7 @@ def listing_age_s(root: Path | None = None, *, now: float | None = None) -> floa
     if cached is None:
         return None
     moment = time.monotonic() if now is None else now
-    return moment - cached[0]
+    return moment - cached.started
 
 
 def cached_listing(
@@ -276,10 +299,18 @@ def cached_listing(
     ``fresh_only`` checks the timestamp of the exact snapshot returned. A
     separate age check could certify stale rows with a concurrent poll's clock.
     """
+    cached = cached_listing_snapshot(root, fresh_only=fresh_only)
+    return (cached.rows, cached.unanswered) if cached is not None else None
+
+
+def cached_listing_snapshot(
+    root: Path | None = None, *, fresh_only: bool = False
+) -> ListingSnapshot | None:
+    """Peek at the exact snapshot Open may route from, without a second read."""
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None or (fresh_only and time.monotonic() - cached[0] >= LISTING_TTL_S):
+    if cached is None or (fresh_only and time.monotonic() - cached.started >= LISTING_TTL_S):
         return None
-    return cached[1], cached[2]
+    return cached
 
 
 def listing_read_at_ms(root: Path | None, rows: object) -> int | None:
@@ -294,9 +325,9 @@ def listing_read_at_ms(root: Path | None, rows: object) -> int | None:
     :func:`seed_peer_row` reports 0, older than any row.
     """
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None or cached[1] is not rows:
+    if cached is None or cached.rows is not rows:
         return None
-    return cached[3]
+    return cached.read_at_ms
 
 
 def peer_session_rows(
@@ -358,7 +389,7 @@ def peer_session_row(session_id: str, root: Path | None = None) -> SessionRow | 
     cached = _CACHE.get("" if root is None else str(root))
     if cached is None:
         return None
-    for row in cached[1]:
+    for row in cached.rows:
         if row.id == session_id:
             return row
     return None
@@ -367,7 +398,7 @@ def peer_session_row(session_id: str, root: Path | None = None) -> SessionRow | 
 def peer_session_holders(session_id: str, root: Path | None = None) -> list[SessionRow]:
     """Every cached holder for ``session_id``. Never reads, never dials."""
     cached = _CACHE.get("" if root is None else str(root))
-    return session_holders(session_id, cached[1]) if cached is not None else []
+    return session_holders(session_id, cached.rows) if cached is not None else []
 
 
 def session_holders(session_id: str, rows: Iterable[SessionRow]) -> list[SessionRow]:
@@ -426,14 +457,14 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     """
     key = "" if root is None else str(root)
     device = str(row.owner_device or "")
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is None:
             # Wall time 0: a create is not a listing, so this entry may never
             # settle a forwarded row (``listing_read_at_ms``).
-            _CACHE[key] = (float("-inf"), (row,), (), 0)
+            _CACHE[key] = ListingSnapshot(float("-inf"), (row,), (), 0)
             return
-        moment, rows, unanswered, read_at_ms = cached
+        rows = cached.rows
         merged: list[SessionRow] = []
         replaced = False
         for existing in rows:
@@ -445,7 +476,7 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
         if not replaced:
             merged.append(row)
         listing = tuple(merged)
-        _CACHE[key] = (moment, listing, unanswered, read_at_ms)
+        _CACHE[key] = replace(cached, rows=listing)
         pull = _TYPED_PULLS.get(key)
         if pull is not None and pull.listing is rows:
             # Preserve the authenticated claims/attempt of the original read.
@@ -900,20 +931,41 @@ def _chosen_name(row: SessionRow) -> str:
     return "" if name == UNTITLED_CONVERSATION else name
 
 
+def _carry_unconfirmed(
+    previous: ListingSnapshot | None,
+    unanswered: tuple[UnansweredPeer, ...],
+    *,
+    has_reply: bool,
+) -> dict[str, frozenset[str]]:
+    """Keep positive observations a new catalogue did not settle."""
+    if previous is None or (has_reply and not unanswered):
+        return {}
+    # In a genuine reply only a currently visible but unanswered peer can
+    # leave its old observation unsettled. An absent row from an answering
+    # peer is absence *in this visible catalogue*, not proof of disk deletion.
+    # Without the relay's reply, even the current set of visible peers is unknown.
+    silent = {peer.device_id for peer in unanswered}
+    pending = {
+        sid: set(devices & silent if has_reply else devices)
+        for sid, devices in previous.unconfirmed.items()
+    }
+    for row in previous.rows:
+        if row.is_remote and row.owner_device and (not has_reply or row.owner_device in silent):
+            pending.setdefault(row.id, set()).add(row.owner_device)
+    return {sid: frozenset(devices) for sid, devices in pending.items() if devices}
+
+
 def _read_all(
     root: Path | None, catalog: object | None, moment: float, key: str
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]]:
-    """One projection read, cached under ``key``, as ``(rows, unanswered)``.
-
-    The ONE read both public functions hand out. It is a function rather than
-    two because the two halves are one relay answer — a caller that asked for the
-    rows and then for the silent peers must not be able to see two different
-    fan-outs of a mesh that is moving underneath it.
-    """
-    # Taken BEFORE the read: the listing describes the owners no earlier than
-    # this, which is the conservative side for ``listing_read_at_ms``.
+) -> ListingSnapshot:
+    """Publish one relay answer and its routing observations together."""
+    # Sequence at the start, not the finish: two calls can share a clock tick.
+    with _CACHE_LOCK:
+        order = next(_READ_ORDER)
+    # The read start is conservative for ``listing_read_at_ms``.
     read_at_ms = _wall_ms()
-    rows, unanswered, answered = _read(root, catalog)
+    rows, unanswered, replied = _read(root, catalog)
+    answered = replied or frozenset()
     # Only _read's real relay reply can project a typed claim. Include all
     # holders from that same reply, not just those carrying the typed slot.
     typed_rows = (
@@ -932,24 +984,33 @@ def _read_all(
         and (typed := row.remote_team_restore) is not None
         and typed.source.device_id == row.owner_device
     )
-    with _TYPED_LOCK:
+    with _CACHE_LOCK:
         cached = _CACHE.get(key)
-        if cached is None or moment >= cached[0]:
-            # A slow older read must not restore provenance after a newer one.
-            _CACHE[key] = (moment, rows, unanswered, read_at_ms)
-            previous = _TYPED_PULLS.get(key)
-            # Reachability failure cannot clear an explicit VIEW refusal. A
-            # later genuine answer from that issuer can supersede it as before.
-            refused = (
-                {pair for pair in previous.refused_views if pair[1] not in answered}
-                if previous is not None
-                else set()
-            )
-            if answered or refused:
-                _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
-            else:
-                _TYPED_PULLS.pop(key, None)
-    return rows, unanswered
+        if cached is not None and cached.read_order > order:
+            # The initiating Open must not route from a superseded reply either.
+            return cached
+        snapshot = ListingSnapshot(
+            moment,
+            rows,
+            unanswered,
+            read_at_ms,
+            _carry_unconfirmed(cached, unanswered, has_reply=replied is not None),
+            order,
+        )
+        _CACHE[key] = snapshot
+        previous = _TYPED_PULLS.get(key)
+        # Reachability failure cannot clear an explicit VIEW refusal. A
+        # later genuine answer from that issuer can supersede it as before.
+        refused = (
+            {pair for pair in previous.refused_views if pair[1] not in answered}
+            if previous is not None
+            else set()
+        )
+        if answered or refused:
+            _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
+        else:
+            _TYPED_PULLS.pop(key, None)
+        return snapshot
 
 
 def _team_attached(peer_row: object) -> bool | None:
@@ -1145,11 +1206,11 @@ def peer_pid_rows(
 
 def _read(
     root: Path | None, catalog: object | None
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
-    """One projection read; only the local relay can attest a typed pull."""
+) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str] | None]:
+    """Rows, silence, and genuine replies (``None`` without a relay answer)."""
     opened = _open_catalog(root, catalog)
     if opened is None:
-        return (), (), frozenset()
+        return (), (), None
     from local_operator.network.projection import RelayPeerCatalog
 
     snapshot = (
@@ -1159,15 +1220,18 @@ def _read(
     )
     try:
         if snapshot is not None:
-            facts, raw = snapshot()
+            reply = snapshot()
+            if reply is None:
+                return (), (), None
+            facts, raw = reply
         else:
             facts = opened.peers()  # type: ignore[attr-defined]
             raw = opened.rows()  # type: ignore[attr-defined]
         peers = {peer.device_id: peer for peer in facts}
     except Exception:  # noqa: BLE001 - a refused or timed-out relay is no rows
-        return (), (), frozenset()
+        return (), (), None
     if not peers:
-        return (), (), frozenset()
+        return (), (), frozenset() if snapshot is not None else None
     # The membership names for the tooltip's device-AND-network clause, read
     # ONCE per listing (this whole read is TTL-cached above). Guarded on
     # ``root`` because a root-less call is a test's injected-catalogue call and
@@ -1282,7 +1346,7 @@ def _read(
         if not facts.reachable and device_id not in answered
     )
     replied = frozenset(device_id for device_id, facts in peers.items() if facts.reachable)
-    return tuple(rows), unanswered, replied if snapshot is not None else frozenset()
+    return tuple(rows), unanswered, replied if snapshot is not None else None
 
 
 def _network_names(root: Path) -> dict[tuple[str, str], str]:

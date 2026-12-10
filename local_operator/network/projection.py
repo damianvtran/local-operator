@@ -701,9 +701,18 @@ class RelayPeerCatalog:
 
     # -- the protocol -------------------------------------------------------
 
-    def read_snapshot(self) -> tuple[list[PeerFacts], list[PeerRow]]:
-        """Both halves from ONE local relay reply, including typed hop evidence."""
-        detail = self._call(OP_PEER_ROWS) or {}
+    def read_snapshot(self) -> tuple[list[PeerFacts], list[PeerRow]] | None:
+        """One genuine catalogue reply, or no evidence about who is visible."""
+        detail = self._call(OP_PEER_ROWS)
+        if (
+            detail is None
+            or detail.get("ok") is not True
+            or not isinstance(detail.get("peers"), dict)
+            or not isinstance(detail.get("sessions"), list)
+        ):
+            # Losing the local relay (or receiving a refusal) is not the same
+            # as its successful answer with no visible peers or rows.
+            return None
         return self._parse_peers(detail), self._parse_rows(detail)
 
     def peers(self) -> list[PeerFacts]:

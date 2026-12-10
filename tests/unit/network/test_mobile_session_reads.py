@@ -132,7 +132,9 @@ def peer_pair(request: pytest.FixtureRequest) -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expired_entry", ["desktop-cold", "desktop-resident", "phone"])
+@pytest.mark.parametrize(
+    "expired_entry", ["desktop-cold", "desktop-resident", "phone", "partial-refresh"]
+)
 async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
     peer_pair: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -374,6 +376,62 @@ async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
             await assert_refusal(unique, source="resident/live+stored/fresh")
             assert resident.subscribers.get(sub.id) is sub and not sub.overflow
             assert not catalogue
+
+            if expired_entry == "partial-refresh":
+                # Stop only the disposable relay. The other copy and its
+                # membership still exist; a freshly partial list is not absence.
+                await asyncio.to_thread(owner_b.stop)
+                other_copy = owner_b.root / "sessions" / unique
+                assert other_copy.is_dir()
+                a_id, b_id = owner_a.identity.device_id, owner_b.identity.device_id
+                cold_pool = DesktopSessions(root)
+                stack.push_async_callback(cold_pool.close)
+
+                moment += peer_rows.LISTING_TTL_S + 1
+                await assert_refusal(unique, source="known collision/expired/B unanswered")
+                assert catalogue == [a_id]
+                assert pool.bridges[unique] is resident and resident.users == users
+                catalogue.clear()
+
+                # An ordinary list poll replaces the same cache as Open does.
+                # It must not show a stale B row, or erase B's routing veto.
+                moment += peer_rows.LISTING_TTL_S + 1
+                listed = await asyncio.to_thread(peer_rows.peer_session_rows, root)
+                assert {row.owner_device for row in listed if row.id == unique} == {a_id}
+                assert [peer.device_id for peer in peer_rows.unanswered_peers(root)] == [b_id]
+                assert catalogue == [a_id]
+                catalogue.clear()
+                await assert_refusal(unique, source="known collision/ordinary list poll")
+                with monkeypatch.context() as cold:
+                    cold.setattr(desktop.state, "desktop_sessions", cold_pool)
+                    await assert_refusal(unique, source="known collision/cold pool after poll")
+                assert unique not in cold_pool.bridges and not catalogue
+                assert resident.subscribers.get(sub.id) is sub and not sub.overflow
+
+                # Restart the very same authorized device with no visible
+                # second copy. This time it actually answers the catalogue.
+                other_copy.rename(owner_b.root / "former-collision-copy")
+                with monkeypatch.context() as restart:
+                    recovered = serve_shaped_relay(
+                        owner_b.root,
+                        restart,
+                        identity=owner_b.identity,
+                        settings=relay.NetworkSettings(port=port_b, listen_address=host_b),
+                    )
+                stack.push_async_callback(asyncio.to_thread, recovered.stop)
+                recovered.bind()
+                recovered.bind_control()
+                recovered.start()
+                moment += peer_rows.LISTING_TTL_S + 1
+                reopened = await client.get(unique_path)
+                phone_status, phone_body = await phone_open(unique)
+                print("VISIBLE_UNIQUE_RETRY", reopened.status_code, phone_status, catalogue, calls)
+                assert (reopened.status_code, phone_status) == (200, 200)
+                assert "Unique peer copy" in reopened.text and b"Unique peer copy" in phone_body
+                assert sorted(catalogue) == sorted((a_id, b_id))
+                assert not peer_rows.unanswered_peers(root)
+                assert {device for device, _, _ in calls} == {a_id}
+                return  # Leave the other test cells' transport and timing untouched.
 
         if expired_entry == "desktop-resident":
             # An authoritative B-only answer is not a collision, but it cannot
