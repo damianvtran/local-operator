@@ -34418,8 +34418,8 @@ class Session:
         """Two-tier completion-time project check at the yield boundary.
 
         Tier 1 (0 LLM calls) is the deterministic staleness fast-path for
-        work-linked in-flight projects older than ``projects.stale_after_hours``
-        (or missing progress) on any worked turn.
+        work-linked in-flight projects on any worked turn, measured against
+        ``projects.stale_after_hours`` from the report or, without one, from creation.
 
         Tier 2 (at most 1 warm-prefix fork per user turn) runs only when Tier 1
         did not fire and a high-signal condition holds on a work-linked

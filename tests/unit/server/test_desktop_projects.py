@@ -83,7 +83,7 @@ async def test_create_read_patch_delete_round_trip(api) -> None:
     )
     assert created.status_code == 200
     summary = created.json()["result"]
-    assert summary["status"] == "active" and summary["progress_stale"] is True
+    assert summary["status"] == "active" and summary["progress_stale"] is False
     assert summary["sessions"] == 0
     project_id = summary["id"]
 
@@ -397,12 +397,43 @@ async def test_owner_team_and_title_flow_through_listing_and_detail(api) -> None
     assert cleared.json()["result"]["owner"] is None
 
 
+async def test_first_update_grace_on_create_detail_and_list(api) -> None:
+    from local_operator.projects import stale_after_s
+
+    client, root = api
+    created = await client.post("/v1/desktop/projects", json={"name": "new-project"})
+    assert created.status_code == 200, created.text
+    result = created.json()["result"]
+    project_id = result["id"]
+    assert result["progress_stale"] is False
+    assert result["progress_updated_at"] is None
+
+    async def assert_freshness(stale: bool) -> None:
+        detail = await client.get(f"/v1/desktop/projects/{project_id}")
+        assert detail.status_code == 200
+        project = detail.json()["result"]["project"]
+        listing = await client.get("/v1/desktop/projects")
+        assert listing.status_code == 200
+        summary = listing.json()["result"]["projects"][0]
+        for row in (project, summary):
+            assert row["id"] == project_id
+            assert row["progress_stale"] is stale
+            assert row["progress_updated_at"] is None
+        assert project["updates"] == []
+
+    await assert_freshness(False)
+    path = root / "projects" / f"{project_id}.json"
+    stored = json.loads(path.read_text())
+    assert stored["created_at"] > 0
+    stored["created_at"] = time.time() - stale_after_s(root) - 60
+    path.write_text(json.dumps(stored))
+    await assert_freshness(True)
+
+
 async def test_a_progress_write_appends_history_and_settled_rows_never_read_stale(api) -> None:
     client, root = api
     created = await client.post("/v1/desktop/projects", json={"name": "delta"})
     project_id = created.json()["result"]["id"]
-    # Never reported: stale by construction while the first honest line is owed.
-    assert created.json()["result"]["progress_stale"] is True
 
     patched = await client.patch(
         f"/v1/desktop/projects/{project_id}", json={"progress": "first", "status": "done"}
