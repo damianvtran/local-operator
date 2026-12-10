@@ -106,6 +106,8 @@ non-literal `trap` actions cannot be known statically. The text that runs is com
 
 A literal `trap` string and an `echo`/`printf`/literal-heredoc producer are knowable, so they are walked.
 
+**Decision (coordinator): literal trap bodies stay judged (option ii).** The reason a mktemp-backed EXIT-trap cleanup ranks HIGH when its body is walked is not templated mktemp. #4116 already proves a templated scratch `mktemp -d` in `_fresh_directory_assignment` (resolve.py:5850). The blocker is that `_fresh_errexit_scope` (resolve.py:1083) lists `trap` among its forbidden words (resolve.py:1110), so no command that sets a trap ever gets that proof. Measured on the stopgap tree, walking literal trap bodies raises 74 of 11,330 LOW journal commands (0.65%) to the judge. That cost is accepted. Revisit only after a week of judge-telemetry counts shows that 0.65% is material. The change would then be its own PR under its own security review, carrying #4116's fresh-directory mark into the EXIT-trap walk. It must never widen `_is_mktemp` (resolve.py:1136), which would add new LOW paths that #5068's no-lower-than-base rule forbids.
+
 ## (e) Slicing — 5 PRs, in this order
 
 Every PR keeps the **no-tier-drop invariant**: across the four sets (twins, corpus, real 24 h
