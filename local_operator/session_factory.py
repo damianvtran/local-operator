@@ -4351,6 +4351,10 @@ def _is_recommendation_eligible(
             kind == "guide" or tool_names is None or "plugins" in tool_names
         )
     if kind == "guide":
+        if name == "gcloud-setup":
+            # Semantic routing and the shared knowledge snapshot cannot witness
+            # local operator input. Session may attach a live request-only hint.
+            return False
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
