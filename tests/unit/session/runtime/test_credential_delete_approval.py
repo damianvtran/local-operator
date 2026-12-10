@@ -22,6 +22,7 @@ from local_operator.harness.types import (
     StreamToolCallDelta,
     ToolContext,
 )
+from local_operator.i18n import catalogues, text
 from local_operator.mobile.attach_client import AttachClient
 from local_operator.mobile.types import SessionProjection
 from local_operator.paths import config_dir
@@ -46,8 +47,9 @@ class _DeleteStream(ScriptedStream):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["session", "stored"])
 @pytest.mark.parametrize("approved", [False, True], ids=["deny", "approve"])
+@pytest.mark.parametrize("locale", ["en", "hi"])
 async def test_named_copy_waits_for_one_authorized_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, approved: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, approved: bool, locale: str
 ) -> None:
     name = "DEMO_KEY"
     saved_value = b"disposable-saved-marker-not-in-approval"
@@ -92,6 +94,12 @@ async def test_named_copy_waits_for_one_authorized_answer(
         await viewer.connect(published, published.session_id)
         remember_operator_cap(published.pid, cap)
         await owner.connect(published, published.session_id)
+        namespace = "wire.credential_delete"
+        bundle = catalogues.wire_bundle(locale)
+        assert namespace not in bundle["namespaces"]
+        assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+        messages = catalogues.load_catalogue(locale, namespace)
+        text.set_active_locale(locale)
         turn = asyncio.create_task(
             handle.run_headless_prompt(f"Remove the {scope} {name} credential")
         )
@@ -100,11 +108,16 @@ async def test_named_copy_waits_for_one_authorized_answer(
         assert pending is not None and pending.kind == "approval"
         # Exact approval (and not a double prompt through the generic write tier).
         assert pending.title == CREDENTIAL_DELETE_GATE
-        assert f"'{name}'" in pending.detail
-        assert (
-            "this session only" if scope == "session" else "encrypted credential store"
-        ) in pending.detail
-        assert "revoke access with the provider" in pending.detail
+        # A client receiving this projection needs no catalogue at all: it
+        # gets the complete localised description, not a key or an envelope.
+        assert pending.detail == messages[f"{namespace}.card.{scope}"].replace(
+            "{name}", f"`'{name}'`"
+        )
+        if locale == "en":
+            assert (
+                "this session only" if scope == "session" else "encrypted credential store"
+            ) in pending.detail
+            assert "revoke access with the provider" in pending.detail
         assert saved_value.decode() not in pending.detail and session_value not in pending.detail
         assert store.describe(name).record_id == record.record_id
         assert name in variables.credential_names()

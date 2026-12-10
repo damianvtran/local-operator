@@ -70,6 +70,10 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: NOT raised for wire.team_integrations (PR #4297): its 22 consent-card keys
 #: put hi at 78,277 B, 453 B over; the card is rendered in-process into plain
 #: strings, so the namespace was deferred instead, returning hi to 74,472 B.
+#:
+#: NOT raised for wire.credential_delete (PR #5095): deferring the finished
+#: approval and terminal copy removes 960 B in hi, bringing 78,726 B down
+#: to 77,766 B.
 EAGER_TOTAL_MAX_BYTES = 76 * 1024
 
 
@@ -134,6 +138,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.providers.reauth",
         "wire.errors.sdk_spec",
         "wire.team_integrations",
+        "wire.credential_delete",
     }, (
         "The deferred set is a reviewed policy, not a place to park a large "
         "namespace. Adding one requires updating this assertion, recording its "

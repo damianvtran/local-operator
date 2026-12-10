@@ -1201,12 +1201,9 @@ def _make_request_approval(
             elif tool_name == VAULT_SHARE_GATE:
                 question = "Share this secret to Radient Vault as shown above? [y/N] "
             else:
-                from local_operator.i18n.keys import wire_credential_delete
-                from local_operator.i18n.text import tr
+                from local_operator.secrets.approval_copy import delete_confirmation
 
-                question = (
-                    f"{tr('wire.credential_delete')(wire_credential_delete.card_confirm())} [y/N] "
-                )
+                question = f"{delete_confirmation()} [y/N] "
             try:
                 await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
                 answer = await asyncio.to_thread(

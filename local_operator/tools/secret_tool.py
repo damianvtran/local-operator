@@ -545,11 +545,11 @@ async def _op_delete(
         ask_approval,
     )
     from local_operator.harness.bridge_egress import context_is_latched
-    from local_operator.i18n.keys import wire_credential_delete as k
     from local_operator.i18n.resolve import locale_direction
-    from local_operator.i18n.text import active_locale, tr
+    from local_operator.i18n.text import active_locale
     from local_operator.paths import config_dir
     from local_operator.secrets.access import open_store, session_id
+    from local_operator.secrets.approval_copy import delete_detail
     from local_operator.secrets.errors import SecretChanged, SecretNotFound
     from local_operator.secrets.keys import store_path
     from local_operator.session.credential_ops import run_credential_verb
@@ -597,12 +597,7 @@ async def _op_delete(
     # cannot swap ends. Only our paired controls are live; repr escapes others.
     if locale_direction(active_locale()) == "rtl":
         display_name = f"\u2066{display_name}\u2069"
-    format_card = tr("wire.credential_delete")
-    card = format_card(
-        k.card_stored(name=display_name)
-        if saved_record is not None
-        else k.card_session(name=display_name)
-    )
+    card = delete_detail(display_name, stored=saved_record is not None)
     if context is None or (gate := context.person_approval or context.request_approval) is None:
         return refused(
             "approval_unavailable",

@@ -203,6 +203,7 @@ async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
     isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from local_operator import session_factory
+    from local_operator.i18n import catalogues
     from local_operator.i18n.text import set_active_locale
     from local_operator.secrets.access import open_store
 
@@ -210,10 +211,18 @@ async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
         def isatty(self) -> bool:
             return True
 
+    namespace = "wire.credential_delete"
+    assert namespace not in catalogues.wire_bundle("ur")["namespaces"]
+    messages = catalogues.load_catalogue("ur", namespace)
+
+    def deny(prompt: str) -> str:
+        assert prompt == messages[f"{namespace}.card.confirm"] + " [y/N] "
+        return "n"
+
     set_active_locale("ur")
     monkeypatch.setattr(sys, "stdin", Terminal())
     monkeypatch.setattr(session_factory, "_fullscreen_app_owns_terminal", lambda: False)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    monkeypatch.setattr("builtins.input", deny)
     name = "/team/DEMO_KEY.v2"
     store = open_store(create=True)
     store.set(name, b"saved-dummy")
@@ -223,7 +232,10 @@ async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
         context=ToolContext(person_approval=session_factory._make_request_approval(True)),
     )
     assert result.is_error
-    assert f"\u2066`{name!r}`\u2069" in capsys.readouterr().out
+    assert (
+        capsys.readouterr().out
+        == messages[f"{namespace}.card.stored"].replace("{name}", f"\u2066`{name!r}`\u2069") + "\n"
+    )
     assert store.describe(name).name == name
 
 

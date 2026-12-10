@@ -325,6 +325,12 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "the finished question and option labels as plain strings, never a "
         "catalogue key"
     ),
+    # The localized delete copy took hi's eager total to 78,726 B, above
+    # 77,824 B. No client resolves these keys; only the host renders them.
+    "wire.credential_delete": (
+        "Credential deletion consent rendered in-process by secrets/approval_copy.py; "
+        "the approval detail and terminal prompt carry finished text, never a catalogue key"
+    ),
 }
 
 
