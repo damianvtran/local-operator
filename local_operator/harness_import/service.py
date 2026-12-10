@@ -10,7 +10,9 @@ rows whose deterministic ids are missing, but ONLY while the target's byte
 prefix still matches the manifest: if the user edited/compacted the target, the
 service imports a fresh copy with a deterministic suffix instead of appending to
 their work. A rotated source (shorter file or a changed prefix) likewise gets a
-new copy, never a splice.
+new copy, never a splice. A restored external blob does not change an existing
+message: the journal fingerprint ignores blob files, and append-only resume
+leaves committed rows and their missing-blob diagnostic intact.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import SourceAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
+    IMAGE_BLOB_MISSING,
     ImportPreview,
     ImportProgress,
     ImportRequest,
@@ -412,6 +415,8 @@ class HarnessImportService:
                             latest,
                             mapped,
                         )
+                    if committed:
+                        self._carry_missing_blob_warning(latest, mapped.warnings)
                     return self._create(
                         adapter,
                         session,
@@ -424,6 +429,7 @@ class HarnessImportService:
                 if prefix_ok and same_source:
                     outcome.outcome = "skipped_already_imported"
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
+                    self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
                 if prefix_ok and self._source_grew(latest, session):
                     mapped = self._map(adapter, session)
@@ -596,6 +602,8 @@ class HarnessImportService:
         target_id = directory.name
         committed = Transcript(directory).entry_ids()
         new_rows = [row for row in mapped.rows if row.id not in committed]
+        if committed:
+            self._carry_missing_blob_warning(existing, mapped.warnings)
         outcome.target_session_id = target_id
         if not new_rows:
             manifest_store.write_manifest(
@@ -658,6 +666,17 @@ class HarnessImportService:
                 # A directory we did not create is not ours to resume.
                 continue
         raise RuntimeError("could not allocate a target session directory")
+
+    @staticmethod
+    def _carry_missing_blob_warning(existing: dict[str, Any], warnings: list[str]) -> None:
+        # Manifest warnings are session-level. Even if re-reading the source
+        # now finds the blob, we cannot clear the warning when a committed
+        # message may still lack that attachment. A fresh target remaps it.
+        if (
+            IMAGE_BLOB_MISSING in (existing.get("warnings") or ())
+            and IMAGE_BLOB_MISSING not in warnings
+        ):
+            warnings.append(IMAGE_BLOB_MISSING)
 
     @staticmethod
     def _carried_predecessor(existing: dict[str, Any]) -> dict[str, Any] | None:

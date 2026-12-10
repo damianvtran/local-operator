@@ -43,7 +43,10 @@ source names and source session IDs are the whole addressing surface.
    up, and approved IDs that go missing are reported.
 6. Re-run is safe with a fresh preview; each token admits at most one job. An
    unchanged transcript is a no-op, a grown source can resume, and a rewritten
-   source creates a new target instead of splicing histories.
+   source creates a new target instead of splicing histories. Restoring a missing
+   attachment blob alone does not repair an already imported row. The existing
+   target keeps `image_blob_missing`; eligible new rows or a fresh target can
+   use the restored blob.
 
 ## What it does not do
 
