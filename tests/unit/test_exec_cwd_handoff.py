@@ -100,9 +100,17 @@ async def test_a_fresh_run_is_untouched(
 
 
 @pytest.mark.asyncio
-async def test_a_destination_that_vanished_refuses_the_run(
+async def test_a_destination_that_vanished_starts_the_run_where_the_session_was(
     exec_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A handoff nobody observed is WITHDRAWN when its destination is gone.
+
+    The run used to be refused ("exec failed: ... can no longer be entered"),
+    which also meant no message or wake could start the session. It now starts in
+    the old directory and the request goes back to ``queued``, which the runtime
+    holds with ``destination_unavailable`` and announces
+    (``tests/unit/session/test_cwd_move_watch.py`` pins that half).
+    """
     source, destination = tmp_path / "src", tmp_path / "dest"
     source.mkdir()
     destination.mkdir()
@@ -114,12 +122,172 @@ async def test_a_destination_that_vanished_refuses_the_run(
     seen = _capture_create_session(monkeypatch)
     factory = exec_mode._make_default_session_factory(ExecArgs(resume=SID))
     monkeypatch.chdir(source)
-    with pytest.raises(RuntimeError) as refused:
-        await factory()
-    assert "can no longer be entered" in str(refused.value), str(refused.value)
-    assert seen == [], "and nothing was constructed in the wrong tree"
+    await factory()
+    assert seen and seen[0]["cwd"] == str(source.resolve()), "built in the old directory"
     kept = cwd_move.read_move_intent(exec_root, SID)
-    assert kept is not None and kept.stage == cwd_move.STAGE_HANDOFF
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED, "withdrawn, not dropped"
+    assert kept.destination_cwd == str(destination.resolve())
+
+
+def _worker_args(**overrides: Any) -> Any:
+    """The parsed namespace ``exec --background`` hands its worker, minimally."""
+    import argparse
+
+    fields: dict[str, Any] = {
+        "hosting": None,
+        "model": None,
+        "agent": None,
+        "agent_id": None,
+        "yolo": False,
+        "resume": None,
+    }
+    fields.update(overrides)
+    return argparse.Namespace(**fields)
+
+
+@pytest.mark.asyncio
+async def test_the_background_worker_resume_starts_in_the_destination(
+    exec_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """THE ROUTE THE ``sessions`` TOOL'S ``resume`` TAKES (`exec --background --resume`).
+
+    The detached worker has its own composition root, and it never called the
+    resolver the foreground one calls: it built the session at the launcher's
+    directory, so a session that had handed its move off was reopened in the OLD
+    one and that boot settled the move ``superseded`` (2026-12-10, 0.120.0:
+    ``pwd`` printed the source four minutes after "the next thing to start it
+    starts it in the new directory").
+    """
+    from local_operator import exec_worker
+
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    intent = cwd_move.enqueue_self_move(
+        exec_root, SID, requested_cwd=str(destination), effective_cwd=str(source), owner_pid=1
+    )
+    assert cwd_move.accept_handoff(exec_root, SID, intent) is not None
+    seen = _capture_create_session(monkeypatch)
+    monkeypatch.chdir(source)
+    await exec_worker._default_session_factory(_worker_args(resume=SID))
+    assert seen, "the worker built a session"
+    assert seen[0].get("cwd") == str(
+        destination.resolve()
+    ), "the detached route honours the recorded move like the foreground one"
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_background_run_starts_at_the_launchers_directory(
+    exec_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No resume, no record: the worker's directory, stated instead of implied."""
+    from local_operator import exec_worker
+
+    source = tmp_path / "src"
+    source.mkdir()
+    seen = _capture_create_session(monkeypatch)
+    monkeypatch.chdir(source)
+    await exec_worker._default_session_factory(_worker_args())
+    assert seen[0].get("cwd") == str(source.resolve())
+
+
+async def _exec_host_with_a_queued_move(
+    exec_root: Path, source: Path, destination: Path
+) -> tuple[Any, Any]:
+    """A real exec control surface whose session just asked to move, mid-run.
+
+    The marker is written the way the tool writes it — ``enqueue_self_move`` then
+    ``notify_move_queued`` — and the reply is asserted, because the promise in it
+    is what the cells below hold the host to.
+    """
+    from local_operator.exec_session import session_cwd
+    from local_operator.session.runtime import server as runtime_server
+    from local_operator.session.runtime.exec_control import start_exec_control
+    from tests.unit.session.runtime.test_exec_control import FakeSession
+
+    session = FakeSession()
+    session.session_id = SID
+    setattr(session, "_cwd", str(source))
+    # A turn is running: the request is asked for mid-turn, so the watcher finds
+    # the host busy and the idle point it is waiting for is the run's own end.
+    session.is_streaming = True
+    control = await start_exec_control(session, cwd=session_cwd(session), supervised=False)
+    intent = cwd_move.enqueue_self_move(
+        exec_root,
+        SID,
+        requested_cwd=str(destination),
+        effective_cwd=str(source),
+        owner_pid=os.getpid(),
+    )
+    told = runtime_server.notify_move_queued(SID, exec_root)
+    assert told == runtime_server.CWD_MOVE_HANDOFF, "the tool answers 'handing off'"
+    return control, intent
+
+
+@pytest.mark.asyncio
+async def test_an_exec_host_that_stops_with_its_move_queued_hands_it_off(
+    exec_root: Path, tmp_path: Path
+) -> None:
+    """THE ASKER'S HALF OF THE 2026-12-10 INCIDENT: the run's end is its idle point.
+
+    A `lop exec` host never goes idle while it is alive, so the request its agent
+    made was still ``queued`` when the process left — under an answer that said
+    the next start would be in the destination. The teardown publishes it.
+    """
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    control, intent = await _exec_host_with_a_queued_move(exec_root, source, destination)
+    still = cwd_move.read_move_intent(exec_root, SID)
+    assert still is not None and still.stage == cwd_move.STAGE_QUEUED, "busy: not consumed yet"
+    await control.aclose()
+    handed = cwd_move.read_move_intent(exec_root, SID)
+    assert handed is not None and handed.stage == cwd_move.STAGE_HANDOFF, handed
+    assert handed.request_id == intent.request_id
+    # ...so the next start of ANY kind is told the destination: the worker route
+    # naming the old directory, and a message or wake naming nothing.
+    assert cwd_move.spawn_cwd_for_session(exec_root, SID, str(source)) == str(destination.resolve())
+    assert cwd_move.spawn_cwd_for_session(exec_root, SID, "") == str(destination.resolve())
+
+
+@pytest.mark.asyncio
+async def test_an_exec_host_leaves_the_request_to_a_viewer_that_follows(
+    exec_root: Path, tmp_path: Path
+) -> None:
+    """AN ATTACHED SESSION'S MOVE IS UNTOUCHED.
+
+    A viewer that declared ``cwd_adoption`` moves the session through the
+    ``retiring`` frame of the runtime it engages next; publishing a handoff under
+    it would start that runtime in a directory the viewer was never told about.
+    """
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    control, _intent = await _exec_host_with_a_queued_move(exec_root, source, destination)
+    setattr(control.runtime, "cwd_move_viewer_follows", lambda: True)
+    await control.aclose()
+    kept = cwd_move.read_move_intent(exec_root, SID)
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+
+
+@pytest.mark.asyncio
+async def test_an_exec_host_does_not_hand_off_toward_a_directory_that_is_gone(
+    exec_root: Path, tmp_path: Path
+) -> None:
+    """Left ``queued`` and UNMARKED, so the runtime that boots next announces it.
+
+    The hold's announcement is keyed off the marker's reason; recording it in a
+    teardown, where nobody can be told, would silence the one that can.
+    """
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    control, _intent = await _exec_host_with_a_queued_move(exec_root, source, destination)
+    destination.rmdir()
+    await control.aclose()
+    kept = cwd_move.read_move_intent(exec_root, SID)
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+    assert kept.blocked_reason == ""
 
 
 @pytest.mark.asyncio

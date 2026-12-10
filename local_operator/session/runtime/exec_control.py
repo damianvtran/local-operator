@@ -130,6 +130,14 @@ class ExecControl:
             self.runtime.announce_stop()
         except Exception:  # noqa: BLE001 — announcing is best-effort courtesy
             logger.debug("exec control: stop announcement failed", exc_info=True)
+        # READ BEFORE THE TEARDOWN DROPS EVERY CLIENT: whether an attached viewer
+        # was going to carry a queued cwd move itself. See the hand-off below.
+        viewer_follows = True
+        try:
+            follows = getattr(self.runtime, "cwd_move_viewer_follows", None)
+            viewer_follows = bool(follows()) if callable(follows) else True
+        except Exception:  # noqa: BLE001 — unknown leaves the request as it is
+            logger.debug("exec control: could not read the cwd-move viewer", exc_info=True)
         try:
             # ``aclose_remote`` rather than ``aclose``, and the difference is the
             # whole reason this call site is in the change at all: ``aclose``
@@ -146,6 +154,20 @@ class ExecControl:
                 await self.runtime.aclose()
         except Exception:  # noqa: BLE001 — teardown must not fail the run
             logger.warning("exec control: runtime shutdown failed", exc_info=True)
+        # THIS RUN'S END IS THE IDLE POINT A QUEUED CWD MOVE WAS WAITING FOR. An
+        # exec host never goes idle while it is alive -- the turn ends and the
+        # process leaves -- so a move its agent asked for ("handing off: ... the
+        # next thing to start it starts it in the new directory") was left
+        # ``queued`` under a dead owner, and the next engage booted in the OLD
+        # directory. Publish it now, after the runtime's loop has stopped (its
+        # move watcher is joined there, so this is the marker's only writer), and
+        # only when nobody attached was going to follow: an adopting viewer moves
+        # the session through the ``retiring`` frame of the runtime it engages
+        # next, and that transaction is left exactly as it was.
+        if not viewer_follows:
+            publish = getattr(self.runtime, "publish_queued_cwd_move_at_stop", None)
+            if callable(publish):
+                publish()  # non-raising by its own contract
         # Deregister the handle's secret session as part of the same teardown.
         # ``ServingSessionHandle.dispose`` would do it, but this path never
         # disposes the handle — the run's owner disposes the session and the

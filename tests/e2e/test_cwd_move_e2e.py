@@ -30,6 +30,7 @@ that imported that instead would exercise code no PR here changes.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
@@ -771,6 +772,160 @@ async def test_cold_peer_send_commits_a_recorded_handoff_in_the_real_runtime(
         assert _record_cwd(config, children[0].pid) == str(destination.resolve())
         settled = cwd_move.read_move_intent(config, SESSION_ID)
         assert settled is not None and settled.stage == cwd_move.STAGE_COMMITTED
+    finally:
+        for child in children:
+            _reap(child)
+
+
+def _replies_after_the_peer_message(config_dir: Path) -> int | None:
+    """How many assistant rows follow the peer message in the transcript, or ``None``.
+
+    "The wake ran a turn" as a fact on disk: the message row is written by the
+    delivery, the assistant row only by a turn that actually ran for it.
+    """
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "transcript.jsonl"
+    seen_message = False
+    replies = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            payload = json.loads(line).get("payload", {})
+        except ValueError:
+            continue
+        if payload.get("custom_type") == "peer_message":
+            seen_message = True
+        elif seen_message and payload.get("role") == "assistant":
+            replies += 1
+    return replies or None
+
+
+def _exit_reason(config_dir: Path) -> str:
+    """The reason on the session's exit receipt, or ``""`` while it has none."""
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "runtime-exit.json"
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("reason") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asker", ["stopped", "killed"])
+async def test_a_message_that_wakes_a_session_after_its_asker_left_runs_in_the_destination(
+    headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asker: str
+) -> None:
+    """THE 2026-12-10 INCIDENT (0.120.0), in its real order: retire, then wake.
+
+    A headless session asked to move; the tool answered "handing off ... the next
+    thing to start it (a message, a wake, `lop exec`) starts it in the new
+    directory", and its host — a `lop exec` run, whose turn ending IS its exit —
+    left with the request still ``queued``. Twenty seconds later a peer message
+    cold-woke the session: the successor booted in the OLD directory, found the
+    request, recorded the handoff and retired itself 0.17 s after it started
+    (``runtime-exit.json``: ``socket-stop``, ``requested: true``). The sender read
+    "delivered and woke the session"; no turn ever ran.
+
+    Both ways an asker leaves are driven, because they are repaired in different
+    places and either alone would let the other regress:
+
+    * ``stopped`` — a REAL exec host (``start_exec_control``, the production
+      runtime server and its watcher) is asked mid-turn and then torn down the
+      way a finished run tears it down. Its teardown must publish the handoff.
+    * ``killed`` — the request is on disk under an owner that no longer exists
+      and nothing ever published it: a SIGKILL, a reboot, or any session a
+      0.120.0 host already left this way. The engage must adopt the orphan.
+
+    Then ONE real cold peer send, with no seam replaced between the producer and
+    the child (the spawn observer only keeps the handle for exact-group cleanup).
+    The successor must start in the destination, commit the move, NOT stop itself,
+    and run the turn its message is owed.
+    """
+    from local_operator.mobile.peer_send import deliver_peer_message_outcome
+    from local_operator.session.runtime import launch
+
+    config = headless_tui_env
+    _seed(config, SESSION_ID)
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    for key, value in NO_NOTIFY_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PYTHONPATH", _REPO_ROOT)
+
+    if asker == "stopped":
+        from local_operator.exec_session import session_cwd
+        from local_operator.session.runtime import server as runtime_server
+        from local_operator.session.runtime.exec_control import start_exec_control
+        from tests.unit.session.runtime.test_exec_control import FakeSession
+
+        session = FakeSession()
+        session.session_id = SESSION_ID
+        setattr(session, "_cwd", str(source))
+        session.is_streaming = True  # the request is made mid-turn
+        control = await start_exec_control(session, cwd=session_cwd(session), supervised=False)
+        try:
+            cwd_move.enqueue_self_move(
+                config,
+                SESSION_ID,
+                requested_cwd=str(destination),
+                effective_cwd=str(source),
+                owner_pid=os.getpid(),
+            )
+            assert runtime_server.notify_move_queued(SESSION_ID, config) == "handoff"
+        finally:
+            await control.aclose()  # the run ends: the asker retires
+    else:
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603 — fixed argv
+        gone.wait(timeout=30)
+        cwd_move.enqueue_self_move(
+            config,
+            SESSION_ID,
+            requested_cwd=str(destination),
+            effective_cwd=str(source),
+            owner_pid=gone.pid,
+        )
+        assert _stage(config) == cwd_move.STAGE_QUEUED, "nobody published it"
+
+    children: list[subprocess.Popen[bytes]] = []
+    real_spawn = launch._spawn_runtime
+
+    def observe(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        child = real_spawn(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(launch, "_spawn_runtime", observe)
+    try:
+        outcome = await deliver_peer_message_outcome(
+            None,
+            session_id=SESSION_ID,
+            text="Reply briefly: retire-then-wake regression",
+            mode="mailbox",
+            wake=True,
+            sender={"session_id": "synthetic0001", "name": "handoff regression"},
+        )
+        assert outcome.state == "delivered" and outcome.wake == "acked", outcome
+        assert children, "the target was genuinely cold"
+        assert _record_cwd(config, children[0].pid) == str(
+            destination.resolve()
+        ), "the successor starts in the destination, not where the asker left it"
+        settled = cwd_move.read_move_intent(config, SESSION_ID)
+        assert settled is not None and settled.stage == cwd_move.STAGE_COMMITTED, settled
+        # THE TURN THE MESSAGE IS OWED. Polled off the loop: the child needs this
+        # process to do nothing, and a blocking sleep would not stop it.
+        deadline = time.monotonic() + BOOT_COMMIT_TIMEOUT_S
+        while _replies_after_the_peer_message(config) is None:
+            assert time.monotonic() < deadline, (
+                "the woken session never ran a turn for its message "
+                f"(exit receipt: {_exit_reason(config) or 'none'})"
+            )
+            await asyncio.sleep(0.25)
+        assert (
+            _exit_reason(config) != "socket-stop"
+        ), "the successor must not retire itself under the message that woke it"
+        assert len(children) == 1, "one boot: no retire-and-respawn to get there"
     finally:
         for child in children:
             _reap(child)

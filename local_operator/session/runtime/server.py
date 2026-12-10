@@ -5000,6 +5000,18 @@ class RuntimeServer:
         for task in list(self._event_sends):
             task.cancel()
         self._event_sends.clear()
+        # THE MOVE WATCHER ENDS WITH THE RUNTIME, and is JOINED rather than left to
+        # the loop's teardown. A cwd request asked for mid-turn keeps it polling
+        # ("waiting") for as long as the host is busy, so a host that stops at the
+        # end of that turn -- every `lop exec` -- closed its loop under a live
+        # task: "Task was destroyed but it is pending!" on stderr, and, worse, a
+        # watcher that could still be between its read and its write while
+        # ``publish_queued_cwd_move_at_stop`` settles the same marker. Never the
+        # current task: the watcher's own retirement must not cancel itself.
+        watcher = self._queued_move_task
+        if watcher is not None and not watcher.done() and watcher is not asyncio.current_task():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
         if self._server is not None:
             self._server.close()
         attest, self._attest = self._attest, None
@@ -9333,6 +9345,108 @@ class RuntimeServer:
         if callable(request_stop):
             await self._handle_call_on_session_loop(request_stop)
         return "retiring"
+
+    def cwd_move_viewer_follows(self) -> bool:
+        """Whether an attached viewer will carry a queued cwd move itself. Never raises.
+
+        The public read of :meth:`_cwd_move_successor_guaranteed` for a host that
+        is about to stop, and it has to be taken BEFORE the teardown: closing the
+        runtime drops every client, after which "nobody is attached" is true of
+        every session and says nothing about who was following this one.
+        """
+        try:
+            return self._cwd_move_successor_guaranteed()
+        except Exception:  # noqa: BLE001 -- unknown is treated as "somebody follows"
+            return True
+
+    def publish_queued_cwd_move_at_stop(self) -> str:
+        """Hand a still-``queued`` cwd move to the record: this host is stopping.
+
+        THE STOP IS THE IDLE POINT THE REQUEST WAS WAITING FOR. A move asked for
+        mid-turn is consumed at the runtime's next point of idleness, and for a
+        host whose lifetime IS its run -- `lop exec`, so every session the
+        ``sessions`` tool spawns -- that point never arrives while it is alive:
+        the turn ends and the process leaves. The tool had already answered
+        "handing off ... the next thing to start it starts it in the new
+        directory", and nothing wrote the handoff, so the request was left
+        ``queued`` under a dead owner. The next engage then started a successor
+        in the OLD directory, which consumed the request as its own and retired
+        itself 0.17 s after it started -- under the peer message that had woken
+        it (2026-12-10, 0.120.0; see ``cwd_move.spawn_cwd_for_session``).
+
+        Same act as :meth:`_apply_queued_cwd_move` step 4, minus the retire that
+        is already happening: ``accept_handoff`` makes the destination the
+        session's recorded truth, so the next engage of any kind boots there.
+
+        CALLED AFTER THE RUNTIME'S LOOP HAS STOPPED (``ExecControl.aclose``), so
+        the watcher -- cancelled and joined in ``_shutdown_impl`` -- cannot be
+        between its own read and write of the same marker.
+
+        NOT EVERY QUEUED REQUEST IS PUBLISHED:
+
+        * a mesh move in flight owns this retirement (the same guard the idle
+          consumer applies);
+        * a host that could never restart the session was refused at the call,
+          and a marker reaching here was queued by another host;
+        * a destination that is gone is left ``queued`` and UNMARKED, on purpose:
+          the hold's announcement is keyed off the marker's reason
+          (``_note_cwd_move_blocked``), so recording it here, where nobody can be
+          told, would silence the runtime that boots next and can tell them.
+
+        The caller decides the one thing this cannot know after a teardown --
+        whether an attached viewer was going to follow (:meth:`cwd_move_viewer_follows`).
+
+        Returns ``"handoff"`` when it published and ``""`` otherwise. Never
+        raises: it runs in a teardown, and a marker that could not be written
+        must not change how the run ends (the next engage adopts an orphaned
+        request by itself, so the move is still not lost).
+        """
+        try:
+            if (
+                self._queued_move is not None
+                or self._queued_move_stage in _MOVE_IN_FLIGHT_STAGES
+                or self._retirement_committed
+            ):
+                return ""
+            from pathlib import Path
+
+            from local_operator.session import cwd_move
+
+            root = Path(getattr(self, "_config_root", None) or config_dir())
+            session_id = self._record.session_id
+            intent = cwd_move.read_move_intent(root, session_id)
+            if intent is None or intent.stage != cwd_move.STAGE_QUEUED:
+                return ""
+            if self._cwd_move_predicted_hold():
+                return ""
+            try:
+                cwd_move.resolve_destination(
+                    intent.destination_cwd, effective_cwd=intent.destination_cwd
+                )
+            except cwd_move.CwdMoveRefused:
+                logger.warning(
+                    "queued move: session %s stopped with its move to %s still queued; "
+                    "that directory is gone, so the request waits for the next runtime",
+                    session_id,
+                    intent.destination_cwd,
+                )
+                return ""
+            if cwd_move.accept_handoff(root, session_id, intent) is None:
+                return ""
+            logger.info(
+                "queued move: session %s stopped before its idle point; its move to %s "
+                "is handed to the next engage",
+                session_id,
+                intent.destination_cwd,
+            )
+            return "handoff"
+        except Exception:  # noqa: BLE001 -- a teardown step must not fail the run
+            logger.warning(
+                "queued move: could not hand off at stop for %s",
+                getattr(self._record, "session_id", "?"),
+                exc_info=True,
+            )
+            return ""
 
     def _cwd_move_predicted_hold(self) -> str:
         """The reason this runtime could NEVER act on a cwd move, or ``""``.

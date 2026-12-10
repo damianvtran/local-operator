@@ -66,14 +66,91 @@ def test_a_queued_request_is_not_a_recorded_move(tree: tuple[Path, Path, Path]) 
 
     A ``queued`` request belongs to the runtime that is still running: it has not
     recorded anything as the session's truth yet, so an engage must not act on it
-    — the runtime's own idle point does.
+    — the runtime's own idle point does. "Still running" is read from the
+    session's lease, which this cell holds the way a live host does.
+    """
+    from local_operator.session_lease import acquire_session_lease
+
+    config, source, destination = tree
+    cwd_move.enqueue_self_move(
+        config, OWN, requested_cwd=str(destination), effective_cwd=str(source), owner_pid=1
+    )
+    lease = acquire_session_lease(config / "sessions" / OWN)
+    try:
+        assert _engage_cwd_for_recorded_move(config, OWN, str(source)) == str(source)
+        assert _engage_cwd_for_recorded_move(config, OWN, "") == ""
+    finally:
+        lease.release()
+    kept = cwd_move.read_move_intent(config, OWN)
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+
+
+def test_an_orphaned_queued_request_is_published_for_a_caller_with_no_opinion(
+    tree: tuple[Path, Path, Path],
+) -> None:
+    """THE 2026-12-10 INCIDENT, at the decision: nobody is left to act on the request.
+
+    A `lop exec` host answered "handing off" and exited with the request still
+    ``queued`` (0.120.0). The peer message that woke the session next carried no
+    directory, the successor booted in the OLD one, consumed the request as its
+    own and retired itself 0.17 s after it started — "delivered and woke", and no
+    turn. With no process holding the session, the engage is the idle point: the
+    request becomes the handoff its asker never wrote and this start is told the
+    destination.
+    """
+    config, source, destination = tree
+    cwd_move.enqueue_self_move(
+        config, OWN, requested_cwd=str(destination), effective_cwd=str(source), owner_pid=1
+    )
+    assert cwd_move.orphaned_request(config, OWN) is not None, "no lease: nobody hosts it"
+    assert _engage_cwd_for_recorded_move(config, OWN, "") == str(destination)
+    published = cwd_move.read_move_intent(config, OWN)
+    assert published is not None and published.stage == cwd_move.STAGE_HANDOFF
+    # ...which the boot in the destination then commits, like any other handoff.
+    settled = cwd_move.reconcile_move(config, OWN, effective_cwd=str(destination))
+    assert settled is not None and settled.stage == cwd_move.STAGE_COMMITTED
+
+
+def test_an_orphaned_queued_request_leaves_a_named_directory_alone(
+    tree: tuple[Path, Path, Path],
+) -> None:
+    """A caller that NAMES a directory keeps it, exactly as before.
+
+    That caller is an attached viewer (which learns a new directory only from the
+    ``retiring`` frame of the runtime it attaches to, so redirecting its spawn
+    would leave it pointing at the old tree) or `lop exec` (its own host, which
+    hands the request off when it stops). Neither is redirected and nothing is
+    written: the request is still the next runtime's to act on.
     """
     config, source, destination = tree
     cwd_move.enqueue_self_move(
         config, OWN, requested_cwd=str(destination), effective_cwd=str(source), owner_pid=1
     )
     assert _engage_cwd_for_recorded_move(config, OWN, str(source)) == str(source)
-    assert _engage_cwd_for_recorded_move(config, OWN, "") == ""
+    assert _engage_cwd_for_recorded_move(config, OWN, str(destination)) == str(destination)
+    kept = cwd_move.read_move_intent(config, OWN)
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+
+
+def test_an_orphaned_request_whose_destination_is_gone_is_not_published(
+    tree: tuple[Path, Path, Path],
+) -> None:
+    """Nothing is started in, or recorded toward, a directory that is not there.
+
+    The caller keeps its own answer and the request stays ``queued`` and
+    UNMARKED: the runtime that boots holds it with ``destination_unavailable``
+    and announces that, and a reason written here would silence it (the hold's
+    announcement is keyed off the marker's reason).
+    """
+    config, source, destination = tree
+    cwd_move.enqueue_self_move(
+        config, OWN, requested_cwd=str(destination), effective_cwd=str(source), owner_pid=1
+    )
+    destination.rmdir()
+    assert _engage_cwd_for_recorded_move(config, OWN, "") == str(source)
+    kept = cwd_move.read_move_intent(config, OWN)
+    assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+    assert kept.blocked_reason == ""
 
 
 def test_a_caller_naming_the_source_gets_the_destination(
@@ -211,20 +288,61 @@ async def test_the_spawn_receives_the_destination_not_the_callers_directory(
     assert seen == [str(destination)], "the fork is handed the recorded destination"
 
 
-def test_a_destination_that_vanished_refuses_instead_of_adopting_it(
+def test_a_handoff_whose_destination_vanished_starts_in_the_old_directory(
     tree: tuple[Path, Path, Path],
 ) -> None:
-    """M1: a handoff is DESIGNED to wait, so its destination can be gone by then.
+    """A handoff is DESIGNED to wait, so its destination can be gone by then.
 
-    The consumer has always re-checked the destination before retiring
-    (``destination_unavailable``); the engage side did not, so a dead destination
-    was substituted anyway, the successor was forked with a cwd that did not
-    exist, and the boot reconcile settled the request ``committed`` — which
-    nothing rolls back. The refusal keeps the record intact, so a directory that
-    comes back is still honoured.
+    Substituting the dead destination forked the session into a directory that
+    was not there and the boot settled the request ``committed``, which nothing
+    rolls back (agent review round 1, MAJOR-1). The first repair REFUSED the
+    engage, which kept the record but left a headless session nothing could
+    start: every message and wake failed, and only the caller that tried was
+    told. Now the publication is withdrawn and the session starts where it was;
+    the request is ``queued`` again, for the runtime that boots to hold with
+    ``destination_unavailable`` and announce (operator notice + the agent's
+    journal). Nothing is committed toward the missing directory, and a directory
+    that comes back is still honoured.
     """
     config, source, destination = tree
     _handoff(config, source=source, destination=destination)
+    destination.rmdir()
+    # Every spelling a caller uses for "the session": its old directory, nothing,
+    # or the destination it was promised.
+    assert _engage_cwd_for_recorded_move(config, OWN, str(source)) == str(source)
+    withdrawn = cwd_move.read_move_intent(config, OWN)
+    assert withdrawn is not None and withdrawn.stage == cwd_move.STAGE_QUEUED
+    assert withdrawn.destination_cwd == str(destination), "the request itself is kept"
+    assert withdrawn.blocked_reason == "", "the booted runtime records and announces the reason"
+    assert _engage_cwd_for_recorded_move(config, OWN, "") == str(source)
+    assert _engage_cwd_for_recorded_move(config, OWN, str(destination)) == str(
+        destination
+    ), "a caller that names a directory keeps it while the request is only queued"
+    # The boot in the old directory settles nothing: not committed, not superseded.
+    booted = cwd_move.reconcile_move(config, OWN, effective_cwd=str(source))
+    assert booted is not None and booted.stage == cwd_move.STAGE_QUEUED
+    # The directory comes back and the SAME request is honoured at the next
+    # engage that has no opinion.
+    destination.mkdir()
+    assert _engage_cwd_for_recorded_move(config, OWN, "") == str(destination)
+    again = cwd_move.read_move_intent(config, OWN)
+    assert again is not None and again.stage == cwd_move.STAGE_HANDOFF
+    assert again.request_id == withdrawn.request_id
+
+
+def test_a_committed_move_whose_destination_vanished_still_refuses(
+    tree: tuple[Path, Path, Path],
+) -> None:
+    """The session was OBSERVED living there, so no older directory is its own.
+
+    Unlike an unobserved handoff there is nothing to withdraw: starting it in the
+    recorded source would undo a move that succeeded. The caller is told, with
+    the guidance intact through ``AttachedSession``'s re-wrap.
+    """
+    config, source, destination = tree
+    _handoff(config, source=source, destination=destination)
+    committed = cwd_move.reconcile_move(config, OWN, effective_cwd=str(destination))
+    assert committed is not None and committed.stage == cwd_move.STAGE_COMMITTED
     destination.rmdir()
     with pytest.raises(RuntimeStartupError) as refused:
         _engage_cwd_for_recorded_move(config, OWN, str(source))
@@ -233,10 +351,8 @@ def test_a_destination_that_vanished_refuses_instead_of_adopting_it(
         refused.value
     ), str(refused.value)
     assert refused.value.actionable, "the guidance must survive AttachedSession's re-wrap"
-    # STILL PENDING, not superseded and not committed: the move is not lost.
     fresh = cwd_move.read_move_intent(config, OWN)
-    assert fresh is not None and fresh.stage == cwd_move.STAGE_HANDOFF
-    # The directory comes back and the SAME record is honoured.
+    assert fresh is not None and fresh.stage == cwd_move.STAGE_COMMITTED
     destination.mkdir()
     assert _engage_cwd_for_recorded_move(config, OWN, str(source)) == str(destination)
 
