@@ -28,12 +28,15 @@ import re
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from local_operator.vault_agent import crypto, wire
+
+if TYPE_CHECKING:
+    from local_operator.vault_agent.eligibility import Enrollment
 
 #: Release-pinned 32-byte Ed25519 root public key from the 2026-12-06 production
 #: offline root ceremony (B-1; public key only, zero secret material).
@@ -62,6 +65,10 @@ VALID_OP_STATUS_STATES: Final[frozenset[str]] = frozenset(
 VALID_ENDPOINT_STATES: Final[frozenset[str]] = frozenset({"active", "paused", "revoked"})
 
 HWM_SCHEMA: Final[int] = 1
+# Reader-first: only update existing envelopes, never promote a root here.
+# Keep guided starts disabled and drain incompatible processes before any future
+# first emit. The compatible build is then the rollback floor for manual/forget.
+_HWM_ENVELOPE_SCHEMA: Final[int] = 2
 HWM_NAME: Final[str] = "trust_hwm.json"
 HWM_LOCK_NAME: Final[str] = ".trust_hwm.lock"
 
@@ -461,64 +468,147 @@ def _decode_bounded_object(
 # -- persisted monotone HWMs ------------------------------------------------
 
 
-def read_hwm(config_dir: Path) -> TrustHWM:
-    """Read persisted monotone HWMs. Fails closed on corrupt JSON/schema."""
+@dataclass(frozen=True)
+class _HwmSnapshot:
+    """One committed read; schema 2 binds enrollment and all trust minima together."""
 
+    hwm: TrustHWM = field(default_factory=TrustHWM)
+    schema: int = HWM_SCHEMA
+    enrollment: Enrollment | None = None
+
+
+def _unreadable_hwm() -> TrustError:
+    return TrustError(
+        "trust_hwm_corrupt",
+        "Persisted Vault trust high-water marks could not be read; refusing to reset.",
+    )
+
+
+def _unique_hwm_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise _unreadable_hwm()
+        data[key] = value
+    return data
+
+
+def _read_hwm_snapshot(config_dir: Path) -> _HwmSnapshot:
     path = _hwm_path(config_dir)
-    if not path.exists():
-        return TrustHWM()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
-        raise TrustError(
-            "trust_hwm_corrupt",
-            "Persisted Vault trust high-water marks could not be read; refusing to reset.",
-        ) from exc
-    if not isinstance(data, dict) or data.get("schema") != HWM_SCHEMA:
+        # Missing is the only zero state; a dangling link is not missing state.
+        path.lstat()
+    except FileNotFoundError:
+        return _HwmSnapshot()
+    except OSError as exc:
+        raise _unreadable_hwm() from exc
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_hwm_object)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _unreadable_hwm() from exc
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema")) is not int
+        or data["schema"] not in (HWM_SCHEMA, _HWM_ENVELOPE_SCHEMA)
+    ):
         raise TrustError(
             "trust_hwm_corrupt",
             "Persisted Vault trust high-water marks have an unsupported schema.",
         )
+    schema = data["schema"]
+    envelope = schema == _HWM_ENVELOPE_SCHEMA
+    if envelope:
+        if data.keys() != {
+            "schema",
+            "krl_epoch",
+            "floor_serial",
+            "generation",
+            "endpoint_row_revs",
+            "endpoint_ae",
+            "enrollment",
+        }:
+            raise _unreadable_hwm()
+    elif "enrollment" in data:
+        raise _unreadable_hwm()
     krl_epoch = _parse_u64(data, "krl_epoch")
     floor_serial = _parse_u64(data, "floor_serial")
     generation = _parse_u64(data, "generation")
-    raw_revs = data.get("endpoint_row_revs", {})
-    raw_aes = data.get("endpoint_ae", {})
-    if not isinstance(raw_revs, dict) or not isinstance(raw_aes, dict):
-        raise TrustError("trust_hwm_corrupt", "Corrupt per-endpoint HWM maps.")
     revs: dict[str, int] = {}
-    for k, v in raw_revs.items():
-        if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            raise TrustError("trust_hwm_corrupt", "Corrupt endpoint_row_revs entry.")
-        revs[k] = v
     aes: dict[str, int] = {}
-    for k, v in raw_aes.items():
-        if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            raise TrustError("trust_hwm_corrupt", "Corrupt endpoint_ae entry.")
-        aes[k] = v
-    return TrustHWM(
+    for key, values in (("endpoint_row_revs", revs), ("endpoint_ae", aes)):
+        raw = data.get(key, {})
+        if not isinstance(raw, dict):
+            raise TrustError("trust_hwm_corrupt", "Corrupt per-endpoint HWM maps.")
+        for k, v in raw.items():
+            if type(v) is not int or v < 0 or (envelope and v > _U64_MAX):
+                raise TrustError("trust_hwm_corrupt", f"Corrupt {key} entry.")
+            values[k] = v
+    hwm = TrustHWM(
         krl_epoch=krl_epoch,
         floor_serial=floor_serial,
         generation=generation,
         endpoint_row_revs=revs,
         endpoint_ae=aes,
     )
+    if not envelope:
+        return _HwmSnapshot(hwm=hwm)
+
+    from local_operator.vault_agent import eligibility
+
+    # Even a malformed or dangling sidecar makes ownership ambiguous. Do not
+    # prefer one of two states, or overwrite either of them.
+    if eligibility._legacy_enrollment_present(config_dir) or generation < 2:
+        raise _unreadable_hwm()
+    raw_enrollment = data["enrollment"]
+    if raw_enrollment is None:
+        return _HwmSnapshot(hwm=hwm, schema=schema)
+    if not isinstance(raw_enrollment, dict):
+        raise _unreadable_hwm()
+    enrollment = eligibility._enrollment_from_mapping(raw_enrollment, complete=True)
+    if enrollment is None or not _hwm_covers_enrollment(hwm, enrollment):
+        raise _unreadable_hwm()
+    return _HwmSnapshot(hwm=hwm, schema=schema, enrollment=enrollment)
 
 
-def _write_hwm(config_dir: Path, hwm: TrustHWM) -> None:
+def _hwm_covers_enrollment(hwm: TrustHWM, enrollment: Enrollment) -> bool:
+    # A receipt can become stale but cannot be ahead of the minima committed
+    # with it. Check both endpoint counters, including when reading for status.
+    return (
+        hwm.generation >= enrollment.generation
+        and hwm.krl_epoch >= enrollment.krl_epoch
+        and hwm.floor_serial >= enrollment.floor_serial
+        and hwm.endpoint_row_revs.get(enrollment.eid, 0) >= enrollment.row_rev
+        and hwm.endpoint_ae.get(enrollment.eid, 0) >= enrollment.ae
+    )
+
+
+def read_hwm(config_dir: Path) -> TrustHWM:
+    """Read persisted monotone HWMs. Fails closed on corrupt JSON/schema."""
+
+    return _read_hwm_snapshot(config_dir).hwm
+
+
+def _write_hwm(config_dir: Path, snapshot: _HwmSnapshot) -> None:
     from local_operator.hub_org.eligibility import _atomic_write
 
-    _atomic_write(
-        _hwm_path(config_dir),
-        {
-            "schema": HWM_SCHEMA,
-            "krl_epoch": hwm.krl_epoch,
-            "floor_serial": hwm.floor_serial,
-            "generation": hwm.generation,
-            "endpoint_row_revs": dict(hwm.endpoint_row_revs),
-            "endpoint_ae": dict(hwm.endpoint_ae),
-        },
-    )
+    hwm = snapshot.hwm
+    payload: dict[str, Any] = {
+        "schema": snapshot.schema,
+        "krl_epoch": hwm.krl_epoch,
+        "floor_serial": hwm.floor_serial,
+        "generation": hwm.generation,
+        "endpoint_row_revs": dict(hwm.endpoint_row_revs),
+        "endpoint_ae": dict(hwm.endpoint_ae),
+    }
+    # The envelope owns the version: its nullable member has the same receipt
+    # fields as the sidecar, but no second schema tag.
+    if snapshot.schema == _HWM_ENVELOPE_SCHEMA:
+        from local_operator.vault_agent.eligibility import _enrollment_payload
+
+        payload["enrollment"] = (
+            _enrollment_payload(snapshot.enrollment) if snapshot.enrollment is not None else None
+        )
+    _atomic_write(_hwm_path(config_dir), payload)
 
 
 def _check_and_advance_hwm_unlocked(
@@ -532,7 +622,8 @@ def _check_and_advance_hwm_unlocked(
     ae: int | None = None,
     persist: bool = True,
 ) -> TrustHWM:
-    current = read_hwm(config_dir) if config_dir is not None else TrustHWM()
+    snapshot = _read_hwm_snapshot(config_dir) if config_dir is not None else _HwmSnapshot()
+    current = snapshot.hwm
     if krl_epoch is not None and krl_epoch < current.krl_epoch:
         raise TrustError(
             "trust_hwm_rollback",
@@ -579,7 +670,7 @@ def _check_and_advance_hwm_unlocked(
         endpoint_ae=next_aes,
     )
     if config_dir is not None and persist:
-        _write_hwm(config_dir, updated)
+        _write_hwm(config_dir, replace(snapshot, hwm=updated))
     return updated
 
 
