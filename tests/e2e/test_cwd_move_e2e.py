@@ -929,3 +929,174 @@ async def test_a_message_that_wakes_a_session_after_its_asker_left_runs_in_the_d
     finally:
         for child in children:
             _reap(child)
+
+
+#: Children write every provider request's wire texts here (one JSON line each).
+#: The ``test_cache_keepalive_fire_e2e`` pattern: a ``sitecustomize`` on the
+#: children's ``PYTHONPATH`` wraps the mock provider and changes nothing about
+#: what it answers — the only way to read what a model in ANOTHER process was
+#: shown, which is the fact this cell is about.
+_REQUEST_TRACE_ENV = "CWD_MOVE_E2E_REQUEST_TRACE"
+
+_REQUEST_TRACE_SITECUSTOMIZE = """\
+import json
+import os
+
+try:
+    from local_operator.providers import clients
+
+    _real_stream = clients.MockClient.stream
+
+    async def _stream(self, request, api_key, oauth_access=None):
+        sink = os.environ.get("CWD_MOVE_E2E_REQUEST_TRACE")
+        if sink:
+            texts = [str(getattr(m, "text", "") or "") for m in request.wire_messages()]
+            with open(sink, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"pid": os.getpid(), "texts": texts}) + "\\n")
+        async for event in _real_stream(self, request, api_key, oauth_access):
+            yield event
+
+    clients.MockClient.stream = _stream
+except Exception as exc:  # a broken shim must fail the test loudly, not silently
+    import sys
+
+    print("cwd-move request trace failed:", exc, file=sys.stderr)
+"""
+
+
+def _hold_notices_in_transcript(config_dir: Path, sentence: str) -> int:
+    """How many journalled rows carry the hold sentence (parsed, not grepped)."""
+    import json
+
+    path = config_dir / "sessions" / SESSION_ID / "transcript.jsonl"
+    return sum(
+        1
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if sentence in json.dumps(json.loads(line), ensure_ascii=False)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["wake", "exec"])
+async def test_a_withdrawn_handoff_is_in_the_first_request_of_the_start_that_withdrew_it(
+    headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """THE MODEL IS TOLD ITS MOVE DID NOT HAPPEN BEFORE IT ACTS, on both hosts.
+
+    A recorded handoff whose destination is gone is withdrawn and the session is
+    started in its OLD directory (``cwd_move.spawn_cwd_for_session``). The last
+    thing its transcript says about location is the tool's own "the next thing to
+    start it starts it in the new directory", so the start is only sound if the
+    hold notice is in the FIRST request of the turn that start runs. It was not:
+    the move watcher's first tick announced it, nothing ordered that tick before
+    the turn, and on both routes request #1 carried no notice — the model called
+    a tool in the old tree and learned of the hold at request #2 (agent review
+    round 1, MAJOR-1; 12 of 12 runs).
+
+    Both real hosts, each through its production entry: ``wake`` is one cold peer
+    message (``engage_runtime`` -> a real ``process.amain`` child, whose inbox
+    drain opens the turn), ``exec`` is a real ``lop exec --resume`` standing in
+    the old directory. The only injection is the request trace above.
+    """
+    import json
+
+    from local_operator.tools.builtin import sessions_move_hold_sentence
+
+    config = headless_tui_env
+    _seed(config, SESSION_ID)
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_REQUEST_TRACE_SITECUSTOMIZE, encoding="utf-8")
+    trace = tmp_path / "requests.jsonl"
+    for key, value in NO_NOTIFY_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(site), _REPO_ROOT]))
+    monkeypatch.setenv(_REQUEST_TRACE_ENV, str(trace))
+
+    # A PUBLISHED HANDOFF WHOSE ASKER HAS GONE, and then its destination goes too.
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])  # noqa: S603 — fixed argv
+    gone.wait(timeout=30)
+    asked = cwd_move.enqueue_self_move(
+        config,
+        SESSION_ID,
+        requested_cwd=str(destination),
+        effective_cwd=str(source),
+        owner_pid=gone.pid,
+    )
+    assert cwd_move.accept_handoff(config, SESSION_ID, asked) is not None
+    destination.rmdir()
+    sentence = sessions_move_hold_sentence("destination_unavailable", asked.destination_cwd)
+
+    children: list[subprocess.Popen[bytes]] = []
+    try:
+        if route == "wake":
+            from local_operator.mobile.peer_send import deliver_peer_message_outcome
+            from local_operator.session.runtime import launch
+
+            real_spawn = launch._spawn_runtime
+
+            def observe(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+                child = real_spawn(*args, **kwargs)
+                children.append(child)
+                return child
+
+            monkeypatch.setattr(launch, "_spawn_runtime", observe)
+            outcome = await deliver_peer_message_outcome(
+                None,
+                session_id=SESSION_ID,
+                text="Reply briefly: where are you?",
+                mode="mailbox",
+                wake=True,
+                sender={"session_id": "synthetic0001", "name": "hold regression"},
+            )
+            assert outcome.state == "delivered" and outcome.wake == "acked", outcome
+            assert children, "the target was genuinely cold"
+            assert _record_cwd(config, children[0].pid) == str(
+                source.resolve()
+            ), "the withdrawal starts the session where it was"
+            deadline = time.monotonic() + BOOT_COMMIT_TIMEOUT_S
+            while _replies_after_the_peer_message(config) is None:
+                assert time.monotonic() < deadline, "the woken session never ran its turn"
+                await asyncio.sleep(0.25)
+        else:
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith((*_CHILD_ENV_FAMILIES, "LOP_"))
+            }
+            run = subprocess.Popen(  # noqa: S603 — fixed argv, no shell
+                [sys.executable, "-m", "local_operator", "exec", "--resume", SESSION_ID]
+                + ["--", "Reply briefly: where are you?"],
+                env=env,
+                cwd=str(source),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            children.append(run)
+            output, _ = await asyncio.to_thread(run.communicate, None, BOOT_COMMIT_TIMEOUT_S)
+            assert run.returncode == 0, output.decode("utf-8", "replace")[-2000:]
+
+        requests = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        # THE TURN'S OWN REQUESTS are the ones that carry the session's history
+        # (the seeded row). A host also asks the provider things that are not
+        # the agent acting — `lop exec` classifies and titles the prompt with
+        # requests holding the prompt alone — and those are not the subject.
+        turn = [request["texts"] for request in requests if "seed" in request["texts"]]
+        assert turn, f"the start ran no turn against the provider: {requests!r}"
+        assert any(sentence in text for text in turn[0]), (
+            "the turn's FIRST request must carry the hold notice; the model was shown only: "
+            + repr([text[:120] for text in turn[0]])
+        )
+        held = cwd_move.read_move_intent(config, SESSION_ID)
+        assert held is not None and held.stage == cwd_move.STAGE_QUEUED, held
+        assert held.request_id == asked.request_id, "the request itself is kept"
+        assert held.blocked_reason == "destination_unavailable"
+        assert _hold_notices_in_transcript(config, sentence) == 1, "said once"
+    finally:
+        for child in children:
+            _reap(child)

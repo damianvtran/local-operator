@@ -330,6 +330,76 @@ def test_a_handoff_whose_destination_vanished_starts_in_the_old_directory(
     assert again.request_id == withdrawn.request_id
 
 
+class _BootedHost:
+    """The slice of a session handle the boot's hold announcement touches.
+
+    ``may_refresh``/``begin_retire`` are what make a host one that COULD act on a
+    move (``_cwd_move_host_hold``); ``_session`` is where a handle without
+    ``call_on_session`` is journalled, inline, by a caller already on its loop.
+    """
+
+    def __init__(self) -> None:
+        self.journalled: list[str] = []
+        self._session = self
+
+    def may_refresh(self) -> str:
+        return ""
+
+    def begin_retire(self) -> bool:
+        return True
+
+    async def queue_notice(self, text: str, level: str = "info") -> None:
+        return None
+
+    async def journal_incident(self, raw: str, *, rendered: str = "", **_: Any) -> bool:
+        self.journalled.append(rendered)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawn_handoff_is_said_once_and_honoured_when_the_directory_returns(
+    tree: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """THE WAKE ROUTE'S BOOT: told before the first turn, once, and nothing is lost.
+
+    ``process.amain`` awaits ``hold_unreachable_cwd_move_at_boot`` before its
+    inbox drain — the first thing in a runtime child that can open a turn — so
+    the model's first request after a withdrawal carries the hold (agent review
+    round 1, MAJOR-1; the real child is the e2e cell's job). What this pins is
+    the rest of the contract around that call: every later wake boots the same
+    way and must NOT say it again, and the request survives being held — the
+    same ``request_id`` is published the moment its directory is back.
+    """
+    from local_operator.paths import CONFIG_DIR_ENV
+    from local_operator.session.runtime.server import hold_unreachable_cwd_move_at_boot
+    from local_operator.tools.builtin import sessions_move_hold_sentence
+
+    config, source, destination = tree
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    recorded = _handoff(config, source=source, destination=destination)
+    destination.rmdir()
+    host = _BootedHost()
+    for wake in range(3):
+        # Each wake resolves its directory first (the withdrawal), then boots.
+        assert _engage_cwd_for_recorded_move(config, OWN, "") == str(source)
+        assert await hold_unreachable_cwd_move_at_boot(host, OWN) is (wake == 0)
+    sentence = sessions_move_hold_sentence("destination_unavailable", str(destination))
+    assert host.journalled == [f"[session incident] {sentence}"], "one notice across three wakes"
+    held = cwd_move.read_move_intent(config, OWN)
+    assert held is not None and held.stage == cwd_move.STAGE_QUEUED
+    assert held.blocked_reason == "destination_unavailable"
+    assert held.request_id == recorded.request_id
+
+    destination.mkdir()
+    assert _engage_cwd_for_recorded_move(config, OWN, "") == str(destination.resolve())
+    honoured = cwd_move.read_move_intent(config, OWN)
+    assert honoured is not None and honoured.stage == cwd_move.STAGE_HANDOFF
+    assert honoured.request_id == recorded.request_id, "the same request, not a new one"
+    assert honoured.blocked_reason == "", "the hold ended with the condition"
+    assert not await hold_unreachable_cwd_move_at_boot(host, OWN)
+    assert len(host.journalled) == 1
+
+
 def test_a_committed_move_whose_destination_vanished_still_refuses(
     tree: tuple[Path, Path, Path],
 ) -> None:

@@ -368,7 +368,12 @@ def _with_stage(intent: MoveIntent, stage: str, **overrides: Any) -> MoveIntent:
 
 
 def mark_blocked(
-    root: Path, session_id: str, reason: str, *, now: float | None = None
+    root: Path,
+    session_id: str,
+    reason: str,
+    *,
+    now: float | None = None,
+    request_id: str = "",
 ) -> MoveIntent | None:
     """Record why the consumer could not act on the intent, so it is visible.
 
@@ -382,9 +387,18 @@ def mark_blocked(
     gives way to another — it is a log of "how long has this not worked" and is
     deliberately not a clock that decides anything any more (the TTL it once
     fed is gone; see the module docstring). Clearing the record resets it.
+
+    ``request_id`` NAMES THE REQUEST THE REASON WAS ANNOUNCED FOR. The reason is
+    the announcement's memo (a hold is told once per reason per request), and
+    the caller journals BEFORE it writes — an await sits between its read and
+    this write. A request that replaced the announced one in that gap must not
+    inherit a reason nobody was told about it: the document is returned
+    untouched, and the new request is announced on its own.
     """
     intent = read_move_intent(root, session_id)
     if intent is None or intent.stage not in DISPLACEABLE_STAGES:
+        return intent
+    if request_id and intent.request_id != request_id:
         return intent
     if intent.blocked_reason == reason and (reason == "" or intent.blocked_at > 0):
         return intent
@@ -648,13 +662,14 @@ def spawn_cwd_for_session(root: Path, session_id: str, requested_cwd: str | None
     a headless session that no message or wake could start again, with the reason
     shown only to whichever caller happened to try. Instead the publication is
     WITHDRAWN (``handoff`` -> ``queued``, the same rollback a refused retire
-    uses) and the session starts where it was. The runtime that boots then meets
-    the request at its first idle tick, finds the destination missing, records
-    ``destination_unavailable`` on the marker and announces it — painted for the
-    operator, journalled for the agent's next turn — and acts on it by itself if
-    the directory comes back. Nothing is committed toward a directory that is not
-    there (the defect the old refusal was written against), and nothing is
-    dropped in silence.
+    uses) and the session starts where it was. The host that boots finds the
+    request's destination missing BEFORE it admits its first turn
+    (``runtime.server.hold_unreachable_cwd_move_at_boot``), announces the hold —
+    painted for the operator, journalled so the agent's first request carries
+    it — and only then records ``destination_unavailable`` on the marker; its
+    watcher acts on the request by itself if the directory comes back. Nothing
+    is committed toward a directory that is not there (the defect the old
+    refusal was written against), and nothing is dropped in silence.
 
     FAIL CLOSED WHERE THE RECORD IS THE ONLY TRUTH. An unreadable record raises
     :class:`HandoffUnreadable`. A ``committed`` move whose destination is gone

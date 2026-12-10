@@ -282,7 +282,10 @@ async def start_exec_control(
         mint_operator_cap,
     )
     from local_operator.paths import config_dir
-    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.server import (
+        RuntimeServer,
+        hold_unreachable_cwd_move_at_boot,
+    )
     from local_operator.session.runtime.serving import (
         ServingSessionHandle,
         attach_display_config_watch,
@@ -423,6 +426,15 @@ async def start_exec_control(
     # capability at all, which is the fail-closed state ``admit_increasing``
     # already documents.
     capability = mint_operator_cap() if supervisor_fd is not None else None
+    # A MOVE THAT DID NOT HAPPEN IS SAID BEFORE THE RUN'S PROMPT. A resume whose
+    # recorded handoff named a directory that is gone was started in the old one
+    # (``exec_session.resume_start_cwd`` withdrew the publication); the caller
+    # runs its prompt as soon as this function returns, so the hold is journalled
+    # here — awaited, on the session's loop, before the surface starts — instead
+    # of by the move watcher's first tick, which raced that prompt's first
+    # request and lost (agent review round 1, MAJOR-1). Same call, same reason,
+    # as ``process.amain``. Never raises; a run with no marker pays one read.
+    await hold_unreachable_cwd_move_at_boot(handle, str(getattr(session, "session_id", "") or ""))
     runtime = RuntimeServer(handle, kind=EXEC_RECORD_KIND, operator_cap=capability)
     runtime.start()
     # THIS WAIT IS THE ONE C2 EXISTS FOR. The two fields read below — the

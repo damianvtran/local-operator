@@ -10,6 +10,7 @@ hands ``create_session``.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -288,6 +289,197 @@ async def test_an_exec_host_does_not_hand_off_toward_a_directory_that_is_gone(
     kept = cwd_move.read_move_intent(exec_root, SID)
     assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
     assert kept.blocked_reason == ""
+
+
+@pytest.mark.asyncio
+async def test_the_move_watcher_is_joined_when_the_exec_runtime_shuts_down(
+    exec_root: Path, tmp_path: Path
+) -> None:
+    """THE WATCHER ENDS WITH THE RUNTIME — cancelled AND joined, not abandoned.
+
+    A request asked for mid-turn keeps the watcher polling for as long as the
+    host is busy, and every `lop exec` stops at the end of that turn. Left to the
+    loop's teardown the task is still pending when its loop closes ("Task was
+    destroyed but it is pending!") and can sit between its read and its write
+    while the stop-time publish settles the same marker. ``_shutdown_impl``
+    cancels and awaits it; this is the cell that fails if that is removed
+    (agent review round 1, MINOR-1 — the mutant survived every other test).
+    """
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    control, _intent = await _exec_host_with_a_queued_move(exec_root, source, destination)
+    watcher = None
+    try:
+        # The boot's own watcher found no request and finished; the notification
+        # schedules a fresh one onto the runtime's loop, which is the one to hold.
+        for _ in range(250):
+            watcher = getattr(control.runtime, "_queued_move_task", None)
+            if watcher is not None and not watcher.done():
+                break
+            await asyncio.sleep(0.02)
+        assert watcher is not None and not watcher.done(), "the request started the watcher"
+        await asyncio.sleep(0.6)  # past one of its half-second ticks
+        assert not watcher.done(), "busy host: the watcher is still waiting for its idle point"
+    finally:
+        await control.aclose()
+    assert watcher.done(), "the runtime's shutdown joined its move watcher"
+
+
+def _withdrawn_handoff(exec_root: Path, source: Path, destination: Path) -> cwd_move.MoveIntent:
+    """A recorded handoff whose destination vanished, as the next start leaves it.
+
+    ``spawn_cwd_for_session`` is the resolver both hosts' starts go through; it
+    withdraws the publication and answers the OLD directory.
+    """
+    intent = cwd_move.enqueue_self_move(
+        exec_root,
+        SID,
+        requested_cwd=str(destination),
+        effective_cwd=str(source),
+        owner_pid=1,
+    )
+    assert cwd_move.accept_handoff(exec_root, SID, intent) is not None
+    destination.rmdir()
+    assert cwd_move.spawn_cwd_for_session(exec_root, SID, str(source)) == str(source)
+    withdrawn = cwd_move.read_move_intent(exec_root, SID)
+    assert withdrawn is not None and withdrawn.stage == cwd_move.STAGE_QUEUED
+    assert withdrawn.blocked_reason == ""
+    return withdrawn
+
+
+def _journalling_session(source: Path, journal: Any) -> Any:
+    """The exec-control double, plus the two session methods a hold notice uses."""
+    from tests.unit.session.runtime.test_exec_control import FakeSession
+
+    session = FakeSession()
+    session.session_id = SID
+    setattr(session, "_cwd", str(source))
+    painted: list[str] = []
+
+    async def queue_notice(text: str, level: str = "info") -> None:
+        painted.append(text)
+
+    setattr(session, "painted", painted)
+    setattr(session, "queue_notice", queue_notice)
+    if journal is not None:
+        setattr(session, "journal_incident", journal)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_an_exec_host_says_a_withdrawn_handoff_before_its_first_turn(
+    exec_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """THE NOTICE IS IN THE JOURNAL WHEN ``start_exec_control`` RETURNS.
+
+    The run's prompt is the caller's next statement, so "journalled by the time
+    the surface is handed back" is "in the first provider request". Before, only
+    the move watcher announced the hold, from a task on the runtime's own thread
+    that nothing ordered ahead of that prompt: the model acted once in the old
+    directory under a transcript saying the next start was in the new one (agent
+    review round 1, MAJOR-1). The watcher is switched off here so the assertion
+    is about the BOOT and cannot be satisfied by a tick that happened to win.
+    """
+    from local_operator.exec_session import session_cwd
+    from local_operator.session.runtime import server as runtime_server
+    from local_operator.session.runtime.exec_control import start_exec_control
+    from local_operator.tools.builtin import sessions_move_hold_sentence
+
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    withdrawn = _withdrawn_handoff(exec_root, source, destination)
+    journalled: list[str] = []
+
+    async def journal_incident(raw: str, *, rendered: str = "", **_: Any) -> bool:
+        journalled.append(rendered)
+        return True
+
+    monkeypatch.setattr(
+        runtime_server.RuntimeServer, "_ensure_queued_move_watcher", lambda self: None
+    )
+    session = _journalling_session(source, journal_incident)
+    control = await start_exec_control(session, cwd=session_cwd(session), supervised=False)
+    try:
+        sentence = sessions_move_hold_sentence("destination_unavailable", str(destination))
+        assert journalled == [
+            f"[session incident] {sentence}"
+        ], "the hold is journalled before the host is handed back to run its prompt"
+        held = cwd_move.read_move_intent(exec_root, SID)
+        assert held is not None and held.stage == cwd_move.STAGE_QUEUED
+        assert held.blocked_reason == "destination_unavailable"
+        assert held.request_id == withdrawn.request_id, "the request itself is kept"
+    finally:
+        await control.aclose()
+
+    # ONE NOTICE, however often the session is started again while it holds.
+    again = _journalling_session(source, journal_incident)
+    second = await start_exec_control(again, cwd=session_cwd(again), supervised=False)
+    await second.aclose()
+    assert len(journalled) == 1, journalled
+    assert again.painted == [], "nor is it painted a second time"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal", ["refuses", "raises", "absent"])
+async def test_a_hold_is_not_recorded_unless_its_notice_was_journalled(
+    exec_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    """THE MARKER'S REASON IS A CLAIM THAT THE AGENT WAS TOLD — so it follows the telling.
+
+    ``blocked_reason`` is the "already announced" memo every later tick and boot
+    trusts. Written BEFORE the journal (as it was), a journal that then failed —
+    a disposed session, a transcript write error, a host with no journal — left a
+    marker that silenced the hold for good: nothing would ever say it again.
+    Driven on the watcher's own path (``_note_cwd_move_blocked``) as well as the
+    boot's, because both write the memo.
+    """
+    from local_operator.exec_session import session_cwd
+    from local_operator.session.runtime import server as runtime_server
+    from local_operator.session.runtime.exec_control import start_exec_control
+
+    source, destination = tmp_path / "src", tmp_path / "dest"
+    source.mkdir()
+    destination.mkdir()
+    withdrawn = _withdrawn_handoff(exec_root, source, destination)
+    attempts: list[str] = []
+
+    async def refuses(raw: str, **_: Any) -> bool:
+        attempts.append(raw)
+        return False  # what ``Session.journal_incident`` answers when the row did not land
+
+    async def raises(raw: str, **_: Any) -> bool:
+        attempts.append(raw)
+        raise OSError("transcript is not writable")
+
+    monkeypatch.setattr(
+        runtime_server.RuntimeServer, "_ensure_queued_move_watcher", lambda self: None
+    )
+    session = _journalling_session(source, {"refuses": refuses, "raises": raises}.get(journal))
+    control = await start_exec_control(session, cwd=session_cwd(session), supervised=False)
+    try:
+        booted = cwd_move.read_move_intent(exec_root, SID)
+        assert booted is not None and booted.blocked_reason == "", "the boot recorded no notice"
+        # The watcher's own attempt, twice — as two of its half-second ticks would.
+        for _ in range(2):
+            current = cwd_move.read_move_intent(exec_root, SID)
+            assert current is not None
+            await control.runtime._note_cwd_move_blocked(
+                exec_root, cwd_move, current, "destination_unavailable"
+            )
+        kept = cwd_move.read_move_intent(exec_root, SID)
+        assert kept is not None and kept.stage == cwd_move.STAGE_QUEUED
+        assert kept.request_id == withdrawn.request_id
+        assert (
+            kept.blocked_reason == ""
+        ), "no state may claim a notice that was never recorded (agent review round 1, MAJOR-1)"
+        # BOUNDED, not retried at the tick rate: once by the boot, once by this
+        # runtime's watcher; the next process tries again.
+        assert len(session.painted) == 2, session.painted
+        assert len(attempts) == (0 if journal == "absent" else 2), attempts
+    finally:
+        await control.aclose()
 
 
 @pytest.mark.asyncio
