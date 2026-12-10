@@ -131,7 +131,10 @@ class HarnessImportService:
             raise ValueError(f"unknown import source: {source}")
         if isinstance(adapter, SnapshotSourceAdapter):
             scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
-            return scan.sessions
+            # This metadata-only shortcut bypasses the adapter's listing filter.
+            if include_subagents:
+                return scan.sessions
+            return [session for session in scan.sessions if session.kind != "subagent"]
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(
@@ -157,7 +160,11 @@ class HarnessImportService:
                     set() if discovered is not None else (None if request.all else set(wanted))
                 )
                 scan = adapter.scan(snapshot_ids=snapshot_ids)
-                sessions = scan.sessions
+                sessions = [
+                    session
+                    for session in scan.sessions
+                    if request.include_subagents or session.kind != "subagent"
+                ]
                 warnings.extend(scan.warnings)
                 if discovered is not None:
                     discovered[name] = scan.info

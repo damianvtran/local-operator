@@ -684,7 +684,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `tmp_path/config/imports/inbox/chatgpt` to check source immutability;
 #: lines 361, 393 and 458 iterate `tmp_path/config/sessions` to check target
 #: creation. All seven calls use the isolated config, not product sources.
-_UNSEEN_WALKS = 431
+#: 431 -> 435 after #5107: tests/unit/harness_import/test_opencode.py:508,799,
+#: 916,1017 iterate `config / "sessions"` to check imported targets. In each
+#: case `config` comes from `staged(isolated)` and is `tmp_path / "config"`.
+_UNSEEN_WALKS = 435
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
