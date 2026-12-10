@@ -48736,7 +48736,7 @@ class OperatorApp(App[None]):
             # re-selects the model the fallback displaced — see
             # ``Session.set_model``.
             #
-            # Two sibling paths, and which one runs is the D2/D7 split:
+            # Which path runs is the D2/D7 split:
             #   * the persist form carries the CLAMPED saved rung, so saved and
             #     running agree (an Anthropic session whose `high` is only the
             #     seeded default must not store `high` while the band reads
@@ -48747,13 +48747,14 @@ class OperatorApp(App[None]):
             #   * the ordinary switch keeps the REMEMBERED-choice path, which
             #     deliberately FORGETS a pick the new model cannot take — that
             #     behaviour is pinned, and the clamp is a sibling for the case
-            #     where dropping the value silently is the failure.
+            #     where dropping the value silently is the failure. A deliberate
+            #     entry into Radient Auto resets the choice instead.
             if persist_default or apply_effort_override:
                 level = (saved_effort or None) if persist_default else override_effort
                 live_spec = self._spec_with_clamped_effort(spec, level)
                 session.set_model(self._spec_with_chosen_fast_mode(live_spec), explicit=True)
             else:
-                self._switch_model_with_chosen_effort(session, spec)
+                self._switch_model_with_chosen_effort(session, spec, _rehome=_rehome)
             self._probe_quota_after_switch(session)
             # A text-only model renders the history WITHOUT its images (see
             # ``Session._render_history``), so the estimate painted for the
@@ -49884,14 +49885,21 @@ class OperatorApp(App[None]):
             return spec
         return spec.model_copy(update={"reasoning_effort": resolved})
 
-    def _switch_model_with_chosen_effort(self, session: Any, spec: Any) -> None:
-        """Apply a deliberate model pick (including the phone's `/model` hop)."""
+    def _switch_model_with_chosen_effort(
+        self, session: Any, spec: Any, *, _rehome: bool = False
+    ) -> None:
+        """Apply a model switch (including the phone's `/model` hop).
+
+        A sign-in repair uses the same switch path but is not a new user choice:
+        keep carrying a supported effort instead of resetting it to Auto.
+        """
         from local_operator.model.configure import is_switch_into_auto_router
         from local_operator.model.effort import AUTO_EFFORT
 
         current = getattr(session, "model", None)
         if (
-            getattr(spec, "reasoning_default_effort", None) == AUTO_EFFORT
+            not _rehome
+            and getattr(spec, "reasoning_default_effort", None) == AUTO_EFFORT
             and AUTO_EFFORT in spec.reasoning_efforts
             and is_switch_into_auto_router(
                 (current.provider, current.model_id) if current is not None else None,

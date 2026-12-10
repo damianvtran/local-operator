@@ -14,6 +14,7 @@ would send, not the app's remembered choice.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -1380,6 +1381,60 @@ async def test_switching_to_automatic_withdraws_the_previous_effort(surface: str
             await _submit(pilot, app, "/model anthropic/claude-opus-5")
             await handle.set_model_effort("radient", "auto", "low")
             assert app._effort_choice == _level(app) == "low"
+
+
+@pytest.mark.asyncio
+async def test_first_login_rehome_to_automatic_keeps_chosen_effort(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Repairing an unreachable model is not a deliberate pick of Auto effort."""
+    from local_operator.config import ConfigManager
+    from local_operator.paths import CONFIG_DIR_ENV
+    from local_operator.session.model_selection import SELECTED_MODEL_CUSTOM_TYPE
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+    from tests.unit.session.test_session import ScriptedStream
+
+    class FirstLoginController(EffortProviderController):
+        def login_providers(self):
+            return [*super().login_providers(), _FakeDef("radient", "Radient", None, ("auto",))]
+
+        def is_usable(self, provider):
+            return provider == "radient"
+
+        def has_any_credential(self, provider):
+            return self.is_usable(provider)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    transcript_path = tmp_path / "synthetic-rehome"
+    session = Session(
+        model=build_model_spec("anthropic", "claude-opus-5"),
+        stream_fn=ScriptedStream([]),
+        tools=[],
+        transcript=Transcript(transcript_path),
+        system_blocks_provider=lambda: [],
+    )
+    app = OperatorApp(lambda: _factory(session), provider_controller=FirstLoginController())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        await _submit(pilot, app, "/effort low")
+        assert _level(app) == session.chosen_effort == app._effort_choice == "low"
+
+        # The sign-in has set the target default. The repair itself must go
+        # through the real slash dispatch and owner's model selection writer.
+        config = ConfigManager(tmp_path)
+        config.set_config_value("hosting", "radient")
+        config.set_config_value("model_name", "auto")
+        receipt = app._rehome_stranded_session("radient")
+        assert receipt == "Switched to radient/auto — not signed in to anthropic."
+        assert session.model_label == "radient/auto"
+        in_force = (_level(app), session.chosen_effort, app._effort_choice)
+
+    # App teardown flushes the owner's queued write; read it back from disk.
+    stored = Transcript(transcript_path).latest_custom(SELECTED_MODEL_CUSTOM_TYPE)
+    assert stored is not None and stored["selector"] == "radient/auto"
+    assert (*in_force, stored["effort"]) == ("low", "low", "low", "low")
 
 
 @pytest.mark.asyncio
