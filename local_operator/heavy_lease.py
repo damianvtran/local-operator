@@ -546,8 +546,72 @@ def _logical_lines(command: str) -> list[str] | None:
 #: the operand when it is attached (``>f``, ``2>/dev/null``, ``<<EOF``). shlex
 #: does not treat ``<``/``>`` as punctuation, so ``2>&1`` arrives as ``2>``,
 #: ``&``, ``1`` and ``> f`` as ``>``, ``f``; :func:`_drop_redirections`
-#: reassembles those.
-_REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|<<<|<<-|<<|<>|>|<)(.*)", re.DOTALL)
+#: reassembles those. The attached operand never contains whitespace or a
+#: separator character (only a fallback ``2>&1``'s ``&1``/``&-``): shlex
+#: removes quotes, so a quoted ``bash -c '> /tmp/o; pytest tests/'`` body is
+#: ONE token, and an unbounded operand once matched (and dropped) all of it.
+_REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|<<<|<<-|<<|<>|>\||>|<)(&(?:\d+|-)|[^\s;&|()]*)")
+
+#: Stand-ins for a QUOTED or backslash-escaped ``>``/``<`` while a line is
+#: lexed (see :func:`_mark_line`). NUL can never occur in a shell word, so the
+#: stand-ins cannot collide with real input and restore unambiguously.
+_QUOTED_REDIRECT_CHARS = {">": "\0g", "<": "\0l"}
+
+
+def _mark_line(line: str) -> str:
+    """``line`` with quoted ``<``/``>`` masked and a glued ``&>`` made unambiguous.
+
+    Why: posix shlex drops quotes, so after lexing a quoted ``'>'`` (an
+    argument: ``make '>' test``) and a ``bash -c '> /tmp/o; pytest tests/'``
+    body are indistinguishable from a redirection, and dropping them hid the
+    heavy word beside them. Only an UNQUOTED operator is a redirection in the
+    shell, so a quoted or ``\\``-escaped ``<``/``>`` is replaced by a stand-in
+    here and restored after :func:`_drop_redirections`. A ``bash -c`` body
+    therefore reaches its own classification intact, where its unquoted
+    redirections are dropped in turn.
+
+    Also: ``&>f`` (stdout+stderr) lexes as ``&``, ``>f`` exactly like the
+    background ``cmd & >f next``, which is two commands. Only a GLUED,
+    unquoted ``&>`` is the operator, so it is rewritten to `` >`` here and
+    every ``&`` token left after lexing is a real separator. ``&&>``, ``|&>``
+    and ``>&``/``<&`` keep their ``&`` as the shell's lexer does (``&&``,
+    ``|&`` and fd duplication are read first). Expects a quote-balanced line
+    from :func:`_logical_lines`; linear, no subprocess.
+    """
+    out: list[str] = []
+    in_single = in_double = False
+    i, n = 0, len(line)
+    while i < n:
+        char = line[i]
+        if char == "\\" and not in_single:
+            escaped = line[i + 1 : i + 2]
+            out.append(char + _QUOTED_REDIRECT_CHARS.get(escaped, escaped))
+            i += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif in_single or in_double:
+            char = _QUOTED_REDIRECT_CHARS.get(char, char)
+        elif line[i : i + 2] in ("&&", "|&", ">&", "<&"):
+            out.append(line[i : i + 2])  # read as one operator: `&` is not `&>`'s
+            i += 2
+            continue
+        elif line[i : i + 2] == "&>":
+            char = " "  # `&>f`/`&>>f` -> ` >f`: the `&` belongs to the redirection
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _unmark(token: str) -> str:
+    """Restore the quoted ``<``/``>`` :func:`_mark_line` masked."""
+    if "\0" not in token:
+        return token
+    for char, stand_in in _QUOTED_REDIRECT_CHARS.items():
+        token = token.replace(stand_in, char)
+    return token
 
 
 def _drop_redirections(tokens: list[str]) -> list[str]:
@@ -565,27 +629,25 @@ def _drop_redirections(tokens: list[str]) -> list[str]:
     so no family's verdict may legitimately depend on them; stripping them
     once here also keeps ``2>&1``'s ``&`` from splitting a stray segment and
     lets a leading redirection (``2>/dev/null pytest x``) reach the program.
-    Only tokens are removed and no separator is ever consumed, so a heavy
+    Only redirection tokens and their operands are removed; a separator token
+    (``&`` included: :func:`_mark_line` already turned a glued ``&>`` into
+    `` >``) is never consumed, and a token holding whitespace or a separator
+    character (a quoted ``bash -c`` body) is never a redirection, so a heavy
     word outside a redirection is never hidden.
 
     Recognised: ``2>&1``, ``>&2``, ``>f``, ``>>f``, ``1>f``, ``2>f``, ``&>f``,
     ``&>>f``, ``<f``, ``>|f``, here-doc/here-string operators, and the spaced
     forms (``> f``, ``2> f``, ``>> f``, ``< f``). A process substitution
     (``<(cmd)``) keeps its body: only the operator goes, since ``(`` is a
-    separator. Limit: posix shlex drops quotes, so a quoted lone ``'>'``
-    argument is read as a redirection too; such an argument is not a test
-    target or build script any family classifies.
+    separator. A quoted ``'>'`` is an argument, not a redirection: the
+    tokens arrive with quoted ``<``/``>`` masked by :func:`_mark_line`.
+    Limit: an attached operand with quoted whitespace (``>"/tmp/a b"``) is
+    kept as a word, which errs toward leasing.
     """
     out: list[str] = []
     i, n = 0, len(tokens)
     while i < n:
         token = tokens[i]
-        follower = tokens[i + 1] if i + 1 < n else None
-        if token == "&" and follower is not None and follower.startswith(">"):
-            # `&>f` / `&>>f` (stdout+stderr): shlex split the `&` off; it is
-            # part of the redirection, not a background separator.
-            i += 1
-            continue
         match = _REDIRECTION.fullmatch(token)
         if match is None:
             out.append(token)
@@ -613,7 +675,7 @@ def _segments(command: str) -> list[list[str]]:
         if lines is None:
             raise ValueError("unbalanced quote")
         for line in lines:
-            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
+            lexer = shlex.shlex(_mark_line(line), posix=True, punctuation_chars=";&|()")
             lexer.whitespace_split = True
             lexer.commenters = ""  # comments were dropped, quote-aware, above
             tokens.extend(lexer)
@@ -630,7 +692,7 @@ def _segments(command: str) -> list[list[str]]:
         if token in _SEPARATORS:
             segments.append([])
         else:
-            segments[-1].append(token)
+            segments[-1].append(_unmark(token))
     return [segment for segment in segments if segment]
 
 

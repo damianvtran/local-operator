@@ -839,7 +839,9 @@ def test_redirected_run_without_explicit_workers_uses_repo_addopts() -> None:
 def test_redirections_drop_only_redirection_tokens() -> None:
     drop = heavy_lease._drop_redirections
     assert drop(["p", "F.py", "2>", "&", "1", "|", "grep", "x"]) == ["p", "F.py", "|", "grep", "x"]
-    assert drop(["p", "&", ">f", "&&", "q"]) == ["p", "&&", "q"]
+    # A lone `&` token is always a separator here: a glued `&>f` never reaches
+    # this function as `&`, `>f` (see the `&>` tests below).
+    assert drop(["p", "&", ">f", "&&", "q"]) == ["p", "&", "&&", "q"]
     assert drop(["p", ">", "f", "a.py"]) == ["p", "a.py"]
     # The operand never swallows a separator; `&` alone stays a separator.
     assert drop(["p", ">", "\n", "q"]) == ["p", "\n", "q"]
@@ -847,6 +849,76 @@ def test_redirections_drop_only_redirection_tokens() -> None:
     # Process substitution keeps its body for classification.
     assert drop(["diff", "<", "(", "pnpm", "build", ")"]) == ["diff", "(", "pnpm", "build", ")"]
     assert heavy_lease.is_heavy("diff <(pnpm build) x") == heavy_lease.HeavyClass("pnpm build")
+
+
+#: Review round 1, R1 (BLOCKER): shlex removes quotes, so a `bash -c` body
+#: that STARTS with a redirection arrives as one token (`> /tmp/o; pytest
+#: tests/`) and the unbounded attached operand matched and dropped all of it.
+#: Each was heavy on main and light on 4a8f16d7f; each must be heavy.
+REDIRECT_LED_SHELL_BODIES = [
+    ("bash -c '> /tmp/o; pytest tests/'", "pytest <directory>"),
+    ("bash -c '>/tmp/build.log; pnpm build >> /tmp/build.log 2>&1'", "pnpm build"),
+    ('bash -c ">/tmp/o; make test-affected"', "make test"),
+    ("bash -c '>&2 echo start; pytest tests/'", "pytest <directory>"),
+    ('bash -c "2>&1; tsc"', "tsc"),
+    ("bash -c '2>/dev/null; pnpm test'", "pnpm test"),
+    ("bash -c '> out.log 2>&1 && pytest tests/'", "pytest <directory>"),
+    ("timeout 600 bash -c '>/tmp/log 2>&1; make test'", "make test"),
+    ("nohup bash -c '>/tmp/o; cargo build' &", "cargo build"),
+    # Light on main too (the leading redirect was read as the program).
+    ('sh -c "2>/dev/null pnpm build"', "pnpm build"),
+]
+
+
+@pytest.mark.parametrize("command,reason", REDIRECT_LED_SHELL_BODIES)
+def test_shell_c_body_led_by_a_redirection_is_classified(command: str, reason: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass(reason), command
+
+
+def test_redirection_never_swallows_a_multi_word_or_separator_token() -> None:
+    """The attached operand is bounded: no whitespace, no separator character."""
+    drop = heavy_lease._drop_redirections
+    for token in ("> /tmp/o; pytest tests/", ">/tmp/o;pytest", "2>&1; tsc", ">a|b", ">(x)"):
+        assert drop(["bash", "-c", token]) == ["bash", "-c", token], token
+    # The bounded forms still drop, including a fallback-split `2>&1` / `>&-`.
+    assert drop(["p", "2>&1", ">&-", ">/tmp/o.log", "<<EOF", ">|f", "x.py"]) == ["p", "x.py"]
+
+
+@pytest.mark.parametrize(
+    "command,reason",
+    [
+        # Review round 1, R2: a QUOTED `>`/`<` is an argument, never a
+        # redirection, so it neither vanishes nor swallows the next word.
+        ("make '>' test", "make test"),
+        ('make ">" test', "make test"),
+        ("make '<' test", "make test"),
+        ("make \\> test", "make test"),
+        ("pytest -n 0 x.py '>' tests/", "pytest <directory>"),
+        ('pytest -n 0 x.py ">tests/"', "pytest <directory>"),
+        ("pytest -n 0 x.py -c '>' tests/", "pytest <directory>"),
+        ("pytest -n 0 x.py --deselect '>' tests/unit", "pytest <directory>"),
+    ],
+)
+def test_quoted_redirection_characters_are_arguments(command: str, reason: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass(reason), command
+    # An unquoted operator right after a quoted one is still a redirection.
+    assert heavy_lease._segments("echo '>' >/tmp/o") == [["echo", ">"]]
+
+
+def test_only_a_glued_ampersand_joins_a_redirection() -> None:
+    """Review round 1, R3: `cmd & >f next` is two commands; `cmd &>f` is one."""
+    assert heavy_lease._segments("cmd & >f pytest tests/") == [["cmd"], ["pytest", "tests/"]]
+    assert heavy_lease.is_heavy("cmd & >f pytest tests/") == heavy_lease.HeavyClass(
+        "pytest <directory>"
+    )
+    assert heavy_lease._segments("cmd&>f x") == [["cmd", "x"]]
+    assert heavy_lease._segments("cmd &>>f x") == [["cmd", "x"]]
+    # `&&`, `|&` and fd duplication keep their `&`, as the shell lexes them.
+    assert heavy_lease._segments("a &&>f b") == [["a"], ["b"]]
+    assert heavy_lease._segments("a |&>f b") == [["a"], ["b"]]
+    assert heavy_lease._segments("a 2>&1 b") == [["a", "b"]]
+    # A quoted `&>` is not an operator.
+    assert heavy_lease._segments("echo '&>f' x") == [["echo", "&>f", "x"]]
 
 
 def test_shallow_guess_judges_pytest_like_a_resolved_one() -> None:
