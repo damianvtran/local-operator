@@ -34,5 +34,7 @@ With a **share (write)** grant on a specific vault, blindly share an existing cr
 
 ## Refusals & revocation
 
-On missing access or write grant, the user runs `lop vault connect`, checks the fingerprint, and
-approves; then retry once. On `"isn't available yet"`, stop. Revoke access under **Agent access**.
+On a new native device, run `lop vault enroll`; sign in to the same Team in Console on that device.
+Run `lop vault connect`, compare fingerprints, approve, then retry once. Revoke in **Agent access**.
+For existing grants, `lop vault connect --sync` is read-only: native uses **Sync approved access**
+in Console; legacy is browser-free. On `"isn't available yet"`, stop.

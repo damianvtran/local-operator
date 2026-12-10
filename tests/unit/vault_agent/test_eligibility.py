@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+import io
+import json
 import time
+from functools import partial
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
+import requests
 
 from local_operator.hub_org import eligibility as hub
-from local_operator.vault_agent import eligibility
+from local_operator.providers.auth_store import AuthStore
+from local_operator.vault_agent import (
+    cli,
+    crypto,
+    eligibility,
+    handoff,
+    keys,
+    resolve,
+    trust,
+    wire,
+)
 
+from ._v21_harness import DLG_V2, EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
 from .conftest import ENDPOINT, TENANT, Transport, make_client
 
 BASE = "https://api.example.test/v1"
@@ -147,6 +164,321 @@ def test_refresh_opens_on_an_approved_member_with_delegations(config_dir, refres
     assert eligibility.gate(config_dir) is not None
 
 
+def _team_membership_answer():
+    membership = {
+        "tenant_id": TENANT_V2,
+        "tenant_name": "Acme",
+        "role": "member",
+        "status": "active",
+        "plan": {"status": "active"},
+    }
+    return 200, {"msg": "ok", "result": {"memberships": [membership]}}
+
+
+def _enroll_fixture_device(config_dir, state):
+    authority = FixtureAuthority()
+    anchor = authority.anchor()
+    bootstrap = anchor.verify_bootstrap(authority.make_bootstrap(), config_dir=config_dir, now=NOW)
+    receipt = anchor.verify_endpoint_receipt(
+        authority.sign_endpoint_receipt(pk32=authority.dev_pk, state=state),
+        bootstrap=bootstrap,
+        expected_pk32=authority.dev_pk,
+        config_dir=config_dir,
+        now=NOW,
+    )
+    keys.store_seed(receipt.eid, authority.dev_seed, config_dir)
+    eligibility.write_enrollment(
+        config_dir,
+        eligibility.Enrollment(
+            eid=receipt.eid,
+            tenant_id=receipt.tenant,
+            ae=receipt.ae,
+            row_rev=receipt.row_rev,
+            tm_inc=receipt.tm_inc,
+            generation=receipt.generation,
+            key_fingerprint=keys.fingerprint_for_seed(authority.dev_seed),
+            state=receipt.state,
+        ),
+    )
+
+
+@pytest.fixture
+def signed_gen2_person(config_dir, monkeypatch, request):
+    """Only HTTP is faked: read the OAuth row and verify the Authority receipt."""
+    state = getattr(request, "param", "active")
+    if state is not None:
+        _enroll_fixture_device(config_dir, state)
+    access_token = "oauth-fixture"
+    store = AuthStore(config_dir / "auth.db", config_dir=config_dir)
+    try:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": "fixture-vault-account",
+                "access": access_token,
+                "expires": int(time.time() * 1000) + 3_600_000,
+            },
+        )
+    finally:
+        store.close()
+    monkeypatch.setenv("RADIENT_API_BASE_URL", BASE)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+
+    transport = Transport(answers=[_team_membership_answer()])
+
+    def request(_session, method, url, **kwargs):
+        assert url.startswith(BASE + "/")
+        assert kwargs["headers"]["Authorization"] == f"Bearer {access_token}"
+        assert kwargs["allow_redirects"] is False
+        answer = transport(method, url, **kwargs)
+        response = requests.Response()
+        response.status_code = answer.status_code
+        response.url = url
+        response._content = answer.content
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    return transport
+
+
+def _native_status_body(**fields):
+    return {
+        **_status_body(tenant_id=TENANT_V2, vault_principal={"state": "none"}, **fields),
+        "custody": {
+            "generation": 2,
+            "human_auth_mode": "console_session",
+            "assertion_required": False,
+        },
+        "delegations_available": False,
+    }
+
+
+def test_gen2_eligible_with_no_legacy_principal(config_dir, signed_gen2_person) -> None:
+    transport = signed_gen2_person
+    assert eligibility.gate(config_dir) is None
+    transport.answers.append((200, _native_status_body()))
+
+    observation = cli._refresh(config_dir)
+
+    assert [call["url"] for call in transport.calls] == [
+        f"{BASE}/me/memberships",
+        f"{BASE}/vaults/status",
+    ]
+    assert transport.calls[1]["params"] == {"tenant_id": TENANT_V2}
+    assert hub.eligible_orgs(config_dir) == [hub.OrgRef(TENANT_V2, "Acme", "member")]
+    assert observation.state == "open"
+    gate = eligibility.gate(config_dir)
+    assert gate is not None and gate.is_gen2 and gate.endpoint_id == EID_V2
+
+
+@pytest.mark.parametrize("signed_gen2_person", [None], indirect=True)
+def test_unenrolled_native_device_is_directed_to_enroll(config_dir, signed_gen2_person) -> None:
+    signed_gen2_person.answers.append((200, _native_status_body()))
+    err = io.StringIO()
+    assert cli.connect(config_dir, open_browser=False, err=err) == cli.EXIT_NOT_CONNECTED
+    assert err.getvalue().strip() == "lop vault enroll"
+    assert eligibility.gate(config_dir) is None
+    assert not signed_gen2_person.answers
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_native_cli_handoff_checks_authority_before_connected(
+    config_dir, signed_gen2_person, monkeypatch, sync
+) -> None:
+    from .test_agent_handoff import seal
+
+    auth = FixtureAuthority()
+    transport = signed_gen2_person
+    transport.answers.extend(
+        [
+            (200, _native_status_body()),
+            (200, auth.make_bootstrap()),
+            (200, auth.sign_challenge(op_kind="resolve")),
+        ]
+    )
+    monkeypatch.setattr(
+        resolve,
+        "native_resolve_challenge",
+        partial(resolve.native_resolve_challenge, trust_anchor=auth.anchor(), clock=lambda: NOW),
+    )
+    requests_seen = []
+
+    def browser_fixture(url):
+        requests_seen.append(url)
+        parsed = urlsplit(url)
+        assert (parsed.scheme, parsed.netloc, parsed.path) == (
+            "https",
+            "console.radienthq.com",
+            "/dashboard/vaults/delegate",
+        )
+        assert parse_qs(parsed.query) == {"eid": [EID_V2]}
+        request = json.loads(crypto.b64url_decode_strict(parsed.fragment.split("=", 1)[1]))
+        assert request["mode"] == ("sync" if sync else "connect")
+        assert request["ae"] == 1 and request["tm_inc"] == 1
+        assert crypto.verify_ed25519_strict(
+            auth.dev_pk,
+            handoff.signed_intent_bytes(request),
+            crypto.b64url_decode_strict(request["sig"]),
+        )
+        now = int(time.time())
+        row = {
+            "id": DLG_V2,
+            "eid": EID_V2,
+            "ae": 1,
+            "tm_inc": 1,
+            "fingerprint": keys.fingerprint_for_seed(auth.dev_seed),
+            "vaults": [VAULT_V2],
+            "write": True,
+            "max_ttl": 600,
+            "state": "active",
+            "created_at": now,
+            "expires_at": now + 3600,
+        }
+        origin = f"http://127.0.0.1:{request['port']}"
+        with httpx.Client(trust_env=False) as client:
+            callback = f"{origin}/radient-vault/agent-connect"
+            assert client.get(callback).status_code == 200
+            assert (
+                client.post(
+                    callback,
+                    content=seal(request, [row]),
+                    headers={"Origin": origin, "Content-Type": "application/jose"},
+                ).status_code
+                == 204
+            )
+        return True
+
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.connect(config_dir, sync=sync, opener=browser_fixture, timeout=10, out=out, err=err)
+        == 0
+    )
+    assert len(requests_seen) == 1
+    assert "Connected until" in out.getvalue()
+    assert [call["url"].removeprefix(BASE) for call in transport.calls] == [
+        "/me/memberships",
+        "/vaults/status",
+        "/vaults/agent/bootstrap",
+        "/vaults/agent/challenge",
+    ]
+    proof = transport.calls[-1]["json"]
+    assert proof["delegation"] == DLG_V2
+    assert crypto.verify_ed25519_strict(
+        auth.dev_pk,
+        wire.challenge_req_sig_message(
+            op_kind="resolve", vault=VAULT_V2, delegation_id=DLG_V2, eid=EID_V2, ts_unix=NOW
+        ),
+        crypto.b64url_decode_strict(proof["sig"]),
+    )
+    assert (
+        eligibility.read_grants(
+            config_dir,
+            tenant_id=TENANT_V2,
+            endpoint_id=EID_V2,
+            fingerprint=keys.fingerprint_for_seed(auth.dev_seed),
+            expected_ae=1,
+            expected_tm_inc=1,
+            min_generation=2,
+        )[0].delegation_id
+        == DLG_V2
+    )
+
+    # A subsequent authority refusal must not report a still-present cached
+    # candidate as connected or fall back to legacy route 29.
+    transport.answers.extend(
+        [
+            _team_membership_answer(),
+            (200, _native_status_body()),
+            (200, auth.make_bootstrap()),
+            (403, {"code": "delegation_required"}),
+        ]
+    )
+    status = io.StringIO()
+    assert cli.status(config_dir, as_json=True, out=status) == 0
+    body = json.loads(status.getvalue())
+    assert body["connected"] is False and body["state"] == "unknown"
+    assert not transport.answers
+    assert all("/vault-delegations" not in call["url"] for call in transport.calls)
+
+
+@pytest.mark.parametrize(
+    ("org_fields", "state"),
+    [
+        ({"eligible": False}, "not_eligible"),
+        ({"tenant_state": "paused"}, "paused"),
+        ({"tenant_state": "frozen"}, "frozen"),
+        ({"tenant_state": "disabled"}, "disabled"),
+        ({"eligible": "true"}, "not_eligible"),
+    ],
+)
+def test_gen2_still_requires_enabled_eligible_tenant(
+    config_dir, signed_gen2_person, org_fields, state
+) -> None:
+    signed_gen2_person.answers.append((200, _native_status_body(**org_fields)))
+
+    assert cli._refresh(config_dir).state == state
+    assert eligibility.gate(config_dir) is None
+    assert not signed_gen2_person.answers
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"custody": None},
+        {"custody": {"generation": 1, "human_auth_mode": "popup_assertion"}},
+        {
+            "custody": {
+                "generation": 2,
+                "human_auth_mode": "console_session",
+                "assertion_required": True,
+            }
+        },
+        {"organizations": [{"tenant_id": "wrong", "eligible": True, "tenant_state": "enabled"}]},
+        {"organizations": 2},
+    ],
+)
+def test_gen2_bad_status_closes_prior_gate(config_dir, signed_gen2_person, invalid) -> None:
+    signed_gen2_person.answers.extend(
+        [(200, _native_status_body()), (200, {**_native_status_body(), **invalid})]
+    )
+    assert cli._refresh(config_dir).state == "open"
+    assert eligibility.gate(config_dir) is not None
+
+    assert eligibility.refresh(config_dir, boundary="explicit", force=True).state != "open"
+    assert eligibility.gate(config_dir) is None
+    assert not signed_gen2_person.answers
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"base_url": "https://wrong.example.test/v1"},
+        {"endpoint_id": "vep_" + "f" * 32},
+        {"enrollment_ae": 2},
+        {"enrollment_tm_inc": 0},
+        {"enrollment_row_rev": True},
+        {"checked_at": float("nan")},
+        {"checked_at": time.time() - eligibility.REFRESH_TTL_SECONDS - 5},
+    ],
+)
+def test_native_gate_rejects_unbound_or_stale_local_status(
+    config_dir, signed_gen2_person, changes
+) -> None:
+    signed_gen2_person.answers.append((200, _native_status_body()))
+    assert cli._refresh(config_dir).state == "open"
+    assert eligibility.gate(config_dir) is not None
+    _rewrite(config_dir, **changes)
+    assert eligibility.gate(config_dir) is None
+
+
+@pytest.mark.parametrize("signed_gen2_person", ["paused", "revoked"], indirect=True)
+def test_gen2_closes_for_signed_inactive_endpoint(config_dir, signed_gen2_person) -> None:
+    assert cli._refresh(config_dir).state == "no_endpoint"
+    assert eligibility.gate(config_dir) is None
+    assert [call["url"] for call in signed_gen2_person.calls] == [f"{BASE}/me/memberships"]
+
+
 @pytest.mark.parametrize(
     ("body", "state"),
     [
@@ -249,6 +581,9 @@ def test_explicit_refresh_after_hub_refresh_reports_paused_on_canceled_trial(
 
     if use_gen2_enrollment:
         eid = "vep_" + "a" * 32
+        trust.check_and_advance_hwm(
+            config_dir, generation=2, krl_epoch=1, floor_serial=1, eid=eid, row_rev=1, ae=1
+        )
         eligibility.write_enrollment(
             config_dir,
             eligibility.Enrollment(
@@ -390,6 +725,64 @@ def test_hub_boundaries_refresh_the_vault_gate_only_for_a_team_account(
 
 
 # -- extended Grant scope & write-grant selection (S-10) ------------------------
+
+
+@pytest.fixture
+def native_candidate():
+    gate = eligibility.Gate(
+        TENANT_V2, EID_V2, "Acme", generation=2, ae=2, tm_inc=3, key_fingerprint="c" * 64
+    )
+    row = {
+        "id": DLG_V2,
+        "eid": EID_V2,
+        "ae": 2,
+        "tm_inc": 3,
+        "fingerprint": gate.key_fingerprint,
+        "vaults": [VAULT_V2],
+        "write": True,
+        "max_ttl": 3600,
+        "state": "active",
+        "created_at": NOW - 60,
+        "expires_at": NOW + 3600,
+    }
+    return gate, row
+
+
+def test_native_grant_metadata_is_explicit_and_empty_is_valid(native_candidate) -> None:
+    gate, row = native_candidate
+    (grant,) = eligibility.decode_native_grants([row], gate=gate, now=NOW)
+    assert grant.tenant_id == TENANT_V2 and grant.endpoint_id == EID_V2
+    assert (grant.ae, grant.tm_inc, grant.key_fingerprint) == (2, 3, gate.key_fingerprint)
+    assert grant.vault_ids == (VAULT_V2,) and grant.write and not grant.tenant_wide
+    assert grant.max_share_ttl_seconds == 3600
+    assert eligibility.decode_native_grants([], gate=gate, now=NOW) == []
+    with pytest.raises(ValueError):
+        eligibility.decode_native_grants([row, row], gate=gate, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"eid": "vep_" + "0" * 32},
+        {"ae": 1},
+        {"tm_inc": True},
+        {"tm_inc": 2},
+        {"fingerprint": "f" * 64},
+        {"vaults": []},
+        {"vaults": [VAULT_V2, VAULT_V2]},
+        {"tenant_id": "wrong"},
+        {"tenant_wide": False},
+        {"state": "revoked"},
+        {"expires_at": NOW},
+        {"expires_at": NOW + 86_401},
+        {"write": False},
+        {"max_ttl": 2_592_001},
+    ],
+)
+def test_native_grant_metadata_rejects_invalid_rows(native_candidate, change) -> None:
+    gate, row = native_candidate
+    with pytest.raises(ValueError):
+        eligibility.decode_native_grants([{**row, **change}], gate=gate, now=NOW)
 
 
 def test_legacy_agent_access_json_loads_with_safe_read_only_defaults(config_dir) -> None:

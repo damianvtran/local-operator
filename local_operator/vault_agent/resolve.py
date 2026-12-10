@@ -514,7 +514,7 @@ def _format_unix_rfc3339(ts_unix: int) -> str | None:
     return datetime.fromtimestamp(ts_unix, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _resolve_item_v2(
+def native_resolve_challenge(
     config_dir: Path,
     *,
     gate: eligibility.Gate,
@@ -522,15 +522,20 @@ def _resolve_item_v2(
     seed: bytes,
     client: VaultClient,
     vault_id: str,
-    item_id: str,
-    trust_anchor: trust.TrustAnchor | None,
-    clock: Callable[[], float],
-    ephemeral_key_factory: Callable[[], tuple[Any, bytes]],
-    op_id_override: str | None,
-) -> Resolved:
-    """Gen 2 v2.1 blind resolve: device-signed challenge + ephemeral P-256 rk + sig-before-HPKE."""
+    trust_anchor: trust.TrustAnchor | None = None,
+    clock: Callable[[], float] = time.time,
+) -> tuple[trust.TrustAnchor, trust.VerifiedChallenge]:
+    """Verify a current Authority admission without submitting a resolve or releasing data."""
 
-    if not gate.is_gen2 or not grant.is_gen2 or grant.tenant_wide or grant.ae != gate.ae:
+    if (
+        not gate.is_gen2
+        or not grant.is_gen2
+        or grant.tenant_wide
+        or (grant.tenant_id, grant.endpoint_id, grant.ae, grant.tm_inc, grant.key_fingerprint)
+        != (gate.tenant_id, gate.endpoint_id, gate.ae, gate.tm_inc, gate.key_fingerprint)
+        or keys.fingerprint_for_seed(seed) != gate.key_fingerprint
+        or eligibility.grant_expired(grant, now=clock())
+    ):
         raise VaultAgentRefusal("delegation_required", NOT_CONNECTED)
     if vault_id not in grant.vault_ids:
         raise VaultAgentRefusal(
@@ -598,6 +603,35 @@ def _resolve_item_v2(
         )
     except trust.TrustError as exc:
         raise VaultAgentRefusal(exc.code, str(exc)) from None
+
+    return anchor, chal
+
+
+def _resolve_item_v2(
+    config_dir: Path,
+    *,
+    gate: eligibility.Gate,
+    grant: eligibility.Grant,
+    seed: bytes,
+    client: VaultClient,
+    vault_id: str,
+    item_id: str,
+    trust_anchor: trust.TrustAnchor | None,
+    clock: Callable[[], float],
+    ephemeral_key_factory: Callable[[], tuple[Any, bytes]],
+    op_id_override: str | None,
+) -> Resolved:
+    """Gen 2 v2.1 blind resolve: device-signed challenge + ephemeral P-256 rk + sig-before-HPKE."""
+    anchor, chal = native_resolve_challenge(
+        config_dir,
+        gate=gate,
+        grant=grant,
+        seed=seed,
+        client=client,
+        vault_id=vault_id,
+        trust_anchor=trust_anchor,
+        clock=clock,
+    )
 
     # 3. Fresh per-operation ephemeral P-256 key rk + signed resolve request.
     rk_priv, rk_sec1 = ephemeral_key_factory()
@@ -789,6 +823,7 @@ def resolve_item(
         endpoint_id=gate.endpoint_id,
         fingerprint=fingerprint,
         expected_ae=expected_ae,
+        expected_tm_inc=gate.tm_inc if gate.is_gen2 else None,
         min_generation=min_gen,
     )
     grant: eligibility.Grant | None = None
@@ -805,6 +840,10 @@ def resolve_item(
 
     client: VaultClient | None = None
     if grant is None:
+        if gate.is_gen2:
+            # Only the Console handoff can populate native candidates. Never
+            # send a native endpoint to the legacy delegation catalogue.
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
         # Refresh route-29 delegations once when the cache predates multi-grant
         # scope caching or does not yet carry a grant covering ``vault_id``.
         try:
@@ -966,7 +1005,9 @@ def pick_up_all(
     expected_ae: int | None = None,
     min_generation: int = 1,
 ) -> list[eligibility.Grant]:
-    """One route-29 read (every page) returning all matching live grants."""
+    """One Gen 1 route-29 read (every page) returning all matching grants."""
+    if min_generation >= 2 or wire.ENDPOINT_ID_V2_RE.fullmatch(endpoint_id):
+        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
 
     rows = client.list_delegations(tenant_id)
     return eligibility.select_grants(

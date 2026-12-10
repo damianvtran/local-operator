@@ -325,8 +325,9 @@ def prepare_share(
 ) -> PreparedShare:
     """Validate arguments, gate, seed, and write grant BEFORE operator confirmation.
 
-    Reads ZERO secret bytes from ``lop secret``. May perform one metadata-only
-    route-29 refresh if ``agent_access.json`` predates scope caching or holds no
+    Reads ZERO secret bytes from ``lop secret``. Gen 2 uses only locally synced
+    Console candidates. Gen 1 may perform one metadata-only route-29 refresh
+    if ``agent_access.json`` predates scope caching or holds no
     cached write grant for ``(vault_id, ttl_seconds)``. When ``vault_id`` is
     omitted and the agent has write access to exactly one vault, defaults to it.
     When ``ttl_seconds`` is ``None``, defaults to the selected grant's
@@ -398,6 +399,8 @@ def prepare_share(
     if seed is None:
         raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
     fingerprint = keys.fingerprint_for_seed(seed)
+    if gate.is_gen2 and fingerprint != gate.key_fingerprint:
+        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
 
     expected_ae = gate.ae if gate.is_gen2 else None
     min_gen = 2 if gate.is_gen2 else 1
@@ -407,6 +410,7 @@ def prepare_share(
         endpoint_id=gate.endpoint_id,
         fingerprint=fingerprint,
         expected_ae=expected_ae,
+        expected_tm_inc=gate.tm_inc if gate.is_gen2 else None,
         min_generation=min_gen,
     )
     vault: str | None = None
@@ -424,6 +428,14 @@ def prepare_share(
             raise _ambiguous_write_vault_refusal(cached_write_vaults)
 
     if grant is None or vault is None or effective_ttl is None:
+        if gate.is_gen2:
+            if not cached:
+                raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+            if not raw_vault and not eligibility.live_write_vault_ids(cached):
+                raise _no_any_write_grant_refusal()
+            raise _no_write_grant_refusal(
+                cached, vault_id=vault or raw_vault, ttl_seconds=requested_ttl
+            )
         # Refresh route-29 delegations when the cache predates S-10 scope fields
         # or does not carry a matching write grant yet.
         try:
