@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "procesos residuales detenidos: los procesos que el comando dejó en ejecución seguían presentes {grace} s después de que terminara, así que se les envió SIGTERM (y luego SIGKILL) y la ranura se liberó cuando desaparecieron",
+  "cli.heavy_runner.holder_subagent": "{who} (subagente de la sesión {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (subagente “{label}” de la sesión {owner})"
+}

@@ -6640,22 +6640,41 @@ def read_origin(root: Path, session_id: str) -> dict[str, Any] | None:
     is a symlink: a dangling ``ln -sf`` raised ``FileNotFoundError`` and so
     read as "operator-opened" (review R2-MAJOR-2). A symlink is unreadable
     here — neither human nor a lineage pointer.
+
+    Also opened ``O_NONBLOCK`` and read only when it is a REGULAR file of at
+    most :data:`_ORIGIN_MAX_BYTES`: the heavy lease reads this marker while a
+    caller waits on the slot (PR #5071 S-4), and a FIFO planted as
+    ``origin.json`` blocked the open (and so the whole queue) forever, while an
+    unbounded file had no read cap. Either is unreadable here, like a symlink.
     """
     directory = root / "sessions" / session_id
     if os.path.islink(directory):
         return None
     try:
-        fd = os.open(directory / "origin.json", os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(
+            directory / "origin.json", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        )
     except FileNotFoundError:
         return {} if os.path.isdir(directory) else None
     except OSError:
         return None
     try:
-        with os.fdopen(fd, encoding="utf-8") as fh:
-            value = json.load(fh)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _ORIGIN_MAX_BYTES:
+                return None
+            data = fh.read(_ORIGIN_MAX_BYTES + 1)
+        if len(data) > _ORIGIN_MAX_BYTES:
+            return None  # grew past the cap between fstat and read
+        value = json.loads(data.decode("utf-8"))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+#: :func:`read_origin`'s size cap. A real marker is a few hundred bytes
+#: (origin, label, parent, a timestamp); 64 KiB is two orders above that.
+_ORIGIN_MAX_BYTES = 64 * 1024
 
 
 def session_lineage(

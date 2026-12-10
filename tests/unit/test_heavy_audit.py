@@ -762,3 +762,96 @@ def test_owner_lookup_refuses_unsafe_ids_and_stops_on_a_cycle(tmp_path: Path) ->
     assert heavy_lease.session_owner(config, "a") == ("b", "two words")
     # A top-level session (no origin.json) is its own owner: nothing to add.
     assert heavy_lease.session_owner(config, "nobody") == ("", "")
+
+
+# -- PR #5071 review round 1 -------------------------------------------------------------
+
+
+def test_a_fork_is_its_own_owner_and_a_subagent_of_a_fork_is_credited_to_it(
+    tmp_path: Path,
+) -> None:
+    """S-3: every ``parent`` read as a delegation, so a fork (``origin: fork``,
+    which a session the mesh moved also is) showed as "subagent of" its source."""
+    config = tmp_path
+    _origin(config, "f0f0f0f0f0f0", origin="fork", label="moved", parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "f0f0f0f0f0f0") == ("", "")
+    _origin(config, "5ab5ab5ab5ab", origin="subagent", label="coder", parent="f0f0f0f0f0f0")
+    assert heavy_lease.session_owner(config, "5ab5ab5ab5ab") == ("f0f0f0f0f0f0", "coder")
+    # Deeper: subagent -> subagent -> fork stops at the fork, not its source.
+    _origin(config, "deeeeeeeeeee", origin="subagent", label="qa", parent="5ab5ab5ab5ab")
+    assert heavy_lease.session_owner(config, "deeeeeeeeeee") == ("f0f0f0f0f0f0", "qa")
+    # A marker with a parent but no origin is not a delegation either.
+    _origin(config, "0000000000aa", label="?", parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "0000000000aa") == ("", "")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_a_fifo_origin_never_blocks_a_take(tmp_path: Path) -> None:
+    """S-4: ``read_text()`` blocked forever opening a FIFO planted as
+    ``origin.json``, with the slot's lock held, on the caller's event loop."""
+    directory = tmp_path / "run" / "heavy-jobs"
+    session = tmp_path / "sessions" / "f1f0f1f0f1f0"
+    session.mkdir(parents=True)
+    fifo = session / "origin.json"
+    os.mkfifo(fifo)
+    taken: list[heavy_lease.Lease | None] = []
+    worker = threading.Thread(
+        target=lambda: taken.append(
+            heavy_lease.try_acquire(directory, 1, session_id="f1f0f1f0f1f0", command="make test")
+        ),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=10)
+    if worker.is_alive():
+        # Unblock the old code's open so the thread ends, then fail.
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        worker.join(timeout=10)
+        pytest.fail("try_acquire blocked on a FIFO origin.json")
+    (lease,) = taken
+    assert lease is not None
+    lease.release(exit_code=0)
+    assert _events(directory)[0].get("owner") is None
+
+
+def test_origin_reads_refuse_symlinks_and_oversized_markers(tmp_path: Path) -> None:
+    config = tmp_path
+    real = tmp_path / "elsewhere.json"
+    real.write_text(json.dumps({"origin": "subagent", "label": "x", "parent": "0123456789ab"}))
+    linked = config / "sessions" / "111111111111"
+    linked.mkdir(parents=True)
+    (linked / "origin.json").symlink_to(real)
+    assert heavy_lease.session_owner(config, "111111111111") == ("", "")
+    _origin(config, "222222222222", origin="subagent", label="x" * 70_000, parent="0123456789ab")
+    assert heavy_lease.session_owner(config, "222222222222") == ("", "")
+
+
+def test_the_owner_is_looked_up_before_the_slot_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-4: the lookup ran with the flock held, so a slow read held the slot."""
+    import fcntl
+
+    directory = tmp_path / "run" / "heavy-jobs"
+    directory.mkdir(parents=True)
+    locked_during_lookup: list[bool] = []
+
+    def spy(config: Path, session_id: str) -> tuple[str, str]:
+        fd = os.open(directory / "slot-0.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked_during_lookup.append(False)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            locked_during_lookup.append(True)
+        finally:
+            os.close(fd)
+        return "0123456789ab", "spy"
+
+    monkeypatch.setattr(heavy_lease, "session_owner", spy)
+    lease = heavy_lease.try_acquire(directory, 1, session_id="abcabcabcabc", command="make test")
+    assert lease is not None
+    lease.release(exit_code=0)
+    assert locked_during_lookup == [False]
+    assert _events(directory)[0]["owner"] == "0123456789ab"

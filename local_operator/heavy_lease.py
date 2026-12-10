@@ -38,6 +38,10 @@ Constraints this relies on:
   inherited copy (an nx/turbo daemon) cannot pin the slot. The only residual:
   such a daemon outliving a harness that died outright keeps the slot until it
   exits; ``fuser <config_dir>/run/heavy-jobs/slot-N.lock`` finds it.
+  A call the bash tool STOPPED (timeout, abort) with no scope to kill is the
+  exception: a nested ``heavy run`` payload may still be running there, so
+  the harness first waits, bounded, until no other process holds the lock
+  (:meth:`Lease.wait_unshared`).
 * A command that self-backgrounds (``(build &)``, ``nohup build &``) keeps
   the slot only until its shell exits, because of that same ``LOCK_UN``. The
   sessions guide forbids escaping the queue that way; the lease does not try
@@ -1563,6 +1567,94 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+#: How often :meth:`Lease.wait_unshared` re-checks who shares the lock.
+_SHARERS_POLL_S = 0.2
+
+
+def _fd_holds_lock(pid: int, fd_name: str) -> bool:
+    """Whether ``/proc/<pid>/fd/<fd_name>`` carries a granted flock (its fdinfo says so).
+
+    The kernel lists a lock in an fd's ``fdinfo`` only for the OPEN FILE
+    DESCRIPTION that holds it, so the slot holder's duplicates (the leased
+    command's, a nested ``heavy run`` payload's) show it, while a waiter's own
+    probe open of the same file (no lock) does not. Unreadable means "assume
+    it holds": this only ever makes a release wait, never frees a held slot.
+    """
+    try:
+        with open(f"/proc/{pid}/fdinfo/{fd_name}", encoding="ascii", errors="replace") as fh:
+            return any(line.startswith("lock:") for line in fh)
+    except OSError:
+        return True
+
+
+def lock_sharers(fd: int, path: Path, exclude: Iterable[int] = ()) -> set[int] | None:
+    """Pids OTHER than ``exclude`` holding the lock ``fd`` holds on ``path``; None if unknowable.
+
+    Linux: every ``/proc/<pid>/fd`` entry on the same (device, inode) whose
+    fdinfo shows the lock (:func:`_fd_holds_lock`); a name filter on the link
+    target first, so the scan stats only candidate entries, not every fd on
+    the host. Processes this user cannot inspect are skipped (they cannot hold
+    a descriptor this user's lease passed down). macOS: ``lsof -t <path>``,
+    which lists any opener (a waiter's brief probe included), so the answer
+    there can only over-count. None when neither is available.
+    """
+    skip = set(exclude)
+    try:
+        mine = os.fstat(fd)
+    except OSError:
+        return None
+    key = (mine.st_dev, mine.st_ino)
+    proc = Path("/proc")
+    if (proc / "self" / "fd").is_dir():
+        found: set[int] = set()
+        try:
+            entries = list(os.scandir(proc))
+        except OSError:
+            return None
+        for entry in entries:
+            if not entry.name.isdigit() or int(entry.name) in skip:
+                continue
+            pid = int(entry.name)
+            base = f"/proc/{pid}/fd"
+            try:
+                names = os.listdir(base)
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    if os.path.basename(os.readlink(f"{base}/{name}")) != path.name:
+                        continue
+                    other = os.stat(f"{base}/{name}")
+                except OSError:
+                    continue
+                if (other.st_dev, other.st_ino) == key and _fd_holds_lock(pid, name):
+                    found.add(pid)
+                    break
+        return found
+    import shutil
+    import subprocess
+
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return None
+    try:
+        done = subprocess.run(
+            [lsof, "-t", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = {int(word) for word in done.stdout.split() if word.isdigit()}
+    if done.returncode != 0 and not pids:
+        # lsof exits 1 both for "nobody has it open" and for its own errors;
+        # anything on stderr is the latter.
+        return set() if not done.stderr.strip() else None
+    return pids - skip
+
+
 class Lease:
     """One held slot. Release exactly once; closing the fd drops the flock."""
 
@@ -1607,6 +1699,34 @@ class Lease:
     def marker(self) -> str | None:
         """The :data:`HEAVY_LEASE_INHERITED_ENV` value for a child given :meth:`fileno`."""
         return None if self._fd is None else f"{self.slot}:{self._fd}"
+
+    def wait_unshared(self, timeout: float, *, sleep: Callable[[float], Any] = time.sleep) -> bool:
+        """Block until no OTHER process holds this slot's lock; False if ``timeout`` ran out.
+
+        For a holder that must not :meth:`release` (``LOCK_UN``, which frees
+        the slot for every duplicate) while something it started still runs on
+        the slot: the bash tool's stop of a heavy call with no scope to kill
+        (macOS, ``bash.heavy_jobs.scope=false``, a failed probe) kills only the
+        shell's group, and a nested ``heavy run`` payload in its own session
+        keeps going until that run's guardian stops it (up to
+        :data:`heavy_scope.SIGNAL_GRACE_S` + its SIGKILL). Releasing at the
+        shell's death handed the slot to the next job beside the live payload
+        (PR #5071 S-1: 10.0 s of overlap). When nobody's holders can be read
+        (:func:`lock_sharers` is None) it waits out the whole ``timeout``:
+        the bound is the guardian's own, so the payload is gone by then.
+        """
+        fd = self._fd
+        if fd is None:
+            return True
+        path = self._record_path.with_name(f"slot-{self.slot}.lock")
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            sharers = lock_sharers(fd, path, exclude=(os.getpid(),))
+            if sharers is not None and not sharers:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            sleep(min(_SHARERS_POLL_S, max(0.0, deadline - time.monotonic())))
 
     def __del__(self) -> None:
         # Safety net only: every caller releases explicitly. A Lease dropped on
@@ -1880,17 +2000,41 @@ _OWNER_MAX_DEPTH = 8
 _AGENT_LABEL_MAX = 60
 
 
-def _origin(sessions: Path, session_id: str) -> dict[str, Any]:
-    """``<sessions>/<id>/origin.json`` as a dict; ``{}`` on any problem."""
+#: The ``origin`` of a delegated session's ``origin.json``. Only this kind of
+#: ``parent`` is a delegation: a fork (``origin: fork``, including a session
+#: the mesh moved, network/mobility.py) also names a ``parent`` but is its own
+#: top-level session (the rule guardrails/evidence.py's subagent tree uses).
+_ORIGIN_SUBAGENT = "subagent"
+
+
+def _origin(config: Path, session_id: str) -> dict[str, Any]:
+    """``<config>/sessions/<id>/origin.json`` as a dict; ``{}`` on any problem.
+
+    Read through :func:`guardrails.provenance.read_origin`: ``O_NOFOLLOW``,
+    ``O_NONBLOCK``, regular files only and size-capped, because a caller
+    waiting for the slot reads it (PR #5071 S-4: ``read_text()`` followed a
+    symlink, blocked forever on a FIFO and had no size cap). Imported lazily:
+    the guardrail module is large and only this best-effort lookup needs it.
+    """
     if not _SESSION_ID.fullmatch(session_id):
         return {}
+    from local_operator.guardrails.provenance import read_origin
+
     try:
-        raw = json.loads(
-            (sessions / session_id / "origin.json").read_text(encoding="utf-8", errors="replace")
-        )
-    except (OSError, ValueError):
+        raw = read_origin(config, session_id)
+    except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
         return {}
     return raw if isinstance(raw, dict) else {}
+
+
+def _delegator(origin: Mapping[str, Any], session_id: str) -> str | None:
+    """The session that DELEGATED ``session_id`` (``origin: subagent`` only), else None."""
+    if origin.get("origin") != _ORIGIN_SUBAGENT:
+        return None
+    parent = origin.get("parent")
+    if not isinstance(parent, str) or not _SESSION_ID.fullmatch(parent) or parent == session_id:
+        return None
+    return parent
 
 
 def session_owner(config: Path, session_id: str) -> tuple[str, str]:
@@ -1898,31 +2042,45 @@ def session_owner(config: Path, session_id: str) -> tuple[str, str]:
 
     Read from the ``origin.json`` each delegated session directory carries
     (``{"origin": "subagent", "label": ..., "parent": <id>}``, see
-    ``divergence.origin_parent_session_id``), following ``parent`` up to the
-    session nobody delegated. Best-effort and bounded: an unreadable marker,
-    a cycle or :data:`_OWNER_MAX_DEPTH` hops stops at the last id reached, and
-    every failure means "not known", never an error on the lease path. The
-    label is whitespace-collapsed and cut to :data:`_AGENT_LABEL_MAX`
-    characters; it is the delegator's own short task name, not command text.
+    ``divergence.origin_parent_session_id``), following ``parent`` only while
+    the hop is a delegation (``origin == "subagent"``) and stopping at the
+    first session that is not one: a fork, or a session the mesh moved, names
+    a ``parent`` too but is its own owner, never "subagent of" its source.
+    Best-effort and bounded: an unreadable marker, a cycle or
+    :data:`_OWNER_MAX_DEPTH` hops stops at the last id reached, and every
+    failure means "not known", never an error on the lease path. The label is
+    whitespace-collapsed and cut to :data:`_AGENT_LABEL_MAX` characters; it
+    is the delegator's own short task name, not command text.
     """
     if not session_id:
         return "", ""
-    sessions = config / "sessions"
-    first = _origin(sessions, session_id)
-    parent = first.get("parent")
-    if not isinstance(parent, str) or not _SESSION_ID.fullmatch(parent) or parent == session_id:
+    first = _origin(config, session_id)
+    parent = _delegator(first, session_id)
+    if parent is None:
         return "", ""
     label = first.get("label")
     label = " ".join(label.split())[:_AGENT_LABEL_MAX] if isinstance(label, str) else ""
     label = "".join(ch for ch in label if ch.isprintable())
     owner, seen = parent, {session_id, parent}
     for _ in range(_OWNER_MAX_DEPTH):
-        up = _origin(sessions, owner).get("parent")
-        if not isinstance(up, str) or not _SESSION_ID.fullmatch(up) or up in seen:
+        up = _delegator(_origin(config, owner), owner)
+        if up is None or up in seen:
             break
         seen.add(up)
         owner = up
     return owner, label
+
+
+def _owner_of(directory: Path, session_id: str) -> tuple[str, str]:
+    """:func:`session_owner` for a lease ``directory``; never raises.
+
+    The lease dir is ``<config>/run/heavy-jobs`` and the sessions it serves
+    live under that same config, so the owner is read from there.
+    """
+    try:
+        return session_owner(directory.parent.parent, session_id)
+    except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
+        return "", ""
 
 
 def _write_record(path: Path, record: dict[str, Any]) -> None:
@@ -1944,6 +2102,7 @@ def try_acquire(
     waited_s: float = 0.0,
     memory_mb: int | None = None,
     label: str | None = None,
+    owner: tuple[str, str] | None = None,
 ) -> Lease | None:
     """Take a free slot without waiting, or return None when all are held.
 
@@ -1951,11 +2110,17 @@ def try_acquire(
     with ``waited_s`` (the caller's time in the queue) and the ``memory_mb``
     ceiling; a slot whose previous holder died without releasing is logged as
     ``stale-reclaim`` first. ``label`` overrides the one derived from
-    ``command`` (see :meth:`HeavyClass.label`).
+    ``command`` (see :meth:`HeavyClass.label`). ``owner`` is ``session_id``'s
+    :func:`session_owner`, looked up here when not given (:func:`acquire`
+    looks it up once for its whole wait).
     """
     if fcntl is None:
         return None
     label = label or heavy_audit.command_label(command)
+    # Looked up BEFORE any slot is locked (PR #5071 S-4): this reads files
+    # under the sessions directory, and no file read may lengthen how long a
+    # slot is held, or hold one while it waits.
+    owner_id, agent_label = owner if owner is not None else _owner_of(directory, session_id)
     directory.mkdir(parents=True, exist_ok=True)
     for slot in range(max(1, slots)):
         lock_path = directory / f"slot-{slot}.lock"
@@ -1976,19 +2141,11 @@ def try_acquire(
         # in read_holders: that skip happens on every status read, and a
         # status read must never write.
         _audit_stale(directory, record_path, slot, holder_pid)
-        # The lease dir is <config>/run/heavy-jobs, and the sessions it serves
-        # live under that same config, so the owner is read from there.
-        # Guarded like _audit_stale: this runs with the flock held, so nothing
-        # may escape it (an un-wrapped fd would lock the slot until exit).
-        try:
-            owner, agent_label = session_owner(directory.parent.parent, session_id)
-        except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
-            owner, agent_label = "", ""
         record = {
             "slot": slot,
             "pid": holder_pid,
             "session_id": session_id,
-            "owner_session_id": owner,
+            "owner_session_id": owner_id,
             "agent_label": agent_label,
             # The label, never the command line: this file is readable by the
             # user's other processes and printed by every status surface, and
@@ -2001,7 +2158,7 @@ def try_acquire(
         audit = {
             "pid": holder_pid,
             "session": session_id or None,
-            "owner": owner or None,
+            "owner": owner_id or None,
             "agent_label": agent_label or None,
             "label": label,
             "memory_mb": memory_mb,
@@ -2215,6 +2372,8 @@ async def acquire(
         return inherited
     started = time.monotonic()
     last_note = -1.0
+    # Once per wait, not once per 0.25 s poll (see try_acquire's ``owner``).
+    owner = _owner_of(directory, session_id)
     while True:
         lease = try_acquire(
             directory,
@@ -2224,6 +2383,7 @@ async def acquire(
             waited_s=time.monotonic() - started,
             memory_mb=memory_mb,
             label=label,
+            owner=owner,
         )
         if lease is not None:
             return lease

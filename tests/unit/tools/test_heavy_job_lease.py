@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from local_operator import heavy_lease
+from local_operator import heavy_audit, heavy_lease
 
 if TYPE_CHECKING:
     from local_operator.harness.types import AgentToolUpdate, ToolResult
@@ -1576,3 +1576,105 @@ def test_status_names_the_orphaned_command_group(tmp_path: Path) -> None:
     # A live harness is named as before, with no suffix.
     live = heavy_lease.Holder(0, os.getpid(), "s", "pnpm build", 0.0, pgid=os.getpid())
     assert live.who() == f"s/{os.getpid()}"
+
+
+# -- PR #5071 review round 1: S-1 --------------------------------------------------------
+
+
+def _alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="the sharer scan reads /proc")
+def test_wait_unshared_counts_only_processes_holding_the_lock(tmp_path: Path) -> None:
+    directory = tmp_path / "heavy-jobs"
+    lease = heavy_lease.try_acquire(directory, 1, command="pnpm build")
+    assert lease is not None
+    fd = lease.fileno()
+    assert fd is not None
+    # A waiter's own open of the slot file (no lock on its description) is no
+    # sharer; a duplicate of the holder's description is.
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); time.sleep(30)"]
+        + [str(directory / "slot-0.lock")],
+        start_new_session=True,
+    )
+    sharer = subprocess.Popen(["sleep", "30"], pass_fds=(fd,), start_new_session=True)
+    try:
+        time.sleep(0.3)
+        lock = directory / "slot-0.lock"
+        assert heavy_lease.lock_sharers(fd, lock, exclude=(os.getpid(),)) == {sharer.pid}
+        assert lease.wait_unshared(0.3) is False
+        _reap(sharer)
+        assert lease.wait_unshared(2.0) is True
+    finally:
+        _reap(sharer)
+        _reap(waiter)
+        lease.release()
+
+
+def test_a_stopped_unscoped_call_keeps_the_slot_while_a_nested_payload_lives(
+    lease_env: Path, tmp_path: Path
+) -> None:
+    """S-1: with no scope to kill, the tool's stop SIGKILLs the shell's group
+    and the watcher LOCK_UN'd at once, while the nested ``heavy run``'s payload
+    (its own session) ran on until its guardian stopped it: 10.0 s in which a
+    second job held the slot beside it. The slot now waits for the payload."""
+    from local_operator import heavy_scope
+    from local_operator.tools import builtin
+
+    lease = heavy_lease.try_acquire(lease_env, 1, command="make test")
+    assert lease is not None
+    fd = lease.fileno()
+    assert fd is not None
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+    env.update({"PYTHONPATH": str(ROOT), "LOP_I18N": "0", heavy_scope.SCOPE_ENV: "off"})
+    heavy_lease.export_marker(env, lease)
+    pid_file = tmp_path / "payload.pid"
+    inner = f"echo $$ > {shlex.quote(str(pid_file))}; trap '' TERM; sleep 30"
+    run = [sys.executable, "-m", "local_operator.cli", "services", "heavy", "run", "--"]
+    command = shlex.join([*run, "bash", "-c", inner])
+    overlap: list[float] = []
+
+    async def main() -> None:
+        shell = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, env=env, pass_fds=(fd,), start_new_session=True
+        )
+        stops: list[str] = []
+        builtin._release_heavy_lease_on_exit(shell, lease, None, stops)
+        deadline = time.monotonic() + 60
+        while not (pid_file.exists() and pid_file.read_text().strip()):
+            assert time.monotonic() < deadline, "the nested payload never started"
+            await asyncio.sleep(0.05)
+        payload = int(pid_file.read_text())
+        stops.append("timeout")  # what execute_bash's _kill records first
+        os.killpg(shell.pid, signal.SIGKILL)
+        killed_at = time.monotonic()
+        while _alive(payload) and time.monotonic() - killed_at < 30:
+            other = heavy_lease.try_acquire(lease_env, 1)
+            if other is not None:
+                overlap.append(round(time.monotonic() - killed_at, 3))
+                other.release()
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.gather(*builtin._HEAVY_LEASE_WATCHERS)
+
+    try:
+        asyncio.run(main())
+    finally:
+        if pid_file.exists() and pid_file.read_text().strip():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        lease.release()
+    assert not overlap, f"a second job got the slot {overlap[0]} s after the stop, payload alive"
+    assert not _alive(int(pid_file.read_text()))
+    path = heavy_audit.audit_path(lease_env)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    (release,) = [row for row in rows if row.get("event") == "release"]
+    assert release["killed"] == "timeout"
+    held = release["held_s"]
+    assert held < heavy_scope.SIGNAL_GRACE_S + heavy_scope.KILL_WAIT_S + 15, release

@@ -408,6 +408,13 @@ def run_command(
             out=out,
             limits=heavy_scope.resolve_limits(argv, child_env, runtime_max=runtime_max),
             require=require_scope or heavy_scope.mode() == "require",
+            # The guardian signals a bare process group only while one of its
+            # members still holds this lock (PR #5071 S-2).
+            lock=(
+                (fd, heavy_lease.lease_dir() / f"slot-{lease.slot}.lock")
+                if fd is not None and lease is not None
+                else None
+            ),
         )
         evidence.update(outcome.audit)
         if outcome.ran:

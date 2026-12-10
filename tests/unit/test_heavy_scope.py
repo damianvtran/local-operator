@@ -1408,7 +1408,8 @@ def test_a_cgroup_that_never_goes_is_killed_then_released_unproven(
         clock=time.monotonic,
         sleep=time.sleep,
     )
-    assert outcome.audit["overrun"] is True and outcome.audit["killed"] is True
+    assert outcome.audit["overrun"] is True
+    assert outcome.audit["killed"] == heavy_scope.KILLED_RUNTIME_MAX == "runtime-max"
     # It could not prove the run ended, so it never says so, and the exit
     # status is the give-up's own, never the leader's 0.
     assert outcome.audit["teardown_proven"] is False
@@ -1793,7 +1794,7 @@ def test_real_scope_that_ignores_sigterm_is_killed_before_the_slot_is_released(
     assert not _slot_free()  # still ours until we release
     lease.release(exit_code=outcome.returncode, extra=outcome.audit)
     row = _events("release")[-1]
-    assert row["overrun"] is True and row["killed"] is True
+    assert row["overrun"] is True and row["killed"] == heavy_scope.KILLED_RUNTIME_MAX
     assert row["teardown_proven"] is True
     assert row["exit"] == heavy_scope.EXIT_BACKSTOP_KILLED
     assert row["result"] == "backstop-killed"
@@ -2546,3 +2547,167 @@ def test_restore_prefix_unsets_added_and_restores_rewritten_variables() -> None:
     # The command's own bus value wins; only a missing one is added.
     assert launcher["XDG_RUNTIME_DIR"] == "/run/user/1"
     assert launcher["DBUS_SESSION_BUS_ADDRESS"] == "unix:x"
+
+
+# -- PR #5071 review round 1 -------------------------------------------------------------
+
+
+class _Lines:
+    """A guardian stand-in that records the protocol lines it is sent."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def arm_unit(self, unit: str) -> None:
+        self.lines.append("u" + unit)
+
+    def arm_group(self, pgid: int) -> None:
+        self.lines.append(f"g{pgid}")
+
+    def disarm_group(self, pgid: int) -> None:
+        self.lines.append(f"d{pgid}")
+
+
+def test_the_group_path_disarms_the_guardian_once_the_group_is_empty() -> None:
+    """S-2: the ``g<pgid>`` entry was never disarmed, so a guardian told of a
+    long-gone group could ``killpg`` whoever was later given that number."""
+    guardian = _Lines()
+    outcome = heavy_scope._run_group(
+        ["true"],
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        pass_fds=(),
+        received=[],
+        on_spawn=lambda proc: None,
+        out=io.StringIO(),
+        limits=_limits(),
+        clock=time.monotonic,
+        sleep=time.sleep,
+        guardian=guardian,  # type: ignore[arg-type]
+    )
+    assert outcome.returncode == 0
+    armed, disarmed = guardian.lines
+    assert armed.startswith("g") and disarmed == "d" + armed[1:]
+
+
+@needs_scope
+def test_a_scope_that_started_where_asked_never_arms_its_group(env: dict[str, str]) -> None:
+    """S-2: ``g`` was armed for every scope, before the mismatch check."""
+    guardian = _Lines()
+    outcome = heavy_scope._run_scoped(
+        ["true"],
+        slot=None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        pass_fds=(),
+        received=[],
+        on_spawn=lambda proc: None,
+        out=io.StringIO(),
+        limits=_limits(),
+        clock=time.monotonic,
+        sleep=time.sleep,
+        guardian=guardian,  # type: ignore[arg-type]
+    )
+    assert isinstance(outcome, heavy_scope.Outcome) and outcome.audit["contained"] == "scope"
+    assert [line[0] for line in guardian.lines] == ["u"], guardian.lines
+
+
+def _orphan(guardian: heavy_scope._Guardian) -> None:
+    """What a SIGKILLed ``heavy run`` does to its guardian: EOF, no ``x``."""
+    fd, guardian._fd = guardian._fd, None
+    assert fd is not None and guardian.proc is not None
+    os.close(fd)
+    guardian.proc.wait(timeout=30)
+
+
+@pytest.fixture
+def held_lock(tmp_path: Path):  # type: ignore[no-untyped-def]
+    directory = tmp_path / "hj"
+    lease = heavy_lease.try_acquire(directory, 1, command="make test")
+    assert lease is not None
+    fd = lease.fileno()
+    assert fd is not None
+    yield fd, directory / "slot-0.lock"
+    lease.release()
+
+
+@pytest.mark.parametrize("name_the_lock", [True, False])
+def test_the_guardian_never_signals_a_group_that_does_not_hold_the_slot(
+    monkeypatch: pytest.MonkeyPatch, held_lock: tuple[int, Path], name_the_lock: bool
+) -> None:
+    """S-2: a bare ``killpg`` with no identity check. An unrelated ``setsid
+    sleep`` given the armed pgid must survive the guardian."""
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    stranger = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        guardian = heavy_scope._Guardian()
+        if name_the_lock:
+            guardian.arm_lock(*held_lock)
+        guardian.arm_group(stranger.pid)
+        _orphan(guardian)
+        time.sleep(0.2)
+        assert stranger.poll() is None, "the guardian killed an unrelated process group"
+    finally:
+        _reap(stranger)
+
+
+def test_the_guardian_stops_a_group_that_holds_the_slot_unless_disarmed(
+    monkeypatch: pytest.MonkeyPatch, held_lock: tuple[int, Path]
+) -> None:
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.5)
+    fd, path = held_lock
+    payload = subprocess.Popen(["sleep", "60"], pass_fds=(fd,), start_new_session=True)
+    spared = subprocess.Popen(["sleep", "60"], pass_fds=(fd,), start_new_session=True)
+    try:
+        guardian = heavy_scope._Guardian()
+        guardian.arm_lock(fd, path)
+        guardian.arm_group(payload.pid)
+        _orphan(guardian)
+        payload.wait(timeout=10)
+        disarmed = heavy_scope._Guardian()
+        disarmed.arm_lock(fd, path)
+        disarmed.arm_group(spared.pid)
+        disarmed.disarm_group(spared.pid)
+        _orphan(disarmed)
+        time.sleep(0.2)
+        assert spared.poll() is None, "a disarmed group was signalled"
+    finally:
+        _reap(payload)
+        _reap(spared)
+
+
+@pytest.mark.parametrize(
+    ("script", "received", "reason"),
+    [
+        ("(trap '' TERM; touch ready; exec sleep 30) & exit 0", [], "leftovers"),
+        ("trap '' TERM; touch ready; sleep 30", [signal.SIGTERM], "cancelled"),
+    ],
+)
+def test_killed_is_a_reason_string_like_the_bash_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    script: str,
+    received: list[int],
+    reason: str,
+) -> None:
+    """F4: ``killed`` was True on ``heavy run`` rows and ``"timeout"`` on the
+    bash tool's: one key, two types, for every reader to tell apart."""
+    monkeypatch.setattr(heavy_scope, "LINGER_GRACE_S", 0.2)
+    monkeypatch.setattr(heavy_scope, "SIGNAL_GRACE_S", 0.3)
+    leader = subprocess.Popen(["sh", "-c", script], cwd=tmp_path, start_new_session=True)
+    try:
+        # The trap must be in place before a forwarded SIGTERM can reach it.
+        _wait_for((tmp_path / "ready").exists)
+        outcome = heavy_scope._hold(
+            leader,
+            heavy_scope._GroupTracker(leader.pid),
+            _limits(),
+            received,
+            bounded=False,
+            clock=time.monotonic,
+            sleep=time.sleep,
+        )
+    finally:
+        _reap(leader)
+    assert outcome.audit["killed"] == reason and isinstance(outcome.audit["killed"], str)
+    assert reason in (heavy_scope.KILLED_LEFTOVERS, heavy_scope.KILLED_CANCELLED)

@@ -80,6 +80,8 @@ slot can free while that daemon still runs (it is still capped by the scope).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import os
 import re
 import select
@@ -204,6 +206,16 @@ OOM_UNKNOWN_NO_CGROUP = "no-cgroup"
 #: the holder stopped what the leader left behind.
 LEFTOVERS_STOPPED = "stopped"
 
+#: ``killed`` on the release row: why the holder SIGKILLed the run. Always a
+#: reason string, never a bool, like the bash tool's own stop reasons
+#: (``timeout``, ``abort``, ``memory-limit`` …). ``cancelled``: still present
+#: :data:`SIGNAL_GRACE_S` after a forwarded SIGINT/SIGTERM/SIGHUP.
+#: ``leftovers``: what the leader left behind outlived the linger SIGTERM.
+#: ``runtime-max``: the holder's backstop past RuntimeMaxSec + HOLD_GRACE_S.
+KILLED_CANCELLED = "cancelled"
+KILLED_LEFTOVERS = "leftovers"
+KILLED_RUNTIME_MAX = "runtime-max"
+
 #: How long ``systemd-run`` may take to start the scope and exec the payload.
 SCOPE_START_TIMEOUT_S = 30.0
 
@@ -291,13 +303,24 @@ _TRAMPOLINE = (
 #: ran its whole 38 s on after ``heavy run`` was SIGKILLed).
 #:
 #: PROTOCOL on the pipe from ``heavy run`` (whose write end only ``heavy run``
-#: holds, close-on-exec): ``u<unit>`` / ``g<pgid>`` name what to stop, ``x``
-#: stands the guardian down (the run is over). EOF without ``x`` means the
-#: holder died: SIGTERM the run (``systemctl --user kill`` for a scope, so
-#: setsid'd children are reached; ``killpg`` for a group), wait up to the
-#: grace for it to go, then SIGKILL. It never touches the lease: the payload's
-#: own lock descriptor frees the slot when its last holder exits, so the slot
-#: is released only once the run is gone. Fixed code, argv-only input.
+#: holds, close-on-exec): ``u<unit>`` / ``g<pgid>`` name what to stop,
+#: ``d<pgid>`` disarms a group again (``_hold`` saw it empty: the number may
+#: now be reused by an unrelated process group), ``l<dev>:<ino>:<path>`` names
+#: the slot's lock file, and ``x`` stands the guardian down (the run is over).
+#: EOF without ``x`` means the holder died: SIGTERM the run (``systemctl
+#: --user kill`` for a scope, so setsid'd children are reached; ``killpg`` for
+#: a group), wait up to the grace for it to go, then SIGKILL. It never touches
+#: the lease: the payload's own lock descriptor frees the slot when its last
+#: holder exits, so the slot is released only once the run is gone. Fixed
+#: code, argv-only input.
+#:
+#: A GROUP is signalled only while the guardian can confirm it is still the
+#: run's (PR #5071 S-2): some member must hold a descriptor on the slot's lock
+#: inode (a ``/proc/<pid>/fd`` scan; ``lsof -t <path>`` where there is no
+#: /proc). A bare ``killpg`` on a number the guardian was told long ago could
+#: hit whoever was later given that pgid; with no lock named, or nothing
+#: confirmed, the group is left alone. A unit name is unique per run, so a
+#: scope needs no such check.
 _GUARDIAN = (
     "import os,signal,subprocess,sys,time\n"
     "for s in (signal.SIGINT,signal.SIGHUP):\n"
@@ -316,7 +339,60 @@ _GUARDIAN = (
     "if 'x' in lines:\n"
     "    sys.exit(0)\n"
     "units=[l[1:] for l in lines if l.startswith('u') and l[1:]]\n"
-    "groups=[int(l[1:]) for l in lines if l.startswith('g') and l[1:].isdigit()]\n"
+    "armed=[]\n"
+    "lock=None\n"
+    "for l in lines:\n"
+    "    if l[:1] in ('g','d') and l[1:].isdigit():\n"
+    "        g=int(l[1:])\n"
+    "        if g in armed:\n"
+    "            armed.remove(g)\n"
+    "        if l[0]=='g' and g>1:\n"
+    "            armed.append(g)\n"
+    "    elif l.startswith('l'):\n"
+    "        p=l[1:].split(':',2)\n"
+    "        if len(p)==3 and p[0].isdigit() and p[1].isdigit():\n"
+    "            lock=(int(p[0]),int(p[1]),p[2])\n"
+    "def owns(g):\n"
+    "    if lock is None:\n"
+    "        return False\n"
+    "    dev,ino,path=lock\n"
+    "    if os.path.isdir('/proc/self/fd'):\n"
+    "        try:\n"
+    "            pids=[p for p in os.listdir('/proc') if p.isdigit()]\n"
+    "        except OSError:\n"
+    "            return False\n"
+    "        for p in pids:\n"
+    "            try:\n"
+    "                with open('/proc/%s/stat'%p) as f:\n"
+    "                    st=f.read().rsplit(')',1)[1].split()\n"
+    "                if len(st)<3 or st[2]!=str(g):\n"
+    "                    continue\n"
+    "                fds=os.listdir('/proc/%s/fd'%p)\n"
+    "            except (OSError,IndexError):\n"
+    "                continue\n"
+    "            for d in fds:\n"
+    "                try:\n"
+    "                    s=os.stat('/proc/%s/fd/%s'%(p,d))\n"
+    "                except OSError:\n"
+    "                    continue\n"
+    "                if s.st_dev==dev and s.st_ino==ino:\n"
+    "                    return True\n"
+    "        return False\n"
+    "    for exe in ('lsof','/usr/sbin/lsof'):\n"
+    "        try:\n"
+    "            out=subprocess.run([exe,'-t',path],stdin=subprocess.DEVNULL,"
+    "capture_output=True,timeout=5).stdout.split()\n"
+    "        except Exception:\n"
+    "            continue\n"
+    "        for w in out:\n"
+    "            try:\n"
+    "                if os.getpgid(int(w))==g:\n"
+    "                    return True\n"
+    "            except (OSError,ValueError):\n"
+    "                pass\n"
+    "        return False\n"
+    "    return False\n"
+    "groups=[]\n"
     "def q(*a):\n"
     "    try:\n"
     "        return subprocess.run([ctl,'--user',*a],stdin=subprocess.DEVNULL,"
@@ -326,7 +402,10 @@ _GUARDIAN = (
     "def hit(sig):\n"
     "    for u in units:\n"
     "        q('kill','--signal=%d'%sig,u)\n"
-    "    for g in groups:\n"
+    "    for g in list(groups):\n"
+    "        if not owns(g):\n"
+    "            groups.remove(g)\n"
+    "            continue\n"
     "        try:\n"
     "            os.killpg(g,sig)\n"
     "        except OSError:\n"
@@ -344,6 +423,7 @@ _GUARDIAN = (
     "        except OSError:\n"
     "            return True\n"
     "    return False\n"
+    "groups.extend(armed)\n"
     "hit(signal.SIGTERM)\n"
     "end=time.monotonic()+grace\n"
     "while alive() and time.monotonic()<end:\n"
@@ -411,6 +491,24 @@ class _Guardian:
 
     def arm_group(self, pgid: int) -> None:
         self._say(f"g{int(pgid)}")
+
+    def disarm_group(self, pgid: int) -> None:
+        """The group is empty: its number may be reused, so never signal it now."""
+        self._say(f"d{int(pgid)}")
+
+    def arm_lock(self, fd: int, path: str | os.PathLike[str]) -> None:
+        """Name the slot's lock (``fd`` open on ``path``).
+
+        The guardian then signals a group only while a member holds that lock.
+        """
+        text = os.fspath(path)
+        if "\n" in text:
+            return  # cannot travel on the line protocol; groups stay unconfirmed
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return
+        self._say(f"l{info.st_dev}:{info.st_ino}:{text}")
 
     def stand_down(self) -> None:
         """The run is over: tell the guardian so, close the pipe and reap it."""
@@ -2086,6 +2184,7 @@ def run(
     require: bool = False,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
+    lock: tuple[int, str | os.PathLike[str]] | None = None,
 ) -> Outcome:
     """Run ``argv`` contained when possible; return once the run is provably over.
 
@@ -2101,6 +2200,10 @@ def run(
     The caller is expected to have refused ``require`` already (before taking
     a slot); here ``require`` only covers a scope that passed the probe but
     then failed to start, which returns :data:`EXIT_NO_SCOPE` without running.
+    ``lock`` is the slot's lock descriptor and its path (the one passed down
+    in ``pass_fds``), named to the guardian so it only ever signals a process
+    group that still holds it (see :data:`_GUARDIAN`); without it the guardian
+    can stop a scope but never a bare group.
     """
     limits = limits if limits is not None else resolve_limits(argv, env)
     found = scope_probe if scope_probe is not None else probe()
@@ -2116,6 +2219,8 @@ def run(
     # provably over (see _GUARDIAN): a SIGKILL to this process anywhere in
     # between leaves the guardian to stop the payload, never an orphan.
     guardian = _Guardian()
+    if lock is not None:
+        guardian.arm_lock(*lock)
     try:
         return _run_guarded(
             argv,
@@ -2378,19 +2483,30 @@ def _run_scoped(
         # clear it. A no-op when systemd never created the unit.
         _run_quiet(["systemctl", "--user", "reset-failed", unit])
         return "scope-start-timeout" if timed_out else "scope-start-failed"
-    if guardian is not None:
-        # Also the group: a scope that started elsewhere (mismatch below) is
-        # held on its process group, so that is what must be stopped then.
-        guardian.arm_group(proc.pid)
+    on_empty: Callable[[], None] | None = None
     if not cgroup or not cgroup.endswith("/" + unit):
         # Started, but not in the scope we asked for: nothing about its cgroup
         # is ours to trust, so hold on the process group instead and say so.
+        # Only THEN is the group the guardian's to stop (armed here, not for
+        # every scope: PR #5071 S-2), and disarmed once _hold sees it empty.
         tracker: _ScopeTracker | _GroupTracker = _GroupTracker(proc.pid)
         reason: str | None = "scope-cgroup-mismatch"
+        if guardian is not None:
+            guardian.arm_group(proc.pid)
+            on_empty = functools.partial(guardian.disarm_group, proc.pid)
     else:
         tracker = _ScopeTracker(unit, _CGROUP_ROOT / cgroup.lstrip("/"))
         reason = None
-    held = _hold(proc, tracker, limits, received, bounded=True, clock=clock, sleep=sleep)
+    held = _hold(
+        proc,
+        tracker,
+        limits,
+        received,
+        bounded=True,
+        clock=clock,
+        sleep=sleep,
+        on_empty=on_empty,
+    )
     audit = {"unit": unit, **held.audit}
     if reason is not None:
         audit.update(contained="uncontained", uncontained_reason=reason)
@@ -2426,11 +2542,20 @@ def _run_group(
         # The shell's own codes: 127 "not found", 126 "found, not runnable".
         print(f"{argv[0]}: {exc.strerror}", file=out)  # i18n: ignore OS error text
         return Outcome(127 if isinstance(exc, FileNotFoundError) else 126, False)
+    on_empty: Callable[[], None] | None = None
     if guardian is not None:
         guardian.arm_group(proc.pid)
+        on_empty = functools.partial(guardian.disarm_group, proc.pid)
     on_spawn(proc)
     held = _hold(
-        proc, _GroupTracker(proc.pid), limits, received, bounded=False, clock=clock, sleep=sleep
+        proc,
+        _GroupTracker(proc.pid),
+        limits,
+        received,
+        bounded=False,
+        clock=clock,
+        sleep=sleep,
+        on_empty=on_empty,
     )
     return held
 
@@ -2444,6 +2569,7 @@ def _hold(
     bounded: bool,
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
+    on_empty: Callable[[], None] | None = None,
 ) -> Outcome:
     """Wait for the leader AND for the tracker to report the run gone.
 
@@ -2462,6 +2588,10 @@ def _hold(
     present after that kill (:data:`EXIT_TEARDOWN_UNPROVEN`). The leader's
     status then reads as an ordinary 143, or 0 when only its leftovers were
     stopped, so it is kept on the audit row as ``leader_exit`` instead.
+
+    ``on_empty`` is called once, the first time the tracker reports the run
+    gone (the guardian's ``d<pgid>``: an empty group's number may be handed
+    to an unrelated group, which the guardian must then never signal).
     """
     started = clock()
     span = limits.runtime_max_s + HOLD_GRACE_S
@@ -2475,6 +2605,8 @@ def _hold(
     #: Set when LINGER_GRACE_S ran out with the leader gone and the run still
     #: present: the holder, not the payload, ended those leftovers.
     leftovers_stopped = False
+    #: Why the holder SIGKILLed the run (a KILLED_* reason), None if it did not.
+    killed: str | None = None
     next_sample = started
     present = True
     while True:
@@ -2485,6 +2617,10 @@ def _hold(
                 leader, leader_at = code, now
                 next_sample = now  # sample at once: a fast teardown may follow
         present = tracker.present()
+        if not present and on_empty is not None:
+            with contextlib.suppress(Exception):
+                on_empty()
+            on_empty = None
         if present and now >= next_sample:
             tracker.sample()
             next_sample = now + SAMPLE_EVERY_S
@@ -2520,10 +2656,12 @@ def _hold(
             if signalled_at is not None and now - signalled_at >= SIGNAL_GRACE_S:
                 tracker.kill()
                 killed_at = now
+                killed = KILLED_LEFTOVERS if leftovers_stopped else KILLED_CANCELLED
             elif bounded and now - started >= span:
                 overrun = True
                 tracker.kill()
                 killed_at = now
+                killed = KILLED_RUNTIME_MAX
         elif now - killed_at >= KILL_WAIT_S:
             break  # gave up: released below with teardown unproven
         # Wake early when the scope's cgroup changes (it emptied: read the
@@ -2595,7 +2733,10 @@ def _hold(
         "linger_s": round(end - leader_at, 3) if leader_at is not None else None,
         "runtime_max_s": limits.runtime_max_s,
         "overrun": overrun or None,
-        "killed": killed_at is not None or None,
+        # WHY the holder SIGKILLed the run, as a reason string: the same type
+        # the bash tool writes for its own stops (``timeout``, ``abort`` …),
+        # so one reader serves both kinds of row (PR #5071 F4).
+        "killed": killed,
         "leftovers": LEFTOVERS_STOPPED if leftovers_stopped else None,
         # The signal that ended the leader itself, by name: its shell-form
         # exit (128 + N) alone cannot be told from a program that exits 143.

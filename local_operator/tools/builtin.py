@@ -3108,6 +3108,17 @@ def _release_heavy_lease_on_exit(
     shell died while a ``heavy run`` payload in its own session ran on. The
     first stop is written as ``killed=<reason>`` beside the exit, so a run the
     tool killed never reads as an ordinary exit.
+
+    A stopped call with NO scope to kill (macOS, ``bash.heavy_jobs.scope=false``,
+    a failed probe or start) has only the shell's group killed, and a nested
+    ``heavy run`` payload in its own session runs on until that run's guardian
+    stops it. Its slot is then kept, lock and all, until no other process
+    holds the lock (:meth:`heavy_lease.Lease.wait_unshared`), bounded by the
+    guardian's own SIGTERM grace plus :data:`heavy_scope.KILL_WAIT_S`; past
+    that it is released with ``teardown_proven=false`` (PR #5071 S-1: the
+    next job got the slot beside the live payload for 10.0 s). A call that
+    ended on its own is released at once, as before: its shell waited for any
+    nested run, and only deliberate leftovers (a daemon) remain.
     """
 
     async def _watch() -> None:
@@ -3118,6 +3129,13 @@ def _release_heavy_lease_on_exit(
                 with contextlib.suppress(Exception):
                     gone = await asyncio.to_thread(scope.watch.wait_gone, heavy_scope.KILL_WAIT_S)
                     if not gone:
+                        extra["teardown_proven"] = False
+            elif stops and isinstance(lease, heavy_lease.Lease):
+                with contextlib.suppress(Exception):
+                    unshared = await asyncio.to_thread(
+                        lease.wait_unshared, heavy_scope.SIGNAL_GRACE_S + heavy_scope.KILL_WAIT_S
+                    )
+                    if not unshared:
                         extra["teardown_proven"] = False
             if scope is not None:
                 with contextlib.suppress(Exception):
