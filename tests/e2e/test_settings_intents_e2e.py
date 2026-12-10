@@ -23,6 +23,7 @@ stripped; no provider is paid.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import socket
@@ -34,7 +35,9 @@ import httpx
 import pytest
 import uvicorn
 
+from local_operator.model.discovery import listing_capture_version
 from local_operator.server.app import app
+from local_operator.server.utils.desktop_sessions import draft_birth_selection
 from local_operator.session.model_selection import read_model_selection
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -199,6 +202,139 @@ async def test_a_model_pick_on_a_busy_runtime_is_recorded_at_once_and_applied(
     finally:
         if stream is not None:
             stream.release.set()
+        server.should_exit = True
+        await asyncio.wait_for(serving, 30)
+        listener.close()
+        if runtime is not None:
+            await runtime.aclose()
+        if handle is not None:
+            await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_automatic_effort_survives_first_send_and_defaults_on_a_live_switch(
+    headless_tui_env: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = headless_tui_env
+    monkeypatch.setenv("HOME", str(root.parent))
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", raising=False)
+    (root / "config.yml").write_text(
+        "version: 0.0.0\nvalues:\n  hosting: test\n  model_name: mock\n  model_effort: xhigh\n"
+    )
+    rungs = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    cache = root.parent / ".local-operator" / "cache"
+    cache.mkdir(parents=True)
+    (cache / "radient.listing.json").write_text(
+        json.dumps(
+            {
+                "fetched_at": time.time(),
+                "payload": {
+                    "capture": listing_capture_version("radient"),
+                    "models": [
+                        {"id": "auto", "context_window": 128_000, "reasoning_efforts": rungs}
+                    ],
+                },
+            }
+        )
+    )
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    runtime = handle = None
+    try:
+        await until(lambda: server.started)
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{listener.getsockname()[1]}",
+            timeout=30,
+            headers={"Authorization": "Bearer " + token},
+        ) as client:
+
+            async def post(route: str, status: int = 200, **body):
+                response = await client.post(route, json={"request_id": str(uuid.uuid4()), **body})
+                assert response.status_code == status, response.text
+                return response.json()["result"]
+
+            draft = {"cwd": str(workspace), "model": {"provider": "radient", "model_id": "auto"}}
+            route = "/v1/desktop/sessions"
+            preview = await post(route + "/preview", **draft)
+            selection = preview["frontend"]["snapshot"]["selected_model"]
+            assert selection["reasoning_effort"] == "auto", selection
+            assert selection["reasoning_efforts"] == ["auto", *rungs], selection
+            minted = await post(route + "/draft", **draft)
+            created = await post(route, draft_id=minted["draft_id"], **draft)
+            sid = created["session_id"]
+            session_dir = root / "sessions" / sid
+            # Launch the real socket owner in-process with the production birth
+            # spec; only inference is scripted, so no Radient account is needed.
+            birth = await asyncio.to_thread(draft_birth_selection, root, sid)
+            assert birth is not None
+            stream = ScriptedStream([text_turn("First answer")] * 6)
+            session = build_session(session_dir, stream, cwd=workspace, model=birth)
+            handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(workspace))
+            runtime = RuntimeServer(handle, kind="daemon")
+            await runtime.start_in_process()
+            (session_dir / ".session.pid").write_text(str(os.getpid()))
+            route += f"/{sid}"
+
+            first_text = "First turn on Automatic"
+            await post(route + "/messages", text=first_text)
+
+            # Naming uses the same prompt but intentionally picks its own depth.
+            def first_calls():
+                return [
+                    r
+                    for r in stream.requests
+                    if r.purpose == "turn" and last_user_text(r) == first_text
+                ]
+
+            await until(lambda: bool(first_calls()) and not session.is_streaming)
+            assert [r.model.reasoning_effort for r in first_calls()] == ["auto"]
+
+            async def check_picker(expected: str) -> None:
+                entities = await client.get(route + "/command-entities?command=effort")
+                assert entities.status_code == 200, entities.text
+                result = entities.json()["result"]
+                assert result["current"] == expected, result
+                assert [row["value"] for row in result["entities"]] == ["auto", *rungs], result
+                catalogue = await client.get(
+                    "/v1/desktop/models?scope=usable&live=false&current=radient/auto"
+                )
+                assert catalogue.status_code == 200, catalogue.text
+                row = next(
+                    row
+                    for row in catalogue.json()["result"]["models"]
+                    if row["selector"] == "radient/auto"
+                )
+                assert row["reasoning_efforts"] == ["auto", *rungs], row
+
+            await check_picker("auto")
+
+            async def pick_model(value: str, **kwargs) -> None:
+                posted = await post(
+                    route + "/settings-intents", 202, kind="model", value=value, **kwargs
+                )
+                async with asyncio.timeout(30):
+                    while True:
+                        response = await client.get("/v1/desktop/settings-intents")
+                        assert response.status_code == 200, response.text
+                        slot = response.json()["result"]["intents"][sid]["model"]
+                        assert slot["generation"] == posted["intent"]["generation"], slot
+                        if slot["state"] not in {"pending", "applying"}:
+                            assert slot["state"] == "applied", slot
+                            break
+                        await asyncio.sleep(0.05)
+
+            await pick_model("anthropic/claude-opus-5", effort="low")
+            assert session.chosen_effort == "low"
+            await pick_model("radient/auto")
+            assert session.model.reasoning_effort == "auto"
+            assert session.chosen_effort is None
+            await check_picker("auto")
+            print("Auto selected and offered: Desktop preview, first turn, and live model intent")
+    finally:
         server.should_exit = True
         await asyncio.wait_for(serving, 30)
         listener.close()

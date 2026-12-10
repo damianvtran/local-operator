@@ -7242,6 +7242,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         offered_only: bool = False,
         request_id: str | None = None,
+        reset_router_effort: bool = True,
     ) -> str:
         """Switch the owner onto ``provider``/``model_id`` AT ``effort``.
 
@@ -7252,8 +7253,10 @@ class ServingSessionHandle(SessionHandle):
         assigns the new spec before its same-pair early return, so nothing else
         would restore it. ``None`` now means "no level was chosen by the
         caller": the session's existing level is carried across instead of the
-        model seed (see the ``elif`` below), because a re-pick of the model
-        already in force used to erase the user's choice.
+        model seed, because a re-pick of the model already in force used to
+        erase the user's choice. One exception is a deliberate move onto an
+        Auto-seeded router: this chooses server-managed effort, not the old
+        model's depth. Automatic re-home opts out of that reset.
 
         CLAMPED with ``resolve_effort_in`` against THIS spec's ladder rather than
         refused: the level comes from a durable record the catalogue can move
@@ -7273,7 +7276,10 @@ class ServingSessionHandle(SessionHandle):
         the documented escape hatch for an id newer than the cached catalogue.
         """
         self._check_loop_thread()
-        from local_operator.model.configure import build_model_spec
+        from local_operator.model.configure import (
+            build_model_spec,
+            is_switch_into_auto_router,
+        )
         from local_operator.model.effort import (
             AUTO_EFFORT,
             resolve_carried_effort_in,
@@ -7406,6 +7412,17 @@ class ServingSessionHandle(SessionHandle):
                     resolved = await result if inspect.isawaitable(result) else result
                     if isinstance(resolved, ModelSpec):
                         spec = resolved
+        reset_to_router_seed = (
+            reset_router_effort
+            and not effort
+            and spec.reasoning_default_effort == AUTO_EFFORT
+            and AUTO_EFFORT in spec.reasoning_efforts
+            and is_switch_into_auto_router(
+                (current.provider, current.model_id) if current is not None else None,
+                spec.provider,
+                spec.model_id,
+            )
+        )
         if effort:
             spec = spec.model_copy(
                 update={
@@ -7414,23 +7431,27 @@ class ServingSessionHandle(SessionHandle):
                     )
                 }
             )
-        elif current is not None and (
-            (
-                current.reasoning_effort
-                and current.reasoning_effort != current.reasoning_default_effort
+        elif (
+            not reset_to_router_seed
+            and current is not None
+            and (
+                (
+                    current.reasoning_effort
+                    and current.reasoning_effort != current.reasoning_default_effort
+                )
+                # OR THE CONVERSATION'S HELD CHOICE, which is the half that was
+                # missing. A trip through a route that cannot express the level
+                # leaves the SPEC at ``None``; the choice is still real (see
+                # ``Session.chosen_effort``), and a switch made from that route
+                # used to arrive here with nothing to carry and fall to the new
+                # model's seed — the observed "switch away from an aggregator and
+                # Max becomes High".
+                or getattr(self._session, "chosen_effort", None)
+                # OR THE ROUTER'S ``auto`` SEED, which stands in for the standing
+                # ``model_effort`` on a default-born Radient ``auto`` conversation
+                # (PR #5048 round 2, MAJOR-2; see the carry below).
+                or current.reasoning_effort == AUTO_EFFORT
             )
-            # OR THE CONVERSATION'S HELD CHOICE, which is the half that was
-            # missing. A trip through a route that cannot express the level
-            # leaves the SPEC at ``None``; the choice is still real (see
-            # ``Session.chosen_effort``), and a switch made from that route
-            # used to arrive here with nothing to carry and fall to the new
-            # model's seed — the observed "switch away from an aggregator and
-            # Max becomes High".
-            or getattr(self._session, "chosen_effort", None)
-            # OR THE ROUTER'S ``auto`` SEED, which stands in for the standing
-            # ``model_effort`` on a default-born Radient ``auto`` conversation
-            # (PR #5048 round 2, MAJOR-2; see the carry below).
-            or current.reasoning_effort == AUTO_EFFORT
         ):
             # A PAIR WITH NO LEVEL IS NOT A REQUEST TO FORGET THE LEVEL (#2471).
             #
@@ -7521,15 +7542,14 @@ class ServingSessionHandle(SessionHandle):
         # pinned fallback route is withdrawn even when it re-selects the model
         # the fallback displaced — see ``Session.set_model``.
         #
-        # ``effort_choice`` is passed ONLY when the CALLER named a level: a
-        # level-less switch carries one (or clamps it for display) without
-        # deciding anything, and letting ``set_model`` infer a choice from the
-        # resulting spec would record a failover clamp as the user's choice
-        # (review round 1, M1). An explicit ``auto`` is a withdrawal, which
-        # ``_normalise_effort_choice`` turns into ``None``.
+        # A carried (or clamped) level is not a decision. Only a level the
+        # caller named or a deliberate entry onto an Auto-seeded router can
+        # replace the held choice. The latter withdraws it, so the old depth
+        # cannot appear displaced or return on the next switch. An explicit
+        # ``auto`` likewise normalises to ``None``.
         switch: dict[str, Any] = {"explicit": True}
-        if effort:
-            switch["effort_choice"] = effort
+        if effort or reset_to_router_seed:
+            switch["effort_choice"] = effort or None
         self._session.set_model(spec, **switch)
         # ``roster=False``: the child roster does not depend on the parent's
         # model, and the full registry pass is the one cost here that grows
@@ -7893,7 +7913,7 @@ class ServingSessionHandle(SessionHandle):
             if not model_id:
                 self._close_deferred_rehome(from_pending, speak=True)
                 return "kept: no automatic re-home model is configured"
-        await self.set_model_effort(provider, model_id, None)
+        await self.set_model_effort(provider, model_id, None, reset_router_effort=False)
         # The answer comes from the read-back, never from the switch's own
         # receipt: ``set_model`` assigns the spec before its journal writes and
         # its stream notify, so a raise from a later step still leaves a switch
