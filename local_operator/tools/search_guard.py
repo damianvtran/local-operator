@@ -253,10 +253,54 @@ _HEREDOC_START_RE = re.compile(r"<<-?\s*(?=['\"]?[A-Za-z_])")
 #: Bash metacharacters: an unquoted one ends the delimiter word.
 _WORD_END = frozenset(" \t\n|&;()<>")
 
-#: An array-assignment subscript opening at a word start: ``name[`` or a bare
-#: ``[`` (a compound element ``([k]=v)``). Not ``[ `` (the test command) and
-#: not ``[[``. Read by :func:`lex` as an arithmetic frame.
-_SUBSCRIPT_START_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*)?\[(?![\s\[])")
+#: ``name[`` at the start of a word. Bash reads the brackets as an arithmetic
+#: subscript (``<<`` inside is a shift) only when this word sits where an
+#: assignment is accepted; :func:`lex` decides that from :class:`_CommandContext`.
+_IDENT_BRACKET_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
+
+#: A word starting with ``[`` inside a compound assignment: ``x=([k]=v)``.
+_OPEN_BRACKET_RE = re.compile(r"\[")
+
+#: An assignment word (``x=``, ``x+=``, ``a[i]=``, ``a[i]+=``). At an
+#: assignment position it keeps the next word in assignment position too
+#: (``FOO=1 a[i]=2``).
+_ASSIGNMENT_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*\])?\+?=", re.DOTALL)
+
+#: The word before a compound assignment's ``(``: ``x=(…)`` / ``x+=(…)``.
+_COMPOUND_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+
+#: A redirection word (``>f``, ``2>&1``, ``<<E``). It does not change where the
+#: next word sits; one that ends at its operator (``> f``) takes the next word
+#: as its target.
+_REDIRECTION_WORD_RE = re.compile(
+    r"(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:&>>?|<<<|<<-?|<>|<&|>&|>>|>\||<|>)"
+)
+
+#: Reserved words after which bash still reads the next word as a command (so
+#: also as an assignment): bash's ``reserved_word_acceptable``. Recognised only
+#: when the word itself is in command position (``echo then`` is an argument).
+_KEEPS_COMMAND_POSITION = frozenset(
+    {
+        "if",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "while",
+        "until",
+        "!",
+        "time",
+        "{",
+        "}",
+        "esac",
+        "coproc",
+    }
+)
+
+#: Finds the characters :func:`_matching_paren` cares about.
+_PAREN_SCAN_RE = re.compile(r"[\\'\"`()]")
 
 #: Returned by :func:`heredoc_opener` for an opener whose delimiter word this
 #: reader will not guess at (expansion syntax, a backslash, an unclosed quote).
@@ -366,6 +410,11 @@ class _FrameStack(list[str]):
         self.quotes = 0
         self.subs = 0
         self.arith = 0
+        #: Arithmetic frames :func:`lex` inferred from context (``((`` and an
+        #: assignment subscript ``a[``) rather than read off an unambiguous
+        #: ``$((``/``${``/``$[``. A ``<<`` they alone suppress marks the result
+        #: ``open`` (see :func:`lex`'s design rule).
+        self.guessed = 0
         self.segment = 0
         self.sub_owners: list[tuple[int, int]] = []
         self.closed_subs: dict[int, int] = {}
@@ -378,6 +427,8 @@ class _FrameStack(list[str]):
             self.subs += step
         elif frame in ("$((", "${", "$[", "((", "a["):
             self.arith += step
+            if frame in ("((", "a["):
+                self.guessed += step
 
     def append(self, frame: str) -> None:
         super().append(frame)
@@ -393,6 +444,195 @@ class _FrameStack(list[str]):
             owner, _start = self.sub_owners.pop()
             self.closed_subs[owner] = self.segment
         return frame
+
+
+def _skip_quoted(command: str, j: int) -> int:
+    """Index just past the quote opened at ``command[j]`` (``'``, ``"`` or a
+    backtick), or -1 when it never closes. Backslash escapes count only in
+    ``"`` and backticks, as in bash."""
+    q = command[j]
+    k = j + 1
+    n = len(command)
+    while k < n:
+        c = command[k]
+        if c == "\\" and q != "'":
+            k += 2
+            continue
+        if c == q:
+            return k + 1
+        k += 1
+    return -1
+
+
+def _matching_paren(command: str, start: int, memo: dict[int, int | None]) -> int | None:
+    """Index of the ``)`` that closes the ``(`` at ``command[start]``, or None.
+
+    A plain text scan, the way bash's ``parse_matched_pair`` reads ``((`` before
+    deciding between the arithmetic command and two nested subshells: quotes
+    and backslash escapes are skipped, nested parentheses counted, and ``#``,
+    ``<<`` and newlines are ordinary characters (bash 5.2.15 agrees:
+    ``((cat # )`` closes at that ``)``).
+
+    ``memo`` keeps every pair a scan resolves (None for a ``(`` that never
+    closes). A later scan reaching an unquoted ``(`` already in it is in the
+    same state the earlier scan was, so it jumps over the pair (or stops at an
+    unclosed one) instead of rescanning: a text of many ``((`` costs one pass,
+    not one pass per opener.
+    """
+    if start in memo:
+        return memo[start]
+    opens = [start]
+    pos = start + 1
+    while True:
+        m = _PAREN_SCAN_RE.search(command, pos)
+        if m is None:
+            break
+        j = m.start()
+        c = command[j]
+        if c == "\\":
+            pos = j + 2
+        elif c in "'\"`":
+            pos = _skip_quoted(command, j)
+            if pos == -1:
+                break
+        elif c == "(":
+            if j in memo:
+                close = memo[j]
+                if close is None:
+                    break
+                pos = close + 1
+            else:
+                opens.append(j)
+                pos = j + 1
+        else:
+            memo[opens.pop()] = j
+            if not opens:
+                return j
+            pos = j + 1
+    for o in opens:
+        memo[o] = None
+    return None
+
+
+def _dparen_is_arith(command: str, i: int, memo: dict[int, int | None]) -> bool:
+    """``command[i:i+2] == "(("`` is the arithmetic command, not two subshells.
+
+    Bash's test (``parse_arith_cmd``): the inner ``(`` must close right before
+    another ``)``. ``((x<<E))`` is arithmetic; ``((cat <<E) )`` is a subshell
+    in a subshell, and its ``<<E`` a real heredoc (PR #5079 round 1, B2/S1a).
+    """
+    close = _matching_paren(command, i + 1, memo)
+    return close is not None and command.startswith(")", close + 1)
+
+
+class _CommandContext:
+    """Where the next word sits in one command list, for :func:`lex`.
+
+    One per command list (the top level, each ``$(…)``/backtick, a subshell
+    ``(…)`` inside a substitution) and one per open compound assignment
+    ``name=(…)``. It tracks just enough of bash's grammar to answer one
+    question: is a word starting here in a position where bash accepts an
+    assignment (``assignment_acceptable`` in bash's parse.y)? Only there does
+    bash read ``name[…]`` as an arithmetic subscript; inside a compound list a
+    word starting with ``[`` is one too. Everywhere else ``<<`` inside brackets
+    is a heredoc opener.
+    """
+
+    __slots__ = (
+        "assign",
+        "begin",
+        "case",
+        "command",
+        "compound",
+        "depth",
+        "function",
+        "target",
+        "word_assign",
+        "word_command",
+        "word_target",
+    )
+
+    def __init__(self, depth: int, *, compound: bool = False) -> None:
+        #: ``len(stack)`` while this context is the innermost one in force.
+        self.depth = depth
+        self.compound = compound
+        #: Next word is the command word (reserved words count).
+        self.command = not compound
+        #: Next word is in assignment position (command word, or after
+        #: assignment words / redirections in front of it).
+        self.assign = not compound
+        #: Start index of the word being read, -1 between words.
+        self.begin = -1
+        self.word_command = False
+        self.word_assign = False
+        self.word_target = False
+        #: The next word is a redirection's target (``> f``).
+        self.target = False
+        #: 0 none, 1 after ``case``, 2 after its subject, 3 in a pattern.
+        self.case = 0
+        #: After ``function``: the next word is the name.
+        self.function = False
+
+    def end_word(self, command: str, end: int) -> None:
+        """Close the word ``command[begin:end]`` and move to the next position."""
+        if self.begin == -1:
+            return
+        word = command[self.begin : end]
+        self.begin = -1
+        if self.compound or self.word_target:
+            return
+        redirection = _REDIRECTION_WORD_RE.match(word)
+        if redirection is not None:
+            # ``>f a[i]=1`` still assigns; ``> f`` takes the next word.
+            self.target = redirection.end() == len(word)
+            return
+        if self.case == 1:
+            self.case = 2
+            return
+        if self.case == 2:
+            self.case = 3 if word == "in" else 0
+            return
+        if self.case == 3:
+            if word == "esac":
+                self.case = 0
+                self.command = self.assign = True
+            return
+        if self.function:
+            # ``function f { …``: the body after the name is a command list.
+            self.function = False
+            self.command = self.assign = True
+            return
+        if self.word_command and word in _KEEPS_COMMAND_POSITION:
+            self.command = self.assign = True
+            return
+        if self.word_command and word == "case":
+            self.case = 1
+        elif self.word_command and word == "function":
+            self.function = True
+        elif self.word_assign and _ASSIGNMENT_WORD_RE.match(word):
+            self.command = False
+            return
+        self.command = self.assign = False
+
+    def separator(self, command: str, i: int) -> None:
+        """An unquoted ``; | & newline`` at ``command[i]``."""
+        if self.compound:
+            return
+        ch = command[i]
+        if self.case in (1, 2) and ch == "\n":
+            return
+        if ch == ";" and command[i + 1 : i + 2] in (";", "&"):
+            # ``;;`` / ``;&`` / ``;;&``: the next word is a case pattern.
+            self.case = 3
+        elif ch == "&" and command[i - 1 : i] == ";":
+            return
+        elif self.case == 3 and ch in "|\n":
+            # Pattern alternation, or a pattern on its own line.
+            return
+        else:
+            self.case = 0
+        self.target = False
+        self.command = self.assign = self.case != 3
 
 
 def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
@@ -419,15 +659,34 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
       start of a word (input start, or after unescaped whitespace or one of
       ``; & | (``).
     - ``((`` (the arithmetic COMMAND, alone or in ``for``/``if``/``while``)
-      and an assignment subscript ``name[`` / ``[`` (``a[1<<2]=x``,
-      ``a=([1<<2]=x)``) are arithmetic frames too: bash reads ``<<`` there as
-      a shift, so the lines after it are commands, never heredoc data.
+      and an assignment subscript (``a[1<<2]=x``, ``a=([1<<2]=x)``) are
+      arithmetic frames too: bash reads ``<<`` there as a shift, so the lines
+      after it are commands, never heredoc data. ``((`` is one only when its
+      inner ``(`` closes right before another ``)`` (bash's own test, see
+      :func:`_matching_paren`); otherwise bash reads two subshells. A subscript
+      is one only on a ``name[`` word in assignment position (command word,
+      after assignment words) or a ``[`` word inside ``name=(…)``
+      (:class:`_CommandContext`); ``echo a[…``, ``declare a[…`` are not.
     - ``<<WORD`` opens a heredoc only with no quote frame and outside
       ``$((``/``${``/``$[``/``((``/subscripts; its body is captured at the next
       newline and blanked from the segment text (data is never read as
       commands), the opener kept.
       An opener with no delimiter line leaves the text in place and marks the
       result ``open`` (fail closed).
+
+    Design rule for every guess between "arithmetic" and "heredoc": the
+    lexer may be unsure in ONE direction only. Reading heredoc data as
+    commands is NOT safe: data can hold a second opener or an unbalanced
+    quote that then hides a later line bash runs (PR #5079 round 1). So:
+    - when it cannot prove arithmetic, it reads a heredoc (bash's rule for
+      ``((`` and subscripts, applied only where it is sure);
+    - when it cannot prove a heredoc, it marks the result ``open``: a ``<<``
+      suppressed only by an inferred frame (``((``, a subscript), a ``<<``
+      inside a compound assignment (bash: syntax error, the next lines run),
+      an unclosed ``((``;
+    - it never silently picks the reading that hides text. ``open`` makes the
+      delete check treat the line as opaque (``resolve.py``'s delete-word
+      check) rather than LOW.
     """
     segments: list[tuple[str, bool, str]] = []
     # Bodies keyed by the index of the segment holding their ``<<`` opener.
@@ -441,12 +700,18 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     piped = False
     word_start = True
     unterminated_heredoc = False
+    # Set when the lexer had to guess where bash's reading is not provable
+    # (see the design rule above); it marks the result ``open``.
+    unsure = False
     i = 0
     n = len(command)
     # A subscript frame only opens when a ``]`` exists later in the text, so
-    # a lone ``[`` in a glob or argument (``echo a[``) never leaves the line
-    # ``open``. Computed once: a per-word search would be O(n^2).
+    # ``a[`` with no ``]`` anywhere never leaves the line ``open``. Computed
+    # once: a per-word search would be O(n^2).
     last_rbracket = command.rfind("]")
+    # Innermost last; the root is never popped.
+    ctxs = [_CommandContext(0)]
+    paren_memo: dict[int, int | None] = {}
 
     def quoted() -> bool:
         return stack.quotes > 0
@@ -455,6 +720,73 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
         stack.segment = len(segments)
         ch = command[i]
         top = stack[-1] if stack else None
+        # Keep the command contexts in step with the frame stack: a ``$(`` or
+        # backtick pushed last step starts a fresh command list; a popped
+        # frame takes the contexts above it along.
+        depth = len(stack)
+        ctx = ctxs[-1]
+        if ctx.depth != depth:
+            while ctxs[-1].depth > depth:
+                ctxs.pop()
+            if top in ("$(", "`") and ctxs[-1].depth < depth:
+                ctxs.append(_CommandContext(depth))
+            ctx = ctxs[-1]
+        # Unquoted, directly in this command list (not inside a quote,
+        # ``${``, an arithmetic frame): here words and positions are tracked.
+        at_command_level = depth == ctx.depth
+        if at_command_level:
+            if ch in " \t\n;|&()" and not (
+                ch in "|&"
+                and (
+                    command[i - 1 : i] in ("<", ">")
+                    or (ch == "&" and command[i + 1 : i + 2] == ">")
+                )
+            ):
+                if ch == "(":
+                    if command.startswith("((", i) and _dparen_is_arith(command, i, paren_memo):
+                        pass  # the arithmetic command; the ``((`` frame below
+                    elif (
+                        ctx.begin != -1
+                        and not ctx.compound
+                        and _COMPOUND_PREFIX_RE.fullmatch(command, ctx.begin, i)
+                    ):
+                        # ``x=(`` / ``x+=(``: a compound assignment. The
+                        # word ``x=(…)`` goes on after its ``)``. Outside an
+                        # assignment position bash rejects it (syntax error).
+                        ctxs.append(
+                            _CommandContext(len(stack) + (1 if stack else 0), compound=True)
+                        )
+                    else:
+                        # A subshell, a ``f()`` definition, a pattern's ``(``.
+                        ctx.end_word(command, i)
+                        if ctx.case != 3:
+                            ctx.command = ctx.assign = True
+                            ctx.target = False
+                            if stack:
+                                ctxs.append(_CommandContext(len(stack) + 1))
+                elif ch == ")":
+                    ctx.end_word(command, i)
+                    if ctx.compound:
+                        if not stack:
+                            ctxs.pop()  # a framed one pops with its ``(``
+                    else:
+                        # bash's reserved_word_acceptable(')'): a case arm's
+                        # body, a function body; anything else is an error.
+                        ctx.case = 0
+                        ctx.command = ctx.assign = True
+                        ctx.target = False
+                else:
+                    ctx.end_word(command, i)
+                    if ch not in " \t":
+                        ctx.separator(command, i)
+            elif ch == "\\" and command[i + 1 : i + 2] == "\n":
+                pass  # a line continuation: bash removes it, the word goes on
+            elif ctx.begin == -1 and not (ch == "#" and not stack and word_start):
+                ctx.begin = i
+                ctx.word_command = ctx.command
+                ctx.word_assign = ctx.assign and not ctx.target
+                ctx.word_target = ctx.target
+                ctx.target = False
         if top == "'":
             buf.append(ch)
             if ch == "'":
@@ -517,23 +849,37 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             # The arithmetic command ``((x=1<<E))`` (alone, ``for ((``, ``if
             # ((``, a case arm): bash reads ``<<`` in it as a shift, so a
             # heredoc misread here blanked the following lines as data while
-            # bash ran them. ``$((`` was consumed above. Matched anywhere, not
-            # just at command position: elsewhere bash rejects ``((`` or falls
-            # back to two subshells, and over-reading as arithmetic only ever
-            # exposes more lines as commands (fail closed).
-            stack.append("((")
-            buf.append("((")
-            i += 2
-            word_start = False
-            continue
-        if word_start and top not in ("$[", "[", "a[") and i < last_rbracket:
-            m = _SUBSCRIPT_START_RE.match(command, i)
+            # bash ran them. ``$((`` was consumed above. Only when bash's own
+            # look-ahead says arithmetic: ``((cat <<E) )`` is two subshells
+            # around a REAL heredoc, and reading its data as commands let a
+            # second opener or a quote in it hide a later line (round 1 B2).
+            if _dparen_is_arith(command, i, paren_memo):
+                stack.append("((")
+                buf.append("((")
+                i += 2
+                word_start = False
+                continue
+            if _matching_paren(command, i + 1, paren_memo) is None:
+                # Never closed: bash stops at end of input looking for ``)``.
+                # Neither reading is provable, so the result is open.
+                unsure = True
+            # Otherwise two subshells: this ``(`` is read as one, and the
+            # next is looked at again (``(((x)))`` is ``(`` + ``((x))``).
+        if at_command_level and ctx.begin == i and i < last_rbracket:
+            # An array subscript, read by bash as arithmetic (``<<`` a
+            # shift): a ``[`` word inside ``x=(…)``, or ``name[`` where an
+            # assignment is accepted (``a[1<<E]=3``, ``FOO=1 a[…]=2``, after
+            # ``;``/``then``/``!``). Not an ordinary argument (``echo a[…``,
+            # ``ls […``) nor a declaration builtin's (``declare a[…``,
+            # ``local a[…``): there bash opens a heredoc at ``<<`` (round 1
+            # B1/S1b-c). ``$(…)`` and quotes inside stay their own frames, so
+            # a ``]`` in them does not end it.
+            m = (
+                (_OPEN_BRACKET_RE if ctx.compound else _IDENT_BRACKET_RE).match(command, i)
+                if ctx.compound or ctx.word_assign
+                else None
+            )
             if m is not None:
-                # Assignment subscript ``a[1<<E]=3`` / ``a=([1<<E]=3)``: bash
-                # parses the brackets as arithmetic, ``<<`` included. Taken at
-                # any word start (``declare a[…]`` is a heredoc in bash), which
-                # again only exposes lines; ``$(…)`` and quotes inside stay
-                # their own frames, so a ``]`` in them does not end it.
                 stack.append("a[")
                 buf.append(m.group())
                 i = m.end()
@@ -588,16 +934,39 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
         elif ch == ")" and top in ("$(", "("):
             stack.pop()
         elif ch == ")" and top == "((":
-            # ``((cmd) )``: closed by a lone ``)``, bash takes it as two nested
-            # subshells. One ``(`` is still open; ``(`` frames track it.
+            # A lone ``)`` closing ``((``: the look-ahead said arithmetic but
+            # the frames disagree here. Keep the stack balanced (one ``(``
+            # still open) and, per the design rule, mark the result open.
             stack.pop()
             stack.append("(")
+            unsure = True
         if command.startswith("<<<", i):
             buf.append("<<<")
             i += 3
             word_start = False
             continue
-        if ch == "<" and command.startswith("<<", i) and not stack.arith:
+        if ch == "<" and command.startswith("<<", i) and stack.arith:
+            # A shift, not an opener. If only an inferred frame (``((``, a
+            # subscript) says so, a wrong inference would read real heredoc
+            # data as commands: mark the result open (backstop, round 1 S1).
+            if stack.arith == stack.guessed and heredoc_opener(command, i) is not None:
+                unsure = True
+        elif (
+            ch == "<"
+            and command.startswith("<<", i)
+            and at_command_level
+            and ctx.compound
+            and heredoc_opener(command, i) is not None
+        ):
+            # ``x=(v <<E``: bash rejects a redirection in a compound list
+            # (syntax error) and runs the following lines; no heredoc. The
+            # lines stay commands and the result is open.
+            unsure = True
+            buf.append("<<")
+            i += 2
+            word_start = False
+            continue
+        elif ch == "<" and command.startswith("<<", i):
             opener = heredoc_opener(command, i)
             if opener is not None and opener[0] == HEREDOC_UNREADABLE:
                 # An opener whose delimiter we cannot read: no body is
@@ -702,10 +1071,14 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     text = "".join(buf).strip()
     if text:
         segments.append((text, piped, ""))
+    while ctxs[-1].depth > len(stack):
+        ctxs.pop()
     return Lexed(
         segments=segments,
         bodies=[owned.get(k, []) for k in range(len(segments))],
-        open=bool(stack) or bool(pending) or unterminated_heredoc,
+        # A compound assignment still open at the end is bash's "unexpected
+        # EOF" error: the lines read inside it are a guess.
+        open=bool(stack) or bool(pending) or unterminated_heredoc or unsure or ctxs[-1].compound,
         nested_bodies=[
             [
                 sub is not None and sub[1] == k and stack.closed_subs.get(sub[0]) == k
