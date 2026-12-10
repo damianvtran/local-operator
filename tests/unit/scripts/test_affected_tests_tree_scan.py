@@ -663,7 +663,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
 #: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
 #: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
-_UNSEEN_WALKS = 416
+#: 416 -> 417 after #5091 (e55b77911b70):
+#: tests/unit/server/test_desktop_vault_onboarding.py's `return scandir(path)`
+#: is the monkeypatch fallback in `test_unreadable_vault_directory_is_not_absent`.
+#: The endpoint only calls the patch for `tmp_path / "vault"`, which raises
+#: `PermissionError` before the fallback; it never scans product files.
+_UNSEEN_WALKS = 417
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
