@@ -164,13 +164,20 @@ def _birth_effort(
             "has. Pass build_model_spec's result, not the marker's null-level "
             "value (see this function's docstring)."
         )
-    from local_operator.model.effort import resolve_effort_in
+    from local_operator.model.effort import (
+        resolve_configured_effort_in,
+        resolve_effort_in,
+    )
 
     if chosen:
         return resolve_effort_in(spec.reasoning_efforts, spec.reasoning_default_effort, chosen)
     configured = configured_of()
     if configured:
-        return resolve_effort_in(spec.reasoning_efforts, spec.reasoning_default_effort, configured)
+        # The STANDING level, so a sentinel seed (Radient ``auto``) outranks it;
+        # see ``resolve_configured_effort_in``.
+        return resolve_configured_effort_in(
+            spec.reasoning_efforts, spec.reasoning_default_effort, configured
+        )
     return spec.reasoning_effort
 
 

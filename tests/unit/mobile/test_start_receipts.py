@@ -739,7 +739,8 @@ def test_every_router_ladder_rung_is_startable():
 
 
 def test_the_child_clamp_keeps_auto_on_the_router_and_defaults_elsewhere():
-    """What the admitted word means once it reaches ``configure_model``'s clamp."""
+    """Documentation, not a regression guard: what the admitted word means once
+    it reaches the clamp (``resolve_effort_in`` is unchanged by this fix)."""
     from local_operator.model.effort import resolve_effort_in
 
     assert resolve_effort_in(("auto", "low", "medium", "high"), "auto", "auto") == "auto"

@@ -16535,7 +16535,10 @@ def _configured_default() -> dict[str, Any] | None:
     """
     try:
         from local_operator.config import ConfigManager
-        from local_operator.model.effort import configured_effort, resolve_effort_in
+        from local_operator.model.effort import (
+            configured_effort,
+            resolve_configured_effort_in,
+        )
         from local_operator.paths import config_dir
 
         provider, model_id = _resolve_start_model(None, None)
@@ -16547,7 +16550,7 @@ def _configured_default() -> dict[str, Any] | None:
         effort = (
             configured
             if ladder is None
-            else resolve_effort_in(tuple(ladder), spec_default, configured)
+            else resolve_configured_effort_in(tuple(ladder), spec_default, configured)
         )
     except Exception:  # noqa: BLE001 -- no default is an answer, not a fault
         logger.debug("mobile models: no configured default", exc_info=True)

@@ -567,6 +567,34 @@ def resolve_effort_in(
     )
 
 
+def resolve_configured_effort_in(
+    levels: tuple[str, ...], default: str | None, configured: str | None
+) -> str | None:
+    """Where the STANDING ``model_effort`` default lands on ``levels``.
+
+    :func:`resolve_effort_in` with one rule in front, and the rule is why this
+    is a separate function from the one an explicit pick goes through: a route
+    whose OWN seed is a sentinel (Radient's ``auto`` router seeds ``auto``) keeps
+    that seed over the configured level. The configured level is a blanket
+    preference about DEPTH; picking the router is a choice to let the router's
+    server decide the depth (agent-server resolves ``auto`` to the binding's
+    ``DefaultAutoEffort``, ``max`` by default). Clamping ``model_effort: xhigh``
+    onto that route instead pinned every new Radient ``auto`` conversation at
+    ``xhigh`` and hid the Auto rung behind a level nobody picked for it
+    (operator report, 2026-12-09: "selecting the radient auto model should
+    automatically select auto effort").
+
+    Only the CONFIGURED default takes this rule. An explicit pick (the phone's
+    or the desktop draft's rung, ``/effort``) still goes through
+    :func:`resolve_effort_in` and wins, so a user who wants a fixed depth on the
+    router can still pick one. A non-sentinel seed (Anthropic's ``high``) is
+    left to the configured level exactly as before.
+    """
+    if default is not None and default in levels and is_effort_sentinel(default):
+        return default
+    return resolve_effort_in(levels, default, configured)
+
+
 def configured_effort(config_manager: object) -> str | None:
     """The stored ``model_effort`` default, normalised; ``None`` means "no opinion".
 

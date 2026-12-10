@@ -705,3 +705,37 @@ class TestKimiK3:
         assert spec.reasoning_efforts == ("low", "high", "max")
         assert spec.reasoning_effort is None
         assert spec.reasoning_default_effort is None
+
+
+# ---------------------------------------------------------------------------
+# The standing default yields to a router's sentinel seed (operator report
+# 2026-12-09: "selecting the radient auto model should automatically select
+# auto effort")
+# ---------------------------------------------------------------------------
+
+_RADIENT_AUTO = ("auto", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def test_the_configured_level_yields_to_a_sentinel_seed() -> None:
+    from local_operator.model.effort import resolve_configured_effort_in
+
+    assert resolve_configured_effort_in(_RADIENT_AUTO, "auto", "xhigh") == "auto"
+
+
+def test_an_explicit_pick_still_wins_over_a_sentinel_seed() -> None:
+    from local_operator.model.effort import resolve_effort_in
+
+    # Picks go through ``resolve_effort_in``, which keeps an on-ladder level.
+    assert resolve_effort_in(_RADIENT_AUTO, "auto", "xhigh") == "xhigh"
+
+
+def test_a_non_sentinel_seed_keeps_the_configured_level() -> None:
+    from local_operator.model.effort import resolve_configured_effort_in
+
+    # Anthropic seeds ``high``; ``model_effort: xhigh`` still applies there.
+    assert (
+        resolve_configured_effort_in(("low", "medium", "high", "xhigh", "max"), "high", "xhigh")
+        == "xhigh"
+    )
+    # And a sentinel the ladder does not carry cannot be returned.
+    assert resolve_configured_effort_in(("low", "high"), "auto", "max") == "high"

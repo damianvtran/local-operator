@@ -7195,3 +7195,24 @@ async def test_usage_aware_quota_pin_respects_cooldown_after_503_probe_failure(t
             await stream.close()
         if store is not None:
             store.close()
+
+
+def test_with_router_sentinels_is_scoped_and_respects_a_stated_denial() -> None:
+    """PR #5048 round 1: the ONE owner of the re-prefix (MAJOR-1) and its edges
+    (MINOR-1: an empty listing ladder is a stated "no knob" and stays empty)."""
+    from local_operator.model.configure import with_router_sentinels
+
+    listed = ("minimal", "low", "medium", "high", "xhigh", "max")
+    assert with_router_sentinels("radient", "auto", listed) == ("auto", *listed)
+    assert with_router_sentinels("radient-key", "auto", listed) == ("auto", *listed)
+    assert with_router_sentinels("radient", "auto", ("auto", "low")) == ("auto", "low")
+    assert with_router_sentinels("radient", "auto", ()) == ()
+    assert with_router_sentinels("openrouter", "openrouter/auto", ("low", "high")) == (
+        "low",
+        "high",
+    )
+    assert with_router_sentinels("radient", "anthropic/claude-opus-5", ("low", "high")) == (
+        "low",
+        "high",
+    )
+    assert with_router_sentinels("ollama", "auto", ("low",)) == ("low",)

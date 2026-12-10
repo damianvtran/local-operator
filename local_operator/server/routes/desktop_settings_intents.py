@@ -144,6 +144,7 @@ async def _validate_model(provider_model: str, effort: str | None) -> None:
         build_model_spec,
         model_unknown_refusal,
         resolve_model_info_paint,
+        with_router_sentinels,
     )
     from local_operator.model.discovery import (
         cached_available_models,
@@ -183,7 +184,11 @@ async def _validate_model(provider_model: str, effort: str | None) -> None:
         # does for the picker that offered this effort level.
         rows, _ = cached_available_models(provider)
         row = next((r for r in rows if r.id == model_id), None)
-        ladder = row.reasoning_efforts if row is not None else None
+        ladder = (
+            with_router_sentinels(provider, model_id, row.reasoning_efforts)
+            if row is not None and row.reasoning_efforts is not None
+            else None
+        )
         if ladder is None:
             info, _ = resolve_model_info_paint(provider, model_id)
             ladder = build_model_spec(provider, model_id, info=info).reasoning_efforts
