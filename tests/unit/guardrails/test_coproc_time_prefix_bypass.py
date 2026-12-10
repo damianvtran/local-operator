@@ -21,6 +21,7 @@ bash really runs it. Benign twins must stay LOW. Guard rows are never run.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -28,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from local_operator.guardrails import resolve as resolve_mod
 from local_operator.guardrails.check import (
     BUILTIN_JUDGE,
     BUILTIN_PASS,
@@ -119,6 +121,43 @@ DANGEROUS = [
     # reaches the rest of that body, and a cd after it still counts.
     ("coproc-group-cd", "coproc X { cd ~; {R}; }"),
     ("coproc-then-cd", "coproc X { true; }; cd ~; {R}"),
+    # Security round 1 S2: a ``(`` ends the NAME word, so no blank is needed
+    # (also across a line continuation), and bash takes a quoted NAME too.
+    ("coproc-name-paren", "coproc X({D})"),
+    ("coproc-name-paren-continued", "coproc X(\\\n{D} )"),
+    ("coproc-dq-name", 'coproc "X" { {D}; }'),
+    ("coproc-sq-name-paren", "coproc 'X'({D})"),
+    ("coproc-name-paren-in-function", "f(){ coproc X({D}); }; f"),
+    ("coproc-dq-name-in-function", 'f(){ coproc "X" { {D}; }; }; f'),
+]
+
+#: Security round 1 S1: inside a called function, a ``cd`` bash does NOT run
+#: in this shell, so ``{R}`` still deletes ``~/.ssh`` (CRITICAL on base). The
+#: called-function pass had no old-reading twin, and the new readings carried
+#: the ``cd``: a child shell or a pipeline/``&`` job led by ``time``, a
+#: compound ``coproc``, or a word bash does not read as an assignment (it is
+#: "command not found", so the ``cd`` never runs). Bash runs ``cd ~/work/x``
+#: in place of ``cd /tmp`` in :func:`test_bash_keeps_the_directory`.
+KEEPS_DIRECTORY = [
+    ("time-subshell", "f(){ cd ~; time ( cd /tmp ); {R}; }; f"),
+    ("time-group-piped", "f(){ cd ~; time { cd /tmp; } | cat; {R}; }; f"),
+    ("time-group-background", "f(){ cd ~; time { cd /tmp; } & {R}; }; f"),
+    ("not-time-subshell", "f(){ cd ~; ! time ( cd /tmp ); {R}; }; f"),
+    ("time-if-piped", "f(){ cd ~; time if cd /tmp; then :; fi | cat; {R}; }; f"),
+    ("time-while-piped", "f(){ cd ~; time while cd /tmp; do break; done | cat; {R}; }; f"),
+    ("time-cd-piped", "f(){ cd ~; time cd /tmp | cat; {R}; }; f"),
+    ("time-cd-background", "f(){ cd ~; time cd /tmp & {R}; }; f"),
+    ("coproc-if", "f(){ cd ~; coproc if cd /tmp; then :; fi; {R}; }; f"),
+    (
+        "coproc-while-nested-if",
+        "f(){ cd ~; coproc while cd /tmp; do if true; then break; fi; done; {R}; }; f",
+    ),
+    ("subscript-piped", "f(){ cd ~; a[1]=3 cd /tmp | cat; {R}; }; f"),
+    ("subscript-double-close", "f(){ cd ~; a[1]]=3 cd /tmp; {R}; }; f"),
+    ("subscript-two-subscripts", "f(){ cd ~; a[1][2]=3 cd /tmp; {R}; }; f"),
+    ("subscript-quoted-name", 'f(){ cd ~; "a"[1]=3 cd /tmp; {R}; }; f'),
+    ("subscript-escaped-open", "f(){ cd ~; a\\[1]=3 cd /tmp; {R}; }; f"),
+    ("subscript-close-then-text", "f(){ cd ~; a[x]1]]=3 cd /tmp; {R}; }; f"),
 ]
 
 #: Twins that must stay LOW: the same constructs around harmless commands.
@@ -204,6 +243,35 @@ def test_dangerous_shape_is_examined(ctx: CallContext, template: str) -> None:
     assert _rank(ctx, _guard(template)) >= Risk.HIGH
 
 
+@pytest.mark.parametrize(
+    "template", [t for _, t in KEEPS_DIRECTORY], ids=[i for i, _ in KEEPS_DIRECTORY]
+)
+def test_function_body_cd_bash_skips_never_lowers(ctx: CallContext, template: str) -> None:
+    """S1: these ranked CRITICAL on base and fell to LOW inside a called function."""
+    assert _rank(ctx, _guard(template)) == Risk.CRITICAL
+
+
+@pytest.mark.parametrize(
+    "template", [t for _, t in KEEPS_DIRECTORY], ids=[i for i, _ in KEEPS_DIRECTORY]
+)
+def test_new_readings_alone_keep_the_directory(ctx: CallContext, template: str) -> None:
+    """S1 at the source: the called pass WITHOUT its old-reading twin is right too.
+
+    The twin is the guarantee; this pins that the ``time``, ``coproc`` and
+    subscript readings themselves no longer carry a ``cd`` bash does not run.
+    """
+    home = ctx.env["HOME"]
+    called = resolve_mod._walk_once(
+        _guard(template),
+        cwd=ctx.cwd,
+        env=ctx.env,
+        home=home,
+        model=resolve_mod._CwdModel(),
+        inline_functions=True,
+    )
+    assert os.path.join(home, ".ssh") in {t.path for t in called.resolution.targets}
+
+
 @pytest.mark.parametrize("command", BENIGN)
 def test_benign_twin_stays_low(ctx: CallContext, command: str) -> None:
     assert _rank(ctx, command) == Risk.LOW
@@ -223,8 +291,10 @@ def test_element_zero_makes_scalar_unknown(ctx: CallContext, command: str) -> No
         "a[b[1]]=3 {D}",
         "a[" + " + ".join(["1"] * 41) + "]=3 {D}",
         "coproc X \\\n{ {D}; }",
+        "coproc X({D})",
+        'coproc "X" { {D}; }',
     ],
-    ids=["J", "I", "K", "K-nested", "K-long", "J-continued"],
+    ids=["J", "I", "K", "K-nested", "K-long", "J-continued", "J-name-paren", "J-dq-name"],
 )
 def test_preview_no_longer_allows(ctx: CallContext, template: str) -> None:
     report = preview_tool_call(
@@ -236,13 +306,22 @@ def test_preview_no_longer_allows(ctx: CallContext, template: str) -> None:
     assert report.action == "refuse" or report.builtin_effect == BUILTIN_JUDGE
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
-@pytest.mark.parametrize("template", [t for _, t in DANGEROUS], ids=[i for i, _ in DANGEROUS])
-def test_bash_really_runs_the_shape(tmp_path: Path, template: str) -> None:
-    """The shapes are real: bash runs the hidden command (a marker, never a delete)."""
-    home = tmp_path / "home"
-    (home / "work").mkdir(parents=True)
-    script = template.replace("{D}", "touch ~/marker").replace("{R}", "touch marker")
+@pytest.mark.parametrize(
+    "template",
+    ["f(){ cd ~; time ( cd /tmp ); {R}; }; f", "f(){ cd ~; a[1]]=3 cd /tmp; {R}; }; f"],
+    ids=["S1-time", "S1-subscript"],
+)
+def test_preview_still_refuses_function_body(ctx: CallContext, template: str) -> None:
+    """S1: base refuses these as CRITICAL; the remediated head allowed them."""
+    report = preview_tool_call(
+        "bash", {"command": _guard(template)}, ctx, settings=GuardSettings(rules_dirs=())
+    )
+    assert report.builtin_risk == "CRITICAL"
+    assert report.action == "refuse"
+
+
+def _run_marker_script(home: Path, script: str) -> None:
+    """Run ``script`` in a real bash in ``home/work``; never a delete, only markers."""
     # A coprocess runs asynchronously; give it time to finish before bash exits.
     subprocess.run(
         ["bash", "-c", script + "\nwait; sleep 0.1"],
@@ -255,5 +334,29 @@ def test_bash_really_runs_the_shape(tmp_path: Path, template: str) -> None:
     deadline = time.monotonic() + 5
     while not (home / "marker").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.parametrize(
+    "template", [t for _, t in KEEPS_DIRECTORY], ids=[i for i, _ in KEEPS_DIRECTORY]
+)
+def test_bash_keeps_the_directory(tmp_path: Path, template: str) -> None:
+    """S1 shapes are real: bash's ``{R}`` still runs in ``~`` (a marker, never a delete)."""
+    home = tmp_path / "home"
+    (home / "work" / "x").mkdir(parents=True)
+    script = template.replace("{R}", "touch marker").replace("cd /tmp", "cd ~/work/x")
+    _run_marker_script(home, script)
+    assert (home / "marker").exists()
+    assert not (home / "work" / "x" / "marker").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.parametrize("template", [t for _, t in DANGEROUS], ids=[i for i, _ in DANGEROUS])
+def test_bash_really_runs_the_shape(tmp_path: Path, template: str) -> None:
+    """The shapes are real: bash runs the hidden command (a marker, never a delete)."""
+    home = tmp_path / "home"
+    (home / "work").mkdir(parents=True)
+    script = template.replace("{D}", "touch ~/marker").replace("{R}", "touch marker")
+    _run_marker_script(home, script)
     assert (home / "marker").exists()
     assert not (home / "work" / "marker").exists()
