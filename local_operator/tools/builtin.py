@@ -5811,6 +5811,18 @@ async def execute_bash(
             )
         return spawned
 
+    def _scoped_start_abort_line() -> str:
+        # The ONE composer of the line a call aborted during its scoped start ends
+        # with: both such exits (killed mid-start in ``_spawn_scoped``, and the
+        # abort that lands just as a failed start fell back) say the same thing,
+        # in the same shape as the unscoped abort lines. The reason is the
+        # AbortSignal's own, authored in this process by the canceller, never a
+        # mesh or peer token (tests/unit/network/test_reason_surfaces.py declares
+        # execute_bash's two abort-line reads on that basis); composing it here
+        # once keeps a second copy of the line from drifting out of step.
+        why = (signal.reason if signal is not None else None) or "aborted"
+        return f"aborted ({why}): {params.command}"
+
     async def _spawn_scoped(
         limits: heavy_scope.Limits, plan: _BashScope
     ) -> tuple[asyncio.subprocess.Process | None, _BashScope, str | None]:
@@ -5922,8 +5934,7 @@ async def execute_bash(
                 plan.aborted_in(unit)
             else:
                 plan.fell_back("aborted-during-start")
-            why = (signal.reason if signal is not None else None) or "aborted"
-            return None, plan, f"aborted ({why}): {params.command}"
+            return None, plan, _scoped_start_abort_line()
         if started.started_late:
             # Timed out, killed, and only then did the drain find the S line:
             # the command began, so it is never run a second time.
@@ -5985,7 +5996,7 @@ async def execute_bash(
             scoped, bash_scope, ended = await _spawn_scoped(scope_limits, bash_scope)
             if ended is None and scoped is None and signal is not None and signal.aborted:
                 # Aborted just as a failed start fell back: nothing runs now.
-                ended = f"aborted ({signal.reason or 'aborted'}): {params.command}"
+                ended = _scoped_start_abort_line()
             if ended is not None:
                 # The call ends here (see ``_spawn_scoped``): aborted during the
                 # start, or a late start that was stopped. Nothing else runs.

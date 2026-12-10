@@ -722,6 +722,47 @@ def test_an_abort_after_the_scope_started_returns_the_aborted_error(
     assert row["scope_result"] == heavy_scope.SCOPE_ABORTED and "uncontained_reason" not in row
 
 
+def test_an_abort_as_a_failed_start_falls_back_ends_the_call_unrun(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The race arm: the start failed (no kill, so no abort seen mid-start) and the
+    abort lands while the failed unit is being reset. The call must end ABORTED
+    with the same line the mid-start abort gives, and never spawn the uncontained
+    fallback. The line comes from the one composer both arms share."""
+    from local_operator.harness.types import AbortSignal
+    from local_operator.tools.builtin import FAULT_ABORTED, FAULT_KEY
+
+    fake.mode("fail")
+    signal = AbortSignal()
+    resets: list[str] = []
+
+    def reset_then_abort(unit: str) -> None:
+        resets.append(unit)
+        signal.abort("operator")
+
+    monkeypatch.setattr(heavy_scope, "reset_failed", reset_then_abort)
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    command = f"echo x >> {counter}" + HEAVY_TAIL
+
+    async def call() -> Any:
+        from local_operator.tools import builtin
+
+        return await builtin.execute_bash(
+            "t", {"command": command, "memory_mb": 2048}, signal, None, None
+        )
+
+    result = asyncio.run(call())
+    assert result.is_error, _text(result)
+    assert (result.details or {}).get(FAULT_KEY) == FAULT_ABORTED
+    assert _text(result) == f"aborted (operator): {command}"
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
+    assert not counter.exists()
+    (call_,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call_["argv"] if a.startswith("--unit="))
+    assert resets == [unit]
+
+
 def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
