@@ -172,6 +172,33 @@ async def test_delete_removes_and_missing_name_is_rejected(isolated: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_legacy_markdown_approval_renders_the_complete_literal_name(isolated: Path) -> None:
+    from markdown_it import MarkdownIt
+
+    from local_operator.secrets.access import open_store
+
+    name = "/fixture/[VISIBLE](https://example.invalid/UNSEEN)`__KEY__"
+    store = open_store(create=True)
+    store.set(name, b"saved-dummy")
+
+    async def decline(title: str, card: str) -> bool:
+        assert title == CREDENTIAL_DELETE_GATE
+        inline = [part for token in MarkdownIt().parse(card) for part in (token.children or [])]
+        assert not any(part.type in ("link_open", "strong_open") for part in inline)
+        assert [part.content for part in inline if part.type == "code_inline"] == [
+            "'/fixture/[VISIBLE](https://example.invalid/UNSEEN)\\x60__KEY__'"
+        ]
+        return False
+
+    result = await execute_secret(
+        "literal-name",
+        {"op": "delete", "name": name},
+        context=ToolContext(person_approval=decline),
+    )
+    assert result.is_error and store.describe(name).name == name
+
+
+@pytest.mark.asyncio
 async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
     isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -196,7 +223,7 @@ async def test_rtl_terminal_keeps_the_whole_quoted_target_together(
         context=ToolContext(person_approval=session_factory._make_request_approval(True)),
     )
     assert result.is_error
-    assert f"\u2066{name!r}\u2069" in capsys.readouterr().out
+    assert f"\u2066`{name!r}`\u2069" in capsys.readouterr().out
     assert store.describe(name).name == name
 
 
@@ -214,13 +241,17 @@ async def test_delete_infers_session_only_copy_without_creating_a_store(isolated
         assert variables.credential_names() == ["DEMO_KEY"]
         return True
 
+    def announce(name: str, *, action: str, replaced: bool) -> None:
+        assert not replaced
+        journal.append((name, action))
+
     result = await execute_secret(
         "forget-one",
         {"op": "delete", "name": "demo key"},
         context=ToolContext(
             variables=variables,
             request_approval=approve,
-            journal_credential=lambda name, action: journal.append((name, action)),
+            journal_credential=announce,
         ),
     )
     assert not result.is_error, result.text

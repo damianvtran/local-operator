@@ -59,6 +59,8 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Agent badges are now fully audited in every supported locale; pin
         # this single admitted namespace without admitting future wire slices.
         "wire.agent_badges",
+        # Exact credential deletion consent carried by every supported locale.
+        "wire.credential_delete",
         "wire.errors",
         "wire.errors.agents",
         "wire.errors.auth",
@@ -277,6 +279,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.aida_cadence") != {}
     # Populated, never a stub, so it is NOT in _PENDING_EXTRACTION.
     assert catalogues.load_catalogue("en", "wire.console") != {}
+    assert catalogues.load_catalogue("en", "wire.credential_delete") != {}
     assert "tui.welcome" in catalogues.namespaces("en")
     assert catalogues.load_catalogue("en", "tui.welcome") != {}
 
@@ -284,6 +287,7 @@ def test_shipped_wire_namespaces_exist() -> None:
 @pytest.mark.parametrize(
     "target_namespace",
     [
+        "wire.credential_delete",
         "wire.errors.files",
         "wire.errors.sdk_spec",
         "wire.settings.account_policy",

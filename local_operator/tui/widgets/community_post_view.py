@@ -1,4 +1,4 @@
-"""The whole community post an agent asks to publish, before the owner may Allow it.
+"""Full approval details before the owner may Allow a clipped card.
 
 WHY (review R1-5, RFC T6: the card "never approves text you haven't read in
 full"). A chief of staff's ``community_post`` card can carry up to 4000
@@ -51,8 +51,8 @@ def split_card(card: str) -> tuple[list[str], list[str]]:
     return header, body
 
 
-class CommunityPostScreen(ModalScreen[bool]):
-    """The full post: pinned header, scrolling text, pinned keys."""
+class ApprovalDetailScreen(ModalScreen[bool]):
+    """Full details as literal text, with an optional pinned header."""
 
     BINDINGS = [
         Binding("escape", "back", "Back", show=False),
@@ -67,19 +67,21 @@ class CommunityPostScreen(ModalScreen[bool]):
         Binding("end", "edge(1)", "Bottom", show=False),
     ]
 
-    def __init__(self, card: str) -> None:
+    def __init__(self, body: str, *, header: str = "") -> None:
         super().__init__()
-        self._header, self._body_lines = split_card(card)
+        self._header = header
+        self._body = body
         #: Whether the end of the text has been on screen. Monotonic: scrolling
         #: back up after reading to the end does not un-read it.
         self.read_to_end = False
 
     def compose(self) -> ComposeResult:
         with Container(classes="analytics-panel"):
-            yield Static(Text("\n".join(self._header), style="bold"), id="post-view-head")
+            if self._header:
+                yield Static(Text(self._header, style="bold"), id="post-view-head")
             with VerticalScroll(id="post-view-scroll") as scroll:
                 self._scroll = scroll
-                yield Static(Text("\n".join(self._body_lines)), id="post-view-body")
+                yield Static(Text(self._body), id="post-view-body")
             self._hint = Static(self._hint_text(), id="post-view-hint")
             yield self._hint
 
@@ -117,4 +119,12 @@ class CommunityPostScreen(ModalScreen[bool]):
         self.dismiss(self.read_to_end)
 
 
-__all__ = ["BODY_PREFIX", "CommunityPostScreen", "split_card"]
+class CommunityPostScreen(ApprovalDetailScreen):
+    """Keep the post's audience and authorship visible while reading its body."""
+
+    def __init__(self, card: str) -> None:
+        header, body = split_card(card)
+        super().__init__("\n".join(body), header="\n".join(header))
+
+
+__all__ = ["ApprovalDetailScreen", "BODY_PREFIX", "CommunityPostScreen", "split_card"]

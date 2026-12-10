@@ -334,7 +334,9 @@ async def execute_secret(
         return _validation_error(tool_call_id, "secret", exc)
 
     if params.scope is not None and params.op != "delete":
-        return _error(tool_call_id, "secret", "'scope' is only supported for 'delete'.")
+        return _error(  # i18n: ignore model-facing tool argument validation
+            tool_call_id, "secret", "'scope' is only supported for 'delete'."
+        )
     if params.op == "vault_resolve":
         return await _op_vault_resolve(tool_call_id, params, context)
     if params.op == "vault_share":
@@ -555,6 +557,7 @@ async def _op_delete(
     from local_operator.variables import normalize_credential_key
 
     def refused(code: str, text: str) -> ToolResult:
+        # The consent card above this result is localized; receipts feed the model.
         return _error(tool_call_id, "secret", text, details={"op": "delete", "code": code})
 
     variables = context.variables if context is not None else None
@@ -584,13 +587,16 @@ async def _op_delete(
         target = session_record.key
     else:
         return refused("not_found", f"No session credential named {name!r} was found.")
-    # Names are data, not prompt markup. Make non-printing characters visible
-    # and preserve repeated spaces even on clients that collapse whitespace.
-    label = repr(target).replace("  ", r"\x20\x20")
-    # Keep a literal path-shaped name together in RTL prose: otherwise leading
-    # slashes/quotes can swap ends visually. Only our pair is live; repr escapes
-    # any format controls that were part of the stored credential name.
-    display_name = f"\u2066{label}\u2069" if locale_direction(active_locale()) == "rtl" else label
+    # A single inline-code token preserves the identifier on older Desktop
+    # builds that render approval details as Markdown. Plain surfaces show
+    # the same literal between backticks. Escape internal backticks, format
+    # controls and repeated spaces so even a link-shaped name stays data.
+    label = repr(target).replace("  ", r"\x20\x20").replace("`", r"\x60")
+    display_name = "`" + label + "`"
+    # Keep the entire literal together in RTL prose so slashes and quotes
+    # cannot swap ends. Only our paired controls are live; repr escapes others.
+    if locale_direction(active_locale()) == "rtl":
+        display_name = f"\u2066{display_name}\u2069"
     format_card = tr("wire.credential_delete")
     card = format_card(
         k.card_stored(name=display_name)

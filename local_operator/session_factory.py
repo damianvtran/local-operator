@@ -1132,16 +1132,13 @@ def _make_request_approval(
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
             VAULT_SHARE_GATE,
-            never_auto_approved,
         )
 
         stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
         if not stdin_is_tty:
-            if never_auto_approved(tool_name):
-                print(
-                    f"one-time approval required but no tty (tool '{tool_name}')", file=sys.stderr
-                )
-            else:
+            if tool_name != CREDENTIAL_DELETE_GATE:
+                # The credential tool reports this refusal itself; --yolo is
+                # never a remedy for a one-time deletion decision.
                 print(
                     f"approval required but no tty; run with --yolo to auto-approve "
                     f"(tool '{tool_name}')",
