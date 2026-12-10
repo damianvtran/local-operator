@@ -66,6 +66,7 @@ from local_operator.model.defaults import (
 )
 from local_operator.model.effort import (
     default_effort,
+    is_effort_sentinel,
     resolve_effort_in,
     supported_efforts,
 )
@@ -1037,9 +1038,10 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     direct_deepseek = bool(direct_levels)
     # An aggregator ROUTER route owns its own ladder, and it is checked BEFORE
     # the listing and the table for the same reason the deepseek arm is: the
-    # route is the only thing that knows the router's capability, and no
-    # listing row exists for a route neither aggregator publishes (``auto`` is
-    # absent from both cached listings) and no ``model.effort`` row can exist
+    # route is the only thing that knows the router's capability (Radient's
+    # listing does publish an ``auto`` row, but its ladder names the routed
+    # model's depths and never the sentinel -- see the re-prefix just below the
+    # ladder choice) and no ``model.effort`` row can exist
     # for a word that is a model on another provider. See
     # ``aggregator_router_effort_ladder`` for why the vocabulary is the
     # aggregator's and why this route seeds a default where every other
@@ -1058,6 +1060,27 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     # measurements, including why the earlier route-keyed form was wrong.
     requires_reasoning_echo = reasoning_echo_required(canonical, model_name)
     effort_levels = listing_levels if listing_levels is not None else fallback_levels
+    # THE ROUTER'S SENTINEL SURVIVES A LISTING. Radient's listing now publishes an
+    # ``auto`` row whose ``reasoning_efforts`` are the ROUTED model's depths
+    # (``none/low/high/xhigh/max`` once ``auto`` began routing to Muse Ember) --
+    # a true statement about which depths reach upstream, so it still narrows the
+    # depth rungs. But it never lists the ``auto`` sentinel, because the sentinel
+    # is not a depth: it is the instruction the agent-server resolves itself
+    # (``resolveEffortForBinding``: the binding's ``DefaultAutoEffort``, else
+    # ``max``). Letting the listing replace the ladder wholesale dropped it, which
+    # (a) unseeded the router -- the membership guard below found ``auto`` gone,
+    # so every born-at-default session OMITTED the field and ran the vendor's own
+    # default instead of the server's ``max`` -- and (b) clamped an explicit
+    # ``auto`` choice (the phone's Auto rung, ``/effort auto``) to the same
+    # omission. Re-prefixing the router's sentinels keeps the listing's word on
+    # depths and the route's word on the sentinel, each where it is authoritative.
+    if router_levels and listing_levels is not None:
+        sentinels = tuple(
+            level
+            for level in router_levels
+            if is_effort_sentinel(level) and level not in listing_levels
+        )
+        effort_levels = (*sentinels, *listing_levels)
     # THE LADDER and THE SEED are two separate questions with two different
     # answers, and conflating them is what made two earlier revisions wrong.
     #

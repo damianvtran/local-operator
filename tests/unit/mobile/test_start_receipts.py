@@ -708,6 +708,46 @@ def test_unknown_effort_is_refused_before_any_side_effect(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("keyed", [True, False])
+def test_the_router_auto_sentinel_is_a_startable_effort(tmp_path, monkeypatch, keyed):
+    """Operator report 2026-12-09: a phone start on Radient ``auto`` at Auto
+    effort was refused ``invalid_start_effort`` before any session existed.
+    ``/api/models`` publishes the router ladder with ``auto`` leading, so the
+    phone offers it; the start must admit it and carry it to the child, whose
+    clamp keeps it on the router (the server resolves it) and maps it to the
+    model's default anywhere else."""
+    r = rig(tmp_path, monkeypatch)
+    payload: dict[str, object] = body(effort=" Auto ") if keyed else {"cwd": "~", "effort": "AUTO"}
+    response = r.start(payload)
+    assert response.status_code == 200, response.text
+    assert r.efforts == ["auto"]
+    if keyed:
+        assert json.loads(r.rows()[0][1])["effort"] == "auto"
+
+
+def test_every_router_ladder_rung_is_startable():
+    """The start vocabulary must cover every rung a router ladder publishes, or
+    the phone offers a level its own start route refuses (the defect above)."""
+    from local_operator.mobile.start_receipts import start_effort
+    from local_operator.model.configure import (
+        ROUTER_EFFORT_FALLBACK,
+        ROUTER_EFFORT_LADDERS,
+    )
+
+    for ladder in (*ROUTER_EFFORT_LADDERS.values(), ROUTER_EFFORT_FALLBACK):
+        for rung in ladder:
+            assert start_effort(rung) == rung
+
+
+def test_the_child_clamp_keeps_auto_on_the_router_and_defaults_elsewhere():
+    """What the admitted word means once it reaches ``configure_model``'s clamp."""
+    from local_operator.model.effort import resolve_effort_in
+
+    assert resolve_effort_in(("auto", "low", "medium", "high"), "auto", "auto") == "auto"
+    assert resolve_effort_in(("low", "medium", "high"), "high", "auto") == "high"
+    assert resolve_effort_in((), None, "auto") is None
+
+
+@pytest.mark.parametrize("keyed", [True, False])
 @pytest.mark.parametrize("omitted", [{}, {"effort": None}, {"effort": "  "}])
 def test_omitted_effort_spawns_on_the_configured_default(tmp_path, monkeypatch, keyed, omitted):
     r = rig(tmp_path, monkeypatch)
