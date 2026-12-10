@@ -576,6 +576,69 @@ async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
 
 
 @pytest.mark.asyncio
+async def test_agent_antigravity_mixed_batch_has_one_approval_and_auditable_outcomes(import_home):
+    home, config = import_home
+    conversation = "ab13ebf9-0cba-4100-8142-c61503f6c587"
+    gemini = home / ".gemini"
+
+    def journal(product, sid):
+        path = gemini / product / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        return path
+
+    app = journal("antigravity", conversation)
+    shutil.copyfile(FIXTURES / "antigravity" / "antigravity-native.jsonl", app)
+    cli = journal("antigravity-cli", conversation)
+    cli.write_bytes(app.read_bytes() + b'{"truncated":')
+    missing = "ab13ebf9-0cba-4100-8142-c61503f6c588"
+    journal("antigravity-ide", missing)
+    omp = home / ".omp" / "agent" / "sessions" / "--tmp--" / f"{SESSION_ID}.jsonl"
+    shared_source_id = f"app:{conversation}"
+    omp.write_bytes(omp.read_bytes().replace(SESSION_ID.encode(), shared_source_id.encode()))
+    before = {path: _sha(path) for path in (app, cli, omp)}
+    selector = {"sources": ["omp", "antigravity"], "all": True, "include_memory": False}
+    cards: list[tuple[str, str]] = []
+
+    async def approve(name: str, summary: str) -> bool:
+        cards.append((name, summary))
+        assert not JOBS.jobs and not list(config.iterdir())
+        return True
+
+    def follow(preview: str) -> dict[str, Any]:
+        assert not cards
+        assert "antigravity_malformed_json: line 10" in preview
+        assert "antigravity_transcript_missing" in preview
+        assert "antigravity_media_omitted" in preview
+        token = _WIRE_HANDLE.search(preview)
+        assert token
+        return dict(op="import", confirm=True, preview_token=token[1], **selector)
+
+    owner = ToolContext(cwd=str(home), session_id="antigravity-wire-test", request_approval=approve)
+    (preview, started), wire = await _agent_wire(
+        owner, {"op": "preview", **selector}, follow=follow
+    )
+    assert not preview.is_error and not started.is_error, wire
+    assert len(cards) == 1 and cards[0][0] == "harness_import"
+    assert "4 selected: Antigravity, omp" in cards[0][1]
+    job_id = await _wait_for_job(started)
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    assert len(cards) == 1
+    assert "imported: 2" in status.text and "unavailable: 2" in status.text
+    result = _details(status)["result"]
+    rows = {(row["source"], row["source_id"]): row for row in result["sessions"]}
+    imported = rows[("antigravity", shared_source_id)]
+    assert imported["outcome"] == "imported" and imported["tool_calls"] == 3
+    assert "image_blob_missing" in imported["warnings"]
+    omp_row = rows[("omp", shared_source_id)]
+    assert omp_row["outcome"] == "imported"
+    assert imported["target_session_id"] != omp_row["target_session_id"]
+    assert rows[("antigravity", f"cli:{conversation}")]["outcome"] == "metadata_only"
+    assert rows[("antigravity", f"ide:{missing}")]["warnings"] == ["antigravity_transcript_missing"]
+    assert str(gemini) not in json.dumps(result) and "file:///" not in status.text
+    assert {path: _sha(path) for path in before} == before
+
+
+@pytest.mark.asyncio
 async def test_missing_ids_are_reported_and_never_widen_selection(import_home):
     home, config = import_home
     _, omp = _two_sources(home)

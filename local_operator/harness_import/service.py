@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import shutil
 import threading
@@ -388,7 +389,7 @@ class HarnessImportService:
             outcome.warnings.extend(session.warnings)
             return outcome
         try:
-            fingerprint = store.fingerprint(self._primary_path(session))
+            fingerprint = self._source_fingerprint(adapter, session)
             manifests = self._existing_manifests(session, adapter.source)
             latest = manifests[0] if manifests else None
             if latest is not None:
@@ -431,7 +432,7 @@ class HarnessImportService:
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
                     self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
-                if prefix_ok and self._source_grew(latest, session):
+                if prefix_ok and self._source_grew(latest, adapter, session):
                     mapped = self._map(adapter, session)
                     # SOURCE-GENERIC rewrite check: a linear append keeps every
                     # already-committed row id in the new mapping. A Claude
@@ -507,15 +508,36 @@ class HarnessImportService:
                 return path
         return session.path
 
-    def _source_grew(self, manifest: dict[str, Any], session: SourceSession) -> bool:
+    def _source_fingerprint(self, adapter: SourceAdapter, session: SourceSession) -> dict[str, Any]:
+        # Confined journals must also use their pinned descriptors for the
+        # manifest probe; a path-based fingerprint could otherwise follow a
+        # link swapped in after discovery even if read_session refuses it.
+        opener = getattr(adapter, "open_journal", None)
+        if opener is None:
+            return store.fingerprint(self._primary_path(session))
+        with opener(session) as handle:
+            info = os.fstat(handle.fileno())
+            return {
+                "size": info.st_size,
+                "mtime_ns": info.st_mtime_ns,
+                "sha256_prefix": store.sha256_stream_prefix(handle, store.FINGERPRINT_PREFIX),
+            }
+
+    def _source_grew(
+        self, manifest: dict[str, Any], adapter: SourceAdapter, session: SourceSession
+    ) -> bool:
         previous = manifest.get("source_fingerprint") or {}
         previous_size = int(previous.get("size") or 0)
-        current = self._primary_path(session).stat().st_size
-        if current < previous_size:
-            return False
         head_length = min(previous_size, store.FINGERPRINT_PREFIX)
-        return store.sha256_prefix(self._primary_path(session), head_length) == previous.get(
-            "sha256_prefix"
+        opener = getattr(adapter, "open_journal", None)
+        if opener is not None:
+            with opener(session) as handle:
+                return os.fstat(handle.fileno()).st_size >= previous_size and (
+                    store.sha256_stream_prefix(handle, head_length) == previous.get("sha256_prefix")
+                )
+        path = self._primary_path(session)
+        return path.stat().st_size >= previous_size and (
+            store.sha256_prefix(path, head_length) == previous.get("sha256_prefix")
         )
 
     def _create(
