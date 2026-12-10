@@ -50,8 +50,9 @@ Constraints this relies on:
   every supported install.
 
 Each holder writes ``slot-<i>.json`` beside its lock (session id, harness pid,
-command pgid, command preview, start time) so a waiter can say WHO it is
-queued behind. The record is advisory: a record whose ``pid`` is dead is
+command pgid, command preview, start time, and for a subagent its top-level
+owning session and task label, :func:`session_owner`) so a waiter can say WHO
+it is queued behind. The record is advisory: a record whose ``pid`` is dead is
 stale and ignored, because only the flock can prove a slot is held.
 
 RE-ENTRANT FOR DESCENDANTS
@@ -238,14 +239,36 @@ class Holder:
     #: the record live (a harness SIGKILLed mid-build): the pid alone would
     #: point an operator at a process that no longer exists (PR #4104 QA note).
     harness_alive: bool = True
+    #: The TOP-LEVEL session that (through one or more delegations) owns
+    #: ``session_id``; ``""`` when ``session_id`` is itself top-level or
+    #: unknown. See :func:`session_owner`.
+    owner_session_id: str = ""
+    #: The subagent's task label as its delegator wrote it, when known.
+    agent_label: str = ""
 
     def who(self) -> str:
         """``<session>/<pid>`` when the session is known, else ``pid N``.
 
+        Adds ``(subagent "<label>" of session <owner>)`` when a subagent holds
+        the slot: subagents share their parent's harness pid, so the bare id
+        and pid named nobody an operator could find (subagent b588aa6a379c
+        held the only slot 25 min on 2026-12-10 and its owner was unknown).
         Adds ``(harness gone; command pgid N still running)`` when the
         orphaned command group, not the named harness, holds the slot.
         """
         who = f"{self.session_id}/{self.pid}" if self.session_id else f"pid {self.pid}"
+        if self.owner_session_id:
+            from local_operator.i18n.keys import cli_heavy_runner as copy
+            from local_operator.i18n.text import tr
+
+            line = (
+                copy.holder_subagent_labelled(
+                    who=who, label=self.agent_label, owner=self.owner_session_id
+                )
+                if self.agent_label
+                else copy.holder_subagent(who=who, owner=self.owner_session_id)
+            )
+            who = tr("cli.heavy_runner")(line)
         if not self.harness_alive and self.pgid is not None:
             who += f" (harness gone; command pgid {self.pgid} still running)"
         return who
@@ -1644,7 +1667,29 @@ class Lease:
             }
             reserved = {*core, "ts", "event"}
             added = {k: v for k, v in (extra or {}).items() if k not in reserved}
-            heavy_audit.record(self._record_path.parent, "release", **core, **added)
+            # `exit` is ALWAYS on the row: null with a reason when the caller
+            # does not know it, never a missing key that reads like success.
+            if core["exit"] is None and not isinstance(added.get("exit_unknown"), str):
+                added["exit_unknown"] = EXIT_NOT_REPORTED
+            if core["exit"] is not None:
+                added.pop("exit_unknown", None)
+            # A raw -N is "killed by signal N": say which, beside 128 + N.
+            if isinstance(exit_code, int) and exit_code < 0 and "signal" not in added:
+                added["signal"] = signal_name(-exit_code)
+            keep_null = ["exit"]
+            if "oom_kills" in added:
+                # Same rule for an UNKNOWN oom count (the cgroup was removed
+                # before memory.events was read): null plus why, not dropped.
+                keep_null.append("oom_kills")
+                if added["oom_kills"] is None and not isinstance(
+                    added.get("oom_kills_unknown"), str
+                ):
+                    added["oom_kills_unknown"] = OOM_KILLS_NOT_READ
+                if added["oom_kills"] is not None:
+                    added.pop("oom_kills_unknown", None)
+            heavy_audit.record(
+                self._record_path.parent, "release", keep_null=keep_null, **core, **added
+            )
 
 
 class InheritedLease:
@@ -1825,6 +1870,61 @@ def nested_line(inherited: InheritedLease) -> str:
     )
 
 
+#: A session id as it may appear in a path component: the harness's ids are
+#: 12 hex digits; anything else (``..``, a slash, a forged value from a
+#: caller's environment) is never joined onto the sessions directory.
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+#: How many delegation hops :func:`session_owner` follows; real chains are 1-3.
+_OWNER_MAX_DEPTH = 8
+#: The longest subagent label kept on a holder row (one status line).
+_AGENT_LABEL_MAX = 60
+
+
+def _origin(sessions: Path, session_id: str) -> dict[str, Any]:
+    """``<sessions>/<id>/origin.json`` as a dict; ``{}`` on any problem."""
+    if not _SESSION_ID.fullmatch(session_id):
+        return {}
+    try:
+        raw = json.loads(
+            (sessions / session_id / "origin.json").read_text(encoding="utf-8", errors="replace")
+        )
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def session_owner(config: Path, session_id: str) -> tuple[str, str]:
+    """``(top-level session id, subagent label)`` for ``session_id``; ``("", "")`` if top-level.
+
+    Read from the ``origin.json`` each delegated session directory carries
+    (``{"origin": "subagent", "label": ..., "parent": <id>}``, see
+    ``divergence.origin_parent_session_id``), following ``parent`` up to the
+    session nobody delegated. Best-effort and bounded: an unreadable marker,
+    a cycle or :data:`_OWNER_MAX_DEPTH` hops stops at the last id reached, and
+    every failure means "not known", never an error on the lease path. The
+    label is whitespace-collapsed and cut to :data:`_AGENT_LABEL_MAX`
+    characters; it is the delegator's own short task name, not command text.
+    """
+    if not session_id:
+        return "", ""
+    sessions = config / "sessions"
+    first = _origin(sessions, session_id)
+    parent = first.get("parent")
+    if not isinstance(parent, str) or not _SESSION_ID.fullmatch(parent) or parent == session_id:
+        return "", ""
+    label = first.get("label")
+    label = " ".join(label.split())[:_AGENT_LABEL_MAX] if isinstance(label, str) else ""
+    label = "".join(ch for ch in label if ch.isprintable())
+    owner, seen = parent, {session_id, parent}
+    for _ in range(_OWNER_MAX_DEPTH):
+        up = _origin(sessions, owner).get("parent")
+        if not isinstance(up, str) or not _SESSION_ID.fullmatch(up) or up in seen:
+            break
+        seen.add(up)
+        owner = up
+    return owner, label
+
+
 def _write_record(path: Path, record: dict[str, Any]) -> None:
     try:
         atomic_write_text(path, json.dumps(record))
@@ -1876,10 +1976,20 @@ def try_acquire(
         # in read_holders: that skip happens on every status read, and a
         # status read must never write.
         _audit_stale(directory, record_path, slot, holder_pid)
+        # The lease dir is <config>/run/heavy-jobs, and the sessions it serves
+        # live under that same config, so the owner is read from there.
+        # Guarded like _audit_stale: this runs with the flock held, so nothing
+        # may escape it (an un-wrapped fd would lock the slot until exit).
+        try:
+            owner, agent_label = session_owner(directory.parent.parent, session_id)
+        except Exception:  # noqa: BLE001 - the owner is evidence, never a gate
+            owner, agent_label = "", ""
         record = {
             "slot": slot,
             "pid": holder_pid,
             "session_id": session_id,
+            "owner_session_id": owner,
+            "agent_label": agent_label,
             # The label, never the command line: this file is readable by the
             # user's other processes and printed by every status surface, and
             # a heavy command line routinely carries a token (PR #4264 Q3).
@@ -1891,12 +2001,30 @@ def try_acquire(
         audit = {
             "pid": holder_pid,
             "session": session_id or None,
+            "owner": owner or None,
+            "agent_label": agent_label or None,
             "label": label,
             "memory_mb": memory_mb,
         }
         heavy_audit.record(directory, "take", slot=slot, waited_s=round(waited_s, 3), **audit)
         return Lease(slot, fd, record_path, record, audit)
     return None
+
+
+#: ``exit_unknown`` on a release row whose caller passed no exit code.
+EXIT_NOT_REPORTED = "not-reported"
+#: ``oom_kills_unknown`` when a caller recorded the key with no value and no reason.
+OOM_KILLS_NOT_READ = "not-read"
+
+
+def signal_name(signum: int) -> str:
+    """``SIGKILL`` for 9; ``SIG<N>`` for a number this platform does not name."""
+    import signal
+
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"SIG{int(signum)}"
 
 
 def shell_exit_code(returncode: int | None) -> int | None:
@@ -1993,6 +2121,8 @@ def read_holders(directory: Path, slots: int | None = None) -> list[Holder]:
                 started_at=float(raw.get("started_at") or 0.0),
                 pgid=pgid if isinstance(pgid, int) else None,
                 harness_alive=harness_alive,
+                owner_session_id=str(raw.get("owner_session_id") or ""),
+                agent_label=str(raw.get("agent_label") or ""),
             )
         )
     return holders

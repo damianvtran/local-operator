@@ -13,6 +13,7 @@ slot, and each stays a few seconds long.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -1453,23 +1454,36 @@ def test_without_a_scope_the_hold_waits_for_the_whole_process_group() -> None:
     assert "uncontained: no-systemd-run" in err
 
 
-def test_without_a_scope_a_lingering_group_is_killed_past_its_bound(
+def test_without_a_scope_leftovers_are_stopped_after_the_linger_grace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.5)
+    # Was a backstop kill at RuntimeMaxSec + HOLD_GRACE_S from spawn; leftovers
+    # are now stopped LINGER_GRACE_S after the leader exits, scope or not.
+    monkeypatch.setattr(heavy_scope, "LINGER_GRACE_S", 0.5)
     pid_file = tmp_path / "pid"
-    outcome, elapsed, _ = _run(
+    outcome, elapsed, err = _run(
         ["sh", "-c", f"sleep 30 & echo $! > {pid_file}; exit 0"],
+        slot=0,
         scope_probe=NO_SCOPE,
-        limits=_limits(runtime_s=0),
+        limits=_limits(runtime_s=600),
     )
     assert elapsed < 10
-    assert outcome.audit["overrun"] is True and outcome.audit["group_empty"] is True
-    # The leader's 0 would read as success: the backstop's own code instead.
-    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
-    assert outcome.audit["result"] == "backstop-killed" and outcome.audit["leader_exit"] == 0
+    assert outcome.audit["leftovers"] == heavy_scope.LEFTOVERS_STOPPED
+    assert outcome.audit["group_empty"] is True and outcome.audit["overrun"] is None
+    # The leader finished with 0 and that stands; only its leftovers were stopped.
+    assert outcome.returncode == 0 and outcome.audit["leader_exit"] is None
+    assert "stopped leftovers:" in err
+    # No cgroup, so no OOM count: null with the reason, never a missing key.
+    assert outcome.audit["oom_kills"] is None
+    assert outcome.audit["oom_kills_unknown"] == heavy_scope.OOM_UNKNOWN_NO_CGROUP
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+def test_a_leader_ended_by_a_signal_is_named_on_the_row() -> None:
+    outcome, _, _ = _run(["sh", "-c", "kill -9 $$"], scope_probe=NO_SCOPE, limits=_limits())
+    assert outcome.returncode == 137
+    assert outcome.audit["signal"] == "SIGKILL"
 
 
 def test_a_scope_that_fails_to_start_degrades_and_runs_the_payload_once(
@@ -1627,20 +1641,81 @@ def test_lingering_children_inside_a_simulated_outer_scope_assert_the_right_cont
     assert _slot_free()
 
 
-def test_a_killed_holder_never_leaks_the_slot(env: dict[str, str]) -> None:
-    # The holder dies without running release(); the payload keeps the lock
-    # fd, so the slot stays held exactly while the run lives, and the next
-    # take reclaims the stale record (heavy_lease's existing stale path).
-    proc = _lop(env, "--", "sleep", "3")
+@pytest.mark.parametrize("scope", ["auto", "off"])
+def test_a_sigkilled_heavy_run_stops_its_payload_before_the_slot_frees(
+    env: dict[str, str], tmp_path: Path, scope: str
+) -> None:
+    """SIGKILL is what the bash tool's timeout/cancel sends its shell's group.
+
+    On fd7fe2e51 the payload (its own session, its own scope) ran its whole
+    30 s on with nobody waiting for it, holding the slot through its inherited
+    lock fd. Now the guardian stops it, and the slot frees only once it is
+    gone; the next take still reclaims the dead holder's record.
+    """
+    pid_file = tmp_path / "payload.pid"
+    if scope == "off":
+        env = {**env, heavy_scope.SCOPE_ENV: "off"}
+    proc = _lop(env, "--", "sh", "-c", f"echo $$ > {pid_file}; exec sleep 30")
     try:
-        _wait_for(lambda: any(h.pgid for h in heavy_lease.read_holders(heavy_lease.lease_dir())))
+        _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+        payload = int(pid_file.read_text())
         os.kill(proc.pid, signal.SIGKILL)  # the lop process only, not its payload
         proc.wait(timeout=10)
-        assert not _slot_free()
-        _wait_for(_slot_free, timeout=20)
+        killed_at = time.monotonic()
+        _wait_for(lambda: _dead(payload), timeout=heavy_scope.SIGNAL_GRACE_S + 5)
+        assert time.monotonic() - killed_at < heavy_scope.SIGNAL_GRACE_S + 5
+        _wait_for(_slot_free, timeout=10)
     finally:
         _reap(proc)
+        if pid_file.exists() and pid_file.read_text().strip():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
     assert _events("stale-reclaim")
+
+
+def test_leftovers_past_the_linger_grace_are_stopped_and_the_slot_released(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """The 2026-12-09 shape: the leader exits, a leftover keeps the slot.
+
+    fd7fe2e51 held the slot until the leftover ended on its own (573.8 s on
+    node2; 30 s here); now it is stopped LINGER_GRACE_S after the leader.
+    """
+    pid_file = tmp_path / "leftover.pid"
+    proc = _lop(env, "--", "sh", "-c", f"sleep 30 & echo $! > {pid_file}; exit 0")
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+        if pid_file.exists():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    assert proc.returncode == 0, err
+    (row,) = _events("release")
+    bound = heavy_scope.LINGER_GRACE_S + heavy_scope.SIGNAL_GRACE_S + heavy_scope.KILL_WAIT_S
+    assert row["held_s"] < bound, row
+    assert row["leftovers"] == heavy_scope.LEFTOVERS_STOPPED and row["exit"] == 0
+    assert row["linger_s"] >= heavy_scope.LINGER_GRACE_S
+    assert "stopped leftovers:" in err
+    assert _dead(int(pid_file.read_text()))
+    assert _slot_free()
+
+
+def test_a_cancelled_run_whose_leader_exits_0_is_recorded_as_cancelled(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    # The leader traps SIGTERM and exits 0: on fd7fe2e51 the row read exit=0
+    # and nothing else, indistinguishable from a run that simply passed.
+    ready = tmp_path / "ready"
+    proc = _lop(env, "--", "sh", "-c", f"trap 'exit 0' TERM; touch {ready}; sleep 30 & wait")
+    try:
+        _wait_for(ready.exists)
+        os.kill(proc.pid, signal.SIGTERM)
+        _, err = proc.communicate(timeout=60)
+    finally:
+        _reap(proc)
+    (row,) = _events("release")
+    assert row["exit"] == 0 and row["cancelled"] == "SIGTERM", (row, err)
 
 
 # -- real systemd scope (this host; skipped where there is no user session) ---------------
@@ -2053,10 +2128,10 @@ def test_darwin_prints_nothing_new_and_records_why(
     assert "uncontained_reason=platform-darwin" in status.getvalue()
 
 
-def test_darwin_backstop_kill_is_silent_but_honest(
+def test_darwin_leftover_stop_is_silent_but_honest(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(heavy_scope, "HOLD_GRACE_S", 0.3)
+    monkeypatch.setattr(heavy_scope, "LINGER_GRACE_S", 0.3)
     outcome, _, err = _run(
         ["sh", "-c", "sleep 30 >/dev/null 2>&1 & exit 0"],
         slot=0,
@@ -2064,7 +2139,8 @@ def test_darwin_backstop_kill_is_silent_but_honest(
         limits=_limits(runtime_s=0),
     )
     assert err == ""
-    assert outcome.returncode == heavy_scope.EXIT_BACKSTOP_KILLED
+    assert outcome.returncode == 0
+    assert outcome.audit["leftovers"] == heavy_scope.LEFTOVERS_STOPPED
 
 
 def test_darwin_require_scope_still_refuses_with_the_reason(

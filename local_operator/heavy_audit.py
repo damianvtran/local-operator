@@ -61,7 +61,7 @@ import re
 import shlex
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 try:  # POSIX only; on Windows the lease itself is unsupported.
     import fcntl
@@ -250,11 +250,20 @@ def _is_subcommand(word: str) -> bool:
     return not word.startswith(_SECRET_PREFIXES)
 
 
-def record(directory: Path, event: str, **fields: Any) -> None:
-    """Append one event; never raises, never blocks on another writer."""
+def record(directory: Path, event: str, *, keep_null: Iterable[str] = (), **fields: Any) -> None:
+    """Append one event; never raises, never blocks on another writer.
+
+    None fields are dropped (most are optional evidence), EXCEPT the names in
+    ``keep_null``: those are written as JSON ``null`` so an UNKNOWN value
+    (``exit``, ``oom_kills``) reads as unknown instead of vanishing, which a
+    reader could not tell from "never recorded". The caller writes the reason
+    beside it (``exit_unknown``, ``oom_kills_unknown``), always a string, the
+    same rule ``peak_source`` follows.
+    """
     try:
+        kept = frozenset(keep_null)
         entry: dict[str, Any] = {"ts": round(time.time(), 3), "event": event}
-        entry.update({k: v for k, v in fields.items() if v is not None})
+        entry.update({k: v for k, v in fields.items() if v is not None or k in kept})
         line = (json.dumps(entry, separators=(",", ":"), sort_keys=False) + "\n").encode()
         path = audit_path(directory)
         _rotate_if_needed(path)
@@ -372,7 +381,9 @@ def describe(entry: dict[str, Any]) -> str:
     keys += [k for k in entry if k not in keys and k not in ("ts", "event")]
     for key in keys:
         value = entry[key]
-        if isinstance(value, list):
+        if value is None:
+            text = "null"  # an explicitly unknown field (see record's keep_null)
+        elif isinstance(value, list):
             text = ",".join(str(v) for v in value) or "-"
         elif key in _EPOCH_KEYS:
             text = iso_time(value)

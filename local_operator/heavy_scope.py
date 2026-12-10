@@ -179,6 +179,31 @@ SIGNAL_GRACE_S = 10.0
 #: giving up and releasing with ``teardown_proven`` false.
 KILL_WAIT_S = 10.0
 
+#: How long processes the leader left behind may keep the run (and so the
+#: machine's slot) after the leader exited, before ``heavy run`` sends them
+#: SIGTERM (then SIGKILL after :data:`SIGNAL_GRACE_S`) and releases.
+#:
+#: WHY: the slot used to be held until the scope's cgroup emptied on its own,
+#: bounded only by RuntimeMaxSec (7200 s by default). On 2026-12-09 a
+#: ``heavy run -- make test-affected`` leader exited with code 2 and its
+#: leftovers held the only slot for another 573.8 s (``linger_s``), while three
+#: other sessions' heavy commands were refused at their 900 s queue bound.
+#: MEASURED: every other ``heavy run`` release on that host (n=21 of 22) had a
+#: ``linger_s`` of at most 0.1 s, so a leader's normal teardown is done well
+#: inside this bound; 5 s is 50x that maximum. A leftover still running past it
+#: is not the command's work any more, and the command is over.
+LINGER_GRACE_S = 5.0
+
+#: ``oom_kills_unknown`` reasons. A scope whose cgroup systemd removed before
+#: ``memory.events`` was read has no count; a run with no cgroup of its own
+#: (the process-group fallback) never had one.
+OOM_UNKNOWN_COLLECTED = "cgroup-collected-before-read"
+OOM_UNKNOWN_NO_CGROUP = "no-cgroup"
+
+#: ``leftovers`` on the release row when :data:`LINGER_GRACE_S` ran out and
+#: the holder stopped what the leader left behind.
+LEFTOVERS_STOPPED = "stopped"
+
 #: How long ``systemd-run`` may take to start the scope and exec the payload.
 SCOPE_START_TIMEOUT_S = 30.0
 
@@ -252,6 +277,156 @@ _TRAMPOLINE = (
     "    os.write(fd,('E%d\\n'%(e.errno or 0)).encode())\n"
     "    os._exit(127 if isinstance(e,FileNotFoundError) else 126)\n"
 )
+
+#: The guardian: a tiny process OUTSIDE the run (its own session, not in the
+#: scope, no lock descriptor) that stops the run if ``heavy run`` dies without
+#: saying it is done.
+#:
+#: WHY: ``heavy run``'s own signal handling covers SIGINT/SIGTERM/SIGHUP, but
+#: not SIGKILL, and SIGKILL is exactly what the bash tool's timeout/cancel
+#: sends to its shell's process group, ``heavy run`` included. The payload runs
+#: in its OWN session (and scope), so it survived that kill, kept running with
+#: nobody waiting for it, and held the slot through its inherited lock
+#: descriptor until it finished on its own (reproduced: a ``sleep 40`` payload
+#: ran its whole 38 s on after ``heavy run`` was SIGKILLed).
+#:
+#: PROTOCOL on the pipe from ``heavy run`` (whose write end only ``heavy run``
+#: holds, close-on-exec): ``u<unit>`` / ``g<pgid>`` name what to stop, ``x``
+#: stands the guardian down (the run is over). EOF without ``x`` means the
+#: holder died: SIGTERM the run (``systemctl --user kill`` for a scope, so
+#: setsid'd children are reached; ``killpg`` for a group), wait up to the
+#: grace for it to go, then SIGKILL. It never touches the lease: the payload's
+#: own lock descriptor frees the slot when its last holder exits, so the slot
+#: is released only once the run is gone. Fixed code, argv-only input.
+_GUARDIAN = (
+    "import os,signal,subprocess,sys,time\n"
+    "for s in (signal.SIGINT,signal.SIGHUP):\n"
+    "    signal.signal(s,signal.SIG_IGN)\n"
+    "fd,grace,ctl=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
+    "data=b''\n"
+    "while True:\n"
+    "    try:\n"
+    "        c=os.read(fd,4096)\n"
+    "    except InterruptedError:\n"
+    "        continue\n"
+    "    if not c:\n"
+    "        break\n"
+    "    data+=c\n"
+    "lines=data.decode(errors='replace').split('\\n')\n"
+    "if 'x' in lines:\n"
+    "    sys.exit(0)\n"
+    "units=[l[1:] for l in lines if l.startswith('u') and l[1:]]\n"
+    "groups=[int(l[1:]) for l in lines if l.startswith('g') and l[1:].isdigit()]\n"
+    "def q(*a):\n"
+    "    try:\n"
+    "        return subprocess.run([ctl,'--user',*a],stdin=subprocess.DEVNULL,"
+    "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5).returncode\n"
+    "    except Exception:\n"
+    "        return 1\n"
+    "def hit(sig):\n"
+    "    for u in units:\n"
+    "        q('kill','--signal=%d'%sig,u)\n"
+    "    for g in groups:\n"
+    "        try:\n"
+    "            os.killpg(g,sig)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "def alive():\n"
+    "    for u in units:\n"
+    "        if ctl and q('is-active','--quiet',u)==0:\n"
+    "            return True\n"
+    "    for g in groups:\n"
+    "        try:\n"
+    "            os.killpg(g,0)\n"
+    "            return True\n"
+    "        except ProcessLookupError:\n"
+    "            pass\n"
+    "        except OSError:\n"
+    "            return True\n"
+    "    return False\n"
+    "hit(signal.SIGTERM)\n"
+    "end=time.monotonic()+grace\n"
+    "while alive() and time.monotonic()<end:\n"
+    "    time.sleep(0.2)\n"
+    "if alive():\n"
+    "    hit(signal.SIGKILL)\n"
+    "for u in units:\n"
+    "    q('reset-failed',u)\n"
+)
+
+
+class _Guardian:
+    """``heavy run``'s side of :data:`_GUARDIAN`: arm it, then stand it down.
+
+    Best-effort by design: a guardian that cannot start (no ``killpg``, a
+    spawn failure) leaves the run exactly as it was before this existed, and
+    every method swallows OS errors, because the run itself must never fail
+    over its safety net. The residual window: a ``heavy run`` SIGKILLed
+    between spawning the payload and arming the guardian with its group
+    (microseconds, group path only; a scope's unit is armed before spawn).
+    """
+
+    def __init__(self) -> None:
+        self._fd: int | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        if not hasattr(os, "killpg"):
+            return
+        read_fd, write_fd = os.pipe()
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    _GUARDIAN,
+                    str(read_fd),
+                    f"{SIGNAL_GRACE_S:g}",
+                    system_binary("systemctl") or "",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(read_fd,),
+                start_new_session=True,
+            )
+        except OSError:
+            os.close(write_fd)
+            return
+        finally:
+            os.close(read_fd)
+        os.set_inheritable(write_fd, False)
+        self._fd = write_fd
+
+    def _say(self, line: str) -> None:
+        if self._fd is None:
+            return
+        try:
+            os.write(self._fd, (line + "\n").encode())
+        except OSError:
+            pass
+
+    def arm_unit(self, unit: str) -> None:
+        self._say("u" + unit)
+
+    def arm_group(self, pgid: int) -> None:
+        self._say(f"g{int(pgid)}")
+
+    def stand_down(self) -> None:
+        """The run is over: tell the guardian so, close the pipe and reap it."""
+        self._say("x")
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=_SYSTEMCTL_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
 
 # -- limits ---------------------------------------------------------------------
@@ -1633,6 +1808,46 @@ class BashScopeWatch:
             return self._final
         return None
 
+    def kill_all(self) -> threading.Thread:
+        """SIGKILL every process in the scope, setsid'd descendants included.
+
+        For the bash tool's own stops (timeout, abort, a guard). Its group
+        kill reaches only the shell's process group, so a ``lop services heavy
+        run`` inside the line died while the payload it had started in its own
+        session ran on inside this scope, and the call's slot was released
+        under it. ``systemctl --user kill`` reaches the whole cgroup. Runs on a
+        daemon thread (bounded by :data:`_SYSTEMCTL_TIMEOUT_S`) so the caller,
+        on the event loop, never blocks; :meth:`wait_gone` is the wait.
+        """
+        worker = threading.Thread(
+            target=_run_quiet,
+            args=(["systemctl", "--user", "kill", "--signal=SIGKILL", self.unit],),
+            name=f"lop-kill-{self.unit}",
+            daemon=True,
+        )
+        worker.start()
+        return worker
+
+    def wait_gone(self, timeout: float) -> bool:
+        """Block up to ``timeout`` until the scope has no process left; True once empty.
+
+        Reads ``cgroup.events`` by path (the thread owns the open descriptors),
+        so a removed cgroup, an unreadable one or ``populated 0`` all count as
+        empty: only a cgroup still reporting members keeps the wait going.
+        """
+        deadline = time.monotonic() + timeout
+        events = self.tracker.cgroup_dir / "cgroup.events"
+        while True:
+            try:
+                populated = _counter(events.read_text(), "populated")
+            except OSError:
+                return True
+            if populated != 1:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(SETTLE_POLL_S)
+
     # -- the thread ------------------------------------------------------------
 
     def _run(self) -> None:
@@ -1897,6 +2112,51 @@ def run(
     if received:
         # Cancelled after the caller's last check, before anything spawned.
         return Outcome(128 + received[0], False, {**base, "result": "cancelled"})
+    # Started before anything is spawned and stood down only once the run is
+    # provably over (see _GUARDIAN): a SIGKILL to this process anywhere in
+    # between leaves the guardian to stop the payload, never an orphan.
+    guardian = _Guardian()
+    try:
+        return _run_guarded(
+            argv,
+            slot=slot,
+            env=env,
+            stdin=stdin,
+            pass_fds=pass_fds,
+            received=received,
+            on_spawn=on_spawn,
+            out=out,
+            limits=limits,
+            found=found,
+            base=base,
+            require=require,
+            clock=clock,
+            sleep=sleep,
+            guardian=guardian,
+        )
+    finally:
+        guardian.stand_down()
+
+
+def _run_guarded(
+    argv: Sequence[str],
+    *,
+    slot: int | None,
+    env: Mapping[str, str],
+    stdin: Any,
+    pass_fds: Sequence[int],
+    received: Sequence[int],
+    on_spawn: Callable[[subprocess.Popen[bytes]], None],
+    out: IO[str],
+    limits: Limits,
+    found: Probe,
+    base: dict[str, Any],
+    require: bool,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+    guardian: _Guardian,
+) -> Outcome:
+    """:func:`run`'s body once the guardian is up (split out so it is stood down on every path)."""
     reason = found.reason
     if mode(env) == "off":
         found, reason = Probe(False, OFF_BY_ENV), OFF_BY_ENV
@@ -1913,6 +2173,7 @@ def run(
             limits=limits,
             clock=clock,
             sleep=sleep,
+            guardian=guardian,
         )
         if isinstance(outcome, Outcome):
             outcome.audit = {**base, **outcome.audit}
@@ -1948,6 +2209,7 @@ def run(
         limits=limits,
         clock=clock,
         sleep=sleep,
+        guardian=guardian,
     )
     # No MemoryMax/RuntimeMaxSec applied here, so none is recorded: a ceiling
     # on the row would read as enforced.
@@ -2001,6 +2263,13 @@ def _report_end(out: IO[str], outcome: Outcome, limits: Limits) -> None:
     from local_operator.i18n.text import tr
 
     result = outcome.audit.get("result")
+    if outcome.audit.get("leftovers") == LEFTOVERS_STOPPED and result != RESULT_TEARDOWN_UNPROVEN:
+        # Said beside (not instead of) any limit line below: the operator's
+        # `cmd &` was stopped by the holder, not by the command.
+        from local_operator.i18n.keys import cli_heavy_runner as runner_copy
+
+        line = runner_copy.leftovers_stopped(grace=f"{LINGER_GRACE_S:g}")
+        print(tr("cli.heavy_runner")(line), file=out, flush=True)
     if result in (RESULT_RUNTIME_EXCEEDED, RESULT_BACKSTOP_KILLED):
         line = copy.runtime_exceeded(limit=str(limits.runtime_max_s), code=str(outcome.returncode))
     elif result == RESULT_TEARDOWN_UNPROVEN:
@@ -2069,9 +2338,14 @@ def _run_scoped(
     limits: Limits,
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
+    guardian: _Guardian | None = None,
 ) -> Outcome | str:
     """The scope path; a ``str`` (the reason) when the scope never started."""
     unit = unit_name(slot, os.getpid(), time.time())
+    if guardian is not None:
+        # Armed BEFORE the spawn: the unit name is all the guardian needs, so
+        # no window exists in which the payload runs unguarded.
+        guardian.arm_unit(unit)
     read_fd, write_fd = os.pipe()
     try:
         try:
@@ -2104,6 +2378,10 @@ def _run_scoped(
         # clear it. A no-op when systemd never created the unit.
         _run_quiet(["systemctl", "--user", "reset-failed", unit])
         return "scope-start-timeout" if timed_out else "scope-start-failed"
+    if guardian is not None:
+        # Also the group: a scope that started elsewhere (mismatch below) is
+        # held on its process group, so that is what must be stopped then.
+        guardian.arm_group(proc.pid)
     if not cgroup or not cgroup.endswith("/" + unit):
         # Started, but not in the scope we asked for: nothing about its cgroup
         # is ours to trust, so hold on the process group instead and say so.
@@ -2133,6 +2411,7 @@ def _run_group(
     limits: Limits,
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
+    guardian: _Guardian | None = None,
 ) -> Outcome:
     """No scope: the payload's own group (``start_new_session``), held until empty."""
     try:
@@ -2147,6 +2426,8 @@ def _run_group(
         # The shell's own codes: 127 "not found", 126 "found, not runnable".
         print(f"{argv[0]}: {exc.strerror}", file=out)  # i18n: ignore OS error text
         return Outcome(127 if isinstance(exc, FileNotFoundError) else 126, False)
+    if guardian is not None:
+        guardian.arm_group(proc.pid)
     on_spawn(proc)
     held = _hold(
         proc, _GroupTracker(proc.pid), limits, received, bounded=False, clock=clock, sleep=sleep
@@ -2170,9 +2451,10 @@ def _hold(
     :data:`HOLD_GRACE_S` from spawn — systemd should have stopped it by then;
     if it has not, kill it here. Unbounded (no scope): the leader keeps its
     old, unlimited lifetime (no new runtime cap where nothing enforced one
-    before); only the LINGER after the leader exits is bounded, by the same
-    span measured from spawn but never less than HOLD_GRACE_S after the
-    leader's exit, and then the group is SIGKILLed.
+    before). Either way the LINGER after the leader exits is bounded by
+    :data:`LINGER_GRACE_S`: leftovers still present then get SIGTERM (the
+    whole scope, or the group), SIGKILL after :data:`SIGNAL_GRACE_S`, and the
+    row says ``leftovers=stopped`` beside the leader's own exit status.
 
     The exit status is the leader's own, EXCEPT when the holder or systemd
     decided the end: a RuntimeMaxSec stop (:data:`EXIT_RUNTIME_EXCEEDED`), the
@@ -2190,6 +2472,9 @@ def _hold(
     signalled_at: float | None = None
     killed_at: float | None = None
     overrun = False
+    #: Set when LINGER_GRACE_S ran out with the leader gone and the run still
+    #: present: the holder, not the payload, ended those leftovers.
+    leftovers_stopped = False
     next_sample = started
     present = True
     while True:
@@ -2216,20 +2501,26 @@ def _hold(
                 tracker.signal(signum)
             if signalled_at is None:
                 signalled_at = now
+        if (
+            leader_at is not None
+            and signalled_at is None
+            and killed_at is None
+            and now - leader_at >= LINGER_GRACE_S
+        ):
+            # The leader is done and what it left behind is still running:
+            # stop it the way a Ctrl-C would (SIGTERM to the whole scope or
+            # group, SIGKILL after SIGNAL_GRACE_S below) instead of holding
+            # the machine's slot for leftovers until RuntimeMaxSec (the
+            # 573.8 s linger, see LINGER_GRACE_S). The leader's own status
+            # stands: it finished; only its leftovers were stopped.
+            leftovers_stopped = True
+            tracker.signal(signal.SIGTERM)
+            signalled_at = now
         if killed_at is None:
             if signalled_at is not None and now - signalled_at >= SIGNAL_GRACE_S:
                 tracker.kill()
                 killed_at = now
             elif bounded and now - started >= span:
-                overrun = True
-                tracker.kill()
-                killed_at = now
-            elif (
-                not bounded
-                and leader_at is not None
-                and now - started >= span
-                and now - leader_at >= HOLD_GRACE_S
-            ):
                 overrun = True
                 tracker.kill()
                 killed_at = now
@@ -2264,7 +2555,11 @@ def _hold(
         result, returncode = RESULT_TEARDOWN_UNPROVEN, EXIT_TEARDOWN_UNPROVEN
     elif overrun:
         result, returncode = RESULT_BACKSTOP_KILLED, EXIT_BACKSTOP_KILLED
-    elif verdict == "timeout" and signalled_at is None and isinstance(tracker, _ScopeTracker):
+    elif (
+        verdict == "timeout"
+        and (signalled_at is None or leftovers_stopped)
+        and isinstance(tracker, _ScopeTracker)
+    ):
         result, returncode = RESULT_RUNTIME_EXCEEDED, EXIT_RUNTIME_EXCEEDED
     else:
         result, returncode = verdict, leader_code if leader_code is not None else 0
@@ -2286,10 +2581,25 @@ def _hold(
         "memory_sampled_max_bytes": peak if sampled else None,
         "peak_source": peak_source,
         "oom_kills": tracker.oom_kills,
+        # Unknown is written as null WITH its reason (heavy_lease keeps the
+        # key), never dropped: a missing count read as "no OOM kill".
+        "oom_kills_unknown": (
+            None
+            if tracker.oom_kills is not None
+            else (
+                OOM_UNKNOWN_COLLECTED
+                if isinstance(tracker, _ScopeTracker)
+                else OOM_UNKNOWN_NO_CGROUP
+            )
+        ),
         "linger_s": round(end - leader_at, 3) if leader_at is not None else None,
         "runtime_max_s": limits.runtime_max_s,
         "overrun": overrun or None,
         "killed": killed_at is not None or None,
+        "leftovers": LEFTOVERS_STOPPED if leftovers_stopped else None,
+        # The signal that ended the leader itself, by name: its shell-form
+        # exit (128 + N) alone cannot be told from a program that exits 143.
+        "signal": heavy_lease.signal_name(-leader) if leader is not None and leader < 0 else None,
     }
     if isinstance(tracker, _ScopeTracker):
         audit["teardown_proven"] = not present

@@ -3079,6 +3079,7 @@ def _release_heavy_lease_on_exit(
     process: Any,
     lease: heavy_lease.Lease | heavy_lease.InheritedLease | None,
     scope: _BashScope | None = None,
+    stops: list[str] | None = None,
 ) -> None:
     """Release ``lease`` when ``process`` exits, however the tool call ends.
 
@@ -3097,17 +3098,36 @@ def _release_heavy_lease_on_exit(
     still holding leftovers (``cmd &``) is not waited for: its watch keeps
     running and unloads the unit later. A long-lived heavy line holds no lease,
     but still gets the watcher so its scope's verdict is recorded.
+
+    ``stops`` is the call's live list of the tool's OWN stops (``timeout``,
+    ``abort``, ``memory-limit`` …, appended by ``execute_bash``'s ``_kill``).
+    When the tool stopped a scoped call, its whole scope was killed too
+    (:meth:`heavy_scope.BashScopeWatch.kill_all`), and the slot is released
+    only once that scope is empty (bounded by ``KILL_WAIT_S``; the row then
+    says ``teardown_proven=false``): before, the slot was freed the moment the
+    shell died while a ``heavy run`` payload in its own session ran on. The
+    first stop is written as ``killed=<reason>`` beside the exit, so a run the
+    tool killed never reads as an ordinary exit.
     """
 
     async def _watch() -> None:
-        extra: dict[str, Any] | None = None
+        extra: dict[str, Any] = {}
         try:
             await process.wait()
+            if stops and scope is not None and scope.watch is not None:
+                with contextlib.suppress(Exception):
+                    gone = await asyncio.to_thread(scope.watch.wait_gone, heavy_scope.KILL_WAIT_S)
+                    if not gone:
+                        extra["teardown_proven"] = False
             if scope is not None:
                 with contextlib.suppress(Exception):
-                    extra = scope.audit(await scope.settled())
+                    extra = {**scope.audit(await scope.settled()), **extra}
         finally:
+            if stops:
+                extra["killed"] = stops[0]
             # returncode is None only if the wait itself was cancelled.
+            if getattr(process, "returncode", None) is None:
+                extra.setdefault("exit_unknown", "wait-cancelled")
             if lease is not None:
                 lease.release(exit_code=getattr(process, "returncode", None), extra=extra)
 
@@ -3256,6 +3276,11 @@ class _BashScope:
         if found is not None:
             row["scope_result"] = found.scope_result
             row["oom_kills"] = found.oom_kills
+            # An unknown count stays on the row as null with its reason
+            # (heavy_lease keeps the key), never dropped as if no OOM happened.
+            row["oom_kills_unknown"] = (
+                heavy_scope.OOM_UNKNOWN_COLLECTED if found.oom_kills is None else None
+            )
             row["peak_source"] = found.peak_source
             # ``heavy run``'s convention: a sampled figure is a lower bound,
             # recorded as such and never as the peak.
@@ -6106,8 +6131,11 @@ async def execute_bash(
     )
     if heavy_slot is not None:
         heavy_slot.note_pgid(spawned_pgid if spawned_pgid is not None else process.pid)
+    #: The tool's own stops of this call, in order (see _kill and the lease
+    #: watcher, which records the first as the release row's ``killed``).
+    tool_stops: list[str] = []
     if heavy_slot is not None or (bash_scope is not None and bash_scope.contained == "scope"):
-        _release_heavy_lease_on_exit(process, heavy_slot, bash_scope)
+        _release_heavy_lease_on_exit(process, heavy_slot, bash_scope, tool_stops)
     if spawned_pgid is not None:
         with contextlib.suppress(Exception):
             group_reaper.register_group(
@@ -6290,6 +6318,17 @@ async def execute_bash(
         # `contextlib.suppress(ProcessLookupError)` could not catch it. On
         # POSIX the call is exactly `killpg(getpgid(pid), SIGKILL)` as before.
         terminate_process_tree(process.pid, force=True)
+        # Which stop this was, for the lease's release row: read from the
+        # flag each stop path sets BEFORE calling here. Recorded once per
+        # stop; the first is what ended the call.
+        tool_stops.append(_tool_stop_reason())
+        if bash_scope is not None and bash_scope.watch is not None and len(tool_stops) == 1:
+            # The group kill above misses anything that left the shell's
+            # process group (a `heavy run` payload runs in its own session):
+            # kill the call's whole scope as well, so nothing it started
+            # outlives the stop (the lease watcher waits for it to empty).
+            with contextlib.suppress(Exception):
+                bash_scope.watch.kill_all()
         # SIGKILL skips git's own cleanup of a `git worktree add` in flight,
         # stranding its "initializing" lock and a partial checkout. Do that
         # cleanup for this call's exact add targets once the group is gone, on
@@ -6301,6 +6340,20 @@ async def execute_bash(
                 settle_started[0] = interrupted_worktree_add.settle_in_background(
                     params.command, cwd=cwd, env=env, spawned_at=spawned_at, pgid=spawned_pgid
                 )
+
+    def _tool_stop_reason() -> str:
+        # Closure over the stop flags below (assigned before any _kill call).
+        if memory_exceeded:
+            return "memory-limit"
+        if pad_exceeded:
+            return "scratchpad-limit"
+        if query_exceeded:
+            return "query-budget"
+        if timed_out:
+            return "timeout"
+        if aborted:
+            return "abort"
+        return "stopped"
 
     def _emit_update() -> None:
         if on_update is None:

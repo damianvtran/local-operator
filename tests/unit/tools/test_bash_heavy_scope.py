@@ -1345,3 +1345,48 @@ def test_real_scope_shell_that_writes_itself_into_a_sibling_is_never_contained(
     finally:
         heavy_scope.stop_own_unit(unit)
         holder.wait(timeout=10)
+
+
+# -- runner clean-up slice 1: a stopped heavy call leaves nothing behind -----------------
+
+
+def test_an_unknown_oom_count_stays_on_the_release_row_with_its_reason(fake: FakeSystemd) -> None:
+    # The fake watch's verdict has no oom count (the cgroup was collected
+    # before memory.events was read): fd7fe2e51 dropped the key from the row.
+    _run({"command": "echo ran" + HEAVY_TAIL})
+    (row,) = _releases()
+    assert "oom_kills" in row and row["oom_kills"] is None
+    assert row["oom_kills_unknown"] == heavy_scope.OOM_UNKNOWN_COLLECTED
+    # HEAVY_TAIL's `false` is the line's own exit status: 1, not a kill.
+    assert row["exit"] == 1 and "killed" not in row and "signal" not in row
+
+
+@_needs_real_scope
+def test_real_scope_timeout_kills_what_left_the_shells_group_before_releasing(
+    env: Path, tmp_path: Path
+) -> None:
+    """The bash tool's timeout/cancel killed only the shell's process group.
+
+    A `heavy run` payload (or any setsid'd child) in the same scope ran on, and
+    the slot was released under it at once. Now the whole scope is killed and
+    the slot is released only once it is empty; the row says the tool killed
+    it (``killed=timeout``) and which signal ended the shell.
+    """
+    pid_file = tmp_path / "escaped.pid"
+    command = f"setsid sleep 60 & echo $! > {pid_file}; wait" + HEAVY_TAIL
+    try:
+        result = _run({"command": command, "timeout": 2})
+        escaped = int(pid_file.read_text())
+        state = Path(f"/proc/{escaped}/stat")
+        alive = state.exists() and state.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        assert not alive, "the setsid'd payload outlived the call's timeout"
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except OSError:
+                pass
+    assert _text(result).startswith("TIMEOUT after 2.0s")
+    (row,) = _releases()
+    assert row["killed"] == "timeout" and row["signal"] == "SIGKILL" and row["exit"] == 137
+    assert row["contained"] == "scope" and row.get("teardown_proven") is not False
