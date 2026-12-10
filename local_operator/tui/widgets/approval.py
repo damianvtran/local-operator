@@ -1309,6 +1309,7 @@ class ApprovalPrompt(AskPickerScreen):
         self._credential_delete = tool_name == CREDENTIAL_DELETE_GATE
         self._detail_requires_review = self._community_post or self._credential_delete
         self._detail_read = False
+        self._detail_open = False
         #: Drives the answer and setting refusals and the chrome (S-59): a
         #: profile save, or any card the host raised in a Team-Bridge-latched
         #: session. ``A``, ``S`` and ``G`` are inert on such a card and only
@@ -2358,6 +2359,15 @@ class ApprovalPrompt(AskPickerScreen):
             return APPROVAL_CHOICES[index][1]
         return ""
 
+    def action_accept(self) -> None:
+        """Review-capable rows act before the ordinary picker settles them."""
+        if not self._detail_requires_review or self._read_only or not self.visible_rows:
+            super().action_accept()
+            return
+        # Enter and a row click both call this action. A preview is not an
+        # answer: settling the picker here would strand its later Allow/Deny.
+        self._answer_with(self.row_key(self.state.selected))
+
     def _answer_with(self, key: str) -> None:
         """Settle from one of the answer KEYS, whichever route produced it.
 
@@ -2392,9 +2402,9 @@ class ApprovalPrompt(AskPickerScreen):
                 from local_operator.i18n.keys import tui_community as community_copy
 
                 return tr("tui.community")(community_copy.post_allow_unread())
-            from local_operator.i18n.keys import wire_tool_rows_bridge
+            from local_operator.i18n.keys import relay_transcript
 
-            return tr("wire.tool_rows.bridge")(wire_tool_rows_bridge.expanded_details())
+            return tr("relay.transcript")(relay_transcript.message_show_more())
         return label
 
     def _post_header_rows(self, width: int) -> int:
@@ -2419,10 +2429,14 @@ class ApprovalPrompt(AskPickerScreen):
             CommunityPostScreen,
         )
 
-        if self._answer is not None or not self.is_mounted:
+        if self._answer is not None or not self.is_mounted or self._detail_open:
             return
+        # The accepted click and its inherited picker event can reach this in
+        # the same pump turn. A pending card owns at most one review screen.
+        self._detail_open = True
 
         def closed(read: bool | None) -> None:
+            self._detail_open = False
             if read:
                 self._detail_read = True
             if self.is_mounted:

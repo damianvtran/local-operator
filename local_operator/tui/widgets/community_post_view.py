@@ -10,11 +10,12 @@ is PINNED at the top, the post text SCROLLS beneath it, and the keys line is
 pinned at the bottom — the header can never be scrolled away from the text it
 describes.
 
-THE RULE IT FEEDS. The screen dismisses with whether the reader reached the
-END of the text (a body that fits counts as reached on its first frame).
-``ApprovalPrompt`` accepts ``y`` on a cut post card only after that; until
-then ``y`` opens this screen instead of approving. It never answers the gate
-itself: Allow / Deny stay on the card, so there is one answer path.
+THE RULE IT FEEDS. The legacy post view reports that the reader reached the
+end. For a credential, every wrapped row must have been visible: jumping to
+End must not hide an identifier's distinguishing middle. A body that fits
+counts on its first frame. ``ApprovalPrompt`` opens this screen instead of
+allowing an unread target. The screen itself never answers the gate: Allow
+and Deny stay on the card, so there is one answer path.
 
 Keys: ``↑↓``/``pgup``/``pgdn``/``home``/``end`` scroll; ``esc``, ``q`` or ``v``
 go back to the card. ``y``/``n`` do nothing here (a habitual double-press of
@@ -58,19 +59,24 @@ class ApprovalDetailScreen(ModalScreen[bool]):
         Binding("escape", "back", "Back", show=False),
         Binding("q", "back", "Back", show=False),
         Binding("v", "back", "Back", show=False),
-        Binding("up", "scroll_by(-1)", "Up", show=False),
-        Binding("down", "scroll_by(1)", "Down", show=False),
-        Binding("pageup", "page(-1)", "Page up", show=False),
-        Binding("pagedown", "page(1)", "Page down", show=False),
-        Binding("space", "page(1)", "Page down", show=False),
-        Binding("home", "edge(0)", "Top", show=False),
-        Binding("end", "edge(1)", "Bottom", show=False),
+        # Own the movement keys rather than letting the focused scroll area
+        # animate an End jump through rows the operator cannot review.
+        Binding("up", "scroll_by(-1)", "Up", show=False, priority=True),
+        Binding("down", "scroll_by(1)", "Down", show=False, priority=True),
+        Binding("pageup", "page(-1)", "Page up", show=False, priority=True),
+        Binding("pagedown", "page(1)", "Page down", show=False, priority=True),
+        Binding("space", "page(1)", "Page down", show=False, priority=True),
+        Binding("home", "edge(0)", "Top", show=False, priority=True),
+        Binding("end", "edge(1)", "Bottom", show=False, priority=True),
     ]
 
-    def __init__(self, body: str, *, header: str = "") -> None:
+    def __init__(self, body: str, *, header: str = "", require_all_rows: bool = True) -> None:
         super().__init__()
         self._header = header
         self._body = body
+        self._require_all_rows = require_all_rows
+        self._layout_shape: tuple[int, int, int] | None = None
+        self._read_through = 0
         #: Whether the end of the text has been on screen. Monotonic: scrolling
         #: back up after reading to the end does not un-read it.
         self.read_to_end = False
@@ -86,15 +92,36 @@ class ApprovalDetailScreen(ModalScreen[bool]):
             yield self._hint
 
     def on_mount(self) -> None:
-        self.watch(self._scroll, "scroll_y", self._note_position, init=False)
+        self.watch(self._scroll, "scroll_y", self._after_scroll, init=False)
         # A body that fits is read on its first laid-out frame.
         self.call_after_refresh(self._note_position)
 
-    def _note_position(self, *_: object) -> None:
+    def _after_scroll(self, *_: object) -> None:
+        self.call_after_refresh(self._note_position)
+
+    def _note_position(self) -> None:
         scroll = self._scroll
-        if not scroll.is_mounted or not scroll.size.height:
+        if self.read_to_end or not scroll.is_mounted or not scroll.size.height:
             return
-        if scroll.scroll_y >= scroll.max_scroll_y and not self.read_to_end:
+        if self._require_all_rows:
+            # A jump to End can leave the only distinguishing part of a long
+            # identifier unseen. Advance only from overlapping viewports, and
+            # reset partial progress if resizing rewraps the content.
+            region = scroll.scrollable_content_region
+            total = scroll.virtual_size.height
+            if not region.height or not total:
+                return
+            shape = (region.width, region.height, total)
+            if shape != self._layout_shape:
+                self._layout_shape = shape
+                self._read_through = 0
+            top = scroll.scroll_offset.y
+            if top <= self._read_through:
+                self._read_through = max(self._read_through, top + region.height)
+            complete = self._read_through >= total
+        else:
+            complete = scroll.scroll_y >= scroll.max_scroll_y
+        if complete:
             self.read_to_end = True
             self._hint.update(self._hint_text())
 
@@ -116,6 +143,7 @@ class ApprovalDetailScreen(ModalScreen[bool]):
             self._scroll.scroll_home(animate=False)
 
     def action_back(self) -> None:
+        self._note_position()  # a resize can reveal more without scrolling
         self.dismiss(self.read_to_end)
 
 
@@ -124,7 +152,7 @@ class CommunityPostScreen(ApprovalDetailScreen):
 
     def __init__(self, card: str) -> None:
         header, body = split_card(card)
-        super().__init__("\n".join(body), header="\n".join(header))
+        super().__init__("\n".join(body), header="\n".join(header), require_all_rows=False)
 
 
 __all__ = ["ApprovalDetailScreen", "BODY_PREFIX", "CommunityPostScreen", "split_card"]
