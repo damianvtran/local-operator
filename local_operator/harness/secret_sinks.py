@@ -1314,6 +1314,43 @@ def _read_parens(text: str, open_index: int) -> tuple[str, int]:
     raise _LexFault("unbalanced ( with no closing parenthesis", open_index)
 
 
+def _skip_line_continuations(text: str, i: int) -> int:
+    """Index after any run of ``\\<newline>`` pairs starting at ``i``.
+
+    Bash removes a backslash-newline before it tokenizes anything outside
+    single quotes (and a quoted here-doc body), so `$\\<newline>(` IS `$(`
+    and `<\\<newline><` IS `<<`. Reading the raw characters instead hid a
+    live substitution (S-28) and split operators.
+    """
+    while text.startswith("\\\n", i):
+        i += 2
+    return i
+
+
+def _substitution_paren(text: str, i: int) -> int:
+    """Where the ``(`` of a ``$(`` starting at ``i`` is, or ``-1``.
+
+    Line continuations between the ``$`` and the ``(`` are joined first, as
+    bash joins them (S-28).
+    """
+    if text[i] != "$":
+        return -1
+    j = _skip_line_continuations(text, i + 1)
+    return j if j < len(text) and text[j] == "(" else -1
+
+
+def _join_line_continuations(text: str) -> str:
+    """``text`` with every unescaped ``\\<newline>`` removed, as bash reads it.
+
+    Used for an UNQUOTED here-doc body, which bash joins before expanding.
+    Backslashes pair left to right, so ``\\\\<newline>`` (an escaped
+    backslash) keeps its newline.
+    """
+    return re.sub(
+        r"\\\\|\\\n", lambda match: "" if match.group(0) == "\\\n" else match.group(0), text
+    )
+
+
 def _read_substitution(text: str, start: int) -> tuple[str, int]:
     """Read ``$( … )`` at ``start``; return ``(inner, index after ')')``."""
     assert text[start : start + 2] == "$("
@@ -1406,6 +1443,11 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
         if ch == "\\":
             if i + 1 >= n:
                 raise _LexFault("trailing backslash", i)
+            if text[i + 1] == "\n":
+                # A line continuation: bash removes it and the word goes on
+                # (`EO\<newline>F` is `EOF`), so it contributes nothing.
+                i += 2
+                continue
             flush()
             pieces.append(_Piece(text[i + 1], "literal", (i, i + 2)))
             i += 2
@@ -1442,12 +1484,16 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
                     buf_start = i
                     break
                 if text[i] == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
-                    buf.append(text[i + 1])
+                    # A backslash-newline is removed inside double quotes too,
+                    # not kept as a newline.
+                    if text[i + 1] != "\n":
+                        buf.append(text[i + 1])
                     i += 2
                     continue
-                if text.startswith("$(", i):
+                paren = _substitution_paren(text, i)
+                if paren >= 0:
                     flush(quoted=True)
-                    inner, end = _read_substitution(text, i)
+                    inner, end = _read_parens(text, paren)
                     pieces.append(_Piece(inner, "subst", (i, end), quoted=True))
                     i = end
                     buf_start = i
@@ -1464,9 +1510,10 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
                 buf.append(text[i])
                 i += 1
             continue
-        if text.startswith("$(", i):
+        paren = _substitution_paren(text, i)
+        if paren >= 0:
             flush()
-            inner, end = _read_substitution(text, i)
+            inner, end = _read_parens(text, paren)
             pieces.append(_Piece(inner, "subst", (i, end)))
             i = end
             buf_start = i
@@ -1488,6 +1535,68 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
     return _Word(tuple(pieces), (start, i)), i
 
 
+def _heredoc_delimiter(raw: str, pos: int) -> tuple[str, bool]:
+    """Bash's here-doc delimiter for the word spelled ``raw``, and whether it is quoted.
+
+    Bash compares body lines against the word AFTER quote removal, and treats
+    the body as quoted (no expansion, no line joining) when ANY part of the word
+    is quoted — a backslash, `'…'`, `"…"`, `$'…'` or `$"…"`. A ``$'EOF'``
+    delimiter is therefore `EOF`, not `$EOF` (S-23); every spelling here was
+    checked against real bash. ANSI-C escapes inside ``$'…'`` are decoded by
+    bash (`$'E\\x4fF'` is `EOF`) and NOT here, so that form raises rather than
+    guessing a terminator: a wrong terminator turns body into commands or
+    commands into body.
+    """
+    out: list[str] = []
+    quoted = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if raw.startswith("\\\n", i):
+            # A line continuation, not a quote: `<<EO\<newline>F` is unquoted EOF.
+            i += 2
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                raise _LexFault("trailing backslash in a here-doc delimiter", pos + i)
+            out.append(raw[i + 1])
+            quoted = True
+            i += 2
+            continue
+        if ch == "'" or raw.startswith("$'", i):
+            ansi_c = ch == "$"
+            open_quote = i + 1 if ansi_c else i
+            end = raw.find("'", open_quote + 1)
+            if end < 0:
+                raise _LexFault("unterminated quote in a here-doc delimiter", pos + i)
+            inner = raw[open_quote + 1 : end]
+            if ansi_c and "\\" in inner:
+                raise _LexFault("ANSI-C escape in a here-doc delimiter", pos + i)
+            out.append(inner)
+            quoted = True
+            i = end + 1
+            continue
+        if ch == '"' or raw.startswith('$"', i):
+            j = i + 2 if ch == "$" else i + 1
+            while j < n and raw[j] != '"':
+                if raw[j] == "\\" and j + 1 < n and raw[j + 1] in '$`"\\\n':
+                    if raw[j + 1] != "\n":
+                        out.append(raw[j + 1])
+                    j += 2
+                    continue
+                out.append(raw[j])
+                j += 1
+            if j >= n:
+                raise _LexFault("unterminated quote in a here-doc delimiter", pos + i)
+            quoted = True
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), quoted
+
+
 def _read_heredoc_body(
     text: str, start: int, delimiter: str, *, strip_tabs: bool, quoted: bool
 ) -> tuple[_Piece, int]:
@@ -1498,21 +1607,40 @@ def _read_heredoc_body(
     pattern, e.g. ``ADMIN_API_KEY="$(lop secret get MINERVA_API_KEY_DEV)"``. An
     unquoted delimiter makes it expanded, and then a substitution inside it
     really does run.
+
+    An unquoted body is also JOINED before the terminator test: bash removes a
+    backslash-newline there, so `E\\` followed by `OF` is the line `EOF` and ends
+    the body, and the lines after it run as commands (S-22). ``<<-`` strips
+    leading tabs from the joined line, not from each physical line (`\\tE\\` +
+    `\\tOF` is `E\\tOF`). A quoted body is never joined.
     """
     i = start
     n = len(text)
-    lines: list[str] = []
     while i <= n:
+        line_start = i
         end = text.find("\n", i)
         line_end = n if end < 0 else end
         line = text[i:line_end]
+        if not quoted:
+            # An odd run of trailing backslashes ends in a continuation (an even
+            # run is escaped backslashes); joining removes only the last one,
+            # so the parity test stays right for the joined line.
+            while end >= 0 and (len(line) - len(line.rstrip("\\"))) % 2 == 1:
+                i = line_end + 1
+                end = text.find("\n", i)
+                line_end = n if end < 0 else end
+                line = line[:-1] + text[i:line_end]
         probe = line.lstrip("\t") if strip_tabs else line
         if probe == delimiter:
             return (
-                _Piece(text[start:i], "literal" if quoted else "expand", (start, i), heredoc=True),
+                _Piece(
+                    text[start:line_start],
+                    "literal" if quoted else "expand",
+                    (start, line_start),
+                    heredoc=True,
+                ),
                 min(line_end + 1, n),
             )
-        lines.append(text[i : min(line_end + 1, n)])
         if end < 0:
             break
         i = line_end + 1
@@ -1531,6 +1659,12 @@ def _tokenize_shell(text: str) -> list[_Word | _Op | _Body]:
         if ch in " \t\r":
             i += 1
             at_word_start = True
+            continue
+        if text.startswith("\\\n", i):
+            # A line continuation between words is nothing to bash: neither a
+            # word (it used to become a bogus `\n` argument) nor the newline
+            # that starts a pending here-doc body.
+            i += 2
             continue
         if ch == "\n":
             items.append(_Op("\n", (i, i + 1)))
@@ -1592,19 +1726,40 @@ def _tokenize_shell(text: str) -> list[_Word | _Op | _Body]:
             )
             items.append(_Op(op, (i, i + len(op))))
             i += len(op)
+            after = _skip_line_continuations(text, i)
+            if after != i and after < n:
+                # Bash joins `<\<newline><` into `<<` (and `>\<newline>(` into
+                # a process substitution). Following that would mean re-lexing
+                # the operator; failing closed is enough for a spelling no one
+                # writes by accident.
+                joined = op + text[after : after + 3]
+                longest = max(
+                    (
+                        len(candidate)
+                        for candidate in _SHELL_OPERATORS
+                        if joined.startswith(candidate)
+                    ),
+                    default=0,
+                )
+                if longest > len(op) or (op in ("<", ">") and text[after] == "("):
+                    raise _LexFault("line continuation inside an operator", i)
             if op in ("<<", "<<-"):
                 j = i
                 while j < n and text[j] in " \t":
                     j += 1
                 word, j = _read_word(text, j)
                 items.append(word)
-                quoted = all(piece.kind != "expand" for piece in word.pieces)
-                delimiter = "".join(piece.text for piece in word.pieces if piece.kind != "subst")
                 if word.pieces and word.pieces[0].kind == "subst":
                     # A substitution cannot be a here-doc delimiter; the shell
                     # expands nothing there, and guessing it wrong would
                     # mis-place every following body.
                     raise _LexFault("here-doc delimiter is a substitution", i)
+                # Bash's delimiter and quoting, from the word as spelled (S-23):
+                # any quoting at all makes the body literal and unjoined, as
+                # bash does for `<<"EOF"`, `<<\EOF` and `<<E'OF'` alike.
+                delimiter, quoted = _heredoc_delimiter(
+                    text[word.span[0] : word.span[1]], word.span[0]
+                )
                 pending.append((delimiter, quoted, op == "<<-"))
                 i = j
                 continue
@@ -4448,9 +4603,12 @@ class _ShellAnalyzer:
         for piece in bodies:
             if piece.kind == "literal":
                 continue
+            # Bash joins backslash-newlines in an unquoted body BEFORE expanding
+            # it, so `$\<newline>(cmd)` runs `cmd` (S-28): read the joined text.
+            body = _join_line_continuations(piece.text)
             # `$VAR` references in the body, read the same way an argument's are.
             references = self._value_flow(
-                _Word((_Piece(piece.text, "expand", piece.span),), piece.span), depth=depth
+                _Word((_Piece(body, "expand", piece.span),), piece.span), depth=depth
             )
             flow = _Flow(
                 value=flow.value or references.value,
@@ -4458,7 +4616,7 @@ class _ShellAnalyzer:
                 name=flow.name or references.name,
                 span=flow.span if flow.span != (0, 0) else references.span,
             )
-            for inner, span in _iter_expansions(piece.text):
+            for inner, span in _iter_expansions(body):
                 if depth >= _MAX_DEPTH:
                     self._note_depth(inner)
                     break

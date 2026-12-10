@@ -3196,3 +3196,138 @@ async def test_round2_python_real_path_refuses_before_execution(
     text = _result_text(result)
     for spelling in _escaped_spellings(_QUOTE_VALUE):
         assert spelling not in text, "synthetic secret spelling reached final output"
+
+
+# ---------------------------------------------------------------------------
+# Bash line joining and heredoc delimiters (S-22, S-23, S-24, S-28)
+# ---------------------------------------------------------------------------
+#
+# Each row is a line bash really runs (checked under real bash with a stub
+# `lop` on PATH, recorded in the PR): the tokenizer used to read the hidden
+# command as heredoc BODY (S-22: a backslash-newline joining `E\` + `OF` into
+# the terminator; S-23: a `$'EOF'` / `$"EOF"` delimiter whose word is `EOF`)
+# or as plain text (S-28: `$\<newline>(` is `$(` once bash joins the line), and
+# so answered `none` for a fetch that prints (S-24). Every case is spelled two
+# ways: the bare fetch, and the fetch inside a printing substitution.
+
+_HIDDEN_SPELLINGS = ("lop secret get FOO", 'echo "$(lop secret get FOO)"')
+
+_HIDDEN_BEHIND_A_HEREDOC = (
+    # S-22: unquoted delimiter, so bash joins `E\` + newline + `OF` into `EOF`.
+    "cat <<EOF\nE\\\nOF\n{hidden}\nEOF\n",
+    "gh pr comment 1 --body-file - <<EOF\nE\\\nOF\n{hidden}\nEOF\n",
+    "git commit -F - <<EOF\nE\\\nOF\n{hidden}\nEOF\n",
+    # `<<-` strips leading tabs from the JOINED line, so `\tE\` + `OF` ends it.
+    "cat <<-EOF\n\tE\\\nOF\n{hidden}\nEOF\n",
+    # Two continuations in a row: `E\`, `\`, `OF` is still `EOF` to bash.
+    "cat <<EOF\nE\\\n\\\nOF\n{hidden}\nEOF\n",
+    # S-23: the delimiter is the quoted word, without the `$`. The trailing
+    # `$EOF` line is what the old tokenizer took for the terminator, so it read
+    # the fetch as body and answered `none`.
+    "cat <<$'EOF'\nbody\nEOF\n{hidden}\n$EOF\n",
+    'cat <<$"EOF"\nbody\nEOF\n{hidden}\n$EOF\n',
+    "cat <<E$'OF'\nbody\nEOF\n{hidden}\nE$OF\n",
+    # A backslash-newline inside the delimiter WORD is joined too: `EO\`+`F`.
+    "cat <<EO\\\nF\nbody\nEOF\n{hidden}\n",
+)
+
+
+@pytest.mark.parametrize("hidden", _HIDDEN_SPELLINGS)
+@pytest.mark.parametrize("template", _HIDDEN_BEHIND_A_HEREDOC)
+def test_s24_a_fetch_after_the_real_heredoc_terminator_is_not_none(
+    template: str, hidden: str
+) -> None:
+    bare = scan_command(hidden)
+    assert bare.verdict == "printing", bare
+    result = scan_command(template.format(hidden=hidden))
+    # Followed exactly, so the verdict is the bare command's, not merely
+    # "something other than none".
+    assert result.verdict == "printing", (template, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        # S-28: bash removes `\<newline>` before it looks for `$(`.
+        'echo "$\\\n(lop secret get FOO)"',
+        "echo $\\\n(lop secret get FOO)",
+        'echo "$\\\n\\\n(lop secret get FOO)"',
+        # The same join in an unquoted heredoc body, which bash expands.
+        "cat <<EOF\n$\\\n(lop secret get FOO)\nEOF\n",
+        # And a fetch split across a continuation inside the substitution.
+        'echo "$(lop secret \\\nget FOO)"',
+    ),
+)
+def test_s28_a_substitution_split_by_a_line_continuation_is_seen(command: str) -> None:
+    result = scan_command(command)
+    assert result.verdict == "printing", (command, result)
+
+
+@pytest.mark.parametrize("hidden", _HIDDEN_SPELLINGS)
+@pytest.mark.parametrize(
+    "template",
+    (
+        # Bash joins nothing in a QUOTED-delimiter body: `E\` / `OF` are two
+        # body lines and the fetch below them is data, not a command.
+        "cat > /tmp/f <<'EOF'\nE\\\nOF\n{hidden}\nEOF\n",
+        "cat > /tmp/f <<\\EOF\nE\\\nOF\n{hidden}\nEOF\n",
+        "cat > /tmp/f <<$'EOF'\nE\\\nOF\n{hidden}\nEOF\n",
+        # An escaped backslash before the newline is not a continuation.
+        "cat > /tmp/f <<'EOF'\nE\\\\\nOF\n{hidden}\nEOF\n",
+        # `<<-` strips tabs from the joined line only: `\tE\` + `\tOF` is
+        # `E<tab>OF`, which is not the terminator.
+        "cat > /tmp/f <<-'EOF'\n\tE\\\n\tOF\n{hidden}\nEOF\n",
+    ),
+)
+def test_a_quoted_delimiter_body_is_not_joined(template: str, hidden: str) -> None:
+    result = scan_command(template.format(hidden=hidden))
+    assert result.verdict == "none", (template, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "cat > /tmp/notes <<EOF\nrun lop secret get FOO to fetch it\nEOF\n",
+        "cat > /tmp/notes <<EOF\nE\\\\\nOF\nrun lop secret get FOO to fetch it\nEOF\n",
+        "cat > /tmp/notes <<-EOF\n\tE\\\n\tOF\nrun lop secret get FOO to fetch it\nEOF\n",
+        "cat <<$'EOF'\nrun lop secret get FOO to fetch it\nEOF\n",
+    ),
+)
+def test_an_ordinary_heredoc_mentioning_the_fetch_is_not_printing(command: str) -> None:
+    assert scan_command(command).verdict != "printing", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        # Bash decodes ANSI-C escapes in the delimiter (`$'E\x4fF'` is `EOF`);
+        # this lexer does not, so it must not guess a terminator.
+        "cat <<$'E\\x4fF'\nbody\nEOF\nlop secret get FOO\nE\\x4fF\n",
+        # A continuation inside an operator (`<\`+`<EOF` is `<<EOF` to bash).
+        "cat <\\\n<EOF\n'\nEOF\nlop secret get FOO\n'\n",
+        "cat <<\\\n-EOF\n\tbody\n\tEOF\nlop secret get FOO\n-EOF\n",
+    ),
+)
+def test_unfollowed_continuation_and_delimiter_forms_fail_closed(command: str) -> None:
+    result = scan_command(command)
+    assert result.verdict in {"printing", "unresolved"}, (command, result)
+    assert result.refused, (command, result)
+
+
+@pytest.mark.parametrize(
+    ("command", "verdict"),
+    (
+        # Bash expands a body only when NO part of the delimiter is quoted; every
+        # row was run under real bash with a stub `lop` (only the last two ran).
+        ('cat <<"EOF"\n$(lop secret get FOO)\nEOF\n', "none"),
+        ("cat <<\\EOF\n$(lop secret get FOO)\nEOF\n", "none"),
+        ("cat <<E'OF'\n$(lop secret get FOO)\nEOF\n", "none"),
+        ('cat <<""EOF\n$(lop secret get FOO)\nEOF\n', "none"),
+        ('cat <<$"EOF"\n$(lop secret get FOO)\nEOF\n', "none"),
+        # A continuation is not quoting, and a bare `$` is just a character.
+        ("cat <<EO\\\nF\n$(lop secret get FOO)\nEOF\n", "printing"),
+        ("cat <<$EOF\n$(lop secret get FOO)\n$EOF\n", "printing"),
+    ),
+)
+def test_any_quoting_in_the_delimiter_makes_the_body_literal(command: str, verdict: str) -> None:
+    assert scan_command(command).verdict == verdict, command
