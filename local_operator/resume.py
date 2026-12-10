@@ -32,7 +32,7 @@ from local_operator.atomic_files import atomic_write_text
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
-from local_operator.notification_claims import NoticeClaim
+from local_operator.notification_claims import NoticeClaim, RemoteTeamRestore
 from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
@@ -3012,9 +3012,8 @@ class SessionRow(NamedTuple):
     #: ``None`` is no claim — every local row, every other member's row, and
     #: every row from an owner that predates ``wire.REMOTE_ATTENTION_V1``.
     remote_attention: tuple[str, str] | None = None
-    #: Owner's newest unread catalogue claims (ordinary title or typed data in
-    #: slot four), bounded by ``remote_attention.NOTICES_ON_WIRE`` and scoped
-    #: to the session's origin.
+    #: Owner's newest ordinary unread notices, bounded by
+    #: ``remote_attention.NOTICES_ON_WIRE`` and scoped to the session's origin.
     remote_notices: tuple[NoticeClaim, ...] | None = None
     #: The owner could NOT read its completion store for this row (review round
     #: 2, R2-m2), so a missing ``remote_attention`` is not an acknowledgement:
@@ -3037,6 +3036,8 @@ class SessionRow(NamedTuple):
     #: catalogue (``peer_rows._agent_starter_label``); display-only — it labels a
     #: forwarded ask's body and decides no routing. Appended last and defaulted.
     remote_started_by_agent_on: str = ""
+    #: A separate typed claim with the receiving relay's issuing-hop evidence.
+    remote_team_restore: RemoteTeamRestore | None = None
 
     @property
     def is_remote(self) -> bool:

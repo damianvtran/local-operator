@@ -218,7 +218,10 @@ async def test_bare_delete_is_a_rehearsal_that_removes_nothing(root: Path) -> No
         await _boot(pilot, app)
         await _submit(pilot, app, "/delete")
 
-        receipt = _notices(app)
+        # The rehearsal sentence is appended AFTER the `to_thread` hop returns
+        # (see `_await_notice`), so it is waited for rather than read off the
+        # frame `_submit`'s two fixed pauses happen to land on.
+        receipt = await _await_notice(pilot, app, "cannot be undone")
         assert "cannot be undone" in receipt
         assert "/delete yes" in receipt
         assert (root / "sessions" / SESSION).is_dir(), "a rehearsal removes nothing"
@@ -237,10 +240,27 @@ async def test_delete_yes_removes_the_session_and_lands_on_a_fresh_one(root: Pat
                 break
 
         assert not (root / "sessions" / SESSION).exists()
-        assert "deleted" in _notices(app)
+        # WAIT FOR THE RECEIPT, NOT FOR THE DIRECTORY. The loop above ends the
+        # moment the directory is gone, and that happens INSIDE the worker's
+        # `asyncio.to_thread(delete_session, ...)` hop. Everything this test
+        # reads next is produced only after that hop returns to the event loop:
+        # `_cmd_delete` parks the receipt in ``_pending_fork_outcome``, runs
+        # ``/new`` (which is what asks the resume factory for ``None``), and the
+        # receipt is published when that transition finishes. Reading right
+        # after the directory check therefore sampled the frame in between on a
+        # loaded shard — `assert 'deleted' in ''`, with ``boots`` still empty.
+        # Reproduced deterministically by holding the thread for 0.5 s after the
+        # real removal: the immediate read failed 5 of 5, this wait passes 5 of 5.
+        receipt = await _await_notice(pilot, app, "deleted")
+        assert "deleted" in receipt
         # ``/new`` asks the resume factory for ``None`` — a fresh conversation
         # through the identical path a cold launch takes. Without this the app
         # would be standing on a conversation whose directory is gone.
+        #
+        # No second wait is needed for it: the factory is called by the
+        # transition whose COMPLETION publishes the receipt, so once the receipt
+        # is on screen the boot has already been requested (and if the receipt
+        # never arrived the assertion above has already failed).
         assert boots == [None], boots
 
 
@@ -355,8 +375,12 @@ async def test_a_running_session_is_refused_and_the_refusal_names_the_guard(root
         await _boot(pilot, app)
         await _submit(pilot, app, "/delete yes")
 
+        # The refusal comes back from the same `to_thread` hop as a receipt
+        # would, so it is waited for (see `_await_notice`). The directory check
+        # moves AFTER the wait on purpose: asserted first it could only observe
+        # the instant before the delete had run, which a broken guard passes too.
+        receipt = await _await_notice(pilot, app, "running session")
         assert (root / "sessions" / SESSION).is_dir()
-        receipt = _notices(app)
         assert "running session" in receipt
         assert "Stop it" in receipt, "the remedy is the point of naming the guard"
 

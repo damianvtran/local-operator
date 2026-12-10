@@ -2405,7 +2405,8 @@ def test_wake_invocation_separation_invariants_r2_r3_r6_d1_and_busy_control() ->
     assert segs[1].label_kind is None  # R2: never inherits prior "wake" label!
     assert segs[1].stamp_ts == t4h + 5000  # D1: sole answering bar keeps stamp_ts!
 
-    # 2. R6: 3+ consecutive hidden wakes (non-quiet-group prefix) split iteratively into 3 bars.
+    # 2. R6: 3+ consecutive time-separated hidden wakes (>5m apart, non-quiet-group prefix)
+    # split cleanly into 3 individual past-tense/live bars.
     r6_records = [
         CondenseRecord(kind="user", id="u0", ts=t0, text="Start"),
         CondenseRecord(kind="assistant", id="a0", ts=t0 + 500, text="On it.", stop_reason="stop"),
@@ -2421,7 +2422,7 @@ def test_wake_invocation_separation_invariants_r2_r3_r6_d1_and_busy_control() ->
         CondenseRecord(
             kind="tool",
             id="t2",
-            ts=t0 + 70_000,
+            ts=t0 + 10 * 60_000,
             tool_name="read",
             phase="done",
             duration_s=2.0,
@@ -2495,3 +2496,455 @@ def test_wake_invocation_separation_invariants_r2_r3_r6_d1_and_busy_control() ->
     assert [[r.record.id for r in s.rows] for s in plan_busy.runs[0].segments] == [
         ["w1", "t1", "w-busy", "t2"]
     ]
+
+
+def test_sequential_wake_grouping_and_wire_invocation_start() -> None:
+    """Port parity with Desktop PR #2302: pinned-boundary quiet groups, 5m/15m
+    time-proximity clustering, R5 backward clock guard, D2 multi-cluster guard,
+    R2 head-cut last_ts retention, honest live active_elapsed_base_s / tail
+    latest_intent, and sparse invocation_start on projected segments."""
+    from local_operator.session.condensed_projection import (
+        INVOCATION_LUMP_GAP_MS,
+        INVOCATION_LUMP_MAX_SPAN_MS,
+        CondensedSegmentSummary,
+        RawRunRow,
+        _are_invocations_close,
+        project_run,
+    )
+
+    t0 = 1_700_000_000_000.0
+    m = 60_000.0
+
+    # 1. Stage 0 screenshot shape: wake 0 -> pinned `session_mcp_unavailable`
+    # (pinned by `internal_episode_pins` because `receipt_context` is active,
+    # NOT a `group_splitter_of`) + 6 periodic quiet wakes (every 30m) + 7th
+    # answering wake -> wake 0 bar + pinned mcp0 + 1 QuietGroup(count=6) + 1 answering bar.
+    screenshot_records: list[CondenseRecord] = [
+        CondenseRecord(kind="user", id="u0", seq=1, ts=t0, text="Monitor feeds"),
+        CondenseRecord(
+            kind="assistant",
+            id="a0",
+            seq=2,
+            ts=t0 + 1_000,
+            text="Monitoring enabled.",
+            stop_reason="stop",
+        ),
+        CondenseRecord(
+            kind="wake",
+            id="w0",
+            seq=3,
+            ts=t0 + 5_000,
+            text="Initial check",
+            invocation_start=True,
+        ),
+        CondenseRecord(
+            kind="tool",
+            id="t0",
+            seq=4,
+            ts=t0 + 7_000,
+            tool_name="bash",
+            phase="done",
+            duration_s=2.0,
+            intent="Bootstrapping feed",
+        ),
+        CondenseRecord(
+            kind="tool",
+            id="z0",
+            seq=5,
+            ts=t0 + 8_000,
+            tool_name="no_reply",
+            phase="done",
+        ),
+        CondenseRecord(
+            kind="custom",
+            id="mcp0",
+            seq=6,
+            ts=t0 + 9_000,
+            custom_type="session_mcp_unavailable",
+            text="MCP server offline",
+            level="info",
+        ),
+    ]
+    seq_cursor = 7
+    for idx in range(1, 7):
+        wt = t0 + idx * 30 * m
+        screenshot_records.extend(
+            [
+                CondenseRecord(
+                    kind="wake",
+                    id=f"w{idx}",
+                    seq=seq_cursor,
+                    ts=wt,
+                    text=f"Periodic check {idx}",
+                    invocation_start=True,
+                ),
+                CondenseRecord(
+                    kind="tool",
+                    id=f"t{idx}",
+                    seq=seq_cursor + 1,
+                    ts=wt + 3_000,
+                    tool_name="bash",
+                    phase="done",
+                    duration_s=3.0,
+                    intent=f"Checking feed {idx}",
+                ),
+                CondenseRecord(
+                    kind="tool",
+                    id=f"z{idx}",
+                    seq=seq_cursor + 2,
+                    ts=wt + 4_000,
+                    tool_name="no_reply",
+                    phase="done",
+                ),
+            ]
+        )
+        seq_cursor += 3
+    t7 = t0 + 7 * 30 * m
+    screenshot_records.extend(
+        [
+            CondenseRecord(
+                kind="wake",
+                id="w7",
+                seq=seq_cursor,
+                ts=t7,
+                text="Alert wake",
+                invocation_start=True,
+            ),
+            CondenseRecord(
+                kind="tool",
+                id="t7",
+                seq=seq_cursor + 1,
+                ts=t7 + 5_000,
+                tool_name="read",
+                phase="done",
+                duration_s=5.0,
+                intent="Inspecting alert",
+            ),
+            CondenseRecord(
+                kind="assistant",
+                id="a7",
+                seq=seq_cursor + 2,
+                ts=t7 + 6_000,
+                text="Alert triaged.",
+                streaming=False,
+                stop_reason="stop",
+            ),
+        ]
+    )
+    plan_screen = collapse_plan(build_rows(screenshot_records), live=False)
+    segs = plan_screen.runs[0].segments
+    # mcp0 is pinned visible outside all segments, and the 6 wakes after it fold into 1 QuietGroup!
+    hidden_ids = {r.record.id for r in plan_screen.runs[0].hidden}
+    assert "mcp0" not in hidden_ids
+    assert len(segs) == 3
+    assert [r.record.id for r in segs[0].rows] == ["w0", "t0", "z0"]
+    assert segs[1].facts.group is not None
+    assert segs[1].facts.group.family == "wake"
+    assert segs[1].facts.group.count == 6
+    assert segs[1].facts.actions == 6
+    assert segs[1].facts.duration_s == pytest.approx(18.0)
+    assert segs[1].label_kind == {"kind": "group", "family": "wake"}
+    assert segs[1].stamp_ts is None
+    assert [r.record.id for r in segs[2].rows] == ["w7", "t7"]
+    assert segs[2].label_kind == {"kind": "wake"}
+    # Pinned `mcp0` splits `[w0]` and `[w7]` into 2 non-prefix pre-answer spans,
+    # so neither individual bar claims the whole-turn `stamp_ts`.
+    assert segs[2].stamp_ts is None
+    assert segs[2].is_split_tail is True
+
+    # Project the same run and verify sparse `invocation_start` serialization.
+    raw_rows = [
+        RawRunRow(seq=rec.seq or idx, entry_id=rec.id, ts_s=rec.ts / 1000.0, record=rec)
+        for idx, rec in enumerate(screenshot_records, start=1)
+    ]
+    projected = project_run(raw_rows, settled=True, is_tail_run=True)
+    assert projected is not None
+    assert len(projected.segments_by_turn) == 3
+    assert projected.segments_by_turn[0].invocation_start is True
+    assert projected.segments_by_turn[1].invocation_start is True
+    assert projected.segments_by_turn[2].invocation_start is True
+    assert projected.segments_by_turn[2].to_dict().get("invocation_start") is True
+    reloaded = CondensedSegmentSummary.from_dict(projected.segments_by_turn[2].to_dict())
+    assert reloaded.invocation_start is True
+
+    # Also verify a leading non-substantive notice coalesced before an invocation-starting wake
+    # still sets `invocation_start=True` on the projected segment.
+    coalesced_raw = [
+        RawRunRow(
+            seq=1,
+            entry_id="u0",
+            ts_s=t0 / 1000.0,
+            record=CondenseRecord(kind="user", id="u0", seq=1, ts=t0, text="Go"),
+        ),
+        RawRunRow(
+            seq=2,
+            entry_id="a0",
+            ts_s=(t0 + 1000) / 1000.0,
+            record=CondenseRecord(
+                kind="assistant", id="a0", seq=2, ts=t0 + 1000, text="Ok.", stop_reason="stop"
+            ),
+        ),
+        RawRunRow(
+            seq=3,
+            entry_id="mcp-pre",
+            ts_s=(t0 + 2000) / 1000.0,
+            record=CondenseRecord(
+                kind="custom",
+                id="mcp-pre",
+                seq=3,
+                ts=t0 + 2000,
+                custom_type="session_mcp_unavailable",
+                text="offline",
+                level="info",
+            ),
+        ),
+        RawRunRow(
+            seq=4,
+            entry_id="w-pre",
+            ts_s=(t0 + 3000) / 1000.0,
+            record=CondenseRecord(
+                kind="wake", id="w-pre", seq=4, ts=t0 + 3000, text="Wake", invocation_start=True
+            ),
+        ),
+        RawRunRow(
+            seq=5,
+            entry_id="t-pre",
+            ts_s=(t0 + 4000) / 1000.0,
+            record=CondenseRecord(
+                kind="tool",
+                id="t-pre",
+                seq=5,
+                ts=t0 + 4000,
+                tool_name="bash",
+                phase="done",
+                duration_s=1.0,
+            ),
+        ),
+        RawRunRow(
+            seq=6,
+            entry_id="z-pre",
+            ts_s=(t0 + 5000) / 1000.0,
+            record=CondenseRecord(
+                kind="tool", id="z-pre", seq=6, ts=t0 + 5000, tool_name="no_reply", phase="done"
+            ),
+        ),
+    ]
+    coalesced_proj = project_run(coalesced_raw, settled=True, is_tail_run=True)
+    assert coalesced_proj is not None
+    assert len(coalesced_proj.segments_by_turn) == 1
+    assert coalesced_proj.segments_by_turn[0].invocation_start is True
+
+    # Ordinary user turn omits `invocation_start` sparsely.
+    plain_raw = [
+        RawRunRow(
+            seq=1,
+            entry_id="u0",
+            ts_s=t0 / 1000.0,
+            record=CondenseRecord(kind="user", id="u0", seq=1, ts=t0, text="Hi"),
+        ),
+        RawRunRow(
+            seq=2,
+            entry_id="t0",
+            ts_s=(t0 + 2000) / 1000.0,
+            record=CondenseRecord(
+                kind="tool",
+                id="t0",
+                seq=2,
+                ts=t0 + 2000,
+                tool_name="read",
+                phase="done",
+                duration_s=2.0,
+            ),
+        ),
+        RawRunRow(
+            seq=3,
+            entry_id="a0",
+            ts_s=(t0 + 3000) / 1000.0,
+            record=CondenseRecord(
+                kind="assistant", id="a0", seq=3, ts=t0 + 3000, text="Done.", stop_reason="stop"
+            ),
+        ),
+    ]
+    plain_proj = project_run(plain_raw, settled=True, is_tail_run=True)
+    assert plain_proj is not None
+    assert len(plain_proj.segments_by_turn) == 1
+    assert plain_proj.segments_by_turn[0].invocation_start is False
+    assert "invocation_start" not in plain_proj.segments_by_turn[0].to_dict()
+
+    # 2. Close sequential wakes (<= 5m gap, <= 15m span cap) lump with honest
+    # active_elapsed_base_s and tail-scoped active_started_at_ms / latest_intent.
+    close_thinking = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Watch"),
+        CondenseRecord(
+            kind="assistant", id="a0", ts=t0 + 500, text="Watching.", stop_reason="stop"
+        ),
+        CondenseRecord(kind="wake", id="w1", ts=t0 + 10_000, text="Wake 1", invocation_start=True),
+        CondenseRecord(
+            kind="tool",
+            id="t1",
+            ts=t0 + 45_000,
+            tool_name="bash",
+            phase="done",
+            duration_s=35.0,
+            intent="Checking morning build",
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 46_000, tool_name="no_reply", phase="done"),
+        # 2 minutes later (<= 5m): Wake 2 starts and is still thinking before its first tool!
+        CondenseRecord(
+            kind="wake",
+            id="w2",
+            ts=t0 + 46_000 + 2 * m,
+            text="Wake 2",
+            invocation_start=True,
+        ),
+    ]
+    plan_close_think = collapse_plan(
+        build_rows(close_thinking),
+        live=True,
+        active_turn_started_at_ms=t0 + 46_000 + 2 * m,
+    )
+    assert len(plan_close_think.runs[0].segments) == 1
+    seg_think = plan_close_think.runs[0].segments[0]
+    assert seg_think.facts.active_elapsed_base_s == pytest.approx(35.0)
+    assert seg_think.facts.active_started_at_ms == t0 + 46_000 + 2 * m
+    assert seg_think.facts.intents == ("Checking morning build",)
+    assert seg_think.facts.latest_intent is None  # Tail-scoped: no prior intent bleed!
+
+    # Once Wake 2 runs a tool, latest_intent updates to Wake 2's tool intent.
+    close_running = [
+        *close_thinking,
+        CondenseRecord(
+            kind="tool",
+            id="t2",
+            ts=t0 + 46_000 + 2 * m + 3_000,
+            started_at=t0 + 46_000 + 2 * m + 2_000,
+            tool_name="read",
+            phase="running",
+            intent="Reading new logs",
+        ),
+    ]
+    plan_close_run = collapse_plan(
+        build_rows(close_running),
+        live=True,
+        active_turn_started_at_ms=t0 + 46_000 + 2 * m,
+    )
+    assert len(plan_close_run.runs[0].segments) == 1
+    seg_run = plan_close_run.runs[0].segments[0]
+    assert seg_run.facts.active_elapsed_base_s == pytest.approx(35.0)
+    assert seg_run.facts.active_started_at_ms == t0 + 46_000 + 2 * m + 2_000
+    assert seg_run.facts.latest_intent == "Reading new logs"
+
+    # > 5m gap separates; 4m chain crossing > 15m cap separates; -3h jump fails closed (R5).
+    assert _are_invocations_close(t0, t0 + INVOCATION_LUMP_GAP_MS, t0) is True
+    assert _are_invocations_close(t0, t0 + INVOCATION_LUMP_GAP_MS + 1, t0) is False
+    assert _are_invocations_close(t0 + 12 * m, t0 + INVOCATION_LUMP_MAX_SPAN_MS, t0) is True
+    assert _are_invocations_close(t0 + 12 * m, t0 + INVOCATION_LUMP_MAX_SPAN_MS + 1, t0) is False
+    assert _are_invocations_close(t0, t0 - 3 * 60 * m, t0) is False  # R5 backward jump!
+    assert _are_invocations_close(0.0, t0, 0.0) is False
+
+    # Backward clock jump (-3h) inside records must fail closed and split into 2 bars.
+    backward_records = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Watch"),
+        CondenseRecord(kind="assistant", id="a0", ts=t0 + 500, text="Ok.", stop_reason="stop"),
+        CondenseRecord(kind="wake", id="w1", ts=t0 + 10_000, text="Wake 1", invocation_start=True),
+        CondenseRecord(
+            kind="tool", id="t1", ts=t0 + 20_000, tool_name="bash", phase="done", duration_s=10.0
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 21_000, tool_name="no_reply", phase="done"),
+        CondenseRecord(
+            kind="wake",
+            id="w2",
+            ts=t0 - 3 * 60 * m,
+            text="Clock jumped backward",
+            invocation_start=True,
+        ),
+        CondenseRecord(
+            kind="tool",
+            id="t2",
+            ts=t0 - 3 * 60 * m + 2_000,
+            tool_name="read",
+            phase="running",
+        ),
+    ]
+    plan_back = collapse_plan(build_rows(backward_records), live=True)
+    assert len(plan_back.runs[0].segments) == 2
+
+    # 3. D2 guard: 12 periodic settled peers (every 30m) + live 13th peer arriving 3s
+    # after peer #12 must preserve all 12 settled peers in ONE QuietGroup (never stealing #12).
+    d2_records: list[CondenseRecord] = [
+        CondenseRecord(kind="user", id="u0", ts=t0, text="Listen"),
+        CondenseRecord(
+            kind="assistant", id="a0", ts=t0 + 500, text="Listening.", stop_reason="stop"
+        ),
+    ]
+    for idx in range(1, 13):
+        pt = t0 + idx * 30 * m
+        d2_records.extend(
+            [
+                CondenseRecord(
+                    kind="peer",
+                    id=f"p{idx}",
+                    ts=pt,
+                    body=f"Ping {idx}",
+                    invocation_start=True,
+                ),
+                CondenseRecord(
+                    kind="tool",
+                    id=f"pt{idx}",
+                    ts=pt + 2_000,
+                    tool_name="read",
+                    phase="done",
+                    duration_s=2.0,
+                ),
+                CondenseRecord(
+                    kind="tool",
+                    id=f"pz{idx}",
+                    ts=pt + 3_000,
+                    tool_name="no_reply",
+                    phase="done",
+                ),
+            ]
+        )
+    p13_ts = t0 + 12 * 30 * m + 6_000  # only 3s after pz12!
+    d2_records.extend(
+        [
+            CondenseRecord(kind="peer", id="p13", ts=p13_ts, body="Urgent", invocation_start=True),
+            CondenseRecord(
+                kind="tool", id="pt13", ts=p13_ts + 1_000, tool_name="bash", phase="running"
+            ),
+        ]
+    )
+    plan_d2 = collapse_plan(build_rows(d2_records), live=True)
+    assert len(plan_d2.runs[0].segments) == 2
+    assert plan_d2.runs[0].segments[0].facts.group is not None
+    assert plan_d2.runs[0].segments[0].facts.group.count == 12
+    assert [r.record.id for r in plan_d2.runs[0].segments[1].rows] == ["p13", "pt13"]
+
+    # 4. R2: Head-cut span retains loaded tail `last_ts` while keeping `first_ts`/group None.
+    head_cut_records = [
+        CondenseRecord(kind="wake", id="w1", ts=t0 + 10_000, text="Wake 1", invocation_start=True),
+        CondenseRecord(
+            kind="tool", id="t1", ts=t0 + 20_000, tool_name="bash", phase="done", duration_s=5.0
+        ),
+        CondenseRecord(kind="tool", id="z1", ts=t0 + 21_000, tool_name="no_reply", phase="done"),
+        CondenseRecord(kind="wake", id="w2", ts=t0 + 30 * m, text="Wake 2", invocation_start=True),
+        CondenseRecord(
+            kind="tool",
+            id="t2",
+            ts=t0 + 30 * m + 4_000,
+            tool_name="read",
+            phase="done",
+            duration_s=4.0,
+        ),
+        CondenseRecord(
+            kind="tool", id="z2", ts=t0 + 30 * m + 5_000, tool_name="no_reply", phase="done"
+        ),
+    ]
+    plan_hc = collapse_plan(build_rows(head_cut_records), live=False, older_rows_exist=True)
+    hc_seg = plan_hc.runs[0].segments[0]
+    assert hc_seg.facts.partial is True
+    assert hc_seg.facts.first_ts is None
+    assert hc_seg.facts.last_ts == t0 + 30 * m + 5_000
+    assert hc_seg.facts.group is not None
+    assert hc_seg.facts.group.first_ts is None
+    assert hc_seg.facts.group.last_ts is None

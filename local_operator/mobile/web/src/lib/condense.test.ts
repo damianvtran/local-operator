@@ -1385,4 +1385,169 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		});
 		expect(busyPlan.runs[0].segments).toHaveLength(1);
 	});
+
+	it("matches Desktop PR #2302: pinned-boundary quiet wakes, 5m/15m clustering, R5 backward jump, D2 multi-cluster guard, and R2 head-cut lastTs", () => {
+		const t0 = 1_700_000_000_000;
+		const m = 60_000;
+
+		const mkTool = (
+			id: string,
+			ts: number,
+			extra: Partial<Extract<CondenseRecord, { kind: "tool" }>> = {},
+		): CondenseRecord => ({
+			kind: "tool",
+			id,
+			ts,
+			toolName: "bash",
+			phase: "done",
+			isError: false,
+			stopped: false,
+			neverSent: false,
+			notRunReason: null,
+			durationS: 3,
+			...extra,
+		});
+
+		// 1. Stage 0 screenshot shape: wake 0 -> pinned `session_mcp_unavailable`
+		// (pinned by `internalEpisodePins`, NOT a `groupSplitterOf`) + 6 periodic
+		// quiet wakes (every 30m) + 7th answering wake -> wake 0 + pinned mcp0 + 1 QuietGroup(6) + 1 answering bar.
+		const screenshotRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Monitor" },
+			{ kind: "assistant", id: "a0", ts: t0 + 1000, text: "Watching.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w0", ts: t0 + 5000, text: "Wake 0", invocationStart: true },
+			mkTool("call:t0", t0 + 7000, { durationS: 2, intent: "Bootstrapping" }),
+			mkTool("call:z0", t0 + 8000, { toolName: "no_reply", durationS: null }),
+			{ kind: "custom", id: "mcp0", ts: t0 + 9000, customType: "session_mcp_unavailable", text: "MCP offline", level: "info" },
+		];
+		for (let idx = 1; idx <= 6; idx += 1) {
+			const wt = t0 + idx * 30 * m;
+			screenshotRecords.push(
+				{ kind: "wake", id: `w${idx}`, ts: wt, text: `Wake ${idx}`, invocationStart: true },
+				mkTool(`call:t${idx}`, wt + 3000, { durationS: 3, intent: `Checking feed ${idx}` }),
+				mkTool(`call:z${idx}`, wt + 4000, { toolName: "no_reply", durationS: null }),
+			);
+		}
+		const t7 = t0 + 7 * 30 * m;
+		screenshotRecords.push(
+			{ kind: "wake", id: "w7", ts: t7, text: "Alert wake", invocationStart: true },
+			mkTool("call:t7", t7 + 5000, { toolName: "read", durationS: 5, intent: "Inspecting alert" }),
+			{ kind: "assistant", id: "a7", ts: t7 + 6000, text: "Alert resolved.", streaming: false, stopReason: "stop" },
+		);
+		const screenPlan = collapsePlan(buildRows(screenshotRecords, []), { live: false });
+		expect(screenPlan.runs[0].hidden.some((r) => r.record.id === "mcp0")).toBe(false);
+		expect(screenPlan.runs[0].segments).toHaveLength(3);
+		expect(screenPlan.runs[0].segments[0].segmentIds).toEqual(["w0", "call:t0", "call:z0"]);
+		expect(screenPlan.runs[0].segments[1].facts.group).toMatchObject({
+			family: "wake",
+			count: 6,
+			actions: 6,
+		});
+		expect(screenPlan.runs[0].segments[1].facts.durationS).toBe(18);
+		expect(screenPlan.runs[0].segments[2].labelKind).toEqual({ kind: "wake" });
+		// Pinned `mcp0` creates 2 non-prefix pre-answer spans (`w0` and `w7`), so neither bar claims `stampTs`.
+		expect(screenPlan.runs[0].segments[2].stampTs).toBeNull();
+
+		// 2. Close sequential wakes (<= 5m) lump with honest activeElapsedBaseS and
+		// tail-scoped activeStartedAtMs + explicit null latestIntent before first tail tool.
+		const closeThinking: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:t1", t0 + 45_000, { durationS: 35, intent: "Checking morning build" }),
+			mkTool("call:z1", t0 + 46_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 + 46_000 + 2 * m, text: "Wake 2", invocationStart: true },
+		];
+		const closeThinkPlan = collapsePlan(buildRows(closeThinking, []), {
+			live: true,
+			activeTurn: true,
+			activeTurnStartedAtMs: t0 + 46_000 + 2 * m,
+		});
+		expect(closeThinkPlan.runs[0].segments).toHaveLength(1);
+		const thinkSeg = closeThinkPlan.runs[0].segments[0];
+		expect(thinkSeg.facts.activeElapsedBaseS).toBe(35);
+		expect(thinkSeg.facts.activeStartedAtMs).toBe(t0 + 46_000 + 2 * m);
+		expect(thinkSeg.facts.intents).toEqual(["Checking morning build"]);
+		expect(thinkSeg.facts.latestIntent).toBeNull();
+
+		// 3. 15m cluster span cap splits chained 4m wakes; -3h backward clock jump fails closed (R5).
+		const chainedRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			mkTool("call:c1", t0 + 1 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c2", t0 + 5 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c3", t0 + 9 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c4", t0 + 13 * m, { durationS: 2, invocationStart: true }),
+			mkTool("call:c5", t0 + 17 * m, { phase: "running", durationS: null, invocationStart: true }),
+		];
+		const chainedPlan = collapsePlan(buildRows(chainedRecords, []), { live: true, activeTurn: true });
+		expect(chainedPlan.runs[0].segments).toHaveLength(2);
+		expect(chainedPlan.runs[0].segments[0].segmentIds).toEqual(["call:c1", "call:c2", "call:c3", "call:c4"]);
+		expect(chainedPlan.runs[0].segments[1].segmentIds).toEqual(["call:c5"]);
+
+		const backwardJumpRecords: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Watch" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Ready.", streaming: false, stopReason: "stop" },
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:b1", t0 + 20_000, { durationS: 10 }),
+			mkTool("call:bz1", t0 + 21_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 - 180 * m, text: "Backward clock", invocationStart: true },
+			mkTool("call:b2", t0 - 180 * m + 1000, { phase: "running", durationS: null }),
+		];
+		const backwardPlan = collapsePlan(buildRows(backwardJumpRecords, []), { live: true, activeTurn: true });
+		expect(backwardPlan.runs[0].segments).toHaveLength(2);
+
+		// 4. D2 guard: 12 periodic settled peers + live 13th peer arriving 3s after #12
+		// keeps all 12 settled peers in ONE QuietGroup(12) and splits live peer #13.
+		const d2Records: CondenseRecord[] = [
+			{ kind: "user", id: "u0", ts: t0, text: "Listen" },
+			{ kind: "assistant", id: "a0", ts: t0 + 500, text: "Listening.", streaming: false, stopReason: "stop" },
+		];
+		for (let idx = 1; idx <= 12; idx += 1) {
+			const pt = t0 + idx * 30 * m;
+			d2Records.push(
+				{
+					kind: "peer",
+					id: `p${idx}`,
+					ts: pt,
+					body: `Ping ${idx}`,
+					sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+					invocationStart: true,
+				},
+				mkTool(`call:pt${idx}`, pt + 2000, { durationS: 2 }),
+				mkTool(`call:pz${idx}`, pt + 3000, { toolName: "no_reply", durationS: null }),
+			);
+		}
+		const p13Ts = t0 + 12 * 30 * m + 6000; // 3s after pz12
+		d2Records.push(
+			{
+				kind: "peer",
+				id: "p13",
+				ts: p13Ts,
+				body: "Urgent",
+				sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+				invocationStart: true,
+			},
+			mkTool("call:pt13", p13Ts + 1000, { phase: "running", durationS: null }),
+		);
+		const d2Plan = collapsePlan(buildRows(d2Records, []), { live: true, activeTurn: true });
+		expect(d2Plan.runs[0].segments).toHaveLength(2);
+		expect(d2Plan.runs[0].segments[0].facts.group).toMatchObject({ family: "peer", count: 12 });
+		expect(d2Plan.runs[0].segments[1].segmentIds).toEqual(["p13", "call:pt13"]);
+
+		// 5. R2: Head-cut span retains loaded tail `lastTs` while keeping `firstTs` and group bounds null.
+		const headCutWakes: CondenseRecord[] = [
+			{ kind: "wake", id: "w1", ts: t0 + 10_000, text: "Wake 1", invocationStart: true },
+			mkTool("call:hc1", t0 + 20_000, { durationS: 5 }),
+			mkTool("call:hcz1", t0 + 21_000, { toolName: "no_reply", durationS: null }),
+			{ kind: "wake", id: "w2", ts: t0 + 30 * m, text: "Wake 2", invocationStart: true },
+			mkTool("call:hc2", t0 + 30 * m + 4000, { durationS: 4 }),
+			mkTool("call:hcz2", t0 + 30 * m + 5000, { toolName: "no_reply", durationS: null }),
+		];
+		const hcPlan = collapsePlan(buildRows(headCutWakes, []), { live: false, olderRowsExist: true });
+		const hcSeg = hcPlan.runs[0].segments[0];
+		expect(hcSeg.facts.partial).toBe(true);
+		expect(hcSeg.facts.firstTs).toBeNull();
+		expect(hcSeg.facts.lastTs).toBe(t0 + 30 * m + 5000);
+		expect(hcSeg.facts.group).toMatchObject({ family: "wake", count: 2, firstTs: null, lastTs: null });
+	});
 });

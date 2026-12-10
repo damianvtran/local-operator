@@ -58,6 +58,21 @@ export function parseHash(hash: string): Route {
 }
 
 const ROUTE_STATE_KEY = "loMobileHasInAppPredecessor";
+const RECEIPT_READER_KEY = "loMobileReceiptReader";
+
+export function isReceiptReaderEntry(itemId: string): boolean {
+	const route = parseHash(location.hash);
+	return route.name === "notification" && route.itemId === itemId && history.state?.[RECEIPT_READER_KEY] === itemId;
+}
+
+/** Like the Questions sheet, claim one same-location Back step, not a route.
+    A dormant entry after Forward or reload is not an instruction to fetch. */
+export function claimReceiptReaderEntry(itemId: string): void {
+	const route = parseHash(location.hash);
+	if (route.name === "notification" && route.itemId === itemId && !isReceiptReaderEntry(itemId)) {
+		history.pushState({ ...history.state, [RECEIPT_READER_KEY]: itemId }, "");
+	}
+}
 
 export function navigate(
 	to: string,
@@ -68,7 +83,9 @@ export function navigate(
 	   opt into that claim: hierarchy fallback replaces an untrusted external
 	   predecessor and therefore must remain false at every recursive level. */
 	const hasInAppPredecessor = options.hasInAppPredecessor ?? !options.replace;
-	history[method]({ ...history.state, [ROUTE_STATE_KEY]: hasInAppPredecessor }, "", `#${to}`);
+	const state = { ...history.state, [ROUTE_STATE_KEY]: hasInAppPredecessor };
+	delete state[RECEIPT_READER_KEY];  // Route changes never copy a notice's modal entry.
+	history[method](state, "", `#${to}`);
 	window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
 }
 

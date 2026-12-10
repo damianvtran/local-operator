@@ -925,6 +925,10 @@ class CollapsedSegment(BaseModel):
     is_step: bool
     closes_quietly: bool = False
     quiet_close_id: str | None = None
+    invocation_start: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: not value,
+    )
     after_answer: bool = False
     completed: bool = False
     has_narration_rows: bool = False

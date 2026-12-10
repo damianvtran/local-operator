@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "Đang tải thông báo…",
   "relay.notifications.detail.kind": "{priority, select, high {Ưu tiên cao} normal {Ưu tiên thường} other {Ưu tiên thấp}} · {kind, select, ask {Câu hỏi} other {Cập nhật}}",
   "relay.notifications.detail.open_conversation": "Mở cuộc trò chuyện",
+  "relay.notifications.detail.receipt_open_unverified": "Chưa xác minh quyền truy cập. Mở cuộc trò chuyện để kiểm tra.",
+  "relay.notifications.detail.receipt_open_denied": "Không thể mở cuộc trò chuyện này từ thông báo này.",
   "relay.notifications.detail.mark_read": "Đánh dấu đã đọc",
   "relay.notifications.detail.mark_unread": "Đánh dấu chưa đọc",
   "relay.notifications.detail.dismiss": "Bỏ qua",

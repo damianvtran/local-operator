@@ -785,6 +785,8 @@ def _segment_to_wire(
     }
     if seg.receipt_sender is not None and not (hide_cross_session and seg.has_cross_session):
         wire["receipt_sender"] = seg.receipt_sender
+    if seg.invocation_start:
+        wire["invocation_start"] = True
     return wire
 
 

@@ -1403,6 +1403,12 @@ export function getNotification(itemId: string): Promise<NotificationDetail> {
 	return request(`/api/notifications/${encodeURIComponent(itemId)}`);
 }
 
+/** Typed inbox Open and every older page use the receipt, not a generic session ID. */
+export function getNotificationHistory(itemId: string, before: string | undefined, signal: AbortSignal): Promise<TranscriptPage> {
+	const path = `/api/notifications/${encodeURIComponent(itemId)}/history`;
+	return request(before ? `${path}?${new URLSearchParams({ before })}` : path, { signal });
+}
+
 /** The ONE write door, token-bound (contract §5.2). Exactly one target:
     `ids` (each `{id, revision}` the reader rendered), or `session_id` +
     `through_seq` + `observed`, or `all` + `through_seq` + `observed`. A bulk

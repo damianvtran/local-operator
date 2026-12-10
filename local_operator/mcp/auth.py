@@ -5237,9 +5237,11 @@ async def ensure_mcp_oauth_fresh(
     fds, the bounded Windows retry) — the manager's caller wraps this in a
     broad catch, and any new caller must do the same or accept the raise.
 
-    ``cfg`` is accepted for signature stability (the manager passes it, and a
-    future per-server knob — e.g. opting out of proactive refresh — will need
-    it) but is not consulted today.
+    ``cfg`` is checked via :func:`server_rejects_oauth`, so both Streamable
+    HTTP (:class:`~local_operator.mcp.config.MCPHttpServerConfig`) and legacy
+    SSE (:class:`~local_operator.mcp.config.MCPSseServerConfig`) remote
+    transports participate in proactive refresh, while stdio and explicit
+    non-OAuth configs return ``None`` immediately.
 
     The refresh is wrapped in a cross-process lock with a re-read after
     acquiring it, so only one of several concurrently STARTING sessions spends
@@ -5255,7 +5257,8 @@ async def ensure_mcp_oauth_fresh(
     A grant previously rejected with ``invalid_grant`` short-circuits before the
     lock is taken: see :data:`GRANT_DEAD_AT_KEY`.
     """
-    del cfg  # reserved — see docstring
+    if server_rejects_oauth(cfg):
+        return None
     storage = McpTokenStorage(server_url, store)
     endpoints = await discover_oauth_endpoints(server_url)
 

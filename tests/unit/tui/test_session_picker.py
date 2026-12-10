@@ -384,6 +384,8 @@ def test_the_repaint_signature_covers_every_field_the_rows_render() -> None:
     # or orders by it — the results list reads `mtime` — so a row whose clock
     # moved is the same row here.
     assert "last_user_at" in excluded
+    # A typed Team Not Attached claim changes the inbox, never picker pixels.
+    assert "remote_team_restore" in excluded
 
 
 def test_a_draining_record_reaches_the_catalogue_row_and_its_words(

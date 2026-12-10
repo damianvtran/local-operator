@@ -159,14 +159,24 @@ check-changed: ## Run the CI gates this branch's diff can affect
 # run_bounded guard ceiling explicitly (0 = off); without it a missing or zero
 # inherited budget defaults to the cgroup's memory.max (see the script).
 #
-# Both are honoured ONLY from the make command line ($(origin) "command line"):
-# a RESUME or MEMORY_MB exported by a shell profile, CI job or wrapper must not
-# silently reuse an old record's results or move the guard ceiling. RESUME takes
-# exactly 1 (on) or 0 (off); anything else is refused, never read as "on".
+# The run goes under `lop services heavy run` (the `lop` on PATH, never this
+# checkout's own): it takes the node's heavy-job slot, queueing behind any
+# holder, and runs in a `lop-heavy-*` systemd scope whose MemoryMax is the run's
+# memory budget. Without that CLI or a usable scope it runs as before, on
+# run_bounded's sampled guard, and says "not under heavy run: <reason>". HEAVY=0
+# opts out of the wrapper for one run (--no-heavy-run).
+#
+# All three are honoured ONLY from the make command line ($(origin) "command
+# line"): a RESUME, MEMORY_MB or HEAVY exported by a shell profile, CI job or
+# wrapper must not silently reuse an old record's results, move the guard
+# ceiling, or drop the node's slot and kernel ceiling. RESUME and HEAVY take
+# exactly 1 (on) or 0 (off); anything else is refused, never read as either.
 AFFECTED_RESUME = $(if $(filter command line,$(origin RESUME)),$(RESUME))
 AFFECTED_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(MEMORY_MB))
+AFFECTED_HEAVY = $(if $(filter command line,$(origin HEAVY)),$(HEAVY))
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	$(if $(filter-out 0 1,$(AFFECTED_RESUME)),@echo "test-affected: RESUME must be 1 or 0 (got '$(AFFECTED_RESUME)')" >&2; exit 2)
+	$(if $(filter-out 0 1,$(AFFECTED_HEAVY)),@echo "test-affected: HEAVY must be 1 or 0 (got '$(AFFECTED_HEAVY)')" >&2; exit 2)
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	launcher=python3; \
 	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
@@ -176,6 +186,7 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	done; \
 	"$$launcher" scripts/affected_tests.py --since "$$base" --evidence \
 		$(if $(filter 1,$(AFFECTED_RESUME)),--resume) \
+		$(if $(filter 0,$(AFFECTED_HEAVY)),--no-heavy-run) \
 		$(if $(AFFECTED_MEMORY_MB),--memory-mb "$(AFFECTED_MEMORY_MB)")
 
 # Run unit tests with content-addressed cross-branch caching (shared across local

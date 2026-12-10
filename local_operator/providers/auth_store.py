@@ -1257,6 +1257,16 @@ def _identity_key_for(provider: str, credential: dict[str, Any]) -> str | None:
         # Only a verified Google subject can replace a row; email is display
         # data and can change while the same account retains its selection.
         return str(credential["account_id"])
+    if provider.startswith("plugin:") and credential.get("type") == "oauth":
+        # Plugin accounts (Google Workspace sub, Microsoft 365 tid:oid) MUST
+        # dedupe strictly on their JWKS-verified immutable account_id so
+        # multiple accounts under one org/domain never overwrite each other.
+        account_id = credential.get("account_id")
+        if isinstance(account_id, str) and account_id.strip():
+            return account_id.strip()
+        raise AuthStoreError(
+            f"Plugin OAuth credential for '{provider}' requires a verified account_id"
+        )
     if credential.get("type") == "api_key" or credential.get("source") == "login":
         return None
     custody = credential.get(MESH_CUSTODY_IDENTITY_KEY)
@@ -3718,6 +3728,16 @@ class AuthStore:
             )
 
             return partial(refresh_google_ai_ultra, base=self._config_dir or self._db_path.parent)
+        if provider in ("plugin:google-workspace", "plugin:microsoft-365"):
+            from functools import partial
+
+            from local_operator.plugins.oauth import refresh_plugin_oauth_credential
+
+            return partial(
+                refresh_plugin_oauth_credential,
+                provider=provider,
+                config_root=self._config_dir or self._db_path.parent,
+            )
         definition = get_provider_definition(provider)
         if definition is not None and definition.refresh_token is not None:
             return definition.refresh_token
@@ -3779,6 +3799,20 @@ class AuthStore:
             self._conn.commit()
         except sqlite3.Error:
             logger.debug("auth refresh lease release failed", exc_info=True)
+
+    def has_live_refresh_lease(self, credential_id: int) -> bool:
+        """Whether any process currently holds an unexpired refresh lease for ``credential_id``."""
+        conn = self._ro_conn if self._read_only else self._conn
+        if conn is None:
+            return False
+        try:
+            row = conn.execute(
+                "SELECT expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?",
+                (credential_id,),
+            ).fetchone()
+            return row is not None and int(row[0]) > self._now_ms()
+        except sqlite3.Error:
+            return False
 
     # -- durability markers for the refresh path --------------------------------
     #
@@ -3993,6 +4027,26 @@ class AuthStore:
                 release_before_raise()
                 raise
         return True
+
+    def update_credential_payload(
+        self,
+        credential_id: int,
+        mutate: Callable[[dict[str, Any]], bool],
+        *,
+        moves_write_stamp: bool = True,
+    ) -> bool:
+        """Atomically read-modify-write one credential row's JSON payload.
+
+        Used by plugin account metadata mutations (rename label, toggle default)
+        so edits serialize cleanly against concurrent OAuth refreshes without
+        clearing durability markers or overwriting rotated tokens.
+        """
+        return self._update_payload(
+            credential_id,
+            mutate,
+            moves_write_stamp=moves_write_stamp,
+            best_effort=False,
+        )
 
     def _arm_send_marker(
         self, credential_id: int, presented_refresh_token: str, shape: str = SEND_SHAPE_UNKNOWN

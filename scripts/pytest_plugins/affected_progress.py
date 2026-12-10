@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import IO, Any
 
 import pytest
@@ -43,6 +44,43 @@ PLUGIN_NAME = "affected_progress"
 #: Worst outcome wins when a test's phases disagree (a passing call with a
 #: failing teardown is an error, a skip at setup is a skip).
 _RANK = {"passed": 0, "skipped": 1, "xfailed": 2, "xpassed": 3, "error": 4, "failed": 5}
+
+#: Where the controller reads its own cgroup (module constants: tests point
+#: them at a fake tree).
+PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+#: The line the controller prints at session start (Linux cgroup v2 only):
+#: where THIS pytest process runs, and that cgroup's own memory.max, read from
+#: inside the run. affected_tests.py parses it from the run's own output (its
+#: `_CGROUP_LINE`) into the evidence block, so "was it under `lop services
+#: heavy run`, with which kernel ceiling" is answered by the process that ran,
+#: not inferred from how it was launched. Not a record line: a second run of
+#: the same head and selection truncates the shared record when it starts.
+#: xdist workers are forked from the controller: same cgroup.
+CGROUP_LINE = "test-affected: pytest pid {pid} cgroup {cgroup} memory.max {memory_max}"
+
+
+def cgroup_view() -> dict[str, Any] | None:
+    """This process's cgroup v2 path and that cgroup's memory.max, or None.
+
+    None off Linux / without cgroup v2 (no `0::` line): there is nothing to
+    report, and the evidence then says "not recorded" rather than guessing.
+    memory.max is the cgroup's OWN value (`max` = no limit set there); a
+    `lop-heavy-*.scope` sets it from the run's memory budget.
+    """
+    try:
+        lines = PROC_SELF_CGROUP.read_text().splitlines()
+    except OSError:
+        return None
+    rel = next((line[3:].strip() for line in lines if line.startswith("0::")), None)
+    if not rel:
+        return None
+    try:
+        raw = (CGROUP_ROOT / rel.lstrip("/") / "memory.max").read_text().strip()
+    except OSError:
+        raw = "unreadable"
+    return {"pid": os.getpid(), "cgroup": rel, "memory_max": raw}
 
 
 def _is_worker(config: pytest.Config) -> bool:
@@ -102,6 +140,14 @@ class Recorder:
             self._write("done", nodeid=report.nodeid, outcome=previous)
         else:
             self._outcomes[report.nodeid] = previous
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        view = cgroup_view()
+        if view is None:
+            return
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(CGROUP_LINE.format(**view))
 
     def pytest_internalerror(self) -> None:
         self._write("internalerror")

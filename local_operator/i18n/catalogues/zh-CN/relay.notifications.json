@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "正在加载通知……",
   "relay.notifications.detail.kind": "{priority, select, high {高优先级} normal {普通优先级} other {低优先级}} · {kind, select, ask {问题} other {更新}}",
   "relay.notifications.detail.open_conversation": "打开对话",
+  "relay.notifications.detail.receipt_open_unverified": "访问权限尚未验证。请打开对话确认。",
+  "relay.notifications.detail.receipt_open_denied": "无法从这条通知打开此对话。",
   "relay.notifications.detail.mark_read": "标为已读",
   "relay.notifications.detail.mark_unread": "标为未读",
   "relay.notifications.detail.dismiss": "忽略",

@@ -751,6 +751,15 @@ _AMBIENT_VARS = (
     # branch pass it in their own env map (``test_link_targets.py`` pins both
     # directions that way), which keeps the opt-in visible.
     "LOCAL_OPERATOR_HYPERLINKS",
+    # Built-in plugin OAuth endpoints and client overrides (``plugins/oauth.py``).
+    # Inherited from a developer's shell they would point tests at a real broker
+    # or real GCP/Entra OAuth clients and secrets; tests that exercise overrides
+    # set them explicitly via monkeypatch.
+    "LOCAL_OPERATOR_OAUTH_BROKER_URL",
+    "LOCAL_OPERATOR_GOOGLE_OAUTH_CLIENT_ID",
+    "LOCAL_OPERATOR_GOOGLE_OAUTH_CLIENT_SECRET",
+    "LOCAL_OPERATOR_MS_OAUTH_CLIENT_ID",
+    "LOCAL_OPERATOR_MS_OAUTH_TENANT_ID",
 )
 
 #: The two escape hatches that keep a test from reaching the developer's real
