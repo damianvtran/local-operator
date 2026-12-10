@@ -22,13 +22,19 @@ The export provides usage for the summarizer request, not the source model's
 context limits or an exact pre-cut token count. Provider-native checkpoints
 remain inert provenance; no provider state, instruction updates, or permission
 policies are installed. A staged v2 revert selects the remaining transcript
-without applying any source file changes. Only validated embedded image bytes
-are restored, including images embedded in tool output; references without
-backed bytes and unsupported file types report omissions. Historical tool
-records are paired as transcript messages and are never executed by import.
+without applying any source file changes. Validated embedded images and UTF-8
+`text/plain` bytes become ordered transcript blocks, including tool output;
+reference-only, invalid and unsupported attachments report omissions. No
+attachment origin is dereferenced. Settled shell, synthetic and skill text
+replays as labeled history, not as executable or persistent instructions.
+Hosted call/result pairs retain their position relative to assistant text;
+preceding local groups are closed before a hosted pair so native replay has no
+orphan results. No historical calls are executed by import. The staged format
+does not carry curated memory.
 
 Contract reference: [OpenCode's pinned CLI specimen][specimen], its
 `packages/schema/src/session-{transfer,message}.ts`, `prompt.ts`, `tool.ts`, and
-`packages/core/src/session/{transfer,history,projector}.ts` at the same revision.
+`packages/core/src/session/{transfer,history,projector,runner/to-llm-message}.ts`
+at the same revision.
 
 [specimen]: https://github.com/anomalyco/opencode/blob/1f4d07a4a519185955ae8ab2ea3607805509e386/packages/cli/test/import-export.test.ts

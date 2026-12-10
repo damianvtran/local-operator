@@ -102,6 +102,32 @@ chatgpt-exporter's pinned [synthetic graph](https://github.com/pionxzh/chatgpt-e
 and [shard parser](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/src/utils/importFiles.ts),
 and [convoviz's pinned export format notes](https://github.com/mohamed-chs/convoviz/blob/6f94e83599912579eacf13607eebc2bc408667c2/docs/dev/export-format.md).
 
+## OpenCode exports
+
+Use an already exported **OpenCode v2.0.27** conversation: the `{info,messages}`
+JSON written to stdout by `opencode session export <session-id>`. Stage one
+session per ordinary `.json` file under `<config>/imports/inbox/opencode/`. Use a
+plain filename beginning with an ASCII letter or digit; the JSON supplies the
+session ID. The limit is 16 MiB per complete file, including base64. The importer
+never starts OpenCode, reads its live database, finds project sessions, or
+accepts older v1 message/parts exports or API envelopes.
+
+Use `source="opencode", all=true` or select staged IDs with
+`session_ids={"opencode": ["…"]}` in the same bulk flow above. Stage wanted child
+exports and their parent chain separately, and pass `include_subagents=true` in
+both preview and import. Forks are separate conversations. Identical copies
+count once; resolve conflicting copies of an ID in the inbox before importing.
+An unreadable or unusable file does not prevent valid siblings from importing.
+
+Portable textual compactions retain the summary and recent text, with earlier
+rows still on disk; private provider checkpoints, signatures and reasoning do
+not replay. Historical shell, synthetic, skill and tool content stays in the
+transcript; importing never runs a command or tool, activates a skill, applies
+revert patches or installs instructions. The staged export contains no portable
+curated memory. Verified embedded images and UTF-8 `text/plain` attachments are
+restored from the JSON itself; unbacked references, invalid bytes and unsupported
+media are reported, never fetched from a path or URL.
+
 ## Memory and instructions
 
 Curated foreign memory becomes Local Operator facts under the core scope rules:
@@ -115,8 +141,9 @@ them choose what, if anything, to adopt.
 `include_memory=false` skips both stages. `include_instructions=false` skips
 only instruction review when memory is included.
 `include_subagents` is honored where the source has child transcripts: omp
-includes nested sessions, Claude reports its sidechain boundary, and Codex has
-no child transcript files. `include_cleared_segments` is not a parameter of
+includes nested sessions, OpenCode requires staged child exports and their
+parent chain, Claude reports its sidechain boundary, and Codex has no child
+transcript files. `include_cleared_segments` is not a parameter of
 this tool in the current slice; do not pass it.
 
 ## Cancel and failures

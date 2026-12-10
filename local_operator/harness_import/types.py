@@ -14,10 +14,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import Msg, render, render_resolved
+
+if TYPE_CHECKING:
+    from local_operator.harness.types import ImageContent, TextContent
 
 SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "chatgpt"]
 
@@ -226,6 +229,9 @@ class SourceEvent:
     #: successfully converted conversation row when an adapter knows the leaf.
     active_leaf: bool = False
     warnings: list[str] = field(default_factory=list)
+    #: Ordered user/tool-result blocks when separate text and image lists would
+    #: lose source order. None leaves existing adapters on their original path.
+    ordered_content: list[TextContent | ImageContent] | None = None
 
 
 @dataclass(slots=True)

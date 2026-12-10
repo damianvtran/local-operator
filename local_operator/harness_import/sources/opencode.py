@@ -17,11 +17,10 @@ import os
 import re
 import stat
 from collections.abc import Iterator, Sequence, Set
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from local_operator.harness.types import ImageContent
+from local_operator.harness.types import ImageContent, TextContent
 from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.redact import redact_value
@@ -49,6 +48,9 @@ _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,249}\.json")
 _SESSION_ID = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
 _MESSAGE_ID = re.compile(r"msg_[A-Za-z0-9_-]{1,128}")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+# Keep normal layout characters but reject terminal controls and binary text.
+_TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_PROVIDER_STATE_OMITTED = "opencode_provider_state_not_restored"
 # Unlike a journal this JSON document is a single materialized record. Reuse
 # the existing per-record ceiling, not the much larger streaming-body limit.
 _EXPORT_BYTES = store.MAX_LINE_BYTES
@@ -56,11 +58,6 @@ _EXPORT_BYTES = store.MAX_LINE_BYTES
 
 class _ExportError(ValueError):
     """A fixed diagnostic code, never the foreign payload or path."""
-
-
-@dataclass(slots=True)
-class _ExportSession(SourceSession):
-    digest: str = ""
 
 
 def _text(value: object) -> str | None:
@@ -172,7 +169,7 @@ def _timeline(info: dict[str, Any], messages: list[Any]) -> tuple[list[dict[str,
     return active, list(dict.fromkeys(warnings))
 
 
-def _session(path: Path, digest: str, document: dict[str, Any]) -> _ExportSession:
+def _session(path: Path, digest: str, document: dict[str, Any]) -> SourceSession:
     info = json_object(document.get("info"))
     sid = _identifier(_SESSION_ID, info.get("id"))
     if sid is None:
@@ -180,11 +177,13 @@ def _session(path: Path, digest: str, document: dict[str, Any]) -> _ExportSessio
     parent = _identifier(_SESSION_ID, info.get("parentID"))
     fork = _identifier(_SESSION_ID, json_object(info.get("fork")).get("sessionID"))
     times = json_object(info.get("time"))
-    session = _ExportSession(
+    session = SourceSession(
         source="opencode",
         source_id=sid,
         path=path,
-        digest=digest,
+        # Pin the exact bytes the scan classified, including unavailable IDs
+        # that must not be promoted during the agent's approval prompt.
+        snapshot_digest=digest,
         title=_text(info.get("title")),
         cwd=_text(json_object(info.get("location")).get("directory")),
         model=_model(info.get("model")),
@@ -216,7 +215,12 @@ def _session(path: Path, digest: str, document: dict[str, Any]) -> _ExportSessio
         _unsupported(session, str(exc))
         return session
     session.warnings.extend(warnings)
-    session.message_count = sum(row.get("type") in ("user", "assistant") for row in active)
+    if messages and not _has_replayable_history(active, session.warnings):
+        _unsupported(session, "opencode_export_schema_unsupported")
+        return session
+    session.message_count = sum(
+        row.get("type") in ("user", "assistant", "synthetic", "skill", "shell") for row in active
+    )
     session.compaction_count = sum(_portable_compaction(row) for row in active)
     if session.model is None:
         session.model = next(
@@ -231,7 +235,7 @@ def _unsupported(session: SourceSession, code: str) -> None:
         session.warnings.append(code)
 
 
-def _validate_parent_links(sessions: dict[str, _ExportSession]) -> None:
+def _validate_parent_links(sessions: dict[str, SourceSession]) -> None:
     # Parent IDs are not filename selectors. Verify the chain solely against
     # this scan so orphans, cycles and children of ambiguous exports stay inert.
     valid: dict[str, bool] = {}
@@ -283,7 +287,7 @@ class OpenCodeAdapter:
         # A file belongs to one ID. Keep a digest, not a batch of bodies in RAM;
         # fingerprint and mapping will reread that same file through the inbox.
         del snapshot_ids
-        sessions: dict[str, _ExportSession] = {}
+        sessions: dict[str, SourceSession] = {}
         warnings: list[ImportWarning] = []
         detected = False
         try:
@@ -306,7 +310,7 @@ class OpenCodeAdapter:
                     original = sessions.get(row.source_id)
                     if original is None:
                         sessions[row.source_id] = row
-                    elif original.digest != row.digest:
+                    elif original.snapshot_digest != row.snapshot_digest:
                         _unsupported(original, "opencode_conflicting_exports_for_id")
                     elif "opencode_duplicate_export_skipped" not in original.warnings:
                         original.warnings.append("opencode_duplicate_export_skipped")
@@ -339,7 +343,7 @@ class OpenCodeAdapter:
 
     def _selected_bytes(self, session: SourceSession) -> tuple[bytes, str]:
         if not (
-            isinstance(session, _ExportSession)
+            session.snapshot_digest is not None
             and session.source == self.source
             and _identifier(_SESSION_ID, session.source_id)
             and session.availability == "full"
@@ -352,7 +356,7 @@ class OpenCodeAdapter:
         except OSError as exc:
             raise _ExportError("opencode_selected_export_unreadable") from exc
         digest = hashlib.sha256(raw).hexdigest()
-        if digest != session.digest:
+        if digest != session.snapshot_digest:
             raise _ExportError("opencode_selected_export_changed")
         return raw, digest
 
@@ -373,32 +377,65 @@ class OpenCodeAdapter:
         return []  # No memory/instructions or permissions are installed from a transfer.
 
 
-def _embedded_image(data: object, mime: object) -> tuple[ImageContent | None, str]:
-    if not isinstance(mime, str) or mime not in SUPPORTED_IMAGE_MIME_TYPES:
+def _portable_mime(mime: str) -> bool:
+    return mime == "text/plain" or mime in SUPPORTED_IMAGE_MIME_TYPES
+
+
+def _embedded_attachment(data: object, mime: str) -> tuple[TextContent | ImageContent | None, str]:
+    if not _portable_mime(mime):
         return None, "opencode_attachment_mime_not_restored"
     if not isinstance(data, str) or not data:
         return None, "opencode_attachment_bytes_missing"
-    if len(data) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
-        return None, "opencode_image_over_import_cap"
+    limit, over_cap = (
+        (_EXPORT_BYTES, "opencode_export_over_import_cap")
+        if mime == "text/plain"
+        else (MAX_IMAGE_BYTES, "opencode_image_over_import_cap")
+    )
+    if len(data) > 4 * ((limit + 2) // 3):
+        return None, over_cap
     try:
         raw = base64.b64decode(data, validate=True)
     except ValueError:
         return None, "opencode_attachment_bytes_invalid"
-    if len(raw) > MAX_IMAGE_BYTES:
-        return None, "opencode_image_over_import_cap"
+    if len(raw) > limit:
+        return None, over_cap
+    if mime == "text/plain":
+        # The pinned prompt renderer handles text/plain as text. Do not guess
+        # encodings/MIME, include the origin path, or forward bytes as a file.
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "opencode_attachment_bytes_invalid"
+        if not text or _TEXT_CONTROLS.search(text):
+            return None, "opencode_attachment_bytes_invalid"
+        return TextContent(text=f"\n\n[opencode_attachment:text/plain]\n{text}"), ""
     image = sniff_image(raw)
     if image is None or image.mime_type != mime or image_structure_fault(raw, image) is not None:
         return None, "opencode_image_payload_invalid"
     return ImageContent(data=data, mime_type=mime), ""
 
 
+def _historical_text(kind: str, text: str) -> str:
+    # These technical labels stay in ordinary history, never a system message,
+    # tool call, executable instruction, or a persistent agent profile.
+    return f"[opencode_history:{kind}]\n{text}"
+
+
 def _prompt_event(record: dict[str, Any], rid: str, ts: float) -> SourceEvent:
-    text = record.get("text")
-    event = SourceEvent(rid, "user", ts=ts, text=[text] if isinstance(text, str) else [])
-    if not isinstance(text, str):
-        event.warnings.append("opencode_invalid_user_text")
+    blocks: list[TextContent | ImageContent] = []
+    event = SourceEvent(rid, "user", ts=ts, ordered_content=blocks)
     if record.get("agents") or record.get("skills"):
         event.warnings.append("opencode_prompt_mentions_not_installed")
+    # OpenCode places already-backed skill text before the user's prompt.
+    for skill in json_list(record.get("skills")):
+        if (text := _text(json_object(skill).get("text"))) and text.strip():
+            blocks.append(TextContent(text=_historical_text("skill", text) + "\n\n"))
+    text = record.get("text")
+    if isinstance(text, str):
+        if text:
+            blocks.append(TextContent(text=text))
+    else:
+        event.warnings.append("opencode_invalid_user_text")
     files = record.get("files")
     if "files" in record and not isinstance(files, list):
         event.warnings.append("opencode_prompt_attachments_unsupported")
@@ -410,9 +447,9 @@ def _prompt_event(record: dict[str, Any], rid: str, ts: float) -> SourceEvent:
             continue
         # The URI is only origin metadata here. The official prompt file shape
         # has its own embedded bytes; never dereference or copy the origin URI.
-        image, warning = _embedded_image(file.get("data"), file.get("mime"))
-        if image is not None:
-            event.images.append(image)
+        block, warning = _embedded_attachment(file.get("data"), _text(file.get("mime")) or "")
+        if block is not None:
+            blocks.append(block)
         else:
             event.warnings.append(warning)
     return event
@@ -421,39 +458,42 @@ def _prompt_event(record: dict[str, Any], rid: str, ts: float) -> SourceEvent:
 def _tool_result(part: dict[str, Any], rid: str, call_id: str, name: str, ts: float) -> SourceEvent:
     state = json_object(part.get("state"))
     error = state.get("status") == "error"
-    texts: list[str] = []
-    event = SourceEvent(rid, "tool_result", ts=ts)
+    blocks: list[TextContent | ImageContent] = []
+    event = SourceEvent(rid, "tool_result", ts=ts, ordered_content=blocks)
     for value in json_list(state.get("content")):
         item = json_object(value)
         if item.get("type") == "text" and (text := _text(item.get("text"))):
-            texts.append(text)
+            blocks.append(TextContent(text=text))
         elif item.get("type") == "file":
-            mime = item.get("mime")
-            if not isinstance(mime, str) or mime not in SUPPORTED_IMAGE_MIME_TYPES:
+            mime = _text(item.get("mime")) or ""
+            if not _portable_mime(mime):
                 event.warnings.append("opencode_attachment_mime_not_restored")
                 continue
             uri = _text(item.get("uri")) or ""
             prefix = f"data:{mime};base64,"
             if not uri.startswith(prefix):
-                event.warnings.append("opencode_external_attachment_not_restored")
+                event.warnings.append(  # i18n: ignore existing typed omission codes, not prose
+                    "opencode_attachment_bytes_invalid"
+                    if uri.startswith("data:")
+                    else "opencode_external_attachment_not_restored"
+                )
                 continue
-            image, warning = _embedded_image(uri[len(prefix) :], mime)
-            if image is not None:
-                event.images.append(image)
+            block, warning = _embedded_attachment(uri[len(prefix) :], mime)
+            if block is not None:
+                blocks.append(block)
             else:
                 event.warnings.append(warning)
         else:
             event.warnings.append("opencode_tool_content_unsupported")
     error_text = _text(json_object(state.get("error")).get("message")) if error else None
-    if error_text and error_text not in texts:
-        texts.append(error_text)
-    if not texts and not event.images:
+    if error_text and not any(isinstance(b, TextContent) and b.text == error_text for b in blocks):
+        blocks.append(TextContent(text=error_text))
+    if not blocks:
         # Retain a terminal result even when its only content was a missing
         # file. Otherwise the next model would see an unpaired historical call.
-        texts.append("[opencode_tool_output_not_restored]")
+        blocks.append(TextContent(text="[opencode_tool_output_not_restored]"))
         event.warnings.append("opencode_tool_output_not_restored")
     event.tool_result = {
-        "content": texts,
         "tool_call_id": call_id,
         "tool_name": name,
         "is_error": error,
@@ -464,9 +504,10 @@ def _tool_result(part: dict[str, Any], rid: str, call_id: str, name: str, ts: fl
 def _assistant_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[SourceEvent]:
     assistant = SourceEvent(rid, "assistant", ts=ts)
     results: list[SourceEvent] = []
+    last_local_call_text_end = 0
     seen: set[str] = set()
     if "providerState" in record:
-        assistant.warnings.append("opencode_provider_state_not_restored")
+        assistant.warnings.append(_PROVIDER_STATE_OMITTED)
     content = record.get("content")
     if not isinstance(content, list):
         assistant.warnings.append("opencode_assistant_content_unsupported")
@@ -475,6 +516,8 @@ def _assistant_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[S
         kind = part.get("type")
         if kind == "text" and isinstance(part.get("text"), str):
             assistant.text.append(part["text"])
+            if "state" in part:
+                assistant.warnings.append(_PROVIDER_STATE_OMITTED)
         elif kind == "reasoning":
             assistant.warnings.append("opencode_reasoning_not_restored")
         elif kind == "tool":
@@ -492,15 +535,56 @@ def _assistant_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[S
             # the pairing deterministically without introducing foreign identifiers.
             digest = hashlib.sha256(json.dumps([rid, identity]).encode()).hexdigest()[:24]
             call_id = f"call_{digest}"
-            args, _ = redact_value(json_object(state.get("input")), provenance=True)
-            assistant.tool_calls.append({"id": call_id, "name": name, "arguments": args})
             tool_times = json_object(part.get("time"))
             result_ts = _time(tool_times.get("completed")) or ts
-            results.append(_tool_result(part, f"{rid}:tool:{digest}", call_id, name, result_ts))
+            hosted = part.get("executed") is True
+            if hosted and results:
+                # OpenCode nests hosted pairs inside the assistant content.
+                # Native replay needs contiguous call/result groups: settle a
+                # preceding local batch before starting this hosted pair. Text
+                # after that batch still introduces the hosted call, not the
+                # earlier local calls.
+                leading_hosted_text = assistant.text[last_local_call_text_end:]
+                del assistant.text[last_local_call_text_end:]
+                yield assistant
+                yield from results
+                assistant = SourceEvent(
+                    f"{rid}:hosted:{digest}",
+                    "assistant",
+                    ts=_time(tool_times.get("created")) or ts,
+                    text=leading_hosted_text,
+                )
+                results = []
+            args, _ = redact_value(json_object(state.get("input")), provenance=True)
+            assistant.tool_calls.append({"id": call_id, "name": name, "arguments": args})
+            if "providerState" in part or "providerResultState" in part:
+                assistant.warnings.append(_PROVIDER_STATE_OMITTED)
+            result_id = f"{rid}:tool:{digest}"
+            if hosted:
+                yield assistant
+                yield _tool_result(part, result_id, call_id, name, result_ts)
+                assistant = SourceEvent(f"{rid}:after:{digest}", "assistant", ts=result_ts)
+            else:
+                results.append(_tool_result(part, result_id, call_id, name, result_ts))
+                last_local_call_text_end = len(assistant.text)
         else:
             assistant.warnings.append("opencode_assistant_content_unsupported")
-    yield assistant
-    yield from results
+    if (
+        any(text.strip() for text in assistant.text)
+        or assistant.tool_calls
+        or assistant.source_event_id == rid
+    ):
+        yield assistant
+        yield from results
+    elif assistant.warnings:
+        # A warning after the last hosted checkpoint does not make a new turn.
+        yield SourceEvent(
+            assistant.source_event_id,
+            "unknown",
+            ts=assistant.ts,
+            raw_flags={"silent": True},
+            warnings=assistant.warnings,
+        )
 
 
 def _portable_compaction(row: dict[str, Any]) -> bool:
@@ -548,7 +632,7 @@ def _compaction(record: dict[str, Any], rid: str, ts: float) -> SourceEvent:
     replay = summary
     if recent.strip():
         replay += f"\n\n<recent-context>\n{recent}\n</recent-context>"
-    warnings = ["opencode_provider_state_not_restored"] if "providerState" in record else []
+    warnings = [_PROVIDER_STATE_OMITTED] if "providerState" in record else []
     return SourceEvent(
         rid,
         "compaction",
@@ -556,6 +640,70 @@ def _compaction(record: dict[str, Any], rid: str, ts: float) -> SourceEvent:
         compaction=CompactionInfo(summary=replay, preserve_data=snapshot, retain_none=True),
         warnings=warnings,
     )
+
+
+def _historical_event(record: dict[str, Any], kind: str, rid: str, ts: float) -> SourceEvent:
+    if kind == "shell":
+        if json_object(record.get("metadata")).get("background") is True:
+            # Same as upstream replay: the completion comes through a synthetic
+            # inbox record; replaying both would give the result twice.
+            return SourceEvent(rid, "unknown", ts=ts, raw_flags={"silent": True})
+        status = record.get("status")
+        command = _text(record.get("command"))
+        if status in ("exited", "timeout", "killed") and command and command.strip():
+            output = json_object(record.get("output"))
+            saved_output = _text(output.get("output")) or ""
+            text = f"status={status}\ncommand:\n{command}\noutput:\n{saved_output}"
+            if type(record.get("exit")) in (int, float):
+                text += f"\nexit={record['exit']}"
+            if output.get("truncated") is True:
+                text += "\n[opencode_shell_output_truncated]"
+            return SourceEvent(rid, "user", ts=ts, text=[_historical_text(kind, text)])
+    elif (text := _text(record.get("text"))) and text.strip():
+        return SourceEvent(rid, "user", ts=ts, text=[_historical_text(kind, text)])
+    return SourceEvent(rid, "unknown", ts=ts, warnings=["opencode_message_type_not_restored"])
+
+
+def _record_events(record: dict[str, Any], rid: str, ts: float) -> Iterator[SourceEvent]:
+    kind = record.get("type")
+    if kind == "user":
+        yield _prompt_event(record, rid, ts)
+    elif kind == "assistant":
+        yield from _assistant_events(record, rid, ts)
+    elif kind == "compaction":
+        yield _compaction(record, rid, ts)
+    elif kind in ("shell", "synthetic", "skill"):
+        yield _historical_event(record, kind, rid, ts)
+    elif kind == "agent-switched":
+        yield SourceEvent(
+            rid,
+            "source_provenance",
+            ts=ts,
+            raw_flags={"record": "agent_switched", "agent": _text(record.get("agent"))},
+        )
+    elif kind not in ("idle", "model-switched"):
+        yield SourceEvent(rid, "unknown", ts=ts, warnings=["opencode_message_type_not_restored"])
+
+
+def _has_replayable_history(records: list[dict[str, Any]], warnings: list[str]) -> bool:
+    # A structurally valid envelope is not evidence of a replayable body. Stop
+    # at the first real payload (the common prompt never needs attachment
+    # decoding); only inspect every row to rule out blank native targets.
+    omissions: dict[str, None] = {}
+    for record in records:
+        if record.get("type") == "user" and (text := _text(record.get("text"))) and text.strip():
+            return True
+        for event in _record_events(record, record["id"], 0.0):
+            if event.kind == "compaction" or event.tool_calls or any(t.strip() for t in event.text):
+                return True
+            if any(
+                isinstance(block, ImageContent) or block.text.strip()
+                for block in event.ordered_content or ()
+            ):
+                return True
+            omissions.update(dict.fromkeys(event.warnings))
+    warnings.extend(code for code in omissions if code not in warnings)
+    return False
 
 
 def _events(
@@ -589,29 +737,7 @@ def _events(
                 parent, last_model = model_id, model
             if kind == "model-switched":
                 continue
-        events: Sequence[SourceEvent] | Iterator[SourceEvent]
-        if kind == "user":
-            events = (_prompt_event(record, rid, ts),)
-        elif kind == "assistant":
-            events = _assistant_events(record, rid, ts)
-        elif kind == "compaction":
-            events = (_compaction(record, rid, ts),)
-        elif kind == "agent-switched":
-            events = (
-                SourceEvent(
-                    rid,
-                    "source_provenance",
-                    ts=ts,
-                    raw_flags={"record": "agent_switched", "agent": _text(record.get("agent"))},
-                ),
-            )
-        elif kind == "idle":
-            continue  # End-of-turn bookkeeping; it has no message content.
-        else:
-            events = (
-                SourceEvent(rid, "unknown", ts=ts, warnings=["opencode_message_type_not_restored"]),
-            )
-        for event in events:
+        for event in _record_events(record, rid, ts):
             event.parent_source_event_id = parent
             event.active_leaf = event.kind in ("user", "assistant", "tool_result", "compaction")
             event.warnings = list(dict.fromkeys(event.warnings))
