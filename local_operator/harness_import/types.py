@@ -26,7 +26,15 @@ if TYPE_CHECKING:
 SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt")
+SOURCES: tuple[SourceKind, ...] = (
+    "claude",
+    "codex",
+    "omp",
+    "opencode",
+    "pi",
+    "antigravity",
+    "chatgpt",
+)
 
 #: An omitted attachment may still be missing from an already committed row.
 IMAGE_BLOB_MISSING = "image_blob_missing"
