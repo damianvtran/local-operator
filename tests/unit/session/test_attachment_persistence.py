@@ -1942,7 +1942,11 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
         LOCAL_BINDING_NAME,
         MEMBER_TIERS_KEY,
     )
-    from local_operator.notification_claims import TeamNotAttached
+    from local_operator.notification_claims import (
+        TEAM_NOT_ATTACHED_FIELD,
+        TeamNotAttached,
+    )
+    from local_operator.notifications.remote_attention import stamp_team_restore_claims
     from local_operator.notifications.store import TITLE_MAX, NotificationStore
     from local_operator.notifications.team_restore import render_notice
     from local_operator.session.errors import AttachmentUnavailable
@@ -2092,6 +2096,15 @@ async def test_mirrored_team_restore_notice_uses_only_causal_node_time(tmp_path,
         assert (item["body_md"] or item["title"]) == render_resolved(expected)
         if case == "matched":
             assert len(item["title"]) <= TITLE_MAX and stamp in item["body_md"]
+            # The relayed claim stays code and ID only: the local date is
+            # never projected onto the wire.
+            rows = [{"session_id": directory.name}]
+            stamp_team_restore_claims(tmp_path, rows, owner_device="d_owner")
+            assert rows[0][TEAM_NOT_ATTACHED_FIELD] == {
+                "kind": "team_not_attached",
+                "code": "changed",
+                "team_id": original.id,
+            }
             # A peer-rendered claim carries only code and ID, so it must never
             # borrow this node's local revision time.
             remote_copy = render_notice(tmp_path, TeamNotAttached("changed", original.id))
