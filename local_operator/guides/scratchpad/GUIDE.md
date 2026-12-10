@@ -45,6 +45,29 @@ Text, and rendered frames:
 
 Left in their tree, this is litter they cannot tell apart from output.
 
+## Read a subagent's handed-off artifacts
+
+For a fresh handoff, have the subagent report the exact absolute paths of the
+finished, non-sensitive regular files it is handing over. Use `read` on each
+named file. For SHA-256, use a standalone `bash` call with only those literal
+file operands, no glob, shell expansion, or directory walk:
+
+```sh
+shasum -a 256 -- '/absolute/child/scratchpad/receipts/results.txt'
+```
+
+`sha256sum -- <exact file>` is equivalent where `shasum` is unavailable. Do not
+follow symlinks out of the handed-off artifacts or include credentials. The
+checksum prints to stdout and does not modify the child pad. If you need a
+manifest, write the verified result in a separate call to your own `scratchpad://`.
+Keep any later publication separate as well. These reads do not invoke Guard's
+dangerous-delete judge; ordinary tool approvals and any stricter rules still apply.
+
+Passing a child directory to an interpreter (including a Python heredoc) is not
+this read-only path: Guard can see the directory argument but cannot verify the
+program's effects. Use the exact-file pattern for new handoffs, not as a different
+route to a handoff already refused by Guard.
+
 ## Use something else for
 
 - Anything the user asked for as an output → the working directory, at the path
