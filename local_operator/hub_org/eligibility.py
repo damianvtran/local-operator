@@ -228,8 +228,10 @@ def is_eligible(config_dir: Path) -> bool:
     return bool(eligible_orgs(config_dir))
 
 
-def _atomic_write(path: Path, payload: Mapping[str, Any]) -> None:
-    """0600 temp file + ``os.replace``; the record never holds a token."""
+def _atomic_write(
+    path: Path, payload: Mapping[str, Any], *, before_replace: Callable[[], None] | None = None
+) -> None:
+    """0600 temp file + ``os.replace``; the optional guard can raise to abort publication."""
 
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -239,6 +241,8 @@ def _atomic_write(path: Path, payload: Mapping[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):

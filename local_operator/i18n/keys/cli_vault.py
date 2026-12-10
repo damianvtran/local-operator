@@ -113,6 +113,94 @@ def store_error() -> Msg:
     return Msg("cli.vault.store_error", {})
 
 
+def sync_approval_required(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_approval_required", {"command": command})
+
+
+def sync_compare() -> Msg:
+    return Msg("cli.vault.sync_compare", {})
+
+
+def sync_connect_help() -> Msg:
+    return Msg("cli.vault.sync_connect_help", {})
+
+
+def sync_empty(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_empty", {"command": command})
+
+
+def sync_epoch_changed(*, enroll: str, connect: str) -> Msg:
+    return Msg("cli.vault.sync_epoch_changed", {"enroll": enroll, "connect": connect})
+
+
+def sync_flag_help() -> Msg:
+    return Msg("cli.vault.sync_flag_help", {})
+
+
+def sync_interrupted() -> Msg:
+    return Msg("cli.vault.sync_interrupted", {})
+
+
+def sync_key_unreadable(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_key_unreadable", {"command": command})
+
+
+def sync_no_open_help() -> Msg:
+    return Msg("cli.vault.sync_no_open_help", {})
+
+
+def sync_open_manually() -> Msg:
+    return Msg("cli.vault.sync_open_manually", {})
+
+
+def sync_opening() -> Msg:
+    return Msg("cli.vault.sync_opening", {})
+
+
+def sync_received() -> Msg:
+    return Msg("cli.vault.sync_received", {})
+
+
+def sync_receiver_failed(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_receiver_failed", {"command": command})
+
+
+def sync_receiving() -> Msg:
+    return Msg("cli.vault.sync_receiving", {})
+
+
+def sync_store_error() -> Msg:
+    return Msg("cli.vault.sync_store_error", {})
+
+
+def sync_timeout(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_timeout", {"command": command})
+
+
+def sync_timeout_help() -> Msg:
+    return Msg("cli.vault.sync_timeout_help", {})
+
+
+def sync_title() -> Msg:
+    return Msg("cli.vault.sync_title", {})
+
+
+def sync_unverified(*, command: str) -> Msg:
+    return Msg("cli.vault.sync_unverified", {"command": command})
+
+
+def sync_verified(*, count: int | float) -> Msg:
+    return Msg("cli.vault.sync_verified", {"count": count})
+
+
+def sync_waiting(*, minutes: int | float) -> Msg:
+    return Msg("cli.vault.sync_waiting", {"minutes": minutes})
+
+
+def sync_waiting_seconds(*, seconds: int | float) -> Msg:
+    return Msg("cli.vault.sync_waiting_seconds", {"seconds": seconds})
+
+
 def timed_out() -> Msg:
     return Msg("cli.vault.timed_out", {})
 
