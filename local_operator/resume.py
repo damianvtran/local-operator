@@ -953,7 +953,12 @@ def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
         return None
     try:
         payload = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # ``RecursionError`` is a ``RuntimeError``, not a ``ValueError``: a
+        # crafted file of deeply nested ``[`` overflows ``json``'s recursive
+        # decoder. Unusable like any invalid document, so ``None``; raising
+        # would take down every per-row listing that reads this (the local
+        # ``sessions`` list and the owner relay's ``_row_binding``).
         return None
     if not isinstance(payload, dict):
         return None
@@ -1011,7 +1016,10 @@ def read_session_attachment_evidence(session_dir: Path) -> SessionAttachment | N
         raise SessionAttachmentUnreadable from error
     try:
         payload = json.loads(raw)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # Deep nesting overflows the decoder (see the tolerant loader above):
+        # unreadable is not evidence, raised as the one typed refusal callers
+        # handle rather than a bare ``RecursionError`` they do not.
         raise SessionAttachmentUnreadable from error
     if (
         not isinstance(payload, dict)
@@ -1126,7 +1134,10 @@ _TEAM_STATE_CACHE: StatFileCache[TeamState] = StatFileCache(maxsize=8192)
 def _load_team_state_file(path: Path) -> TeamState | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # ``RecursionError`` (a crafted, deeply nested document) is no claim
+        # like any invalid record: one bad file must cost its own row's verdict,
+        # never the whole ``sessions`` listing or the relay's row listing.
         return None
     if not isinstance(payload, dict):
         return None
