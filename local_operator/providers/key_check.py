@@ -265,6 +265,18 @@ async def check_api_key(
     definition = get_provider_definition(credential_provider_id(provider_id))
     if definition is None or definition.allows_missing_api_key:
         return KeyCheck(None, None)
+    if definition.id == "meta":
+        # A Muse Code SUBSCRIPTION key (``LLM|…``) on the pay-as-you-go row is
+        # refused locally and never sent: Meta's listing endpoint may well
+        # accept it, which would store a key of the wrong product under PAYG.
+        # Lazy: the client module pulls in the wire stack.
+        from local_operator.providers.meta_model_api_client import (
+            reject_subscription_key,
+        )
+
+        refusal = reject_subscription_key(key)
+        if refusal is not None:
+            return KeyCheck(False, refusal)
     if definition.wire == "bedrock":
         # A connection descriptor or Bedrock API key, validated by a signed
         # control-plane read in the credential's Region (``_request`` would

@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "providers.meta_model_api",
+  "history_sha256": "d3445f6b43319bf40e5d842da5e1d44ea31c23fb68936edf664906b07b7645f6",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "providers.meta_model_api",
+      "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45",
+      "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa",
+      "target_sha256": "4cbb7e5e52e5882c631f64363922c468b787150136eba4e4cede498712942de2",
+      "translator": {
+        "agent": "coder subagent (session 4b81a3d86b51)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "reviewer subagent (session e851351fefaf)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 2 independent audit at head dd82f1f057f0. Target bytes are identical to the bytes round 1 (reviewer subagent, session 42d017d55874) passed with 0 findings; round 2 re-read all 16 values and concurs. en source and context hashes unchanged. Not a native-speaker certification.",
+      "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771"
+    }
+  ]
+}

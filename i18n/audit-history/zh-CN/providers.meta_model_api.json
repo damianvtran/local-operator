@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "providers.meta_model_api",
+  "history_sha256": "cf3d6b858dbbdab53022ef895773f198f34f12b58010bd6d6ba77457f95a1795",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "providers.meta_model_api",
+      "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45",
+      "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa",
+      "target_sha256": "edb35d9eb317defe7fb79e0144807965691e2868f0e4142e23d5aaadb63012f2",
+      "translator": {
+        "agent": "coder subagent (session 4b81a3d86b51)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "reviewer subagent (session e851351fefaf)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-2 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the zh-CN style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.",
+      "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771",
+      "keys_reviewed": [
+        "providers.meta_model_api.inference.request_rejected",
+        "providers.meta_model_api.inference.request_rejected_details"
+      ]
+    }
+  ]
+}

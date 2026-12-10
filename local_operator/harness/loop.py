@@ -127,6 +127,7 @@ from local_operator.harness.types import (
     NoticeEvent,
     OneTurnSecretScopeError,
     OutputValidationEvent,
+    ProviderFailure,
     ProviderTurnStartEvent,
     ReasoningDeltaEvent,
     RenderedStreamError,
@@ -3427,6 +3428,7 @@ class AgentLoop:
                     # produce this end event.
                     turn_failing_model = ""
                     turn_failover_from = ""
+                    turn_provider_failure: ProviderFailure | None = None
                     # The spec this call was BUILT with, which is not
                     # ``config.model`` whenever the host resolves per call. The
                     # echo fill below is gated on what was actually sent.
@@ -3477,6 +3479,7 @@ class AgentLoop:
                             # clean turn and on any error with no provenance.
                             turn_failing_model = event.failure_selector
                             turn_failover_from = event.failure_failover_from
+                            turn_provider_failure = event.failure_evidence
                         else:
                             yield event
                     if assistant is None:
@@ -4134,6 +4137,9 @@ class AgentLoop:
                             error=stream_error,
                             failing_model=turn_failing_model,
                             failover_from=turn_failover_from,
+                            # Only on a failed (not aborted) turn: an abort's
+                            # provider error is the user's stop, not evidence.
+                            provider_failure=None if aborted else turn_provider_failure,
                             generation=generation,
                         )
                         self._discard_pending_custom(pending)
@@ -5579,6 +5585,7 @@ class AgentLoop:
         #: than guessing the session's model.
         failure_selector = ""
         failure_failover_from = ""
+        failure_evidence: ProviderFailure | None = None
         # Provider/prompt setup can fail before the request exists. Cancellation
         # and finalization must retain their historical behavior in that case.
         request: ChatRequest | None = None
@@ -6163,6 +6170,16 @@ class AgentLoop:
             # against the model the user chose.
             failure_selector = getattr(exc, "selector", "") or ""
             failure_failover_from = getattr(exc, "failover_from", "") or ""
+            # Typed, never parsed from ``error``: the record is built from the
+            # ProviderError's own fields (and the LAST dispatched request's,
+            # which the failover boundary stamps on it). An abort is not a
+            # provider failure the supervisor should act on.
+            if stop_reason == "error":
+                from local_operator.providers.failure_evidence import (
+                    provider_failure_record,
+                )
+
+                failure_evidence = provider_failure_record(exc)
             # A stream the NETWORK cut, as opposed to one a provider failed. Read
             # off the exception rather than re-classified here: the single
             # definition lives in ``providers.failover.is_connectivity_loss`` and
@@ -6369,6 +6386,7 @@ class AgentLoop:
             nameless_call_drops=nameless_call_drops,
             failure_selector=failure_selector,
             failure_failover_from=failure_failover_from,
+            failure_evidence=failure_evidence,
             degenerate=degenerate if stop_reason == "length" else None,
         )
 
@@ -9829,3 +9847,7 @@ class _ModelTurnResult:
     #: event so the session's incident names the model that actually failed.
     failure_selector: str = ""
     failure_failover_from: str = ""
+    #: Typed evidence about the LAST failed provider request, for the end
+    #: event's ``provider_failure`` (``providers/failure_evidence.py``). Set
+    #: only on an ``error`` stop raised by a provider failure.
+    failure_evidence: "ProviderFailure | None" = None

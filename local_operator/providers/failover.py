@@ -1050,6 +1050,25 @@ class ProviderError(RenderedStreamError):
     #: This is evidence from the gateway, not a local socket error (`transport`).
     in_band_h2_body_read_failure: bool = False
 
+    #: TYPED FAILURE EVIDENCE for ``agent_end.provider_failure``
+    #: (``providers/failure_evidence.py`` says why and who reads it). Each is
+    #: written where its fact is observed and never parsed from ``message``:
+    #: the provider's own ``error.type``/``error.code`` strings (raw here,
+    #: allowlisted on the way out) and whether the error WAS the HTTP status
+    #: line (``clients.raise_for_status``); the socket phase of a transport
+    #: failure (``failure_evidence.transport_phase_of``); whether the request's
+    #: stream had produced any event, and that the error belongs to a request
+    #: the failover walk actually dispatched (``failure_evidence.stamp_attempt``);
+    #: and, on the error ``stream_with_failover`` finally raises, the LAST
+    #: dispatched request's own error, which the ranked reported error need not be.
+    wire_error_type: str | None = None
+    wire_error_code: str | None = None
+    response_status_error: bool = False
+    transport_phase: str = ""
+    accepted: bool | None = None
+    attempt_observed: bool = False
+    last_attempt: "ProviderError | None" = None
+
     def __init__(
         self,
         status: int | None,
@@ -2953,6 +2972,17 @@ def _attribute_failure(
     return error
 
 
+def _note_attempt_failure(
+    ledger: "_AttemptLedger | None", error: ProviderError, *, events_seen: bool
+) -> None:
+    """Stamp ``error`` as one dispatched request's failure and remember it as the last."""
+    from local_operator.providers.failure_evidence import stamp_attempt
+
+    stamp_attempt(error, events_seen=events_seen)
+    if ledger is not None:
+        ledger.last = error
+
+
 def error_report_score(error: ProviderError, *, primary: bool) -> int:
     """Rank a failure for the reported-error slot; higher wins.
 
@@ -4636,6 +4666,17 @@ def wrap_transport_error(exc: BaseException) -> ProviderError:
     timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
         marker in haystack for marker in _TIMEOUT_MARKERS
     )
+    from local_operator.providers.failure_evidence import stamp_transport
+
+    # The socket PHASE rides beside the classification (typed, from the
+    # exception's type and cause chain): a dns/connect/tls failure also proves
+    # the request was never sent, which ``agent_end.provider_failure`` reports.
+    return stamp_transport(_wrapped_transport_error(exc, name, detail, timed_out), exc)
+
+
+def _wrapped_transport_error(
+    exc: BaseException, name: str, detail: str, timed_out: bool
+) -> ProviderError:
     return ProviderError(
         None,
         f"{name}: {detail}" if detail else name,
@@ -4880,6 +4921,21 @@ class _PrimaryProbeTracker:
     rearmed: bool = False
 
 
+@dataclasses.dataclass
+class _AttemptLedger:
+    """The LAST dispatched request's failure, kept across the whole walk.
+
+    The walk RAISES the most diagnostic failure it saw (``record()`` ranks
+    them), which need not be the last request it sent; an external supervisor
+    deciding whether that last request could have started work needs exactly
+    that request. Kept outside ``_stream_with_failover_events`` for the same
+    reason as :class:`_PrimaryProbeTracker`: one stamp at the boundary instead
+    of one at every ``raise`` site.
+    """
+
+    last: ProviderError | None = None
+
+
 def _is_abort_error(exc: BaseException, signal: AbortSignal | None) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return True
@@ -4900,6 +4956,7 @@ async def stream_with_failover(
 ) -> AsyncIterator[StreamEvent]:
     """Forward ordinary events unchanged; contain armed metadata at the boundary."""
     probe_tracker = _PrimaryProbeTracker()
+    attempts = _AttemptLedger()
     stream = _stream_with_failover_events(
         request,
         auth,
@@ -4909,6 +4966,7 @@ async def stream_with_failover(
         signal=signal,
         route_state=route_state,
         _probe_tracker=probe_tracker,
+        _attempts=attempts,
     )
     try:
         while True:
@@ -4917,6 +4975,17 @@ async def stream_with_failover(
             except StopAsyncIteration:
                 break
             except Exception as exc:
+                # The LAST dispatched request rides on whichever error escapes
+                # (``agent_end.provider_failure`` describes that request, not the
+                # ranked report). Never a self-reference: the reported error IS
+                # the last attempt in the common single-request case.
+                if (
+                    isinstance(exc, ProviderError)
+                    and exc.last_attempt is None
+                    and attempts.last is not None
+                    and attempts.last is not exc
+                ):
+                    exc.last_attempt = attempts.last
                 if (
                     route_state is not None
                     and route_state.active is not None
@@ -4954,6 +5023,7 @@ async def _stream_with_failover_events(
     signal: AbortSignal | None = None,
     route_state: FailoverRouteState | None = None,
     _probe_tracker: _PrimaryProbeTracker | None = None,
+    _attempts: _AttemptLedger | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """Stream one provider call with tier-1 + tier-2 failover.
 
@@ -5628,6 +5698,10 @@ async def _stream_with_failover_events(
                     yield StreamModelEvent(model=spec)
 
             forwarded_any = False
+            # Every event THIS request's stream produced, forwarded or buffered:
+            # the proof the provider started answering (``accepted``), which
+            # ``forwarded_any`` is not (a replayable call buffers everything).
+            attempt_events = 0
             # A replayable call holds its events back so a failed attempt can be
             # discarded whole. Bounded by the errand's own output (a summary, a
             # title), which the caller was going to hold in full regardless.
@@ -5661,6 +5735,7 @@ async def _stream_with_failover_events(
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):
+                    attempt_events += 1
                     if receipt_pending:
                         # The encoder has run, even when its wire has no native
                         # opener. For an unsupported adapter this fresh capture
@@ -5807,6 +5882,7 @@ async def _stream_with_failover_events(
                 # further along. Stamping here rather than at each `raise` is
                 # what keeps the next exit someone adds from inheriting it.
                 exc = _attribute_failure(exc, target, primary_selector)
+                _note_attempt_failure(_attempts, exc, events_seen=attempt_events > 0)
                 if provider == "google-ai-ultra" and exc.request_sent:
                     await _retain_ultra_outcome(auth, access, sent_at_ms, error=exc)
                 if not request.isolated:
@@ -6253,6 +6329,7 @@ async def _stream_with_failover_events(
                 if not request.isolated:
                     _invalidate_account_affinity(auth, provider, session_id, access, sent_at_ms)
                 wrapped = _attribute_failure(wrap_transport_error(exc), target, primary_selector)
+                _note_attempt_failure(_attempts, wrapped, events_seen=attempt_events > 0)
                 if forwarded_any:
                     # Partial output already reached the caller, so this attempt
                     # cannot be retried — but the failure still has to arrive
