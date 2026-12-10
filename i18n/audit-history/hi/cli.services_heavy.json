@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "bc14dd47132c9f7085b2fce7ccd6d0c599e729e3b5580020bf846893ef3d97dc",
+  "history_sha256": "2dac3d78c3a8a0ebc4457155fd06245e863f2329027ed57824b4c9efe327f029",
   "entries": [
     {
       "locale": "hi",
@@ -197,6 +197,34 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for fix/heavy-runner-slot-release (PR #5071 remediation): 1 new key uncontained_no_slot appended after uncontained. Its value is, byte for byte, the first clause of this locale's already-audited uncontained value (everything before the clause that promises the slot is held), so no new wording was introduced; every previously audited value is byte-identical to the prior target (sha256 f130fd82519ff1a21247b4528716ddd5c5560c99c8a2bd385bd5b84be854d84d). The new English key changed the namespace source hash, so the last passed row is stale and hi must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Placeholder {reason} preserved; 'uncontained' kept literal as the first word per the context sidecar. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "34b86e34abbbb479db4e65db900216f004be5dbd28687353413006c4f0a7e51a",
+      "context_sha256": "d28f24988aae825e3eaad8f553054121e90ea58b629adcb1e9b97f48b7e38761",
+      "target_sha256": "4ba57b84994216338f6c9bdfeafdb387ce5368a57d9687216cef890ba96e378e",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ff652eed8ec4; ALSO authored the English source of the new key (PR #5071 remediation), so an independent auditor is required",
+        "session": "ff652eed8ec4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "local-operator task subagent acting as independent i18n auditor (pr5071-i18n-audit2), session 545dd954df6d; did not author the en source or the translation (session ff652eed8ec4) and wrote no locale value",
+        "session": "545dd954df6d",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5071 3d699ccdc..6f60203d1: new key uncontained_no_slot is the exact first clause of the audited uncontained line; meaning, {reason}, literal 'uncontained', punctuation and terms match; no slot mention; other 23 keys byte-identical. 0 findings."
     }
   ]
 }
