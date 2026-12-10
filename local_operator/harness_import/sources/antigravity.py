@@ -174,20 +174,20 @@ def _user_text(content: str) -> str | None:
     if not wrapper.startswith(prefix):
         return content
     body = wrapper[len(prefix) :].rstrip()
-    boundary: re.Match[str] | None = None
-    for candidate in _META_BOUNDARY.finditer(body):
-        boundary = candidate
+    boundaries = _META_BOUNDARY.finditer(body)
+    boundary = next(boundaries, None)
     if boundary is not None:
-        # Only a complete terminal metadata block delimits the request. Earlier
-        # literal delimiters belong to the user text; a broken wrapper never does.
-        if body.endswith(meta_end):
-            metadata_end = len(body) - len(meta_end)
-            if all(
-                body.find(tag, boundary.end(), metadata_end) < 0 for tag in (meta_start, meta_end)
-            ):
-                return body[: boundary.start()]
-        return None
-    if body.endswith(end) and meta_start not in body:
+        # The pinned fixture separates the tags with a newline, not inline.
+        # Two such separators are indistinguishable; choosing the last can
+        # replay ambient metadata as user text.
+        if next(boundaries, None) is not None or not body.endswith(meta_end):
+            return None
+        metadata_end = len(body) - len(meta_end)
+        if any(body.find(tag, boundary.end(), metadata_end) >= 0 for tag in (meta_start, meta_end)):
+            return None
+        return body[: boundary.start()]
+    if body.endswith(end):
+        # In a complete request-only wrapper a bare metadata tag is literal.
         return body[: -len(end)]
     return None
 

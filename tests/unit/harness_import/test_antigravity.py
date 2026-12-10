@@ -551,29 +551,49 @@ async def test_invalid_unicode_and_numbers_are_rejected_before_preview_advertise
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
-async def test_native_envelope_preserves_literal_delimiters_and_omits_ambient_text(
-    isolated, newline
-):
+async def test_native_envelope_keeps_literal_tags_and_rejects_ambiguous_metadata(isolated, newline):
     home, config = isolated
-    marker = f"</USER_REQUEST>{newline}<ADDITIONAL_METADATA>"
-    literal = f"Write out the literal {marker} in the example."
+    meta_tag = "<ADDITIONAL_METADATA>"
+    marker = f"</USER_REQUEST>{newline}{meta_tag}"
+    literal = f"Write out the literal </USER_REQUEST>{meta_tag} in the example."
+    request_only = f"Print the literal {meta_tag} in this example."
     plain = f"A raw prompt containing {marker} does not start with the wrapper."
-    full = "<USER_REQUEST>" + literal + marker + "Ambient only</ADDITIONAL_METADATA>"
-    _journal(home, data=_rows(_row(0, "user", full), _row(1, "user", plain)))
+    full = f"<USER_REQUEST>{literal}{marker}AMBIENT-ONLY</ADDITIONAL_METADATA>"
+    bare = f"<USER_REQUEST>{request_only}</USER_REQUEST>"
+    _journal(home, data=_rows(_row(0, "user", full), _row(1, "user", bare), _row(2, "user", plain)))
     # A false end tag inside unfinished metadata must not turn it into user text.
-    broken = "<USER_REQUEST>Actual prompt" + marker + "Unsafe ambient only</USER_REQUEST>"
+    broken = f"<USER_REQUEST>Actual prompt{marker}UNFINISHED-AMBIENT</USER_REQUEST>"
     _journal(home, product="antigravity-cli", data=_rows(_row(0, "user", broken)))
+    # A request quoting the exact newline delimiter and metadata containing a
+    # decoy delimiter have the same framing. Neither interpretation is trusted.
+    double = (
+        f"<USER_REQUEST>Actual prompt{marker}AMBIGUOUS-AMBIENT-CANARY"
+        f"{marker}inner marker</ADDITIONAL_METADATA>"
+    )
+    _journal(home, product="antigravity-ide", data=_rows(_row(0, "user", double)))
     service = HarnessImportService(config)
     request = ImportRequest(sources=["antigravity"], all=True)
     preview = {row["source_id"]: row for row in (await service.preview(request)).sessions}
-    assert "Ambient only" not in preview[f"app:{CONVERSATION}"]["title"]
-    assert preview[f"cli:{CONVERSATION}"]["availability"] == "unsupported"
+    assert preview[f"app:{CONVERSATION}"]["title"] == literal
     rows = {row.source_id: row for row in (await service.import_sessions(request)).sessions}
-    assert rows[f"cli:{CONVERSATION}"].warnings == ["antigravity_ambiguous_user_envelope: line 1"]
-    assert not rows[f"cli:{CONVERSATION}"].target_session_id
-    directory = config / "sessions" / rows[f"app:{CONVERSATION}"].target_session_id
-    assert [message.text for message in _replay(directory)] == [literal, plain]
-    assert b"Ambient only" not in Transcript(directory).path.read_bytes()
+    for product in ("cli", "ide"):
+        sid = f"{product}:{CONVERSATION}"
+        assert preview[sid]["availability"] == "unsupported"
+        assert rows[sid].outcome == "metadata_only" and not rows[sid].target_session_id
+        assert rows[sid].warnings == ["antigravity_ambiguous_user_envelope: line 1"]
+    good = rows[f"app:{CONVERSATION}"]
+    assert good.outcome == "imported"
+    directory = config / "sessions" / good.target_session_id
+    assert list(directory.parent.iterdir()) == [directory]
+    replay = _replay(directory)
+    assert [message.text for message in replay] == [literal, request_only, plain]
+    wire = _messages_to_openai_responses(replay)
+    # Serialize with the provider's strict HTTP body without making a request.
+    encoded = httpx.Request("POST", "https://example.invalid", json={"input": wire}).content
+    assert literal.encode() in encoded and request_only.encode() in encoded
+    transcript = Transcript(directory).path.read_bytes()
+    for canary in (b"AMBIENT-ONLY", b"UNFINISHED-AMBIENT", b"AMBIGUOUS-AMBIENT-CANARY"):
+        assert canary not in transcript and canary not in encoded
 
 
 @pytest.mark.asyncio
