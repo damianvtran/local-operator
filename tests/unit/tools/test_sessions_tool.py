@@ -5237,6 +5237,48 @@ async def test_mesh_info_reports_the_owners_team_attachment_state(
     assert (result.details or {})["team_attachment"] == state
 
 
+@pytest.mark.parametrize(
+    ("attached", "word"), [(True, "attached at last run"), (False, "detached at last run")]
+)
+@pytest.mark.asyncio
+async def test_a_stored_remote_rows_team_state_reads_as_the_last_run(
+    root: Path, monkeypatch, attached: bool, word: str
+) -> None:
+    """PR #5040 review R1 MINOR 1: a cold row's state is the LAST run's observation.
+
+    The owner re-verifies its team on the next resume, so ``(attached)`` on a
+    stored row read as a current fact it is not. Running rows keep the plain
+    words (the tests above); a stored one says ``at last run`` in list and info.
+    """
+    stored = {
+        "session_id": "5704ed000001",
+        "conversation_name": "stored worker",
+        "state": "stored",
+        "detached": True,
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": attached},
+    }
+
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {"sessions": [dict(stored)], "peers": {"dev_node2": dict(_TEAM_STATE_PEER)}}
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+    listed = await execute_sessions(
+        "t", {"op": "list", "scope": "remote"}, None, None, _context(root)
+    )
+    assert not listed.is_error, listed.text
+    line = next(x for x in listed.text.splitlines() if "5704ed000001" in x)
+    assert f"team: lopdev ({word})" in line, listed.text
+    info = await execute_sessions(
+        "t", {"op": "info", "peer": "node2", "session": "5704ed000001"}, None, None, _context(root)
+    )
+    assert not info.is_error, info.text
+    assert f"team: lopdev ({word})" in info.text, info.text
+    # The machine-readable half is unchanged: the row's own state carries liveness.
+    assert (info.details or {})["team_attachment"] == ("attached" if attached else "detached")
+
+
 @pytest.mark.asyncio
 async def test_a_local_rows_team_text_ignores_the_team_state_record(root: Path) -> None:
     """Local rows are unaffected: this slice reports what an OWNER said remotely."""

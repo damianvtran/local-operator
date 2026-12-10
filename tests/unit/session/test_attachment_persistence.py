@@ -2274,6 +2274,82 @@ async def test_team_state_records_detach_on_refusal_and_attached_on_reattach(tmp
 
         resumed.attach_team(None)
         assert read_team_state(directory) is None
-        assert not (directory / "team-state.json").exists()
+        # Withdrawn by overwrite, not deleted (no file removal inside a session
+        # directory): a nameless record is no claim to every reader.
+        assert json.loads((directory / "team-state.json").read_text("utf-8")) == {
+            "team": "",
+            "attached": False,
+        }
     finally:
         await resumed.dispose()
+    # A withdrawal with nothing on record writes nothing (change-only).
+    from local_operator.resume import write_team_state
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    write_team_state(bare, "", attached=False)
+    assert not (bare / "team-state.json").exists()
+
+
+@pytest.mark.parametrize("refusal", ["widened", "evidence-unreadable"])
+@pytest.mark.asyncio
+async def test_a_raised_restore_refusal_never_leaves_an_attached_claim(
+    tmp_path, registries, refusal
+):
+    """PR #5040 review R1 MAJOR 1: a refusal that RAISES must withdraw ``attached``.
+
+    An arrived session's bound refusal (``explicit_local: false``) raises
+    instead of going through ``_remember_team_restore_refusal``, and so does a
+    bound attachment whose evidence became unreadable. Both used to leave the
+    last successful run's ``{"attached": true}`` in place, so the owner's
+    relay told a remote head ``(attached)`` about a session that could not
+    even reopen. The claim is now withdrawn as every restore starts.
+    """
+    from types import SimpleNamespace
+
+    from local_operator.network.move_team import (
+        KEY,
+        LOCAL_BINDING_NAME,
+        TeamIdentityRefused,
+    )
+    from local_operator.network.relay import RelayServer
+    from local_operator.resume import TeamState, read_team_state
+    from local_operator.teams import TeamMember
+
+    _, teams = registries
+    session_id = "aa11bb22cc06"
+    directory = tmp_path / "sessions" / session_id
+    original = teams.save_team(
+        _team("lopdev").model_copy(update={"members": [TeamMember(role="auditor")]})
+    )
+    source = _session(tmp_path, registries, directory=directory)
+    source.attach_team(teams.get_team_by_name("lopdev"))
+    await source.dispose()
+    # The arrived shape: the binding was not authorised by a local /team here.
+    journal = directory / LOCAL_BINDING_NAME
+    record = json.loads(journal.read_text("utf-8"))
+    record[KEY]["explicit_local"] = False
+    journal.write_text(json.dumps(record), encoding="utf-8")
+    arrived = _session(tmp_path, registries, directory=directory)
+    assert arrived.active_team_name == "lopdev", "an unchanged definition still restores"
+    await arrived.dispose()
+    assert read_team_state(directory) == TeamState("lopdev", True)
+
+    if refusal == "widened":
+        teams.save_team(
+            original.model_copy(
+                update={"members": [TeamMember(role="auditor"), TeamMember(role="reviewer")]}
+            )
+        )
+    else:
+        (directory / ATTACHMENT_SIDECAR_NAME).write_text("{", encoding="utf-8")
+    with pytest.raises(TeamIdentityRefused):
+        _session(tmp_path, registries, directory=directory)
+
+    state = read_team_state(directory)
+    assert state is None or state.attached is False, state
+    # What the owner's relay publishes for the row: never ``team_attached: True``.
+    # ``_row_binding`` reads only ``self.root``, so a bare namespace stands in for
+    # a whole relay server.
+    binding = RelayServer._row_binding(cast(Any, SimpleNamespace(root=tmp_path)), session_id)
+    assert binding.get("team_attached") is not True, binding

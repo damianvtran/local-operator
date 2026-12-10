@@ -11058,6 +11058,32 @@ class Session:
         except Exception:  # noqa: BLE001 — a status record never fails an attach
             logger.debug("could not record team attachment state", exc_info=True)
 
+    def _withdraw_stale_team_claim(self) -> None:
+        """Turn this session's ``attached: true`` record into ``false``.
+
+        Called as a restore STARTS: a record left by an earlier run is that
+        run's observation, and until this run admits the team again nothing
+        about it is in force here. Rewritten rather than erased so the name
+        stays (the listing still knows WHICH team was refused) and so no file
+        removal happens inside a session directory. Skipped while a team is
+        already in force in this process (the re-resolve and late-adoption
+        passes), where the record is this run's own and true.
+        """
+        if self.active_team is not None:
+            return
+        from local_operator.resume import read_team_state
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None:
+            return
+        try:
+            state = read_team_state(Path(directory))
+        except Exception:  # noqa: BLE001 — a status record never fails a restore
+            logger.debug("could not read team attachment state", exc_info=True)
+            return
+        if state is not None and state.attached:
+            self._record_team_state(state.team, attached=False)
+
     def _remember_team_restore_refusal(
         self, name: str, cause: TeamRestoreCause, *, revision: TeamRestoreRevision | None = None
     ) -> TeamRestoreRefusal | None:
@@ -11197,6 +11223,17 @@ class Session:
         directory = getattr(self._transcript, "directory", None)
         if directory is None:
             return
+        # Withdraw any "attached" claim BEFORE anything below can raise (PR #5040
+        # review R1 MAJOR 1). Several paths refuse by RAISING rather than through
+        # ``_remember_team_restore_refusal`` (a moved session's bound refusal, a
+        # bound attachment whose evidence is unreadable, an unexpected error in
+        # the attach itself), and each left the previous run's ``attached: true``
+        # standing, so a remote listing said "(attached)" for a session that could
+        # not even reopen. Neutralising first means every exit is honest without
+        # auditing each one: an admitted attach writes ``True`` again
+        # (``attach_team``), a recorded refusal writes ``False``, and a raise
+        # leaves this ``False``.
+        self._withdraw_stale_team_claim()
         # Known bindings with lost evidence must fail before any authority can
         # enter the runtime. For a never-bound conversation, keep the history
         # open but report that attachment restoration was refused.
@@ -11392,6 +11429,12 @@ class Session:
                     # type and cause, but do not display comparison internals
                     # or the local mirror's clock to remote admission callers.
                     refusal.args = (_render_team_restore_notice(copy),)
+                    # Not a recorded refusal (it raises instead), yet the named
+                    # team is just as surely not in force here: say so
+                    # explicitly rather than leaning only on the withdrawal at
+                    # the top of ``_restore_attachment``.
+                    if self.active_team is None:
+                        self._record_team_state(stored.team, attached=False)
                     raise
                 self._unresolved_team = stored.team
                 observation = self._remember_team_restore_refusal(

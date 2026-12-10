@@ -1153,7 +1153,7 @@ def read_team_state(session_dir: Path) -> TeamState | None:
 
 
 def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
-    """Record whether ``team`` is in force in this session; ``team=""`` erases.
+    """Record whether ``team`` is in force in this session; ``team=""`` withdraws.
 
     WHY A RECORD OF ITS OWN (remote team-follow lane, 2026-12-07). The
     attachment sidecar keeps a team's NAME after its restore was refused (a
@@ -1162,8 +1162,15 @@ def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
     brief, and a coordinator on another device could not tell. The runtime is
     the only party that knows the restore's verdict, so it journals it here:
     ``False`` from every refusal (``Session._remember_team_restore_refusal``),
-    ``True`` from every admitted attach (``Session.attach_team``), erased when
+    ``True`` from every admitted attach (``Session.attach_team``), withdrawn when
     the slot is cleared. The relay reads it per row (``_row_binding``).
+
+    WITHDRAWN, NOT DELETED: ``team=""`` overwrites the record with a nameless
+    one, which :func:`read_team_state` reads as no claim exactly as it reads
+    an absent file. Keeping a file-remove out of this writer keeps it outside
+    the session-deletion guard's surface (``test_no_session_deletion``): this
+    status record has no business holding an ``unlink`` inside a session
+    directory when an overwrite says the same thing.
 
     The inbox notice receipt (``NotificationStore``'s team-restore refusal
     row) is NOT this signal: it is only written for sessions a person started
@@ -1181,10 +1188,14 @@ def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
     except OSError:
         return
     try:
+        current = read_team_state(session_dir)
         if not team:
-            path.unlink(missing_ok=True)
+            # Already no claim (absent, malformed, or withdrawn before): change-only.
+            if current is None:
+                return
+            atomic_write_text(path, json.dumps({"team": "", "attached": False}))
         else:
-            if read_team_state(session_dir) == TeamState(team, attached):
+            if current == TeamState(team, attached):
                 return
             atomic_write_text(path, json.dumps({"team": team, "attached": attached}))
     except (OSError, TypeError, ValueError):
