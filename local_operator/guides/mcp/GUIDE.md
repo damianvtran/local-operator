@@ -6,6 +6,8 @@ description: Install, configure, list, troubleshoot, and remove Model Context Pr
 
 # MCP servers in Local Operator
 
+For first-time setup of the curated Gmail / Google Workspace or Outlook / Microsoft 365 plugins, start with `guide://plugins`. They run in-process and use a separate account consent flow; do not add a third-party MCP server just to connect one of these accounts.
+
 Use Local Operator's MCP commands instead of editing merged configuration unless a server needs options the CLI does not expose.
 
 ## Add a server

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "audit_id": "plugin-oauth-7b7ed4fcefd4",
+  "audit_kind": "independent OAuth notice delta review",
+  "locale": "vi",
+  "namespace": "tui.notices",
+  "status": "passed",
+  "verdict": "pass",
+  "audited_revision": "3406602c25ce2c2412d29840d6a58455f00b3796",
+  "base_revision": "7177afe802d35167e9e593b13bd11619c0dfef25",
+  "scope": "Three OAuth notices only; existing keys retained, not semantically re-audited.",
+  "keys_audited": ["tui.notices.plugin_oauth_waiting_desktop", "tui.notices.plugin_oauth_waiting_tui", "tui.notices.plugin_oauth_not_completed"],
+  "keys_total": 45,
+  "carry_forward": {"unchanged_key_values": 42, "verification": "Compared JSON-decoded base and head source, target and English context directly; exact three additions and no removals or changes to existing entries."},
+  "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+  "target_sha256": "4b2216d42db3149fdee0e7e0d7461331012a2406083d6d7b0e147986129cb47d",
+  "context_sha256": "7224c2fab7207cb85ac8a96788157236d5c157b3c3c53a1febc06ca3463bb878",
+  "input_paths": {"en": "local_operator/i18n/catalogues/en/tui.notices.json", "target": "local_operator/i18n/catalogues/vi/tui.notices.json", "context": "local_operator/i18n/catalogues/en/tui.notices.context.json", "composer": "local_operator/i18n/catalogues/vi/relay.composer.json", "glossary": "i18n/glossary.md", "style": "i18n/style-guides/vi.md"},
+  "auditor": {"agent": "reviewer", "session": "7b7ed4fcefd4", "model": "openai/gpt-6.2-sol", "date": "2026-12-10", "timezone": "UTC", "result": "pass", "unresolved_blocker_major": 0, "minor": 0, "nit": 0, "findings": []},
+  "key_results": {
+    "tui.notices.plugin_oauth_waiting_desktop": {"result": "pass", "observation": "‘Hoàn tất đăng nhập trên trình duyệt’ and ‘chọn “Dừng” tại đây’ separate browser sign-in from composer cancellation; the direct, pronoun-free copy fits the style guide. The action is encoded as ‘dừng’ (casing only)."},
+    "tui.notices.plugin_oauth_waiting_tui": {"result": "pass", "observation": "‘Nhấn Ctrl+C tại đây để hủy’ is a natural direct instruction for this terminal; the shortcut is unmodified."},
+    "tui.notices.plugin_oauth_not_completed": {"result": "pass", "observation": "‘Không thể hoàn tất đăng nhập’ is cause-neutral; ‘Đóng thẻ này và quay lại Local Operator’ explicitly says to close the current tab and return to the unmodified product name. It adds no callback detail."}
+  },
+  "mechanical_checks": ["Raw English and target SHA-256 recomputed independently and matched catalogue_sha256; all three inputs match audited Git blobs.", "Runtime ICU: waiting keys each interpolate just one provider (Gmail and Outlook tested), and reject missing provider at formatter level; callback has no argument. All three public string lookups sourced vi, not English fallback.", "Vietnamese additions are NFC, and have no embedded formatting or bidi controls. Offline callback HTML detail carries lang=vi and dir=auto with exact localized copy and no provider response or duplicate close paragraph."],
+  "native_rendering": {"performed": false, "note": "Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action."}
+}

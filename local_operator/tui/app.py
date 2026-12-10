@@ -66540,6 +66540,33 @@ class OperatorApp(App[None]):
                 message.text, message.kind, headline=getattr(message, "headline", "") or None
             )
             return
+        if message.code in {
+            "tui.notices.plugin_oauth_waiting_tui",
+            "tui.notices.plugin_oauth_waiting_desktop",
+        } and message.params.get("provider") in ("Gmail", "Outlook"):
+            from local_operator.i18n.messages import render_record
+            from local_operator.i18n.text import active_locale
+            from local_operator.tui.i18n_status import (
+                technical_literal_spans,
+                technical_parameter_spans,
+                wrapped_display_rows,
+            )
+
+            # This handoff asks the user to act. Draw it at note weight, outside
+            # the tool ledger, and resolve against this terminal's locale.
+            record = render_record(message.code, message.params, locale=active_locale())
+            spans = technical_parameter_spans(record, message.params, ("provider",))
+            spans += technical_literal_spans(record, ("Ctrl+C",))
+
+            def display_rows(_raw: str, cells: int) -> list[str] | None:
+                return (
+                    wrapped_display_rows(record, cells, spans)
+                    if record.source_locale == "ur"
+                    else None
+                )
+
+            self._append_block(NoticeBlock(record.text, "note", display_rows=display_rows))
+            return
         self._append_block(NoticeBlock(message.text, message.kind))
 
     def on_wake_delivered(self, message: WakeDelivered) -> None:

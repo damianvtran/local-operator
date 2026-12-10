@@ -2476,7 +2476,7 @@ def _input_surface_for(*, declared_origin: str, kind: str, locality: str, surfac
     if kind == "daemon" and locality == "remote":
         # A mobile daemon from before the ``origin`` tag: only it dials so.
         return "mobile"
-    if kind == "attach" and locality == "remote":
+    if kind == "attach" and (locality == "remote" or declared_origin == "ssh"):
         return "remote"
     if kind == "attach" and surface == "desktop":
         return "desktop"
@@ -6056,6 +6056,12 @@ class RuntimeServer:
                 victim = min(attaches, key=lambda c: c.last_seen)
                 self._drop_client(victim, reason="attach cap")
 
+        raw_origin = frame.get(ORIGIN_AUTH_KEY)
+        declared_origin = ""
+        if raw_origin == "mobile":
+            declared_origin = "mobile"
+        elif raw_origin == "ssh" and kind == "attach" and frame.get("surface") != "desktop":
+            declared_origin = "ssh"
         conn = _ClientConn(
             writer=writer,
             kind=kind,
@@ -6067,7 +6073,7 @@ class RuntimeServer:
             ),
             # ADR 0009: read ONCE here, for any kind, and only the exact value
             # counts; it is never read off an op frame.
-            origin="mobile" if frame.get(ORIGIN_AUTH_KEY) == "mobile" else "",
+            origin=declared_origin,
             slash_consumers=slash_consumers,
             wants_events=wants_events,
             wants_frontend=wants_frontend,

@@ -55,6 +55,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # output through the operator, never through the relay.
         "mobile_doctor",
         "operator_setup",
+        # Browser OAuth needs a local owner turn, which the phone relay cannot supply.
+        "native_plugins",
         # Same class: the relay's `/api/projects*` surface has no per-session
         # reverse lookup (`GET /v1/desktop/sessions/{id}/projects` lives only in
         # routes/desktop_projects.py), so a phone told it may ask would 404.
@@ -115,6 +117,9 @@ def static_feature_flags() -> dict[str, Any]:
         # generic API-key path only.
         "bedrock_auth": 1,
         "settings": 1,
+        # Native owner-turn setup and correlated browser handoff. Clients must
+        # still check the session's local owner provenance before showing a CTA.
+        "native_plugins": 1,
         # 2 narrows the messages endpoint's slash policy: it now accepts a
         # message that merely BEGINS with a command word (`/mcp logout
         # seems to cause a crash` is prose), while a text that as a whole

@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from local_operator.mcp.virtual import VirtualMcpServer
 from local_operator.paths import config_dir
 from local_operator.providers.auth_store import AuthStore
+
+if TYPE_CHECKING:
+    from local_operator.plugins.store import PluginStore
 
 BUILTIN_PLUGIN_IDS: tuple[str, ...] = ("google-workspace", "microsoft-365")
 
@@ -73,6 +76,25 @@ def create_builtin_virtual_server(
 
         return Microsoft365VirtualServer(config_root=config_root, auth_store=auth_store)
     raise ValueError(f"Unknown built-in plugin virtual server {plugin_id!r}")
+
+
+def builtin_virtual_server_store(server: VirtualMcpServer) -> PluginStore | None:
+    """Use the real native server's own profile, never policy by name alone."""
+    if server.name == "google-workspace":
+        from local_operator.plugins.google_workspace import GoogleWorkspaceVirtualServer
+
+        if not isinstance(server, GoogleWorkspaceVirtualServer):
+            return None
+    elif server.name == "microsoft-365":
+        from local_operator.plugins.microsoft_365 import Microsoft365VirtualServer
+
+        if not isinstance(server, Microsoft365VirtualServer):
+            return None
+    else:
+        return None
+    from local_operator.plugins.store import PluginStore
+
+    return PluginStore(server.config_root)
 
 
 def resolve_builtin_virtual_servers(

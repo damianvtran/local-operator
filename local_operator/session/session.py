@@ -757,6 +757,8 @@ def _notice(
     *,
     kind: Literal["info", "warning", "error"] = "warning",
     headline: str = "",
+    attention: Literal["user_action"] | None = None,
+    tool_call_id: str | None = None,
 ) -> NoticeEvent:
     """One typed notice: catalogue text plus its additive ``code``/``params``.
 
@@ -775,6 +777,8 @@ def _notice(
         params=body["params"],
         kind=kind,
         headline=headline,
+        attention=attention,
+        tool_call_id=tool_call_id,
     )
 
 
@@ -1592,6 +1596,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # every interactive session while the stub-context QA passed. Appended last
     # for the same prefix reason as ``sessions``.
     "integrations",
+    # Owner-only lifecycle: the warm factory does not hold a live typed turn
+    # or the MCP manager that is later attached to this Session.
+    "plugins",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the
@@ -4604,6 +4611,8 @@ class Session:
         #: ``no_seam`` refusal byte for byte; the CLI headless path and the
         #: runtime that serves the TUI/desktop/phone turn it on.
         owner_prompt_consent: bool = False,
+        # The attached runtime opts in separately from headless profile consent.
+        local_plugin_setup_host: bool = False,
         goal_wake_due: int | None = None,
         #: HOST-ONLY taint snapshot for a subagent: whether ANY ancestor run
         #: (parent, grandparent, ...) had read untrusted input when this child
@@ -5948,6 +5957,7 @@ class Session:
         self._request_approval = request_approval
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
+        self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
         if authorize_durable_write is None and owner_prompt_consent:
             # Children inherit this seam (``harness.subagent``) with the
@@ -6091,6 +6101,7 @@ class Session:
         # only for diagnostics — the session never drives the manager itself,
         # it just governs its lifetime through a dispose hook.
         self.mcp_manager: McpManager | None = None
+        self.native_plugin_mcp_wiring: asyncio.Task[None] | None = None
         # What that wiring actually achieved, recorded as data so a front end
         # can render it. ``None`` means MCP wiring never ran on this session at
         # all, which is distinct from "it ran and found nothing configured" —
@@ -20599,6 +20610,86 @@ class Session:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
+    def _plugin_setup_authority(
+        self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
+    ) -> str:
+        """Use the current local owner's own request, not model assent or history."""
+        if not self._owner_prompt_consent or not self._profile_owner_consent():
+            return "not_requested"
+        if not self._local_plugin_setup_host or self._run_input_surface not in {"desktop", "tui"}:
+            return "local_browser_required"
+        if (
+            not self._has_local_foreground_approval_input()
+            or self._run_last_trigger != TRIGGER_TYPED
+            or not self._run_owner_texts
+            or self._run_owner_turn_admission is None
+            or self._run_owner_turn_admission != self._owner_turn_admission
+            or self._job_id is not None
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+        ):
+            return "not_requested"
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+        from local_operator.guardrails.provenance import session_lineage
+
+        query = self._run_owner_texts[-1]
+        requested = requested_plugin_setup(query).get(plugin_id)
+        if requested is None:
+            return "not_requested"
+        expected_op = "install" if requested.action == "install" else "connect"
+        if operation != expected_op or add_account != (requested.action == "add"):
+            return "not_requested"
+        if requested.bundles != frozenset(bundles):
+            return "not_requested"
+        # An agent-opened session can otherwise carry a seemingly typed turn.
+        # Use the same durable lineage proof as the owner-turn witness.
+        _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
+        return "allowed" if operator_opened else "not_requested"
+
+    def _native_plugin_mount(self, plugin_id: str, activate: bool) -> str:
+        manager = self.mcp_manager
+        if manager is not None:
+            return manager.native_plugin_mount(plugin_id, activate)
+        task = self.native_plugin_mcp_wiring
+        return "starting" if task is not None and not task.done() else "unavailable"
+
+    async def _await_native_plugin_mcp(self, signal: AbortSignal | None) -> None:
+        task = self.native_plugin_mcp_wiring
+        if self.mcp_manager is not None or task is None or task.done():
+            return
+        from local_operator.session.declared_mcp_ready import (
+            DECLARED_MCP_READY_TIMEOUT_S,
+        )
+
+        # Reuse the existing first-turn MCP readiness budget. Timeout or Stop
+        # ends only this wait; the published runtime continues its own wiring.
+        stop = asyncio.create_task(signal.wait()) if signal is not None else None
+        try:
+            await asyncio.wait(
+                {task, stop} if stop is not None else {task},
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=DECLARED_MCP_READY_TIMEOUT_S,
+            )
+        finally:
+            if stop is not None:
+                stop.cancel()
+
+    async def _native_plugin_oauth_waiting(self, plugin_id: str, tool_call_id: str) -> None:
+        provider = "Gmail" if plugin_id == "google-workspace" else "Outlook"
+        key = (
+            _nt.plugin_oauth_waiting_desktop
+            if self._run_input_surface == "desktop"
+            else _nt.plugin_oauth_waiting_tui
+        )
+        await self._emit(
+            _notice(
+                key(provider=provider),
+                kind="info",
+                attention="user_action",
+                tool_call_id=tool_call_id,
+            )
+        )
+
     def _profile_owner_consent(self) -> bool:
         """Only a top-level owner's clean run may authorize account writes."""
         return bool(
@@ -29494,6 +29585,18 @@ class Session:
             note_waiting=self._note_waiting,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
+            plugin_setup_authority=(
+                self._plugin_setup_authority
+                if self._owner_prompt_consent
+                and not self._parent_session_id
+                and self._job_id is None
+                and self._confinement_root is None
+                and self._shell_write_root is None
+                else None
+            ),
+            native_plugin_mount=self._native_plugin_mount,
+            await_native_plugin_mcp=self._await_native_plugin_mcp,
+            native_plugin_oauth_waiting=self._native_plugin_oauth_waiting,
             cwd=self._cwd,
             # This builder is the real per-turn host boundary, including child
             # sessions. Repeated provider/tool batches share this one context;
