@@ -604,6 +604,16 @@ def is_internal_mcp_notice_row(row: Any) -> bool:
     return isinstance(payload, Mapping) and is_internal_mcp_notice(payload.get("custom_type"))
 
 
+def is_visible_transcript_row(row: Any) -> bool:
+    """Whether a journal row counts toward the human-facing transcript page."""
+    if is_binding_notice_row(row) or is_internal_mcp_notice_row(row):
+        return False
+    payload = row.get("payload") if isinstance(row, Mapping) else None
+    if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):
+        return False
+    return not (is_hidden_tool_row(row) or is_ask_gate_divert_row(row))
+
+
 def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     """Drop the rows a human transcript must never serve.
 
@@ -624,19 +634,7 @@ def visible_transcript_rows(rows: list[Any]) -> list[Any]:
     Rows arrive here in their serialized shape (``{type, payload}``), which is
     what the predicates duck-type.
     """
-    out: list[Any] = []
-    for row in rows:
-        if is_binding_notice_row(row) or is_internal_mcp_notice_row(row):
-            continue
-        payload = row.get("payload") if isinstance(row, Mapping) else None
-        if isinstance(payload, Mapping) and is_hidden_wake_delivery(payload):
-            continue
-        if is_hidden_tool_row(row):
-            continue
-        if is_ask_gate_divert_row(row):
-            continue
-        out.append(row)
-    return out
+    return [row for row in rows if is_visible_transcript_row(row)]
 
 
 def is_ask_gate_divert_message(message: Any) -> bool:

@@ -57,6 +57,7 @@ from local_operator.harness.message_types import (
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
     TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
 )
+from local_operator.harness.rows import is_visible_transcript_row
 from local_operator.harness.types import (
     ATTACHMENT_KINDS,
     CACHE_DIAGNOSTICS_ID_KEY,
@@ -2488,6 +2489,12 @@ def _verify_cursor_offset_hint(
         return None
 
 
+def _is_visible_page_entry(entry: TranscriptEntry) -> bool:
+    # The wire filter needs only this envelope, not a second serialize/decode
+    # pass. A hidden ID can still locate a cursor; it just does not fill a slot.
+    return is_visible_transcript_row({"type": entry.type, "payload": entry.payload})
+
+
 def _read_around_page(
     path: Path,
     around_id: str,
@@ -2499,6 +2506,7 @@ def _read_around_page(
     anchor_end: int | None = None,
     expected_source: tuple[int, int, int, int, int] | None = None,
     archive_proof: compression.ArchiveReadProof | None = None,
+    visible_only: bool = False,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -2575,6 +2583,8 @@ def _read_around_page(
                     anchor = entry
                     anchor_bytes = raw
                     continue
+                if visible_only and not _is_visible_page_entry(entry):
+                    continue
                 older.append(entry)
                 if len(older) > before:
                     has_older = True
@@ -2595,22 +2605,25 @@ def _read_around_page(
         has_newer = False
         forward = (
             _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file)
-            if after or not strict
+            if after or not strict or visible_only
             else ()
         )
         for raw in forward:
             if not raw.strip():
                 continue
             entry = _transcript_page_entry(raw, strict=strict)
-            if entry is None:
+            if entry is None or (visible_only and not _is_visible_page_entry(entry)):
                 continue
             newer.append(entry)
             if len(newer) > after:
                 has_newer = True
                 break
-        if strict and not after:
+        if strict and not after and not visible_only:
             has_newer = located_end < end_of_file
-        page = tuple(reversed(older[:before])) + (anchor,) + tuple(newer[:after])
+        # Resolve a hidden anchor as usual, but spend neither half's visible
+        # row budget on it (or on any of its hidden neighbours).
+        visible_anchor = () if visible_only and not _is_visible_page_entry(anchor) else (anchor,)
+        page = tuple(reversed(older[:before])) + visible_anchor + tuple(newer[:after])
         end_stat = os.fstat(handle.fileno())
         verified = source if _page_source_signature(end_stat) == source else None
         return TranscriptPage(
@@ -2660,6 +2673,7 @@ def read_transcript_page(
     limit: int = 100,
     cursor_offset_hint: int | None = None,
     read_only: bool = False,
+    visible_only: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -2745,7 +2759,9 @@ def read_transcript_page(
     ``cursor_offset_hint`` is an optional byte start for the requested cursor.
     It only skips the byte search when the row verifies on the open handle.
     ``read_only`` allows a cached copy of a compressed journal but never
-    restores that journal in place just to serve a page.
+    restores that journal in place just to serve a page. ``visible_only``
+    selects a display page without spending slots or lookahead on rows already
+    hidden by the wire; raw IDs still locate bounds and replay is unchanged.
 
     TWO DELIBERATE, NAMED DIFFERENCES from the forward reader, both about inputs
     that are already anomalous:
@@ -2783,12 +2799,16 @@ def read_transcript_page(
         cursor_offset_hint=cursor_offset_hint,
         archive_proof=archive_proof[0] if archive_proof else None,
         source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
+        visible_only=visible_only,
     )
     if before_id is not None and page.reconciled:
         # Legacy fallback asks for the current tail, which can now belong to a
         # different source generation. Resolve it again and keep its receipt.
         return replace(
-            read_transcript_page(directory, limit=limit, read_only=read_only), reconciled=True
+            read_transcript_page(
+                directory, limit=limit, read_only=read_only, visible_only=visible_only
+            ),
+            reconciled=True,
         )
     return page
 
@@ -2807,6 +2827,7 @@ def _read_resolved_transcript_page(
     expected_source: tuple[int, int, int, int, int] | None = None,
     archive_proof: compression.ArchiveReadProof | None = None,
     source_is_plain: bool | None = None,
+    visible_only: bool = False,
 ) -> TranscriptPage:
     """Read one resolved path; an expected source also requires strict parsing."""
     if around_id is not None:
@@ -2820,6 +2841,7 @@ def _read_resolved_transcript_page(
             anchor_end=anchor_end,
             expected_source=expected_source,
             archive_proof=archive_proof,
+            visible_only=visible_only,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
@@ -2857,10 +2879,11 @@ def _read_resolved_transcript_page(
                     skipping = False
                     continue
                 if skipping:
-                    if entry.id == through_id:
-                        found = True
-                        skipping = False
-                        retained.append(entry)
+                    if entry.id != through_id:
+                        continue
+                    found = True
+                    skipping = False
+                if visible_only and not _is_visible_page_entry(entry):
                     continue
                 retained.append(entry)
                 if len(retained) > limit:

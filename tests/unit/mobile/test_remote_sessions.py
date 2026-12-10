@@ -121,6 +121,200 @@ def test_http_remote_history_forwards_exact_cursors(tmp_path: Path, monkeypatch:
     assert calls == [{"before_id": None, "after_id": "previous", "limit": 3}]
 
 
+_WARNING = "[session warning] MCP server 'fixture' is unavailable"
+_MARKER = "session_mcp_unavailable"
+
+
+def _older_owner_rows() -> list[dict[str, Any]]:
+    return [
+        {"id": "incident", "kind": "notice", "custom_type": "session_incident", "text": _WARNING},
+        {"id": "tool", "kind": "tool", "is_error": True, "text": _WARNING},
+        {"id": "quoted", "kind": "user", "text": _WARNING},
+        {
+            "id": "legacy-typed",
+            "kind": "notice",
+            "details": {"custom_kind": _MARKER},
+            "text": _WARNING,
+        },
+        {"id": "typed", "kind": "notice", "custom_type": _MARKER, "text": _WARNING},
+        {"id": "answer", "kind": "assistant", "text": "real answer"},
+    ]
+
+
+@pytest.mark.parametrize("journal", [False, True])
+def test_http_peer_history_crosses_hidden_pages_with_owner_auth(tmp_path, monkeypatch, journal):
+    from local_operator.network import relay, store
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
+    monkeypatch.setattr(remote, "resolve_owner", lambda _root, sid: row if sid == row.id else None)
+    record = object()
+    monkeypatch.setattr(store, "find_own_relay", lambda _root: record)
+    rows = _older_owner_rows()
+    calls = []
+    fault = None
+
+    def owner(rec, op, *, peer, session_id, mobile_session_read, before_id, limit, **fields):
+        assert (rec, op, peer, session_id) == (
+            record,
+            "peer_session_history",
+            row.owner_device,
+            row.id,
+        )
+        assert mobile_session_read == (remote.JOURNAL_HISTORY if journal else "history")
+        assert not journal or "after_id" not in fields
+        after_id = fields.get("after_id")
+        calls.append((before_id, after_id))
+        if before_id == "typed" and fault == "refused":
+            return {"op": "error", "code": "forbidden"}
+        if before_id == "typed" and fault == "echo":
+            limited, more = [rows[-2]], True
+        else:
+            bound = before_id or after_id
+            index = next((i for i, entry in enumerate(rows) if entry["id"] == bound), len(rows))
+            window = rows[index + 1 :] if after_id else rows[:index]
+            limited = window[:limit] if after_id else window[-limit:]
+            more = len(window) > limit
+        return {
+            "op": "ack",
+            "detail": {
+                "mobile_session_read": 1,
+                "session_id": row.id,
+                "entries": limited,
+                "has_more": more,
+                **({"journal_v1": True} if journal else {}),
+            },
+        }
+
+    monkeypatch.setattr(relay, "control_request", owner)
+    app = build_app(MobileDaemon(port=0, password="test-only", dial_registrants=False))
+    client = TestClient(app)
+    path = f"/api/sessions/{row.id}/history"
+    params = {"journal": "1"} if journal else {}
+    assert client.get(path, params=params).status_code == 401 and calls == []
+    client.post("/login", data={"password": "test-only"})
+    response = client.get(path, params=params)
+    assert response.status_code == 200
+    assert response.json()["entries"] == [rows[0], rows[1], rows[2], rows[-1]]
+    assert response.json().get("journal_v1", False) is journal
+
+    calls.clear()
+    before_answer = {**params, "before": "answer", "limit": 1}
+    previous = client.get(path, params=before_answer)
+    assert previous.status_code == 200
+    assert previous.json()["entries"] == [rows[2]] and previous.json()["has_more"]
+    assert calls == [("answer", None), ("typed", None), ("legacy-typed", None)]
+    previous = client.get(path, params={**params, "before": "quoted", "limit": 2})
+    assert previous.json()["entries"] == rows[:2] and not previous.json()["has_more"]
+
+    if not journal:
+        calls.clear()
+        newer = client.get(path, params={"after": "quoted", "limit": 1})
+        assert newer.status_code == 200 and newer.json()["entries"] == [rows[-1]]
+        assert calls == [(None, "quoted"), (None, "legacy-typed"), (None, "typed")]
+
+    for fault, status, code in (
+        ("refused", 403, "remote_forbidden"),
+        ("echo", 503, "remote_unreachable"),
+    ):
+        calls.clear()
+        response = client.get(path, params=before_answer)
+        assert response.status_code == status and response.json()["code"] == code
+        assert calls == [("answer", None), ("typed", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
+async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query):
+    import json
+    from types import SimpleNamespace
+
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+    from local_operator.network import projection
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
+    monkeypatch.setattr(remote, "resolve_owner", lambda _root, sid: row if sid == row.id else None)
+    rows = _older_owner_rows()
+    # Leave the old warning at the newest raw edge so filtering after tail
+    # slicing would displace the answer in the opted-in viewport.
+    prefix = [
+        {"id": f"prompt-{i}", "kind": "user", "text": "retained older prompt " * 8}
+        for i in range(20)
+    ]
+    seed = {
+        "session_id": row.id,
+        "pid": 0,
+        "version": 1,
+        "transcript": [*prefix, *rows[:4], rows[-1], rows[-2]],
+    }
+    pool = remote.RemoteViews()
+    monkeypatch.setattr(remote, "RemoteViews", lambda: pool)
+    monkeypatch.setattr(remote, "mesh_read", lambda *_args: {"projection": seed})
+    monkeypatch.setattr(
+        projection,
+        "remote_owner_for",
+        lambda *_args, **_kwargs: SimpleNamespace(locate=lambda: (None, None)),
+    )
+    app = build_app(MobileDaemon(port=0, password="test-only", dial_registrants=False))
+    path = f"/api/sessions/{row.id}/events"
+    events = []
+
+    async def receive():
+        await asyncio.Future()
+
+    async def send(frame):
+        if frame["type"] == "http.response.start":
+            assert frame["status"] == 200
+        elif frame.get("body"):
+            kind, data = frame["body"].strip().split(b"\n")
+            events.append((kind, json.loads(data.removeprefix(b"data: "))))
+            if len(events) == 1:
+                view = pool.views[(row.owner_device, row.id)]
+                view.publish(
+                    {
+                        **seed,
+                        "version": 2,
+                        "transcript": [
+                            *seed["transcript"],
+                            {
+                                "id": "new-answer",
+                                "kind": "assistant",
+                                "text": "more output",
+                            },
+                        ],
+                    }
+                )
+            else:
+                raise asyncio.CancelledError
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query,
+        "headers": [(b"cookie", f"{COOKIE_NAME}={sign_cookie('test-only')}".encode())],
+        "server": ("localhost", 80),
+        "client": ("test", 1),
+    }
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(app(scope, receive, send), timeout=5)
+    assert not pool.views and len(events) == 2
+    kind, first = events[0]
+    assert kind == b"event: projection"
+    visible_ids = [entry["id"] for entry in prefix] + ["incident", "tool", "quoted", "answer"]
+    assert [entry["id"] for entry in first["transcript"]] == (
+        visible_ids[-20:] if query else visible_ids
+    )
+    assert ("digest" in first) is bool(query)
+    wire = json.dumps(events[1][1])
+    assert "new-answer" in wire and _MARKER not in wire and "legacy-typed" not in wire
+    assert seed["transcript"][-1]["id"] == "typed"  # upstream dict was not mutated
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("release_existing_first", [False, True])
 async def test_cancelled_shared_authorization_unwinds_tentative_reference(

@@ -11046,6 +11046,144 @@ async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("open_frame", [0, 1])
+async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_frame) -> None:
+    from local_operator.harness.message_types import (
+        SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+    )
+    from local_operator.harness.types import CustomMessage, Message
+    from local_operator.session.page_cache import load_transcript_page
+
+    client, app, root = move_api
+    sid = await app.state.desktop_sessions.create(str(root))
+    directory = root / "sessions" / sid
+    journal = Transcript(directory)
+    text = "[session warning] MCP server 'fixture' is unavailable"
+    await journal.append_message(Message.user(text, id="quoted"))
+    await journal.append_message(
+        CustomMessage(
+            id="typed",
+            custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+            attribution="system",
+            details={"text": text},
+        )
+    )
+    await journal.append_message(Message.assistant("real answer", id="answer"))
+    original = journal.path.read_bytes()
+    raw = await load_transcript_page(directory, before_id="answer", limit=1)
+    assert [row.id for row in raw.entries] == ["typed"] and raw.has_more
+
+    path = f"/v1/desktop/sessions/{sid}/history"
+    for window, ids in (
+        ({"before_id": "answer", "limit": 1}, ["quoted"]),
+        ({"before_id": "typed", "limit": 1}, ["quoted"]),
+        ({"around_id": "quoted", "before": 0, "after": 1}, ["quoted", "answer"]),
+        ({"around_id": "answer", "before": 1, "after": 0}, ["quoted", "answer"]),
+        ({"around_id": "typed", "before": 1, "after": 1}, ["quoted", "answer"]),
+    ):
+        response = await client.get(path, params={"open_frame": open_frame, **window})
+        assert response.status_code == 200, response.text
+        page = response.json()["result"]
+        assert [row["id"] for row in page["entries"]] == ids
+        assert not page["has_more"] and not page["has_newer"] and not page["cursor_missing"]
+        assert text in response.text
+
+    # An unengaged local bridge's opt-in frame delegates to the bare read.
+    bridge = module.DesktopSessionBridge(root, sid, str(root))
+    fallback = await bridge.history(open_frame=bool(open_frame), before_id="answer", limit=1)
+    assert [row["id"] for row in fallback["entries"]] == ["quoted"] and not fallback["has_more"]
+    hidden_through = await bridge.history(through_id="typed", limit=1)
+    assert [row["id"] for row in hidden_through["entries"]] == ["quoted"]
+    assert await load_transcript_page(directory, before_id="answer", limit=1) is raw
+    assert journal.path.read_bytes() == original
+
+    # The same reader must not just replace the MCP notice with another row
+    # that the existing wire filter will discard.
+    for kind in (SESSION_BINDING_NOTICE_MESSAGE_TYPE, SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE):
+        await journal.append_message(CustomMessage(custom_type=kind, attribution="system"))
+    await journal.append_message(Message.assistant("another answer", id="last"))
+    mixed = await client.get(
+        path, params={"open_frame": open_frame, "before_id": "last", "limit": 1}
+    )
+    assert mixed.status_code == 200, mixed.text
+    page = mixed.json()["result"]
+    # Open frames still align to the opening user of the returned run.
+    assert [row["id"] for row in page["entries"]] == (
+        ["quoted", "answer"] if open_frame else ["answer"]
+    )
+    assert page["has_more"] is (not open_frame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_frame", [False, True])
+async def test_cold_desktop_peer_skips_legacy_hidden_pages(
+    tmp_path, monkeypatch, open_frame
+) -> None:
+    from local_operator.network import projection
+
+    quoted = {"id": "quoted", "type": "message", "payload": {"role": "user", "text": "same words"}}
+    hidden = [
+        {"id": key, "type": kind, "payload": {"custom_type": "session_mcp_unavailable"}}
+        for key, kind in (("older-typed", "custom"), ("typed", "message"))
+    ]
+    answer = {"id": "answer", "type": "message", "payload": {"role": "assistant"}}
+    calls = []
+    pages = {
+        None: ([quoted, *hidden, answer], False),
+        "answer": (hidden[1:], True),
+        "typed": (hidden[:1], True),
+        "older-typed": ([quoted], False),
+    }
+
+    def stored(_root, *, before_id, **request):
+        assert request["open_frame"] is open_frame
+        calls.append(before_id)
+        entries, has_more = pages[before_id]
+        return {
+            "entries": entries,
+            "has_more": has_more,
+            "cursor_missing": False,
+            **({"runs_state": "ready", "head_cut": False} if open_frame else {}),
+        }
+
+    monkeypatch.setattr(projection, "peer_stored_history_page", stored)
+    bridge = module.DesktopSessionBridge(tmp_path, "s1", str(tmp_path))
+    bridge.remote_row = cast(Any, SimpleNamespace(owner_device="d_" + "a" * 32))
+    page = await bridge.history(open_frame=open_frame)
+    assert [row["id"] for row in page["entries"]] == ["quoted", "answer"]
+    assert "ts_source" not in quoted
+    previous = await bridge.history(open_frame=open_frame, before_id="answer", limit=1)
+    assert [row["id"] for row in previous["entries"]] == ["quoted"]
+    assert previous["entries"][0]["ts_source"] == "entry"
+    assert not previous["has_more"] and not previous["cursor_missing"]
+    if open_frame:
+        assert previous["runs_state"] == "ready" and previous["head_cut"] is False
+    assert calls == [None, "answer", "typed", "older-typed"]
+
+    pages["typed"] = (hidden[1:], True)  # a malformed owner echoes the cursor
+    calls.clear()
+    stuck = await bridge.history(open_frame=open_frame, before_id="answer", limit=1)
+    assert stuck["entries"] == [] and not stuck["has_more"] and stuck["cursor_missing"]
+    assert calls == ["answer", "typed"]
+
+
+@pytest.mark.asyncio
+async def test_live_desktop_peer_does_not_spend_slots_on_mcp_guidance(tmp_path) -> None:
+    from local_operator.harness.types import CustomMessage
+
+    rows = [
+        Message.user("same words", id="quoted"),
+        CustomMessage(id="typed", custom_type="session_mcp_unavailable", attribution="system"),
+        Message.assistant("answer", id="answer"),
+    ]
+    bridge = _remote_bridge_with(tmp_path, rows, {})
+    page = await bridge.history(before_id="answer", limit=1)
+    assert [row["id"] for row in page["entries"]] == ["quoted"]
+    assert not page["has_more"] and not page["cursor_missing"]
+
+
+@pytest.mark.asyncio
 async def test_a_local_row_answers_its_binding_once(draft_api) -> None:
     """A local row names its team in ``binding`` and nowhere else.
 

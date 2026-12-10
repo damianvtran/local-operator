@@ -425,6 +425,58 @@ async def async_mesh_read(
     return _read_detail(reply, session_id=row.id, journal=purpose == JOURNAL_HISTORY)
 
 
+def _visible_mobile_rows(rows: list[Any]) -> list[Any]:
+    from local_operator.mobile.projection import is_mcp_guidance_notice
+
+    return [
+        row
+        for row in rows
+        if not isinstance(row, dict)
+        or not is_mcp_guidance_notice(row.get("kind"), row.get("custom_type"), row.get("details"))
+    ]
+
+
+async def visible_mesh_history(
+    root: Path,
+    row: SessionRow,
+    *,
+    journal: bool,
+    before_id: str | None,
+    after_id: str | None,
+    limit: int,
+) -> dict[str, Any]:
+    """Adapt an authenticated OWNER page before body hashing or HTTP caching."""
+    from local_operator.network.projection import HiddenHistoryWalk
+
+    forward = bool(after_id)
+    walk = HiddenHistoryWalk(after_id if forward else before_id)
+    while True:
+        # Every hop takes the ordinary owner grant/schema path, even if this
+        # caller's first authorized page contained only hidden warnings.
+        page = await asyncio.to_thread(
+            mesh_read,
+            root,
+            row,
+            JOURNAL_HISTORY if journal else "history",
+            before_id=before_id,
+            limit=limit,
+            **({} if journal else {"after_id": after_id}),
+        )
+        entries = page.get("entries")
+        if not isinstance(entries, list) or page.get("reset") or page.get("unavailable"):
+            return page
+        visible = _visible_mobile_rows(entries)
+        if visible or not page.get("has_more"):
+            return {**page, "entries": visible}
+        cursor = walk.advance(entries, forward=forward)
+        if cursor is None:
+            raise RemoteSessionError("remote_unreachable")
+        if forward:
+            after_id = cursor
+        else:
+            before_id = cursor
+
+
 def _read_detail(
     reply: dict[str, Any] | None, *, session_id: str, journal: bool = False
 ) -> dict[str, Any]:
@@ -512,6 +564,14 @@ class RemoteView:
 
     def publish(self, frame: dict[str, Any]) -> None:
         if not frame.get("remote"):
+            rows = frame.get("transcript")
+            if isinstance(rows, list):
+                visible = _visible_mobile_rows(rows)
+                if len(visible) != len(rows):
+                    # An older owner's serialized seed bypasses the local
+                    # serializer. Filter before sharing it with either SSE
+                    # adapter so hidden rows affect neither hashes nor diffs.
+                    frame = {**frame, "transcript": visible}
             self.frame = frame
         for queue in self.queues:
             if queue.full():

@@ -3885,8 +3885,11 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     whole. Degradation is tiered and lossless for the collapsed view (see
     ``cap_projection_frame``); the retained projection object is untouched.
     """
-    from local_operator.harness.rows import completion_notice, is_internal_mcp_notice
-    from local_operator.mobile.projection import cap_projection_frame
+    from local_operator.harness.rows import completion_notice
+    from local_operator.mobile.projection import (
+        cap_projection_frame,
+        is_mcp_guidance_notice,
+    )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
     # RE-DATE BEFORE SERIALIZING. The runtime re-dates its own frames, but this
@@ -3905,11 +3908,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     visible = [
         row
         for row in projection.transcript
-        if row.kind != "notice"
-        or not is_internal_mcp_notice(
-            row.custom_type
-            or (row.details.get("custom_kind") if isinstance(row.details, dict) else None)
-        )
+        if not is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
     ]
     if len(visible) != len(projection.transcript):
         projection = copy.copy(projection)
@@ -8002,21 +8001,17 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
-    from local_operator.mobile.remote_sessions import (
-        JOURNAL_HISTORY,
-        RemoteSessionError,
-        RemoteViews,
-    )
+    from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
     )
-    from local_operator.mobile.remote_sessions import mesh_read as remote_read
     from local_operator.mobile.remote_sessions import (
         public_error as remote_public_error,
     )
     from local_operator.mobile.remote_sessions import (
         resolve_owner as resolve_remote_owner,
     )
+    from local_operator.mobile.remote_sessions import visible_mesh_history
     from local_operator.paths import config_dir as _relay_config_dir
 
     relay_root = _relay_config_dir()
@@ -10295,18 +10290,17 @@ def build_app(daemon: MobileDaemon):
             limit = 80
         if owner_row is not None:
             try:
-                result = await asyncio.to_thread(
-                    remote_read,
+                result = await visible_mesh_history(
                     relay_root,
                     owner_row,
-                    JOURNAL_HISTORY if journal else "history",
+                    journal=journal,
                     before_id=before,
+                    after_id=after,
                     limit=limit,
-                    **({} if journal else {"after_id": after}),
                 )
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
-            result.pop("mobile_session_read", None)
+            result = {key: value for key, value in result.items() if key != "mobile_session_read"}
             if result.get("reset"):
                 return JSONResponse(result, status_code=409)
             return _etag_json_response(request, result)

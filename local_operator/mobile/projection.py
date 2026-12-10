@@ -3111,6 +3111,13 @@ def bind_owner_identity(
     return cast(Callable[[], None], subscribe(on_update, internal=True))
 
 
+def is_mcp_guidance_notice(kind: Any, custom_type: Any, details: Any) -> bool:
+    """Recognize a notice from either generation of the phone projection."""
+    return kind == "notice" and is_internal_mcp_notice(
+        custom_type or (details.get("custom_kind") if isinstance(details, dict) else None)
+    )
+
+
 class ProjectionFold:
     """Incremental fold of one session's events into a SessionProjection."""
 

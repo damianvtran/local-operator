@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "6ba0c4b9c81591a63a95d6db88423496ec82c856",
-		"revisionNote": "Pinned to Desktop main (6ba0c4b9c815, PR #2302) after grouping time-proximate sequential wakes with honest timing and polish.",
-		"sha256": "d6f7d3af723d79335fdb862ee2a436b14eb313b99d36307ff6169489542ba70f",
-		"sourceHash": "4dcbdb1e7ab4f651452ab96a05dbbc96d3a9eb15da9975efa9678f0e58f47ff1"
+		"revision": "cd8d455a6877d6a3a06d9d986c0ca3a418cbbab8",
+		"revisionNote": "Pinned to Desktop #2311 (cd8d455a6877) after the legacy MCP history paging fix; portable decisions are unchanged.",
+		"sha256": "1bcaa382a0417ff805b397e55538e63a1c393bce4439b51162ca3ea4507ed211",
+		"sourceHash": "4902f1adcf188d24bf6c0f6dcba532ccddea140d7c4a08ddad40d65c804e745f"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
