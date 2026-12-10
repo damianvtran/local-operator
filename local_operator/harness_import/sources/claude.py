@@ -22,13 +22,21 @@ from typing import Any, Literal
 
 from local_operator.harness.types import ImageContent
 from local_operator.harness_import import store
+from local_operator.harness_import.memory import MAX_MEMORY_RECORDS
 from local_operator.harness_import.sources.base import (
     SourceAdapter,
     json_object,
     parse_ts,
 )
+from local_operator.harness_import.sources.claude_project_memory import (
+    ClaudeMemoryRead,
+    ClaudeSession,
+    project_component,
+    read_project_memory,
+)
 from local_operator.harness_import.types import (
     Availability,
+    ClaudeProjectPin,
     CompactionInfo,
     MemoryRecord,
     SourceEvent,
@@ -260,6 +268,7 @@ class ClaudeAdapter(SourceAdapter):
                 sid,
                 {
                     "canonical": None,
+                    "project_claims": set(),
                     "alternates": [],
                     "scan": scan,
                     "job": {},
@@ -267,7 +276,11 @@ class ClaudeAdapter(SourceAdapter):
             )
             job = _job_state(path, root)
             if path.is_relative_to(root / "projects"):
+                # Keep legacy transcript precedence, but remember *all* top-level
+                # claims before that precedence collapses them to one session.
                 group["canonical"] = path
+                if component := project_component(root, path, sid):
+                    group["project_claims"].add(component)
             else:
                 group["alternates"].append(path)
             if job:
@@ -291,10 +304,11 @@ class ClaudeAdapter(SourceAdapter):
             primary = canonical or (alternates[0] if alternates else root)
             other_paths = [p for p in alternates if p != primary]
             rows.append(
-                SourceSession(
+                ClaudeSession(
                     source="claude",
                     source_id=sid,
                     path=primary,
+                    project_claims=frozenset(group["project_claims"]),
                     alternate_paths=other_paths,
                     fork_parent_source_id=job.get("forkParentSessionId"),
                     title=title,
@@ -449,7 +463,33 @@ class ClaudeAdapter(SourceAdapter):
             )
 
     def read_memory(self, sessions: Sequence[SourceSession] = ()) -> list[MemoryRecord]:
+        return self.read_memory_with_project_scope(sessions).records
+
+    def read_memory_with_project_scope(
+        self,
+        sessions: Sequence[SourceSession],
+        *,
+        approved: dict[str, ClaudeProjectPin] | None = None,
+    ) -> ClaudeMemoryRead:
         root = resolve_root()
+        scoped = read_project_memory(root, sessions, approved=approved)
+        # A disappeared approval cohort still needs a project-memory warning,
+        # but it must not cause a legacy/global memory-only import.
+        if sessions or approved is None:
+            legacy = self._read_legacy_memory(root, sessions)
+            remaining = max(0, MAX_MEMORY_RECORDS - len(legacy))
+            if len(scoped.records) > remaining:
+                scoped.notice(
+                    "",
+                    "limit",
+                    "Some Claude project memory was omitted at the memory record limit.",
+                )
+            scoped.records = legacy + scoped.records[:remaining]
+        return scoped
+
+    def _read_legacy_memory(
+        self, root: Path, sessions: Sequence[SourceSession]
+    ) -> list[MemoryRecord]:
         records: list[MemoryRecord] = []
         for name in ("CLAUDE.md", "CLAUDE.local.md"):
             path = root / name

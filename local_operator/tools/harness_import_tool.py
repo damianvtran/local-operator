@@ -36,6 +36,7 @@ from local_operator.harness.types import (
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService, normalise_title
 from local_operator.harness_import.types import (
+    ClaudeProjectPin,
     ImportPreview,
     ImportRequest,
     SnapshotIdentity,
@@ -96,6 +97,7 @@ class _PreparedImport:
     source_labels: tuple[str, ...]
     summary: str
     warnings: tuple[str, ...]
+    claude_project_pins: dict[str, ClaudeProjectPin]
     snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...]
 
     def worker_request(self) -> ImportRequest:
@@ -108,6 +110,7 @@ class _PreparedImport:
             self.request,
             all=False,
             session_ids=ids_by_source,
+            claude_project_pins=self.claude_project_pins,
             snapshot_identities=self.snapshot_identities,
         )
 
@@ -154,6 +157,7 @@ def _remember_preview(
         ),
         summary,
         tuple(_warning_line(row) for row in _report_warnings(public)),
+        dict(preview.claude_project_pins),
         tuple(preview.snapshot_identities.items()),
     )
     while len(_PREVIEWS) > PREVIEW_TOKENS_MAX:

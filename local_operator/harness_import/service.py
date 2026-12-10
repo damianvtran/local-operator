@@ -40,6 +40,7 @@ from local_operator.harness_import.sources.base import (
     SnapshotSourceAdapter,
     SourceAdapter,
 )
+from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
@@ -49,6 +50,7 @@ from local_operator.harness_import.types import (
     ImportRequest,
     ImportResult,
     ImportWarning,
+    MemoryRecord,
     SessionResult,
     SnapshotIdentity,
     SourceInfo,
@@ -265,9 +267,10 @@ class HarnessImportService:
             )
         if request.include_memory:
             for source, sessions in self._sessions_by_source(selected).items():
-                adapter = self.adapters[source]
                 try:
-                    records = adapter.read_memory(sessions)
+                    records = self._read_memory(
+                        request, source, sessions, preview.warnings, preview=preview
+                    )
                 except Exception as exc:  # noqa: BLE001
                     preview.warnings.append(
                         ImportWarning(
@@ -1127,6 +1130,26 @@ class HarnessImportService:
             grouped.setdefault(adapter.source, []).append(session)
         return grouped
 
+    def _read_memory(
+        self,
+        request: ImportRequest,
+        source: str,
+        sessions: Sequence[SourceSession],
+        warnings: list[ImportWarning],
+        *,
+        preview: ImportPreview | None = None,
+    ) -> list[MemoryRecord]:
+        adapter = self.adapters[source]
+        if isinstance(adapter, ClaudeAdapter):
+            read = adapter.read_memory_with_project_scope(
+                sessions, approved=request.claude_project_pins
+            )
+            warnings.extend(read.warnings)
+            if preview is not None:
+                preview.claude_project_pins = read.pins
+            return read.records
+        return adapter.read_memory(sessions)
+
     def _import_memory(
         self,
         request: ImportRequest,
@@ -1136,10 +1159,16 @@ class HarnessImportService:
         session_dirs: dict[str, Path],
         result: ImportResult,
     ) -> None:
-        for source, sessions in self._sessions_by_source(selected).items():
-            adapter = self.adapters[source]
+        grouped = self._sessions_by_source(selected)
+        if request.claude_project_pins:
+            # Report a disappeared Claude cohort without importing legacy
+            # memory or touching its ledger when no session remains selected.
+            grouped.setdefault("claude", [])
+        for source, sessions in grouped.items():
             try:
-                records = adapter.read_memory(sessions)
+                records = self._read_memory(request, source, sessions, result.warnings)
+                if not sessions and not records:
+                    continue
                 outcome = memory_import.import_memory(
                     self.config,
                     source,
