@@ -101,7 +101,7 @@ import shlex
 import stat
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping
 
@@ -183,6 +183,8 @@ _POLL_SECONDS = 0.25
 #: instead, so no argv text reaches ``slot-N.json``, the status rows or the
 #: waiter messages (PR #4264 Q3); kept as an outer bound on the stored label.
 PREVIEW_CHARS = 80
+#: Longest ``matched:`` excerpt a refusal quotes.
+MATCHED_CHARS = 120
 
 
 @dataclass(frozen=True)
@@ -200,6 +202,12 @@ class HeavyClass:
     #: killed (2026-11-22: ~21 min, two other sessions timed out behind it). The
     #: bash tool refuses such a line before taking a slot; see :func:`polls_lease`.
     polls_lease: bool = False
+    #: The segment that matched, as the classifier read it (quotes normalised,
+    #: redirections dropped), clipped to :data:`MATCHED_CHARS`. The refusal
+    #: quotes it so an agent can see WHICH text was the trigger: a heredoc body
+    #: or a ``"$T"`` target reads as "pytest <directory>" otherwise (node2,
+    #: 2026-12-10). Not part of equality: it explains the verdict, it is not one.
+    matched: str = field(default="", compare=False)
 
     def label(self, command: str) -> str:
         """The holder label: the segment that made the line heavy, else argv[0].
@@ -494,8 +502,9 @@ def _logical_lines(command: str) -> list[str] | None:
     newline is a line continuation (removed, as the shell does), and a ``#`` at
     the start of a word is a comment to the end of its line, dropped so an
     apostrophe in it (``# don't``) cannot flip the quote state. ``\\r\\n`` is
-    one newline. Heredoc bodies are NOT special-cased: they are classified as
-    command lines, which errs toward leasing. Linear, no subprocess.
+    one newline. Heredoc bodies are NOT special-cased here: a DATA body was
+    already removed by :func:`_strip_data_heredocs`, so what remains is a body
+    a shell runs, classified as command lines. Linear, no subprocess.
     """
     lines: list[str] = []
     buf: list[str] = []
@@ -539,6 +548,220 @@ def _logical_lines(command: str) -> list[str] | None:
         return None
     lines.append("".join(buf))
     return lines
+
+
+#: Paths through which a shell reads its own stdin as a script.
+_STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "-"})
+#: Redirections whose operand is a file the stage WRITES (a script it may run).
+_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>"})
+
+
+def _shell_reads_stdin(args: list[str]) -> bool:
+    """Whether ``bash|sh|zsh <args>`` (no ``-c``) runs its stdin as a script.
+
+    ``bash``, ``bash -s [args]``, ``bash -lx`` and ``bash /dev/stdin`` do; a
+    script-file positional (``bash run.sh``) makes stdin that script's DATA.
+    """
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-o", "+o"):
+            i += 2
+            continue
+        if arg in ("--", "-"):
+            following = args[i + 1 : i + 2]
+            return not following or following[0] in _STDIN_PATHS
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg[:1] in ("-", "+") and len(arg) > 1:
+            if arg[0] == "-" and "s" in arg[1:]:
+                return True  # `-s`: the remaining words are arguments, stdin the script
+            i += 1
+            continue
+        return arg in _STDIN_PATHS
+    return True
+
+
+def _runs_stdin(words: list[str], depth: int = 0) -> bool:
+    """Whether the simple command ``words`` EXECUTES what arrives on its stdin.
+
+    The shells (``bash``, ``sh -s``, ``zsh``…, also under ``sudo``), ``xargs
+    <shell>``, ``source /dev/stdin`` and ``eval``; a ``bash -c`` string that
+    itself does one of those. A program word that is a variable or a
+    substitution (``$SHELL``, ``$(which bash)``) cannot be named, so it counts as
+    a shell: an unknown consumer errs toward classifying the text.
+    """
+    tokens = _strip_wrappers(words)
+    if not tokens:
+        return False
+    if tokens[0].startswith("$") or _SUBST in tokens[0]:
+        return True
+    program, args = os.path.basename(tokens[0]), tokens[1:]
+    if program in ("sudo", "doas"):
+        return any(os.path.basename(arg) in _SHELLS for arg in args)
+    if program in _SHELLS:
+        script = _shell_c_string(args)
+        if script is None:
+            return _shell_reads_stdin(args)
+        return depth < 2 and any(_runs_stdin(seg, depth + 1) for seg in _segments(script))
+    if program in ("source", "."):
+        return bool(args) and args[0] in _STDIN_PATHS
+    if program == "xargs":
+        return any(os.path.basename(arg) in _SHELLS for arg in args)
+    return program == "eval"
+
+
+def _runs_script(words: list[str]) -> str | None:
+    """The script FILE ``words`` executes (``bash f``, ``source f``, ``./f``), if any."""
+    tokens = _strip_wrappers(words)
+    if not tokens:
+        return None
+    program, args = os.path.basename(tokens[0]), tokens[1:]
+    if program in ("source", "."):
+        return args[0] if args else None
+    if program in _SHELLS:
+        if _shell_c_string(args) is not None or _shell_reads_stdin(args):
+            return None
+        i = 0
+        while i < len(args):
+            if args[i] in ("-o", "+o"):
+                i += 2
+            elif args[i][:1] in ("-", "+"):
+                i += 1
+            else:
+                return args[i]
+        return None
+    return tokens[0]  # `./run.sh`, `/tmp/x/run.sh`
+
+
+def _strip_data_heredocs(command: str) -> tuple[str, list[str]]:
+    """``command`` without the heredoc bodies that are DATA, plus extra command
+    texts to classify: the ``$(…)``/backtick groups of an UNQUOTED data body
+    (the shell still runs those) and each here-string fed to a shell.
+
+    Why (node2, 2026-12-10): heredoc bodies were classified as command lines,
+    so a PR comment (``gh pr comment --body-file - <<'EOF'`` mentioning
+    ``pytest tests/``), a ``python3 - <<'EOF'`` script whose string literal held
+    ``affected_tests.py --evidence`` and a ``git commit -F - <<'EOF'`` message
+    naming a pytest command were each refused after a 900 s queue wait.
+
+    Rule: a body is data unless the program it feeds runs it as shell, see
+    :func:`_runs_stdin` (``bash <<EOF``, ``sh -s``, ``cat <<EOF | sh``,
+    ``xargs sh``, ``source /dev/stdin``), or the stage writes it to a file that
+    the same line then runs (``cat > t.sh <<EOF … bash t.sh``). Data bodies are
+    removed with their terminator line; the opener line stays. Another
+    interpreter's body (``python3 - <<'EOF'``, even one that calls
+    ``subprocess.run(["pytest", "tests/"])``) is data by design: the classifier
+    reads shell, not Python. A heredoc inside ``$(…)`` is not this level's: the
+    caller classifies that body on its own, keeping its heredocs when the
+    substitution's OUTPUT is executed (``eval "$(cat <<EOF…)"``, ``bash -c
+    "$(cat <<EOF…)"``; see :func:`_executed_substitutions`).
+
+    Lexing reuses :func:`local_operator.harness.secret_sinks._tokenize_shell`
+    (not :func:`local_operator.divergence._strip_heredocs`, which is not
+    quote-aware and would swallow the lines after an ``echo "<<EOF"``; nor
+    ``code_requests.detect``'s scanner, which drops every body without saying
+    which command owned it): it yields each body with the stage that opened it,
+    its span and whether its delimiter was quoted, and it RAISES on anything it
+    cannot read (an unterminated heredoc or quote), in which case nothing is
+    stripped and the line is classified as before. Imported lazily: only a
+    line containing ``<<`` pays for it.
+    """
+    if "<<" not in command:
+        return command, []
+    from local_operator.harness import secret_sinks as sinks
+
+    try:
+        items = sinks._tokenize_shell(command)
+    except (sinks._LexFault, RecursionError):
+        return command, []
+    stages: list[list[str]] = []
+    pipelines: list[int] = []
+    writes: list[list[str]] = []
+    words: list[str] = []
+    targets: list[str] = []
+    pipeline = 0
+    pending: list[int] = []  # the stage index of each `<<` still awaiting its body
+    bodies: list[tuple[int, Any]] = []
+    herestrings: list[tuple[int, str]] = []
+    operand_of: str | None = None
+
+    def close() -> None:
+        stages.append(words[:])
+        pipelines.append(pipeline)
+        writes.append(targets[:])
+        words.clear()
+        targets.clear()
+
+    for index, item in enumerate(items):
+        if isinstance(item, sinks._Body):
+            bodies.append((pending.pop(0) if pending else len(stages) - 1, item.piece))
+            continue
+        if isinstance(item, sinks._Op):
+            if item.text in ("|", "|&"):
+                close()
+            elif item.text in sinks._STAGE_ENDS:
+                close()
+                pipeline += 1
+            elif item.text in sinks._REDIRECTS:
+                operand_of = item.text
+                if item.text in ("<<", "<<-"):
+                    pending.append(len(stages))
+            continue
+        text = "".join(
+            f"$({piece.text})" if piece.kind == "subst" else piece.text for piece in item.pieces
+        )
+        if operand_of is not None:
+            if operand_of in _WRITE_REDIRECTS:
+                targets.append(text)
+            elif operand_of == "<<<":
+                herestrings.append((len(stages), text))
+            operand_of = None
+            continue
+        following = items[index + 1] if index + 1 < len(items) else None
+        if command.startswith("#", item.span[0]):
+            continue  # a comment
+        if (
+            isinstance(following, sinks._Op)
+            and following.text in sinks._REDIRECTS
+            and following.span[0] == item.span[1]
+            and (text.isdigit() or text.startswith("{"))
+        ):
+            continue  # the `2` of `2>&1`: a descriptor, not an argument
+        words.append(text)
+    close()
+    scripts = {os.path.normpath(s) for stage in stages if (s := _runs_script(stage)) is not None}
+
+    def executed(stage: int) -> bool:
+        piped = range(stage, len(stages))
+        if any(pipelines[j] == pipelines[stage] and _runs_stdin(stages[j]) for j in piped):
+            return True
+        written = list(writes[stage])
+        program = _strip_wrappers(stages[stage])[:1]
+        if program and os.path.basename(program[0]) == "tee":
+            written += _positionals(_strip_wrappers(stages[stage])[1:])
+        return any(os.path.normpath(path) in scripts for path in written)
+
+    extra = [text for stage, text in herestrings if executed(stage)]
+    drop: list[tuple[int, int]] = []
+    for stage, piece in bodies:
+        if executed(stage):
+            continue
+        start, end = piece.span
+        newline = command.find("\n", end)  # the terminator line goes with its body
+        drop.append((start, len(command) if newline < 0 else newline + 1))
+        if piece.kind == "expand":
+            extra.extend(inner for inner, _span in sinks._iter_expansions(piece.text))
+    if not drop:
+        return command, extra
+    kept: list[str] = []
+    cursor = 0
+    for start, end in sorted(drop):
+        kept.append(command[cursor:start])
+        cursor = end
+    kept.append(command[cursor:])
+    return "".join(kept), extra
 
 
 #: A shell redirection word as the tokeniser yields it: an optional fd number
@@ -822,32 +1045,97 @@ def _package_scripts(directory: str | None) -> dict[str, str] | None:
     return None
 
 
+def _segment_text(tokens: list[str]) -> str:
+    """A segment as the classifier read it, for the refusal's ``matched:``."""
+    return shlex.join(tokens).replace(_SUBST, "$(…)")
+
+
+def _shell_c_index(args: list[str]) -> int | None:
+    """The index in ``args`` of a ``bash -c`` command string, if any."""
+    script = _shell_c_string(args)
+    if script is None:
+        return None
+    flag = next(i for i, a in enumerate(args) if a[:1] == "-" and a[1:2] != "-" and "c" in a[1:])
+    return flag + 1
+
+
+def _executed_substitutions(segments: list[list[str]], count: int) -> list[bool]:
+    """Per masked ``$(…)`` body, in order: is its OUTPUT run as shell?
+
+    True for ``eval "$(…)"``, a ``bash -c "$(…)"`` string and a substitution
+    in command position (``$(cat <<EOF…)``): there, a heredoc fed to ``cat``
+    inside the substitution is the script, so its body stays classified. Any
+    other argument (``git commit -m "$(cat <<'EOF'…)"``) is data. When the
+    placeholders cannot be matched to the bodies one-to-one (a redirection
+    operand dropped one), every body counts as executed: the old behaviour.
+    """
+    flags: list[bool] = []
+    for segment in segments:
+        stripped = _strip_wrappers(segment)
+        offset = len(segment) - len(stripped)
+        program = os.path.basename(stripped[0]) if stripped else ""
+        c_index = _shell_c_index(stripped[1:]) if program in _SHELLS else None
+        for position, token in enumerate(segment):
+            local = position - offset  # index in `stripped`; negative in the wrapper prefix
+            run = (
+                local == 0
+                or (program == "eval" and local > 0)
+                or (c_index is not None and local == c_index + 1)
+            )
+            flags.extend([run] * token.count(_SUBST))
+    return flags if len(flags) == count else [True] * count
+
+
 def _classify_command(
-    command: str, cwd: str | None, depth: int, seen: _Seen = frozenset()
+    command: str,
+    cwd: str | None,
+    depth: int,
+    seen: _Seen = frozenset(),
+    *,
+    keep_heredocs: bool = False,
+    trace: list[str] | None = None,
 ) -> str | None:
     """Heavy reason, :data:`_LONG_LIVED`, a :data:`_HEAVY_LONG_LIVED` verdict,
     or None for a whole command line.
 
     Every segment is classified: a long-lived segment no longer hides a heavy
     one beside it (``pnpm build && pnpm dev`` is heavy AND long-lived).
+    Heredoc bodies that are data are dropped first (:func:`_strip_data_heredocs`)
+    unless ``keep_heredocs``: this text is a substitution whose output is run.
+    ``trace``, when given, receives the segment that produced the heavy reason
+    (the innermost substitution body's own segment when that decided).
     """
     if depth > _MAX_DEPTH:
         return _shallow_guess(command)
     heavy: str | None = None
+    matched = ""
     long_lived = False
+    extra: list[str] = []
+    if not keep_heredocs:
+        command, extra = _strip_data_heredocs(command)
     command, bodies = _mask_substitutions(command)
-    for body in bodies:
+    segments = _segments(command)
+    executed = _executed_substitutions(segments, len(bodies)) if bodies else []
+    nested = [(body, run) for body, run in zip(bodies, executed)] + [(t, False) for t in extra]
+    for body, run in nested:
         # `$(pnpm build)` still runs the build; only its heaviness counts, since
         # a watcher's output can never be substituted (it would never end).
-        heavy = heavy or _unpack(_classify_command(body, cwd, depth + 1, seen))[0]
-    for segment in _segments(command):
+        sub: list[str] = []
+        reason = _unpack(
+            _classify_command(body, cwd, depth + 1, seen, keep_heredocs=run, trace=sub)
+        )[0]
+        if heavy is None and reason is not None:
+            heavy, matched = reason, (sub[0] if sub else body)
+    for segment in segments:
         if segment[0] in ("cd", "pushd"):
             cwd = _cd(cwd, segment[1:])
             continue
         reason, lived = _unpack(_classify_segment(segment, cwd, depth, seen))
         long_lived = long_lived or lived
-        if heavy is None:
-            heavy = reason
+        if heavy is None and reason is not None:
+            heavy, matched = reason, _segment_text(segment)
+    if trace is not None and heavy is not None:
+        trace.append(matched)
     if long_lived:
         return _HEAVY_LONG_LIVED + heavy if heavy else _LONG_LIVED
     return heavy
@@ -1007,6 +1295,35 @@ def _task_names(args: list[str]) -> list[str]:
     return names
 
 
+#: ``make`` options that take a separate value (``-C dir``, ``-j 4``): inside
+#: a bundle of short flags, the rest of the bundle is that value.
+_MAKE_VALUE_FLAGS = frozenset("CfIoWjlE")
+_MAKE_DRY_RUN_LONG = frozenset({"--dry-run", "--just-print", "--recon", "--question"})
+
+
+def _make_dry_run(args: list[str]) -> bool:
+    """``make -n|-q|--dry-run|--just-print|--recon|--question``: nothing runs.
+
+    Why (node2, 2026-12-10): ``make -n test`` only PRINTS the recipe, yet was
+    classed ``make test`` and queued. ``-n`` may sit in a bundle (``-nk``,
+    ``-kn``); a bundle letter that takes a value ends the bundle (``-C n`` /
+    ``-Cn`` is the directory ``n``, ``-j4`` four jobs). Limit: make still runs
+    ``+``-prefixed recipe lines under ``-n``; those are rare and not modelled.
+    """
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in _MAKE_DRY_RUN_LONG:
+            return True
+        if arg.startswith("-") and not arg.startswith("--"):
+            for letter in arg[1:]:
+                if letter in ("n", "q"):
+                    return True
+                if letter in _MAKE_VALUE_FLAGS:
+                    break
+    return False
+
+
 def _classify_segment(
     tokens: list[str], cwd: str | None, depth: int = 0, seen: _Seen = frozenset()
 ) -> str | None:
@@ -1035,6 +1352,9 @@ def _classify_segment(
     if program in _SHELLS:
         script = _shell_c_string(args)
         return _classify_command(script, cwd, depth + 1, seen) if script is not None else None
+    if program == "eval":
+        # `eval "pnpm build"` runs its words joined by spaces, as `bash -c` does.
+        return _classify_command(" ".join(args), cwd, depth + 1, seen) if args else None
     if program == "run_bounded.py" or (
         _PYTHON.fullmatch(program) and args[:1] and os.path.basename(args[0]) == "run_bounded.py"
     ):
@@ -1102,6 +1422,8 @@ def _classify_segment(
         return _classify_segment(rest, cwd, depth + 1, seen) if rest else None
     if native := _classify_native_mobile(program, args):
         return native
+    if program == "make" and _make_dry_run(args):
+        return None
     if program == "make" and any(a.startswith("test") for a in args if not a.startswith("-")):
         return "make test"
     if program == "affected_tests.py" or (
@@ -1331,6 +1653,17 @@ def is_heavy(
     unquoted newlines, and a loop/branch body (``do``/``then``/``else``/``if``
     …) is classified by the command after its reserved word.
 
+    Text that is DATA is not a command: a heredoc body or here-string fed to
+    anything but a shell (``gh pr comment --body-file - <<'EOF'``, ``git commit
+    -F -``, ``python3 - <<'EOF'``) and a quoted argument (``git commit -m "…make
+    test…"``) stay light, while ``bash <<EOF``, ``sh -s``, ``cat <<EOF | sh``,
+    ``bash -c "…"`` and ``eval "$(cat <<EOF…)"`` run their text and are
+    classified (:func:`_strip_data_heredocs`). A Python body that itself calls
+    ``subprocess.run(["pytest", "tests/"])`` is light by design: only shell is
+    read. ``make -n|-q`` (dry run) runs no recipe and is light; a pytest target
+    held in a variable (``pytest "$T"``) is unknowable, so it stays heavy. The
+    result's ``matched`` names the segment that decided.
+
     Classified by what actually runs: wrappers (``cd x &&``, env assignments,
     ``timeout N``, ``nice``, ``taskset``, ``chrt``, ``prlimit``, ``xvfb-run``,
     ``corepack``, ``systemd-run … --``, ``scripts/run_bounded.py … --``,
@@ -1354,10 +1687,22 @@ def is_heavy(
     """
     if memory_mb is not None and memory_mb >= HEAVY_MEMORY_MB_THRESHOLD:
         return HeavyClass(f"memory_mb={int(memory_mb)}")
-    reason, long_lived = _unpack(_classify_command(command, cwd, 0))
+    trace: list[str] = []
+    reason, long_lived = _unpack(_classify_command(command, cwd, 0, trace=trace))
     if reason is None:
         return None
-    return HeavyClass(reason, long_lived=long_lived, polls_lease=polls_lease(command))
+    return HeavyClass(
+        reason,
+        long_lived=long_lived,
+        polls_lease=polls_lease(command),
+        matched=clip_matched(trace[0] if trace else ""),
+    )
+
+
+def clip_matched(text: str) -> str:
+    """``text`` on one line, clipped to :data:`MATCHED_CHARS` with an ellipsis."""
+    flat = text.replace("\r", "").replace("\n", "\\n").strip()
+    return flat if len(flat) <= MATCHED_CHARS else flat[: MATCHED_CHARS - 1] + "…"
 
 
 #: A lease READ: ``lop|lo|local-operator [options] services [heavy] status``.
@@ -1985,7 +2330,11 @@ class Refusal:
 
 
 def refusal_message(
-    holders: Iterable[Holder], waited: float, reason: str, wait_seconds: float | None = None
+    holders: Iterable[Holder],
+    waited: float,
+    reason: str,
+    wait_seconds: float | None = None,
+    matched: str = "",
 ) -> str:
     """The refusal once the QUEUE bound ran out.
 
@@ -1994,10 +2343,15 @@ def refusal_message(
     the old message blaming the wrong bound). So the remedy names the queue
     bound and its owner, the operator's harness environment, not a parameter
     the agent could change.
+
+    ``matched`` (:attr:`HeavyClass.matched`) quotes the segment that made the
+    line heavy: "pytest <directory>" alone did not show that a heredoc body or
+    a ``"$T"`` target was the trigger (node2, 2026-12-10).
     """
     bound = f"{wait_seconds if wait_seconds is not None else waited:g}"
+    named = f"{reason}; matched: {clip_matched(matched)}" if matched.strip() else reason
     return (
-        f"HEAVY JOB QUEUE FULL: this command ({reason}) waited {int(waited)}s, the "
+        f"HEAVY JOB QUEUE FULL: this command ({named}) waited {int(waited)}s, the "
         f"queue limit ({HEAVY_JOBS_WAIT_SECONDS_ENV}={bound}s), for the machine-wide "
         "heavy-job slot and did not get it.\n"
         f"Held by: {describe_holders(holders)}.\n"
@@ -2027,6 +2381,7 @@ async def acquire(
     sleep: Callable[[float], Awaitable[Any]] | None = None,
     label: str | None = None,
     environ: Mapping[str, str] | None = None,
+    matched: str = "",
 ) -> Lease | InheritedLease | Refusal | None:
     """Wait up to ``wait_seconds`` for a slot.
 
@@ -2038,7 +2393,8 @@ async def acquire(
     (:func:`inherited_lease`, read from ``environ``, default this process's
     environment) it returns that :class:`InheritedLease` at once, with a
     ``nested`` audit line, instead of queueing behind its own ancestor (the
-    2026-11-20 deadlock, see :data:`HEAVY_LEASE_INHERITED_ENV`).
+    2026-11-20 deadlock, see :data:`HEAVY_LEASE_INHERITED_ENV`). ``matched``
+    is the heavy segment the refusal quotes (:attr:`HeavyClass.matched`).
     """
     if sleep is None:
         import asyncio
@@ -2078,7 +2434,7 @@ async def acquire(
                 memory_mb=memory_mb,
                 holders=[holder.pid for holder in holders],
             )
-            return Refusal(refusal_message(holders, waited, reason, wait_seconds), holders)
+            return Refusal(refusal_message(holders, waited, reason, wait_seconds, matched), holders)
         if on_wait is not None and waited - last_note >= 1.0:
             last_note = waited
             on_wait(queued_line(read_holders(directory), waited))

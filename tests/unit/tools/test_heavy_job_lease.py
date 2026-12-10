@@ -921,6 +921,147 @@ def test_only_a_glued_ampersand_joins_a_redirection() -> None:
     assert heavy_lease._segments("echo '&>f' x") == [["echo", "&>f", "x"]]
 
 
+# -- data text is not a command (node2, 2026-12-10) ----------------------------
+#
+# Each sighting was refused after a 900 s queue wait: heredoc bodies were
+# classified as command lines whatever program read them. Each was heavy on
+# main (eb9e399a8) and must be light.
+DATA_HEREDOCS = [
+    # 1. A PR comment whose body mentions a directory pytest (and an apostrophe).
+    "gh pr comment 5044 --body-file - <<'EOF'\n### Targeted test evidence\n"
+    "pytest tests/unit -n 0 passed; don't re-run.\nEOF",
+    # 2. A Python script whose string literal holds an affected_tests command
+    #    (the apostrophe flipped the old line lexer's quote state).
+    "python3 - <<'EOF'\nNOTE = '''\nThe gate's evidence comes from:\n"
+    "scripts/affected_tests.py --since origin/main --evidence\n'''\nprint(NOTE)\nEOF",
+    # 3. A commit message naming a pytest command on its own line.
+    "git commit -F - <<'EOF'\nfix(heavy): x\n\nEvidence:\n  pytest -n 0 tests/unit/tools\nEOF",
+    # The same message through the `-m "$(cat <<'EOF' … )"` spelling.
+    "git commit -m \"$(cat <<'EOF'\nfix: x\n\npytest tests/ and make test\nEOF\n)\"",
+    # A data body written to a file the line never runs.
+    "cat > /tmp/notes.md <<'EOF'\npytest tests/ is the next step\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", DATA_HEREDOCS)
+def test_heredoc_body_fed_to_a_non_shell_is_data(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None, command
+
+
+#: Data that was light on main too, pinned so it stays light.
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr comment 1 --body "Ran pytest tests/ and make test; all green."',
+        "git commit -m 'fix: keep make test light'",
+        'git commit -m "chore: make test-affected and pnpm build pass"',
+        'echo "next: pnpm build && pytest tests/"',
+        # A here-string fed to a non-shell.
+        "python3 <<< \"print('pytest tests/')\"",
+        "grep -c x <<< 'make test'",
+        # By design: the classifier reads shell, not Python, so a Python body
+        # that SPAWNS pytest is light (documented in is_heavy).
+        'python3 - <<\'EOF\'\nimport subprocess\nsubprocess.run(["pytest", "tests/"])\nEOF',
+    ],
+)
+def test_quoted_data_arguments_are_light(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None, command
+
+
+#: Text a shell EXECUTES stays classified: a heredoc or here-string fed to a
+#: shell, a shell reading a pipe, `bash -c` / `eval` of a substitution, and a
+#: body written to a script the same line runs.
+EXECUTED_HEREDOCS = [
+    ("bash <<'EOF'\npytest tests/\nEOF", "pytest <directory>"),
+    ("sh -s <<EOF\necho start\nmake test\nEOF", "make test"),
+    ("bash -c \"$(cat <<'EOF'\npytest tests/\nEOF\n)\"", "pytest <directory>"),
+    ('eval "$(cat <<EOF\npnpm build\nEOF\n)"', "pnpm build"),
+    ("cat <<'EOF' | sh\npytest tests/\nEOF", "pytest <directory>"),
+    ("cat <<'EOF' | xargs -I{} sh -c '{}'\nmake test\nEOF", "make test"),
+    ("source /dev/stdin <<'EOF'\npytest tests/\nEOF", "pytest <directory>"),
+    ("sudo bash <<'EOF'\npnpm build\nEOF", "pnpm build"),
+    ("bash 2>&1 <<'EOF' # run it\npytest tests/\nEOF", "pytest <directory>"),
+    ("cat > /tmp/r.sh <<'EOF'\npytest tests/\nEOF\nbash /tmp/r.sh", "pytest <directory>"),
+    # Light on main (the here-string was dropped as a redirection operand).
+    ('bash <<< "pytest tests/"', "pytest <directory>"),
+    # An UNQUOTED data body still runs its substitutions.
+    ("cat <<EOF\nbuilt: $(pnpm build)\nEOF", "pnpm build"),
+    # A data heredoc never hides the commands after it.
+    ("cat > /tmp/n.md <<'EOF'\nnotes\nEOF\npytest tests/", "pytest <directory>"),
+    # Unreadable (unterminated) heredoc: classified as before.
+    ("cat <<'EOF'\npytest tests/", "pytest <directory>"),
+    # Executed quoted text keeps its classification.
+    ('bash -c "cd x && pytest tests/"', "pytest <directory>"),
+    ("sh -c 'make test'", "make test"),
+    ('eval "pnpm build"', "pnpm build"),  # light on main: eval was not read
+]
+
+
+@pytest.mark.parametrize("command,reason", EXECUTED_HEREDOCS)
+def test_text_a_shell_executes_stays_classified(command: str, reason: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass(reason), command
+
+
+#: `make -n|-q` and their long forms print or query, and run no recipe.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "make -n test",
+        "make -nk test",
+        "make -kn test-all",
+        "make --dry-run test",
+        "make --just-print test",
+        "make --recon test",
+        "make -q test",
+        "make --question test-affected",
+        "cd x && make -n test-affected",
+    ],
+)
+def test_make_dry_run_is_light(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command", ["make -j4 test", "make test-affected", "make -C n test", "make -k test"]
+)
+def test_make_that_runs_recipes_stays_heavy(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("make test"), command
+
+
+def test_variable_pytest_target_stays_heavy_and_is_named() -> None:
+    """By design: a target in a variable is unknowable, so it stays heavy, and
+    ``matched`` now shows the variable segment rather than only the reason."""
+    verdict = heavy_lease.is_heavy('T=tests/unit/x.py\npytest -n 0 "$T"')
+    assert verdict == heavy_lease.HeavyClass("pytest <directory>")
+    assert verdict is not None and verdict.matched == "pytest -n 0 '$T'"
+    loop = heavy_lease.is_heavy("for f in a.py b.py; do pytest -n 0 $f; done")
+    assert loop is not None and loop.matched == "do pytest -n 0 '$f'"
+
+
+def test_matched_names_the_deciding_segment() -> None:
+    shell_fed = heavy_lease.is_heavy("echo hi && bash <<'EOF'\nls\npytest tests/\nEOF")
+    assert shell_fed is not None and shell_fed.matched == "pytest tests/"
+    substituted = heavy_lease.is_heavy("echo $(pnpm build) && ls")
+    assert substituted is not None and substituted.matched == "pnpm build"
+    assert heavy_lease.is_heavy("ls", memory_mb=4096) == heavy_lease.HeavyClass("memory_mb=4096")
+    long_body = "pytest " + " ".join(f"tests/unit/dir{n}" for n in range(40))
+    clipped = heavy_lease.is_heavy(long_body)
+    assert clipped is not None and len(clipped.matched) == heavy_lease.MATCHED_CHARS
+    assert clipped.matched.endswith("…") and "\n" not in clipped.matched
+
+
+def test_refusal_quotes_the_matched_segment() -> None:
+    text = heavy_lease.refusal_message((), 900, "pytest <directory>", 900, "pytest -n 0 '$T'")
+    assert text.startswith(
+        "HEAVY JOB QUEUE FULL: this command (pytest <directory>; matched: pytest -n 0 '$T') "
+        "waited 900s"
+    )
+    # Callers that pass no segment (`lop services heavy wait`) keep the old text.
+    assert heavy_lease.refusal_message((), 5, "lop services heavy wait", 5).startswith(
+        "HEAVY JOB QUEUE FULL: this command (lop services heavy wait) waited 5s"
+    )
+
+
 def test_shallow_guess_judges_pytest_like_a_resolved_one() -> None:
     assert heavy_lease._shallow_guess("x -- python -m pytest -q tests/unit") == (
         "pytest <directory>"
@@ -1164,6 +1305,23 @@ def test_heavy_command_is_refused_when_the_slot_stays_held(lease_env: Path) -> N
     assert result.is_error
     assert "HEAVY JOB QUEUE FULL" in text and f"sess-xyz/{os.getpid()} (pnpm build)" in text
     assert "ran" not in text.split("Held by")[0]
+
+
+def test_bash_refusal_names_the_matched_segment(lease_env: Path) -> None:
+    """The real bash path: the refusal quotes the segment that made it heavy.
+
+    `false &&` keeps the probe inert should the slot ever be free: the pytest
+    segment is classified (every segment is) but can never run.
+    """
+    held = heavy_lease.try_acquire(lease_env, 1, session_id="sess-xyz", command="pnpm build")
+    assert held is not None
+    try:
+        result = _bash({"command": 'T=tests/unit/x.py; false && pytest -n 0 "$T"'})
+    finally:
+        held.release()
+    text = _text(result)
+    assert result.is_error
+    assert "this command (pytest <directory>; matched: pytest -n 0 '$T') waited" in text
 
 
 def test_heavy_command_queues_then_runs_and_releases(lease_env: Path, tmp_path: Path) -> None:

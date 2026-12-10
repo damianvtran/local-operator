@@ -3031,6 +3031,8 @@ async def _acquire_heavy_lease(
         settings.slots,
         wait_seconds=settings.wait_seconds,
         reason=heavy.reason,
+        # Redacted like the preview: the refusal quotes it back to the agent.
+        matched=_redact_tool_text(heavy.matched, context),
         session_id=str(session_id or ""),
         command=preview,
         # The ceiling this command runs under, for the audit trail; None when
