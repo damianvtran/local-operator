@@ -1152,6 +1152,95 @@ def read_team_state(session_dir: Path) -> TeamState | None:
     )
 
 
+def recorded_team_attached(session_dir: Path, team: str) -> bool | None:
+    """Rule 1 of the attachment verdict: the runtime's own record, when it is about ``team``.
+
+    A ``team-state.json`` record about the SAME name always decides, ``True``
+    or ``False``, even over a stale refusal receipt (it is the runtime's own
+    journal of the restore's verdict). A record about another name, an
+    unreadable one, or none is ``None``: no claim, and the only case
+    :func:`refused_team_sessions` may then speak to.
+
+    Shared by the owner relay (``RelayPeerCatalog._row_binding``) and the
+    ``sessions`` tool's local rows, so one device never gives two answers about
+    the same session depending on who asked.
+    """
+    if not team:
+        return None
+    state = read_team_state(session_dir)
+    if state is not None and state.team == team:
+        return state.attached
+    return None
+
+
+def refused_team_sessions(root: Path, candidates: Mapping[str, str]) -> set[str]:
+    """Rule 2 of the attachment verdict: ids a CURRENT refusal receipt marks detached.
+
+    ``candidates`` maps session id -> team NAME, and must hold only teamed
+    sessions with NO record about that team (rule 1 already decided the
+    others, and always wins). A session is returned when the owner's current,
+    unresolved refusal receipt (``NotificationStore.current_team_restore_claims``,
+    cleared only by a successful reattach) names the team id the session's own
+    recorded binding gives for that very name (``recorded_team_restore_id``,
+    the join the receipt's writer used). A legacy sidecar with no recorded
+    binding resolves to ``""`` and never matches.
+
+    NEVER the reverse: no receipt is not evidence of attachment, so a session
+    absent from the answer stays no claim. COST: one store read for the whole
+    batch, none for an empty one; the binding read runs only for the rare id
+    that holds a receipt. Never raises: an unreadable store or binding is no
+    claim, like an absent record. Imports stay local so callers that never
+    list a teamed session pay nothing.
+    """
+    if not candidates:
+        return set()
+    from local_operator.network.move_team import recorded_team_restore_id
+    from local_operator.notifications.store import NotificationStore
+
+    try:
+        claims = NotificationStore(root).current_team_restore_claims(list(candidates))
+    except Exception:  # noqa: BLE001 — an unavailable receipt read is no claim
+        return set()
+    detached: set[str] = set()
+    for session_id, claim in claims.items():
+        team = candidates.get(session_id)
+        if not team:
+            continue
+        try:
+            team_id = recorded_team_restore_id(root / "sessions" / session_id, team)
+        except Exception:  # noqa: BLE001 — an unreadable binding is no claim
+            continue
+        if team_id and claim.team_id == team_id:
+            detached.add(session_id)
+    return detached
+
+
+def team_attachment_verdicts(root: Path, teams: Mapping[str, str]) -> dict[str, bool]:
+    """Both rules over a batch of ``session id -> team name``: only ids with a claim.
+
+    Rule 1 (:func:`recorded_team_attached`) per session, then rule 2
+    (:func:`refused_team_sessions`) once for the ids rule 1 left unclaimed, so a
+    listing pays at most ONE receipt read. Teamless entries are skipped. An id
+    absent from the answer is no claim and must print as it did before the
+    rules existed. The relay applies the same two rules in two passes (its rows
+    are cached between them); this is the single-pass form for a reader that
+    holds its rows whole, such as the ``sessions`` tool's local listing.
+    """
+    verdicts: dict[str, bool] = {}
+    unrecorded: dict[str, str] = {}
+    for session_id, team in teams.items():
+        if not session_id or not team:
+            continue
+        attached = recorded_team_attached(root / "sessions" / session_id, team)
+        if attached is None:
+            unrecorded[session_id] = team
+        else:
+            verdicts[session_id] = attached
+    for session_id in refused_team_sessions(root, unrecorded):
+        verdicts[session_id] = False
+    return verdicts
+
+
 def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
     """Record whether ``team`` is in force in this session; ``team=""`` withdraws.
 
