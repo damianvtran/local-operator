@@ -3032,7 +3032,9 @@ async def _acquire_heavy_lease(
         wait_seconds=settings.wait_seconds,
         reason=heavy.reason,
         # Redacted like the preview: the refusal quotes it back to the agent.
-        matched=_redact_tool_text(heavy.matched, context),
+        # Redact the FULL segment, then clip: a secret cut by the clip no
+        # longer matches the redactor (agent review round 1, S-2).
+        matched=heavy_lease.clip_matched(_redact_tool_text(heavy.matched_full, context)),
         session_id=str(session_id or ""),
         command=preview,
         # The ceiling this command runs under, for the audit trail; None when

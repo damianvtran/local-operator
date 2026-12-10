@@ -93,6 +93,7 @@ from and never capped by the command's own ``timeout``).
 from __future__ import annotations
 
 import configparser
+import functools
 import json
 import math
 import os
@@ -103,7 +104,15 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    NamedTuple,
+)
 
 from local_operator import heavy_audit
 from local_operator.atomic_files import atomic_write_text
@@ -207,7 +216,15 @@ class HeavyClass:
     #: quotes it so an agent can see WHICH text was the trigger: a heredoc body
     #: or a ``"$T"`` target reads as "pytest <directory>" otherwise (node2,
     #: 2026-12-10). Not part of equality: it explains the verdict, it is not one.
-    matched: str = field(default="", compare=False)
+    #: Out of ``repr`` (agent review round 1, S-7): it is unredacted command
+    #: text, and a ``%r`` in a log line must not carry it.
+    matched: str = field(default="", compare=False, repr=False)
+    #: :attr:`matched` UNCLIPPED. Anything shown to the agent must redact THIS
+    #: and clip afterwards (``clip_matched(redact(matched_full))``): clipping
+    #: first cut a registered secret at character 120, and the cut prefix no
+    #: longer matched the redactor, so 19 of its 32 characters leaked (agent
+    #: review round 1, S-2).
+    matched_full: str = field(default="", compare=False, repr=False)
 
     def label(self, command: str) -> str:
         """The holder label: the segment that made the line heavy, else argv[0].
@@ -550,95 +567,573 @@ def _logical_lines(command: str) -> list[str] | None:
     return lines
 
 
-#: Paths through which a shell reads its own stdin as a script.
-_STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "-"})
+#: Every shell (and shell-like runner) name the heredoc rules treat as "runs
+#: text as commands". Wider than :data:`_SHELLS`, which is what the segment
+#: classifier re-reads as ``-c`` strings: here a name only has to make the rule
+#: KEEP a body, so an extra entry can only err heavy (agent review round 1, m1).
+_ANY_SHELL = frozenset(_SHELLS) | {
+    "fish",
+    "ash",
+    "mksh",
+    "busybox",
+    "tcsh",
+    "csh",
+    "yash",
+    "posh",
+    "pwsh",
+    "nu",
+    "elvish",
+    "xonsh",
+}
+
+#: Programs whose presence ANYWHERE in a line (any stage, any ``$(…)`` depth)
+#: makes every heredoc on it executable in principle, so nothing is stripped:
+#: each runs text or a variable it did not get as a literal (``eval "$x"``,
+#: ``source f``, ``xargs``/``parallel`` lines, ``su``'s shell, ``builtin
+#: eval``), re-binds what a name runs (``alias``, ``hash -p``), or defers it
+#: (``trap``, ``coproc``). Fail closed: an entry can only keep a body
+#: (agent review round 1, S-1/M1/m2).
+_OPAQUE_PROGRAMS = frozenset(
+    {"eval", "source", ".", "xargs", "parallel", "su", "alias", "builtin", "hash"}
+    | {"trap", "coproc", "fc", "case", "function", "select"}
+)
+
+#: ``git`` subcommands that read stdin (or nothing) as DATA and never run it:
+#: a message (``commit``/``tag``/``notes -F -``), a patch (``apply``, ``am``),
+#: an object or index stream (``hash-object --stdin``, ``mktree``,
+#: ``update-index``, ``cat-file --batch``, ``fast-import``…) or trailers.
+#: An allowlist, not a denylist: ``git <alias>`` may be a ``!sh`` alias and
+#: ``bisect run``, ``rebase --exec``, ``filter-branch``, ``submodule foreach``,
+#: ``difftool``/``mergetool`` run commands, so any subcommand not named here
+#: keeps the body (classified, as on main). ``git -c …`` / ``--config-env`` /
+#: ``--exec-path`` can re-point ``core.sshCommand``, ``core.pager``, a hook
+#: path or an alias at a program, so they keep the body too (see
+#: :func:`_git_reads_data`). Hooks ``commit``/``am`` fire are unrelated to the
+#: body and run exactly as without a heredoc.
+_GIT_DATA_SUBCOMMANDS = frozenset(
+    {"commit", "commit-tree", "tag", "notes", "apply", "am", "add", "rm"}
+    | {"hash-object", "mktree", "mktag", "update-index", "update-ref", "cat-file"}
+    | {"check-ignore", "check-attr", "interpret-trailers", "stripspace", "mailinfo"}
+    | {"mailsplit", "fast-import", "checkout-index", "unpack-objects", "index-pack"}
+    | {"pack-objects"}
+)
+#: ``git`` global options that take a separate value (skipped to the subcommand).
+_GIT_VALUE_OPTIONS = frozenset({"-C", "--git-dir", "--work-tree", "--namespace"})
+
+#: ``gh`` command groups that send stdin to GitHub as data (``pr comment
+#: --body-file -``, ``api --input -``, ``secret set`` from stdin). Not ``gh
+#: alias`` (``--shell`` aliases), ``gh extension`` or an unknown name, which
+#: may be a shell alias or an extension binary: those keep the body.
+_GH_DATA_COMMANDS = frozenset(
+    {"pr", "issue", "api", "release", "gist", "secret", "variable", "label", "repo"}
+    | {"workflow", "run", "search", "project", "ruleset", "cache"}
+)
+
+#: Process-spawning constructs per interpreter family. A heredoc or
+#: here-string an interpreter reads AS ITS PROGRAM (``python3 - <<'EOF'``,
+#: ``cat <<EOF | node -``) is stripped only when its body matches none of
+#: these; a match classifies the WHOLE call heavy (release owner, PR #5057
+#: round 1): the classifier reads shell, so a body that starts processes is
+#: the one shape it cannot see through. A deliberately loose TOKEN scan, not a
+#: parse: a match inside a string or comment also counts (fail closed).
+#: ``pytest.main``/``unittest.main`` run a suite IN-PROCESS, the same load
+#: as spawning one, so they count as well. The
+#: interpreter options that load other code (``-c``, ``-m``, ``-e``,
+#: ``--require``…) are refused before this scan, see :func:`_interpreter`.
+_INTERPRETER_SPAWN = {
+    "python": re.compile(
+        r"\b(?:subprocess|Popen|popen|os\.system|(?<![\w.])system\s*\(|os\.exec\w*|os\.spawn\w*"
+        r"|posix_spawn\w*|fork\w*\s*\(|pty|runpy|multiprocessing|create_subprocess_\w+"
+        r"|importlib|__import__|(?<![\w.])exec\s*\(|(?<![\w.])eval\s*\(|execfile|ctypes"
+        r"|pexpect|pytest\.main|unittest\.main)"
+    ),
+    "node": re.compile(
+        r"\b(?:child_process|execSync|execFile\w*|spawn\w*|fork\s*\(|exec\s*\("
+        r"|eval\s*\(|Function\s*\(|vm|worker_threads|process\.binding|dlopen)\b"
+    ),
+    "ruby": re.compile(
+        r"`|%x|\b(?:system|exec|spawn|fork|Open3|popen\w*|PTY|eval|instance_eval"
+        r"|class_eval|load|require|syscall)\b"
+    ),
+    "perl": re.compile(r"`|\bqx\b|\b(?:system|exec|fork|open[23]?|IPC|eval|do|require|syscall)\b"),
+}
+
+#: Programs that consume stdin as plain DATA (they print, count, filter,
+#: store or upload it, and never run it). The rule is an ALLOWLIST: a heredoc
+#: or here-string body is dropped only when the stage it feeds, and every
+#: stage it is piped on to, is one of these (or an interpreter whose body
+#: passes :data:`_INTERPRETER_SPAWN`). Anything else (an unknown program, a
+#: container or sandbox runner such as ``docker exec -i``/``nsenter``/
+#: ``bwrap``, ``ssh``, ``run_bounded.py``, a function) keeps the body,
+#: classified as command lines as on main (agent review round 1, S-1/M1).
+#: Per entry: ``cat``/``tee`` copy it (``tee``/``>`` targets are checked
+#: against the rest of the line, see :func:`_strip_data_heredocs`);
+#: ``wc``/``head``/``tail``/``base64``/``jq``/``grep`` read or transform it;
+#: ``sort`` unless ``--compress-program`` (runs a program); ``sed`` only
+#: with ``-n`` and no ``e``/``w`` command letter (``e`` executes the pattern
+#: space, ``w`` writes a file); ``curl`` only when stdin is the upload
+#: (``--data @-``, ``-T -``); ``mail`` unless ``-~`` (tilde escapes run
+#: commands); ``git``/``gh`` per their own lists above.
+_DATA_PROGRAMS = frozenset(
+    {"cat", "tee", "wc", "head", "tail", "base64", "jq", "grep", "egrep", "fgrep"}
+    | {"sort", "sed", "curl", "mail", "mailx", "git", "gh"}
+)
+
+#: ``#`` opening a comment inside a ``$(…)`` group: the body lexer here does
+#: not model comments (``$(: # )`` ends at a LATER ``)`` in bash), so a group
+#: holding one keeps its body (agent review round 1, S-5).
+_GROUP_COMMENT = re.compile(r"(?:^|[\s;&|()])#")
+#: ``/dev/fd/N`` and ``/proc/<pid>/fd/N``: a descriptor a heredoc may be on.
+_FD_PATH = re.compile(r"/dev/fd/|/proc/[^/\s]+/fd/")
+#: ``{name}`` before a redirection: bash allocates a descriptor into ``name``.
+_FD_VARIABLE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+#: Write targets that store nothing a later command could run.
+_NULL_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+#: Recursion bound for ``$(…)`` texts read for opaque executors; deeper is opaque.
+_OPAQUE_DEPTH = 8
 #: Redirections whose operand is a file the stage WRITES (a script it may run).
 _WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>"})
+#: Reserved words that open, continue or close a compound command.
+_COMPOUND_OPEN = frozenset({"{", "if", "while", "until", "for"})
+_COMPOUND_CLOSE = frozenset({"}", "fi", "done", "esac"})
 
 
-def _shell_reads_stdin(args: list[str]) -> bool:
-    """Whether ``bash|sh|zsh <args>`` (no ``-c``) runs its stdin as a script.
-
-    ``bash``, ``bash -s [args]``, ``bash -lx`` and ``bash /dev/stdin`` do; a
-    script-file positional (``bash run.sh``) makes stdin that script's DATA.
-    """
+def _git_reads_data(args: list[str]) -> bool:
+    """``git <args>`` is a subcommand in :data:`_GIT_DATA_SUBCOMMANDS`, with no
+    global option that can point git at a program."""
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg in ("-o", "+o"):
+        if arg == "-c" or arg.startswith(("--config-env", "--exec-path", "-c")):
+            return False
+        if arg in _GIT_VALUE_OPTIONS:
             i += 2
             continue
-        if arg in ("--", "-"):
-            following = args[i + 1 : i + 2]
-            return not following or following[0] in _STDIN_PATHS
-        if arg.startswith("--"):
+        if arg.startswith("-"):
             i += 1
             continue
-        if arg[:1] in ("-", "+") and len(arg) > 1:
-            if arg[0] == "-" and "s" in arg[1:]:
-                return True  # `-s`: the remaining words are arguments, stdin the script
+        return arg in _GIT_DATA_SUBCOMMANDS
+    return False
+
+
+def _gh_reads_data(args: list[str]) -> bool:
+    """``gh <args>`` is a command group in :data:`_GH_DATA_COMMANDS`."""
+    i = 0
+    while i < len(args):
+        if args[i] in ("-R", "--repo"):
+            i += 2
+            continue
+        if args[i].startswith("-"):
             i += 1
             continue
-        return arg in _STDIN_PATHS
-    return True
+        return args[i] in _GH_DATA_COMMANDS
+    return False
 
 
-def _runs_stdin(words: list[str], depth: int = 0) -> bool:
-    """Whether the simple command ``words`` EXECUTES what arrives on its stdin.
+def _interpreter(program: str, args: list[str]) -> str | None:
+    """The family (key of :data:`_INTERPRETER_SPAWN`) when ``program args``
+    reads its PROGRAM from stdin (``python3 -``, ``python3``, ``node -``,
+    ``perl``), else None. Only plain flags are accepted: an option that runs
+    or loads other code (``-c``, ``-m``, ``-e``, ``-r``, ``-M``, ``--import``…)
+    or a script positional (stdin is then that script's data, and the script
+    is unknown) is not an interpreter-reads-heredoc shape."""
+    if _PYTHON.fullmatch(program):
+        family, plain, valued = "python", re.compile(r"-[uBEIsSqObv]+|-OO"), ("-X", "-W")
+    elif program in ("node", "nodejs"):
+        family, plain, valued = "node", re.compile(r"--no-\w[\w-]*|--input-type=\w+"), ()
+    elif program == "ruby":
+        family, plain, valued = "ruby", re.compile(r"-[wWvd]+"), ()
+    elif program == "perl":
+        family, plain, valued = "perl", re.compile(r"-[wWtTls]+"), ()
+    else:
+        return None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-":
+            return family
+        if arg in valued:
+            i += 2
+            continue
+        if arg == "--" or plain.fullmatch(arg):
+            i += 1
+            continue
+        return None
+    return family
 
-    The shells (``bash``, ``sh -s``, ``zsh``…, also under ``sudo``), ``xargs
-    <shell>``, ``source /dev/stdin`` and ``eval``; a ``bash -c`` string that
-    itself does one of those. A program word that is a variable or a
-    substitution (``$SHELL``, ``$(which bash)``) cannot be named, so it counts as
-    a shell: an unknown consumer errs toward classifying the text.
+
+def _data_program(tokens: list[str]) -> str | None:
+    """``"data"`` when the simple command ``tokens`` (wrappers already
+    stripped) only consumes stdin as data, an interpreter family when it reads
+    stdin as its program, else None (keep the body). See :data:`_DATA_PROGRAMS`."""
+    if not tokens:
+        return None
+    program, args = os.path.basename(tokens[0]), tokens[1:]
+    if tokens[0] != program and program in _DATA_PROGRAMS and "/" in tokens[0]:
+        return None  # `./cat`, `bin/gh`: a local file named like a data program
+    family = _interpreter(program, args)
+    if family is not None:
+        return family
+    if program not in _DATA_PROGRAMS:
+        return None
+    flags = [a for a in args if a.startswith("-")]
+    operands = [a for a in args if not a.startswith("-")]
+    if program == "git":
+        ok = _git_reads_data(args)
+    elif program == "gh":
+        ok = _gh_reads_data(args)
+    elif program == "sort":
+        ok = not any(a.startswith("--compress-program") for a in args)
+    elif program == "sed":
+        quiet = any(
+            a in ("--quiet", "--silent") or (not a.startswith("--") and "n" in a[1:]) for a in flags
+        )
+        ok = quiet and not any(set(a) & {"e", "w", "W"} for a in operands)
+    elif program == "curl":
+        ok = any(a.endswith("@-") for a in args) or any(
+            a in ("-T", "--upload-file") and args[i + 1 : i + 2] == ["-"] or a == "-T-"
+            for i, a in enumerate(args)
+        )
+    elif program in ("mail", "mailx"):
+        ok = "-~" not in args
+    else:
+        ok = True
+    return "data" if ok else None
+
+
+@dataclass
+class _Stage:
+    """One simple command of a lexed line, as the heredoc rules read it."""
+
+    #: Word texts (a ``$(…)`` group spelled back as ``$(…)``) and whether each
+    #: is dynamic: it holds a substitution or a ``$`` expansion.
+    words: list[tuple[str, bool]]
+    #: Its stdin is the previous stage's stdout (``a | b``).
+    piped_in: bool
+    #: Part of, or the opener/closer of, a group, subshell, loop or branch.
+    compound: bool
+    #: Files it writes through ``>``/``>>``/``&>`` redirections.
+    writes: list[str]
+    #: Its stdin is a file or descriptor (``sh < s.sh``, ``bash <&3``).
+    reads_file: bool
+    #: Its output may reach something unnamed: an output process substitution
+    #: (``tee >(bash)``), a numbered descriptor (``>&3`` after ``exec 3>
+    #: >(sh)``) or a variable target (``> "$f"``). Never a data stage.
+    opaque_output: bool = False
+
+    @functools.cached_property
+    def tokens(self) -> list[str]:
+        """The words from the real program on (:func:`_strip_wrappers`)."""
+        return _strip_wrappers([text for text, _dynamic in self.words])
+
+    @functools.cached_property
+    def kind(self) -> str | None:
+        """:func:`_data_program` of a plain stage; None for a compound one."""
+        return None if self.compound or self.opaque_output else _data_program(self.tokens)
+
+
+@dataclass
+class _Lexed:
+    """A line split into stages, its heredoc bodies and here-strings."""
+
+    stages: list[_Stage]
+    #: (stage index, body piece) per heredoc on fd 0.
+    bodies: list[tuple[int, Any]]
+    #: (stage index, word text, word piece list) per here-string on fd 0.
+    herestrings: list[tuple[int, str, Any]]
+    #: Command texts that run inside this line: ``$(…)``/``<(…)`` groups and the
+    #: expansions of unquoted heredoc bodies, read for opaque executors.
+    inner: list[str]
+    #: Something the rules do not model at all: a heredoc on another
+    #: descriptor (``exec 3<<EOF``), a function definition, unbalanced groups.
+    opaque: bool
+
+
+def _lex_stages(command: str) -> _Lexed:
+    """Split ``command`` (via ``secret_sinks._tokenize_shell``) into :class:`_Stage`s.
+
+    Pipeline continuation: a newline right after ``|``/``|&``/``&&``/``||``
+    does not end the stage (``cat <<EOF |`` + body + ``bash`` is ONE pipeline;
+    agent review round 1, S-1). Raises what the tokenizer raises.
     """
-    tokens = _strip_wrappers(words)
+    from local_operator.harness import secret_sinks as sinks
+
+    items = sinks._tokenize_shell(command)
+    stages: list[_Stage] = []
+    bodies: list[tuple[int, Any]] = []
+    herestrings: list[tuple[int, str, Any]] = []
+    inner: list[str] = []
+    opaque = False
+    words: list[tuple[str, bool]] = []
+    targets: list[str] = []
+    piped_in = compound = reads_file = opaque_output = False
+    depth = 0
+    pending: list[int] = []  # the stage index of each `<<` still awaiting its body
+    operand_of: str | None = None
+    last_op = ""
+
+    def close(*, piped: bool = False) -> None:
+        nonlocal piped_in, compound, reads_file, opaque_output
+        stages.append(
+            _Stage(words[:], piped_in, compound or depth > 0, targets[:], reads_file, opaque_output)
+        )
+        words.clear()
+        targets.clear()
+        piped_in, compound, reads_file, opaque_output = piped, False, False, False
+
+    for index, item in enumerate(items):
+        if isinstance(item, sinks._Body):
+            bodies.append((pending.pop(0) if pending else len(stages) - 1, item.piece))
+            if item.piece.kind == "expand":
+                inner.extend(text for text, _span in sinks._iter_expansions(item.piece.text))
+            continue
+        previous = items[index - 1] if index else None
+        if isinstance(item, sinks._Op):
+            text = item.text
+            if text == "\n" and last_op in ("|", "|&", "&&", "||") and not words:
+                continue  # a line continued after a pipe or list operator
+            last_op = text
+            if text in ("|", "|&"):
+                close(piped=True)
+            elif text in sinks._STAGE_ENDS:
+                if text == "(":
+                    following = items[index + 1] if index + 1 < len(items) else None
+                    if isinstance(following, sinks._Op) and following.text == ")":
+                        opaque = True  # `f() { …; }`: a function definition
+                    depth += 1
+                    compound = True
+                close()
+                if text == ")":
+                    depth -= 1
+                    opaque = opaque or depth < 0
+                if text == ";;":
+                    opaque = True
+            elif text in sinks._REDIRECTS:
+                operand_of = text
+                fd = (
+                    previous.pieces[-1].text
+                    if isinstance(previous, sinks._Word) and previous.span[1] == item.span[0]
+                    else ""
+                )
+                if text in ("<<", "<<-", "<<<") and (
+                    (fd.isdigit() and fd != "0") or _FD_VARIABLE.fullmatch(fd)
+                ):
+                    opaque = True  # `exec 3<<EOF`, `cmd {fd}<<EOF`: not stdin
+                if text in ("<<", "<<-"):
+                    pending.append(len(stages))
+                if text in ("<", "<&", "<>"):
+                    reads_file = True
+            continue
+        last_op = ""
+        if command.startswith("#", item.span[0]):
+            continue  # a comment
+        text = "".join(
+            f"$({piece.text})" if piece.kind == "subst" else piece.text for piece in item.pieces
+        )
+        dynamic = any(
+            piece.kind == "subst" or (piece.kind == "expand" and "$" in piece.text)
+            for piece in item.pieces
+        )
+        inner.extend(piece.text for piece in item.pieces if piece.kind == "subst")
+        if _FD_PATH.search(text):
+            opaque = True
+        if any(
+            piece.kind == "subst" and command.startswith(">(", piece.span[0])
+            for piece in item.pieces
+        ):
+            opaque_output = True  # `tee >(bash)`, `> >(sh)`
+        if operand_of is not None:
+            if operand_of in _WRITE_REDIRECTS:
+                targets.append(text)
+                opaque_output = opaque_output or dynamic
+            elif operand_of == ">&" and text not in ("1", "2", "-"):
+                # `>&3`: wherever descriptor 3 points; `>&file` is a file.
+                targets.append(text)
+                opaque_output = opaque_output or dynamic or text.isdigit()
+            elif operand_of == "<<<":
+                herestrings.append((len(stages), text, item.pieces))
+            operand_of = None
+            continue
+        following = items[index + 1] if index + 1 < len(items) else None
+        if (
+            isinstance(following, sinks._Op)
+            and following.text in sinks._REDIRECTS
+            and following.span[0] == item.span[1]
+            and (text.isdigit() or text.startswith("{"))
+        ):
+            continue  # the `2` of `2>&1`, the `{fd}` of `{fd}<<EOF`: a descriptor
+        if not words:
+            if text in _COMPOUND_OPEN:
+                depth += 1
+            if text in _COMPOUND_CLOSE:
+                depth -= 1
+                opaque = opaque or depth < 0
+            if text in _COMPOUND_OPEN | _COMPOUND_CLOSE | _RESERVED_WORDS:
+                compound = True
+        words.append((text, dynamic))
+    close()
+    return _Lexed(stages, bodies, herestrings, inner, opaque or depth != 0)
+
+
+def _stage_is_opaque(stage: _Stage) -> bool:
+    """Whether ``stage`` runs text the heredoc rules cannot follow, see
+    :data:`_OPAQUE_PROGRAMS` (agent review round 1, S-1/M1/M2/m1-m3)."""
+    tokens = stage.tokens
     if not tokens:
         return False
-    if tokens[0].startswith("$") or _SUBST in tokens[0]:
+    offset = len(stage.words) - len(tokens)
+    if stage.words[offset][1]:
+        return True  # `$cmd`, `"$(which bash)"`, `${arr[@]}` in command position
+    program, args = os.path.basename(tokens[0]), tokens[1:]
+    if program in _OPAQUE_PROGRAMS:
         return True
-    program, args = os.path.basename(tokens[0]), tokens[1:]
     if program in ("sudo", "doas"):
-        return any(os.path.basename(arg) in _SHELLS for arg in args)
-    if program in _SHELLS:
-        script = _shell_c_string(args)
-        if script is None:
-            return _shell_reads_stdin(args)
-        return depth < 2 and any(_runs_stdin(seg, depth + 1) for seg in _segments(script))
-    if program in ("source", "."):
-        return bool(args) and args[0] in _STDIN_PATHS
-    if program == "xargs":
-        return any(os.path.basename(arg) in _SHELLS for arg in args)
-    return program == "eval"
+        return any(
+            a in ("--shell", "--login")
+            or (a[:1] == "-" and a[1:2] != "-" and set(a[1:]) & {"s", "i"})
+            for a in args
+        ) or any(os.path.basename(a) in _ANY_SHELL for a in args)
+    if program == "make":
+        return any(
+            a in ("-f-", "--file=-", "--makefile=-")
+            or (a in ("-f", "--file", "--makefile") and args[i + 1 : i + 2] == ["-"])
+            for i, a in enumerate(args)
+        )
+    if program in _ANY_SHELL:
+        # `| bash`, `sh < s.sh`, `bash -c "$S"`, `bash "$f"`, `bash <(…)`.
+        return (
+            stage.piped_in
+            or stage.reads_file
+            or any(dynamic for _text, dynamic in stage.words[offset + 1 :])
+        )
+    return False
 
 
-def _runs_script(words: list[str]) -> str | None:
-    """The script FILE ``words`` executes (``bash f``, ``source f``, ``./f``), if any."""
-    tokens = _strip_wrappers(words)
-    if not tokens:
-        return None
-    program, args = os.path.basename(tokens[0]), tokens[1:]
-    if program in ("source", "."):
-        return args[0] if args else None
-    if program in _SHELLS:
-        if _shell_c_string(args) is not None or _shell_reads_stdin(args):
-            return None
-        i = 0
-        while i < len(args):
-            if args[i] in ("-o", "+o"):
-                i += 2
-            elif args[i][:1] in ("-", "+"):
-                i += 1
-            else:
-                return args[i]
-        return None
-    return tokens[0]  # `./run.sh`, `/tmp/x/run.sh`
+class _Files(NamedTuple):
+    """What a line may RUN as a script file, for the ``cat > f <<EOF`` rule."""
+
+    #: Every name (basename) a non-data stage mentions, at any ``$(…)`` depth.
+    mentioned: frozenset[str]
+    #: Something runs SOME script (``./x``, ``sh f``, ``docker run img sh
+    #: /x/f``): then every written file counts as run.
+    runs_files: bool
 
 
-def _strip_data_heredocs(command: str) -> tuple[str, list[str]]:
+def _files(lexed: _Lexed) -> _Files:
+    """:class:`_Files` over ``lexed`` and every ``$(…)`` text it runs.
+
+    ``cp s.sh t.sh && bash t.sh`` is both a mention and a run; a later ``git
+    add notes.md`` is neither (``git`` is a data program).
+    """
+    mentioned: set[str] = set()
+    runs_files = False
+    for stage in _all_stages(lexed):
+        tokens = stage.tokens
+        if not tokens or stage.kind == "data":
+            continue
+        if "/" in tokens[0] or any(os.path.basename(t) in _ANY_SHELL for t in tokens):
+            runs_files = True
+        for text, _dynamic in stage.words:
+            mentioned.update(os.path.basename(part) for part in re.split(r"[\s=<>:,;'\"]", text))
+    mentioned.discard("")
+    return _Files(frozenset(mentioned), runs_files)
+
+
+def _consumers(stages: list[_Stage], files: _Files) -> list[list[str] | None]:
+    """Per stage: the interpreter families that read its stdin as a PROGRAM
+    (``[]`` for plain data), or None when its stdin may run as commands, so a
+    body fed to it is kept. One backward pass (S-4: a per-body scan of every
+    later stage was quadratic).
+
+    None when the stage, or any stage it is piped on to, is not on
+    :data:`_DATA_PROGRAMS` (or an interpreter), or when it writes a file
+    (``>``, ``tee f``) the line may run (:class:`_Files`).
+    """
+    downstream: list[list[str] | None] = [None] * len(stages)
+    tail: list[str] | None = []
+    for index in range(len(stages) - 1, -1, -1):
+        downstream[index] = tail
+        kind = stages[index].kind
+        if not stages[index].piped_in:
+            tail = []
+        elif tail is not None and kind is not None:
+            tail = tail + [kind] if kind != "data" else tail
+        else:
+            tail = None
+    result: list[list[str] | None] = []
+    for stage, after in zip(stages, downstream):
+        kind = stage.kind
+        if kind is None or after is None:
+            result.append(None)
+            continue
+        written = [t for t in stage.writes if t not in _NULL_TARGETS]
+        if os.path.basename(stage.tokens[0]) == "tee":
+            written += [t for t in _positionals(stage.tokens[1:]) if t not in _NULL_TARGETS]
+        if written and (
+            files.runs_files or any(os.path.basename(t) in files.mentioned for t in written)
+        ):
+            result.append(None)
+            continue
+        result.append(([] if kind == "data" else [kind]) + after)
+    return result
+
+
+def _line_is_opaque(lexed: _Lexed, files: _Files, level: int = 0) -> bool:
+    """Whether ``lexed`` holds an opaque executor (:func:`_stage_is_opaque`),
+    in a stage, a ``$(…)`` text it runs, or a heredoc body / here-string it
+    KEEPS (one :func:`_consumers` does not clear as data: that text runs as
+    commands, so a ``x=$(cat <<E…); eval "$x"`` inside ``bash <<EOF`` counts).
+    A kept here-string holding a substitution is opaque too (``sh <<<
+    "$(cat <<EOF…)"`` runs the substitution's output). Deeper than
+    :data:`_OPAQUE_DEPTH` is opaque; a kept body that does not lex as shell
+    raises, and the caller then strips nothing.
+    """
+    if lexed.opaque or any(_stage_is_opaque(stage) for stage in lexed.stages):
+        return True
+    if level >= _OPAQUE_DEPTH:
+        return bool(lexed.inner or lexed.bodies or lexed.herestrings)
+    consumers = _consumers(lexed.stages, files)
+    for stage, _text, pieces in lexed.herestrings:
+        if consumers[stage] is None and any(piece.kind == "subst" for piece in pieces):
+            return True
+    texts = list(lexed.inner)
+    texts += [piece.text for stage, piece in lexed.bodies if consumers[stage] is None]
+    return any(_line_is_opaque(_lex_stages(text), files, level + 1) for text in texts)
+
+
+def _all_stages(lexed: _Lexed, level: int = 0) -> list[_Stage]:
+    """``lexed``'s stages plus those of every ``$(…)`` text it runs (bounded)."""
+    found = list(lexed.stages)
+    if level < _OPAQUE_DEPTH:
+        for text in lexed.inner:
+            found.extend(_all_stages(_lex_stages(text), level + 1))
+    return found
+
+
+class _HeredocScan(NamedTuple):
+    """What :func:`_strip_data_heredocs` found."""
+
+    #: The line with its DATA bodies removed.
+    command: str
+    #: Extra command texts to classify: the ``$(…)`` groups of a stripped
+    #: unquoted body and each here-string that is not data.
+    extra: list[str]
+    #: Nothing could be stripped safely; heredocs inside ``$(…)`` texts are
+    #: kept as well (``x=$(cat <<EOF…); eval "$x"``).
+    keep_nested: bool
+    #: ``(reason, matched)`` when an interpreter reads a heredoc that spawns
+    #: processes (:data:`_INTERPRETER_SPAWN`): the whole call is heavy.
+    spawn: tuple[str, str] | None = None
+
+
+#: An interpreter reading a heredoc as its program, somewhere in an unlexable line.
+_INTERPRETER_HEREDOC = re.compile(r"\b(?:python[\d.]*|node|nodejs|ruby|perl)\b[^\n]*<<")
+
+
+def _strip_data_heredocs(command: str) -> _HeredocScan:
     """``command`` without the heredoc bodies that are DATA, plus extra command
     texts to classify: the ``$(…)``/backtick groups of an UNQUOTED data body
-    (the shell still runs those) and each here-string fed to a shell.
+    (the shell still runs those) and each here-string that is not data.
 
     Why (node2, 2026-12-10): heredoc bodies were classified as command lines,
     so a PR comment (``gh pr comment --body-file - <<'EOF'`` mentioning
@@ -646,122 +1141,100 @@ def _strip_data_heredocs(command: str) -> tuple[str, list[str]]:
     ``affected_tests.py --evidence`` and a ``git commit -F - <<'EOF'`` message
     naming a pytest command were each refused after a 900 s queue wait.
 
-    Rule: a body is data unless the program it feeds runs it as shell, see
-    :func:`_runs_stdin` (``bash <<EOF``, ``sh -s``, ``cat <<EOF | sh``,
-    ``xargs sh``, ``source /dev/stdin``), or the stage writes it to a file that
-    the same line then runs (``cat > t.sh <<EOF … bash t.sh``). Data bodies are
-    removed with their terminator line; the opener line stays. Another
-    interpreter's body (``python3 - <<'EOF'``, even one that calls
-    ``subprocess.run(["pytest", "tests/"])``) is data by design: the classifier
-    reads shell, not Python. A heredoc inside ``$(…)`` is not this level's: the
-    caller classifies that body on its own, keeping its heredocs when the
-    substitution's OUTPUT is executed (``eval "$(cat <<EOF…)"``, ``bash -c
-    "$(cat <<EOF…)"``; see :func:`_executed_substitutions`).
+    Rule, FAIL CLOSED (agent review round 1, S-1/M1/M2): a body or here-string
+    is removed ONLY when (a) the stage it feeds is a plain simple command (not
+    a group, subshell, loop, branch or function) whose program is on
+    :data:`_DATA_PROGRAMS`, and so is every stage it is piped on to; (b) no
+    stage of the whole line, at any ``$(…)`` depth, is an opaque executor
+    (:func:`_stage_is_opaque`, :func:`_lex_stages`); (c) a file the stage
+    writes (``cat > f``, ``tee f``) is named by no other non-data stage and
+    the line runs no script file. Every other body stays and is classified as
+    command lines exactly as on main: an unknown program, a container or
+    sandbox runner, ``ssh``. An interpreter reading the body as its program
+    (``python3 - <<'EOF'``) is data unless the body matches
+    :data:`_INTERPRETER_SPAWN`, which makes the whole call heavy.
 
     Lexing reuses :func:`local_operator.harness.secret_sinks._tokenize_shell`
-    (not :func:`local_operator.divergence._strip_heredocs`, which is not
-    quote-aware and would swallow the lines after an ``echo "<<EOF"``; nor
-    ``code_requests.detect``'s scanner, which drops every body without saying
-    which command owned it): it yields each body with the stage that opened it,
-    its span and whether its delimiter was quoted, and it RAISES on anything it
-    cannot read (an unterminated heredoc or quote), in which case nothing is
-    stripped and the line is classified as before. Imported lazily: only a
+    (quote-aware, yields each body with the stage that opened it), which
+    RAISES on anything it cannot read; then, and on a too-deep nesting, nothing
+    is stripped. All work is linear in the line (S-4). Imported lazily: only a
     line containing ``<<`` pays for it.
     """
     if "<<" not in command:
-        return command, []
+        return _HeredocScan(command, [], False)
     from local_operator.harness import secret_sinks as sinks
 
     try:
-        items = sinks._tokenize_shell(command)
+        return _strip_lexed(command, sinks)
     except (sinks._LexFault, RecursionError):
-        return command, []
-    stages: list[list[str]] = []
-    pipelines: list[int] = []
-    writes: list[list[str]] = []
-    words: list[str] = []
-    targets: list[str] = []
-    pipeline = 0
-    pending: list[int] = []  # the stage index of each `<<` still awaiting its body
-    bodies: list[tuple[int, Any]] = []
-    herestrings: list[tuple[int, str]] = []
-    operand_of: str | None = None
+        # Unreadable: keep everything, as main did; and an interpreter heredoc
+        # that names a spawn anywhere is heavy (the body cannot be isolated).
+        spawn = None
+        if _INTERPRETER_HEREDOC.search(command):
+            for family, pattern in _INTERPRETER_SPAWN.items():
+                if found := pattern.search(command):
+                    spawn = (f"{family} heredoc spawning a process", _line_at(command, found))
+                    break
+        return _HeredocScan(command, [], True, spawn)
 
-    def close() -> None:
-        stages.append(words[:])
-        pipelines.append(pipeline)
-        writes.append(targets[:])
-        words.clear()
-        targets.clear()
 
-    for index, item in enumerate(items):
-        if isinstance(item, sinks._Body):
-            bodies.append((pending.pop(0) if pending else len(stages) - 1, item.piece))
-            continue
-        if isinstance(item, sinks._Op):
-            if item.text in ("|", "|&"):
-                close()
-            elif item.text in sinks._STAGE_ENDS:
-                close()
-                pipeline += 1
-            elif item.text in sinks._REDIRECTS:
-                operand_of = item.text
-                if item.text in ("<<", "<<-"):
-                    pending.append(len(stages))
-            continue
-        text = "".join(
-            f"$({piece.text})" if piece.kind == "subst" else piece.text for piece in item.pieces
-        )
-        if operand_of is not None:
-            if operand_of in _WRITE_REDIRECTS:
-                targets.append(text)
-            elif operand_of == "<<<":
-                herestrings.append((len(stages), text))
-            operand_of = None
-            continue
-        following = items[index + 1] if index + 1 < len(items) else None
-        if command.startswith("#", item.span[0]):
-            continue  # a comment
-        if (
-            isinstance(following, sinks._Op)
-            and following.text in sinks._REDIRECTS
-            and following.span[0] == item.span[1]
-            and (text.isdigit() or text.startswith("{"))
-        ):
-            continue  # the `2` of `2>&1`: a descriptor, not an argument
-        words.append(text)
-    close()
-    scripts = {os.path.normpath(s) for stage in stages if (s := _runs_script(stage)) is not None}
+def _line_at(text: str, found: re.Match[str]) -> str:
+    """The line of ``text`` holding ``found``, for ``matched:``."""
+    start = text.rfind("\n", 0, found.start()) + 1
+    end = text.find("\n", found.end())
+    return text[start : len(text) if end < 0 else end].strip()
 
-    def executed(stage: int) -> bool:
-        piped = range(stage, len(stages))
-        if any(pipelines[j] == pipelines[stage] and _runs_stdin(stages[j]) for j in piped):
-            return True
-        written = list(writes[stage])
-        program = _strip_wrappers(stages[stage])[:1]
-        if program and os.path.basename(program[0]) == "tee":
-            written += _positionals(_strip_wrappers(stages[stage])[1:])
-        return any(os.path.normpath(path) in scripts for path in written)
 
-    extra = [text for stage, text in herestrings if executed(stage)]
+def _strip_lexed(command: str, sinks: Any) -> _HeredocScan:
+    """The body of :func:`_strip_data_heredocs`, inside its lex-fault guard."""
+    lexed = _lex_stages(command)
+    files = _files(lexed)
+    if _line_is_opaque(lexed, files):
+        extra = [text for _stage, text, _pieces in lexed.herestrings]
+        return _HeredocScan(command, extra, True)
+    consumed = _consumers(lexed.stages, files)
+    spawn: tuple[str, str] | None = None
+
+    def spawns(families: list[str], text: str) -> tuple[str, str] | None:
+        for family in families:
+            if found := _INTERPRETER_SPAWN[family].search(text):
+                return (f"{family} heredoc spawning a process", _line_at(text, found))
+        return None
+
+    extra: list[str] = []
+    for stage, text, pieces in lexed.herestrings:
+        families = consumed[stage]
+        if families is None:
+            extra.append(text)
+        elif families:
+            literal = "".join(piece.text for piece in pieces if piece.kind != "subst")
+            spawn = spawn or spawns(families, literal)
     drop: list[tuple[int, int]] = []
-    for stage, piece in bodies:
-        if executed(stage):
+    for stage, piece in lexed.bodies:
+        families = consumed[stage]
+        if families is None:
             continue
+        groups = (
+            [inner for inner, _span in sinks._iter_expansions(piece.text)]
+            if piece.kind == "expand"
+            else []
+        )
+        if any(_GROUP_COMMENT.search(group) for group in groups):
+            continue  # S-5: a `#` this lexer does not model; keep the body
+        spawn = spawn or spawns(families, piece.text)
         start, end = piece.span
         newline = command.find("\n", end)  # the terminator line goes with its body
         drop.append((start, len(command) if newline < 0 else newline + 1))
-        if piece.kind == "expand":
-            extra.extend(inner for inner, _span in sinks._iter_expansions(piece.text))
+        extra.extend(groups)
     if not drop:
-        return command, extra
+        return _HeredocScan(command, extra, False, spawn)
     kept: list[str] = []
     cursor = 0
     for start, end in sorted(drop):
         kept.append(command[cursor:start])
         cursor = end
     kept.append(command[cursor:])
-    return "".join(kept), extra
+    return _HeredocScan("".join(kept), extra, False, spawn)
 
 
 #: A shell redirection word as the tokeniser yields it: an optional fd number
@@ -1112,11 +1585,19 @@ def _classify_command(
     long_lived = False
     extra: list[str] = []
     if not keep_heredocs:
-        command, extra = _strip_data_heredocs(command)
+        command, extra, keep_nested, spawn = _strip_data_heredocs(command)
+        if spawn is not None:
+            # An interpreter heredoc that starts processes: heavy as a whole.
+            heavy, matched = spawn
+    else:
+        keep_nested = True
     command, bodies = _mask_substitutions(command)
     segments = _segments(command)
     executed = _executed_substitutions(segments, len(bodies)) if bodies else []
-    nested = [(body, run) for body, run in zip(bodies, executed)] + [(t, False) for t in extra]
+    # `keep_nested`: the line was opaque or unreadable, so a heredoc inside a
+    # substitution is kept too (`x=$(cat <<EOF…); eval "$x"`).
+    nested = [(body, run or keep_nested) for body, run in zip(bodies, executed)]
+    nested += [(text, keep_nested) for text in extra]
     for body, run in nested:
         # `$(pnpm build)` still runs the build; only its heaviness counts, since
         # a watcher's output can never be substituted (it would never end).
@@ -1296,8 +1777,10 @@ def _task_names(args: list[str]) -> list[str]:
 
 
 #: ``make`` options that take a separate value (``-C dir``, ``-j 4``): inside
-#: a bundle of short flags, the rest of the bundle is that value.
-_MAKE_VALUE_FLAGS = frozenset("CfIoWjlE")
+#: a bundle of short flags, the rest of the bundle is that value. ``O`` takes
+#: an attached one (``-Onone`` is ``--output-sync=none``, which runs recipes;
+#: agent review round 1, m4).
+_MAKE_VALUE_FLAGS = frozenset("CfIoWjlEO")
 _MAKE_DRY_RUN_LONG = frozenset({"--dry-run", "--just-print", "--recon", "--question"})
 
 
@@ -1307,8 +1790,13 @@ def _make_dry_run(args: list[str]) -> bool:
     Why (node2, 2026-12-10): ``make -n test`` only PRINTS the recipe, yet was
     classed ``make test`` and queued. ``-n`` may sit in a bundle (``-nk``,
     ``-kn``); a bundle letter that takes a value ends the bundle (``-C n`` /
-    ``-Cn`` is the directory ``n``, ``-j4`` four jobs). Limit: make still runs
-    ``+``-prefixed recipe lines under ``-n``; those are rare and not modelled.
+    ``-Cn`` is the directory ``n``, ``-j4`` four jobs).
+
+    Limit (agent review round 1, S-6): even under ``-n`` GNU make RUNS every
+    recipe line that is ``+``-prefixed or contains ``$(MAKE)``/``${MAKE}``, so
+    ``$(MAKE) -C sub && pytest tests/`` in a recipe really runs pytest. This
+    flag test alone cannot see that; the caller also reads the makefile, see
+    :func:`_makefile_recurses`, and keeps such a dry run heavy.
     """
     for arg in args:
         if arg == "--":
@@ -1321,6 +1809,61 @@ def _make_dry_run(args: list[str]) -> bool:
                     return True
                 if letter in _MAKE_VALUE_FLAGS:
                     break
+    return False
+
+
+#: A recipe line GNU make runs even under ``-n``: ``+``-prefixed (after any
+#: ``@``/``-``) or naming ``$(MAKE)``/``${MAKE}``.
+_MAKE_RUNS_UNDER_DRY_RUN = re.compile(r"^\t(?:[@\-\s]*\+|.*\$[({]MAKE[)}])", re.MULTILINE)
+
+
+def _makefile_recurses(args: list[str], cwd: str | None) -> bool:
+    """Whether the makefile ``make <args>`` reads (``-f``/``--file``, else the
+    first of ``GNUmakefile``/``makefile``/``Makefile`` in ``-C`` dir or
+    ``cwd``) has a recipe line that runs under ``-n``
+    (:data:`_MAKE_RUNS_UNDER_DRY_RUN`). Cheap by contract, like
+    :func:`_package_scripts`: one bounded read, no ``make`` subprocess. Not
+    followed: ``include``d files and a custom ``.RECIPEPREFIX``. A makefile too
+    large to read counts as recursing (fail closed); none at all, as not (make
+    then fails before any recipe).
+    """
+    directory = Path(cwd or ".").expanduser()
+    files: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        value = args[i + 1] if i + 1 < len(args) else ""
+        if arg in ("-C", "--directory"):
+            directory, i = directory / value, i + 2
+            continue
+        if arg in ("-f", "--file", "--makefile"):
+            files.append(value)
+            i += 2
+            continue
+        if arg.startswith("--directory="):
+            directory = directory / arg.split("=", 1)[1]
+        elif arg.startswith(("--file=", "--makefile=")):
+            files.append(arg.split("=", 1)[1])
+        elif arg.startswith("-C") and len(arg) > 2:
+            directory = directory / arg[2:]
+        elif arg.startswith("-f") and len(arg) > 2:
+            files.append(arg[2:])
+        i += 1
+    names = files or ["GNUmakefile", "makefile", "Makefile"]
+    for name in names:
+        path = directory / name
+        try:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > _PACKAGE_JSON_MAX_BYTES:
+                return True
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _MAKE_RUNS_UNDER_DRY_RUN.search(text):
+            return True
+        if not files:
+            break  # make reads only the first default name that exists
     return False
 
 
@@ -1422,7 +1965,7 @@ def _classify_segment(
         return _classify_segment(rest, cwd, depth + 1, seen) if rest else None
     if native := _classify_native_mobile(program, args):
         return native
-    if program == "make" and _make_dry_run(args):
+    if program == "make" and _make_dry_run(args) and not _makefile_recurses(args, cwd):
         return None
     if program == "make" and any(a.startswith("test") for a in args if not a.startswith("-")):
         return "make test"
@@ -1653,16 +2196,20 @@ def is_heavy(
     unquoted newlines, and a loop/branch body (``do``/``then``/``else``/``if``
     …) is classified by the command after its reserved word.
 
-    Text that is DATA is not a command: a heredoc body or here-string fed to
-    anything but a shell (``gh pr comment --body-file - <<'EOF'``, ``git commit
-    -F -``, ``python3 - <<'EOF'``) and a quoted argument (``git commit -m "…make
-    test…"``) stay light, while ``bash <<EOF``, ``sh -s``, ``cat <<EOF | sh``,
-    ``bash -c "…"`` and ``eval "$(cat <<EOF…)"`` run their text and are
-    classified (:func:`_strip_data_heredocs`). A Python body that itself calls
-    ``subprocess.run(["pytest", "tests/"])`` is light by design: only shell is
-    read. ``make -n|-q`` (dry run) runs no recipe and is light; a pytest target
-    held in a variable (``pytest "$T"``) is unknowable, so it stays heavy. The
-    result's ``matched`` names the segment that decided.
+    Text that is DATA is not a command: a heredoc body or here-string fed ONLY
+    to allowlisted data consumers (``gh pr comment --body-file - <<'EOF'``,
+    ``git commit -F -``, ``cat > notes.md``; :data:`_DATA_PROGRAMS`) and a
+    quoted argument (``git commit -m "…make test…"``) stay light. Every other
+    body is classified as command lines, as before: a shell, a container or
+    sandbox runner, an unknown program, any line with an opaque executor
+    (:func:`_strip_data_heredocs`, fail closed). An interpreter reading its
+    program from a heredoc (``python3 - <<'EOF'``) is light unless the body
+    names a process-spawning construct (:data:`_INTERPRETER_SPAWN`), which
+    makes the call heavy. ``make -n|-q`` (dry run) runs no recipe and is light
+    unless the makefile has recipe lines that run anyway
+    (:func:`_makefile_recurses`); a pytest target held in a variable
+    (``pytest "$T"``) is unknowable, so it stays heavy. The result's
+    ``matched``/``matched_full`` name the segment that decided.
 
     Classified by what actually runs: wrappers (``cd x &&``, env assignments,
     ``timeout N``, ``nice``, ``taskset``, ``chrt``, ``prlimit``, ``xvfb-run``,
@@ -1696,6 +2243,7 @@ def is_heavy(
         long_lived=long_lived,
         polls_lease=polls_lease(command),
         matched=clip_matched(trace[0] if trace else ""),
+        matched_full=trace[0] if trace else "",
     )
 
 

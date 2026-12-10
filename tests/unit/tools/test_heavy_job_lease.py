@@ -959,9 +959,10 @@ def test_heredoc_body_fed_to_a_non_shell_is_data(command: str) -> None:
         # A here-string fed to a non-shell.
         "python3 <<< \"print('pytest tests/')\"",
         "grep -c x <<< 'make test'",
-        # By design: the classifier reads shell, not Python, so a Python body
-        # that SPAWNS pytest is light (documented in is_heavy).
-        'python3 - <<\'EOF\'\nimport subprocess\nsubprocess.run(["pytest", "tests/"])\nEOF',
+        # A Python program from a heredoc that only builds text (release owner,
+        # PR #5057 round 1): no process-spawning construct, so light.
+        "python3 - <<'EOF'\nbody = '''## Test plan\\n- `make test-affected`\\n'''\n"
+        "open('/tmp/b.md', 'w').write(body)\nEOF",
     ],
 )
 def test_quoted_data_arguments_are_light(command: str) -> None:
@@ -1060,6 +1061,222 @@ def test_refusal_quotes_the_matched_segment() -> None:
     assert heavy_lease.refusal_message((), 5, "lop services heavy wait", 5).startswith(
         "HEAVY JOB QUEUE FULL: this command (lop services heavy wait) waited 5s"
     )
+
+
+# -- review round 1: strip only ALLOWLISTED data heredocs (fail closed) --------
+#
+# Every repro from the PR #5057 round 1 code review (M1, M2, m1-m4) and the
+# security review (S-1, S-5). Each was heavy on main (eb9e399a8) and light on
+# c1447cbe1, whose rule stripped any body it did not recognise as fed to a
+# shell; each must be heavy again. `_P` is the body bash would really run.
+_P = "pytest tests/\n"
+
+
+def _hd(prefix: str, suffix: str = "") -> str:
+    return f"{prefix} <<'EOF'\n{_P}EOF{suffix}"
+
+
+ROUND1_HEAVY = [
+    # M1: local container, sandbox and runner programs (and the repo's own wrapper).
+    pytest.param(_hd("docker run -i img sh"), id="M1-docker-run"),
+    pytest.param(_hd("docker exec -i c bash"), id="M1-docker-exec"),
+    pytest.param(_hd("docker compose run -T app sh"), id="M1-compose-run"),
+    pytest.param(_hd("podman run -i img sh"), id="M1-podman"),
+    pytest.param(_hd("lxc exec c -- sh"), id="M1-lxc"),
+    pytest.param(_hd("nsenter -t 1 -m -- bash"), id="M1-nsenter"),
+    pytest.param(_hd("chroot /x sh"), id="M1-chroot"),
+    pytest.param(_hd("unshare -r bash"), id="M1-unshare"),
+    pytest.param(_hd("bwrap --ro-bind / / bash"), id="M1-bwrap"),
+    pytest.param(_hd("firejail bash"), id="M1-firejail"),
+    pytest.param(_hd("flock /tmp/l bash"), id="M1-flock"),
+    pytest.param(_hd("pnpm exec bash"), id="M1-pnpm-exec"),
+    pytest.param(_hd("busybox sh"), id="M1-busybox"),
+    pytest.param(_hd("kubectl exec -i pod -- bash"), id="M1-kubectl"),
+    pytest.param(_hd("vagrant ssh -c bash"), id="M1-vagrant"),
+    pytest.param(_hd("scripts/run_bounded.py --memory-mb 850 -- bash"), id="M1-run-bounded"),
+    # M2: shell options that take a value.
+    pytest.param(_hd("bash -euo pipefail"), id="M2-euo-pipefail"),
+    pytest.param(_hd("bash -O extglob"), id="M2-O-extglob"),
+    pytest.param(_hd("bash --rcfile /dev/null"), id="M2-rcfile"),
+    pytest.param(_hd("bash --init-file /dev/null"), id="M2-init-file"),
+    # m1: shells the old rule did not list.
+    pytest.param(_hd("fish"), id="m1-fish"),
+    pytest.param(_hd("ash"), id="m1-ash"),
+    pytest.param(_hd("mksh"), id="m1-mksh"),
+    pytest.param(_hd("su - user"), id="m1-su-user"),
+    # m2: producer split from the consumer by a group or a variable.
+    pytest.param(f"{{ cat <<'EOF'\n{_P}EOF\n}} | bash", id="m2-brace-group-pipe"),
+    pytest.param(f"( cat <<'EOF'\n{_P}EOF\n) | bash", id="m2-subshell-pipe"),
+    pytest.param(f"while read l; do eval \"$l\"; done <<'EOF'\n{_P}EOF", id="m2-while-eval"),
+    pytest.param(f"read -r -d '' S <<'EOF'\n{_P}EOF\nbash -c \"$S\"", id="m2-read-bash-c"),
+    pytest.param(f"x=$(cat <<'EOF'\n{_P}EOF\n)\neval \"$x\"", id="m2-var-eval"),
+    pytest.param(f"x=$(cat <<'EOF'\n{_P}EOF\n)\necho \"$x\" | bash", id="m2-var-pipe-bash"),
+    # m3: other stdin executors and write-then-run paths.
+    pytest.param(f"make -f - all <<'EOF'\nall:\n\t{_P}EOF", id="m3-make-f-stdin"),
+    pytest.param(_hd("parallel"), id="m3-parallel"),
+    pytest.param(f"cat > x.sh <<'EOF'\n{_P}EOF\ncd sub && bash ../x.sh", id="m3-cd-run"),
+    pytest.param(f"cat > x.sh <<'EOF'\n{_P}EOF\nbash -c ./x.sh", id="m3-bash-c-path"),
+    pytest.param(f"install -m755 /dev/stdin x.sh <<'EOF'\n{_P}EOF\n./x.sh", id="m3-install"),
+    # S-1 (security): every shape listed.
+    pytest.param(f"while read -r l; do $l; done <<'EOF'\n{_P}EOF", id="S1-while-var"),
+    pytest.param(_hd("{ bash; }"), id="S1-brace-group"),
+    pytest.param(_hd("( bash )"), id="S1-subshell"),
+    pytest.param(_hd("if true; then bash; fi"), id="S1-if-fi"),
+    pytest.param(f"cat <<'EOF' |\n{_P}EOF\nbash", id="S1-newline-after-pipe"),
+    pytest.param(_hd("f(){ bash; }; f"), id="S1-function"),
+    pytest.param("shopt -s expand_aliases\nalias c=bash\n" + _hd("c"), id="S1-alias"),
+    pytest.param(f"builtin eval \"$(cat <<'EOF'\n{_P}EOF\n)\"", id="S1-builtin-eval"),
+    pytest.param(f"bash /dev/fd/3 3<<'EOF'\n{_P}EOF", id="S1-dev-fd"),
+    pytest.param(f"exec 3<<'EOF'\n{_P}EOF\nbash <&3", id="S1-exec-fd"),
+    pytest.param(_hd("source /proc/self/fd/0"), id="S1-proc-fd"),
+    pytest.param(f"cat > s.sh <<'EOF'\n{_P}EOF\nsh < s.sh", id="S1-sh-redirect"),
+    pytest.param(f"cat > s.sh <<'EOF'\n{_P}EOF\ncp s.sh t.sh && bash t.sh", id="S1-cp-run"),
+    pytest.param(f"cat > d/s.sh <<'EOF'\n{_P}EOF\ncd d && bash s.sh", id="S1-cd-run"),
+    pytest.param(_hd("dd of=s.sh", "\nbash s.sh"), id="S1-dd"),
+    pytest.param(_hd("cp /dev/stdin s.sh", "\nbash s.sh"), id="S1-cp-stdin"),
+    pytest.param(_hd("sudo -s"), id="S1-sudo-s"),
+    pytest.param(_hd("su -"), id="S1-su"),
+    pytest.param(_hd("ssh localhost"), id="S1-ssh-localhost"),
+    # S-5: a `#` comment inside an unquoted body's `$(…)` moves the group end.
+    pytest.param("cat <<EOF\n$(: # )\npytest tests/\n)\nEOF", id="S5-group-comment"),
+    # Fail-closed neighbours with an ALLOWLISTED producer: the consumer, a
+    # rebinding or a later run decides.
+    pytest.param(f"cat <<'EOF' | docker exec -i c sh\n{_P}EOF", id="cat-into-runner"),
+    pytest.param(f"cat > s.sh <<'EOF'\n{_P}EOF\nchmod +x s.sh && ./s.sh", id="cat-then-path"),
+    pytest.param(f"tee s.sh <<'EOF'\n{_P}EOF\nbash s.sh", id="tee-then-run"),
+    pytest.param(f"cat(){{ bash; }}; cat <<'EOF'\n{_P}EOF", id="function-named-cat"),
+    pytest.param(f"alias cat=bash; cat <<'EOF'\n{_P}EOF", id="alias-named-cat"),
+    pytest.param(f"hash -p /bin/bash cat; cat <<'EOF'\n{_P}EOF", id="hash-p-cat"),
+    pytest.param(f"git -c alias.x='!sh' x <<'EOF'\n{_P}EOF", id="git-c-alias"),
+    pytest.param(f"git bisect run sh <<'EOF'\n{_P}EOF", id="git-bisect-run"),
+    pytest.param(f"sed -n e <<'EOF'\n{_P}EOF", id="sed-e"),
+    pytest.param(f"cat {{fd}}<<'EOF'\n{_P}EOF\nbash /dev/fd/$fd", id="fd-variable"),
+    # S-1 strings not already above under a code-review id (the same strings
+    # -- `bash -O extglob`, `busybox sh`, `parallel`, the `read`/`x=$(…)`
+    # round-trips -- are the M2/M1/m3/m2 rows).
+    pytest.param(f"make -f - <<'EOF'\nall:\n\t{_P}EOF", id="S1-make-f-stdin"),
+    pytest.param(_hd("docker exec -i c sh"), id="S1-docker-exec-sh"),
+    # Same class, found while checking this fix's own code: output into an
+    # unnamed consumer, and opaque executors inside a body that is KEPT.
+    pytest.param(f"cat <<'EOF' | tee >(bash)\n{_P}EOF", id="tee-process-substitution"),
+    pytest.param(f"exec 3> >(sh)\ncat >&3 <<'EOF'\n{_P}EOF", id="cat-to-fd-3"),
+    pytest.param(f'cat > "$f" <<\'EOF\'\n{_P}EOF\nsource "$f"', id="cat-to-variable-target"),
+    pytest.param(
+        f"bash <<'OUT'\nx=$(cat <<'EOF'\n{_P}EOF\n)\neval \"$x\"\nOUT", id="eval-inside-kept-body"
+    ),
+    pytest.param(
+        f"cat <<'OUT' | docker exec -i c sh\nx=$(cat <<'EOF'\n{_P}EOF\n)\neval \"$x\"\nOUT",
+        id="eval-inside-piped-body",
+    ),
+    pytest.param(f"sh <<< \"$(cat <<'EOF'\n{_P}EOF\n)\"", id="herestring-substitution"),
+]
+
+
+@pytest.mark.parametrize("command", ROUND1_HEAVY)
+def test_round1_repros_keep_their_executed_body(command: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>"), command
+
+
+def test_make_output_sync_value_is_not_a_dry_run() -> None:
+    """m4: ``-Onone`` is ``--output-sync=none``; its ``n`` is not ``-n``."""
+    assert heavy_lease.is_heavy("make -Onone test") == heavy_lease.HeavyClass("make test")
+    assert heavy_lease.is_heavy("make -O -n test") is None
+
+
+#: Interpreters reading their PROGRAM from a heredoc or here-string: light
+#: unless the body names a process-spawning construct (release owner, PR #5057
+#: round 1). Light on main (the body was read as shell lines), heavy by design.
+SPAWNING_INTERPRETERS = [
+    ('python3 - <<\'EOF\'\nimport subprocess\nsubprocess.run(["pytest","tests/"])\nEOF', "python"),
+    ("cat <<'EOF' | python3 -\nimport os\nos.system('pytest tests/')\nEOF", "python"),
+    ("python3 <<< 'import os; os.system(\"pytest tests/\")'", "python"),
+    ("node - <<'EOF'\nrequire('child_process').execSync('pytest tests/')\nEOF", "node"),
+    ("perl <<'EOF'\nsystem('pytest tests/');\nEOF", "perl"),
+    ("ruby - <<'EOF'\nputs `pytest tests/`\nEOF", "ruby"),
+    # An in-process suite is the same load as a spawned one.
+    ("python3 - <<'EOF'\nimport pytest\npytest.main(['tests/'])\nEOF", "python"),
+    # Unreadable (unterminated): the body cannot be isolated, so a spawn
+    # anywhere on an interpreter-heredoc line is heavy.
+    ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['pytest'])", "python"),
+]
+
+
+@pytest.mark.parametrize("command,family", SPAWNING_INTERPRETERS)
+def test_interpreter_heredoc_that_spawns_is_heavy(command: str, family: str) -> None:
+    verdict = heavy_lease.is_heavy(command)
+    assert verdict == heavy_lease.HeavyClass(f"{family} heredoc spawning a process"), command
+
+
+def test_interpreter_options_that_load_code_keep_the_body() -> None:
+    """``python3 -c '…exec(stdin)…'`` reads the body as data to unknown code:
+    not an interpreter-reads-heredoc shape, so the body stays classified."""
+    command = "python3 -c 'import sys; exec(sys.stdin.read())' <<'EOF'\npytest tests/\nEOF"
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>")
+
+
+#: Allowlisted data consumers (:data:`heavy_lease._DATA_PROGRAMS`): light.
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'jq . <<\'EOF\'\n{{"a": "{_P.strip()}"}}\nEOF',
+        f"curl -s --data @- https://example.invalid <<'EOF'\n{_P}EOF",
+        f"cat > notes.md <<'EOF'\n{_P}EOF\ngit add notes.md",
+        f"cat <<'EOF' | gh pr comment 1 --body-file -\n{_P}EOF",
+        f"gh api repos/o/r/issues -X POST --input - <<'EOF'\n{_P}EOF",
+        f"git tag -a v1 -F - <<'EOF'\n{_P}EOF",
+        f"sed -n 1p <<'EOF'\n{_P}EOF",
+        f"cat <<'EOF' | sort | head -3\n{_P}EOF",
+        "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
+    ],
+)
+def test_allowlisted_data_consumers_stay_light(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None, command
+
+
+def test_make_dry_run_is_heavy_when_recipes_run_anyway(tmp_path: Path) -> None:
+    """S-6: GNU make runs ``+`` and ``$(MAKE)``/``${MAKE}`` recipe lines even
+    under ``-n``, so such a makefile keeps ``make -n`` heavy."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "Makefile").write_text("test:\n\tpytest tests/\n")
+    assert heavy_lease.is_heavy("make -n test", cwd=str(plain)) is None
+    for number, recipe in enumerate(
+        ("\t$(MAKE) -C sub && pytest tests/\n", "\t${MAKE} x\n", "\t@+pytest tests/\n")
+    ):
+        recursive = tmp_path / f"recursive{number}"
+        recursive.mkdir()
+        (recursive / "Makefile").write_text("test:\n" + recipe)
+        assert heavy_lease.is_heavy("make -n test", cwd=str(recursive)) == (
+            heavy_lease.HeavyClass("make test")
+        ), recipe
+        assert heavy_lease.is_heavy(f"make -C {recursive} -n test", cwd=str(plain)) is not None
+        assert heavy_lease.is_heavy(f"make -f {recursive}/Makefile -n test", cwd=str(plain))
+
+
+def test_deeply_nested_substitution_in_a_data_body_does_not_raise() -> None:
+    """S-3 / m5: 1000 levels of ``$(`` fell outside the lex-fault guard."""
+    assert heavy_lease.is_heavy("cat <<EOF\n" + "$(" * 1000 + "\nEOF") is None
+    balanced = "false && cat >/dev/null <<EOF\n" + "$(" * 1000 + "true" + ")" * 1000 + "\nEOF"
+    assert heavy_lease.is_heavy(balanced) is None
+
+
+def test_many_heredocs_classify_in_linear_time() -> None:
+    """S-4: a per-body scan of every later stage was quadratic (9.5 s at
+    20,000 bodies on c1447cbe1). CPU time, so a busy machine cannot flake it."""
+    command = "cat <<EOF\nhello\nEOF\n" * 20_000
+    started = time.process_time()
+    assert heavy_lease.is_heavy(command) is None
+    assert time.process_time() - started < 1.0
+
+
+def test_matched_stays_out_of_repr_and_keeps_the_full_segment() -> None:
+    """S-7 and S-2: ``repr`` carries no command text; the full segment is kept
+    so callers redact BEFORE clipping."""
+    long_body = "pytest " + " ".join(f"tests/unit/dir{n}" for n in range(40))
+    verdict = heavy_lease.is_heavy(long_body)
+    assert verdict is not None and verdict.matched_full == long_body
+    assert "tests/unit" not in repr(verdict)
+    assert verdict.matched == heavy_lease.clip_matched(long_body)
 
 
 def test_shallow_guess_judges_pytest_like_a_resolved_one() -> None:
@@ -1322,6 +1539,48 @@ def test_bash_refusal_names_the_matched_segment(lease_env: Path) -> None:
     text = _text(result)
     assert result.is_error
     assert "this command (pytest <directory>; matched: pytest -n 0 '$T') waited" in text
+
+
+@pytest.mark.parametrize(
+    "secret,registered",
+    [
+        # A registered value straddling character 120 of `matched`.
+        pytest.param("Zq7Vx2Lm9Pk4Rt8Wn3Hy6Jb1Cd5Fg0Ks", True, id="registered"),
+        # An unregistered GitHub token: only the full-length shape is redacted.
+        pytest.param("ghp_" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7d", False, id="ghp-shape"),
+    ],
+)
+def test_bash_refusal_redacts_before_clipping(
+    lease_env: Path, tmp_path: Path, secret: str, registered: bool
+) -> None:
+    """S-2: the refusal clipped ``matched`` to 120 characters BEFORE redacting
+    it, so a secret cut by the clip no longer matched the redactor and 19 of
+    its characters reached the agent. Real bash path; `false &&` keeps it inert."""
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools import builtin
+    from local_operator.variables import VariableStore
+
+    store = VariableStore(cwd=str(tmp_path))
+    if registered:
+        store.register_redaction(secret)
+    context = ToolContext(cwd=str(tmp_path), session_id="redact-clip", variables=store)
+    lead = "pytest -n 0 tests/ -k " + "a" * 72 + " --tok="
+    assert len(lead) < heavy_lease.MATCHED_CHARS < len(lead) + len(secret)
+    held = heavy_lease.try_acquire(lease_env, 1, session_id="sess-xyz", command="pnpm build")
+    assert held is not None
+
+    async def call() -> ToolResult:
+        command = f"false && {lead}{secret}"
+        return await builtin.execute_bash("t", {"command": command}, None, None, context)
+
+    try:
+        result = asyncio.run(call())
+    finally:
+        held.release()
+    text = _text(result)
+    assert result.is_error and "matched: pytest -n 0 tests/ -k aaa" in text, text
+    # No prefix of the secret survives (the shortest checked is 6 characters).
+    assert secret[:6] not in text, text
 
 
 def test_heavy_command_queues_then_runs_and_releases(lease_env: Path, tmp_path: Path) -> None:
