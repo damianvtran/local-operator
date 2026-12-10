@@ -17,6 +17,8 @@ not answer)" and the message was lost. These tests pin the replacement:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import time
@@ -1648,6 +1650,8 @@ class _QueueRig:
         capsys: pytest.CaptureFixture[str],
         name: str,
         text: str,
+        *,
+        prequeue: bool = True,
     ) -> None:
         import dataclasses
 
@@ -1692,14 +1696,33 @@ class _QueueRig:
             return verdict
 
         monkeypatch.setattr(mailqueue, "_attempt", _spy)
-        _silence(self.server_a, monkeypatch)
         capsys.readouterr()  # the rig's own pairing output
-        self.cli()
-        self.queued = json.loads(capsys.readouterr().out)
-        assert self.queued["outcome"] == "queued_for_peer", self.queued
-        self.message_id = str(self.queued["message_id"])
-        _unsilence(self.server_a)
+        self.message_id = ""
+        if prequeue:
+            _silence(self.server_a, monkeypatch)
+            self.cli()
+            self.queued = json.loads(capsys.readouterr().out)
+            assert self.queued["outcome"] == "queued_for_peer", self.queued
+            self.message_id = str(self.queued["message_id"])
+            _unsilence(self.server_a)
         self.gate = _gate_stream_send(self.server_b, self.server_a)
+
+    def direct_as_a(self) -> None:
+        """Keep the CLI's config env on A across a live attempt.
+
+        The rig serves B's sessions IN THIS PROCESS and serving the dial points
+        the config env at B; the queue the CLI writes afterwards is A's.
+        """
+        real_direct = net_cli._pilot_mailbox_direct  # noqa: SLF001
+        root = str(self.server_a.root)
+
+        async def _direct_as_a(*args: Any, **kw: Any) -> Any:
+            try:
+                return await real_direct(*args, **kw)
+            finally:
+                os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = root
+
+        self.monkeypatch.setattr(net_cli, "_pilot_mailbox_direct", _direct_as_a)
 
     @property
     def peer(self) -> str:
@@ -1862,24 +1885,56 @@ def test_a_member_removed_while_an_unconfirmed_record_waits_is_sent_nothing(
         rig.close()
 
 
-def test_a_live_send_whose_reply_is_lost_after_open_is_still_not_queued(
+def _spy_live_ids(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The message id each LIVE mailbox attempt put on the wire, in order."""
+    ids: list[str] = []
+    real = net_cli._deliver_mailbox  # noqa: SLF001
+
+    async def _spy(deliver: Any, session_id: str, peer: str, text: str, mode: Any) -> Any:
+        ids.append(str(mode.message_id))
+        return await real(deliver, session_id, peer, text, mode)
+
+    monkeypatch.setattr(net_cli, "_deliver_mailbox", _spy)
+    return ids
+
+
+def test_a_live_send_whose_reply_is_lost_is_queued_under_the_same_id_and_lands_once(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """W2-M1 (v): the CLI's own attempt keeps the base outcome — refused, NOT queued."""
-    rig = _QueueRig(request, monkeypatch, capsys, "live-lost", "the queued one")
+    """Queue on doubt (2026-12-09), DELIBERATELY REVERSING W2-M1 (v).
+
+    The owner COMMITS the live frame and its reply is lost (``peer_no_reply``):
+    the owner's answer is unknown, so the send is queued — under the very id the
+    live attempt sent, marked unconfirmed — and the replay is the owner's
+    ``duplicate``: one row. Before, this refused and asked the agent to peek
+    before retrying, which is how a busy peer's messages were lost.
+    """
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "live-lost", "lost reply", prequeue=False)
     try:
-        rig.gate["mode"] = "drop"
-        live = "sent live, its reply lost"
-        with pytest.raises(MeshRefusal) as refused:
-            rig.cli(live)
-        assert not isinstance(refused.value, net_cli._PeerSilent)  # noqa: SLF001
-        assert refused.value.code == mailqueue.CODE_PEER_NO_REPLY
-        sentence = refused.value.sentence
-        assert "did not confirm" in sentence and "before you retry" in sentence
-        assert "refused" not in sentence and "said" not in sentence
-        assert rig.pending_ids() == [rig.message_id], "the live send was queued"
+        rig.direct_as_a()
+        live_ids = _spy_live_ids(monkeypatch)
+        rig.gate["mode"] = "commit"
+        assert rig.cli() == 1
+        queued = json.loads(capsys.readouterr().out)
+        assert queued["outcome"] == "queued_for_peer", queued
+        assert rig.gate["sends"] == 1 and len(live_ids) == 1
+        # EXACTLY-ONCE rests on this: the queued copy IS the live attempt's id.
+        assert queued["message_id"] == live_ids[0], (queued, live_ids)
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1), "the owner did not commit"
+        ((_path, entry),) = mailqueue.pending(rig.server_a.root)
+        assert entry["message_id"] == live_ids[0]
+        assert entry["unconfirmed"]["attempts"] == 1  # it was handed over
+
+        rig.gate["mode"] = None
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts[-1] == ("delivered", "duplicate"), rig.verdicts
+        assert rig.pending_ids() == []
+        time.sleep(0.5)
+        assert rig.rows() == 1, "the queued copy of a landed send made a second row"
     finally:
         rig.close()
 
@@ -2247,7 +2302,8 @@ def test_the_send_mailbox_maps_the_relays_no_reply_to_its_own_code() -> None:
     with pytest.raises(MeshRefusal) as lost:
         asyncio.run(send(deliver, TARGET_SESSION, "macbook", "hi", mode))
     assert lost.value.code == mailqueue.CODE_PEER_NO_REPLY
-    assert net_cli._queue_worthy(lost.value) is False  # noqa: SLF001 — live send: not queued
+    # Queue on doubt (2026-12-09): a lost reply leaves the answer unknown.
+    assert net_cli._queue_worthy(lost.value) is True  # noqa: SLF001
     with pytest.raises(MeshRefusal) as answered:
         asyncio.run(send(owner_says_no, TARGET_SESSION, "macbook", "hi", mode))
     assert answered.value.code == "message_refused"
@@ -2441,9 +2497,11 @@ def test_w3_m1_an_identical_retry_reusing_the_queued_id_whose_reply_is_lost_is_n
 ) -> None:
     """(c) Queued id X; an IDENTICAL ``--queue`` retry reuses X; owner commits; reply lost.
 
-    The retry raises ``peer_no_reply`` (not queued again — X is already there);
-    X then expires. Before round 3 nothing marked X and the notice said "NOT
-    delivered … Send it again" about a message the owner held.
+    The retry's lost reply is doubt, so it answers ``queued_for_peer`` with
+    ``already_queued`` (2026-12-09; it raised ``peer_no_reply`` before) and is
+    NOT queued again — X is already there; X then expires. Before round 3
+    nothing marked X and the notice said "NOT delivered … Send it again" about a
+    message the owner held.
     """
     from tests.unit.network import conftest as net_fixtures
 
@@ -2461,10 +2519,11 @@ def test_w3_m1_an_identical_retry_reusing_the_queued_id_whose_reply_is_lost_is_n
 
         monkeypatch.setattr(net_cli, "_pilot_mailbox_direct", _direct_as_a)
         rig.gate["mode"] = "commit"
-        with pytest.raises(MeshRefusal) as lost:
-            rig.cli()  # identical sender, target and words: reuses X
-        assert lost.value.code == mailqueue.CODE_PEER_NO_REPLY, lost.value
-        assert rig.message_id in lost.value.sentence, "the retry did not reuse the queued id"
+        assert rig.cli() == 1  # identical sender, target and words: reuses X
+        again = json.loads(capsys.readouterr().out)
+        assert again["outcome"] == "queued_for_peer", again
+        assert again["message_id"] == rig.message_id, "the retry did not reuse the queued id"
+        assert again["already_queued"] is True
         assert rig.gate["sends"] == 1
         assert net_fixtures.wait_for(lambda: rig.rows() == 1), "the owner did not commit"
         assert rig.pending_ids() == [rig.message_id]
@@ -2590,3 +2649,311 @@ def test_m2_a_queued_copy_the_owner_refuses_for_a_missing_attachment_is_dropped(
         assert "plan.pdf" in told
     finally:
         rig.close()
+
+
+# ---------------------------------------------------------------------------
+# Queue on doubt (2026-12-09): refuse a --queue send only on POSITIVE evidence
+# ---------------------------------------------------------------------------
+#
+# The incident (v0.118.41, node2 -> the Mac): ``send(session=<id>, peer=<mac>)``
+# found a CACHED row saying unreachable; the queue was used only if a second
+# catalogue read PROVED silence, so a second read that itself timed out under
+# load answered "unreachable (asked, and it did not answer)" and nothing was
+# queued, and a peer that answered that read was refused without a live try.
+
+_UNREACHABLE = "asked, and it did not answer"
+
+
+def _cache_unreachable(rig: _QueueRig) -> None:
+    """Leave the sender's cached row for the target saying UNREACHABLE.
+
+    The row is the real one a listing read produced; only its reachability is
+    the stale memory the incident's cache held.
+    """
+    from local_operator.session import peer_rows, remote_open
+
+    root = Path(str(rig.server_a.root))
+    row = remote_open.remote_row_for(rig.created.session_id, root)
+    assert row is not None and row.reachable, row
+    peer_rows.seed_peer_row(root, row._replace(reachable=False, unreachable_reason=_UNREACHABLE))
+    cached = peer_rows.peer_session_row(rig.created.session_id, root)
+    assert cached is not None and cached.reachable is False
+
+
+def _stall_catalogue(rig: _QueueRig, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A's relay takes longer to answer a catalogue read than the client waits.
+
+    A REAL control-socket timeout (the sender's relay too loaded to answer in
+    time): the relay's own ``peer_session_rows`` handler blocks until released,
+    and the client deadline every catalogue reader shares
+    (``relay.LISTING_CLIENT_TIMEOUT_S``) is cut to one second so it expires.
+    ``state["stall"]`` toggles it; ``state["reads"]`` counts the reads that hit it.
+    """
+    import threading
+
+    server = rig.server_a
+    real = relay.RelayServer._ctl_peer_session_rows.__get__(server)  # noqa: SLF001
+    state: dict[str, Any] = {"stall": True, "reads": 0, "release": threading.Event()}
+
+    def _slow(frame: dict[str, Any]) -> Any:
+        if state["stall"]:
+            state["reads"] += 1
+            state["release"].wait(10.0)
+        return real(frame)
+
+    server.__dict__["_ctl_peer_session_rows"] = _slow
+    monkeypatch.setattr(relay, "LISTING_CLIENT_TIMEOUT_S", 1.0)
+    return state
+
+
+def _unstall(rig: _QueueRig, state: dict[str, Any]) -> None:
+    state["stall"] = False
+    state["release"].set()
+    rig.server_a.__dict__.pop("_ctl_peer_session_rows", None)
+
+
+def _log_rows(root: Path, event: str) -> list[dict[str, Any]]:
+    """The rows ``lop network log --json`` prints for ``event`` (the real reader)."""
+    args = argparse.Namespace(
+        export=None, since=None, follow=False, limit=200, network=None, json=True
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert net_cli._cmd_log(args) == 0  # noqa: SLF001
+    records = json.loads(out.getvalue())["records"]
+    del root  # read through LOCAL_OPERATOR_CONFIG_DIR, as the command does
+    return [r for r in records if r.get("event") == event]
+
+
+def test_doubt_a_failed_second_read_queues_and_the_message_lands_once(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """THE INCIDENT: cached-unreachable row + a second read that timed out -> QUEUED."""
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(
+        request, monkeypatch, capsys, "doubt-read", "held through a slow read", prequeue=False
+    )
+    stall: dict[str, Any] = {}
+    try:
+        _cache_unreachable(rig)
+        stall = _stall_catalogue(rig, monkeypatch)
+        assert rig.cli() == 1
+        queued = json.loads(capsys.readouterr().out)
+        assert queued["outcome"] == "queued_for_peer", queued
+        assert stall["reads"] >= 1, "the second read never reached the relay"
+        assert rig.gate["sends"] == 0 and rig.rows() == 0
+        assert rig.pending_ids() == [queued["message_id"]]
+
+        # The event log: one queued row with the code, why, and the elapsed time.
+        (row,) = _log_rows(rig.server_a.root, "session.send_queued")
+        assert row["session_id"] == rig.created.session_id and row["subject"] == rig.peer
+        detail = row["detail"]
+        assert detail["code"] == "peer_unreachable"
+        assert detail["basis"] == "read_failed:relay_unavailable"
+        assert detail["message_id"] == queued["message_id"]
+        assert 1.0 <= detail["elapsed_s"] < 60.0, detail  # it waited out the read
+        assert _log_rows(rig.server_a.root, "session.send_refused") == []
+
+        _unstall(rig, stall)
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts[-1] == ("delivered", "delivered"), rig.verdicts
+        assert rig.pending_ids() == []
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1)
+        time.sleep(0.5)
+        assert rig.rows() == 1
+    finally:
+        if stall:
+            _unstall(rig, stall)
+        rig.close()
+
+
+def test_doubt_an_owner_that_answered_with_a_refusal_is_refused_and_nothing_queued(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Positive evidence: the owner ANSWERED the second read with ``not_authorised``."""
+    rig = _QueueRig(
+        request, monkeypatch, capsys, "doubt-answer", "the owner says no", prequeue=False
+    )
+    try:
+        _cache_unreachable(rig)
+        refusing = _RefusingLink({"op": "error", "code": "not_authorised", "message": "refused"})
+        rig.server_a.__dict__["_ensure_link_with_reason"] = lambda _d, probe_timeout_s=None: (
+            refusing,
+            "",
+        )
+        with pytest.raises(MeshRefusal) as refused:
+            rig.cli()
+        assert not isinstance(refused.value, net_cli._PeerSilent)  # noqa: SLF001
+        assert refused.value.code == "peer_unreachable"
+        assert "NOT queued" not in refused.value.sentence  # refused outright, never tried
+        assert mailqueue.pending(rig.server_a.root) == []
+        assert rig.gate["sends"] == 0 and rig.rows() == 0
+        (row,) = _log_rows(rig.server_a.root, "session.send_refused")
+        assert row["detail"]["code"] == "peer_unreachable"
+        assert row["detail"]["elapsed_s"] >= 0.0 and row["outcome"] == "refused"
+        assert _log_rows(rig.server_a.root, "session.send_queued") == []
+    finally:
+        rig.server_a.__dict__.pop("_ensure_link_with_reason", None)
+        rig.close()
+
+
+def test_doubt_a_peer_reachable_on_the_second_read_gets_a_live_delivery(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A device that just ANSWERED is never "unreachable": re-read once, deliver live."""
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "doubt-live", "delivered live", prequeue=False)
+    try:
+        _cache_unreachable(rig)
+        rig.direct_as_a()
+        assert rig.cli() == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is True and payload["outcome"] == "delivered", payload
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1)
+        assert mailqueue.pending(rig.server_a.root) == []
+    finally:
+        rig.close()
+
+
+def test_doubt_reachable_then_a_live_attempt_that_times_out_is_queued_and_lands_once(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reachable on the second read, but the live attempt's reply times out -> QUEUED."""
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(request, monkeypatch, capsys, "doubt-stall", "stalled live", prequeue=False)
+    try:
+        _cache_unreachable(rig)
+        rig.direct_as_a()
+        live_ids = _spy_live_ids(monkeypatch)
+        monkeypatch.setattr(net_cli, "PILOT_REPLY_TIMEOUT_S", _STALL_REPLY_S)
+        rig.gate["mode"] = "stall_drop"
+        assert rig.cli() == 1
+        queued = json.loads(capsys.readouterr().out)
+        assert queued["outcome"] == "queued_for_peer", queued
+        assert rig.gate["sends"] == 1 and queued["message_id"] == live_ids[0]
+        assert rig.rows() == 0
+        (row,) = _log_rows(rig.server_a.root, "session.send_queued")
+        assert row["detail"]["code"] == "session_unreachable"
+        assert row["detail"]["basis"] == "live:silent"
+
+        rig.gate["mode"] = None
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts[-1] == ("delivered", "delivered"), rig.verdicts
+        assert rig.pending_ids() == []
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1)
+        time.sleep(0.5)
+        assert rig.rows() == 1
+    finally:
+        rig.close()
+
+
+def test_doubt_an_unresolved_id_whose_catalogue_read_failed_is_queued(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No cached row, and every catalogue read times out: QUEUED, then delivered once."""
+    from local_operator.session import peer_rows
+    from tests.unit.network import conftest as net_fixtures
+
+    rig = _QueueRig(
+        request, monkeypatch, capsys, "doubt-unres", "an id nobody could resolve", prequeue=False
+    )
+    stall: dict[str, Any] = {}
+    try:
+        peer_rows.clear_cache()
+        stall = _stall_catalogue(rig, monkeypatch)
+        assert rig.cli() == 1
+        queued = json.loads(capsys.readouterr().out)
+        assert queued["outcome"] == "queued_for_peer", queued
+        assert queued["session_id"] == rig.created.session_id and rig.rows() == 0
+        (row,) = _log_rows(rig.server_a.root, "session.send_queued")
+        assert row["detail"]["basis"] == "read_failed:relay_unavailable"
+
+        _unstall(rig, stall)
+        mailqueue.flush_once(rig.server_a)
+        assert rig.verdicts[-1] == ("delivered", "delivered"), rig.verdicts
+        assert net_fixtures.wait_for(lambda: rig.rows() == 1)
+        assert rig.pending_ids() == []
+    finally:
+        if stall:
+            _unstall(rig, stall)
+        rig.close()
+
+
+def test_doubt_never_queues_for_a_removed_member_even_when_the_read_failed(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No send authority is positive evidence: refused at once, whatever the read did.
+
+    The flush-time half (removed WHILE queued -> nothing delivered) is
+    ``test_a_member_removed_while_its_message_waits_is_sent_nothing``.
+    """
+    rig = _QueueRig(request, monkeypatch, capsys, "doubt-removed", "never queued", prequeue=False)
+    stall: dict[str, Any] = {}
+    try:
+        _cache_unreachable(rig)
+        (record,) = store.list_networks(rig.server_a.root)
+        with store.mutate(record.network_id, rig.server_a.root) as live:
+            member = live.member(rig.peer)
+            assert member is not None
+            member.removed_at = time.time()
+            member.lifecycle = "expired"
+            live.removed_ids.append(rig.peer)
+            store.save(live, rig.server_a.root)
+        stall = _stall_catalogue(rig, monkeypatch)
+        with pytest.raises(MeshRefusal) as refused:
+            rig.cli()
+        assert not isinstance(refused.value, net_cli._PeerSilent)  # noqa: SLF001
+        assert mailqueue.pending(rig.server_a.root) == []
+        assert rig.gate["sends"] == 0 and rig.rows() == 0
+        assert len(_log_rows(rig.server_a.root, "session.send_refused")) == 1
+    finally:
+        if stall:
+            _unstall(rig, stall)
+        rig.close()
+
+
+@pytest.mark.parametrize(
+    "block, failed, member, expected",
+    [
+        ({"reachable": False, "answered": True}, None, True, ("refuse", "answered")),
+        (None, ("not_authorised", "no"), True, ("refuse", "answered:not_authorised")),
+        (None, ("relay_unavailable", "slow"), True, ("queue", "read_failed:relay_unavailable")),
+        (None, ("relay_unavailable", "slow"), False, ("refuse", "no_authority")),
+        ({"reachable": False}, None, True, ("queue", "silent")),
+        ({"reachable": False}, None, False, ("refuse", "no_authority")),
+        (None, None, True, ("queue", "no_block")),
+        (None, None, False, ("refuse", "no_authority")),
+        ({"reachable": True}, None, True, ("reachable", "reachable")),
+    ],
+    ids=[
+        "owner-answered",
+        "answered-code",
+        "read-failed",
+        "read-failed-not-a-member",
+        "silent",
+        "silent-not-a-member",
+        "no-block",
+        "unknown-device",
+        "reachable",
+    ],
+)
+def test_owner_doubt_refuses_only_on_positive_evidence(
+    root: Path, block: Any, failed: Any, member: bool, expected: tuple[str, str]
+) -> None:
+    store.save(_record(peer_removed=not member), root)
+    assert net_cli._owner_doubt(block, failed, PEER, root) == expected  # noqa: SLF001

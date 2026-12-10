@@ -8228,6 +8228,16 @@ def _pilot_unresolved_detail(session_id: str, peer: str) -> tuple[str, str, bool
     of the three in which the send queue may hold the message for it.
     """
     block, refusal = _pilot_peer_block(peer)
+    return _pilot_unresolved_words(session_id, peer, block, refusal)
+
+
+def _pilot_unresolved_words(
+    session_id: str,
+    peer: str,
+    block: dict[str, Any] | None,
+    refusal: tuple[str, str] | None,
+) -> tuple[str, str, bool, str]:
+    """:func:`_pilot_unresolved_detail` over a catalogue read already made."""
     if refusal is not None:
         return refusal[0], refusal[1], False, ""
     device_id = str((block or {}).get("device_id") or "")
@@ -8617,6 +8627,40 @@ def _cmd_pilot(
     session_id: str,
     journal: dict[str, Any] | None = None,
 ) -> int:
+    """``_cmd_pilot_act``, plus the event-log row for a REFUSED send.
+
+    A queued send writes its own row where it is queued (``_queue_unanswered``);
+    every refusal that leaves a ``--send`` — including "it was NOT queued" —
+    passes here, so each refused send is one row with its code and elapsed time.
+    """
+    from local_operator.paths import config_dir
+
+    started = time.monotonic()
+    # Captured BEFORE the act: a dial served in-process may repoint the config
+    # env, and the row belongs to the device that sent.
+    root = Path(config_dir())
+    try:
+        return _cmd_pilot_act(args, verb=verb, session_id=session_id, journal=journal)
+    except _MeshRefusal as refusal:
+        if verb == "send":
+            _log_send_outcome(
+                root,
+                queued=False,
+                code=refusal.code,
+                started=started,
+                session_id=session_id,
+                subject=str(getattr(args, "peer", "") or ""),
+            )
+        raise
+
+
+def _cmd_pilot_act(
+    args: argparse.Namespace,
+    *,
+    verb: str,
+    session_id: str,
+    journal: dict[str, Any] | None = None,
+) -> int:
     """``--send``/``--steer``/``--slash``/``--peek``: one act on a session that is not here.
 
     WHY THIS DOES NOT GO THROUGH ``_relay_answer``. Every other verb in this file
@@ -8739,7 +8783,9 @@ def _cmd_pilot(
         )
         if mailbox is not None and mailbox.queue:
             payload, lines = _queue_unanswered(
-                _PeerSilent(refusal.code, refusal.sentence, session_id=session_id),
+                _PeerSilent(
+                    refusal.code, refusal.sentence, session_id=session_id, basis="act_timeout"
+                ),
                 mailbox,
                 peer=peer,
                 text=text,
@@ -8816,13 +8862,18 @@ async def _pilot_act(
         # WHICH refusal this is depends on facts this side has not read yet, and
         # the three of them need three different next steps — see
         # ``_pilot_unresolved``. Read on the failure path only.
-        code, sentence, silent, silent_device = await asyncio.to_thread(
-            _pilot_unresolved_detail, session_id, peer
-        )
-        if silent and mailbox is not None and mailbox.queue:
-            # THE INCIDENT'S PATH: the peer did not answer the catalogue read, so
-            # the id could not even be resolved. Queueable (``_cmd_pilot``).
-            raise _PeerSilent(code, sentence, session_id=session_id, device_id=silent_device)
+        if mailbox is not None and mailbox.queue:
+            # THE INCIDENT'S PATH: the id could not even be resolved. With the
+            # queue armed, only POSITIVE evidence refuses (``_owner_doubt``): a
+            # catalogue read that itself failed is "could not find out", not a
+            # no. Raises ``_PeerSilent`` to queue; returns the refusal otherwise.
+            code, sentence = await asyncio.to_thread(
+                _pilot_unresolved_queue, session_id, peer, config_dir
+            )
+        else:
+            code, sentence, _silent, _device = await asyncio.to_thread(
+                _pilot_unresolved_detail, session_id, peer
+            )
         raise MeshRefusal(code, sentence)
     # FROM HERE THE RESOLVED ID IS THE ADDRESS: a name was one spelling of it,
     # and every sentence and receipt below names the session's own id, so two
@@ -8833,19 +8884,43 @@ async def _pilot_act(
         # composed in the one place that owns "a peer row becomes a viewer".
         sentence = unreachable_peer_sentence(session_id, row)
         row_device = str(getattr(row, "owner_device", "") or "")
-        if (
-            mailbox is not None
-            and mailbox.queue
-            and await asyncio.to_thread(
-                lambda: _block_silent(*_pilot_peer_block(row_device or peer))
-            )
-        ):
-            # A CACHED row says unreachable; the fresh catalogue read is what
-            # tells silence from a refusal, and only silence is queued.
+        if mailbox is None or not mailbox.queue:
+            raise MeshRefusal("peer_unreachable", sentence)
+        # A CACHED row says unreachable, which is a memory, not an answer. The
+        # fresh catalogue read decides — and under ``--queue`` only POSITIVE
+        # evidence refuses (``_owner_doubt``). Before 2026-12-09 this queued only
+        # when that read PROVED silence, so a read that itself timed out under
+        # load refused, and a peer that answered it was told "unreachable"
+        # without a single live attempt (node2 -> the Mac, v0.118.41).
+        block, failed = await asyncio.to_thread(_pilot_peer_block, row_device or peer)
+        verdict, basis = await asyncio.to_thread(
+            _owner_doubt, block, failed, row_device or peer, config_dir
+        )
+        if verdict == "refuse":
+            raise MeshRefusal("peer_unreachable", sentence)
+        if verdict == "queue":
             raise _PeerSilent(
-                "peer_unreachable", sentence, session_id=session_id, device_id=row_device
+                "peer_unreachable",
+                sentence,
+                session_id=session_id,
+                device_id=row_device,
+                basis=basis,
             )
-        raise MeshRefusal("peer_unreachable", sentence)
+        # THE DEVICE JUST ANSWERED: re-read the row ONCE and try it live. A
+        # re-read that cannot produce a reachable row is again "could not find
+        # out" — queued; whatever the owner then says to the replay is its answer
+        # (``mailqueue.classify_refusal``), so a session it no longer holds is
+        # dropped with the sender told rather than retried.
+        fresh = await asyncio.to_thread(_pilot_fresh_row, session_id, config_dir)
+        if fresh is None or not fresh.reachable:
+            raise _PeerSilent(
+                "peer_unreachable",
+                sentence,
+                session_id=session_id,
+                device_id=row_device,
+                basis="reread_missed",
+            )
+        row = fresh
     live = bool(str(getattr(row, "live_state", "") or ""))
 
     # THE DEVICE THE WORK HAPPENS ON, from the row and never from the string typed.
@@ -8914,7 +8989,11 @@ async def _pilot_act(
             # ``_arm_queue``, so a frame that did land dedupes on replay.
             if mailbox.queue and not isinstance(refusal, _PeerSilent) and _queue_worthy(refusal):
                 raise _PeerSilent(
-                    refusal.code, refusal.sentence, session_id=session_id, device_id=device_id
+                    refusal.code,
+                    refusal.sentence,
+                    session_id=session_id,
+                    device_id=device_id,
+                    basis=f"live:{_refusal_class(refusal.code)}",
                 ) from refusal
             raise
         if direct is not None:
@@ -9395,6 +9474,7 @@ class _MailboxMode:
         "address",
         "handed_over",
         "on_handover",
+        "started",
     )
 
     def __init__(
@@ -9416,6 +9496,8 @@ class _MailboxMode:
         self.address = ""
         self.handed_over = False
         self.on_handover: Callable[[], None] | None = None
+        #: When the send began (monotonic), for the event log's ``elapsed_s``.
+        self.started = time.monotonic()
 
 
 class _PeerSilent(_MeshRefusal):
@@ -9427,10 +9509,22 @@ class _PeerSilent(_MeshRefusal):
     when the act had learned it, ``session_id`` the resolved id.
     """
 
-    def __init__(self, code: str, sentence: str, *, session_id: str, device_id: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        sentence: str,
+        *,
+        session_id: str,
+        device_id: str = "",
+        basis: str = "",
+    ) -> None:
         super().__init__(code, sentence)
         self.session_id = session_id
         self.device_id = device_id
+        #: WHY the owner's answer is unknown, as a short machine word for the
+        #: event log (``session.send_queued``): ``silent``, ``read_failed:<code>``,
+        #: ``no_block``, ``reread_missed``, ``live:<class>``, ``act_timeout``.
+        self.basis = basis or "silent"
 
 
 class _PeerAnswer(_MeshRefusal):
@@ -9466,18 +9560,161 @@ def _peer_answer_code(code: str) -> str:
 
 
 def _queue_worthy(refusal: _MeshRefusal) -> bool:
-    """Whether a refusal from the mailbox dial is the PEER'S silence (queueable).
+    """Whether a refusal from the mailbox dial leaves the owner's answer UNKNOWN.
 
     The flusher's own retry decision is the same function
     (``mailqueue.classify_refusal``), so "the peer did not answer" and "the
     owner said no" cannot be told apart differently on the two sides (PR #4956
-    review B1/S1). Anything that is not silence — an owner's ``not_authorised``
+    review B1/S1). Anything that is an answer — an owner's ``not_authorised``
     or ``message_refused``, an unknown session, this device's relay down — is
     never queued.
+
+    AMBIGUOUS QUEUES TOO (2026-12-09, deliberately reversing PR #4956 W2-M1 v):
+    a live attempt whose reply was lost may or may not have landed, which is
+    "could not find out". The queued copy carries the SAME message id the live
+    attempt sent (fixed in ``_arm_queue``) and is marked unconfirmed
+    (``mailbox.handed_over``), so a frame that did land is the owner's
+    ``duplicate`` on replay — one row — while one that did not is delivered.
+    """
+    return _refusal_class(refusal.code) in ("silent", "ambiguous")
+
+
+def _refusal_class(code: str) -> str:
+    """``mailqueue.classify_refusal`` — the ONE classifier, named for this file."""
+    from local_operator.network import mailqueue
+
+    return mailqueue.classify_refusal(code)
+
+
+# ---------------------------------------------------------------------------
+# Queue on doubt: refuse a ``--queue`` send only on POSITIVE evidence
+# ---------------------------------------------------------------------------
+#
+# THE PRINCIPLE (2026-12-09, node2 -> the Mac on v0.118.41). With
+# ``mailbox.queue`` set, a send is refused only when this device KNOWS the answer
+# is no:
+#
+# * the owner answered with a refusal — its catalogue block says ``answered``,
+#   or a code ``mailqueue.classify_refusal`` calls ``"answered"``; or
+# * the device is not a current member this device may send to
+#   (``mailqueue.send_authority``: unknown, removed, untrusted, or no
+#   ``prompt``+``view``).
+#
+# Every "could not find out" outcome QUEUES: a catalogue read that failed or
+# timed out (this device's relay too busy to answer it), a missing block for a
+# member this device knows, a re-read that produced no row, a live attempt that
+# went silent or whose reply was lost. The queue is safe on doubt because the
+# message id is fixed before the first attempt (``_arm_queue``) and the owner's
+# duplicate gate answers ``duplicate`` to a replay of a frame that did land, and
+# because authority is re-checked before every flush attempt. Unchanged: the
+# ``target=``/substring spelling and ``now=True`` never queue, and the size and
+# inbox caps refuse naming their bound (``mailqueue.enqueue``).
+
+
+def _owner_doubt(
+    block: dict[str, Any] | None,
+    failed: tuple[str, str] | None,
+    peer: str,
+    root: Path,
+) -> tuple[str, str]:
+    """``("refuse"|"queue"|"reachable", basis)`` for one fresh catalogue read.
+
+    ``reachable`` means the device ANSWERED the read and said it is up: the
+    caller then tries it live rather than calling it unreachable. Pure apart
+    from ``send_authority``, a local record read (the peer is not asked again).
     """
     from local_operator.network import mailqueue
 
-    return mailqueue.classify_refusal(refusal.code) == "silent"
+    if block is not None and block.get("answered"):
+        return "refuse", "answered"
+    if failed is not None and _refusal_class(failed[0]) == "answered":
+        return "refuse", f"answered:{failed[0]}"
+    if failed is None and block is not None and block.get("reachable"):
+        return "reachable", "reachable"
+    target, _why = mailqueue.send_authority(root, peer)
+    if target is None:
+        return "refuse", "no_authority"
+    if failed is not None:
+        return "queue", f"read_failed:{failed[0]}"
+    return "queue", "silent" if block is not None else "no_block"
+
+
+def _pilot_unresolved_queue(session_id: str, peer: str, root: Path) -> tuple[str, str]:
+    """An unresolved id under ``--queue``: raise ``_PeerSilent``, or return the refusal.
+
+    ONE catalogue read, shared by the decision and the refusal's words, so the
+    two can never describe different reads. A device that answered and does
+    not hold the id (``reachable``) is a positive "no": ``session_unknown``.
+    """
+    block, failed = _pilot_peer_block(peer)
+    code, sentence, _silent, device_id = _pilot_unresolved_words(session_id, peer, block, failed)
+    verdict, basis = _owner_doubt(block, failed, peer, root)
+    if verdict != "queue":
+        return code, sentence
+    if block is None and failed is None:
+        # A member this device KNOWS but whose block the read did not carry: the
+        # "not a device this network knows" words would be false here.
+        sentence = _pilot_unreachable_sentence(session_id, peer, {})
+    raise _PeerSilent(code, sentence, session_id=session_id, device_id=device_id, basis=basis)
+
+
+def _pilot_fresh_row(session_id: str, root: Path) -> Any | None:
+    """The peer's row for ``session_id`` from ONE forced listing read, or ``None``.
+
+    Forced (``ttl_s=0``) because the cached row is the stale one that said
+    unreachable; a failed read is ``((), ())`` and therefore ``None`` here.
+    """
+    from local_operator.session import peer_rows as peer_rows_mod
+
+    rows, _unanswered = peer_rows_mod.read_listing(root, ttl_s=0)
+    for candidate in rows:
+        if candidate.id == session_id and candidate.is_remote and candidate.owner_device:
+            return candidate
+    return None
+
+
+def _log_send_outcome(
+    root: Path,
+    *,
+    queued: bool,
+    code: str,
+    started: float,
+    session_id: str,
+    subject: str,
+    basis: str = "",
+    message_id: str = "",
+    network_id: str = "",
+) -> None:
+    """ONE event-log row per queued or refused send, read by ``lop network log``.
+
+    WHY: the 2026-12-09 refusal left no trace on either device — the relay logs
+    links and streams, and a send that never got that far was invisible to an
+    incident review. Written from this (CLI) process with the same O_APPEND
+    writer a session process uses (``audit.write_event``); best effort, never
+    raises: a log row that cannot be written must not change the send's answer.
+    """
+    try:
+        from local_operator.network import audit
+
+        detail: dict[str, Any] = {
+            "code": code,
+            "elapsed_s": round(max(0.0, time.monotonic() - started), 3),
+        }
+        if basis:
+            detail["basis"] = basis
+        if message_id:
+            detail["message_id"] = message_id
+        audit.write_event(
+            root,
+            event="session.send_queued" if queued else "session.send_refused",
+            outcome="ok" if queued else "refused",
+            network_id=network_id,
+            subject=subject,
+            session_id=session_id,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 — the log is evidence, never a gate
+        logging.getLogger(__name__).debug("could not write the send's event-log row", exc_info=True)
 
 
 def _block_silent(block: dict[str, Any] | None, failed: tuple[str, str] | None) -> bool:
@@ -9582,6 +9819,17 @@ def _queue_unanswered(
             str(entry["message_id"]),
             mailqueue.handed_over_cause(target.device_name),
         )
+    _log_send_outcome(
+        root,
+        queued=True,
+        code=silent.code,
+        basis=silent.basis,
+        started=mailbox.started,
+        session_id=str(entry["session_id"]),
+        subject=target.device_id,
+        message_id=str(entry["message_id"]),
+        network_id=target.network_id,
+    )
     payload: dict[str, Any] = {
         "session_id": str(entry["session_id"]),
         "peer": target.device_name,
