@@ -1,5 +1,5 @@
 {
-  "providers.meta_model_api.login.description": "Collez une clé Meta Model API à l’usage",
+  "providers.meta_model_api.login.description": "Collez une clé Meta Model API facturée à l’usage",
   "providers.meta_model_api.login.picker_description": "Collez une clé Meta Model API",
   "providers.meta_model_api.key.subscription_key": "Cette clé correspond à un abonnement Muse Code. Meta Model API nécessite une clé facturée à l’usage, issue du tableau de bord Meta Model API ; utilisez /login meta-muse pour un abonnement Muse Code.",
   "providers.meta_model_api.key.missing": "Aucune clé Meta Model API n’est définie. Exécutez /login meta ou définissez META_API_KEY.",

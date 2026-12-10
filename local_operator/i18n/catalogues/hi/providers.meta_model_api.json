@@ -4,7 +4,7 @@
   "providers.meta_model_api.key.subscription_key": "यह Muse Code सदस्यता कुंजी है। Meta Model API के लिए Meta Model API डैशबोर्ड से उपयोग के अनुसार भुगतान वाली कुंजी चाहिए; Muse Code सदस्यता के लिए /login meta-muse का उपयोग करें।",
   "providers.meta_model_api.key.missing": "कोई Meta Model API कुंजी सेट नहीं है। /login meta चलाएँ या META_API_KEY सेट करें।",
   "providers.meta_model_api.inference.auth_failed": "Meta Model API ने इस API कुंजी को स्वीकार नहीं किया (HTTP {status})। कुंजी जाँचें, या /login meta फिर से चलाएँ।",
-  "providers.meta_model_api.inference.rate_limited": "इस टीम के लिए Meta Model API की दर सीमा पूरी हो गई (HTTP 429)। थोड़ी देर बाद फिर कोशिश करें, या कॉन्फ़िगर किए गए फ़ॉलबैक मॉडल पर जाएँ।",
+  "providers.meta_model_api.inference.rate_limited": "इस टीम के लिए Meta Model API की रेट-लिमिट पूरी हो गई (HTTP 429)। थोड़ी देर बाद फिर कोशिश करें, या कॉन्फ़िगर किए गए फ़ॉलबैक मॉडल पर जाएँ।",
   "providers.meta_model_api.inference.request_rejected": "Meta Model API ने यह अनुरोध अस्वीकार कर दिया। इसे बिना बदले दोबारा न भेजें: अनुरोध बदलें, या /model से कोई दूसरा मॉडल चुनें।",
   "providers.meta_model_api.inference.request_rejected_details": "Meta Model API ने यह अनुरोध अस्वीकार कर दिया। इसे बिना बदले दोबारा न भेजें: अनुरोध बदलें, या /model से कोई दूसरा मॉडल चुनें। विवरण: {details}।",
   "providers.meta_model_api.inference.context_too_long": "यह बातचीत मॉडल की संदर्भ विंडो के लिए बहुत लंबी है। बातचीत का संदर्भ छोटा करें या नई बातचीत शुरू करें।",

@@ -4,7 +4,7 @@
   "providers.meta_model_api.key.subscription_key": "Esta es una clave de suscripción de Muse Code. Meta Model API necesita una clave de pago por uso del panel de Meta Model API; usa /login meta-muse para una suscripción de Muse Code.",
   "providers.meta_model_api.key.missing": "No hay ninguna clave de Meta Model API configurada. Ejecuta /login meta o define META_API_KEY.",
   "providers.meta_model_api.inference.auth_failed": "Meta Model API no aceptó esta clave de API (HTTP {status}). Revisa la clave o vuelve a ejecutar /login meta.",
-  "providers.meta_model_api.inference.rate_limited": "Este equipo alcanzó el límite de uso de Meta Model API (HTTP 429). Espera y vuelve a intentarlo, o cambia a un modelo de respaldo configurado.",
+  "providers.meta_model_api.inference.rate_limited": "Este equipo alcanzó el límite de peticiones de Meta Model API (HTTP 429). Espera y vuelve a intentarlo, o cambia a un modelo de respaldo configurado.",
   "providers.meta_model_api.inference.request_rejected": "Meta Model API rechazó esta solicitud. No la reintentes sin cambios: modifica la solicitud o elige otro modelo con /model.",
   "providers.meta_model_api.inference.request_rejected_details": "Meta Model API rechazó esta solicitud. No la reintentes sin cambios: modifica la solicitud o elige otro modelo con /model. Detalles: {details}.",
   "providers.meta_model_api.inference.context_too_long": "Esta conversación es demasiado larga para la ventana de contexto del modelo. Acorta el contexto de la conversación o inicia una conversación nueva.",
