@@ -3535,7 +3535,21 @@ async def test_the_card_repaints_itself_when_its_inputs_move_untriggered() -> No
     app = _baseline_app()
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
+        # Wait for the session boot worker and post-boot layout pass to settle
+        # before raising the card. While boot is still pending,
+        # `_reserve_boot_rows` adds bottom lift inside `#input-dock` (reserving
+        # 9 rows instead of 5 and windowing the card to `(0, 1)`). If boot
+        # finishes right as `_refresh_band()` runs, the card paints `(0, 1)`
+        # before Textual drops the lift to `(0, 1, 2)` without resizing
+        # `#prompt-host`, leaving `_painted_fingerprint` behind until the next
+        # 1 Hz poll tick.
+        session_workers = [w for w in app.workers if w.group == "session"]
+        if session_workers:
+            await app.workers.wait_for_complete(session_workers)
+        assert app._session is not None, "the session never booted"
+        await _settle(app, pilot)
         asked = asyncio.create_task(app.request_user_choice([_question()]))
+        await _until(pilot, lambda: app._ask_screen is not None)
         for _ in range(16):
             await pilot.pause()
         card = app._ask_screen
