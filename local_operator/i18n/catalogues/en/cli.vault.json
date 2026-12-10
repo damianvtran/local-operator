@@ -20,6 +20,7 @@
   "cli.vault.status_not_connected": "Not connected: this key has no active approval. Run `lop vault connect`.",
   "cli.vault.disconnected": "{count, plural, one {Removed this machine's agent key.} other {Removed # agent keys from this machine.}} This agent can no longer read any vault.",
   "cli.vault.nothing_to_remove": "This machine has no agent key to remove.",
+  "cli.vault.disconnect_incomplete": "{result, select, cleanup {{count, plural, =0 {No Vault agent keys were found on this machine.} one {Removed this machine's Vault agent key.} other {Removed # Vault agent keys from this machine.}} Local Vault cleanup did not finish.} other {Could not confirm removal of this machine's Vault agent keys. Local Vault cleanup was not attempted.}}",
   "cli.vault.revoke_hint": "To revoke the access you gave, open Agent access in the console:",
   "cli.vault.title": "Radient Vault agent access · {org}",
   "cli.vault.title_bare": "Radient Vault agent access",

@@ -29,6 +29,10 @@ def disabled(*, org: str) -> Msg:
     return Msg("cli.vault.disabled", {"org": org})
 
 
+def disconnect_incomplete(*, result: str, count: int | float) -> Msg:
+    return Msg("cli.vault.disconnect_incomplete", {"result": result, "count": count})
+
+
 def disconnected(*, count: int | float) -> Msg:
     return Msg("cli.vault.disconnected", {"count": count})
 
