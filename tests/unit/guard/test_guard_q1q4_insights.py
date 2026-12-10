@@ -1901,6 +1901,9 @@ def test_guard_tool_admin_q1q4_actions_and_sanitization(
     assert "stale_teams=1" in q3_txt
     assert "stale_skills=3" in q3_txt
     assert "Run lop-update." in q3_txt
+    # This device's judge counts ride along (local, never from the server).
+    assert "This device's guardrail judge" in q3_txt
+    assert "local_judge_outcomes" in q3.details
 
     # Traces
     guard_server.get_responses["/v1/guard/insights/traces"] = (
@@ -1937,6 +1940,7 @@ def test_guard_tool_admin_q1q4_actions_and_sanitization(
     signed_out = _run_tool({"action": "diagnostics"})
     assert signed_out.is_error
     assert signed_out.details["code"] == "guard_signed_out"
+    assert "This device's guardrail judge" in _text(signed_out)
 
     # Invalid filter input rejected by Pydantic schema before network.
     bad_date = _run_tool({"action": "usage_adoption", "from_day": "2026-13-45"})

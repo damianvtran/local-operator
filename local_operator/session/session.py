@@ -40540,7 +40540,12 @@ class Session:
         tools-free) so a check cannot disturb the turn's routing state. Errors
         propagate: the guardrail turns every failure into a block.
         """
+        from local_operator.guardrails.judge import judge_model_label, note_judge_model
+
         spec = self._lowest_effort(self.effective_model)
+        # Noted BEFORE the call so a timeout is still attributed to its model
+        # (``guardrails/judge_outcomes.py`` counts outcomes per model label).
+        note_judge_model(judge_model_label(spec), "context_free")
         # Cache the STATIC judge prompt only (``guardrails/judge.py``, ~1.3k
         # tokens, re-sent at a 68 s median gap — inside the 5m TTL). The
         # default marker sat on the unique user turn after it, so the 7-day
@@ -40565,10 +40570,17 @@ class Session:
         without a real creating call. Any fork failure falls back to the
         context-free errand.
         """
-        from local_operator.guardrails.judge import ContextFreeAnswer
+        from local_operator.guardrails.judge import (
+            ContextFreeAnswer,
+            judge_model_label,
+            note_judge_model,
+        )
 
         if not getattr(self._context, "messages", None):
             return ContextFreeAnswer(await self._guard_judge(system, prompt))
+        # ``complete_aside`` answers on the session's own model; a fallback
+        # below re-notes the context-free route, and the last note wins.
+        note_judge_model(judge_model_label(getattr(self, "_model", None)), "forked")
         try:
             return await self.complete_aside(
                 [Message.user(f"{system}\n\n{prompt}")], aside_instruction=False
