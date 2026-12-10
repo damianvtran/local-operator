@@ -361,16 +361,38 @@ def test_disconnect_deletes_every_key_and_points_at_the_console(config_dir) -> N
     assert out.getvalue().splitlines()[0] == "This machine has no agent key to remove."
 
 
-def test_disconnect_reports_a_store_failure_without_a_traceback(config_dir, monkeypatch) -> None:
+@pytest.mark.parametrize("partial", [False, True], ids=["store_unavailable", "partial_erasure"])
+def test_disconnect_reports_unconfirmed_removal_without_clearing_access(
+    config_dir, monkeypatch, partial
+) -> None:
     from local_operator.secrets.errors import SecretStoreError
 
+    keys.load_or_create_seed(ENDPOINT, config_dir)
+    keys.load_or_create_seed("bep_old", config_dir)
+    _grant(config_dir)
+    grant = config_dir / "vault" / eligibility.GRANT_NAME
+    before = grant.read_bytes()
+    revision = eligibility.grant_cache_revision(config_dir)
+
     def broken(base=None):
-        raise SecretStoreError("broker down")
+        if partial:
+            assert keys.delete_seed(ENDPOINT, base)
+        raise SecretStoreError("synthetic signer erasure failure")
 
     monkeypatch.setattr(keys, "delete_all_seeds", broken)
     out, err = io.StringIO(), io.StringIO()
     assert cli.disconnect(config_dir, out=out, err=err) == cli.EXIT_NOT_CONNECTED
-    assert "no agent key was removed" in err.getvalue() and out.getvalue() == ""
+    assert out.getvalue() == ""
+    assert err.getvalue().splitlines() == [
+        "Could not confirm removal of this machine's Vault agent keys. "
+        "Local Vault cleanup was not attempted.",
+        "To revoke the access you gave, open Agent access in the console:",
+        "https://console.radienthq.com/dashboard/vaults/agents",
+    ]
+    assert (keys.load_seed(ENDPOINT, config_dir) is None) == partial
+    assert keys.load_seed("bep_old", config_dir) is not None
+    assert eligibility.grant_cache_revision(config_dir) == revision
+    assert grant.read_bytes() == before
 
 
 def test_english_is_pinned_for_these_assertions() -> None:

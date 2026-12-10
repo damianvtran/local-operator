@@ -25,6 +25,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -497,15 +498,28 @@ def _read_hwm_snapshot(config_dir: Path) -> _HwmSnapshot:
     path = _hwm_path(config_dir)
     try:
         # Missing is the only zero state; a dangling link is not missing state.
-        path.lstat()
+        info = path.lstat()
     except FileNotFoundError:
         return _HwmSnapshot()
     except OSError as exc:
         raise _unreadable_hwm() from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise _unreadable_hwm()
+    # Inspect the opened inode before reading: a replacement link or FIFO
+    # must not redirect or block a reader (including one holding both locks).
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_hwm_object)
+        with os.fdopen(os.open(path, flags), encoding="utf-8") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise _unreadable_hwm()
+            data = json.load(handle, object_pairs_hook=_unique_hwm_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise _unreadable_hwm() from exc
+    return _parse_hwm_snapshot(config_dir, data)
+
+
+def _parse_hwm_snapshot(config_dir: Path, data: Any) -> _HwmSnapshot:
     if (
         not isinstance(data, dict)
         or type(data.get("schema")) is not int
@@ -540,7 +554,13 @@ def _read_hwm_snapshot(config_dir: Path) -> _HwmSnapshot:
         if not isinstance(raw, dict):
             raise TrustError("trust_hwm_corrupt", "Corrupt per-endpoint HWM maps.")
         for k, v in raw.items():
-            if type(v) is not int or v < 0 or (envelope and v > _U64_MAX):
+            if type(v) is not int or v < 0:
+                raise TrustError("trust_hwm_corrupt", f"Corrupt {key} entry.")
+            # Complete maps must address the same EIDs as the signed objects;
+            # an alias would silently read back as a zero minimum.
+            if envelope and (
+                not isinstance(k, str) or not wire.ENDPOINT_ID_V2_RE.fullmatch(k) or v > _U64_MAX
+            ):
                 raise TrustError("trust_hwm_corrupt", f"Corrupt {key} entry.")
             values[k] = v
     hwm = TrustHWM(
@@ -608,6 +628,8 @@ def _write_hwm(config_dir: Path, snapshot: _HwmSnapshot) -> None:
         payload["enrollment"] = (
             _enrollment_payload(snapshot.enrollment) if snapshot.enrollment is not None else None
         )
+        # An advance must not publish an envelope that the next reader refuses.
+        _parse_hwm_snapshot(config_dir, payload)
     _atomic_write(_hwm_path(config_dir), payload)
 
 

@@ -282,13 +282,18 @@ def set_local_stop(config_dir: Path, stopped: bool) -> None:
             _set_local_stop_unlocked(config_dir, stopped)
 
 
-def _set_local_stop_unlocked(config_dir: Path, stopped: bool) -> None:
+def _set_local_stop_unlocked(
+    config_dir: Path, stopped: bool, *, strict_clear: bool = False
+) -> None:
     path = vault_dir(config_dir) / LOCAL_STOP_NAME
     if stopped:
         _write_json(path, {"stopped": True, "stopped_at": int(time.time())})
     else:
-        with contextlib.suppress(OSError):
-            path.unlink()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            if strict_clear:
+                raise
 
 
 # -- Gen 2 Authority enrolment record (keyed by ``eid`` = ``vep_...``) ----------
@@ -344,6 +349,10 @@ def _enrollment_from_mapping(
     floor_serial = data.get("floor_serial", 0)
     for num in (ae, row_rev, tm_inc, generation, authority_time, krl_epoch, floor_serial):
         if isinstance(num, bool) or not isinstance(num, int) or num < 0:
+            return None
+        # The complete snapshot projects a signed receipt, not unconstrained
+        # JSON integers. Keep the historical schema-1 sidecar acceptance here.
+        if complete and num > wire._U64_MAX:
             return None
     assert isinstance(ae, int) and isinstance(row_rev, int) and isinstance(generation, int)
     assert isinstance(tm_inc, int) and isinstance(authority_time, int)
@@ -404,10 +413,14 @@ def read_enrollment(config_dir: Path, *, check_hwm: bool = True) -> Enrollment |
         hwm, enr, _ = _read_enrollment_state(config_dir)
     except trust.TrustError:
         return None
-    if check_hwm and enr is not None and (
-        hwm.generation > enr.generation
-        or hwm.endpoint_row_revs.get(enr.eid, 0) > enr.row_rev
-        or hwm.endpoint_ae.get(enr.eid, 0) > enr.ae
+    if (
+        check_hwm
+        and enr is not None
+        and (
+            hwm.generation > enr.generation
+            or hwm.endpoint_row_revs.get(enr.eid, 0) > enr.row_rev
+            or hwm.endpoint_ae.get(enr.eid, 0) > enr.ae
+        )
     ):
         return None
     return enr
@@ -456,15 +469,29 @@ def clear_enrollment(config_dir: Path) -> None:
 
 
 def clear_device_access(config_dir: Path) -> None:
-    """Forget the grant and enrollment in one CAS transition; retain the trust HWM."""
+    """Forget local access; never reset HWMs or clear the stop on partial cleanup."""
     from local_operator.vault_agent import trust
 
-    with _grant_lock(config_dir), trust._hwm_lock(config_dir):
-        snapshot = trust._read_hwm_snapshot(config_dir)
+    with _grant_lock(config_dir):
+        # Invalidate in-flight grant publications even if we cannot establish
+        # enrollment ownership. Neither the cache nor its CAS counter decides it.
         _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
         (vault_dir(config_dir) / GRANT_NAME).unlink(missing_ok=True)
-        _clear_enrollment_unlocked(config_dir, snapshot)
-        _set_local_stop_unlocked(config_dir, False)
+        # Layout changes require the grant lock; an HWM-only advance retains
+        # the existing schema. A positively known legacy layout needs no HWM
+        # lock to unlink its sidecar, whose contents need not be readable.
+        snapshot = trust._read_hwm_snapshot(config_dir)
+        if snapshot.schema == trust.HWM_SCHEMA:
+            _clear_enrollment_unlocked(config_dir, snapshot)
+        else:
+            with trust._hwm_lock(config_dir):
+                # An HWM advance may have committed since the layout read.
+                snapshot = trust._read_hwm_snapshot(config_dir)
+                if snapshot.schema != trust._HWM_ENVELOPE_SCHEMA:
+                    raise trust._unreadable_hwm()
+                _clear_enrollment_unlocked(config_dir, snapshot)
+        # An unlink failure must not turn an incomplete disconnect into success.
+        _set_local_stop_unlocked(config_dir, False, strict_clear=True)
 
 
 def clear_eligibility(config_dir: Path) -> None:
