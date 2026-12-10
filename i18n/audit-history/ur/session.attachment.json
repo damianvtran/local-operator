@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "session.attachment",
-  "history_sha256": "58278ed6951c6eb70d2e91c4ac6d58c0a5c9d3b8189a0e2eb5b92f437ef9d0d5",
+  "history_sha256": "ff0fb02e7090c6f028aded84f609720c4f3d644003bbeadda8895a3c0825e286",
   "entries": [
     {
       "locale": "ur",
@@ -213,6 +213,35 @@
       "status": "passed",
       "head": "c8d6f0ac1b4831183d66d5c190eded4e8aa70945",
       "note": "Independent terminal retest: 42-ops is intact in 12 Textual/FriBidi frames at 56×30 and 150×34; command, UTC, copy and storage remain intact. Not native terminal shaping."
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "e91e8231c0799239a6d8d8789833f41e1a63c0d9225d57cee83775b715c709cf",
+      "context_sha256": "7bdc757f1192d195d3de3ecd8460b12b0f58490195342f9b76131c44cb166221",
+      "target_sha256": "877b19014d0ecfb9d1da471f2155213c1ae48d08f91ad5621d0e71a20b642990",
+      "translator": {
+        "agent": "i18n-translator (c5a91f643418; commits 425601d45c4c + fr/ru audit fixes)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_follow_pending",
+        "session.attachment.team_follow_updated",
+        "session.attachment.team_follow_reattached",
+        "session.attachment.team_follow_refused",
+        "session.attachment.team_follow_execution_blocked"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 3eddd953d46b)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "425601d45c4c337f36bf4de9518f0ff7897acc64",
+      "note": "Wave 1 independent audit, 5 new team_follow_* keys: {team} once, no bidi controls, no click/command/retry implied; team, re-attach, verify and owner terms match the catalogue; unchanged keys byte-identical. 0 BLOCKER/MAJOR; minors/nits deferred in PR thread."
     }
   ]
 }

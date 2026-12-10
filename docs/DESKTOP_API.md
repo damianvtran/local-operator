@@ -1462,6 +1462,34 @@ already sends a credential header, a stdio server), or with more than one id, is
 `200` with `code: "invalid_target"`, and the whole code vocabulary of that route is
 in [DESKTOP_CONTROLS.md](DESKTOP_CONTROLS.md).
 
+`features.plugins >= 1` adds `GET /v1/desktop/plugins?cwd=…` and
+`POST /v1/desktop/plugins/install` (`{id, cwd?}`). Both return the desktop
+`result.data.items` list with `id`, `name`, `kind` (`builtin` or `mcp`),
+`description`, `installed`, `enabled`, `server_name`, `setup_action`, and
+`docs_url`. As with MCP, an omitted folder or `~` means the owner's home. The
+shelf is a release-owned list, not a browsing or arbitrary manifest-install
+endpoint. `installed` reflects the store and matching global config; `enabled`
+reflects the chosen workspace. Only an effective shelf-owned MCP exposes its
+`server_name` for the existing Integrations controls. Native state comes from
+the native store, and those cards do not install through this route.
+
+Installs are desktop-bearer authenticated and local-transport only. They write
+a fixed global definition, or no-op on the same install, without contacting a
+provider. `cwd` checks the workspace for collisions; it does not select a
+write scope. A conflicting name returns `409` with `detail.code: "exists"`;
+an unlisted ID returns `404` with `detail.code: "unknown_plugin"`. Native
+(`native_google`, `native_microsoft`) and `provider_setup` rows reject installs
+with `409` / `operation_unavailable`. Only `oauth` and `token` install: continue
+via the existing MCP sign-in or encrypted key route respectively. Slack and
+HubSpot require provider setup; managing a pre-existing provider-specific config
+remains in Integrations. The shelf never accepts a token, exposes a manifest,
+or starts an OAuth flow. The phone relay does not advertise this feature.
+
+`plugins` defaults to the last destination in More. A sidebar layout PUT
+that omits it (an older app) keeps its stored region and nearest surviving
+neighbor there, or appends it to More if it was never positioned. A PUT that
+includes it explicitly sets its position, including when resetting to defaults.
+
 `POST .../{id}/watch` is the one route whose envelope is WIDER than that budget,
 and it says so rather than leaving it to be discovered: after the attach it
 re-states the viewer's presence lease to the owner, bounded by
@@ -4127,6 +4155,7 @@ no Discard for it, and never count it.
 |---|---|---|---|
 | `desktop_feed` | 1 | `GET /v1/desktop/events`, `POST /v1/desktop/presence` and their frame/lease shapes | the app opens no feed, beats no presence, and keeps its 5 s catalogue poll and its per-session notification path verbatim |
 | `desktop_presence` | 1 | the backend reads the per-publisher records under `run/desktop/delivery/` (plus the legacy `run/desktop/delivery.json` while an older sibling writes it) and defers its own completion banner to a notify-capable desktop | nothing is suppressed on the strength of a lease nobody publishes |
+| `plugins` | 1 | `GET /v1/desktop/plugins` and `POST /v1/desktop/plugins/install`: curated Plugins shelf and approved global MCP configuration writes. Excluded from phone relay capabilities. | hide the shelf |
 | `mcp_catalog` | 1 | `GET|POST /v1/desktop/mcp` and `POST /v1/desktop/mcp/credentials`: MCP list, add, remove, test, sign-in and credentials with NO session and NO configured model, in the catalog vocabulary (`connected`/`needs_sign_in`/`not_started`/`connecting`/`error`, per-row `actions`, bounded refusal codes) — see [DESKTOP_CONTROLS.md](DESKTOP_CONTROLS.md) | the app keeps the session-scoped `/v1/desktop/sessions/{id}/mcp` path verbatim; it must NOT show "update the backend", because that path still works |
 | `skill_catalogue` | 1 | `GET /v1/desktop/skills` with `cwd` (home when omitted) — the folder's discoverable skills with NO session, for a composer that needs them before a conversation exists — and `version`, the skill tree's identity, on every answer (sessionless and session form alike) | the composer fires no sessionless skill query and says "update the backend" instead: an older backend REQUIRES `session_id` on that route, so a sessionless call is a 422 the client cannot classify. Nothing else is gated on this key — the session arm and the session-scoped `/skills` panel keep working |
 | `radient_org` | 1 | the four organization reads on `POST /v1/desktop/radient` — `memberships.list`, `org_agents.list`, `org_teams.list`, `org_team.get` — and the frozen membership refusals they carry through under their own codes (`not_a_member`, `insufficient_role`, `team_plan_required`) | the org selector is not offered: a backend without these operations answers them with a masked 422 ("The request has invalid fields."), indistinguishable from a malformed call, so the app must not attempt them |

@@ -21,10 +21,37 @@ from local_operator.harness.types import (
     Message,
     ModelSpec,
     TextContent,
+    ToolContext,
     ToolExecutionEndEvent,
     ToolResult,
     turn_output_budget,
 )
+
+
+class _ExtendedToolContext(ToolContext):
+    # Define this in the consumer module before any base instance can rebuild
+    # a deferred schema. Consumers need not import the base's annotation names.
+    label: str
+
+
+def test_tool_context_subclass_keeps_native_mcp_callback_host_only() -> None:
+    """Build an ordinary cross-module subclass without resolving host types here."""
+
+    async def wait_for_mcp(_signal: object) -> None:
+        pass
+
+    context = _ExtendedToolContext(label="local", await_native_plugin_mcp=wait_for_mcp)
+    assert context.label == "local"
+    assert context.await_native_plugin_mcp is wait_for_mcp
+    assert _ExtendedToolContext(label="local").await_native_plugin_mcp is None
+    assert "await_native_plugin_mcp" not in context.model_dump(mode="json")
+    assert "await_native_plugin_mcp" not in repr(context)
+
+    with pytest.raises(ValidationError) as excinfo:
+        _ExtendedToolContext.model_validate({"label": "local", "await_native_plugin_mcp": False})
+    assert [(error["loc"], error["type"]) for error in excinfo.value.errors()] == [
+        (("await_native_plugin_mcp",), "callable_type")
+    ]
 
 
 def test_tool_end_error_flag_cannot_disagree_with_result():

@@ -713,8 +713,9 @@ async def test_google_byo_mode_secret_store_and_error_redaction(
         assert secret_val not in str(exc_info.value)
         assert refresh_tok not in str(exc_info.value)
 
-    # Also verify Microsoft missing client_id fails cleanly with ConfigurationError
+    # Microsoft still fails cleanly if neither an override nor a default exists.
     monkeypatch.delenv(MS_OAUTH_CLIENT_ID_ENV, raising=False)
+    monkeypatch.setattr("local_operator.plugins.oauth.DEFAULT_MICROSOFT_365_CLIENT_ID", "")
     with pytest.raises(ConfigurationError):
         resolve_microsoft_oauth_client(config_root=tmp_path)
 

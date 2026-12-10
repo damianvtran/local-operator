@@ -2228,6 +2228,12 @@ def _effective_max_tokens(request: ChatRequest) -> int:
                 f"reply. {advice}"
             ),
             kind="request",
+            # Raised while BUILDING the body, before any client opens a
+            # connection: the provider never saw this prompt. Without the flag
+            # ``agent_end.provider_failure`` published ``request_sent: true``
+            # for a turn that never left the machine (release review O-1, PR
+            # #5041), which tells a supervisor work may have started upstream.
+            request_sent=False,
         )
     return available
 
@@ -2508,7 +2514,11 @@ class WireCannotCarryAudio(ProviderError):
     """
 
     def __init__(self, sentence: str) -> None:
-        super().__init__(400, sentence, retryable=False)
+        # Raised by the renderers, so before any HTTP call: the 400 is the
+        # harness's own classification, never a status the provider sent, and
+        # ``request_sent=False`` keeps ``agent_end.provider_failure`` from
+        # reporting either as received.
+        super().__init__(400, sentence, retryable=False, request_sent=False)
 
 
 def audio_format_refusal(model: ModelSpec, mime: str) -> str | None:
@@ -4588,7 +4598,11 @@ class OpenAICompatClient:
             "messages": messages,
         }
         if request.tools and request.tool_choice == "required" and not request.model.supports_tools:
-            raise ProviderError(400, "The selected model does not support required tool use.")
+            # Local refusals while building the body: the 400 is ours and
+            # nothing was sent (``agent_end.provider_failure`` reads the flag).
+            raise ProviderError(
+                400, "The selected model does not support required tool use.", request_sent=False
+            )
         if request.tools and request.model.supports_tools:
             if request.model.provider == "ollama":
                 # Ollama rejects tool_choice. Dropping only the control for
@@ -4598,6 +4612,7 @@ class OpenAICompatClient:
                         400,
                         "Ollama does not support required tool choice; use auto or another server.",
                         retryable=False,
+                        request_sent=False,
                     )
                 if request.tool_choice != "none":
                     body["tools"] = _tools_to_openai(request.tools)
@@ -5304,6 +5319,7 @@ class OpenAICompatClient:
                     400,
                     "Server endpoint changed. Select the model again with "
                     "/model saved before continuing.",
+                    request_sent=False,
                 )
         url = f"{self._request_base_url(oauth_access)}/chat/completions"
         scope = credential_scope(api_key, oauth_access)
@@ -9380,12 +9396,15 @@ class GoogleClient:
                 or (os.environ.get("VERTEX_PROJECT") or "").strip()
             )
             if not project_id:
+                # Configuration refusals while building the URL, before any
+                # request: the 400s here are ours, never Vertex's.
                 raise ProviderError(
                     400,
                     "Google Vertex AI OAuth/service-account credentials require a GCP project ID. "
                     "Set GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT) or re-run "
                     "`/login google-vertex`.",
                     retryable=False,
+                    request_sent=False,
                 )
             location = vertex_location(str(raw.get("location") or ""))
             if not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
@@ -9393,6 +9412,7 @@ class GoogleClient:
                     400,
                     f"Invalid Google Vertex AI project ID {project_id[:80]!r}.",
                     retryable=False,
+                    request_sent=False,
                 )
             if not LOCATION_RE.fullmatch(location):
                 raise ProviderError(
@@ -9400,6 +9420,7 @@ class GoogleClient:
                     f"Invalid Google Vertex AI location {location[:80]!r} "
                     "(expected 'global' or a region such as 'us-central1').",
                     retryable=False,
+                    request_sent=False,
                 )
             # Only synthesize the regional host when the client is on Vertex's
             # default global host; preserve an explicit custom base URL override

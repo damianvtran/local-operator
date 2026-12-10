@@ -1615,6 +1615,86 @@ Aside = AsideResult | Callable[[], AsideResult]
 
 
 # ---------------------------------------------------------------------------
+# Abort signal
+# ---------------------------------------------------------------------------
+
+
+# Keep this before ToolContext so Pydantic can finish the base callback schema
+# at declaration time, without needing to resolve it in a subclass's module.
+class AbortSignal:
+    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
+
+    The loop and every tool receive one; aborting sets the event, and long
+    operations ``await signal.wait()``-race their work against it.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+        self.reason: str | None = None
+        # Watcher tasks created by ``any_of``; kept so they can be cancelled
+        # when the combined signal fires or is no longer needed (otherwise
+        # they leak for the lifetime of the watched signals).
+        self._watchers: set[asyncio.Task[None]] = set()
+
+    def abort(self, reason: str = "aborted") -> None:
+        if not self._event.is_set():
+            self.reason = reason
+            self._event.set()
+        self._cancel_watchers()
+
+    def cancel(self) -> None:
+        """Cancel any watcher tasks without aborting (the combined signal is
+        no longer needed — e.g. the run that wired it has ended)."""
+        self._cancel_watchers()
+
+    def _cancel_watchers(self) -> None:
+        watchers, self._watchers = self._watchers, set()
+        for task in watchers:
+            if not task.done():
+                task.cancel()
+
+    @property
+    def aborted(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def watchers(self) -> tuple[asyncio.Task[None], ...]:
+        return tuple(self._watchers)
+
+    async def wait(self) -> None:
+        await self._event.wait()
+
+    @staticmethod
+    def any_of(*signals: "AbortSignal") -> "AbortSignal":
+        """Combine signals: aborts when any input aborts. Watcher task
+        references live on the combined signal and are cancelled when it
+        fires or :meth:`cancel` is called. With no running event loop the
+        watchers cannot be created — return an already-aborted signal rather
+        than silently dropping aborts."""
+        combined = AbortSignal()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            combined.abort("no running event loop")
+            return combined
+
+        for sig in signals:
+            if sig.aborted:
+                combined.abort(sig.reason or "aborted")
+                return combined
+
+        async def _watch(sig: "AbortSignal") -> None:
+            await sig.wait()
+            combined.abort(sig.reason or "aborted")
+
+        for sig in signals:
+            task = loop.create_task(_watch(sig))
+            combined._watchers.add(task)
+            task.add_done_callback(combined._watchers.discard)
+        return combined
+
+
+# ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
@@ -2683,6 +2763,25 @@ class ToolContext(BaseModel):
     # Resolve once at the host boundary so an injected/configured root cannot
     # drift to the process-global default on a later tool invocation.
     memory_config_dir: str | None = None
+    # Host-owned onboarding capability, absent on delegated/SDK/bounded runs.
+    # Arguments describe the requested effect; the host checks its own current
+    # typed input before authorizing any account-wide mutation.
+    plugin_setup_authority: Callable[[str, str, bool, tuple[str, ...]], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # Inspect (False) or activate (True) one native server in this session's
+    # existing lazy MCP registry; the tool cannot choose a manager or config.
+    native_plugin_mount: Callable[[str, bool], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # Joining deferred MCP startup is opt-in and cannot cancel session wiring.
+    await_native_plugin_mcp: Callable[[AbortSignal | None], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # A browser handoff stays visible even if the frontend folds tool progress.
+    native_plugin_oauth_waiting: Callable[[str, str], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     # Which BACKGROUND JOB this execution belongs to, so a host can scope an
     # approval decision to the work that provoked it instead of to every
     # request that follows. ``None`` is the foreground: the session's own turn.
@@ -3309,84 +3408,6 @@ class AgentTool(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Abort signal
-# ---------------------------------------------------------------------------
-
-
-class AbortSignal:
-    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
-
-    The loop and every tool receive one; aborting sets the event, and long
-    operations ``await signal.wait()``-race their work against it.
-    """
-
-    def __init__(self) -> None:
-        self._event = asyncio.Event()
-        self.reason: str | None = None
-        # Watcher tasks created by ``any_of``; kept so they can be cancelled
-        # when the combined signal fires or is no longer needed (otherwise
-        # they leak for the lifetime of the watched signals).
-        self._watchers: set[asyncio.Task[None]] = set()
-
-    def abort(self, reason: str = "aborted") -> None:
-        if not self._event.is_set():
-            self.reason = reason
-            self._event.set()
-        self._cancel_watchers()
-
-    def cancel(self) -> None:
-        """Cancel any watcher tasks without aborting (the combined signal is
-        no longer needed — e.g. the run that wired it has ended)."""
-        self._cancel_watchers()
-
-    def _cancel_watchers(self) -> None:
-        watchers, self._watchers = self._watchers, set()
-        for task in watchers:
-            if not task.done():
-                task.cancel()
-
-    @property
-    def aborted(self) -> bool:
-        return self._event.is_set()
-
-    @property
-    def watchers(self) -> tuple[asyncio.Task[None], ...]:
-        return tuple(self._watchers)
-
-    async def wait(self) -> None:
-        await self._event.wait()
-
-    @staticmethod
-    def any_of(*signals: "AbortSignal") -> "AbortSignal":
-        """Combine signals: aborts when any input aborts. Watcher task
-        references live on the combined signal and are cancelled when it
-        fires or :meth:`cancel` is called. With no running event loop the
-        watchers cannot be created — return an already-aborted signal rather
-        than silently dropping aborts."""
-        combined = AbortSignal()
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            combined.abort("no running event loop")
-            return combined
-
-        for sig in signals:
-            if sig.aborted:
-                combined.abort(sig.reason or "aborted")
-                return combined
-
-        async def _watch(sig: "AbortSignal") -> None:
-            await sig.wait()
-            combined.abort(sig.reason or "aborted")
-
-        for sig in signals:
-            task = loop.create_task(_watch(sig))
-            combined._watchers.add(task)
-            task.add_done_callback(combined._watchers.discard)
-        return combined
-
-
-# ---------------------------------------------------------------------------
 # Events — the engine→UI boundary
 # ---------------------------------------------------------------------------
 
@@ -3853,6 +3874,12 @@ class NoticeEvent(AgentEvent[Literal["notice"]]):
     code: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
     kind: Literal["info", "warning", "error"] = "info"
+    # A nonterminal handoff can need attention independent of notice severity.
+    # Correlate with the running call, not the translated text or a provider URL.
+    attention: Literal["user_action"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A SHORT glance for the boot toast, when the emitter knows the state.
     #:
     #: While the splash is up a notice is shown twice — as a durable splash row

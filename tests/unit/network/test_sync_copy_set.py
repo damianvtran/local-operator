@@ -306,6 +306,10 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/tools/plugins_tool.py": (
+        1,
+        "``_NAME`` is the public tool identifier, not a session directory entry.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         1,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
@@ -326,6 +330,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "the owner's registry row under ``<config>/teams/<team-id>/``. The team row "
         "transaction commits it beside the team definition; it is not a session "
         "directory entry and does not travel with session transfer.",
+    ),
+    "local_operator/network/team_follow_adoption.py": (
+        1,
+        "``STATE_DIR`` ('team-follow') is the home's follow-chain store directly under "
+        "the config root (``<config>/team-follow/<chain>.json`` and its single-use "
+        "grant markers), never a session-directory entry. Follow state must NOT travel "
+        "with a session: a moved or forked session carries only the rebind marker in "
+        "its binding and is denied managed work until its own checked bind (#5060 R6).",
     ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,

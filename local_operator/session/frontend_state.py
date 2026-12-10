@@ -5135,6 +5135,11 @@ def sync_wire_payload(sync: FrontendSync, *, inline_ui_capable: bool = False) ->
         if isinstance(components, list) and len(components) > USAGE_COMPONENT_CAP:
             snapshot["usage_components"] = _capped_components(components)
         _bound_live_events_in_place(snapshot)
+        for event in snapshot.get("live_events", []):
+            if isinstance(event, dict) and event.get("type") == "notice":
+                from local_operator.i18n.messages import localize_notice_payload
+
+                localize_notice_payload(event)
         _bound_asks_in_place(snapshot)
         _bound_spend_channels_in_place(snapshot)
         # Charge the proof's independent byte cap before residual consumers
@@ -10251,6 +10256,21 @@ class FrontendStateStore:
             drop = {call_id, superseded} if superseded else {call_id}
             live = [item for item in live if str(item.get("tool_call_id") or "") not in drop]
             live.append(data)
+        elif kind == "notice" and data.get("attention") == "user_action":
+            call_id = data.get("tool_call_id")
+            # Reconnecting viewers need the browser instruction only while the
+            # exact call is running. Ordinary info notices stay live-only. The
+            # tool-end fold below removes both this notice and its start.
+            if call_id and any(
+                item.get("type") == "tool_execution_start" and item.get("tool_call_id") == call_id
+                for item in live
+            ):
+                live = [
+                    item
+                    for item in live
+                    if not (item.get("type") == "notice" and item.get("tool_call_id") == call_id)
+                ]
+                live.append(data)
         elif kind == "tool_execution_end":
             call_id = str(data.get("tool_call_id") or "")
             # The END REPLACES the start rather than erasing the call. A

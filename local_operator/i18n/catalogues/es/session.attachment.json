@@ -8,5 +8,10 @@
   "session.attachment.team_definition_changed_here": "El equipo {team} está inactivo: su definición cambió (versión aplicada en este dispositivo el {updated_at}). Solo el operador puede volver a vincularlo con /team {team} después de revisar la definición.",
   "session.attachment.team_definition_missing": "El equipo {team} aún no está disponible aquí. Espera a que se sincronicen las definiciones y vuelve a intentarlo.",
   "session.attachment.team_authority_missing": "El equipo {team} no está activo aquí porque no se pudo verificar la autorización registrada para esta sesión. Solo el operador puede volver a vincularlo con /team {team}.",
-  "session.attachment.team_restore_unverified": "El equipo de esta sesión no está activo aquí porque no se pudo verificar su vínculo. Solo el operador puede volver a vincularlo con /team."
+  "session.attachment.team_restore_unverified": "El equipo de esta sesión no está activo aquí porque no se pudo verificar su vínculo. Solo el operador puede volver a vincularlo con /team.",
+  "session.attachment.team_follow_pending": "El equipo {team} aún no está activo aquí: a la espera de una actualización verificada.",
+  "session.attachment.team_follow_updated": "El equipo {team} se actualizó automáticamente.",
+  "session.attachment.team_follow_reattached": "El equipo {team} se actualizó y se volvió a vincular automáticamente.",
+  "session.attachment.team_follow_refused": "No se pudo verificar aquí el equipo {team}: el trabajo nuevo queda bloqueado.",
+  "session.attachment.team_follow_execution_blocked": "El equipo {team} sigue los cambios de su propietario, pero por ahora el trabajo nuevo con este equipo está bloqueado en este dispositivo."
 }

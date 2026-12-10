@@ -84,6 +84,9 @@ class MetaMuseClient(MetaResponsesClient):
                 kind="auth",
                 retryable=False,
                 fail_closed=True,
+                # Refused while building headers, before any request: the 401 is
+                # ours, not Meta's (``agent_end.provider_failure`` drops it).
+                request_sent=False,
             )
         return {
             "Content-Type": "application/json",

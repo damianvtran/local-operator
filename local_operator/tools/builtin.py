@@ -20847,14 +20847,161 @@ def _sessions_row_team(row: Mapping[str, Any]) -> str | None:
     return team if claimable else None
 
 
+def _sessions_local_team_verdicts(
+    rows: Sequence[Mapping[str, Any]], teams: Sequence[str | None]
+) -> dict[str, bool]:
+    """This device's attachment verdict per teamed LOCAL row, keyed by session id.
+
+    The SAME rules the owner relay stamps onto a remote row's
+    ``binding.team_attached`` (``resume.team_attachment_verdicts``, shared with
+    ``relay._row_binding`` / ``_apply_team_refusal_receipts``): a
+    ``team-state.json`` record about that team always wins; only with no record
+    does a current refusal receipt for the same team id say ``False``; nothing
+    ever derives ``True``. ONE receipt read for the whole batch, none when no
+    teamed local row lacks a record. Runs off the event loop with the sidecar
+    reads (callers pass it to ``asyncio.to_thread`` beside
+    :func:`_sessions_row_team`). An id absent from the answer is no claim.
+    """
+    pairs: dict[str, str] = {}
+    for row, team in zip(rows, teams):
+        session_id = str(row.get("session_id") or "")
+        if row.get("locality") != "remote" and team and session_id:
+            pairs[session_id] = team
+    if not pairs:
+        return {}
+    from local_operator.resume import team_attachment_verdicts
+
+    return team_attachment_verdicts(config_dir(), pairs)
+
+
+def _sessions_row_team_attached(
+    row: Mapping[str, Any], local_verdicts: Mapping[str, bool] | None = None
+) -> bool | None:
+    """A row's attachment state: ``None`` = no claim.
+
+    The team NAME survives a refused restore (it is the recovery hint), so on
+    its own it said ``team: lopdev`` for a worker running without the brief.
+
+    REMOTE row: the owner adds ``binding.team_attached``
+    (``relay._row_binding``); a peer whose build predates it, or that has not
+    observed this team yet, omits it, and only a real bool is read as a claim.
+
+    LOCAL row (operator, 2026-12-07: "This must be automatic ... should
+    automatically reattach"): local rows used to answer ``None`` here, so a
+    detached session's OWN listing printed a plain ``team: lopdev`` while the
+    Mac, reading the same session through the relay, printed ``(detached)`` --
+    and the session told its coordinator it had no attachment blocker. The
+    answer is now this device's verdict from ``local_verdicts``
+    (:func:`_sessions_local_team_verdicts`, the relay's own rules, computed
+    once per listing). No verdict is still ``None`` and today's text.
+    """
+    if row.get("locality") != "remote":
+        if local_verdicts is None:
+            return None
+        return local_verdicts.get(str(row.get("session_id") or ""))
+    binding = row.get("binding")
+    if not isinstance(binding, Mapping):
+        return None
+    value = binding.get("team_attached")
+    return value if isinstance(value, bool) else None
+
+
+def _sessions_row_is_running(row: Mapping[str, Any]) -> bool:
+    """Whether a REMOTE row has a runtime behind it, by the peer's own state.
+
+    The same reading the status ladder uses (``peer_rows._live_state``): the
+    owner's ``stored`` (or a dead ``stale`` record) is a cold row, anything
+    else is a running session. Used to qualify the attachment state, which on
+    a cold row is the LAST run's observation rather than a current one (PR
+    #5040 review R1 MINOR 1): the owner re-verifies the team on the next
+    resume, so a stored "attached" may not survive it.
+
+    A LOCAL row is running when the registry scan saw its runtime alive
+    (``live``/``wedged``, the same pair ``list query=`` treats as live); a
+    ``stored`` or ``stale`` (dead record) row is cold, so its verdict is the
+    last run's, exactly as on a remote stored row.
+    """
+    if row.get("locality") != "remote":
+        return str(row.get("state") or "") in ("live", "wedged")
+    from local_operator.network.projection import PeerRow
+    from local_operator.session.peer_rows import _live_state
+
+    block = row.get("peer") or {}
+    device_id = str(block.get("device_id") or "") if isinstance(block, Mapping) else ""
+    return bool(_live_state(PeerRow.from_json(dict(row), device_id=device_id)))
+
+
+def _sessions_team_bit(
+    team: str,
+    context: ToolContext | None,
+    *,
+    attached: bool | None = None,
+    unreported: str = "",
+    running: bool = True,
+) -> str:
+    """``team: <name>`` with the owner's attachment state, when it gave one.
+
+    ``attached`` is :func:`_sessions_row_team_attached`'s answer: ``False``
+    appends ``(detached)``, the one fact a coordinator needs before handing a
+    worker work that says "apply the team's standards"; ``True`` appends
+    ``(attached)`` so a row the owner vouched for reads differently from one it
+    did not. ``None`` prints today's text, plus ``unreported`` where the caller
+    has room to say so (``info``), never a guess either way.
+
+    ``running=False`` (a stored row) says ``at last run``: the state is what
+    the owner's runtime saw when it last ran, not a reading of now.
+    """
+    shown_team = _sessions_oneline(team)
+    if not shown_team:
+        return "team: none"
+    text = f"team: {identifier_text(context, shown_team)}"
+    when = "" if running else " at last run"
+    if attached is False:
+        return text + f" (detached{when})"
+    if attached is True:
+        return text + f" (attached{when})"
+    return text + (f" ({unreported})" if unreported else "")
+
+
+def _sessions_team_attachment(
+    row: Mapping[str, Any],
+    team: str | None,
+    local_verdicts: Mapping[str, bool] | None = None,
+) -> str | None:
+    """``attached``/``detached``/``unreported`` for a teamed row, else ``None``.
+
+    The machine half of :func:`_sessions_team_bit`, for ``details``: the rows
+    there are the published shape byte-for-byte, so the reading is reported
+    beside them rather than written into them. A teamed LOCAL row reports only
+    a verdict this device holds (``local_verdicts``); with none it stays
+    ``None`` (never ``unreported``: no owner was asked), so a local-only
+    listing with no verdicts keeps today's details.
+    """
+    if not team:
+        return None
+    if row.get("locality") != "remote":
+        local = _sessions_row_team_attached(row, local_verdicts)
+        if local is None:
+            return None
+        return "attached" if local else "detached"
+    attached = _sessions_row_team_attached(row)
+    if attached is None:
+        return "unreported"
+    return "attached" if attached else "detached"
+
+
 def _session_row_brief(
     row: Mapping[str, Any],
     context: ToolContext | None = None,
     own_session_id: str = "",
     team: str | None = None,
+    local_verdicts: Mapping[str, bool] | None = None,
 ) -> str:
     """One lean listing line: the fields a caller acts on. The full published
     row rides in ``details``, which costs no prompt tokens.
+
+    ``local_verdicts`` is :func:`_sessions_local_team_verdicts`' answer for the
+    listing, so a LOCAL row marks its own detachment the way a remote one does.
 
     Identifier fields: the conversation title and session id are marked as
     spans so redaction leaves them readable; neither is a credential.
@@ -20890,8 +21037,15 @@ def _session_row_brief(
     if row.get("session_id"):
         bits.append(f"session {identifier_text(context, str(row['session_id']))}")
     if team is not None:
-        shown_team = _sessions_oneline(team)
-        bits.append(f"team: {identifier_text(context, shown_team)}" if shown_team else "team: none")
+        attached = _sessions_row_team_attached(row, local_verdicts)
+        bits.append(
+            _sessions_team_bit(
+                team,
+                context,
+                attached=attached,
+                running=attached is None or _sessions_row_is_running(row),
+            )
+        )
     if row.get("pid"):
         bits.append(f"pid {row['pid']}")
     if row.get("model_label"):
@@ -21200,6 +21354,21 @@ async def _sessions_list(
     # uses: one bounded pass over at most ``limit`` rows, never a JSON read per
     # row on the event loop.
     row_teams = await asyncio.to_thread(lambda: [_sessions_row_team(row) for row in shown])
+    # This device's own verdict for its teamed LOCAL rows, off the loop and in
+    # ONE receipt read for the page (``_sessions_local_team_verdicts``).
+    local_verdicts = await asyncio.to_thread(_sessions_local_team_verdicts, shown, row_teams)
+    # The attachment per teamed row, keyed by session id (``shown`` is already
+    # one row per id, above): a REMOTE row's owner report, with ``unreported``
+    # stated rather than left to read as attached, and a LOCAL row's own
+    # verdict where this device holds one. Absent when no shown row has either,
+    # so a listing with no verdicts keeps its details unchanged.
+    team_attachment = {
+        str(row.get("session_id") or ""): state
+        for row, team in zip(shown, row_teams)
+        if (state := _sessions_team_attachment(row, team, local_verdicts)) is not None
+    }
+    if team_attachment:
+        details["team_attachment"] = team_attachment
     lines: list[str] = [
         # The CALLER's id, so the caller's own row says so (see
         # ``_session_row_brief``). ``details['rows']`` above stays the
@@ -21209,6 +21378,7 @@ async def _sessions_list(
             context,
             str(getattr(context, "session_id", "") or ""),
             team=team,
+            local_verdicts=local_verdicts,
         )
         for row, team in zip(shown, row_teams)
     ]
@@ -21288,6 +21458,9 @@ async def _sessions_list_query(
     # loop: one off-loop pass over at most ``limit`` sidecars, the same read the
     # plain listing makes per shown row.
     teams = await asyncio.to_thread(lambda: [_sessions_row_team(row) for row in rows])
+    # Same verdict as the plain listing (``_sessions_local_team_verdicts``):
+    # every row here is local, so a detached match says so, in one receipt read.
+    local_verdicts = await asyncio.to_thread(_sessions_local_team_verdicts, rows, teams)
     lines: list[str] = []
     for (session_row, entry), team in zip(found, teams):
         # Identifier fields: the title and id this search row prints are names
@@ -21301,9 +21474,13 @@ async def _sessions_list_query(
         session_id = identifier_text(context, session_row.id)
         binding = ""
         if team is not None:
-            shown_team = _sessions_oneline(team)
-            binding = (
-                f", team: {identifier_text(context, shown_team)}" if shown_team else ", team: none"
+            # ``_sessions_team_bit`` prints today's ``team: <name>``/``team:
+            # none`` byte-for-byte when there is no verdict.
+            binding = ", " + _sessions_team_bit(
+                team,
+                context,
+                attached=local_verdicts.get(session_row.id),
+                running=entry is not None,
             )
         if entry:
             lines.append(f"- [live] {name}, session {session_id}, pid {entry[0].pid}{binding}")
@@ -21352,6 +21529,13 @@ async def _sessions_list_query(
         "count": len(rows) + len(remote_shown),
         "rows": rows + remote_shown,
     }
+    team_attachment = {
+        str(row.get("session_id") or ""): state
+        for row, team in zip(rows, teams)
+        if (state := _sessions_team_attachment(row, team, local_verdicts)) is not None
+    }
+    if team_attachment:
+        details["team_attachment"] = team_attachment
     if notes:
         details["notes"] = notes
     if not lines:
@@ -21372,11 +21556,18 @@ async def _sessions_list_query(
     return _text(tool_call_id, "sessions", text, details=details)
 
 
-def _sessions_facts_line(extras: Mapping[str, Any], context: ToolContext | None = None) -> str:
+def _sessions_facts_line(
+    extras: Mapping[str, Any], context: ToolContext | None = None, *, running: bool = False
+) -> str:
     """The durable-facts line every ``info`` text ends with.
 
     Shared by the row-backed and the disk-only bodies so the two cannot drift
     into different sentences about the same directory (QA round 1, Q1).
+
+    ``extras['team_attachment']`` (``attached``/``detached``, set by
+    :func:`_sessions_info` from the listing's own verdict) marks the team the
+    way the listing row does; ``running`` says whether that verdict is the
+    live runtime's or the last run's.
     """
     origin_text = extras.get("session_origin") or "the user's own (no marker)"
     second = [
@@ -21389,9 +21580,14 @@ def _sessions_facts_line(extras: Mapping[str, Any], context: ToolContext | None 
     # ``None`` = the directory could not be read, so no claim is made.
     team = extras.get("team")
     if team is not None:
-        shown_team = _sessions_oneline(team)
+        attachment = extras.get("team_attachment")
         second.append(
-            f"team: {identifier_text(context, shown_team)}" if shown_team else "team: none"
+            _sessions_team_bit(
+                team,
+                context,
+                attached={"attached": True, "detached": False}.get(str(attachment or "")),
+                running=running,
+            )
         )
     agent = extras.get("agent")
     if agent and not team:
@@ -21557,7 +21753,11 @@ def _sessions_info_body(
         parts.append(waiting)
     if row.get("model_label"):
         parts.append(str(row["model_label"]))
-    text = ", ".join(parts) + "\n" + _sessions_facts_line(extras, context)
+    text = (
+        ", ".join(parts)
+        + "\n"
+        + _sessions_facts_line(extras, context, running=_sessions_row_is_running(row))
+    )
     if extras.get("move_stage"):
         text += "\n" + _sessions_move_state_sentence(extras)
     if is_own:
@@ -21696,8 +21896,19 @@ async def _sessions_info_mesh(
     # predates the key has made no claim, so nothing is printed for it.
     team = _sessions_row_team(row)
     if team is not None:
-        shown_team = _sessions_oneline(team)
-        bits.append(f"team: {identifier_text(context, shown_team)}" if shown_team else "team: none")
+        # ``info`` has the room the lean row does not: an owner that sent no
+        # attachment state is SAID not to have, rather than left to read as
+        # either answer.
+        attached = _sessions_row_team_attached(row)
+        bits.append(
+            _sessions_team_bit(
+                team,
+                context,
+                attached=attached,
+                unreported=f"{device} did not report whether it is attached",
+                running=attached is None or _sessions_row_is_running(row),
+            )
+        )
     if row.get("pid"):
         bits.append(f"pid {row['pid']}")
     if row.get("model_label"):
@@ -21717,10 +21928,30 @@ async def _sessions_info_mesh(
         "it, stop ends it"
     )
     details: dict[str, Any] = {"op": "info", "session_id": found.id, "device": device, **row}
+    attachment = _sessions_team_attachment(row, team)
+    if attachment is not None:
+        details["team_attachment"] = attachment
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)
     return _text(tool_call_id, "sessions", text, details=details)
+
+
+def _sessions_info_team_attachment(session_id: str, extras: dict[str, Any]) -> None:
+    """Add ``team_attachment`` to a LOCAL ``info``'s extras when a verdict exists.
+
+    The same verdict the listing prints for this row
+    (:func:`_sessions_local_team_verdicts`), so ``info`` and ``list`` cannot
+    disagree about one session; it lands in ``details`` under the key the
+    mesh ``info`` already uses. No verdict adds nothing: details and text stay
+    as they were.
+    """
+    team = extras.get("team")
+    if not team:
+        return
+    verdict = _sessions_local_team_verdicts([{"session_id": session_id}], [team]).get(session_id)
+    if verdict is not None:
+        extras["team_attachment"] = "attached" if verdict else "detached"
 
 
 async def _sessions_info(
@@ -21761,6 +21992,7 @@ async def _sessions_info(
             # an id with no readable directory, where there is nothing to
             # describe and no window claim to make.
             extras = await asyncio.to_thread(_sessions_marker_extras, target.session_id)
+            await asyncio.to_thread(_sessions_info_team_attachment, target.session_id, extras)
             if extras.get("session_dir"):
                 facts = await asyncio.to_thread(_sessions_disk_facts, target.session_id)
                 details = {
@@ -21791,6 +22023,7 @@ async def _sessions_info(
             "run `lop sessions` via bash for the raw listing.",
         )
     extras = await asyncio.to_thread(_sessions_marker_extras, target.session_id)
+    await asyncio.to_thread(_sessions_info_team_attachment, target.session_id, extras)
     extras.update(_sessions_pending_move_fields(context, target.session_id, is_own=is_own))
     details: dict[str, Any] = {"op": "info", **row, **extras}
     text = _sessions_info_body(row, extras, context, is_own=is_own)
@@ -22409,6 +22642,10 @@ def _sessions_peek_mesh_journal(
             details.update(
                 match_count=window.match_count, match_count_complete=window.match_count_complete
             )
+            # The owner's covered byte span (an older owner sends neither): a
+            # caller can tell "not found" from "older bytes not searched".
+            if window.scan_start is not None and window.scan_end is not None:
+                details.update(scan_start=window.scan_start, scan_end=window.scan_end)
         # A miss is this harness's own sentence about an empty window; any
         # step the owner returned is transcript content.
         peeked = bool(window.steps)

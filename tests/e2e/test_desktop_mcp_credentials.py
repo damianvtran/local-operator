@@ -43,6 +43,78 @@ def _chain_text(exc: BaseException) -> str:
 
 
 @pytest.mark.asyncio
+async def test_plugins_shelf_real_http_and_github_key_handoff(
+    headless_tui_env, workspace, monkeypatch
+):
+    root = headless_tui_env
+    bearer, key = (secrets.token_hex(32) for _ in range(2))
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", bearer)
+    monkeypatch.setattr("local_operator.secrets.client.ensure_broker", lambda *a, **kw: False)
+    (root / "config.yml").write_text("version: 0.0.0\nvalues: {}\n", encoding="utf-8")
+    catalog = "/v1/desktop/plugins"
+    install = catalog + "/install"
+    async with (
+        serve(app) as url,
+        httpx.AsyncClient(
+            base_url=url, headers={"Authorization": f"Bearer {bearer}"}, timeout=10
+        ) as client,
+    ):
+        capability = await client.get("/v1/capabilities")
+        assert capability.json()["result"]["features"]["plugins"] == 1
+        response = await client.get(catalog, params={"cwd": str(workspace)})
+        assert response.status_code == 200
+        assert len(response.json()["result"]["data"]["items"]) == 9
+        assert response.headers["cache-control"] == "no-store"
+        refused = await client.post(install, json={"id": "minerva"}, headers={"Authorization": ""})
+        assert refused.status_code == 401
+        refused = await client.post(
+            install, json={"id": "minerva"}, headers={"X-Forwarded-For": "127.0.0.1"}
+        )
+        assert refused.status_code == 403
+        refused = await client.post(install, json={"id": "slack"})
+        assert (
+            refused.status_code == 409
+            and refused.json()["detail"]["code"] == "operation_unavailable"
+        )
+        refused = await client.post(install, json={"id": "github", "token": key})
+        assert refused.status_code == 422 and key not in refused.text
+        assert not (root / "mcp.json").exists() and not (root / "plugins.json").exists()
+
+        for plugin_id in ("linear", "github", "gitlab", "posthog", "minerva"):
+            response = await client.post(install, json={"id": plugin_id, "cwd": str(workspace)})
+            assert response.status_code == 200, response.text
+            row = next(
+                row for row in response.json()["result"]["data"]["items"] if row["id"] == plugin_id
+            )
+            assert row["installed"] and row["enabled"] and row["server_name"] == plugin_id
+        state = (root / "plugins.json").read_bytes()
+        mcp = (root / "mcp.json").read_bytes()
+        assert set(json.loads(mcp)["mcpServers"]) == {
+            "linear",
+            "github",
+            "gitlab",
+            "posthog",
+            "minerva",
+        }
+        assert (await client.post(install, json={"id": "github"})).status_code == 200
+        assert (root / "plugins.json").read_bytes() == state
+        assert (root / "mcp.json").read_bytes() == mcp
+
+        response = await client.post(
+            "/v1/desktop/mcp/credentials",
+            json={"name": "github", "values": {"GITHUB_MCP_TOKEN": key}},
+        )
+        assert response.status_code == 200
+        data = response.json()["result"]["data"]
+        assert data["saved_ids"] == ["GITHUB_MCP_TOKEN"]
+        github = next(row for row in data["catalog"]["servers"] if row["name"] == "github")
+        assert github["auth"]["secret_refs"] == [{"id": "GITHUB_MCP_TOKEN", "state": "encrypted"}]
+        assert key not in response.text
+        assert key.encode() not in (root / "mcp.json").read_bytes()
+        assert key.encode() not in (root / "plugins.json").read_bytes()
+
+
+@pytest.mark.asyncio
 async def test_encrypted_mcp_http_rpc_restart(headless_tui_env, workspace, monkeypatch):
     root = headless_tui_env
     for key in list(os.environ):

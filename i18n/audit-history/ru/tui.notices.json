@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "tui.notices",
-  "history_sha256": "0c77fb7f89ce5f985e79cfa002dce43beb2b519d5742656ebb5d0053d64b9d3a",
+  "history_sha256": "b488baaa007e88144b87ec0d7c6d6d7d097e7b2e04322550d1b87837faf971ef",
   "entries": [
     {
       "locale": "ru",
@@ -101,6 +101,50 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 72bd05be48678c23a0fc38e357cdee6fd10d6e4c0aedba1b76ee84b092c1a549 and target 2607e52bdc093ff01ecdf53ff8df52d29e196b12d09fa8da3056f82c4cf21e92 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/ru/tui.notices/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "PR #5051: 3 plugin OAuth notices; polite register, impersonal denial, exact composer Остановить, literal Ctrl+C. Catalogue audit only."
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.notices",
+      "source_sha256": "fb179eabd12e5c7afdb7bc2b50f1901a108d2948115706019af260e19ece4698",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "3c9d7ca2b08b"
+      },
+      "auditor": {
+        "agent": "reviewer",
+        "session": "7b7ed4fcefd4",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "timezone": "UTC",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Original independent catalogue audit 82e388877c16 read all 21 added translated values across seven locales on this English source; no copy findings. PR #5051: 3 plugin OAuth notices; polite register, impersonal denial, exact composer Остановить, literal Ctrl+C. Catalogue audit only. Fresh hash-bound review 7b7ed4fcefd4: Three OAuth notices only; existing keys retained, not semantically re-audited. 42 unchanged values carried forward with unchanged English context. Source and offline formatter/template checks only; no desktop, native browser, terminal shaping or visual certification, and no vendor or account action. Target SHA-256 4eba822571a440af1ad16f0e004705060532642f2ae85dc364a9d30599a7339b. Evidence: i18n/audits/evidence/ru/tui.notices/plugin-oauth-7b7ed4fcefd4/record.json"
     }
   ]
 }

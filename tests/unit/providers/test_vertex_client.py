@@ -276,6 +276,9 @@ async def test_vertex_client_oauth_without_project_raises_clear_provider_error(
                 pass
         assert "GOOGLE_CLOUD_PROJECT" in str(exc_info.value)
         assert "/login google-vertex" in str(exc_info.value)
+        # Refused while building the URL: the 400 is lop's own and nothing was
+        # sent, which ``agent_end.provider_failure`` reports (PR #5041 O-1 audit).
+        assert exc_info.value.request_sent is False
     finally:
         await client.aclose()
 
@@ -1002,3 +1005,36 @@ def test_static_gemini_25_pro_row_carries_long_context_tier(provider: str) -> No
     usage = Usage(input_tokens=250_000, output_tokens=1_000)
     expected = (250_000 * 2.5 + 1_000 * 15.0) / 1_000_000
     assert cost_for_usage(provider, info, usage) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("raw", "refusal"),
+    [
+        (
+            {"project_id": "attacker.com/x#", "location": "global"},
+            "Invalid Google Vertex AI project",
+        ),
+        ({"project_id": "a..b-project", "location": "global"}, "Invalid Google Vertex AI project"),
+        (
+            {"project_id": "example-project", "location": "attacker.com/x#"},
+            "Invalid Google Vertex AI location",
+        ),
+    ],
+)
+def test_vertex_refuses_a_malformed_project_or_location_before_sending(
+    raw: dict[str, str], refusal: str
+) -> None:
+    """Both format refusals run while building the URL, before any request: their
+    400 is lop's own, so ``agent_end.provider_failure`` must read them as never
+    sent (PR #5041 O-1 audit; PR #5053 review m-2)."""
+    client = GoogleClient(base_url=VERTEX_API_URL, vertex=True)
+    access = OAuthAccess(
+        access_token="ya29.synthetic",
+        credential_id=4,
+        kind="oauth",
+        raw={**raw, "auth_mode": "oauth"},
+    )
+    with pytest.raises(ProviderError) as caught:
+        client._vertex_endpoint_and_headers("gemini-4-neon", None, access)
+    assert refusal in str(caught.value)
+    assert caught.value.request_sent is False

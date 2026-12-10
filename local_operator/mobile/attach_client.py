@@ -1567,6 +1567,13 @@ class AttachClient:
             # the mesh relay's ``AUTH_FIELDS`` never forwards it, so only a dial
             # made on this machine with the control key can declare it.
             auth["origin"] = "mobile"
+        elif self._surface == "terminal":
+            from local_operator.clipboard import clipboard_reads_are_local
+
+            if not clipboard_reads_are_local():
+                # The already-running owner may have a local GUI environment
+                # even when this terminal cannot see its browser.
+                auth["origin"] = "ssh"
         if self._events:
             # v4 capability flag. A v3 owner ignores unknown auth fields and
             # simply never sends event frames — the caller gates on

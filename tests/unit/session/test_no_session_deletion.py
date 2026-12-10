@@ -2509,6 +2509,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.unlink",
         "that temp FILE, only while the write above is failing",
     ),
+    (
+        "local_operator/mcp/config.py::_McpScopeSavepoint.restore",
+        "<path>.unlink",
+        "only the new mcp.json FILE named by _scope_path, after matching its published bytes "
+        "under the profile lock and proving there was no previous file",
+    ),
     # The daemon's file-descriptor limits record (`mobile/fdlimit.py`), read back
     # by `lop mobile doctor`. `record` writes `<path>.tmp` then atomically replaces
     # `limits_path()`, which takes NO arguments and is always
@@ -4359,6 +4365,19 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.remove",
         "list.remove on the IN-MEMORY schedule list when it exceeds the cap; no path",
     ),
+    # Team follow (#5060): ``_durable_bytes`` writes one chain FILE under
+    # ``<config>/team-follow/`` (never under sessions/) by tmp-file -> file
+    # replace, and unlinks only its own failed temp FILE.
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "os.replace",
+        "atomic tmp->file write of <config>/team-follow/<chain>.json; no session path",
+    ),
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "<path>.unlink",
+        "removes its own failed temp FILE beside <config>/team-follow/<chain>.json",
+    ),
     # The sidebar's deliberate-unpin ledger: a FILE beside the pin index under
     # the config root. Emptying the set removes that file; the replace is the
     # same tmp-file->file atomic write its sibling ``_write_pins`` is allowed.
@@ -4449,6 +4468,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "removes the old file's stale -wal/-shm siblings BEFORE the replace "
         "(after it they would attach to the new file); never sessions/",
+    ),
+    (
+        "local_operator/library/metadata.py::drop_foreign_siblings",
+        "<path>.unlink",
+        "removes only the -wal/-shm siblings of <config>/library/library.sqlite3, and "
+        "only when the opened file is not in WAL mode, asked under its exclusive lock "
+        "(they then belong to a file that path used to name); never sessions/",
     ),
     (
         "local_operator/library/store.py::LibraryStore._clean_stale_rebuilds",

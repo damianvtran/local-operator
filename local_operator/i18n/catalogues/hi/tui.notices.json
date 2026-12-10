@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "यह चैट एक प्रोजेक्ट से जुड़ी है, इसलिए इसे अस्थायी नहीं बनाया जा सकता — पहले इसे अलग करें",
   "tui.notices.temporary_deleted": "अस्थायी चैट {session_id} निष्क्रिय रहने के बाद हटा दी गई। नई शुरू करें: lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [संदेश] एक अस्थायी चैट शुरू करता है जो इतिहास से बाहर रहती है और निष्क्रिय होने पर हटा दी जाती है",
-  "tui.notices.temporary_refused": "इस चैट को अस्थायी नहीं बनाया जा सकता: {reason}"
+  "tui.notices.temporary_refused": "इस चैट को अस्थायी नहीं बनाया जा सकता: {reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}: अपने ब्राउज़र में साइन-इन पूरा करें। रद्द करने के लिए यहाँ “रोकें” चुनें।",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}: अपने ब्राउज़र में साइन-इन पूरा करें। रद्द करने के लिए यहाँ Ctrl+C दबाएँ।",
+  "tui.notices.plugin_oauth_not_completed": "साइन-इन पूरा नहीं हो सका। यह टैब बंद करें और Local Operator में वापस जाएँ।"
 }

@@ -30,10 +30,16 @@ checking either alone.
 
 from __future__ import annotations
 
+import json
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from local_operator.guides import discover_guides, make_guide_resolver
 from local_operator.harness.types import (
     AbortSignal,
     AskQuestion,
@@ -42,11 +48,15 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamTextDelta,
+    StreamToolCallDelta,
     ToolContext,
+    ToolExecutionEndEvent,
 )
 from local_operator.prompts_api import TOOL_INVENTORY_HEADING, build_system_blocks
 from local_operator.session.session import SESSION_CAPABILITY_TOOLS, Session
 from local_operator.session.transcript import Transcript
+from local_operator.session_factory import _KnowledgeHooks, _make_system_blocks_provider
+from local_operator.skills.discovery import Skill
 from local_operator.tools.registry import create_tools
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
@@ -57,15 +67,23 @@ DEFERRED_LINE_PREFIX = "Schema on demand"
 
 
 class RecordingStream:
-    """Answers every turn with one line, keeping the requests it was given."""
+    """Records requests and plays any scripted tool calls before answering."""
 
     def __init__(self) -> None:
         self.requests: list[ChatRequest] = []
+        self.calls: deque[tuple[str, dict[str, Any]]] = deque()
 
     def __call__(self, request: ChatRequest, signal: AbortSignal | None):
         self.requests.append(request)
 
         async def gen():
+            if self.calls:
+                name, args = self.calls.popleft()
+                yield StreamToolCallDelta(
+                    index=0, id=f"c{len(self.requests)}", name=name, argument_delta=json.dumps(args)
+                )
+                yield StreamEndEvent(stop_reason="toolUse")
+                return
             yield StreamTextDelta(delta="ok")
             yield StreamEndEvent(stop_reason="stop")
 
@@ -199,6 +217,39 @@ def make_prompt_session(tmp_path, stream: RecordingStream, **kwargs: Any) -> Ses
         has_ui=True,
         **kwargs,
     )
+
+
+@asynccontextmanager
+async def local_owner_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: RecordingStream, **kwargs: Any
+) -> AsyncIterator[Session]:
+    """Use the owner host's real capability merge, routing, and tool resolver."""
+    root = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    directory = root / "sessions" / "f00d01cab1"
+    directory.mkdir(parents=True)
+    transcript = Transcript(directory)
+    guides: dict[str, Skill] = {guide.name: guide for guide in discover_guides()}
+    hooks = _KnowledgeHooks(guides_by_name=guides)
+    tools = create_tools(ToolContext(), enabled=["read"])
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=transcript,
+        system_blocks_provider=_make_system_blocks_provider(tools, transcript, hooks),
+        skill_resolver=make_guide_resolver(guides),
+        cwd=str(tmp_path),
+        has_ui=True,
+        owner_prompt_consent=True,
+        local_plugin_setup_host=True,
+        **kwargs,
+    )
+    try:
+        session.set_knowledge_hooks(hooks)
+        yield session
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -593,24 +644,26 @@ async def test_every_session_gated_tool_is_in_the_merge_set(
     _sign_in_to_radient(monkeypatch)
 
     stream = RecordingStream()
-    session = make_session(tmp_path, stream, request_approval=allow_all)
-    session.set_ask_handler(answer_nothing)
+    # A generic session can't exercise the owner-only plugins createIf. Use a
+    # local owner host so it contributes to the derived diff like every other tool.
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        session.set_ask_handler(answer_nothing)
 
-    # What ``session_factory`` builds the inventory from: no session fields.
-    # The factory's warm context DOES carry the profile root (session_factory
-    # sets ``memory_config_dir``), which is the ``skill`` tool's whole createIf,
-    # so ``skill`` is factory-built rather than a session capability and must
-    # stay out of the merge set.
-    factory_side = {
-        tool.name
-        for tool in create_tools(
-            ToolContext(cwd=".", session_id="s", has_ui=True, memory_config_dir=str(tmp_path))
+        # The warm factory has both roots, so ``skill`` and ``code_requests``
+        # are factory-built. What it lacks are the live capability hooks.
+        warm_context = ToolContext(
+            cwd=str(tmp_path),
+            session_id=session.session_id,
+            session_dir=str(session.transcript.directory),
+            has_ui=True,
+            memory_config_dir=str(tmp_path / "config"),
         )
-    }
-    session_side = {tool.name for tool in create_tools(session._build_tool_context())}
+        factory_side = {tool.name for tool in create_tools(warm_context)}
+        session_side = {tool.name for tool in create_tools(session._build_tool_context())}
 
-    assert session_side - factory_side == set(SESSION_CAPABILITY_TOOLS)
-    await session.dispose()
+        assert session_side - factory_side == set(SESSION_CAPABILITY_TOOLS)
 
 
 def test_the_merge_set_names_only_real_tools() -> None:
@@ -671,16 +724,70 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
     _sign_in_to_radient(monkeypatch)
 
     stream = RecordingStream()
-    session = make_prompt_session(tmp_path, stream, request_approval=allow_all)
-    session.set_ask_handler(answer_nothing)
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        session.set_ask_handler(answer_nothing)
+        await session.prompt("go")
 
-    await session.prompt("go")
+        described = set(stream.described())
+        advertised = set(stream.advertised())
+        deferred = session.deferred_tool_names()
+        eager = set(SESSION_CAPABILITY_TOOLS) - deferred
+        assert "ask" in described
+        assert eager <= advertised & described
+        # Deferrable capabilities still get the compact inventory entry, not an
+        # eager schema. Use this session's partition so a host pin isn't exempt.
+        assert deferred <= described - advertised
 
-    assert "ask" in stream.described()
-    # The other five capabilities merge in ``__init__`` rather than later, and
-    # were equally undescribed: the prompt was frozen, not merely late.
-    assert set(SESSION_CAPABILITY_TOOLS) <= set(stream.described())
-    await session.dispose()
+
+@pytest.mark.asyncio
+async def test_owner_plugin_setup_is_discoverable_and_callable_before_schema_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = RecordingStream()
+    results: list[ToolExecutionEndEvent] = []
+
+    def record(event: Any) -> None:
+        if isinstance(event, ToolExecutionEndEvent):
+            results.append(event)
+
+    def recommends_setup(request: ChatRequest) -> bool:
+        sources = list(request.system_blocks or [])
+        sources.extend(
+            message.text
+            for message in request.messages
+            if (message.text or "").startswith("[session-state]")
+        )
+        # The compact inventory entry also mentions guide://plugins; only the
+        # standalone recommendation line is evidence that the classifier fired.
+        return any("- guide://plugins" in text.splitlines() for text in sources)
+
+    async with local_owner_session(tmp_path, monkeypatch, stream) as session:
+        session.subscribe(record)
+        await session.prompt("Summarize my Gmail inbox", input_surface="desktop")
+        assert "plugins" in session.deferred_tool_names()
+        assert "plugins" in stream.described()
+        assert "plugins" not in stream.advertised()
+        assert not recommends_setup(stream.requests[-1])
+
+        first = len(stream.requests)
+        stream.calls.extend([("read", {"path": "tool://plugins"}), ("plugins", {"op": "list"})])
+        await session.prompt("Connect my Gmail", input_surface="desktop")
+
+        setup_requests = stream.requests[first:]
+        assert recommends_setup(setup_requests[0])
+        assert all("plugins" not in {tool.name for tool in req.tools} for req in setup_requests)
+        read, listed = [event.result for event in results]
+        assert read.tool_name == "read" and not read.is_error
+        assert "- `op` (" in read.text and "NEXT TURN" in read.text
+        assert listed.tool_name == "plugins" and not listed.is_error
+        assert listed.details is not None and listed.details["state"] == "listed"
+
+        # Discovery resolves the tool in this turn; the wire latch publishes its
+        # schema at the next turn boundary, not in the middle of a cached prefix.
+        await session.prompt("Continue", input_surface="desktop")
+        assert "plugins" in stream.advertised()
 
 
 @pytest.mark.asyncio

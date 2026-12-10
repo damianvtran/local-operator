@@ -66,6 +66,7 @@ from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     GOAL_SIDECAR_NAME,
     ORIGIN_FORK,
+    TEAM_STATE_SIDECAR_NAME,
     TITLE_SIDECAR_NAME,
     TRANSCRIPT_NAME,
     mark_session_origin,
@@ -195,6 +196,11 @@ COPIED_SIDECARS: tuple[str, ...] = (
 #:   A fork is RETAINED: branching a conversation is a deliberate act of keeping
 #:   it, and inheriting the mark would schedule the new branch for deletion
 #:   without the user ever having asked for that on it.
+#: - ``team-state.json``: whether the PARENT's runtime last saw its team in
+#:   force (``resume.write_team_state``). An observation about the parent's
+#:   run, not this one: a fork re-verifies its team on its own first restore
+#:   and journals its own, and an inherited ``attached: true`` would vouch for
+#:   a restore that never ran in the fork (a fork starts with no claim).
 # Live file proofs belong to the original owner/session incarnation. Transcript
 # receipt rows may travel as history, but never their private issuing witnesses.
 EXCLUDED_SIDECARS: tuple[str, ...] = (
@@ -210,6 +216,7 @@ EXCLUDED_SIDECARS: tuple[str, ...] = (
     "auto-tag.json",
     APPROVALS_SIDECAR_NAME,
     "temporary.json",
+    TEAM_STATE_SIDECAR_NAME,
 )
 
 #: Ceiling on the conversation-scoped definitions a fork will copy.
