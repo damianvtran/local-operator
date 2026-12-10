@@ -6678,11 +6678,11 @@ def read_origin(root: Path, session_id: str, *, strict: bool = False) -> dict[st
         return None
     path = directory / "origin.json"
     try:
-        # Strict (authority) readers go through main's _open_lineage_nofollow,
-        # which already opens O_NONBLOCK and refuses a non-regular file. The
-        # best-effort path keeps this branch's O_NONBLOCK so a FIFO planted as
-        # origin.json cannot hang the owner lookup; the fstat/size cap below
-        # applies to both.
+        # Strict mode (authority readers) opens through _open_lineage_nofollow,
+        # which already opens O_NONBLOCK and refuses a non-regular file.
+        # Best-effort mode opens O_NOFOLLOW | O_NONBLOCK itself, so a FIFO
+        # planted as origin.json cannot hang the owner lookup; the fstat/size
+        # cap below applies to both modes.
         fd = (
             _open_lineage_nofollow(path, os.O_RDONLY, regular=True)
             if strict

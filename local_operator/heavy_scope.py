@@ -139,6 +139,17 @@ EXIT_BACKSTOP_KILLED = 81
 #: process) and the run's end is unproven. Audit ``result=teardown-unproven``.
 EXIT_TEARDOWN_UNPROVEN = 82
 
+#: The start timed out, the attempt was SIGKILLed, and whether the payload
+#: began is unknown (:data:`SCOPE_START_UNCONFIRMED`). Returned instead of the
+#: held group's own status, which can be 0 and would then read as success
+#: (review round 7 S6-3). No existing code means "killed during the start":
+#: 79 (:data:`bounded_contract.EXIT_LATE_START`) asserts "never spawned" and
+#: 81 a RuntimeMaxSec backstop, both untrue here. 137 is the shell's 128 +
+#: SIGKILL, which is what the attempt received, so a script reads "killed",
+#: never "ran and succeeded"; stderr and ``exit_unknown=start-unconfirmed``
+#: on the row tell it apart from a payload's own 137.
+EXIT_START_UNCONFIRMED = 137
+
 #: The budget when the caller stated no ceiling at all. 6000 MiB is the ceiling
 #: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
 #: hit oom-kill at 6000M, which is the point of a ceiling). No guard owns it,
@@ -1097,9 +1108,11 @@ def _probe() -> Probe:
         return Probe(False, "nested-in-heavy-scope", nested=True)
     # System directories only, never PATH (S-5a): the same lookup _run_quiet
     # uses, so "found" here means the binary every later call will run. The
-    # resolved path itself answers --version AND runs the trial, and
-    # _run_scoped / the bash path launch system_binary("systemd-run") too
-    # (PR #5071 S-1, release condition 3): one binary from probe to launch.
+    # resolved path itself answers --version AND runs the trial, and is
+    # recorded on the Probe, which _run_scoped and the bash path then launch
+    # (probed_launcher; PR #5071 S-1, release condition 3, review round 7
+    # S6-6): one resolved path from probe to launch; a stat change re-probes
+    # (revalidate). The file executed at that path is not pinned.
     launcher = system_binary("systemd-run")
     if launcher is None:
         return Probe(False, "no-systemd-run")
@@ -1195,6 +1208,21 @@ def revalidate(found: Probe) -> Probe:
     ):
         return found
     return probe(refresh=True)
+
+
+def probed_launcher(found: Probe) -> str | None:
+    """The ``systemd-run`` path to launch for ``found`` (call after :func:`revalidate`).
+
+    WHY (review round 7 S6-6): the launch uses the path the (re)validated
+    probe recorded, so the path that answered ``--version`` and ran the trial
+    is the one launched, rather than a second lookup that could resolve
+    differently: one resolved path from probe to launch; a stat change
+    re-probes. Like :func:`revalidate`, it does NOT pin the file executed at
+    that path. A probe that recorded no launcher (caller-supplied, e.g.
+    ``run(scope_probe=...)``) falls back to :func:`system_binary`: still the
+    system dirs, never PATH; None when it is gone from them.
+    """
+    return found.launcher if found.launcher is not None else system_binary("systemd-run")
 
 
 def mode(environ: Mapping[str, str] | None = None) -> str:
@@ -2554,6 +2582,7 @@ def _run_guarded(
             clock=clock,
             sleep=sleep,
             guardian=guardian,
+            launcher=probed_launcher(found),
         )
         if isinstance(outcome, Outcome):
             outcome.audit = {**base, **outcome.audit}
@@ -2731,15 +2760,19 @@ def _run_scoped(
     clock: Callable[[], float],
     sleep: Callable[[float], Any],
     guardian: _Guardian | None = None,
+    launcher: str | None = None,
 ) -> Outcome | str:
     """The scope path; a ``str`` (the reason) when the scope never started."""
-    # The launcher is the system-dir binary the probe read --version from and
-    # trialled, by absolute path, exactly like the bash path (PR #5071 S-1): a
-    # bare "systemd-run" would resolve through the PATH in ``env``, so a
+    # The launcher is the system-dir path the probe read --version from and
+    # trialled (``launcher``, from probed_launcher), by absolute path, exactly
+    # like the bash path (PR #5071 S-1, review round 7 S6-6): a bare
+    # "systemd-run" would resolve through the PATH in ``env``, so a
     # PATH-planted systemd-run (one that ignores --expand-environment=no, say)
-    # would run the scope instead. Gone since the probe: the existing
-    # start-failure path (disclosed in auto, refused under require), never PATH.
-    launcher = system_binary("systemd-run")
+    # would run the scope instead. A caller passing none gets the system-dir
+    # lookup. Gone: the existing start-failure path (disclosed in auto,
+    # refused under require), never PATH.
+    if launcher is None:
+        launcher = system_binary("systemd-run")
     if launcher is None:
         return LAUNCHER_NOT_IN_SYSTEM_DIRS
     unit = unit_name(slot, os.getpid(), time.time())
@@ -2860,7 +2893,10 @@ def _run_scoped(
             contained=CONTAINED_START_UNCONFIRMED,
             exit_unknown=CONTAINED_START_UNCONFIRMED,
         )
-        return Outcome(held.returncode, False, audit)
+        # Never ``held.returncode`` (review round 7 S6-3): that is the killed
+        # launcher's group as _hold saw it end, and can be 0, which would read
+        # as "your command succeeded" for a run that may never have begun.
+        return Outcome(EXIT_START_UNCONFIRMED, False, audit)
     if errno is not None:
         return Outcome(_spawn_error(out, argv[0], errno), False, audit)
     return Outcome(held.returncode, True, audit)

@@ -1748,6 +1748,35 @@ def test_a_launcher_gone_from_the_system_dirs_is_never_taken_from_path(
     assert ("slot" in err) is (slot is not None)
 
 
+def test_heavy_run_launches_the_launcher_path_the_probe_recorded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review round 7 S6-6: the (re)validated probe's recorded path is launched, not a
+    second system-dir lookup that could resolve to another file."""
+    probed_dir = tmp_path / "probed"
+    probed_dir.mkdir()
+    probed_log = tmp_path / "probed.log"
+    probed = probed_dir / "systemd-run"
+    probed.write_text(f'#!/bin/sh\necho "$0" >> {probed_log}\nexit 1\n')
+    probed.chmod(0o755)
+    other_log = tmp_path / "other.log"
+    system = _system_launcher(tmp_path, monkeypatch, f'echo "$0" >> {other_log}\nexit 1')
+    assert heavy_scope.system_binary("systemd-run") == str(system / "systemd-run")
+    # Isolates the choice of path: a lookup now resolves elsewhere.
+    monkeypatch.setattr(heavy_scope, "revalidate", lambda found: found)
+    found = heavy_scope.Probe(
+        True,
+        systemd_version=252,
+        launcher=str(probed),
+        launcher_id=heavy_scope.launcher_identity(str(probed)),
+    )
+    marker = tmp_path / "ran"
+    outcome, _, err = _run(["sh", "-c", f"echo x >> {marker}"], scope_probe=found, limits=_limits())
+    assert probed_log.read_text() == f"{probed}\n" and not other_log.exists()
+    # The probed launcher then fails the start: the normal disclosed fallback.
+    assert marker.read_text() == "x\n" and "uncontained: scope-start-failed" in err
+
+
 def test_a_launcher_gone_from_the_system_dirs_is_refused_under_require(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3701,3 +3730,44 @@ def test_an_unconfirmed_start_stops_its_unit_says_so_and_claims_no_run(
     assert len(lines) == 1, err
     assert "not run again" in lines[0] and "check for side effects" in lines[0]
     assert "uncontained:" not in err
+
+
+def test_an_unconfirmed_start_never_returns_the_launchers_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review round 7 S6-3: a launcher that exits 0 while the pipe stays open.
+
+    ``held.returncode`` is then 0, which read as "your command succeeded" for
+    a run that may never have begun; the fixed non-zero code is returned.
+    """
+    monkeypatch.setattr(heavy_scope, "SCOPE_START_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(heavy_scope, "KILL_WAIT_S", 0.5)
+    monkeypatch.setattr(heavy_scope, "stop_own_unit", lambda unit: None)
+    holder_pid = tmp_path / "holder.pid"
+    hold = (
+        "import os, time; os.setsid(); "
+        f"open({str(holder_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+    )
+    # The holder keeps the report pipe open; the launcher itself exits 0 once
+    # the holder has left its group, so the group's kill cannot change that 0.
+    _system_launcher(
+        tmp_path,
+        monkeypatch,
+        f'{sys.executable} -c "{hold}" &\n'
+        f"while [ ! -s {holder_pid} ]; do sleep 0.02; done\nexit 0",
+    )
+    marker = tmp_path / "ran"
+    try:
+        outcome, _, _ = _run(
+            ["touch", str(marker)], slot=0, scope_probe=_FAKE_AVAILABLE, limits=_limits()
+        )
+    finally:
+        deadline = time.monotonic() + 5
+        while not holder_pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(holder_pid.read_text()), signal.SIGKILL)
+    assert not marker.exists() and outcome.ran is False
+    assert outcome.audit["contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED
+    assert outcome.returncode == 137, outcome.returncode  # 128 + SIGKILL, never 0
+    assert heavy_scope.EXIT_START_UNCONFIRMED == 137

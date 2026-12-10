@@ -837,7 +837,10 @@ def test_an_abort_as_a_failed_start_falls_back_ends_the_call_unrun(
 def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """m3: an S line found by the post-kill drain means the command DID start."""
+    """m3: an S line found by the post-kill drain means the command DID start.
+
+    Review round 7 S6-1: so it may have partly run, and the result must never
+    advise a blind "run it again" (R2's wording, as for an unconfirmed start)."""
     fake.mode("hang")
 
     def late(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
@@ -850,7 +853,11 @@ def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     spawned = _spy_spawns(monkeypatch)
     counter = tmp_path / "ran.count"
     result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
-    assert result.is_error and "start timed out" in _text(result), _text(result)
+    text = _text(result)
+    assert result.is_error and "start timed out" in text, text
+    assert "may have partially run" in text and "not run again" in text, text
+    assert "check for side effects before retrying" in text, text
+    assert "run it again" not in text.lower() and "Nothing else ran" not in text, text
     assert len(spawned) == 1  # the launcher only: no uncontained respawn
     assert not counter.exists()
     (call,) = fake.calls()
@@ -881,6 +888,14 @@ def test_a_start_left_unconfirmed_after_the_timeout_is_never_run(
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
     assert fake.stops == [unit]  # type: ignore[attr-defined]
+    # Review round 7 MINOR-2: the row heavy run writes for the same state,
+    # never ``uncontained`` (that would claim it ran outside a scope).
+    details = result.details or {}
+    assert details["heavy_scope_contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED
+    (row,) = _releases()
+    assert row["contained"] == heavy_scope.CONTAINED_START_UNCONFIRMED, row
+    assert row["uncontained_reason"] == heavy_scope.SCOPE_START_UNCONFIRMED, row
+    assert row["exit"] is None and row["exit_unknown"] == "start-unconfirmed", row
 
 
 def test_a_launcher_that_started_the_command_then_failed_never_reruns_it(
@@ -1565,3 +1580,36 @@ def test_a_failed_re_probe_at_launch_refuses_once_the_plan_chose_a_scope(
     assert not counter.exists() and spawned == [] and fake.calls() == []
     (row,) = _releases()
     assert row["contained"] == heavy_scope.CONTAINED_NOT_STARTED
+    # Review round 7 MINOR-1: why `exit` is null, as heavy run says it
+    # (heavy_cli.EXIT_NOT_STARTED), not the generic ``not-reported``.
+    assert row["exit"] is None and row["exit_unknown"] == "not-started", row
+
+
+def test_the_launch_uses_the_launcher_path_the_probe_recorded(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review round 7 S6-6: the (re)validated probe's recorded path is launched, not a
+    second system-dir lookup that could resolve to another file."""
+    probed = str(fake.root / "systemd-run")
+    found = heavy_scope.Probe(
+        True,
+        systemd_version=252,
+        launcher=probed,
+        launcher_id=heavy_scope.launcher_identity(probed),
+    )
+    monkeypatch.setattr(heavy_scope, "probe", lambda refresh=False: found)
+    # Isolates the choice of path: a lookup now resolves elsewhere.
+    monkeypatch.setattr(heavy_scope, "revalidate", lambda probe: probe)
+    other = tmp_path / "other-sysbin"
+    other.mkdir()
+    other_log = tmp_path / "other.log"
+    impostor = other / "systemd-run"
+    impostor.write_text(f'#!/bin/sh\necho "$0" >> {other_log}\nexit 1\n')
+    impostor.chmod(0o755)
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(other), *heavy_scope.SYSTEM_BIN_DIRS))
+    assert heavy_scope.system_binary("systemd-run") == str(impostor)
+    spawned = _spy_spawns(monkeypatch)
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})
+    assert not result.is_error and "ran" in _text(result), _text(result)
+    assert [argv[0] for argv in spawned] == [probed]
+    assert len(fake.calls()) == 1 and not other_log.exists()

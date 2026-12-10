@@ -3258,6 +3258,18 @@ class _BashScope:
         self.contained, self.uncontained_reason = heavy_scope.CONTAINED_NOT_STARTED, reason
         return self
 
+    def start_unconfirmed(self, reason: str) -> "_BashScope":
+        """Killed at the start timeout with no proof either way that the command began.
+
+        ``contained=start-unconfirmed``, the value ``heavy run`` records for the
+        same state (PR #5071 S5-4, review round 7 MINOR-2): ``uncontained``
+        would claim it ran outside a scope, ``not-started`` that it never ran,
+        and neither is known.
+        """
+        self.contained = heavy_scope.CONTAINED_START_UNCONFIRMED
+        self.uncontained_reason = reason
+        return self
+
     async def verdict(self) -> heavy_scope.Verdict | None:
         """The oom flag and figures once the shell has exited; None when no scope ran.
 
@@ -3314,6 +3326,15 @@ class _BashScope:
             row["ceiling_lifted"] = True if found.ceiling_lifted else None
         else:
             row["scope_result"] = self.start_result
+        # These calls release with no exit code (`exit: null`); say why, with
+        # the values ``heavy run`` writes for the same states (heavy_cli's
+        # EXIT_NOT_STARTED, heavy_scope._run_scoped's start-unconfirmed), not
+        # heavy_lease's generic ``not-reported`` (review round 7 MINOR-1/2).
+        if self.contained in (
+            heavy_scope.CONTAINED_NOT_STARTED,
+            heavy_scope.CONTAINED_START_UNCONFIRMED,
+        ):
+            row["exit_unknown"] = self.contained
         return row
 
     def details(self, found: heavy_scope.Verdict | None = None) -> dict[str, Any]:
@@ -5916,14 +5937,12 @@ async def execute_bash(
         failure can be a name collision, and ``stop`` would end another unit.
         """
         unit = heavy_scope.bash_unit_name(heavy_slot.slot if heavy_slot is not None else None)
-        launcher = heavy_scope.system_binary("systemd-run")
         env_path = heavy_scope.system_binary("env")
-        if launcher is None or env_path is None:
+        if env_path is None:
             # Removed between the plan and now: never fall back to PATH, and,
             # the plan having committed to a scope, never run it uncontained
             # either (R1): refuse, nothing ran.
-            missing = "systemd-run" if launcher is None else "env"
-            reason = f"{missing}-not-in-system-dirs"
+            reason = "env-not-in-system-dirs"
             return None, plan.refused(reason), _scope_start_refusal(reason)
         # The probe answer decides whether this systemd-run needs
         # --expand-environment=no to keep argv literal. revalidate detects a
@@ -5932,6 +5951,16 @@ async def execute_bash(
         found = await asyncio.to_thread(lambda: heavy_scope.revalidate(heavy_scope.probe()))
         if not found.available or found.systemd_version is None:
             reason = found.reason or heavy_scope.VERSION_UNKNOWN
+            return None, plan.refused(reason), _scope_start_refusal(reason)
+        # Launch the path the (re)validated probe recorded, not a fresh lookup:
+        # one resolved path from probe to launch; a stat change re-probes
+        # (S5-1, review round 7 S6-6). It does not pin the file executed
+        # (see heavy_scope.revalidate). A probe recording no launcher (a
+        # caller-supplied one) is resolved from the system dirs, never PATH.
+        launcher = heavy_scope.probed_launcher(found)
+        if launcher is None:
+            # Gone from the system dirs since the plan: refuse (R1), nothing ran.
+            reason = heavy_scope.LAUNCHER_NOT_IN_SYSTEM_DIRS
             return None, plan.refused(reason), _scope_start_refusal(reason)
         payload = heavy_scope.restore_env_prefix(env, env_path)
         read_fd, write_fd = os.pipe()
@@ -6025,11 +6054,14 @@ async def execute_bash(
             reason = heavy_scope.SCOPE_START_TIMEOUT
             logger.warning("heavy scope %s started only after the start timeout", unit)
             plan.fell_back(reason)
+            # R2 (review round 7 S6-1): the S line proves it STARTED, so side
+            # effects cannot be ruled out; never advise a blind "run it again".
             return (
                 None,
                 plan,
-                f"heavy scope start timed out ({reason}); the command had just started "
-                "and was stopped with it. Nothing else ran; run it again.",
+                f"heavy scope start timed out ({reason}); the command had started, so it "
+                "may have partially run. It was stopped and not run again: check for side "
+                "effects before retrying.",
             )
         if started.unconfirmed:
             # Timed out and killed, and the drain saw neither an S line nor
@@ -6039,7 +6071,7 @@ async def execute_bash(
             await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
             reason = heavy_scope.SCOPE_START_UNCONFIRMED
             logger.warning("heavy scope %s: start unconfirmed after the start timeout", unit)
-            plan.fell_back(reason)
+            plan.start_unconfirmed(reason)
             # R2: no blanket "run it again". It may have partly run.
             return (
                 None,
