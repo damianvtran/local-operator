@@ -16519,7 +16519,7 @@ def _configured_default() -> dict[str, Any] | None:
     ``efforts`` publishes:
 
     * a known ladder: the configured ``model_effort`` CLAMPED to it
-      (``model.effort.resolve_effort_in`` against the spec's ladder and
+      (``model.effort.resolve_configured_effort_in`` against the spec's ladder and
       ``reasoning_default_effort`` -- the call the child's configure path
       makes), i.e. the level the turn will actually send, or the spec's
       default when nothing is configured;
@@ -16544,7 +16544,8 @@ def _configured_default() -> dict[str, Any] | None:
         provider, model_id = _resolve_start_model(None, None)
         configured = configured_effort(ConfigManager(config_dir()))
         ladder, spec_default = _effort_ladder(provider, model_id)
-        # ``resolve_effort_in``, not the table-backed ``resolve_effort``: the
+        # ``resolve_configured_effort_in`` (a sentinel seed such as Radient
+        # ``auto`` outranks the standing level), not the table-backed ``resolve_effort``: the
         # ladder is the spec's, and clamping it against the table is the split
         # brain ``resolve_effort``'s docstring warns about.
         effort = (

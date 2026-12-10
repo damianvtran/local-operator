@@ -739,3 +739,19 @@ def test_a_non_sentinel_seed_keeps_the_configured_level() -> None:
     )
     # And a sentinel the ladder does not carry cannot be returned.
     assert resolve_configured_effort_in(("low", "high"), "auto", "max") == "high"
+
+
+def test_a_carried_auto_means_the_standing_level_off_the_router() -> None:
+    """PR #5048 review round 2, MAJOR-2: the carry counterpart of the birth rule."""
+    from local_operator.model.effort import resolve_carried_effort_in
+
+    opus = ("low", "medium", "high", "xhigh", "max")
+    standing = lambda: "xhigh"  # noqa: E731
+    assert resolve_carried_effort_in(opus, "medium", "auto", standing) == "xhigh"
+    # No standing level: the target's own seed, as before.
+    assert resolve_carried_effort_in(opus, "medium", "auto", lambda: None) == "medium"
+    # On a ladder that offers it, ``auto`` is kept.
+    assert resolve_carried_effort_in(_RADIENT_AUTO, "auto", "auto", standing) == "auto"
+    # Any other level is plain ``resolve_effort_in``.
+    assert resolve_carried_effort_in(opus, "medium", "low", standing) == "low"
+    assert resolve_carried_effort_in(("low", "high"), "high", "turbo", standing) == "high"

@@ -7216,3 +7216,30 @@ def test_with_router_sentinels_is_scoped_and_respects_a_stated_denial() -> None:
         "high",
     )
     assert with_router_sentinels("ollama", "auto", ("low",)) == ("low",)
+
+
+@pytest.mark.parametrize(
+    ("is_default", "expected"),
+    [(True, "auto"), (False, "xhigh")],
+)
+def test_configure_model_routes_the_standing_level_through_the_sentinel_rule(
+    tmp_path, is_default, expected
+) -> None:
+    """PR #5048: the child's birth clamp. The STANDING level yields to Radient
+    ``auto``'s sentinel seed; a per-launch pick of the same word is honoured."""
+    spec = configure_model(
+        hosting="radient",
+        model_name="auto",
+        config_dir=tmp_path,
+        reasoning_effort="xhigh",
+        reasoning_effort_is_default=is_default,
+    ).spec
+    assert spec.reasoning_effort == expected
+    opus = configure_model(
+        hosting="anthropic",
+        model_name="claude-opus-5-5",
+        config_dir=tmp_path,
+        reasoning_effort="xhigh",
+        reasoning_effort_is_default=is_default,
+    ).spec
+    assert opus.reasoning_effort == "xhigh"

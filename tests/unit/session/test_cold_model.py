@@ -330,3 +330,24 @@ def test_a_router_born_with_no_pick_runs_its_sentinel_not_the_configured_level(t
     # A non-sentinel seed keeps the configured level exactly as before: ``xhigh``
     # clamped onto none/low/high/max, ties breaking down.
     assert resolve_birth_effort(_seeded_spec(), None, tmp_path) == "high"
+
+
+@pytest.mark.asyncio
+async def test_a_parked_switch_off_the_router_paints_the_standing_level(
+    tmp_path, monkeypatch
+) -> None:
+    """PR #5048 review round 2, MAJOR-2: a parked switch off a default-born
+    Radient ``auto`` conversation stores ``auto`` on the new pair. On a target
+    without ``auto`` the cold frame paints the standing ``model_effort`` (the
+    level the resumed runtime runs), not the target's seed."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    ConfigManager(tmp_path).update_config(
+        {"hosting": "deepseek", "model_name": "deepseek-flash", "model_effort": "max"}
+    )
+    await _seed_selection(tmp_path, DIRECT_SELECTOR, effort="auto")
+
+    state = await _cold_state(tmp_path)
+
+    assert state.selected_model is not None
+    # deepseek-flash seeds ``high``; the standing ``max`` is what runs.
+    assert state.selected_model.reasoning_effort == "max"

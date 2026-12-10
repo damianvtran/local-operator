@@ -7283,7 +7283,11 @@ class ServingSessionHandle(SessionHandle):
         """
         self._check_loop_thread()
         from local_operator.model.configure import build_model_spec
-        from local_operator.model.effort import resolve_effort_in
+        from local_operator.model.effort import (
+            AUTO_EFFORT,
+            resolve_carried_effort_in,
+            resolve_effort_in,
+        )
         from local_operator.session.model_admission import (
             native_chat_provider_ids,
             require_owner_provider,
@@ -7432,6 +7436,10 @@ class ServingSessionHandle(SessionHandle):
             # model's seed — the observed "switch away from an aggregator and
             # Max becomes High".
             or getattr(self._session, "chosen_effort", None)
+            # OR THE ROUTER'S ``auto`` SEED, which stands in for the standing
+            # ``model_effort`` on a default-born Radient ``auto`` conversation
+            # (PR #5048 round 2, MAJOR-2; see the carry below).
+            or current.reasoning_effort == AUTO_EFFORT
         ):
             # A PAIR WITH NO LEVEL IS NOT A REQUEST TO FORGET THE LEVEL (#2471).
             #
@@ -7468,13 +7476,23 @@ class ServingSessionHandle(SessionHandle):
             # the clamp stopped being RECORDED as the choice. The spec is
             # consulted only when no choice is held (a legacy sender that set
             # a non-seed level through `set_model` directly).
+            #
+            # ONE SEED DOES CARRY: the router's ``auto``. A conversation born at
+            # default on Radient ``auto`` holds it in place of the standing
+            # ``model_effort`` (``resolve_configured_effort_in``), so dropping it
+            # as "just the seed" lost the operator's standing depth on the next
+            # switch; ``resolve_carried_effort_in`` maps it back onto a target
+            # that has no ``auto`` (PR #5048 review round 2, MAJOR-2).
             carry_level = getattr(self._session, "chosen_effort", None) or (
                 current.reasoning_effort
                 if current.reasoning_effort
-                and current.reasoning_effort != current.reasoning_default_effort
+                and (
+                    current.reasoning_effort != current.reasoning_default_effort
+                    or current.reasoning_effort == AUTO_EFFORT
+                )
                 else None
             )
-            carried = resolve_effort_in(
+            carried = resolve_carried_effort_in(
                 spec.reasoning_efforts,
                 spec.reasoning_default_effort,
                 carry_level,

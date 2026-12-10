@@ -410,11 +410,15 @@ def _saved_model(
             # ladder stops at ``high`` for the first frame, then heal to the
             # clamp when the runtime's own spec arrived — the chip flicker this
             # module exists to prevent (QA round 1, Q-1).
-            from local_operator.model.effort import resolve_effort_in
+            from local_operator.model.effort import resolve_carried_effort_in
 
+            # ``resolve_carried_effort_in``, the clamp ``Session`` restores this
+            # row with: a row holding the router's ``auto`` (a parked switch off
+            # Radient ``auto``) paints the standing level the runtime will run on
+            # a target without ``auto`` (PR #5048 round 2, MAJOR-2).
             resolved = resolved.model_copy(
                 update={
-                    "reasoning_effort": resolve_effort_in(
+                    "reasoning_effort": resolve_carried_effort_in(
                         resolved.reasoning_efforts,
                         resolved.reasoning_default_effort,
                         saved.effort,
