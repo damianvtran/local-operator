@@ -9,11 +9,19 @@ import pytest
 
 from local_operator.harness.types import CustomMessage, Message
 from local_operator.harness_import import store
+from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.sources import claude_project_memory
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.types import ImportRequest
-from local_operator.memory import MemoryIdentity, MemoryStore
+from local_operator.memory import (
+    ITEM_BYTES,
+    SESSION_EXPORT_NAME,
+    MemoryIdentity,
+    MemoryStore,
+    SensitiveValueError,
+    guard,
+)
 from local_operator.session.transcript import Transcript
 
 SOURCE = "claude"
@@ -281,6 +289,106 @@ async def test_claude_project_memory_preserves_sections_citations_and_long_utf8(
         assert any(warning.code == "claude_project_memory_omitted" for warning in warnings)
         assert private_path not in repr(warnings) and marker not in repr(warnings)
     assert private_path not in repr(facts) and marker not in repr(facts)
+
+
+def _reopen_portable_memory(config, target, tmp_path):
+    # Rebuild with only the portable session file, not the original SQLite DB.
+    exported = (config / "sessions" / target / SESSION_EXPORT_NAME).read_bytes()
+    isolated = tmp_path / "portable"
+    session = isolated / "sessions" / target
+    session.mkdir(parents=True)
+    (session / SESSION_EXPORT_NAME).write_bytes(exported)
+    bank = MemoryStore(isolated, MemoryIdentity(session_id=target), session)
+    bank.import_session()
+    return exported, bank.scan("session")
+
+
+@pytest.mark.asyncio
+async def test_claude_project_memory_refuses_intact_sensitive_passage_before_splitting(
+    claude_store, tmp_path
+):
+    home, config = claude_store
+    memory = home / ".claude" / "projects" / "encoded" / "memory"
+    memory.mkdir()
+    # Public payment test number, split at the exact midpoint of an oversized
+    # passage. The importer redactor and either half alone admit it; the real
+    # memory guard rejects the intact shape when it is in a storable field.
+    left, right = "4111 1111", "1111 1111"
+    shape = f"{left} {right}"
+    padding = "The synthetic fixture reviews its perimeter. " * 100
+    unsafe = f"{padding}{shape} {padding.rstrip()}"
+    assert len(unsafe.encode()) > ITEM_BYTES
+    assert redact_text(unsafe) == (unsafe, 0)
+    with pytest.raises(SensitiveValueError):
+        guard(shape, field="body")
+    for fragment in (left, right):
+        guard(fragment, field="body")
+    (memory / "guarded.md").write_text(unsafe)
+    safe = "A synthetic control fact survives."
+    (memory / "control.md").write_text(safe)
+
+    request = ImportRequest(sources=[SOURCE], session_ids={SOURCE: [SESSION_ID]})
+    service = HarnessImportService(config)
+    preview = await service.preview(request)
+    result = await service.import_sessions(request)
+    target = result.sessions[0].target_session_id
+    assert result.state == "done" and not result.memory_review_paths
+    exported, facts = _reopen_portable_memory(config, target, tmp_path)
+    for fragment in (left, right, padding[:44]):
+        assert fragment.encode() not in exported
+        assert fragment not in repr(facts)
+        assert fragment not in repr(preview.to_dict())
+        assert fragment not in repr(result.to_dict())
+    assert [fact["body"] for fact in facts] == [safe]
+    assert preview.total_memory_records == result.memory_imported == 1
+    for warnings in preview.warnings, result.warnings:
+        assert any(warning.code == "claude_project_memory_omitted" for warning in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "citation",
+    [
+        '[the [reference] guide](https://example.test/a(b) "fixture context")',
+        "[the fixture reference][schedule notes]",
+    ],
+)
+async def test_claude_project_memory_keeps_quota_boundary_citations_intact(
+    claude_store, tmp_path, citation
+):
+    home, config = claude_store
+    memory = home / ".claude" / "projects" / "encoded" / "memory"
+    memory.mkdir()
+    # Distinct sentences exercise every chunk without triggering normal fact deduplication.
+    sections = [
+        " ".join(f"Check synthetic fixture {mark} at finding number {n}." for n in range(140))
+        for mark in ("east", "west")
+    ]
+    passage = f"{sections[0]} {citation} {sections[1]}"
+    heading = "Within the fixture only\n\n"
+    (memory / "qualified.md").write_text(f"# Within the fixture only\n{passage}\n")
+    # Even a safe link cannot become a partial fact when it won't fit by itself.
+    indivisible = f"[{sections[0]}](https://example.test/synthetic-overquota)"
+    (memory / "indivisible.md").write_text(indivisible)
+
+    request = ImportRequest(sources=[SOURCE], session_ids={SOURCE: [SESSION_ID]})
+    service = HarnessImportService(config)
+    preview = await service.preview(request)
+    result = await service.import_sessions(request)
+    target = result.sessions[0].target_session_id
+    assert result.state == "done" and not result.memory_review_paths
+    exported, facts = _reopen_portable_memory(config, target, tmp_path)
+    bodies = [fact["body"] for fact in facts]
+    assert preview.total_memory_records == result.memory_imported == len(bodies) > 1
+    assert all(body.startswith(heading) for body in bodies)
+    assert sum(body.count(citation) for body in bodies) == 1
+    # Order by source position rather than native bank ID; reassemble every word.
+    chunks = [body.removeprefix(heading) for body in bodies]
+    assert " ".join(sorted(chunks, key=passage.index)) == passage
+    assert b"synthetic-overquota" not in exported
+    for warnings in preview.warnings, result.warnings:
+        assert any(warning.code == "claude_project_memory_omitted" for warning in warnings)
+        assert "synthetic-overquota" not in repr(warnings)
 
 
 @pytest.mark.asyncio

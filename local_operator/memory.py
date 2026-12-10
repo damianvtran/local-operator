@@ -912,6 +912,12 @@ def sensitive_spans(
     headers, ``name=value`` credential assignments...) is the ONE secret detector this
     reuses; its labels are reported verbatim. Memory adds PII and opaque-run rules.
     """
+    return _sensitive_spans(text, field=field, opaque=opaque)
+
+
+def _sensitive_spans(
+    text: str, *, field: str | None, opaque: bool, first_only: bool = False
+) -> list[SensitiveSpan]:
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
     found: list[SensitiveSpan] = []
@@ -932,11 +938,15 @@ def sensitive_spans(
             )
         else:
             found.append(SensitiveSpan(field, hit.label, None, None, False))
+        if first_only:
+            return found
     folded = _fold(text)
     if folded != text:
         for label in match_shape_names(folded):
             if label not in seen:
                 found.append(SensitiveSpan(field, label, None, None, False))
+                if first_only:
+                    return found
     exact = folded == text
     shared: list[tuple[int, int]] = []
     for span in found:
@@ -950,6 +960,8 @@ def sensitive_spans(
             shared.append((start, end))
         else:
             found.append(SensitiveSpan(field, kind, None, None, False))
+        if first_only:
+            return found
     return found
 
 
@@ -1123,11 +1135,30 @@ def guard_spelling(text: str, field: str | None = None) -> None:
     _guard_string(text, field, opaque=False)
 
 
+def guard_claude_project_passage(body: str) -> None:
+    """Privacy-check a Claude project passage before allocating it to facts.
+
+    The intact source is not a storable field; its eventual chunks must still
+    satisfy normal field and fact validation. Check both spellings here so a
+    quota boundary cannot hide a sensitive shape spanning multiple words.
+    """
+    # An omitted import only reports a count. Don't collect and de-duplicate
+    # every match in a source passage that can be much larger than a field.
+    _guard_string_privacy(body, "body", opaque=True, first_only=True)
+    _guard_string_privacy(_dump(body), "body", opaque=False, first_only=True)
+
+
 def _guard_string(value: str, field: str | None, *, opaque: bool) -> None:
     if len(value.encode("utf-8")) > ITEM_BYTES:
         raise MemoryError("Memory field exceeds the 8192-byte cap; split into atomic facts.")
+    _guard_string_privacy(value, field, opaque=opaque)
+
+
+def _guard_string_privacy(
+    value: str, field: str | None, *, opaque: bool, first_only: bool = False
+) -> None:
     folded = _fold(value)
-    spans = sensitive_spans(value, field=field, opaque=opaque)
+    spans = _sensitive_spans(value, field=field, opaque=opaque, first_only=first_only)
     if spans:
         raise SensitiveValueError(spans)
     # Check path-like tokens, not the complete prose (which can contain a

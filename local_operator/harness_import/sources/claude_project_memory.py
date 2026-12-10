@@ -8,12 +8,16 @@ import json
 import os
 import re
 import stat
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
+
+from markdown_it import MarkdownIt
+from markdown_it.rules_inline import image, link
+from markdown_it.rules_inline.state_inline import StateInline
 
 from local_operator.harness_import import store
 from local_operator.harness_import.memory import (
@@ -33,6 +37,7 @@ from local_operator.memory import (
     MemoryError,
     fact_content_tokens,
     guard,
+    guard_claude_project_passage,
     guard_spelling,
 )
 from local_operator.redaction_shapes import REDACTION_MARKER
@@ -281,16 +286,62 @@ def _fits(body: str, title: str, tags: list[str]) -> bool:
     )
 
 
+def _split_whitespace(text: str) -> Iterator[re.Match[str]]:
+    if "[" not in text or "]" not in text:
+        yield from _WHITESPACE.finditer(text)
+        return
+    # Use the inline parser's source offsets, not rendered labels or URLs:
+    # nested brackets, parenthesized destinations and quoted titles can all
+    # contain whitespace that is not a safe fact boundary.
+    md = MarkdownIt("commonmark")
+    source = StateInline(text, md, {}, [])
+    spans: list[tuple[int, int]] = []
+
+    def observe(
+        rule: Callable[[StateInline, bool], bool], opener: str
+    ) -> Callable[[StateInline, bool], bool]:
+        def capture(state: StateInline, silent: bool) -> bool:
+            start = state.pos
+            handled = rule(state, silent)
+            if silent or state is not source or not text.startswith(opener, start):
+                return handled
+            if handled:
+                spans.append((start, state.pos))
+            else:
+                # Reference definitions may be outside this passage. Preserve
+                # bracketed citation spellings without resolving their targets.
+                label_end = md.helpers.parseLinkLabel(state, start + len(opener) - 1)
+                if label_end >= 0:
+                    end = label_end + 1
+                    if text.startswith("[", end):
+                        ref_end = md.helpers.parseLinkLabel(state, end)
+                        if ref_end >= 0:
+                            end = ref_end + 1
+                    spans.append((start, end))
+            return handled
+
+        return capture
+
+    md.inline.ruler.at("link", observe(link, "["))
+    md.inline.ruler.at("image", observe(image, "!["))
+    md.inline.tokenize(source)
+    end = 0
+    for start, stop in sorted(spans):
+        if end < start:
+            yield from _WHITESPACE.finditer(text, end, start)
+        end = max(end, stop)
+    yield from _WHITESPACE.finditer(text, end)
+
+
 def _bounded_parts(text: str, qualifier: str, title: str, tags: list[str]) -> Iterator[str | None]:
     if _fits(_section_body(qualifier, text), title, tags):
         yield text
         return
-    # Split Unicode text between words, measuring bytes and native content
-    # tokens. Never chop through a locator or opaque token to make it pass a
-    # guard. An indivisible over-limit passage is reported, not retained in part.
+    # Split Unicode text between words outside citations. An indivisible
+    # over-limit span is reported rather than chopped into malformed facts.
     middle = len(text) // 2
     split = min(
-        _WHITESPACE.finditer(text), key=lambda match: abs(match.start() - middle), default=None
+        _split_whitespace(text), key=lambda match: abs(match.start() - middle), default=None
     )
     if split is None:
         yield None
@@ -374,6 +425,13 @@ def _notes(
                 not _fits(qualifier, safe_title, stored_tags)
                 or _guarded(qualifier, "body") == REDACTION_MARKER
             ):
+                report.omitted += 1
+                continue
+            try:
+                guard_claude_project_passage(_section_body(qualifier, block))
+            except MemoryError:
+                # Discard the whole passage, not just the refused spelling or
+                # the part that would retain a recognizable fragment.
                 report.omitted += 1
                 continue
             for part in _bounded_parts(block, qualifier, safe_title, stored_tags):
