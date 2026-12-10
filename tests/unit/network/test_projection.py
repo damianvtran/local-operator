@@ -369,6 +369,34 @@ def test_a_peer_rows_binding_is_carried_and_an_older_peer_is_no_claim() -> None:
         assert (row.team, row.agent) == ("", ""), garbage
 
 
+def test_a_peer_rows_team_attachment_is_a_claim_only_when_it_is_a_bool() -> None:
+    """``binding.team_attached`` round-trips; absent or garbage is no claim.
+
+    An owner on an older build omits the key, and the re-emitted row must omit
+    it too (never ``null``), so every reader keeps one spelling for "unknown".
+    """
+    from local_operator.network.projection import PeerRow
+
+    def parse(binding: Any) -> PeerRow:
+        return PeerRow.from_json({"session_id": "a" * 12, "binding": binding}, device_id="d_peer")
+
+    for claim in (True, False):
+        row = parse({"team": "lopdev", "team_attached": claim})
+        assert row.team_attached is claim
+        assert row.to_row_json()["binding"] == {
+            "agent": None,
+            "team": "lopdev",
+            "team_attached": claim,
+        }
+    older = parse({"team": "lopdev"})
+    assert older.team_attached is None
+    assert older.to_row_json()["binding"] == {"agent": None, "team": "lopdev"}
+    for garbage in ("false", 0, 1, None, [False]):
+        assert parse({"team": "lopdev", "team_attached": garbage}).team_attached is None
+    # A state with no team named is about nothing.
+    assert parse({"team": None, "team_attached": False}).team_attached is None
+
+
 @pytest.mark.parametrize("claim", [None, "openai", {}, ["openai", 1], [""]])
 def test_malformed_native_inventory_remains_unknown(claim) -> None:
     """Malformed peer evidence must not become origin defaults or known empty."""

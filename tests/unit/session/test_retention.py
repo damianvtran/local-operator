@@ -346,6 +346,9 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         temporary._GUARD_PRIVATE_MARK_NAME,
         GUARD_SEALED_FILENAME,
         WORK_SCOPE_FILENAME,
+        # The owner runtime's team-attachment observation: bookkeeping ABOUT a
+        # restore, written with the directory mtime restored.
+        resume.TEAM_STATE_SIDECAR_NAME,
     }
     assert retention._SIDECAR_NAMES == frozenset(expected)
 
