@@ -27,6 +27,9 @@ from local_operator.harness_import.sources.base import (
     json_object,
     parse_ts,
 )
+from local_operator.harness_import.sources.claude_project_memory import (
+    read_project_memory,
+)
 from local_operator.harness_import.types import (
     Availability,
     CompactionInfo,
@@ -486,6 +489,7 @@ class ClaudeAdapter(SourceAdapter):
         legacy = root / "memory"
         if legacy.is_dir():
             records.extend(_memory_dir(legacy, "work", None))
+        records.extend(read_project_memory(root, sessions))
         return records
 
 

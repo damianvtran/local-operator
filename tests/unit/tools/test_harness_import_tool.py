@@ -745,6 +745,126 @@ async def test_terminal_status_sanitizes_foreign_warning_text(import_home, monke
 
 
 @pytest.mark.asyncio
+async def test_one_approval_imports_only_selected_claude_project_memory(import_home):
+    home, config = import_home
+    first, _ = _two_sources(home)
+    root = first.parents[2]
+    other = root / "projects" / "other"
+    unselected = root / "projects" / "unselected"
+    mock_token = "-".join(("synthetic", "example", "731"))
+    private_path = config / "secrets" / "synthetic-private"
+    for project in (first.parent, other, unselected):
+        (project / "memory").mkdir(parents=True)
+
+    # All the new transcripts claim the same, unselected cwd. Only the
+    # canonical parent directory has authority to pick an auto-memory store.
+    def add_session(project: Path, sid: str) -> None:
+        record = {
+            "sessionId": sid,
+            "type": "user",
+            "uuid": sid,
+            "cwd": str(unselected),
+            "message": {"role": "user", "content": "Synthetic conversation"},
+        }
+        (project / f"{sid}.jsonl").write_text(json.dumps(record) + "\n")
+
+    add_session(first.parent, "same-project")
+    add_session(other, "other-project")
+    add_session(unselected, "not-selected")
+    (root / "settings.json").write_text(
+        json.dumps({"autoMemoryDirectory": str(unselected / "memory")})
+    )
+    unselected_note = unselected / "memory" / "notes.md"
+    unselected_note.write_text("Unselected fixture uses a nacre key.\n")
+    (other / "memory" / "escaped.md").symlink_to(unselected_note)
+    (first.parent / "memory" / "notes.md").write_text(
+        "Shared fixture uses a spruce latch.\n\n"
+        f"DEMO_API_TOKEN={mock_token}\n\n"
+        f"Private locator: {private_path}\n"
+    )
+    (other / "memory" / "MEMORY.md").write_text(
+        "- [Unselected address](../../unselected/memory/notes.md)\n"
+        "- [Topic details](notes.md) — travel and materials\n"
+        "- The fixture's audit uses a papaya stamp.\n"
+    )
+    (other / "memory" / "notes.md").write_text(
+        "---\nname: Other fixture\ntype: user\n---\n"
+        "The other fixture uses a zircon hinge.\n\n"
+        "```sh\nSYNTHETIC_COMMAND_THAT_MUST_NOT_BE_MEMORY\n```\n"
+    )
+    before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    cards: list[str] = []
+
+    async def approve(name: str, summary: str) -> bool:
+        assert name == "harness_import" and not JOBS.jobs and not list(config.iterdir())
+        cards.append(summary)
+        return True
+
+    owner = ToolContext(cwd=str(home), session_id="agent-import-test", request_approval=approve)
+    selector = {
+        "session_ids": {"claude": ["sess-claude", "same-project", "other-project"]},
+        "include_instructions": False,
+    }
+    preview = await _agent_call(owner, {"op": "preview", **selector})
+    assert not preview.is_error and not cards
+    assert _details(preview)["total_sessions"] == 3
+    assert _details(preview)["total_memory_records"] == 3
+    assert _details(preview)["projected_global_tokens"] == 0
+    job_id = await _wait_for_job(
+        await _agent_call(
+            owner,
+            {
+                "op": "import",
+                **selector,
+                "confirm": True,
+                "preview_token": _details(preview)["preview_token"],
+            },
+        )
+    )
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    (card,) = cards
+    assert "3 selected: Claude Code" in card and "include_memory=true" in card
+    assert len(JOBS.jobs) == 1
+    assert "Approved: 3; imported: 3" in status.text
+    assert "Untethered memory saved for review" in status.text
+    result = _details(status)["result"]
+    assert (result["state"], result["memory_imported"], result["memory_skipped"]) == ("done", 2, 1)
+    assert {row["source_id"] for row in result["sessions"]} == set(
+        selector["session_ids"]["claude"]
+    )
+    review_path = Path(result["memory_review_paths"]["claude"])
+    assert review_path == config / "imports" / "memory-review-claude.jsonl"
+    (review,) = [json.loads(line) for line in review_path.read_text().splitlines()]
+    assert (
+        "spruce latch" in review["body"] and review["reason"] == "work_state_without_target_session"
+    )
+    assert mock_token not in repr(review) and str(private_path) not in repr(review)
+    assert "nacre key" not in repr(review)
+
+    for row in result["sessions"]:
+        target = row["target_session_id"]
+        bank = MemoryStore(config, MemoryIdentity(session_id=target), config / "sessions" / target)
+        hits = bank.search("fixture", scope="session")
+        if row["source_id"] == "other-project":
+            assert {hit["body"] for hit in hits} == {
+                "The other fixture uses a zircon hinge.",
+                "The fixture's audit uses a papaya stamp.",
+            }
+        else:
+            assert not hits
+        assert not bank.search("fixture", scope="global")
+    assert {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    } == before
+
+
+@pytest.mark.asyncio
 async def test_two_sources_keep_colliding_memory_targets_and_artifacts_separate(import_home):
     home, config = import_home
     claude, omp = _two_sources(home)
