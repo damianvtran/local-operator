@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from local_operator import session_factory as factory
 from local_operator.agents import AgentRegistry
@@ -36,7 +37,8 @@ from local_operator.harness.types import (
     ToolExecutionEndEvent,
     ToolResult,
 )
-from local_operator.i18n.text import set_active_locale
+from local_operator.i18n.text import active_locale, set_active_locale
+from local_operator.mcp.tool_bridge import create_mcp_tool_name
 from local_operator.plugins import oauth, onboarding
 from local_operator.plugins.accounts import (
     MICROSOFT_365_AUTH_PROVIDER,
@@ -47,6 +49,9 @@ from local_operator.plugins.accounts import (
 )
 from local_operator.plugins.store import McpServerProvenance, PluginStore
 from local_operator.providers.auth_store import AuthStore
+from local_operator.server.features import DESKTOP_ONLY_FEATURES
+from local_operator.server.routes import capabilities
+from local_operator.session.frontend_state import sync_wire_payload
 from local_operator.session.runtime.publication import PublicationGate
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
@@ -329,6 +334,16 @@ async def test_real_turn_connects_and_discovers_tools(
         )
         await session.prompt(prompt, input_surface=surface)
         assert "plugins" not in {tool.name for tool in script.requests[0].tools}
+        listed = next(
+            event.result
+            for event in script.events
+            if isinstance(event, ToolExecutionEndEvent) and event.tool_name == "plugins"
+        )
+        assert not listed.is_error and listed.details and listed.details["state"] == "listed"
+        assert listed.text.splitlines()[0] == listed.details["message"]
+        assert {row["plugin"] for row in listed.details["plugins"]} == {GOOGLE, MICROSOFT}
+        assert all(row["connected_accounts"] == 0 for row in listed.details["plugins"])
+        assert not any(marker in listed.text for marker in ("@", _CODE, _ACCESS, _REFRESH))
         details = script.details()
         assert details["state"] == "connected", script.result().text
         assert details["mcp_resource"] == f"mcp://{provider}"
@@ -409,6 +424,42 @@ async def test_failed_or_partial_oauth_is_not_ready(tmp_path, monkeypatch, caplo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider, label", [(GOOGLE, "Gmail"), (MICROSOFT, "Outlook")])
+async def test_only_explicit_additional_account_authorizes_another_grant(
+    tmp_path, monkeypatch, provider, label
+):
+    fake = Provider(provider)
+    fake.install(monkeypatch)
+    async with owner_session(tmp_path) as (session, script, _, _):
+
+        async def call(prompt, **args):
+            script.calls.append(("plugins", {"op": "connect", "plugin": provider, **args}))
+            await session.prompt(prompt, input_surface="tui")
+            return script.details()
+
+        assert (await call(f"Connect my {label}"))["state"] == "connected"
+        fake.subject = "fixture-secondary"
+        same = tuple(fake.calls)
+        for prompt in (
+            f"Add my {label} plugin",
+            f"Add my {label} account",
+            f"Add another {label} plugin",
+            f"Add another {label} account. Actually, only connect my existing one",
+            f"Add my {label} plugin and a second {label} account",
+        ):
+            receipt = await call(prompt, add_account=True)
+            assert receipt["state"] == "not_authorized", prompt
+            assert tuple(fake.calls) == same and len(fake.browser_urls) == 1
+            assert len(list_accounts(provider, config_root=tmp_path / "config")) == 1
+        assert (await call(f"Add my {label} plugin"))["state"] == "connected"
+        assert tuple(fake.calls) == same and len(fake.browser_urls) == 1
+        second = await call(f"Connect a second {label} account", add_account=True)
+        assert second["state"] == "connected"
+        assert len(fake.browser_urls) == 2
+        assert len(list_accounts(provider, config_root=tmp_path / "config")) == 2
+
+
+@pytest.mark.asyncio
 async def test_installs_idempotently_and_selects_another_account_without_replacement(
     tmp_path, monkeypatch
 ):
@@ -464,8 +515,23 @@ async def test_installs_idempotently_and_selects_another_account_without_replace
 
 
 @pytest.mark.asyncio
+async def test_capabilities_advertises_native_plugins_for_desktop_not_the_phone_relay():
+    app = FastAPI()
+    app.include_router(capabilities.router)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        response = await http.get("/v1/capabilities")
+    assert response.status_code == 200
+    assert response.json()["result"]["features"]["native_plugins"] == 1
+    assert "native_plugins" in DESKTOP_ONLY_FEATURES
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["tui", "desktop"])
-async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, monkeypatch, surface):
+@pytest.mark.parametrize("stop", ["browser_cancel", "session_abort"])
+async def test_callback_wait_visible_cancellable_and_single_flight(
+    tmp_path, monkeypatch, surface, stop
+):
     fake = Provider(MICROSOFT, mode="wait")
     fake.install(monkeypatch)
     async with owner_session(tmp_path) as (session, script, manager, _):
@@ -473,7 +539,22 @@ async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, mon
         handle = object.__new__(ServingSessionHandle)
         handle._session = session
         frames = []
-        unsub = handle.subscribe_events(frames.append)
+        at_tool_end = []
+
+        def snapshots():
+            subscription = session.subscribe_frontend(lambda _: None, display_window=True)
+            try:
+                return sync_wire_payload(subscription.sync)["snapshot"]["live_events"]
+            finally:
+                subscription.unsubscribe()
+
+        def capture(frame):
+            frames.append(frame)
+            if frame["type"] == "tool_execution_end" and frame["tool_name"] == "plugins":
+                at_tool_end.extend(handle.frontend_state_seed.live_events)
+
+        unsub = handle.subscribe_events(capture)
+        prior_locale = active_locale()
         set_active_locale("fr")
         task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface=surface))
         try:
@@ -483,6 +564,13 @@ async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, mon
             notice = next(e for e in script.events if isinstance(e, NoticeEvent) and e.code == code)
             frame = next(f for f in frames if f.get("code") == code)
             assert frame["type"] == "notice" and frame["kind"] == "info"
+            assert notice.attention == frame["attention"] == "user_action"
+            call_id = frame["tool_call_id"]
+            assert call_id == notice.tool_call_id == "call_1"
+            seeded = snapshots()
+            start = next(event for event in seeded if event["type"] == "tool_execution_start")
+            assert start["tool_call_id"] == call_id
+            assert [event for event in seeded if event["type"] == "notice"] == [frame]
             assert "Outlook" in frame["text"] and "navigateur" in frame["text"]
             assert ("Ctrl+C" in frame["text"]) == (surface == "tui")
             assert "Finish sign-in in your browser" in notice.text
@@ -497,15 +585,29 @@ async def test_callback_wait_visible_cancellable_and_single_flight(tmp_path, mon
                 inspect_mcp=manager.native_plugin_mount,
             )
             assert other["state"] == "in_progress"
-            await loopback_get(fake.browser_urls[0].removesuffix("launch") + "cancel")
+            if stop == "browser_cancel":
+                await loopback_get(fake.browser_urls[0].removesuffix("launch") + "cancel")
+            else:
+                session.abort()
             await asyncio.wait_for(task, 5)
-            assert script.details()["state"] == "cancelled"
-            assert not script.details()["enabled"]
+            if stop == "browser_cancel":
+                assert script.details()["state"] == "cancelled"
+                assert not script.details()["enabled"]
+                assert script.result().tool_call_id == call_id
+                assert any(
+                    event["type"] == "tool_execution_end" and event["tool_call_id"] == call_id
+                    for event in at_tool_end
+                )
+                assert not any(event.get("attention") == "user_action" for event in at_tool_end)
+            else:
+                assert any(frame["type"] == "agent_end" and frame["aborted"] for frame in frames)
+            assert not any(event.get("attention") == "user_action" for event in snapshots())
             assert not (tmp_path / "config" / "plugins.json").exists()
             with pytest.raises(OSError):
                 await loopback_get(fake.browser_urls[0])
         finally:
             unsub()
+            set_active_locale(prior_locale)
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -712,41 +814,203 @@ async def _complete_pending_oauth(fake: Provider) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("initially_disabled", [False, True])
-async def test_later_disable_wins_even_when_it_repeats_a_disabled_flag(
-    tmp_path, monkeypatch, initially_disabled
+@pytest.mark.parametrize("provider, label", [(GOOGLE, "Gmail"), (MICROSOFT, "Outlook")])
+@pytest.mark.parametrize("change", ["preference_only", "disable", "repeat_disable"])
+async def test_pending_oauth_distinguishes_preferences_from_a_later_disable(
+    tmp_path, monkeypatch, provider, label, change
 ):
     root = tmp_path / "config"
     store = PluginStore(root)
-    if initially_disabled:
-        store.set_enabled(MICROSOFT, False)
-    fake = Provider(MICROSOFT, mode="wait")
+    if change == "repeat_disable":
+        store.set_enabled(provider, False)
+    fake = Provider(provider, mode="wait")
     fake.install(monkeypatch)
     async with owner_session(tmp_path) as (session, script, manager, _):
-        script.calls.append(("plugins", {"op": "connect", "plugin": MICROSOFT}))
-        task = asyncio.create_task(session.prompt("Connect my Outlook", input_surface="desktop"))
+        script.calls.append(("plugins", {"op": "connect", "plugin": provider}))
+        task = asyncio.create_task(session.prompt(f"Connect my {label}", input_surface="desktop"))
         try:
             await asyncio.wait_for(script.browser_pending.wait(), 5)
             # The browser is pending outside the settings lock. An explicit
             # disable and unrelated settings/provenance must all survive it.
-            store.set_enabled(MICROSOFT, False)
-            store.update_settings(MICROSOFT, confirm_before_send=True)
+            if change != "preference_only":
+                store.set_enabled(provider, False)
+            store.update_settings(provider, confirm_before_send=True)
             provenance = McpServerProvenance(plugin_id="other")
             store.record_mcp_provenance("other", provenance)
             before = store.state_path.read_bytes()
             await _complete_pending_oauth(fake)
             await asyncio.wait_for(task, 5)
             receipt = script.details()
-            assert receipt["state"] == receipt["mount"] == "disabled"
-            assert receipt["account_state"] == "connected" and not receipt["enabled"]
-            assert "mcp_resource" not in receipt and not receipt["installed_now"]
-            assert store.state_path.read_bytes() == before
-            assert len(list_accounts(MICROSOFT, config_root=root)) == 1
-            assert not manager.get_server_tools(MICROSOFT)
+            assert receipt["account_state"] == "connected"
+            assert len(list_accounts(provider, config_root=root)) == 1
+            if change == "preference_only":
+                assert receipt["state"] == "connected" and receipt["mount"] == "mounted"
+                assert receipt["enabled"] and receipt["installed_now"]
+                assert manager.get_server_tools(provider)
+                state = store.load_state(strict=True)
+                assert state.builtins[provider].confirm_before_send
+                assert state.mcp_provenance["other"] == provenance
+            else:
+                assert receipt["state"] == receipt["mount"] == "disabled"
+                assert not receipt["enabled"] and not receipt["installed_now"]
+                assert "mcp_resource" not in receipt
+                assert store.state_path.read_bytes() == before
+                assert not manager.get_server_tools(provider)
         finally:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.fixture
+def native_requests(monkeypatch):
+    requests: list[str] = []
+    original = httpx.AsyncClient._transport_for_url
+
+    def mail(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path.endswith("/messages")
+        assert request.headers["Authorization"].startswith(f"Bearer {_ACCESS}-")
+        requests.append(request.url.host)
+        return httpx.Response(200, json={"messages": [], "value": []})
+
+    transport = httpx.MockTransport(mail)
+
+    def select(client, url):
+        if url.host in {"gmail.googleapis.com", "graph.microsoft.com"}:
+            return transport
+        return original(client, url)
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", select)
+    return requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, label, raw_tool",
+    [(GOOGLE, "Gmail", "gmail_search"), (MICROSOFT, "Outlook", "mail_search")],
+)
+@pytest.mark.parametrize("at", ["register", "notify", "receipt"])
+async def test_disable_during_native_publication_drops_inventory_and_never_dispatches(
+    tmp_path, monkeypatch, provider, label, raw_tool, at, native_requests
+):
+    store = PluginStore(tmp_path / "config")
+    fake = Provider(provider, mode="wait")
+    fake.install(monkeypatch)
+    disabled = False
+    async with owner_session(tmp_path) as (session, script, manager, _):
+        writer = ThreadPoolExecutor(max_workers=1)
+        if at == "register":
+            register = manager._register_virtual_server
+
+            def interleave(server, *args, **kwargs):
+                nonlocal disabled
+                if server.name == provider and not disabled:
+                    assert store.load_state(strict=True).builtins[provider].enabled
+                    # Model a Settings writer after the old enablement check.
+                    writer.submit(store.set_enabled, provider, False).result(timeout=5)
+                    disabled = True
+                return register(server, *args, **kwargs)
+
+            monkeypatch.setattr(manager, "_register_virtual_server", interleave)
+        elif at == "notify":
+            fire = manager._fire_tools_changed
+
+            def notify() -> None:
+                nonlocal disabled
+                if manager.get_server_tools(provider) and not disabled:
+                    # A current-thread observer can change Settings while publishing.
+                    store.set_enabled(provider, False)
+                    disabled = True
+                fire()
+
+            monkeypatch.setattr(manager, "_fire_tools_changed", notify)
+        else:
+            mount = manager.native_plugin_mount
+
+            def settle(name: str, activate: bool = False) -> str:
+                nonlocal disabled
+                result = mount(name, activate)
+                if name == provider and activate:
+                    assert result == "mounted"
+                    store.set_enabled(provider, False)
+                    disabled = True
+                return result
+
+            monkeypatch.setattr(manager, "native_plugin_mount", settle)
+
+        script.calls.append(("plugins", {"op": "connect", "plugin": provider}))
+        task = asyncio.create_task(session.prompt(f"Connect my {label}", input_surface="desktop"))
+        try:
+            await asyncio.wait_for(script.browser_pending.wait(), 5)
+            await _complete_pending_oauth(fake)
+            await asyncio.wait_for(task, 5)
+            receipt = script.details()
+            name = create_mcp_tool_name(provider, raw_tool)
+            script.calls.extend(
+                [("read", {"path": f"mcp://{provider}/{raw_tool}"}), (name, {"query": "fixture"})]
+            )
+            await session.prompt(f"Search my {label} for fixture", input_surface="tui")
+            assert disabled and not store.load_state(strict=True).builtins[provider].enabled
+            assert (receipt["state"], receipt["mount"], len(native_requests)) == (
+                "disabled",
+                "disabled",
+                0,
+            )
+            assert not receipt["enabled"] and not receipt["installed_now"]
+            assert "mcp_resource" not in receipt
+            assert provider not in manager.get_all_server_names()
+            assert not manager.get_server_tools(provider) and manager.get_tool_meta(name) is None
+            assert any(
+                isinstance(event, NoticeEvent) and event.text == f"Tool not found: {name}"
+                for event in script.events
+            )
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            writer.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, label, raw_tool",
+    [(GOOGLE, "Gmail", "gmail_search"), (MICROSOFT, "Outlook", "mail_search")],
+)
+@pytest.mark.parametrize("reload", [False, True])
+async def test_published_native_callable_refuses_after_settings_disable(
+    tmp_path, monkeypatch, provider, label, raw_tool, native_requests, reload
+):
+    store = PluginStore(tmp_path / "config")
+    fake = Provider(provider)
+    fake.install(monkeypatch)
+    async with owner_session(tmp_path) as (session, script, manager, _):
+        script.calls.append(("plugins", {"op": "connect", "plugin": provider}))
+        await session.prompt(f"Connect my {label}", input_surface="tui")
+        assert script.details()["mount"] == "mounted"
+        if reload:
+            assert provider in (await manager.reload()).connected_servers
+        name = create_mcp_tool_name(provider, raw_tool)
+        captured = next(tool for tool in manager.get_server_tools(provider) if tool.name == name)
+        script.calls.extend(
+            [("read", {"path": f"mcp://{provider}/{raw_tool}"}), (name, {"query": "fixture"})]
+        )
+        await session.prompt(f"Search my {label} for fixture", input_surface="tui")
+        assert not script.result(name).is_error and len(native_requests) == 1
+        store.set_enabled(provider, False)
+
+        async def assert_refused():
+            script.calls.append((name, {"query": "fixture"}))
+            await session.prompt(f"Search my {label} for fixture", input_surface="tui")
+            refused = script.result(name)
+            assert (refused.is_error, len(native_requests)) == (True, 1)
+            assert "disabled" in refused.text and "settings" in refused.text.casefold()
+
+        await assert_refused()  # inventory has not been refreshed yet
+        assert manager.native_plugin_mount(provider) == "disabled"
+        assert not manager.get_server_tools(provider)
+        # A caller can hold a tool acquired before the inventory was updated.
+        session.set_fallback_tool_resolver(lambda called: captured if called == name else None)
+        await assert_refused()
 
 
 @pytest.mark.asyncio

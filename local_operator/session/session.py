@@ -757,6 +757,8 @@ def _notice(
     *,
     kind: Literal["info", "warning", "error"] = "warning",
     headline: str = "",
+    attention: Literal["user_action"] | None = None,
+    tool_call_id: str | None = None,
 ) -> NoticeEvent:
     """One typed notice: catalogue text plus its additive ``code``/``params``.
 
@@ -775,6 +777,8 @@ def _notice(
         params=body["params"],
         kind=kind,
         headline=headline,
+        attention=attention,
+        tool_call_id=tool_call_id,
     )
 
 
@@ -20596,14 +20600,21 @@ class Session:
             if stop is not None:
                 stop.cancel()
 
-    async def _native_plugin_oauth_waiting(self, plugin_id: str) -> None:
+    async def _native_plugin_oauth_waiting(self, plugin_id: str, tool_call_id: str) -> None:
         provider = "Gmail" if plugin_id == "google-workspace" else "Outlook"
         key = (
             _nt.plugin_oauth_waiting_desktop
             if self._run_input_surface == "desktop"
             else _nt.plugin_oauth_waiting_tui
         )
-        await self._emit(_notice(key(provider=provider), kind="info"))
+        await self._emit(
+            _notice(
+                key(provider=provider),
+                kind="info",
+                attention="user_action",
+                tool_call_id=tool_call_id,
+            )
+        )
 
     def _profile_owner_consent(self) -> bool:
         """Only a top-level owner's clean run may authorize account writes."""

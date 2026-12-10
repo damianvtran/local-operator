@@ -208,12 +208,41 @@ async def _setup_claimed(
     requested = [minimum, *dict.fromkeys(optional_bundles)]
     usable = [a for a in accounts if a.status == "connected" and minimum in a.bundles]
 
-    def result(state: str, message: str, *, changed: bool = False, **facts: Any) -> dict[str, Any]:
+    def result(
+        state: str,
+        message: str,
+        *,
+        changed: bool = False,
+        activation: str | None = None,
+        mount: str | None = None,
+        **facts: Any,
+    ) -> dict[str, Any]:
+        if mount is None:
+            mount = inspect_mcp(plugin_id, False)
         flag = store.load_state(strict=True).builtins.get(plugin_id)
         enabled = (
             flag.enabled if flag is not None else bool(list_accounts(plugin_id, config_root=root))
         )
-        mount = inspect_mcp(plugin_id, False)
+        if activation is not None:
+            # Use both observations. A completed OAuth grant is not proof
+            # that Settings still allows this session to publish native tools.
+            if activation == "disabled" or mount == "disabled" or not enabled:
+                if not enabled and mount != "disabled":
+                    # Settings changed after the last inspection; give the
+                    # registry the new veto too, not just the outgoing receipt.
+                    inspect_mcp(plugin_id, False)
+                prefix = "" if state == "installed" else f"{message} "
+                message = (
+                    f"{prefix}The plugin is disabled in Settings; no native tools were mounted."
+                )
+                state = mount = "disabled"
+            else:
+                conflict = mount if mount in _MOUNT_CONFLICTS else activation
+                if conflict in _MOUNT_CONFLICTS:
+                    state = mount = conflict
+                    message = f"{message} {_MOUNT_CONFLICTS[conflict]}"
+        if mount == "disabled":
+            enabled = False
         return _reply(
             plugin_id,
             state,
@@ -228,21 +257,10 @@ async def _setup_claimed(
         prefix = "" if state == "installed" else f"{message} "
         mount = inspect_mcp(plugin_id, False)
         if mount in _MOUNT_CONFLICTS:
-            return result(mount, f"{prefix}{_MOUNT_CONFLICTS[mount]}", **facts)
+            return result(mount, f"{prefix}{_MOUNT_CONFLICTS[mount]}", mount=mount, **facts)
         enabled, changed = store.enable_builtin_for_setup(plugin_id, baseline=baseline)
-        # Verify with the registry too: Settings, or a higher-priority MCP
-        # declaration, may have changed since we last looked.
-        if enabled:
-            mount = inspect_mcp(plugin_id, True)
-        if not enabled or mount == "disabled":
-            return result(
-                "disabled",
-                f"{prefix}The plugin is disabled in Settings; no native tools were mounted.",
-                **facts,
-            )
-        if mount in _MOUNT_CONFLICTS:
-            return result(mount, f"{message} {_MOUNT_CONFLICTS[mount]}", changed=changed, **facts)
-        return result(state, message, changed=changed, **facts)
+        activation = inspect_mcp(plugin_id, True) if enabled else "disabled"
+        return result(state, message, changed=changed, activation=activation, **facts)
 
     if operation == "install":
         return finish(

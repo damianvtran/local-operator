@@ -249,6 +249,11 @@ class PluginStore:
     def load_state(self, *, strict: bool = False) -> PluginsState:
         return self._read_state(strict=strict)[0]
 
+    def builtin_disabled(self, plugin_id: str) -> bool:
+        """Read a built-in's persisted veto; no row leaves legacy mounting alone."""
+        flag = self.load_state(strict=True).builtins.get(plugin_id)
+        return flag is not None and "enabled" in flag.model_fields_set and not flag.enabled
+
     @contextmanager
     def _edit_state(self) -> Iterator[PluginsState]:
         # Always rebase on the committed document inside the common profile
@@ -837,10 +842,16 @@ class PluginStore:
             current = state.builtins.get(entry.id)
             if current is not None and current.enabled:
                 return True, False
-            # Safety settings and OAuth client metadata are independent of
-            # enablement. Merge them even when a connect was already pending.
-            current_marker = (current.enabled, current.enablement_revision) if current else None
-            baseline_marker = (baseline.enabled, baseline.enablement_revision) if baseline else None
+            # A safety setting can create a row with (False, None) without
+            # making any enablement decision. Only a moved value or revision is
+            # a veto here: an explicit Settings disable always stamps a new
+            # revision, even if the flag was already false.
+            current_marker = (
+                (current.enabled, current.enablement_revision) if current else (False, None)
+            )
+            baseline_marker = (
+                (baseline.enabled, baseline.enablement_revision) if baseline else (False, None)
+            )
             if current_marker != baseline_marker:
                 return False, False
             builtin = current or BuiltinPluginState()

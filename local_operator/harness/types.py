@@ -2698,8 +2698,8 @@ class ToolContext(BaseModel):
     await_native_plugin_mcp: Callable[[AbortSignal | None], Awaitable[None]] | None = Field(
         default=None, exclude=True, repr=False
     )
-    # A session notice is visible even if the frontend folds tool progress.
-    native_plugin_oauth_waiting: Callable[[str], Awaitable[None]] | None = Field(
+    # A browser handoff stays visible even if the frontend folds tool progress.
+    native_plugin_oauth_waiting: Callable[[str, str], Awaitable[None]] | None = Field(
         default=None, exclude=True, repr=False
     )
     # Which BACKGROUND JOB this execution belongs to, so a host can scope an
@@ -3872,6 +3872,12 @@ class NoticeEvent(AgentEvent[Literal["notice"]]):
     code: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
     kind: Literal["info", "warning", "error"] = "info"
+    # A nonterminal handoff can need attention independent of notice severity.
+    # Correlate with the running call, not the translated text or a provider URL.
+    attention: Literal["user_action"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A SHORT glance for the boot toast, when the emitter knows the state.
     #:
     #: While the splash is up a notice is shown twice — as a durable splash row

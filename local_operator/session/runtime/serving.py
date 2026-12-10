@@ -576,25 +576,9 @@ def _notice_text_for_viewer(payload: dict[str, Any]) -> dict[str, Any]:
     """
     if payload.get("type") != "notice":
         return payload
-    code = payload.get("code")
-    if not isinstance(code, str) or not code:
-        return payload
-    try:
-        from local_operator.i18n.messages import render_record
-        from local_operator.i18n.text import active_locale
+    from local_operator.i18n.messages import localize_notice_payload
 
-        params = payload.get("params")
-        rendered = render_record(
-            code, params if isinstance(params, dict) else {}, locale=active_locale()
-        )
-    except Exception:  # noqa: BLE001 — copy is never a reason to drop an event
-        logger.debug("notice re-render failed; keeping the English text", exc_info=True)
-        return payload
-    # An unknown code renders as the code itself (``render_record``'s contract);
-    # the English sentence the producer already wrote is the better fallback.
-    if rendered.text and rendered.text != code:
-        payload["text"] = rendered.text
-    return payload
+    return localize_notice_payload(payload)
 
 
 def session_may_announce(session: Any) -> bool:

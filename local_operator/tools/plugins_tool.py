@@ -145,6 +145,7 @@ async def _execute(
                 tool_call_id,
                 {
                     "state": "listed",
+                    "message": "Native plugin status for Gmail and Outlook.",
                     "plugins": list_native_plugins(root, context.native_plugin_mount),
                 },
             )
@@ -186,7 +187,7 @@ async def _execute(
         async def browser_opened() -> None:
             if context.native_plugin_oauth_waiting is not None:
                 try:
-                    await context.native_plugin_oauth_waiting(plugin)
+                    await context.native_plugin_oauth_waiting(plugin, tool_call_id)
                 except Exception:  # noqa: BLE001 — drawing status cannot cost a sign-in
                     logger.debug("Could not show native OAuth notice")
 

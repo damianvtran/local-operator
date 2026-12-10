@@ -33,7 +33,7 @@ _SERVICE = re.compile(
     re.I,
 )
 _OBJECT_END = re.compile(
-    r"(?: (?:e-?mail|mail|inbox)(?![\w-]))?(?: (?:account|plugin|integration)(?![\w-]))?",
+    r"(?: (?:e-?mail|mail|inbox)(?![\w-]))?(?: (?P<object>account|plugin|integration)(?![\w-]))?",
     re.I,
 )
 _OBJECT_DETERMINER = re.compile(r"(?:my |our |the )", re.I)
@@ -105,12 +105,18 @@ def requested_plugin_setup(text: str) -> dict[str, PluginSetupIntent]:
                 if prefix["other"]:
                     return {}
                 action = "install"
-            elif prefix["other"] or verb == "add":
+            elif prefix["other"]:
                 action = "add"
             else:
+                # “Add my Gmail plugin” is normal first-time setup. The verb
+                # alone does not authorize opening a second account grant.
                 action = "connect"
             pos = prefix.end()
         else:
+            # Do not carry extra-account authority onto a different provider
+            # that the owner did not explicitly ask to add a second account to.
+            if action == "add":
+                return {}
             determiner = _OBJECT_DETERMINER.match(text, pos)
             if determiner:
                 pos = determiner.end()
@@ -124,6 +130,8 @@ def requested_plugin_setup(text: str) -> dict[str, PluginSetupIntent]:
         pos = service.end()
         end = _OBJECT_END.match(text, pos)
         assert end is not None
+        if action == "add" and (end["object"] or "").casefold() != "account":
+            return {}
         options = _grant_bundles(text, end.end(), google=google)
         if options is None:
             return {}

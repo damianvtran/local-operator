@@ -49,7 +49,7 @@ from collections.abc import (
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 from urllib.parse import urlsplit
 
 from local_operator.ansi import strip_control_sequences
@@ -138,6 +138,7 @@ if TYPE_CHECKING:
 
     from local_operator.mcp.auth import ManagedAuthStore
     from local_operator.network.credentials.mcp_bearer import BrokeredBearerAuth
+    from local_operator.plugins.store import PluginStore
 
 logger = logging.getLogger(__name__)
 
@@ -2626,8 +2627,10 @@ class McpManager:
         server_name: str,
         raw_name: str,
         tool: AgentTool,
+        *,
+        native_store: PluginStore | None = None,
     ) -> AgentTool:
-        """Wrap ``tool.execute`` with ``on_tool_called`` + ``ownTurnOnly`` enforcement.
+        """Wrap virtual execution with usage, delegation and native enablement checks.
 
         Uses ``model_copy`` so native ``AgentTool`` approval metadata
         (``approval_tier``, ``call_approval_tier``, ``describe_approval``,
@@ -2668,6 +2671,28 @@ class McpManager:
                     ],
                     is_error=True,
                 )
+            if native_store is not None:
+                from local_operator.plugins.store import PluginStoreError
+
+                # A session or MCP app can keep this callable long after its
+                # schema was published. Check at execution, after hooks, before
+                # even resolving an account or spending a provider grant.
+                try:
+                    disabled = native_store.builtin_disabled(server_name)
+                    reason = "is disabled in Settings" if disabled else ""
+                except (OSError, PluginStoreError):
+                    reason = "could not be verified in Settings"
+                if reason:
+                    return ToolResult(
+                        tool_call_id=tool_call_id,
+                        tool_name=create_mcp_tool_name(server_name, raw_name),
+                        content=[
+                            TextContent(
+                                text=f"Refused: {server_name!r} {reason}. Nothing was sent."
+                            )
+                        ],
+                        is_error=True,
+                    )
             return await original_execute(tool_call_id, args, signal, on_update, context)
 
         return tool.model_copy(update={"execute": _execute})
@@ -2717,30 +2742,28 @@ class McpManager:
 
     def _register_virtual_server(
         self, server: VirtualMcpServer, vcfg: VirtualMcpServerConfig, result: McpLoadResult
-    ) -> None:
-        """Register one native server through the same origin map as lazy MCP reads."""
-        name = server.name
-        self._virtual_servers[name] = server
-        self._virtual_configs[name] = vcfg
-        self._sources[name] = f"builtin:{name}"
-        self._unregister_origins(name)
-        self._tools_by_server.pop(name, None)
-        self._plugin_ui_cache.pop(name, None)
+    ) -> Literal["registered", "disabled", "unavailable"]:
+        """Stage tool descriptors before publishing them in the shared origin map."""
+        from local_operator.plugins.builtins import builtin_virtual_server_store
 
-        if server.status() != "connected":
-            return
+        name = server.name
+        native_store = builtin_virtual_server_store(server)
+        connected = server.status() == "connected"
+        built_tools: list[AgentTool] = []
+        if connected:
+            try:
+                built_tools = server.build_tools(self._include_tool_intent)
+            except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
+                logger.warning(
+                    "Virtual MCP server %r failed to build tools: %s", name, type(exc).__name__
+                )
+                result.errors[name] = "Native plugin failed to build tools"
 
         prefix = mcp_tool_name_prefix(name)
-        try:
-            built_tools = server.build_tools(self._include_tool_intent)
-        except Exception as exc:  # noqa: BLE001 — isolate virtual server failures
-            logger.warning(
-                "Virtual MCP server %r failed to build tools: %s", name, type(exc).__name__
-            )
-            result.errors[name] = "Native plugin failed to build tools"
-            return
-
         mounted: list[AgentTool] = []
+        metadata: dict[tuple[str, str], McpToolMeta] = {}
+        model_tools: dict[tuple[str, str], AgentTool] = {}
+        app_tools: dict[str, AgentTool] = {}
         for tool in built_tools:
             raw_name = (
                 tool.name[len(prefix) :]
@@ -2750,7 +2773,7 @@ class McpManager:
             if not tool_enabled_by_config(vcfg, raw_name):
                 continue
             origin = (name, raw_name)
-            wrapped = self._wrap_virtual_tool(name, raw_name, tool)
+            wrapped = self._wrap_virtual_tool(name, raw_name, tool, native_store=native_store)
             raw_vis = getattr(wrapped, "ui_visibility", None)
             vis: tuple[str, ...] = DEFAULT_UI_VISIBILITY if raw_vis is None else tuple(raw_vis)
             meta_entry: McpToolMeta = {
@@ -2763,16 +2786,59 @@ class McpManager:
             }
             if wrapped.mcp_meta:
                 meta_entry["mcp_meta"] = wrapped.mcp_meta
-            self._meta_by_origin[origin] = meta_entry
-            self._origins_by_server.setdefault(name, set()).add(origin)
+            metadata[origin] = meta_entry
             if "app" in vis:
-                self._app_tools_by_server.setdefault(name, {})[raw_name] = wrapped
+                app_tools[raw_name] = wrapped
             if "model" in vis:
-                self._tool_by_origin[origin] = wrapped
+                model_tools[origin] = wrapped
                 mounted.append(wrapped)
 
-        self._tools_by_server[name] = mounted
-        result.connected_servers.append(name)
+        def publish() -> None:
+            self._virtual_servers[name] = server
+            self._virtual_configs[name] = vcfg
+            self._sources[name] = f"builtin:{name}"
+            self._unregister_origins(name)
+            self._tools_by_server.pop(name, None)
+            self._plugin_ui_cache.pop(name, None)
+            if metadata:
+                self._meta_by_origin.update(metadata)
+                self._origins_by_server[name] = set(metadata)
+            if app_tools:
+                self._app_tools_by_server[name] = app_tools
+            self._tool_by_origin.update(model_tools)
+            if connected and name not in result.errors:
+                self._tools_by_server[name] = mounted
+                result.connected_servers.append(name)
+
+        if native_store is None:
+            publish()
+        else:
+            from local_operator.config_writer import config_write_lock
+            from local_operator.plugins.store import PluginStoreError
+
+            # Only a strict settings read and in-memory publication share the
+            # writer lock. Tool construction, OAuth and inventory observers can
+            # reenter Settings and must never run in this section.
+            try:
+                with config_write_lock(native_store.config_root):
+                    if native_store.builtin_disabled(name):
+                        return "disabled"
+                    publish()
+            except (OSError, PluginStoreError):
+                result.errors[name] = "Could not verify native plugin enablement"
+                return "unavailable"
+        return "registered"
+
+    def _drop_native_plugin_mount(self, name: str) -> None:
+        if self._virtual_servers.pop(name, None) is None:
+            return
+        self._virtual_configs.pop(name, None)
+        self._sources.pop(name, None)
+        self._tools_by_server.pop(name, None)
+        self._plugin_ui_cache.pop(name, None)
+        self._unregister_origins(name)
+        self._rebuild_agent_names()
+        self._fire_tools_changed()
 
     def native_plugin_mount(self, name: str, activate: bool = False) -> str:
         """Inspect or refresh only one curated native mount; never connect a transport.
@@ -2808,10 +2874,15 @@ class McpManager:
             return "suppressed"
         from local_operator.plugins.store import PluginStore
 
-        # Recheck settings immediately before registering a native server. An
-        # operator may have disabled it while the OAuth browser was pending.
-        flag = PluginStore(config_root).load_state(strict=True).builtins.get(name)
-        if flag is not None and not flag.enabled:
+        store = PluginStore(config_root)
+
+        def drop_if_disabled() -> bool:
+            if not store.builtin_disabled(name):
+                return False
+            self._drop_native_plugin_mount(name)
+            return True
+
+        if drop_if_disabled():
             return "disabled"
         if not activate:
             if existing is None:
@@ -2820,9 +2891,19 @@ class McpManager:
                 return "auth_required"
             return "mounted" if self.get_server_tools(name) else "no_tools"
         result = McpLoadResult()
-        self._register_virtual_server(server, vcfg, result)
+        registration = self._register_virtual_server(server, vcfg, result)
+        if registration != "registered":
+            if registration == "disabled":
+                self._drop_native_plugin_mount(name)
+            return registration
         self._rebuild_agent_names()
+        if drop_if_disabled():
+            return "disabled"
         self._fire_tools_changed()
+        # A Settings writer or synchronous inventory observer may have disabled
+        # the plugin after publication. Remove its maps before reporting it.
+        if drop_if_disabled():
+            return "disabled"
         if name in result.errors:
             return "unavailable"
         if name not in result.connected_servers:
