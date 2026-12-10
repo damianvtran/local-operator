@@ -6761,6 +6761,28 @@ def _remove_handed_away(root: Path, session_id: str, to_device: str) -> bool:
     )
 
 
+def _retire_moved_follow_chain(root: Path, chain: str) -> None:
+    """Retire a team-follow chain once no session here is enrolled on it (review R6).
+
+    Follow state never travels with a move, so after the commit the chain only
+    serves sessions still on this device. When none remain it is tombstoned:
+    no longer advertised to the HEAD, and never reusable by a later enrolment.
+    Best effort AFTER the commit: a failure leaves an advertised but unused
+    chain (the pre-fix state), never a refused commit.
+    """
+    from local_operator.network import team_follow_adoption as follow
+    from local_operator.network.move_team import followed_chain_id
+
+    try:
+        sessions = root / "sessions"
+        for other in sessions.iterdir() if sessions.is_dir() else ():
+            if other.is_dir() and followed_chain_id(other) == chain:
+                return
+        follow.retire(root, chain)
+    except Exception:  # noqa: BLE001 — the commit already happened
+        logger.warning("mobility: could not retire team follow chain %s", chain, exc_info=True)
+
+
 def _source_commit(
     server: "RelayServer", link: "PeerLink", frame: dict[str, Any]
 ) -> dict[str, Any]:
@@ -6971,6 +6993,11 @@ def _source_commit(
     # deleted afterwards, and a delete the guards refused still answered
     # ``committed`` — the destination adopted, and one id was live on two devices
     # (docs/design/mesh-move-outcome.md clause 1).
+    # Read before the rename takes the directory away; acted on only after the
+    # commit (a rolled-back move keeps the session enrolled here).
+    from local_operator.network.move_team import followed_chain_id
+
+    retiring_chain = followed_chain_id(directory)
     try:
         handoff = cleanup_mod.hand_off_session_dir(
             directory,
@@ -7025,6 +7052,8 @@ def _source_commit(
         network_id=link.network_id,
     )
     _note_committed(server, session_id, to_device)
+    if retiring_chain is not None:
+        _retire_moved_follow_chain(Path(server.root), retiring_chain)
     if isinstance(entry.get("working_set"), dict):
         # MARK, NEVER DELETE (design §8.6): the departure journal + ``lop-moved.json``
         # per transferred worktree. Best effort inside; a recall trusts only this

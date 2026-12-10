@@ -5016,9 +5016,16 @@ class ServingSessionHandle(SessionHandle):
         # or queue instead of starting a turn. Only the idle owner may finish
         # an attachment restore, and the recovery rechecks the actual proof.
         # Mobile's relay exception applies only to the existing bound-team path.
-        pending_bound_team = getattr(self._session, "_pending_moved_team", None) is not None or (
-            (mesh_origin is None or input_surface == "mobile")
-            and getattr(self._session, "_pending_local_instructions", None) is not None
+        pending_bound_team = (
+            getattr(self._session, "_pending_moved_team", None) is not None
+            or (
+                (mesh_origin is None or input_surface == "mobile")
+                and getattr(self._session, "_pending_local_instructions", None) is not None
+            )
+            # Team follow: a still-bound managed session recovers from a verified
+            # update at idle owner admission, with no gesture (never set when
+            # the code switch is off).
+            or getattr(self._session, "_team_follow_state", None) is not None
         )
         pending_standalone_agent = (
             mesh_origin is None
