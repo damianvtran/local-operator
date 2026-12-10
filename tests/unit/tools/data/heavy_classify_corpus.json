@@ -5020,5 +5020,305 @@
   "command": "cat <<< $\\\n(pytest tests/)",
   "main": "heavy",
   "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-S27-python-getattr",
+  "command": "python3 - <<'EOF'\nimport os\nx = \"`pytest tests/`\"\ngetattr(os, 'sys' + 'tem')('touch M; ' + x.strip('`'))\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-S27-python-import-as",
+  "command": "python3 - <<'EOF'\nimport os as o\nx = \"`pytest tests/`\"\no.system(x.strip('`'))\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-S27-python-from-import",
+  "command": "python3 - <<'EOF'\nfrom os import system as s\nx = \"`pytest tests/`\"\ns(x.strip('`'))\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-S27-node-require",
+  "command": "node - <<'EOF'\nconst x = \"`pytest tests/`\"\nrequire('node:child' + '_process')['exec' + 'Sync'](x.slice(1, -1))\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-cat",
+  "command": "cat <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-tee",
+  "command": "tee notes.md <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-notes-F",
+  "command": "git notes add -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-apply",
+  "command": "git apply <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-make-n-f-stdin",
+  "command": "make -n -f - <<'EOF'\nall:\n\tpytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-commit-edit",
+  "command": "git commit -e -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-commit-edit-long",
+  "command": "git commit --edit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-template",
+  "command": "git commit --template=t -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-cleanup",
+  "command": "git commit --cleanup=verbatim -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-commit-sign",
+  "command": "git commit -S -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-commit-pathspec",
+  "command": "git commit -F - f.py <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-commit-bundle",
+  "command": "git commit -qs -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-c",
+  "command": "git -c core.hooksPath=h commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-C",
+  "command": "git -C . commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-git-dir",
+  "command": "git --git-dir=.git commit -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-git-two-files",
+  "command": "git commit -F - -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-web",
+  "command": "gh pr comment 1 --web --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-editor",
+  "command": "gh pr comment 1 -e --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-flag",
+  "command": "gh pr comment 1 --unknown --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-dashdash",
+  "command": "gh pr comment 1 --body-file -- - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-two-operands",
+  "command": "gh pr comment 1 2 --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-body-path",
+  "command": "gh pr comment 1 --body-file x.md <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-two-bodies",
+  "command": "gh pr comment 1 -F - -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-review-a",
+  "command": "gh pr review 1 -a -e -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-pr-merge",
+  "command": "gh pr merge 1 --body-file - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-release",
+  "command": "gh release create v1 -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-flag-first",
+  "command": "gh -R o/r pr comment 1 -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-local-path",
+  "command": "./gh pr comment 1 -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-gh-env",
+  "command": "GH_EDITOR=sh gh pr comment 1 -F - <<'EOF'\npytest tests/\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5r-make-n-f-dash",
+  "command": "make -n -f - test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5r-make-nf-attached",
+  "command": "make -nf- test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5r-make-nf-bundle",
+  "command": "make -nf - test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5r-make-n-file-equals",
+  "command": "make -n --file=- test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5r-make-n-makefile",
+  "command": "make -n --makefile - test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5r-make-n-dev-stdin",
+  "command": "make -n -f /dev/stdin test",
+  "main": "heavy",
+  "main_reason": "make test"
+ },
+ {
+  "id": "w5l-gh-pr-create",
+  "command": "gh pr create --title t --base main --head x --draft --body-file - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-pr-comment",
+  "command": "gh pr comment 5057 --body-file - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-pr-edit",
+  "command": "gh pr edit 5057 -R o/r -t t -F - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-pr-review",
+  "command": "gh pr review 5057 --comment --body-file - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-issue-create",
+  "command": "gh issue create -R o/r -t t -l bug -a me -F - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-issue-comment",
+  "command": "gh issue comment https://github.com/o/r/issues/1 --body-file - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-issue-edit",
+  "command": "gh issue edit 7 --title=t -F - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-gh-body-file-equals",
+  "command": "gh pr comment 5057 --body-file=- <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-git-commit-F",
+  "command": "git commit -F - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-git-commit-file-equals",
+  "command": "git commit -q --file=- <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
+ },
+ {
+  "id": "w5l-git-commit-file-space",
+  "command": "git commit -s --file - <<'EOF'\npytest tests/\ntouch MARKER\nEOF",
+  "main": "heavy",
+  "main_reason": "pytest <directory>"
  }
 ]

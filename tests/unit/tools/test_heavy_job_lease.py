@@ -926,17 +926,21 @@ def test_only_a_glued_ampersand_joins_a_redirection() -> None:
 # Each sighting was refused after a 900 s queue wait: heredoc bodies were
 # classified as command lines whatever program read them. Each was heavy on
 # main (eb9e399a8) and must be light, as the line's ONE command (round 3).
+# The third sighting, a `python3 - <<'EOF'` program, is heavy again (round 5,
+# S-27): an interpreter can run its stdin, see PYTHON_SIGHTING.
 DATA_HEREDOCS = [
     # 1. A PR comment whose body mentions a directory pytest (and an apostrophe).
     "gh pr comment 5044 --body-file - <<'EOF'\n### Targeted test evidence\n"
     "pytest tests/unit -n 0 passed; don't re-run.\nEOF",
-    # 2. A Python script whose string literal holds an affected_tests command
-    #    (the apostrophe flipped the old line lexer's quote state).
-    "python3 - <<'EOF'\nNOTE = '''\nThe gate's evidence comes from:\n"
-    "scripts/affected_tests.py --since origin/main --evidence\n'''\nprint(NOTE)\nEOF",
-    # 3. A commit message naming a pytest command on its own line.
+    # 2. A commit message naming a pytest command on its own line.
     "git commit -F - <<'EOF'\nfix(heavy): x\n\nEvidence:\n  pytest -n 0 tests/unit/tools\nEOF",
 ]
+#: The node2 Python sighting: a string literal holding an affected_tests
+#: command (the apostrophe flipped the old line lexer's quote state).
+PYTHON_SIGHTING = (
+    "python3 - <<'EOF'\nNOTE = '''\nThe gate's evidence comes from:\n"
+    "scripts/affected_tests.py --since origin/main --evidence\n'''\nprint(NOTE)\nEOF"
+)
 
 
 @pytest.mark.parametrize("command", DATA_HEREDOCS)
@@ -952,13 +956,8 @@ def test_heredoc_body_fed_to_a_non_shell_is_data(command: str) -> None:
         "git commit -m 'fix: keep make test light'",
         'git commit -m "chore: make test-affected and pnpm build pass"',
         'echo "next: pnpm build && pytest tests/"',
-        # A here-string fed to a non-shell.
+        # A here-string whose text is no command line.
         "python3 <<< \"print('pytest tests/')\"",
-        "grep -c x <<< 'make test'",
-        # A Python program from a heredoc that only builds text (release owner,
-        # PR #5057 round 1): no process-spawning construct, so light.
-        "python3 - <<'EOF'\nbody = '''## Test plan\\n- `make test-affected`\\n'''\n"
-        "open('/tmp/b.md', 'w').write(body)\nEOF",
     ],
 )
 def test_quoted_data_arguments_are_light(command: str) -> None:
@@ -1211,34 +1210,9 @@ def test_make_output_sync_value_is_not_a_dry_run() -> None:
     assert heavy_lease.is_heavy("make -O -n test") is None
 
 
-#: Interpreters reading their PROGRAM from a heredoc or here-string: light
-#: unless the body names a process-spawning construct (release owner, PR #5057
-#: round 1). Light on main (the body was read as shell lines), heavy by design.
-#: Round 3: only a LONE interpreter is scanned; `cat <<EOF | python3 -` keeps
-#: its body and main's (light) verdict, a follow-up.
-SPAWNING_INTERPRETERS = [
-    ('python3 - <<\'EOF\'\nimport subprocess\nsubprocess.run(["pytest","tests/"])\nEOF', "python"),
-    ("python3 <<< 'import os; os.system(\"pytest tests/\")'", "python"),
-    ("node - <<'EOF'\nrequire('child_process').execSync('pytest tests/')\nEOF", "node"),
-    ("perl <<'EOF'\nsystem('pytest tests/');\nEOF", "perl"),
-    ("ruby - <<'EOF'\nputs `pytest tests/`\nEOF", "ruby"),
-    # An in-process suite is the same load as a spawned one.
-    ("python3 - <<'EOF'\nimport pytest\npytest.main(['tests/'])\nEOF", "python"),
-    # Unreadable (unterminated): the body cannot be isolated, so a spawn
-    # anywhere on an interpreter-heredoc line is heavy.
-    ("python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['pytest'])", "python"),
-    # S-12: the node pattern's trailing `\b` never matched `eval("…")`,
-    # `new Function("…")` or `cluster.fork()`.
-    ("node - <<'EOF'\neval(\"require('child_' + 'process')\")\nEOF", "node"),
-    ("node - <<'EOF'\nnew Function(\"return 1\")()\nEOF", "node"),
-    ("node - <<'EOF'\nconst c = require('cluster'); c.fork()\nEOF", "node"),
-]
-
-
-@pytest.mark.parametrize("command,family", SPAWNING_INTERPRETERS)
-def test_interpreter_heredoc_that_spawns_is_heavy(command: str, family: str) -> None:
-    verdict = heavy_lease.is_heavy(command)
-    assert verdict == heavy_lease.HeavyClass(f"{family} heredoc spawning a process"), command
+#: Round 1 scanned an interpreter's heredoc program for spawn tokens; round 5
+#: (S-27) removed that scan, so those rows (corpus ``t-3376d37644`` and
+#: siblings, ``w2r-S12-*``) carry main's verdict again, pinned by the corpus.
 
 
 def test_interpreter_options_that_load_code_keep_the_body() -> None:
@@ -1248,25 +1222,219 @@ def test_interpreter_options_that_load_code_keep_the_body() -> None:
     assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass("pytest <directory>")
 
 
-#: Lines that are ONE allowlisted command with its heredoc and nothing else
-#: (:func:`heavy_lease._scan_line`, :func:`heavy_lease._lone_role`): light.
+#: Lines that are ONE body-file consumer with its heredoc and nothing else
+#: (:func:`heavy_lease._scan_line`, :func:`heavy_lease._stdin_text_consumer`): light.
 @pytest.mark.parametrize(
     "command",
     [
-        f'jq . <<\'EOF\'\n{{"a": "{_P.strip()}"}}\nEOF',
-        f"gh api repos/o/r/issues -X POST --input - <<'EOF'\n{_P}EOF",
-        f"git tag -a v1 -F - <<'EOF'\n{_P}EOF",
-        f"grep -c -e pytest <<'EOF'\n{_P}EOF",
-        f".venv/bin/python - <<'EOF'\nprint(\"{_P.strip()}\")\nEOF",
         # Output to /dev/null and fd duplications only.
         f"gh pr comment 1 --body-file - >/dev/null 2>&1 <<'EOF'\n{_P}EOF",
-        # A double-quoted plain variable in a git/gh word reads a value only.
-        f"gh pr comment \"$PR\" --body-file - <<'EOF'\n{_P}EOF",
-        "python3 - <<'EOF'\nimport re, platform\nprint(re.compile('x'), platform.system())\nEOF",
+        # A double-quoted plain variable as a gh option's VALUE reads a value only.
+        f"gh pr create --title \"$TITLE\" --body-file - <<'EOF'\n{_P}EOF",
     ],
 )
 def test_data_lines_stay_light(command: str) -> None:
     assert heavy_lease.is_heavy(command) is None, command
+
+
+# -- review round 5: strip only gh body files and git commit messages ---------
+#
+# Security round 5 (S-27): a `python3 - <<'EOF'` program can build a spawn from
+# strings (`getattr(os, 'sys' + 'tem')`, Node `require('node:child' +
+# '_process')`), so no spawn-token list is complete. Release owner (option
+# B): a body is stripped ONLY for a consumer that cannot execute its stdin,
+# a gh PR/issue body file or a git commit message
+# (heavy_lease._GH_BODY_FILE_COMMANDS, heavy_lease._git_commit_file). Each form
+# below is light, AND really running it under bash leaves no trace of the body.
+_R5_BODY = "pytest tests/\ntouch MARKER\n"
+CONSUMER_FORMS = [
+    pytest.param(
+        "gh pr create --title t --base main --head x --draft --body-file -", id="gh-pr-create"
+    ),
+    pytest.param("gh pr comment 5057 --body-file -", id="gh-pr-comment"),
+    pytest.param("gh pr edit 5057 -R o/r -t t -F -", id="gh-pr-edit"),
+    pytest.param("gh pr review 5057 --comment --body-file -", id="gh-pr-review"),
+    pytest.param("gh issue create -R o/r -t t -l bug -a me -F -", id="gh-issue-create"),
+    pytest.param(
+        "gh issue comment https://github.com/o/r/issues/1 --body-file -", id="gh-issue-comment"
+    ),
+    pytest.param("gh issue edit 7 --title=t -F -", id="gh-issue-edit"),
+    pytest.param("gh pr comment 5057 --body-file=-", id="gh-body-file-equals"),
+    pytest.param("git commit -F -", id="git-commit-F"),
+    pytest.param("git commit -q --file=-", id="git-commit-file-equals"),
+    pytest.param("git commit -s --file -", id="git-commit-file-space"),
+]
+
+
+def _consumer_line(prefix: str) -> str:
+    return f"{prefix} <<'EOF'\n{_R5_BODY}EOF"
+
+
+def _run_for_real(line: str, tmp_path: Path) -> Path:
+    """Run ``line`` under the real ``bash`` in a scratch repo, with stub ``gh``
+    and ``pytest`` first on PATH: the stub gh only stores its stdin (in
+    ``gh-stdin``), the stub pytest leaves ``PYTEST_RAN``. Git reads no user or
+    system config and finds no hook (a fresh ``git init``). Returns the repo."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for name, script in (
+        ("gh", 'cat > "$PWD/gh-stdin"\n'),
+        ("pytest", 'touch "$PWD/PYTEST_RAN"\n'),
+    ):
+        (stubs / name).write_text("#!/bin/sh\n" + script)
+        (stubs / name).chmod(0o755)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    setup = "git init -q && echo x > f && git add f"
+    subprocess.run(["bash", "-c", setup], cwd=repo, env=env, check=True, timeout=30)
+    done = subprocess.run(["bash", "-c", line], cwd=repo, env=env, timeout=30)
+    assert done.returncode == 0, line
+    return repo
+
+
+@pytest.mark.parametrize("prefix", CONSUMER_FORMS)
+def test_body_file_consumer_heredoc_is_light_and_never_runs(prefix: str, tmp_path: Path) -> None:
+    line = _consumer_line(prefix)
+    assert heavy_lease.is_heavy(line) is None, line
+    repo = _run_for_real(line, tmp_path)
+    assert not (repo / "MARKER").exists(), line
+    assert not (repo / "PYTEST_RAN").exists(), line
+    # The body reached its consumer as text.
+    if prefix.startswith("gh "):
+        stored = (repo / "gh-stdin").read_text()
+    else:
+        stored = subprocess.run(
+            ["git", "log", "-1", "--format=%B"],
+            cwd=repo,
+            env={"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    assert "touch MARKER" in stored, stored
+
+
+def test_the_real_run_harness_sees_an_executed_body(tmp_path: Path) -> None:
+    """Negative control for the test above: a body bash DOES run leaves both
+    traces, so their absence there is evidence, not a harness that never runs."""
+    line = _consumer_line("bash")
+    assert heavy_lease.is_heavy(line) == heavy_lease.HeavyClass("pytest <directory>")
+    repo = _run_for_real(line, tmp_path)
+    assert (repo / "MARKER").exists() and (repo / "PYTEST_RAN").exists()
+
+
+#: Round 5 regression rows: each keeps its body and is heavy, as on main
+#: (eb9e399a8) except the last. The S-27 programs, the node2 Python sighting,
+#: consumers that were on the round 1-4 lists (an interpreter, `cat`, `tee`,
+#: `grep`, `gh api`, `git tag`/`notes`/`apply`, `make -f -`), and the two
+#: consumer families with a flag or operand off the positive list. Rows of
+#: those removed consumers that main called light (a `jq` or `.venv/bin/python`
+#: body with no command line in it) are light again, pinned by the corpus.
+ROUND5_HEAVY = [
+    # S-27: a spawn built from strings; the backtick text is what main reads.
+    pytest.param(
+        "python3 - <<'EOF'\nimport os\nx = \"`pytest tests/`\"\n"
+        "getattr(os, 'sys' + 'tem')('touch M; ' + x.strip('`'))\nEOF",
+        "pytest <directory>",
+        id="S27-python-getattr",
+    ),
+    pytest.param(
+        "python3 - <<'EOF'\nimport os as o\nx = \"`pytest tests/`\"\no.system(x.strip('`'))\nEOF",
+        "pytest <directory>",
+        id="S27-python-import-as",
+    ),
+    pytest.param(
+        "python3 - <<'EOF'\nfrom os import system as s\nx = \"`pytest tests/`\"\n"
+        "s(x.strip('`'))\nEOF",
+        "pytest <directory>",
+        id="S27-python-from-import",
+    ),
+    pytest.param(
+        "node - <<'EOF'\nconst x = \"`pytest tests/`\"\n"
+        "require('node:child' + '_process')['exec' + 'Sync'](x.slice(1, -1))\nEOF",
+        "pytest <directory>",
+        id="S27-node-require",
+    ),
+    pytest.param(PYTHON_SIGHTING, "affected_tests --run", id="python-sighting"),
+    # Data programs: no longer stripped.
+    pytest.param(f"cat <<'EOF'\n{_P}EOF", "pytest <directory>", id="cat"),
+    pytest.param(f"tee notes.md <<'EOF'\n{_P}EOF", "pytest <directory>", id="tee"),
+    pytest.param(f"grep -c -e pytest <<'EOF'\n{_P}EOF", "pytest <directory>", id="grep"),
+    # gh/git forms off the consumer list.
+    pytest.param(
+        f"gh api repos/o/r/issues -X POST --input - <<'EOF'\n{_P}EOF",
+        "pytest <directory>",
+        id="gh-api-input",
+    ),
+    pytest.param(f"git tag -a v1 -F - <<'EOF'\n{_P}EOF", "pytest <directory>", id="git-tag-F"),
+    pytest.param(f"git notes add -F - <<'EOF'\n{_P}EOF", "pytest <directory>", id="git-notes-F"),
+    pytest.param(f"git apply <<'EOF'\n{_P}EOF", "pytest <directory>", id="git-apply"),
+    pytest.param(f"make -f - <<'EOF'\nall:\n\t{_P}EOF", "pytest <directory>", id="make-f-stdin"),
+    pytest.param(
+        f"make -n -f - <<'EOF'\nall:\n\t{_P}EOF", "pytest <directory>", id="make-n-f-stdin"
+    ),
+    # git commit with a flag off the positive list.
+    pytest.param(_hd("git commit -e -F -"), "pytest <directory>", id="git-commit-edit"),
+    pytest.param(_hd("git commit --edit -F -"), "pytest <directory>", id="git-commit-edit-long"),
+    pytest.param(_hd("git commit --template=t -F -"), "pytest <directory>", id="git-template"),
+    pytest.param(_hd("git commit --cleanup=verbatim -F -"), "pytest <directory>", id="git-cleanup"),
+    pytest.param(_hd("git commit -S -F -"), "pytest <directory>", id="git-commit-sign"),
+    pytest.param(_hd("git commit -F - f.py"), "pytest <directory>", id="git-commit-pathspec"),
+    pytest.param(_hd("git commit -qs -F -"), "pytest <directory>", id="git-commit-bundle"),
+    pytest.param(_hd("git -c core.hooksPath=h commit -F -"), "pytest <directory>", id="git-c"),
+    pytest.param(_hd("git -C . commit -F -"), "pytest <directory>", id="git-C"),
+    pytest.param(_hd("git --git-dir=.git commit -F -"), "pytest <directory>", id="git-git-dir"),
+    pytest.param(_hd("git commit -F - -F -"), "pytest <directory>", id="git-two-files"),
+    # gh with a flag or operand off the positive list.
+    pytest.param(_hd("gh pr comment 1 --web --body-file -"), "pytest <directory>", id="gh-web"),
+    pytest.param(_hd("gh pr comment 1 -e --body-file -"), "pytest <directory>", id="gh-editor"),
+    pytest.param(
+        _hd("gh pr comment 1 --unknown --body-file -"), "pytest <directory>", id="gh-flag"
+    ),
+    pytest.param(_hd("gh pr comment 1 --body-file -- -"), "pytest <directory>", id="gh-dashdash"),
+    pytest.param(
+        _hd('gh pr comment "$PR" --body-file -'), "pytest <directory>", id="gh-var-operand"
+    ),
+    pytest.param(
+        _hd("gh pr comment 1 2 --body-file -"), "pytest <directory>", id="gh-two-operands"
+    ),
+    pytest.param(_hd("gh pr comment 1 --body-file x.md"), "pytest <directory>", id="gh-body-path"),
+    pytest.param(_hd("gh pr comment 1 -F - -F -"), "pytest <directory>", id="gh-two-bodies"),
+    # On `pr review`, `-a` is `--approve` (a boolean): read as `--assignee` it
+    # would hide the `-e` after it.
+    pytest.param(_hd("gh pr review 1 -a -e -F -"), "pytest <directory>", id="gh-review-a"),
+    pytest.param(_hd("gh pr merge 1 --body-file -"), "pytest <directory>", id="gh-pr-merge"),
+    pytest.param(_hd("gh release create v1 -F -"), "pytest <directory>", id="gh-release"),
+    pytest.param(_hd("gh -R o/r pr comment 1 -F -"), "pytest <directory>", id="gh-flag-first"),
+    pytest.param(_hd("./gh pr comment 1 -F -"), "pytest <directory>", id="gh-local-path"),
+    pytest.param(_hd("GH_EDITOR=sh gh pr comment 1 -F -"), "pytest <directory>", id="gh-env"),
+    # `make -n` reading its makefile from stdin, with no heredoc at all.
+    pytest.param("make -n -f - test", "make test", id="make-n-f-dash"),
+    pytest.param("make -nf- test", "make test", id="make-nf-attached"),
+    pytest.param("make -nf - test", "make test", id="make-nf-bundle"),
+    pytest.param("make -n --file=- test", "make test", id="make-n-file-equals"),
+    pytest.param("make -n --makefile - test", "make test", id="make-n-makefile"),
+    pytest.param("make -n -f /dev/stdin test", "make test", id="make-n-dev-stdin"),
+    # Light on main, heavy here: a here-string no consumer list vouches for is
+    # read as the command text it may be (fail closed, as for `bash <<<`).
+    pytest.param("grep -c x <<< 'make test'", "make test", id="grep-herestring"),
+]
+
+
+@pytest.mark.parametrize("command,reason", ROUND5_HEAVY)
+def test_round5_bodies_off_the_consumer_list_keep_mains_verdict(command: str, reason: str) -> None:
+    assert heavy_lease.is_heavy(command) == heavy_lease.HeavyClass(reason), command
 
 
 # -- review round 2: strip a body only when the WHOLE line is data -----------

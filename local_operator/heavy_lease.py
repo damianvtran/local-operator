@@ -567,329 +567,123 @@ def _logical_lines(command: str) -> list[str] | None:
     return lines
 
 
-class _FlagSpec(NamedTuple):
-    """A :data:`_PURE_DATA` program's POSITIVE option list (:func:`_flags_ok`):
-    any option not named here keeps the body. An allowlist, so a GNU
-    long-option abbreviation (``--exp=`` for ``--expression=``) or a flag added
-    by a later release is refused, never parsed (agent review round 2, B2).
-    Only the pure-data programs have one: ``git`` and ``gh`` are gated by
-    subcommand (:data:`_GIT_DATA_SUBCOMMANDS`, :data:`_GH_DATA_COMMANDS`) and
-    their flags are not checked (agent review round 3, S-20)."""
-
-    #: Short letters without a value, bundled freely (``-nv``).
-    short: str = ""
-    #: Short letters whose value is the rest of the bundle or the next word.
-    short_value: str = ""
-    #: Long options without a value.
-    long: frozenset[str] = frozenset()
-    #: Long options with a value (``--lines=3`` or ``--lines 3``).
-    long_value: frozenset[str] = frozenset()
-    #: Long options with an optional, attached value (``--color[=auto]``).
-    long_optional: frozenset[str] = frozenset()
-    #: ``-5`` is a count (``head -5``, ``grep -3``).
-    numeric: bool = False
-
-
-#: Programs that read stdin as plain DATA and can never start a process, per
-#: entry with its option allowlist; a body is stripped only when one of them
-#: (or git/gh/an interpreter) is the line's ONE command (:func:`_scan_line`).
-#: Security sign-off per entry (PR #5057 round 2, security delta (b)).
-#: Dropped in round 2 and back to main's behaviour (the body is classified as
-#: command lines): ``sed`` (``e``/``w``
-#: hide in ``--expression=``/``-f`` scripts, B2), ``sort``
-#: (``--compress-program`` and its abbreviations run a program, ``-o`` writes,
-#: B2/S-8), ``curl`` (``-T - file://`` writes, ``-K -`` reads config, S-8) and
-#: ``mail``/``mailx`` (``-E``/``--exec``, ``sendmail=`` and receive-mode ``!``
-#: run commands, B2/S-10).
-_PURE_DATA: dict[str, _FlagSpec] = {
-    # cat: data, it copies stdin (a `>file` target keeps the body, _scan_line).
-    "cat": _FlagSpec(
-        short="AbeEnstTuv",
-        long=frozenset(
-            {"--show-all", "--number-nonblank", "--show-ends", "--number"}
-            | {"--squeeze-blank", "--show-tabs", "--show-nonprinting"}
-        ),
-    ),
-    # tee: data. A lone `tee file` writes that file; acceptable, because
-    # nothing on the line runs it (a later call that does is light on main
-    # too), and any second command keeps the body (_scan_line).
-    "tee": _FlagSpec(
-        short="aip",
-        long=frozenset({"--append", "--ignore-interrupts"}),
-        long_optional=frozenset({"--output-error"}),
-    ),
-    # wc: data, it only counts.
-    "wc": _FlagSpec(
-        short="cmlLw",
-        long=frozenset({"--bytes", "--chars", "--lines", "--max-line-length", "--words"}),
-        long_value=frozenset({"--total"}),
-    ),
-    # head: data, it prints a prefix.
-    "head": _FlagSpec(
-        short="qvz",
-        short_value="nc",
-        long=frozenset({"--quiet", "--silent", "--verbose", "--zero-terminated"}),
-        long_value=frozenset({"--lines", "--bytes"}),
-        numeric=True,
-    ),
-    # tail: data, it prints a suffix (`-f` is long-lived, not heavy).
-    "tail": _FlagSpec(
-        short="fFqvz",
-        short_value="ncs",
-        long=frozenset({"--quiet", "--silent", "--verbose", "--zero-terminated", "--retry"}),
-        long_value=frozenset(
-            {"--lines", "--bytes", "--sleep-interval", "--pid", "--max-unchanged-stats"}
-        ),
-        long_optional=frozenset({"--follow"}),
-        numeric=True,
-    ),
-    # base64: data, it encodes or decodes (`-d > f` is the same write as cat's).
-    "base64": _FlagSpec(
-        short="di",
-        short_value="w",
-        long=frozenset({"--decode", "--ignore-garbage"}),
-        long_value=frozenset({"--wrap"}),
-    ),
-    # jq: data, jq has no process-exec builtin; `-f`/`-L` only load jq code.
-    "jq": _FlagSpec(
-        short="rjacnesSCMR",
-        short_value="fL",
-        long=frozenset(
-            {"--raw-output", "--raw-output0", "--join-output", "--ascii-output", "--seq"}
-            | {"--compact-output", "--null-input", "--exit-status", "--slurp", "--tab"}
-            | {"--sort-keys", "--color-output", "--monochrome-output", "--raw-input"}
-            | {"--stream", "--stream-errors", "--unbuffered", "--args", "--jsonargs"}
-        ),
-        long_value=frozenset(
-            {"--indent", "--from-file", "--arg", "--argjson", "--slurpfile", "--rawfile"}
-        ),
-    ),
-}
-# grep, egrep, fgrep: data, `-f -` reads patterns and GNU grep has no exec feature.
-_PURE_DATA["grep"] = _PURE_DATA["egrep"] = _PURE_DATA["fgrep"] = _FlagSpec(
-    short="EFGPiyvwxclLnhHoqsabIrRzUTZ",
-    short_value="efABCmdD",
-    long=frozenset(
-        {"--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp"}
-        | {"--ignore-case", "--no-ignore-case", "--invert-match", "--word-regexp"}
-        | {"--line-regexp", "--count", "--files-with-matches", "--files-without-match"}
-        | {"--line-number", "--no-filename", "--with-filename", "--only-matching"}
-        | {"--quiet", "--silent", "--no-messages", "--text", "--byte-offset", "--null"}
-        | {"--recursive", "--dereference-recursive", "--null-data", "--initial-tab"}
-        | {"--line-buffered"}
-    ),
-    long_value=frozenset(
-        {"--regexp", "--file", "--after-context", "--before-context", "--context"}
-        | {"--max-count", "--include", "--exclude", "--exclude-dir", "--exclude-from"}
-        | {"--label", "--binary-files", "--devices", "--directories"}
-    ),
-    long_optional=frozenset({"--color", "--colour"}),
-    numeric=True,
+#: The ONLY programs whose heredoc body is stripped (release owner, PR #5057
+#: round 5, option B). Security round 5 (S-27) showed that an interpreter body
+#: can build a spawn from strings (``getattr(os, 'sys' + 'tem')``, Node
+#: ``require('node:child' + '_process')``), so no list of spawn tokens is
+#: complete, and the same holds for every other program that can be made to
+#: run its input. So a body is stripped only where the consumer CANNOT execute
+#: its stdin, and the list is exactly these two families:
+#:
+#: - ``gh`` body files: ``gh pr {create,comment,edit,review}`` and ``gh issue
+#:   {create,comment,edit}`` reading the body from ``--body-file -``,
+#:   ``--body-file=-`` or ``-F -`` (:func:`_gh_body_file`).
+#: - ``git commit -F -`` / ``--file=-`` / ``--file -`` (:func:`_git_commit_file`).
+#:
+#: Every other heredoc (interpreters, ``cat``, ``tee``, ``grep``, ``jq``,
+#: ``gh api --input -``, ``git tag``/``notes``/``apply``, ``make -f -`` …) is
+#: classified as command lines, main's verdict.
+_GH_BODY_FILE_COMMANDS = frozenset(
+    # gh uploads the text as a markdown body to GitHub; it never interprets it.
+    {("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr", "review")}
+    # Same for issues: the body is markdown text sent to GitHub.
+    | {("issue", "create"), ("issue", "comment"), ("issue", "edit")}
+)
+#: ``gh`` options that take a value, allowed beside the body file. A POSITIVE
+#: list: any other option (``-e``/``--editor``, ``-w``/``--web``, ``--body``,
+#: a ``--body-file`` naming a file, ``--``) keeps the body. Each value is the
+#: next word or attached after ``=``; pflag consumes the next word as the value
+#: even when it starts with ``-``, as this parser does.
+_GH_VALUE_FLAGS = frozenset(
+    {"--repo", "-R", "--title", "-t", "--base", "-B", "--head", "-H", "--label", "-l"}
+    | {"--assignee", "-a"}
+)
+#: ``gh`` options without a value allowed beside the body file.
+_GH_BOOL_FLAGS = frozenset({"--draft", "-d"})
+#: ``gh pr review`` needs its action when stdin is not a terminal; booleans.
+#: There ``-a`` is ``--approve`` (a boolean), so ``-a``/``--assignee`` are NOT
+#: accepted on ``pr review``: read as a value flag it would hide the next word.
+_GH_REVIEW_ACTIONS = frozenset({"--comment", "--approve", "--request-changes"})
+#: A positional ``gh`` operand: a PR/issue number or URL.
+_GH_OPERAND = re.compile(r"#?\d+|https?://[^\s]+")
+#: ``git commit`` options without a value allowed beside ``-F -``. A POSITIVE
+#: list: ``-e``/``--edit`` (runs the editor), ``--template``, ``--cleanup``,
+#: ``-S`` (gpg program from config), a pathspec and any unknown option keep
+#: the body. Git global options (``-c``, ``--config-env``, ``--exec-path``,
+#: ``-C``, ``--git-dir``, ``--work-tree``…) are refused by requiring
+#: ``commit`` as the word right after ``git``.
+_GIT_COMMIT_FLAGS = frozenset(
+    {"-q", "--quiet", "-s", "--signoff", "--allow-empty", "-a", "--all", "--no-verify"}
 )
 
-#: ``git`` subcommands that read stdin (or nothing) as DATA and never run it.
-#: An allowlist: ``git <alias>`` may be a ``!sh`` alias, and ``bisect run``,
-#: ``rebase --exec``, ``filter-branch``, ``submodule foreach`` and
-#: ``difftool`` run commands, so any other subcommand keeps the body.
-#: Hooks are not a regression for a lone ``git commit -F - <<'EOF'``: ``git
-#: commit -m x`` is light on main whatever hooks exist, and a body is stripped
-#: only when git is the line's one command, so nothing on the line can have
-#: written a hook first (B1, B3a, S-17; :func:`_scan_line`). Network and
-#: exfiltration (a later push) are outside this lease's threat model.
-#: Dropped in round 3: ``am`` (writes files, then runs its own
-#: ``applypatch-msg``/``pre-applypatch`` hooks: it can write the hook it runs,
-#: S-18), and ``mailinfo``, ``mailsplit`` and ``checkout-index`` (they write
-#: files the rule does not model, B3b/S-17).
-_GIT_DATA_SUBCOMMANDS = frozenset(
-    # commit, commit-tree, tag, notes: the body is a message (security: data;
-    # hooks and the editor come from config, as for `-m`).
-    {"commit", "commit-tree", "tag", "notes"}
-    # apply: the body is a patch. It writes worktree files but runs no hook,
-    # and on a lone line nothing runs what it wrote (as for a lone `tee`).
-    | {"apply"}
-    # add, rm, update-index, update-ref: index and ref edits (data; filters
-    # and fsmonitor come from config only).
-    | {"add", "rm", "update-index", "update-ref"}
-    # hash-object, mktree, mktag, cat-file: object streams (data).
-    | {"hash-object", "mktree", "mktag", "cat-file"}
-    # check-ignore, check-attr, stripspace: text filters (data).
-    | {"check-ignore", "check-attr", "stripspace"}
-    # interpret-trailers: data; a `trailer.<t>.cmd` comes from config only.
-    | {"interpret-trailers"}
-    # fast-import, unpack-objects, index-pack, pack-objects: object/pack streams (data).
-    | {"fast-import", "unpack-objects", "index-pack", "pack-objects"}
-)
-#: ``git`` global options allowed before the subcommand: (takes a value?).
-#: Not ``-c``, ``--config-env`` or ``--exec-path``, which can point an alias,
-#: hook path, pager or ``core.sshCommand`` at a program (S-1).
-_GIT_GLOBAL_OPTIONS = {
-    "-C": True,
-    "--git-dir": True,
-    "--work-tree": True,
-    "--namespace": True,
-    "-P": False,
-    "--no-pager": False,
-    "--bare": False,
-    "--no-replace-objects": False,
-    "--literal-pathspecs": False,
-    "--glob-pathspecs": False,
-    "--noglob-pathspecs": False,
-    "--icase-pathspecs": False,
-    "--no-optional-locks": False,
-}
 
-#: ``gh`` command groups that send stdin to GitHub as data (``pr comment
-#: --body-file -``, ``api --input -``). Not ``gh alias`` (``--shell``
-#: aliases), ``gh extension`` or an unknown name (an extension binary).
-#: Network and exfiltration are outside this lease's threat model.
-_GH_DATA_COMMANDS = frozenset(
-    # pr, issue, release, gist, label, search, project, ruleset, cache,
-    # variable: the body goes to GitHub (security: data; network caveat).
-    {"pr", "issue", "release", "gist", "label", "search", "project", "ruleset", "cache"}
-    | {"variable"}
-    # api: `--input -` uploads the body (data).
-    | {"api"}
-    # secret: `secret set` uploads a secret from stdin (data; egress caveat).
-    | {"secret"}
-    # repo: data; `clone`/`sync` run git on GitHub's content, not the body.
-    | {"repo"}
-    # workflow, run: the run happens on GitHub, not on this machine's slot.
-    | {"workflow", "run"}
-)
-
-#: Process-spawning constructs per interpreter family. A heredoc or
-#: here-string an interpreter reads AS ITS PROGRAM (``python3 - <<'EOF'`` as
-#: the line's one command) is stripped only when its body matches none of
-#: these; a match classifies the WHOLE call heavy (release owner, PR #5057
-#: round 1): the classifier reads shell, so a body that starts processes is
-#: the one shape it cannot see through. A deliberately loose TOKEN scan, not a
-#: parse: a match inside a string or comment also counts (fail closed).
-#: ``pytest.main``/``unittest.main`` run a suite IN-PROCESS, the same load
-#: as spawning one, so they count as well. The
-#: interpreter options that load other code (``-c``, ``-m``, ``-e``,
-#: ``--require``…) are refused before this scan, see :func:`_interpreter`.
-_INTERPRETER_SPAWN = {
-    "python": re.compile(
-        r"\b(?:subprocess|Popen|popen|os\.system|(?<![\w.])system\s*\(|os\.exec\w*|os\.spawn\w*"
-        r"|posix_spawn\w*|fork\w*\s*\(|pty|runpy|multiprocessing|create_subprocess_\w+"
-        r"|importlib|__import__|(?<![\w.])exec\s*\(|(?<![\w.])eval\s*\(|execfile|ctypes"
-        r"|pexpect|pytest\.main|unittest\.main)"
-    ),
-    # No `\b` after a `\(` alternative: it demanded a WORD character after the
-    # parenthesis, so `eval("…")` and `cluster.fork()` never matched (S-12).
-    "node": re.compile(
-        r"\b(?:child_process|execSync|execFile\w*|spawn\w*|vm|worker_threads|process\.binding"
-        r"|dlopen)\b|\b(?:fork|exec|eval|Function)\s*\("
-    ),
-    "ruby": re.compile(
-        r"`|%x|\b(?:system|exec|spawn|fork|Open3|popen\w*|PTY|eval|instance_eval"
-        r"|class_eval|load|require|syscall)\b"
-    ),
-    "perl": re.compile(r"`|\bqx\b|\b(?:system|exec|fork|open[23]?|IPC|eval|do|require|syscall)\b"),
-}
-
-
-def _flags_ok(args: list[str], spec: _FlagSpec) -> bool:
-    """Every option in ``args`` is on ``spec``'s allowlist. Operands are not
-    checked (a file read, a filter, a pattern); after ``--`` all are operands."""
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        i += 1
-        if arg == "--":
-            return True
-        if arg == "-" or not arg.startswith("-"):
-            continue
-        if spec.numeric and arg[1:].isdigit():
-            continue
-        if arg.startswith("--"):
-            name, eq, _value = arg.partition("=")
-            if name in spec.long_value:
-                i += 0 if eq else 1
-            elif not ((name in spec.long and not eq) or name in spec.long_optional):
-                return False
-            continue
-        for at, letter in enumerate(arg[1:], 1):
-            if letter in spec.short_value:
-                i += 1 if at == len(arg) - 1 else 0  # the value is the next word
-                break
-            if letter not in spec.short:
-                return False
-    return True
-
-
-def _git_subcommand(args: list[str]) -> str | None:
-    """The data subcommand of ``git <args>``, when every global option before
-    it is on :data:`_GIT_GLOBAL_OPTIONS`; else None."""
-    i = 0
-    while i < len(args):
-        name, eq, _value = args[i].partition("=")
-        if name in _GIT_GLOBAL_OPTIONS:
-            takes_value = _GIT_GLOBAL_OPTIONS[name]
-            if eq and not takes_value:
-                return None
-            i += 2 if takes_value and not eq else 1
-            continue
-        if args[i].startswith("-"):
-            return None
-        return args[i] if args[i] in _GIT_DATA_SUBCOMMANDS else None
-    return None
-
-
-def _gh_reads_data(args: list[str]) -> bool:
-    """``gh <args>`` is a command group in :data:`_GH_DATA_COMMANDS` with no
-    ``--``: after it ``gh repo clone``/``fork``/``sync`` pass options on to git
-    (``-- --upload-pack=<program>``), the one gh shape that runs a program
-    named on the line."""
-    if "--" in args:
+def _gh_body_file(words: list[str], dynamic: set[int]) -> bool:
+    """``words`` is ``gh <pr|issue> <subcommand>`` from
+    :data:`_GH_BODY_FILE_COMMANDS` reading its body from stdin exactly once
+    (``--body-file -``, ``--body-file=-``, ``-F -``), with only
+    :data:`_GH_VALUE_FLAGS`, :data:`_GH_BOOL_FLAGS` (and, on ``pr review``,
+    :data:`_GH_REVIEW_ACTIONS`) and at most one :data:`_GH_OPERAND` besides.
+    A ``"$NAME"`` word (index in ``dynamic``) is accepted only as a flag's
+    VALUE: anywhere else it could expand to an option this list never saw."""
+    if len(words) < 3 or words[0] != "gh" or (words[1], words[2]) not in _GH_BODY_FILE_COMMANDS:
         return False
-    i = 0
-    while i < len(args):
-        if args[i] in ("-R", "--repo"):
-            i += 2
+    review = (words[1], words[2]) == ("pr", "review")
+    values = _GH_VALUE_FLAGS - {"-a", "--assignee"} if review else _GH_VALUE_FLAGS
+    bools = _GH_BOOL_FLAGS | _GH_REVIEW_ACTIONS if review else _GH_BOOL_FLAGS
+    stdin_bodies = operands = 0
+    i = 3
+    while i < len(words):
+        word, at = words[i], i
+        i += 1
+        if word in ("--body-file", "-F"):
+            if words[i : i + 1] != ["-"]:
+                return False
+            stdin_bodies, i = stdin_bodies + 1, i + 1
             continue
-        if args[i].startswith("-"):
-            i += 1
-            continue
-        return args[i] in _GH_DATA_COMMANDS
-    return False
+        if at in dynamic:
+            return False  # a "$NAME" that is not a flag's value
+        if word == "--body-file=-":
+            stdin_bodies += 1
+        elif word in bools:
+            pass
+        elif word in values:
+            if i >= len(words):
+                return False
+            i += 1  # the value, static or "$NAME"
+        elif word.partition("=")[0] in values and word.startswith("--"):
+            pass  # `--title=x`
+        elif _GH_OPERAND.fullmatch(word):
+            operands += 1
+        else:
+            return False  # unknown option or operand: keep the body
+    return stdin_bodies == 1 and operands <= 1
 
 
-def _interpreter(program: str, args: list[str]) -> str | None:
-    """The family (key of :data:`_INTERPRETER_SPAWN`) when ``program args``
-    reads its PROGRAM from stdin (``python3 -``, ``python3``, ``node -``,
-    ``perl``), else None. Only plain flags are accepted: an option that runs
-    or loads other code (``-c``, ``-m``, ``-e``, ``-r``, ``-M``, ``--import``…)
-    or a script positional (stdin is then that script's data, and the script
-    is unknown) is not an interpreter-reads-heredoc shape."""
-    if _PYTHON.fullmatch(program):
-        family, plain, valued = "python", re.compile(r"-[uBEIsSqObv]+|-OO"), ("-X", "-W")
-    elif program in ("node", "nodejs"):
-        family, plain, valued = "node", re.compile(r"--no-\w[\w-]*|--input-type=\w+"), ()
-    elif program == "ruby":
-        family, plain, valued = "ruby", re.compile(r"-[wWvd]+"), ()
-    elif program == "perl":
-        family, plain, valued = "perl", re.compile(r"-[wWtTls]+"), ()
-    else:
-        return None
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "-":
-            return family
-        if arg in valued:
-            i += 2
-            continue
-        if arg == "--" or plain.fullmatch(arg):
-            i += 1
-            continue
-        return None
-    return family
+def _git_commit_file(words: list[str], dynamic: set[int]) -> bool:
+    """``words`` is ``git commit`` reading its message from stdin exactly once
+    (``-F -``, ``--file=-``, ``--file -``) with only :data:`_GIT_COMMIT_FLAGS`
+    besides: no global option, no ``"$NAME"`` word, no pathspec."""
+    if words[:2] != ["git", "commit"] or dynamic:
+        return False
+    stdin_files = 0
+    i = 2
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word in ("-F", "--file"):
+            if words[i : i + 1] != ["-"]:
+                return False
+            stdin_files, i = stdin_files + 1, i + 1
+        elif word == "--file=-":
+            stdin_files += 1
+        elif word not in _GIT_COMMIT_FLAGS:
+            return False  # `-e`, `--template`, `--cleanup`, `-S`, a path…
+    return stdin_files == 1
 
 
-#: fd-duplication targets a lone data stage may name (``2>&1``, ``>&2``).
+#: fd-duplication targets a lone line may name (``2>&1``, ``>&2``).
 _DUP_TARGETS = frozenset({"1", "2"})
-#: Output redirections; on a lone data stage only to ``/dev/null``.
+#: Output redirections; on a lone line only to ``/dev/null``.
 _WRITE_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
 #: ``{NAME}`` after a ``$``: the one braced expansion that evaluates nothing.
 #: ``${!x}``, ``${v@P}``, ``${a[$i]}`` and every operator form can run code
@@ -955,8 +749,10 @@ class _Line:
     herestrings: list[str]
     #: The line is ONE simple command and nothing else (:func:`_scan_line`).
     lone: bool
-    #: A word holds a double-quoted ``$NAME``/``${NAME}`` (a value only).
-    dynamic: bool
+    #: Indices into ``words`` of the words holding a double-quoted
+    #: ``$NAME``/``${NAME}`` (a value only, but not a known one); non-empty
+    #: also when the line is not lone.
+    dynamic: set[int]
 
 
 def _scan_line(command: str) -> _Line:
@@ -985,7 +781,7 @@ def _scan_line(command: str) -> _Line:
       ``>file``, ``>>file``, ``<>file`` (B3a) or ``<file`` keeps the body.
 
     An env-prefix assignment or a wrapper is a word before the program, so
-    :func:`_lone_role` refuses it by the program allowlist. Here-strings are
+    :func:`_stdin_text_consumer` refuses it by the program allowlist. Here-strings are
     collected on every line. Linear in the line (S-4). Raises what the
     tokenizer raises (an unterminated heredoc, an unbalanced quote): the
     caller then keeps every body.
@@ -997,7 +793,7 @@ def _scan_line(command: str) -> _Line:
     bodies: list[Any] = []
     herestrings: list[str] = []
     lone = "\r" not in command  # S-25: the tokenizer and bash split `\r` apart
-    dynamic = False
+    dynamic: set[int] = set()
     ended = False  # a newline closed the command: only bodies may follow
     operand_of: tuple[str, str] | None = None  # (redirection, its descriptor)
     descriptor = ""
@@ -1064,39 +860,25 @@ def _scan_line(command: str) -> _Line:
             if not piece.quoted and _UNQUOTED_EXPANDING.search(piece.text):
                 lone = False
             elif piece.quoted and "$" in piece.text:
-                dynamic = True
+                dynamic.add(len(words))
                 lone = lone and not _evaluates(piece.text)
         words.append(text)
     lone = lone and bool(words) and operand_of is None
     return _Line(words if lone else [], bodies, herestrings, lone, dynamic)
 
 
-def _lone_role(line: _Line) -> str | None:
-    """What the lone command of ``line`` is, or None (every body is kept):
-    ``"data"`` (:data:`_PURE_DATA` within its option allowlist), ``"git"``
-    (:data:`_GIT_DATA_SUBCOMMANDS`), ``"gh"`` (:func:`_gh_reads_data`) or an
-    interpreter family (:func:`_interpreter`). The program word must BE the
-    program: ``X=1 cat``, ``timeout 5 cat`` and ``./cat`` are not allowlisted.
-    A double-quoted ``"$NAME"`` is allowed only in git/gh, which are gated by
-    subcommand; a data program's or interpreter's options are checked word
-    by word, and a value could expand to one the allowlist never saw."""
+def _stdin_text_consumer(line: _Line) -> str | None:
+    """Which family of :data:`_GH_BODY_FILE_COMMANDS` / :func:`_git_commit_file`
+    the lone command of ``line`` is (``"gh"`` or ``"git"``), or None: every
+    body is kept. The program word must BE ``gh``/``git``: ``X=1 git``,
+    ``timeout 5 gh`` and ``./gh`` are not on the list."""
     if not line.lone:
         return None
-    head, args = line.words[0], line.words[1:]
-    role: str | None = None
-    if (family := _interpreter(os.path.basename(head), args)) is not None:
-        # A path is allowed (`.venv/bin/python -`): nothing on a lone line can
-        # have written a program of that name.
-        role = family
-    elif "/" in head:
-        return None  # `./cat`, `bin/gh`: a local file named like a data program
-    elif head in _PURE_DATA:
-        role = "data" if _flags_ok(args, _PURE_DATA[head]) else None
-    elif head == "git" and _git_subcommand(args) is not None:
-        return "git"
-    elif head == "gh" and _gh_reads_data(args):
+    if _gh_body_file(line.words, line.dynamic):
         return "gh"
-    return None if line.dynamic else role
+    if _git_commit_file(line.words, line.dynamic):
+        return "git"
+    return None
 
 
 class _HeredocScan(NamedTuple):
@@ -1110,13 +892,6 @@ class _HeredocScan(NamedTuple):
     #: Nothing could be stripped safely; heredocs inside ``$(…)`` texts are
     #: kept as well (``x=$(cat <<EOF…); eval "$x"``).
     keep_nested: bool
-    #: ``(reason, matched)`` when an interpreter reads a heredoc that spawns
-    #: processes (:data:`_INTERPRETER_SPAWN`): the whole call is heavy.
-    spawn: tuple[str, str] | None = None
-
-
-#: An interpreter reading a heredoc as its program, somewhere in an unlexable line.
-_INTERPRETER_HEREDOC = re.compile(r"\b(?:python[\d.]*|node|nodejs|ruby|perl)\b[^\n]*<<")
 
 
 def _strip_data_heredocs(command: str) -> _HeredocScan:
@@ -1125,20 +900,18 @@ def _strip_data_heredocs(command: str) -> _HeredocScan:
 
     Why (node2, 2026-12-10): heredoc bodies were classified as command lines,
     so a PR comment (``gh pr comment --body-file - <<'EOF'`` mentioning
-    ``pytest tests/``), a ``python3 - <<'EOF'`` script whose string literal held
-    ``affected_tests.py --evidence`` and a ``git commit -F - <<'EOF'`` message
-    naming a pytest command were each refused after a 900 s queue wait.
+    ``pytest tests/``) and a ``git commit -F - <<'EOF'`` message naming a
+    pytest command were each refused after a 900 s queue wait.
 
-    Rule, FAIL CLOSED (PR #5057 round 3, release owner's minimal rule): a
-    body is stripped only when the line is ONE allowlisted command with its
-    heredocs and nothing else (:func:`_scan_line`, :func:`_lone_role`): no
-    second command of any kind, no substitution, no redirection but
-    ``/dev/null`` and fd duplications, no env prefix, no unquoted ``$``, no
-    ``\\r``, and every delimiter fully quoted and static (round 4). On
-    any other line every body stays and is classified as command lines
-    exactly as on main. An interpreter reading the body as its program
-    (``python3 - <<'EOF'``) is data unless the body matches
-    :data:`_INTERPRETER_SPAWN`, which makes the whole call heavy.
+    Rule, FAIL CLOSED (PR #5057 rounds 3-5): a body is stripped only when the
+    line is ONE command and nothing else (:func:`_scan_line`: no second
+    command, no substitution, no redirection but ``/dev/null`` and fd
+    duplications, no env prefix, no unquoted ``$``, no ``\\r``, every
+    delimiter fully quoted and static) AND that command is a consumer that
+    cannot execute its stdin (:func:`_stdin_text_consumer`: a ``gh`` body
+    file or a ``git commit`` message). On any other line every body stays and
+    is classified as command lines exactly as on main, interpreters included
+    (round 5, S-27: no spawn-token scan can be complete).
 
     Lexing reuses :func:`local_operator.harness.secret_sinks._tokenize_shell`
     (quote-aware, yields each body with the stage that opened it), which
@@ -1151,42 +924,13 @@ def _strip_data_heredocs(command: str) -> _HeredocScan:
     from local_operator.harness import secret_sinks as sinks
 
     try:
-        return _strip_lexed(command)
+        line = _scan_line(command)
     except (sinks._LexFault, RecursionError):
-        # Unreadable: keep everything, as main did; and an interpreter heredoc
-        # that names a spawn anywhere is heavy (the body cannot be isolated).
-        spawn = None
-        if _INTERPRETER_HEREDOC.search(command):
-            for family, pattern in _INTERPRETER_SPAWN.items():
-                if found := pattern.search(command):
-                    spawn = (f"{family} heredoc spawning a process", _line_at(command, found))
-                    break
-        return _HeredocScan(command, [], True, spawn)
-
-
-def _line_at(text: str, found: re.Match[str]) -> str:
-    """The line of ``text`` holding ``found``, for ``matched:``."""
-    start = text.rfind("\n", 0, found.start()) + 1
-    end = text.find("\n", found.end())
-    return text[start : len(text) if end < 0 else end].strip()
-
-
-def _strip_lexed(command: str) -> _HeredocScan:
-    """The body of :func:`_strip_data_heredocs`, inside its lex-fault guard."""
-    line = _scan_line(command)
-    role = _lone_role(line)
-    if role is None:
-        # Not one allowlisted command: keep every body (main's verdict), and
+        return _HeredocScan(command, [], True)  # unreadable: keep everything, as main did
+    if _stdin_text_consumer(line) is None:
+        # Not a body-file consumer: keep every body (main's verdict), and
         # classify each here-string as the command text it may be.
         return _HeredocScan(command, line.herestrings, True)
-    spawn: tuple[str, str] | None = None
-    if role in _INTERPRETER_SPAWN:
-        # Every heredoc and here-string, not only the last one bash wires to
-        # stdin: a loose scan errs toward heavy.
-        for text in [piece.text for piece in line.bodies] + line.herestrings:
-            if found := _INTERPRETER_SPAWN[role].search(text):
-                spawn = (f"{role} heredoc spawning a process", _line_at(text, found))
-                break
     drop: list[tuple[int, int]] = []
     for piece in line.bodies:
         start, end = piece.span
@@ -1200,7 +944,7 @@ def _strip_lexed(command: str) -> _HeredocScan:
     kept.append(command[cursor:])
     # A lone line holds no substitution (and only literal bodies), so there
     # is no nested text left to classify.
-    return _HeredocScan("".join(kept), [], False, spawn)
+    return _HeredocScan("".join(kept), [], False)
 
 
 #: A shell redirection word as the tokeniser yields it: an optional fd number
@@ -1553,10 +1297,7 @@ def _classify_command(
     long_lived = False
     extra: list[str] = []
     if not keep_heredocs:
-        command, extra, keep_nested, spawn = _strip_data_heredocs(command)
-        if spawn is not None:
-            # An interpreter heredoc that starts processes: heavy as a whole.
-            heavy, matched = spawn
+        command, extra, keep_nested = _strip_data_heredocs(command)
     else:
         keep_nested = True
     command, bodies = _mask_substitutions(command)
@@ -1846,8 +1587,9 @@ def _lone_make_dry_run(command: str) -> bool:
     test``), and even a "bare" ``printf -v 'a[$(…)]'`` runs code. So ``make``
     must be the line's one command (:func:`_scan_line`: no other stage, no
     substitution, no redirection but fd duplications and ``/dev/null``), with
-    no heredoc or here-string (make reading stdin), no ``$`` in its words, and
-    no ``--eval``/``-E`` (adds makefile text, and ``$(shell …)`` runs under
+    no heredoc or here-string and no makefile read from stdin (``-f -``,
+    :func:`_make_reads_stdin`; round 5), no ``$`` in its words, and no
+    ``--eval``/``-E`` (adds makefile text, and ``$(shell …)`` runs under
     ``-n``). An env prefix (``MAKEFLAGS=``) or wrapper is a first word other
     than ``make``. Anything else keeps main's verdict (``make test`` heavy).
     Lexing is paid only by a line that mentions ``make``.
@@ -1863,9 +1605,39 @@ def _lone_make_dry_run(command: str) -> bool:
     if not line.lone or line.dynamic or line.bodies or line.herestrings:
         return False
     words = line.words
-    return words[0] == "make" and not any(
-        w.startswith("--eval") or (w[:1] == "-" and w[1:2] != "-" and "E" in w) for w in words[1:]
+    return (
+        words[0] == "make"
+        and not _make_reads_stdin(words[1:])
+        and not any(
+            w.startswith("--eval") or (w[:1] == "-" and w[1:2] != "-" and "E" in w)
+            for w in words[1:]
+        )
     )
+
+
+#: Makefile names that are the process's stdin.
+_STDIN_PATHS = re.compile(r"-|/dev/stdin|/dev/fd/0|/proc/self/fd/0")
+
+
+def _make_reads_stdin(args: list[str]) -> bool:
+    """Whether ``make <args>`` reads a makefile from stdin (``-f -``, ``-f-``,
+    ``-nf -``, ``--file=-``, ``--makefile -``, ``-f /dev/stdin``). Release
+    owner, PR #5057 round 5: a dry run is light only when it reads no stdin,
+    since whatever feeds it is a makefile the classifier never read. Fail
+    closed: an ``f`` anywhere in a short bundle counts, and so does any word
+    that names stdin, whichever option it belongs to."""
+    for at, arg in enumerate(args):
+        if _STDIN_PATHS.fullmatch(arg):
+            return True
+        name, eq, value = arg.partition("=")
+        if name in ("--file", "--makefile") and eq and _STDIN_PATHS.fullmatch(value):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and "f" in arg:
+            attached = arg[arg.index("f") + 1 :]
+            following = args[at + 1] if at + 1 < len(args) else ""
+            if _STDIN_PATHS.fullmatch(attached or following):
+                return True
+    return False
 
 
 #: The bounded runner's file name (scripts/run_bounded.py).
@@ -1944,7 +1716,8 @@ def _classify_segment(
         # A shell or `eval` string is a line of its own, and its bodies are
         # KEPT: judged alone, `bash -c "cat > s.sh <<EOF…" && bash s.sh` would
         # strip a body the outer line runs (agent review round 2, found while
-        # checking this fix). A shell is never a lone data command (_lone_role).
+        # checking this fix). A shell is never a body-file consumer
+        # (_stdin_text_consumer).
         if script is None:
             return None
         return _classify_command(script, cwd, depth + 1, seen, keep_heredocs=True)
@@ -2251,15 +2024,14 @@ def is_heavy(
     …) is classified by the command after its reserved word.
 
     Text that is DATA is not a command: heredoc bodies and here-strings of a
-    line that is ONE allowlisted command and nothing else (``gh pr comment
+    line that is ONE body-file consumer and nothing else (``gh pr comment
     --body-file - <<'EOF'``, ``git commit -F - <<'EOF'``; :func:`_scan_line`,
-    :func:`_lone_role`) and a quoted argument (``git commit -m "…make
-    test…"``) stay light. On any other line every body is classified as
-    command lines, as before (fail closed). An interpreter reading its
-    program from a heredoc (``python3 - <<'EOF'``) is light unless the body
-    names a process-spawning construct (:data:`_INTERPRETER_SPAWN`), which
-    makes the call heavy. ``make -n|-q`` (dry run) is light only as the
-    line's one command (:func:`_lone_make_dry_run`) and when its makefile runs nothing under
+    :func:`_stdin_text_consumer`) and a quoted argument (``git commit -m
+    "…make test…"``) stay light. On any other line every body is classified
+    as command lines, as before (fail closed), interpreter programs
+    (``python3 - <<'EOF'``) included. ``make -n|-q`` (dry run) is light only
+    as the line's one command, reading no stdin (:func:`_lone_make_dry_run`),
+    and when its makefile runs nothing under
     ``-n`` (:func:`_makefile_recurses`); a pytest target held in a variable
     (``pytest "$T"``) is unknowable, so it stays heavy. The result's
     ``matched``/``matched_full`` name the segment that decided.

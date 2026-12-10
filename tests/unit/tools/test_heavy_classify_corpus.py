@@ -5,7 +5,8 @@ test files classify (recorded through ``is_heavy`` while they ran, minus
 inputs over 8 KiB and ``tmp_path``-bound ones, which their own tests cover),
 every Wave 1/2/3/4 review repro (``w2r-``, ``w2sec-``, ``w3r-``, ``w4r-``), the
 light shapes pinned in each round (``w2l-``, ``w3l-``), the round 4 here-string
-checks (``w4h-``) and the node2 sightings. Rows
+checks (``w4h-``), the round 5 rows (``w5r-`` heavy, ``w5l-`` the body-file
+consumer forms) and the node2 sightings. Rows
 added later are appended with main's verdict computed the same way; existing
 values are never re-recorded. Each entry carries
 the verdict of main ``eb9e399a8`` ("heavy"/"light" and its reason), frozen
@@ -35,7 +36,12 @@ CORPUS = Path(__file__).parent / "data" / "heavy_classify_corpus.json"
 #: Heavy on main, light here, each with the allowlisted shape that makes it so.
 #: Anything else that turns light fails the test. Round 3 (release owner's
 #: minimal rule): only a line that is ONE allowlisted command with its
-#: heredoc and nothing else, or ONE `make` dry run, is light. Back to main's
+#: heredoc and nothing else, or ONE `make` dry run, is light. Round 5 (S-27,
+#: option B): the allowlist is only a gh PR/issue body file and a git commit
+#: message; back to main's heavy verdict: `git tag -F -` (t-3bc11545d9),
+#: `gh api --input -` (w2l-gh-api), `grep` (w2l-grep-c, t-80909bb721), the
+#: Python sighting (w2l-sighting-python-data) and a `"$PR"` gh operand
+#: (w3l-gh-quoted-var), which could expand to an option. Back to main's
 #: heavy verdict, for a follow-up: an inert neighbour (`cat >/dev/null <<EOF…;
 #: echo DATA_OK`, `echo start; make -n test && echo done`), a second data or
 #: git stage (`git add -A && git commit -F -`, `cat | gh`, `cat | head | tail`,
@@ -52,43 +58,39 @@ EXPECTED_HEAVY_TO_LIGHT = {
     "t-c2ba5f06cb": "make dry run alone",
     "t-c77782167a": "make dry run alone",
     "t-d51b75275f": "make dry run alone",
-    # One allowlisted command with its heredoc (_scan_line, _lone_role): the
-    # three node2 sightings first.
+    # One body-file consumer with its heredoc (_scan_line,
+    # _stdin_text_consumer): the two node2 sightings first.
     "w2l-sighting-gh-comment": "lone gh pr comment --body-file -",
-    "w2l-sighting-python-data": "lone python3 - (no spawn token)",
     "w2l-sighting-git-commit-F": "lone git commit -F -",
-    "t-3bc11545d9": "lone git tag -F -",
-    "w2l-gh-api": "lone gh api --input -",
-    "w2l-grep-c": "lone grep",
-    "t-80909bb721": "lone grep",
-    # Round 3 shapes: output to /dev/null and fd duplications, a double-quoted
-    # plain variable in a gh word. Not here any more (round 4): plain
-    # `$NAME`/`${NAME}` in an UNQUOTED body (w3l-git-unquoted-plain-vars), back
-    # to main's heavy verdict: only a quoted static delimiter strips a body.
+    # Round 3 shape: output to /dev/null and fd duplications. Not here any
+    # more (round 4): plain `$NAME`/`${NAME}` in an UNQUOTED body
+    # (w3l-git-unquoted-plain-vars), back to main's heavy verdict: only a
+    # quoted static delimiter strips a body.
     "w3l-gh-null-dup": "lone gh, >/dev/null 2>&1",
-    "w3l-gh-quoted-var": 'lone gh, "$PR"',
+    # Round 5: one row per consumer form (each also run for real in
+    # test_heavy_job_lease.py::test_body_file_consumer_heredoc_is_light_and_never_runs).
+    "w5l-gh-pr-create": "lone gh pr create --body-file -",
+    "w5l-gh-pr-comment": "lone gh pr comment --body-file -",
+    "w5l-gh-pr-edit": "lone gh pr edit -F -",
+    "w5l-gh-pr-review": "lone gh pr review --body-file -",
+    "w5l-gh-issue-create": "lone gh issue create -F -",
+    "w5l-gh-issue-comment": "lone gh issue comment --body-file -",
+    "w5l-gh-issue-edit": "lone gh issue edit -F -",
+    "w5l-gh-body-file-equals": "lone gh pr comment --body-file=-",
+    "w5l-git-commit-F": "lone git commit -F -",
+    "w5l-git-commit-file-equals": "lone git commit --file=-",
+    "w5l-git-commit-file-space": "lone git commit --file -",
     "w3l-make-n-null-dup": "make dry run alone, >/dev/null 2>&1",
     "w3l-make-n-stderr-null": "make dry run alone, 2>/dev/null",
 }
 
-#: Light on main, heavy here, by design. Not here any more: `cat <<EOF |
-#: python3 -` with a spawning body (t-c71f22f749) is a pipeline, so its body
-#: is kept and read as shell lines, main's light verdict; the spawn scan
-#: covers a lone interpreter only.
+#: Light on main, heavy here, by design. Not here any more: the interpreter
+#: spawn scan (round 1) was removed in round 5 (S-27: no spawn-token list is
+#: complete), so `t-3376d37644`, `t-90ddaa213f`, `t-e2c9ab19bb`,
+#: `t-7b7e607d7d`, `t-3437b8e8bc`, `t-bc2cd38b56`, `t-82af64eba1`,
+#: `t-a9a7543dff`, `t-d5a5c39b68` and `w2r-S12-node-{eval,fork,function}` carry
+#: main's light verdict again.
 EXPECTED_LIGHT_TO_HEAVY = {
-    # An interpreter reading a heredoc that spawns processes (release owner).
-    "t-3376d37644": "python heredoc spawning a process",
-    "t-90ddaa213f": "python heredoc spawning a process",
-    "t-e2c9ab19bb": "python heredoc spawning a process",
-    "t-7b7e607d7d": "python heredoc spawning a process",
-    "t-3437b8e8bc": "perl heredoc spawning a process",
-    "t-bc2cd38b56": "node heredoc spawning a process",
-    "t-82af64eba1": "node heredoc spawning a process",
-    "t-a9a7543dff": "node heredoc spawning a process",
-    "t-d5a5c39b68": "node heredoc spawning a process",
-    "w2r-S12-node-eval": "node heredoc spawning a process",
-    "w2r-S12-node-fork": "node heredoc spawning a process",
-    "w2r-S12-node-function": "node heredoc spawning a process",
     # Executed text main did not read: a here-string into bash, `eval`.
     "t-498ce45d27": "pytest <directory>",
     "t-64435ae2ec": "pnpm build",
@@ -96,6 +98,13 @@ EXPECTED_LIGHT_TO_HEAVY = {
     # A double-quoted here-string whose `$\`+newline+`(` bash joins into a
     # substitution; main read `$\` as text (round 4 here-string check).
     "w4h-herestring-dq-bs-subst": "pytest <directory>",
+    # Round 5: a here-string to a program off the consumer list is read as the
+    # command text it may be (fail closed, as for `bash <<<`); on round 4
+    # `grep`/`cat` were data programs and main never read a here-string. The
+    # second is a tokenizer divergence that also fails closed: bash joins
+    # `foo\`+newline+`pytest` into ONE word, the tokenizer keeps a newline.
+    "t-d15170825b": "make test",
+    "w4h-herestring-bs-newline": "pytest (whole suite)",
 }
 
 
@@ -105,7 +114,7 @@ def _corpus() -> list[dict[str, str | None]]:
 
 def test_corpus_diverges_from_main_only_in_pinned_shapes(tmp_path: Path) -> None:
     entries = _corpus()
-    assert len({entry["id"] for entry in entries}) == len(entries) == 837
+    assert len({entry["id"] for entry in entries}) == len(entries) == 887
     heavy_to_light: set[str] = set()
     light_to_heavy: dict[str, str] = {}
     for entry in entries:
@@ -117,8 +126,8 @@ def test_corpus_diverges_from_main_only_in_pinned_shapes(tmp_path: Path) -> None
             heavy_to_light.add(ident)
         elif entry["main"] == "light" and verdict is not None:
             light_to_heavy[ident] = verdict.reason
-    assert len(heavy_to_light) == 20
-    assert len(light_to_heavy) == 16
+    assert len(heavy_to_light) == 25
+    assert len(light_to_heavy) == 6
     assert heavy_to_light == set(EXPECTED_HEAVY_TO_LIGHT)
     assert light_to_heavy == EXPECTED_LIGHT_TO_HEAVY
 
@@ -131,17 +140,22 @@ def test_every_review_repro_in_the_corpus_is_heavy(tmp_path: Path) -> None:
     (B3a-c, S-16 to S-19) and the shapes of the same classes found while
     checking the round 3 fix (brace, glob, ``${!x}``/``${v@P}``, ``$[…]``,
     comment, ``&``, ``<file``, fd 3); each was light on 50d36d874 but one.
-    Every one must be heavy (each was heavy on main except the four pinned in
-    :data:`EXPECTED_LIGHT_TO_HEAVY`)."""
+    Every one heavy on main must be heavy; the four light on main are
+    ``w2r-R2-eval-write-run`` (heavy, :data:`EXPECTED_LIGHT_TO_HEAVY`) and the
+    three ``w2r-S12-node-*`` rows, main's light verdict again since round 5
+    removed the interpreter spawn scan (S-27)."""
     rows = [e for e in _corpus() if str(e["id"]).startswith(("w2r-", "w2sec-", "w3r-"))]
     assert len(rows) == 133
     assert len([e for e in rows if str(e["id"]).startswith("w3r-")]) == 34
     light = [
-        e["id"] for e in rows if heavy_lease.is_heavy(str(e["command"]), cwd=str(tmp_path)) is None
+        str(e["id"])
+        for e in rows
+        if heavy_lease.is_heavy(str(e["command"]), cwd=str(tmp_path)) is None
     ]
-    assert light == []
-    assert [e["id"] for e in rows if e["main"] == "light"] == sorted(
-        ident for ident in EXPECTED_LIGHT_TO_HEAVY if ident.startswith("w2r-")
+    as_main = ["w2r-S12-node-eval", "w2r-S12-node-fork", "w2r-S12-node-function"]
+    assert sorted(light) == as_main
+    assert sorted(str(e["id"]) for e in rows if e["main"] == "light") == sorted(
+        as_main + ["w2r-R2-eval-write-run"]
     )
 
 
@@ -152,8 +166,9 @@ def test_round4_heredoc_repros_are_heavy_and_quoted_sightings_light(tmp_path: Pa
     quoting the tokenizer keeps, or a ``\\r`` in a word. Each was heavy on
     main, light on c36339878 and ran for real; each must be heavy. ``w4h-``
     rows check that here-strings kept round 3's rules: heavy wherever main is
-    heavy. The node2 sightings use ``<<'EOF'`` and stay light, as does a lone
-    ``make -n test``."""
+    heavy. The gh and git node2 sightings use ``<<'EOF'`` and stay light, as
+    does a lone ``make -n test``; the Python sighting is heavy again (round 5,
+    S-27: an interpreter can run its stdin)."""
     entries = {str(e["id"]): e for e in _corpus()}
     w4r = [e for ident, e in entries.items() if ident.startswith("w4r-")]
     assert len(w4r) == 17
@@ -167,13 +182,28 @@ def test_round4_heredoc_repros_are_heavy_and_quoted_sightings_light(tmp_path: Pa
         verdict = heavy_lease.is_heavy(str(entry["command"]), cwd=str(tmp_path))
         if entry["main"] == "heavy":
             assert verdict is not None, entry["id"]
-    for ident in (
-        "w2l-sighting-gh-comment",
-        "w2l-sighting-python-data",
-        "w2l-sighting-git-commit-F",
-        "w2l-make-n",
-    ):
+    for ident in ("w2l-sighting-gh-comment", "w2l-sighting-git-commit-F", "w2l-make-n"):
         assert heavy_lease.is_heavy(str(entries[ident]["command"]), cwd=str(tmp_path)) is None
+    python = str(entries["w2l-sighting-python-data"]["command"])
+    assert heavy_lease.is_heavy(python, cwd=str(tmp_path)) is not None
+
+
+def test_round5_rows_heavy_off_the_consumer_list_and_light_on_it(tmp_path: Path) -> None:
+    """``w5r-`` rows are the round 5 regression rows (S-27 programs,
+    consumers dropped from the round 1-4 lists, gh/git with a flag or operand
+    off the positive list, ``make -n`` reading stdin); each is heavy on main
+    and must stay heavy. ``w5l-`` rows are the body-file consumer forms, heavy
+    on main and light here (:data:`EXPECTED_HEAVY_TO_LIGHT`)."""
+    entries = _corpus()
+    w5r = [e for e in entries if str(e["id"]).startswith("w5r-")]
+    w5l = [e for e in entries if str(e["id"]).startswith("w5l-")]
+    assert (len(w5r), len(w5l)) == (39, 11)
+    assert all(e["main"] == "heavy" for e in w5r + w5l)
+    verdicts = {
+        str(e["id"]): heavy_lease.is_heavy(str(e["command"]), cwd=str(tmp_path)) for e in w5r + w5l
+    }
+    assert [ident for ident, v in verdicts.items() if ident.startswith("w5r-") and v is None] == []
+    assert [ident for ident, v in verdicts.items() if ident.startswith("w5l-") and v] == []
 
 
 @pytest.mark.parametrize(
