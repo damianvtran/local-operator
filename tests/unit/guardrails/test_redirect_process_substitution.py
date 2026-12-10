@@ -114,6 +114,118 @@ def test_redirect_substitution_carries_inner_tier(home: Path, command: str, inne
     assert _risk(home, command) is inner_risk
 
 
+#: Round 2 (R2-1): a redirect substitution NESTED in another substitution,
+#: with a body the lexer cuts (subshell, list, ``case`` arm, pipeline). The
+#: nested walk saw only the cut text, so these ranked LOW.
+_NESTING = [
+    "x=$({R})",
+    "x=`{R}`",
+    'echo "$({R})"',
+    "a=( $({R}) )",
+    "for i in $({R}); do :; done",
+    "case $({R}) in *) :;; esac",
+    "cat <({R})",
+    "echo $(( $({R}) ))",
+    "echo ${{x:-$({R})}}",
+]
+_NESTED_BODIES = [
+    "( cd ~ && rm -rf .ssh )",
+    "cd ~; rm -rf .ssh",
+    "case x in x) rm -rf ~;; esac",
+    "true | rm -rf ~/w",
+]
+_NESTED_FORMS = ["ls > >({B})", "ls 2> >({B})", "ls &> >({B})", "cat < <({B})"]
+_NESTED_DANGEROUS = [
+    (nest.format(R=form.format(B=body)), body)
+    for nest in _NESTING
+    for body in _NESTED_BODIES
+    for form in _NESTED_FORMS
+] + [
+    # ``$((`` that bash reads as a command substitution opening a subshell
+    ("echo $(( cd ~/w; ls ) > >(case x in x) rm -rf ~;; esac))", "case x in x) rm -rf ~;; esac"),
+    ('echo "$(( cd ~/w; ls ) 2> >(cd ~; rm -rf .ssh))"', "cd ~; rm -rf .ssh"),
+    # two levels deep, and inside a function body
+    ("x=$(cat <(ls > >(cd ~; rm -rf .ssh)))", "cd ~; rm -rf .ssh"),
+    ("f(){ x=$(ls > >(cd ~; rm -rf .ssh)); }; f", "cd ~; rm -rf .ssh"),
+]
+
+
+@pytest.mark.parametrize(("command", "inner"), _NESTED_DANGEROUS)
+def test_nested_redirect_substitution_carries_inner_tier(
+    home: Path, command: str, inner: str
+) -> None:
+    inner_risk = _risk(home, inner)
+    assert inner_risk >= Risk.HIGH  # the row would prove nothing otherwise
+    assert _risk(home, command) >= inner_risk
+
+
+#: Round 2 (S2-1): bash sets up a compound command's redirections BEFORE its
+#: body runs, so a trailing redirect substitution runs in the directory the
+#: compound opened in, not the one its body ``cd``-ed to.
+_COMPOUND_HOSTS = [
+    "( cd ~/w; ls ) {R}",
+    "( cd ~/w && ls ) {R}",
+    "{{ cd ~/w; ls; }} {R}",
+    "{{ cd ~/w\nls\n}} {R}",
+    "for i in 1; do cd ~/w; done {R}",
+    "while true; do cd ~/w; break; done {R}",
+    "until false; do cd ~/w; break; done {R}",
+    "if true; then cd ~/w; fi {R}",
+    "if cd ~/w; then ls; fi {R}",
+    "! {{ cd ~/w; ls; }} {R}",
+    "time {{ cd ~/w; ls; }} {R}",
+    "case x in x) cd ~/w;; esac {R}",
+    "{{ {{ cd ~/w; }}; ls; }} {R}",
+    "( ( cd ~/w; ls ) ) {R}",
+]
+_COMPOUND_FORMS = ["> >({B})", "< <({B})", "2> >({B})", "&> >({B})", "<<< <({B})"]
+_COMPOUND_CWD = [
+    ("cd ~; " + host.format(R=form.format(B="rm -rf .ssh")), "cd ~; rm -rf .ssh")
+    for host in _COMPOUND_HOSTS
+    for form in _COMPOUND_FORMS
+] + [
+    ("cd ~; ( cd ~/w; ls ) > >(find .ssh -delete)", "cd ~; find .ssh -delete"),
+    ("cd ~; { cd ~/w; ls; } > >(mv .ssh /tmp/x)", "cd ~; mv .ssh /tmp/x"),
+]
+
+
+@pytest.mark.parametrize(("command", "inner"), _COMPOUND_CWD)
+def test_compound_trailing_redirect_runs_in_opening_cwd(
+    home: Path, command: str, inner: str
+) -> None:
+    inner_risk = _risk(home, inner)
+    assert inner_risk >= Risk.HIGH
+    assert _risk(home, command) >= inner_risk
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "r\\m -rf x",
+        "r''m -rf x",
+        '"r"m -rf x',
+        "$'\\x72m' -rf x",
+        "git clean -fdx",
+        "git -C d clean -f",
+        "gunlink x",
+        "f\\ind . -delete",
+        "rm\\\n -rf x",
+    ],
+)
+def test_unreadable_body_gate_sees_indirect_delete_names(text: str) -> None:
+    """Round 2 (S2-2): the fail-closed gate matches what bash would run."""
+    from local_operator.guardrails.resolve import _psub_names_delete
+
+    assert _psub_names_delete(text)
+
+
+@pytest.mark.parametrize("text", ["grep -c x", "echo done", "tee log", "git status", "cat"])
+def test_unreadable_body_gate_ignores_harmless_text(text: str) -> None:
+    from local_operator.guardrails.resolve import _psub_names_delete
+
+    assert not _psub_names_delete(text)
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -190,6 +302,19 @@ def test_uncalled_function_redirect_substitution_is_still_walked(home: Path) -> 
         ('cat < <(echo "a)b")', 'echo "a)b"'),
         ("ls > >(case $x in a) tee a;; *) cat;; esac)", "case $x in a) tee a;; *) cat;; esac"),
         ("x=$(cat < <(ls | sort))", "ls | sort"),
+        # Round 2: nested bodies that only MENTION a delete word stay LOW;
+        # neither the cut copy nor an unwalked twin is flagged.
+        ("x=$(ls > >(grep -c rm | head))", "grep -c rm | head"),
+        ("x=`ls < <(git log --grep clean | head)`", "git log --grep clean | head"),
+        ('echo $(( $(ls 3> >(echo "mv done")) ))', 'echo "mv done"'),
+        (
+            "for i in $(f(){ ls 3> >(git log --grep clean | head); }; f); do :; done",
+            "git log --grep clean | head",
+        ),
+        ("a=( $(ls > >(case x in rm) :;; esac)) )", "case x in rm) :;; esac"),
+        # S2-1: a compound's trailing redirect body, harmless in either cwd
+        ("( cd ~/w; ls ) > >(tee log)", "tee log"),
+        ("{ cd ~/w; ls; } 2> >(grep -v x >&2)", "grep -v x >&2"),
     ],
 )
 def test_benign_redirect_substitution_stays_low(home: Path, command: str, inner: str) -> None:
@@ -228,7 +353,37 @@ def test_reader_finds_whole_redirect_bodies(text: str, bodies: list[str]) -> Non
 
     _end, status, spans = _psub_scan(text, 0, closing=False)
     assert status == "ok"
-    assert [text[start:end] for start, end in spans] == bodies
+    assert [source[start:end] for source, start, end in spans] == bodies
+
+
+@pytest.mark.parametrize(
+    ("text", "bodies"),
+    [
+        # Round 2 (R2-1): redirect bodies nested in a substitution are read
+        # whole by the level that holds the substitution; a nested walk only
+        # ever sees the lexer's cut text.
+        ("x=$(ls > >(cd s; tee a))", ["cd s; tee a"]),
+        ("x=`ls 2> >(cd s && tee a)`", ["cd s && tee a"]),
+        ("x=`ls > >(echo \\$HOME; tee a)`", ["echo $HOME; tee a"]),
+        ("a=( $(ls &> >(tee a | tee b)) )", ["tee a | tee b"]),
+        ("for i in $(cat < <(ls; ls)); do :; done", ["ls; ls"]),
+        ("case $(ls > >(case x in x) tee a;; esac)) in *) :;; esac", ["case x in x) tee a;; esac"]),
+        ("cat <(ls > >(( cd s; tee a )))", ["( cd s; tee a )"]),
+        ("echo $(( $(ls > >(tee a; tee b)) ))", ["tee a; tee b"]),
+        ("echo ${x:-$(ls > >(tee a; tee b))}", ["tee a; tee b"]),
+        ('echo "$(ls > >(tee a; tee b))"', ["tee a; tee b"]),
+        # ``$((`` that is not arithmetic: a command substitution opening a subshell.
+        ("echo $(( cd s; ls ) > >(case x in x) tee a;; esac))", ["case x in x) tee a;; esac"]),
+        # both levels: the outer body and the one nested in it
+        ("ls > >(cat > >(tee a; tee b))", ["cat > >(tee a; tee b)", "tee a; tee b"]),
+    ],
+)
+def test_reader_finds_nested_redirect_bodies(text: str, bodies: list[str]) -> None:
+    from local_operator.guardrails.resolve import _psub_scan
+
+    _end, status, spans = _psub_scan(text, 0, closing=False)
+    assert status == "ok"
+    assert sorted(source[start:end] for source, start, end in spans) == sorted(bodies)
 
 
 @pytest.mark.parametrize(
@@ -246,4 +401,4 @@ def test_reader_reports_unreadable_bodies(text: str) -> None:
 
     _end, status, spans = _psub_scan(text, 0, closing=False)
     assert status != "ok"
-    assert spans and spans[-1][1] == -1
+    assert spans and spans[-1][2] == -1
