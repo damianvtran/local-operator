@@ -261,7 +261,7 @@ class TestConfigAndSurface:
         assert loaded.verifier_max_commands == 3
         assert loaded.verifier_challenge_on_inconclusive is False
         assert loaded.verifier_reasoning_effort is None
-        assert loaded.verifier_repair_max_requests == 8
+        assert loaded.verifier_repair_max_requests == 18
         assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
@@ -3042,7 +3042,7 @@ class TestMatchedEvaluationHooks:
         assert cfg.verifier_max_commands == 3
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
-        assert cfg.verifier_repair_max_requests == 8
+        assert cfg.verifier_repair_max_requests == 18
         assert cfg.subagent_max_requests == 20
 
         outcome = await run_guest_worker(
@@ -5148,3 +5148,171 @@ class TestMatchedEvaluationHooks:
             assert "data" not in block
             assert block["mime_type"] == "image/png"
             assert block["omitted_bytes"] == len(big_b64)
+
+    def test_seed_config_dir_sets_sandbox_search_and_scratchpad_defaults_without_clobbering(
+        self, tmp_path: Path
+    ) -> None:
+        fresh_dir = tmp_path / "fresh_cfg"
+        cfg_fresh = _base_config(tmp_path / "fresh_run", config_dir=str(fresh_dir))
+        _seed_config_dir(cfg_fresh, fresh_dir)
+        fresh_doc = yaml.safe_load((fresh_dir / "config.yml").read_text(encoding="utf-8"))
+        assert fresh_doc["values"]["tools"]["search_interception"]["block"] is False
+        assert fresh_doc["values"]["session"]["scratchpad"]["max_bytes"] == 2 * 1024 * 1024 * 1024
+
+        existing_dir = tmp_path / "existing_cfg"
+        existing_dir.mkdir(parents=True)
+        (existing_dir / "config.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "values": {
+                        "tools": {"search_interception": {"block": True}},
+                        "session": {"scratchpad": {"max_bytes": 128 * 1024 * 1024}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_existing = _base_config(tmp_path / "existing_run", config_dir=str(existing_dir))
+        _seed_config_dir(cfg_existing, existing_dir)
+        existing_doc = yaml.safe_load((existing_dir / "config.yml").read_text(encoding="utf-8"))
+        assert existing_doc["values"]["tools"]["search_interception"]["block"] is True
+        assert existing_doc["values"]["session"]["scratchpad"]["max_bytes"] == 128 * 1024 * 1024
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_passes_sdk_surface_disables_inline_ui_and_enables_sandbox_deletes(
+        self, tmp_path: Path
+    ) -> None:
+        prompt_kwargs_seen: list[dict[str, Any]] = []
+        sandbox_delete_flags: list[bool] = []
+
+        class SurfaceTrackingFake(FakeSession):
+            def set_ephemeral_sandbox_deletes(self, enabled: bool) -> None:
+                sandbox_delete_flags.append(enabled)
+
+            async def prompt(
+                self,
+                text: str,
+                images: Sequence[ImageContent] | None = None,
+                **kwargs: Any,
+            ) -> None:
+                prompt_kwargs_seen.append(dict(kwargs))
+                await super().prompt(text, images=images)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = SurfaceTrackingFake(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "sdk_surface", verifier_rounds=0, warm_audit_rounds=0)
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert sandbox_delete_flags == [True]
+        assert prompt_kwargs_seen == [{"input_surface": "sdk", "inline_ui": False}]
+
+    @pytest.mark.asyncio
+    async def test_verifier_skipped_when_remaining_usd_below_floor(self, tmp_path: Path) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-budget",
+                    usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.80),
+                    usage_reported=True,
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: (_ for _ in ()).throw(AssertionError("should be skipped")),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "low_usd_skip",
+            max_usd=1.0,
+            verifier_rounds=1,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert len(fake.verify_calls) == 0
+        assert outcome["verifier_verdicts"][0]["status"] == "SKIPPED"
+        assert outcome["verifier_verdicts"][0]["reason"] == "insufficient-usd-budget"
+
+    @pytest.mark.asyncio
+    async def test_verifier_still_runs_on_small_fresh_budget(self, tmp_path: Path) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="model", job_id="v1", commands=0
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "small_budget_ok",
+            max_usd=0.30,
+            verifier_rounds=1,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert len(fake.verify_calls) == 1
+        assert outcome["verifier_verdicts"][0]["status"] == "PASS"
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_does_not_swallow_internal_type_error_from_prompt(
+        self, tmp_path: Path
+    ) -> None:
+        calls: list[tuple[str | None, bool | None]] = []
+
+        class RaisingFake(FakeSession):
+            async def prompt(
+                self,
+                text: str,
+                images: Sequence[ImageContent] | None = None,
+                *,
+                input_surface: str | None = None,
+                inline_ui: bool | None = None,
+            ) -> None:
+                del text, images
+                calls.append((input_surface, inline_ui))
+                raise TypeError("internal prompt bug")
+
+        fake = RaisingFake(on_prompt=lambda *_a, **_k: None)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "prompt_type_error", verifier_rounds=0, warm_audit_rounds=0)
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert calls == [("sdk", False)]
+        assert outcome["status"] == "failed"
+        assert "internal prompt bug" in str(outcome.get("error", ""))

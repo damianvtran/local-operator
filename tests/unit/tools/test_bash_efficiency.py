@@ -81,7 +81,8 @@ async def test_bash_spill_reports_capture_omissions(monkeypatch, tmp_path):
     real = builtin._BashOutput
     monkeypatch.setattr(real.__init__, "__defaults__", (16384,))
     command = (
-        f'{shlex.quote(sys.executable)} -c \'print("start\\n" + "middle\\n" * 10000 + "FINAL")\''
+        f"{shlex.quote(sys.executable)} -c "
+        '\'print("start\\n" + "\\n".join(f"middle-{i:05d}" for i in range(4000)) + "\\nFINAL")\''
     )
     result = await builtin.execute_bash(
         "bash-cap", {"command": command}, AbortSignal(), None, ToolContext(cwd=str(tmp_path))

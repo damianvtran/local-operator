@@ -4711,6 +4711,11 @@ class LoopConfig(BaseModel):
     guard_override_authorised: Callable[[], "frozenset[str] | bool"] | None = Field(
         default=None, exclude=True
     )
+    #: Host-code-only flag passed to ``guardrails.check.CallContext`` for
+    #: isolated disposable sandboxes with no interactive ``ask`` channel.
+    #: Skips only the interactive ``review``-tier delete judge after CRITICAL,
+    #: credential, policy, and cleanup-hold checks pass; never config-driven.
+    guard_ephemeral_sandbox_deletes: bool = Field(default=False, exclude=True)
 
     interrupt_mode: Literal["immediate", "wait"] = "wait"
     # Epoch-ms deadline for the whole run, if any.
