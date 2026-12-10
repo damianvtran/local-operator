@@ -599,6 +599,8 @@ def notify_item(
     row: Mapping[str, Any],
     sessions: SessionFacts,
     projects: ProjectFacts,
+    *,
+    receipt_only: bool = False,
 ) -> dict[str, Any]:
     """One ``notify`` row in the normalized §2.2 shape."""
     session_id = str(row.get("session_id") or "")
@@ -624,12 +626,22 @@ def notify_item(
         "repeat_count": int(row.get("repeat_count") or 1),
         "key": str(row.get("key") or ""),
         "anchor_id": str(row.get("anchor_id") or ""),
-        "session": sessions.get(
-            session_id,
-            fallback_title=str(row.get("session_title") or ""),
-            agent_id=str(row.get("agent_id") or ""),
+        "session": (
+            {
+                "id": session_id,
+                "title": str(row.get("session_title") or ""),
+                "agent_id": "",
+                "live": False,
+                "live_state": "",
+            }
+            if receipt_only
+            else sessions.get(
+                session_id,
+                fallback_title=str(row.get("session_title") or ""),
+                agent_id=str(row.get("agent_id") or ""),
+            )
         ),
-        "projects": projects.get(session_id),
+        "projects": [] if receipt_only else projects.get(session_id),
         "ask": None,
         "actions": {"dismiss": not dismissed, "answer": False, "read": True},
         # ADDED KEY, present only when true (shared wire contract with the
@@ -949,6 +961,7 @@ def detail(
     ``anchor: null`` — honest absence rather than a guessed line.
     """
     from local_operator.asks import store as ask_store
+    from local_operator.notification_claims import mirrored_team_restore_issuer
 
     store = NotificationStore(config_dir)
     sessions = SessionFacts(config_dir)
@@ -982,9 +995,35 @@ def detail(
         row = store.get(item_id)
         if row is None:
             return None
-        item = notify_item(row, sessions, projects)
         session_id = str(row.get("session_id") or "")
+        issuer = mirrored_team_restore_issuer(row.get("key"), session_id)
+        item = notify_item(row, sessions, projects, receipt_only=issuer is not None)
         history = store.history(item_id)
+        if issuer is not None:
+            from local_operator.notifications.team_restore import (
+                TeamRestoreOpen,
+                check_team_restore_open,
+            )
+
+            # Detail is a local receipt, not a request for the conversation's
+            # anchor, asks or workspace. A same-ID local folder may be unrelated.
+            item["body_md"] = str(row.get("body_md") or "")
+            checked = check_team_restore_open(Path(config_dir), session_id, issuer)
+            available = isinstance(checked, TeamRestoreOpen)
+            item["receipt_open_available"] = available  # Existing TUI/relay contract.
+            item["receipt_open_status"] = (
+                "available"
+                if available
+                else "denied" if checked == "remote_forbidden" else "unverified"
+            )
+            return {
+                "item": item,
+                "history": history,
+                "session": item["session"],
+                "anchor": None,
+                "projects": [],
+                "asks": [],
+            }
         anchor = None
         anchor_id = str(row.get("anchor_id") or "")
         if anchor_id and callable(anchor_excerpt):

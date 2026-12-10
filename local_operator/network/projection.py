@@ -71,11 +71,15 @@ from local_operator.network.types import (
     row_needs_claim,
 )
 from local_operator.notification_claims import (
-    TEAM_NOT_ATTACHED_KIND,
+    TEAM_NOT_ATTACHED_FIELD,
+    TEAM_NOT_ATTACHED_SOURCE_FIELD,
+    TEAM_NOT_ATTACHED_STORAGE_PREFIX,
     NoticeClaim,
-    is_team_not_attached_item_key,
+    RemoteTeamRestore,
     is_team_not_attached_key,
-    team_not_attached,
+    is_team_restore_session_id,
+    team_not_attached_block,
+    team_restore_source,
 )
 from local_operator.session.owner import SessionSeed
 from local_operator.session.placement import (
@@ -257,7 +261,7 @@ NOTICES_MAX = 8
 
 
 def _notices_block(value: Any) -> tuple[NoticeClaim, ...] | None:
-    """The bounded ``notices`` list, retaining ordinary titles and closed claims."""
+    """The bounded ordinary ``notices`` list."""
 
     # Drop a malformed entry on its own; an empty result is the same as the
     # missing key of an older owner.
@@ -270,7 +274,7 @@ def _notices_block(value: Any) -> tuple[NoticeClaim, ...] | None:
 
 
 def _notice_block(value: Any) -> NoticeClaim | None:
-    """One legacy titled notice or a closed typed claim, else no claim.
+    """One legacy titled notice, never a typed claim.
 
     Same refusal rule as :func:`_attention_block`; the revision must be a real
     positive integer (a bool is not one) because it is the episode identity the
@@ -288,23 +292,14 @@ def _notice_block(value: Any) -> NoticeClaim | None:
         return None
     priority, at = value.get("priority"), value.get("at")
     if {"kind", "code", "team_id"}.intersection(value):
-        # Do not downgrade an unknown kind, a partial typed entry, or a
-        # typed entry that tries to carry a title/body beside its closed data.
-        if (
-            value.keys() != {"key", "revision", "priority", "at", "kind", "code", "team_id"}
-            or value["kind"] != TEAM_NOT_ATTACHED_KIND
-            or not is_team_not_attached_item_key(key)
-            or not 1 <= revision <= 2**63 - 1  # SQLite int64
-            or not isinstance(priority, str)
-            or priority not in ("high", "normal", "low")
-            or type(at) is not int
-            or not 1 <= at <= 2**63 - 1
-        ):
-            return None
-        claim = team_not_attached(value["code"], value["team_id"])
-        return (key, revision, priority, claim, at) if claim is not None else None
+        return None  # No downgrade of an old or malformed typed claim to prose.
     title = value.get("title")
-    if is_team_not_attached_key(key) or not isinstance(title, str) or not title:
+    if (
+        is_team_not_attached_key(key)
+        or key.strip().startswith(TEAM_NOT_ATTACHED_STORAGE_PREFIX)
+        or not isinstance(title, str)
+        or not title
+    ):
         return None
     at_ms = at if isinstance(at, int) and not isinstance(at, bool) and at > 0 else 0
     return (
@@ -419,6 +414,7 @@ class PeerRow:
     #: badge but raises no park row for it. Absent (every older owner, whose
     #: ``pending`` only ever meant a gate) reads ``False``, i.e. a gate.
     pending_queued: bool = False
+    team_restore: RemoteTeamRestore | None = None
 
     @property
     def peer_block(self) -> dict[str, Any]:
@@ -470,7 +466,13 @@ class PeerRow:
         )
 
     @staticmethod
-    def from_json(data: dict[str, Any], *, device_id: str, device_name: str = "") -> PeerRow:
+    def from_json(
+        data: dict[str, Any],
+        *,
+        device_id: str,
+        device_name: str = "",
+        local_catalogue: bool = False,
+    ) -> PeerRow:
         def _bool(key: str) -> bool:
             return bool(data.get(key))
 
@@ -479,6 +481,19 @@ class PeerRow:
         # after the state mapper correctly makes this row cold. A genuinely
         # wedged live pid keeps its diagnostic snapshot unchanged.
         stale = str(data.get("state") or "") == "stale"
+        typed = None
+        if local_catalogue and not stale:
+            # Only the local relay's filtered catalogue can attest the issuing
+            # hop. Never accept this metadata in a create reply or other row.
+            source = team_restore_source(data.get(TEAM_NOT_ATTACHED_SOURCE_FIELD))
+            claim = team_not_attached_block(data.get(TEAM_NOT_ATTACHED_FIELD))
+            if (
+                source is not None
+                and source.device_id == device_id
+                and claim is not None
+                and is_team_restore_session_id(data.get("session_id"))
+            ):
+                typed = RemoteTeamRestore(claim, source)
         return PeerRow(
             session_id=str(data.get("session_id") or ""),
             device_id=device_id,
@@ -552,6 +567,7 @@ class PeerRow:
             attention_unknown=data.get("attention_unknown") is True,
             asks_unknown=data.get("asks_unknown") is True,
             pending_queued=data.get("pending_queued") is True,
+            team_restore=typed,
         )
 
     def to_row_json(self) -> dict[str, Any]:
@@ -661,10 +677,16 @@ class RelayPeerCatalog:
 
     # -- the protocol -------------------------------------------------------
 
+    def read_snapshot(self) -> tuple[list[PeerFacts], list[PeerRow]]:
+        """Both halves from ONE local relay reply, including typed hop evidence."""
+        detail = self._call(OP_PEER_ROWS) or {}
+        return self._parse_peers(detail), self._parse_rows(detail)
+
     def peers(self) -> list[PeerFacts]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_peers(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_peers(detail: dict[str, Any]) -> list[PeerFacts]:
         raw_peers = detail.get("peers")
         peers: dict[str, Any] = raw_peers if isinstance(raw_peers, dict) else {}
         return [
@@ -694,9 +716,10 @@ class RelayPeerCatalog:
         return None
 
     def _load(self) -> list[PeerRow]:
-        detail = self._call(OP_PEER_ROWS)
-        if not detail:
-            return []
+        return self._parse_rows(self._call(OP_PEER_ROWS) or {})
+
+    @staticmethod
+    def _parse_rows(detail: dict[str, Any]) -> list[PeerRow]:
         rows: list[PeerRow] = []
         for item in detail.get("sessions") or ():
             if not isinstance(item, dict):
@@ -708,6 +731,7 @@ class RelayPeerCatalog:
                     item,
                     device_id=str(peer.get("device_id") or ""),
                     device_name=str(peer.get("name") or ""),
+                    local_catalogue=True,
                 )
             )
         return rows

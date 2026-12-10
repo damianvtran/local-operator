@@ -241,6 +241,12 @@ def is_device_bound_provider(provider: str) -> bool:
     """
     if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX)):
         return False
+    if provider.startswith("plugin:"):
+        # Built-in plugin OAuth accounts (Google Workspace, Microsoft 365) are
+        # user-account grants bound to the device that signed in and must never
+        # be offered or brokered over mesh credential pairing. Checked before
+        # importing the provider registry to preserve the stdlib-only boundary.
+        return True
     from local_operator.providers.registry import credential_provider_id
 
     return credential_provider_id(provider) in DEVICE_BOUND_PROVIDERS

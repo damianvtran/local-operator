@@ -41789,9 +41789,64 @@ class OperatorApp(App[None]):
         The page closes first, and ``esc`` on return does not reopen it.
         """
         message.stop()
+        if message.target is not None:
+            self._run_session_transition(self._adopt_notification_receipt(message))
+            return
         self._close_notifications_view()
         if message.session_id and message.session_id != getattr(self._session, "session_id", ""):
             self._select_sidebar_session(message.session_id)
+
+    async def _adopt_notification_receipt(self, message: NotificationsViewOpenConversation) -> None:
+        from local_operator.notifications.team_restore import team_restore_open_item
+        from local_operator.paths import config_dir
+        from local_operator.session.attached import AttachedSession
+        from local_operator.session.remote_open import open_remote_viewer
+
+        inbox, target = self._notifications_view, message.target
+        if inbox is None or target is None:
+            return
+        root = config_dir()
+
+        def still_selected() -> bool:
+            return (
+                self._notifications_view is inbox
+                and (inbox.detail_row or {}).get("id") == message.receipt_id
+            )
+
+        async def no_takeover() -> Any:
+            raise RuntimeError("a notification viewer never takes over a session")
+
+        remote = None
+        try:
+            # Bypass bare-ID sidebar resolution in both cases. A local preview
+            # is permitted only for the HEAD's own committed move destination.
+            if target.view is None:
+                remote = await AttachedSession.saved_preview(
+                    target.session_id, config_dir=root, cwd="", takeover_factory=no_takeover
+                )
+            else:
+                remote = await open_remote_viewer(
+                    target.session_id, config_dir=root, takeover=no_takeover, row=target.view.row
+                )
+            current = await asyncio.to_thread(team_restore_open_item, root, message.receipt_id)
+            if (
+                remote is not None
+                and current is not None
+                and current.issuer == target.issuer
+                and current.session_id == target.session_id
+                and (current.view is None) == (target.view is None)
+                and still_selected()
+            ):
+                self._close_notifications_view()
+                self._sidebar_navigation.intend(target.session_id)
+                await self._adopt_built_viewer(remote)
+                return
+        except Exception:  # noqa: BLE001 — keep the inbox and its coded refusal
+            logger.debug("could not open notification receipt", exc_info=True)
+        if remote is not None and self._session is not remote:
+            await remote.dispose()
+        if still_selected():
+            inbox.receipt_unavailable()
 
     def on_notifications_view_open_network(self, message: NotificationsViewOpenNetwork) -> None:
         """``o`` on an owner credential-repair item: the ``/network`` panel (#3522 D1).

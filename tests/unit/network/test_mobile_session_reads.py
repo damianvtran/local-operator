@@ -212,6 +212,233 @@ def test_mobile_history_and_multichunk_media_over_real_mesh(
     assert not list((server_b.root / "running").glob("*"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "query"),
+    [
+        ("answer", b""),
+        ("answer", b"tail=20&delta=1&have="),
+        ("gap", b"tail=20&delta=1&have="),
+        ("echo", b""),
+        ("pinned-empty", b""),
+        ("unpinned-empty", b"tail=20&delta=1&have="),
+        ("missing", b""),
+        ("revoked", b"tail=20&delta=1&have="),
+    ],
+)
+async def test_capped_older_owner_sse_seed_recovers_visible_tail(
+    peer_pair: Any, monkeypatch: Any, case: str, query: bytes
+) -> None:
+    import json
+    from contextlib import closing
+
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.harness.types import CustomMessage
+    from local_operator.mobile import projection as mobile_projection
+    from local_operator.mobile import remote_sessions as remote
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+    from local_operator.mobile.daemon import (
+        _PROJECTION_CLOCK_FIELDS,
+        MobileDaemon,
+        _frame_digest,
+        build_app,
+    )
+    from local_operator.mobile.types import (
+        PROJECTION_TRANSCRIPT_LIMIT,
+        SessionProjection,
+        TranscriptEntry,
+    )
+    from local_operator.session.runtime import registry
+    from tests.unit.network.test_relay_e2e import _live_link
+
+    owner, viewer, *_ = peer_pair
+    network, _link = await asyncio.to_thread(_live_link, peer_pair, monkeypatch)
+    sid = f"capped-peer-seed-{case}{'-delta' if query else ''}"
+    warning_type = "session_mcp_unavailable"
+    projection = SessionProjection(session_id=sid, pid=0)
+    raw = []
+    with closing(Transcript(owner.root / "sessions" / sid)) as journal:
+        if case != "unpinned-empty":
+            await journal.append_message(Message.user("Real opener", id="opener"))
+            raw.append(TranscriptEntry(id="opener", kind="user", text="Real opener"))
+        if case == "gap":
+            for index in range(PROJECTION_TRANSCRIPT_LIMIT):
+                await journal.append_message(
+                    Message.user(f"Earlier prompt {index}", id=f"earlier-{index}")
+                )
+        if case in ("answer", "gap", "echo", "revoked"):
+            await journal.append_message(Message.assistant("Real retained answer", id="answer"))
+            raw.append(TranscriptEntry(id="answer", kind="assistant", text="Real retained answer"))
+        for index in range(PROJECTION_TRANSCRIPT_LIMIT + 1):
+            row_id = f"warning-{index}"
+            await journal.append_message(
+                CustomMessage(
+                    id=row_id,
+                    custom_type=warning_type,
+                    attribution="system",
+                    details={"text": "Owner-only MCP warning"},
+                )
+            )
+            raw.append(
+                TranscriptEntry(
+                    id=f"missing-{index}" if case == "missing" else row_id,
+                    kind="notice",
+                    text="Owner-only MCP warning",
+                    custom_type=warning_type,
+                )
+            )
+        retained = journal.path.read_bytes()
+
+    # Only the old owner's serialization differs. Its real row cap runs before
+    # the hidden-row filter; all courier, projection, route and history auth
+    # on the viewer and the owner's retained history reader are production code.
+    if case in ("answer", "gap"):
+        raw.append(TranscriptEntry(id="err-owner-control", kind="notice", text="Still visible"))
+    projection.transcript = mobile_projection.ProjectionFold(projection)._cap_tail(raw)
+    seed = projection.to_json()
+    assert len(seed["transcript"]) == PROJECTION_TRANSCRIPT_LIMIT
+    pinned = case != "unpinned-empty"
+    assert bool(seed.get("transcript_head_pinned")) is pinned and seed["transcript_has_older"]
+    edge = seed["transcript"][int(pinned)]["id"]
+    real_read = remote.owner_read
+    owner_reads = []
+    dialed = []
+    refusals = []
+    request = relay.PeerLink.request
+
+    def observe(link, frame, **kwargs):
+        matching = link.server is viewer and frame.get("session_id") == sid
+        if matching:
+            dialed.append((frame["op"], frame.get("mobile_session_read")))
+        reply = request(link, frame, **kwargs)
+        if matching and isinstance(reply, dict) and reply.get("op") == "error":
+            refusals.append((reply.get("code"), reply.get("message")))
+        return reply
+
+    def old_owner(root, session_id, frame):
+        assert root == owner.root and session_id == sid
+        purpose = frame["mobile_session_read"]
+        owner_reads.append((purpose, frame.get("before_id")))
+        if purpose == "projection":
+            if case == "revoked":
+                # Revoke after the authorized projection was dispatched, before
+                # the next hop can disclose even one durable conversation row.
+                with store.mutate(network.network_id, owner.root) as current:
+                    relay.set_member_capabilities(
+                        current, device_id=viewer.identity.device_id, revoke=("view",)
+                    )
+                    store.save(current, owner.root)
+            return {"mobile_session_read": 1, "session_id": sid, "projection": seed}
+        if case == "echo":
+            return {
+                "mobile_session_read": 1,
+                "session_id": sid,
+                "entries": [seed["transcript"][int(pinned)]],
+                "has_more": True,
+            }
+        # Emulate the old owner's history fold too. The returned warning-only
+        # page must prove exhaustion without putting a warning on the HTTP wire.
+        with monkeypatch.context() as legacy:
+            legacy.setattr(mobile_projection, "is_internal_mcp_notice", lambda _: False)
+            return real_read(root, session_id, frame)
+
+    pool = remote.RemoteViews()
+    monkeypatch.setattr(relay.PeerLink, "request", observe)
+    monkeypatch.setattr(remote, "owner_read", old_owner)
+    monkeypatch.setattr(remote, "RemoteViews", lambda: pool)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(viewer.root))
+    app = build_app(MobileDaemon(port=0, password="test-only", dial_registrants=False))
+    path = f"/api/sessions/{sid}/events"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query,
+        "headers": [(b"cookie", f"{COOKIE_NAME}={sign_cookie('test-only')}".encode())],
+        "server": ("localhost", 80),
+        "client": ("synthetic", 1),
+    }
+    frames = []
+
+    async def receive():
+        await asyncio.Future()
+
+    async def send(frame):
+        frames.append(frame)
+        if frame.get("body", b"").startswith(b"event:"):
+            if case == "answer":
+                assert b"Real retained answer" in frame["body"]
+                view = next(iter(pool.views.values()))
+                await view.connect(keepalive=True)
+                assert view.frame is not None
+                assert view.queues and all(queue.empty() for queue in view.queues)
+            raise asyncio.CancelledError
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as http:
+        assert (await http.get(path)).status_code == 401 and not owner_reads
+        try:
+            await asyncio.wait_for(app(scope, receive, send), timeout=10)
+        except asyncio.CancelledError:
+            pass
+        body = b"".join(frame.get("body", b"") for frame in frames)
+        assert warning_type.encode() not in body and b"Owner-only MCP warning" not in body
+        if case in ("revoked", "echo"):
+            status, code = (
+                (403, "remote_forbidden") if case == "revoked" else (503, "remote_unreachable")
+            )
+            assert frames[0]["status"] == status and json.loads(body)["code"] == code, (
+                body,
+                refusals,
+            )
+            assert owner_reads == [("projection", None)] + (
+                [("history", edge)] if case == "echo" else []
+            ), (dialed, refusals)
+            assert dialed == [
+                ("net_session_history", "projection"),
+                ("net_session_history", "history"),
+            ]
+        else:
+            assert frames[0]["status"] == 200 and body.startswith(b"event: projection\ndata: "), (
+                body,
+                owner_reads,
+                dialed,
+                refusals,
+            )
+            frame = json.loads(body.removeprefix(b"event: projection\ndata: "))
+            expected = {
+                "answer": ["opener", "answer", "err-owner-control"],
+                "gap": [*[f"earlier-{i}" for i in range(62, 80)], "answer", "err-owner-control"],
+                "pinned-empty": ["opener"],
+                "unpinned-empty": [],
+                "missing": ["opener"],
+            }
+            ids = [row["id"] for row in frame["transcript"]]
+            assert ids == expected[case]
+            assert bool(frame.get("transcript_has_older")) is (case in ("gap", "missing"))
+            assert bool(frame.get("transcript_head_pinned")) is (case == "missing")
+            assert ("digest" in frame) is bool(query)
+            if query:
+                assert frame["digest"] == _frame_digest(frame, _PROJECTION_CLOCK_FIELDS)
+            calls = [("projection", None), ("history", edge)]
+            if case == "answer":
+                # The keepalive re-authorized the projection, without making a
+                # redundant history read or broadcasting an unchanged seed.
+                calls.append(("projection", None))
+            assert owner_reads == calls
+            if case == "gap":
+                http.cookies.set(COOKIE_NAME, sign_cookie("test-only"))
+                page = await http.get(f"/api/sessions/{sid}/history", params={"before": ids[0]})
+                assert page.status_code == 200 and page.json()["entries"][0]["id"] == "opener"
+                assert page.json()["has_more"] is False
+    assert not pool.views
+    assert (owner.root / "sessions" / sid / "transcript.jsonl").read_bytes() == retained
+    assert not any(rec.session_id == sid for rec, _ in registry.scan(owner.root, reap=False))
+
+
 def test_old_peer_is_explicit_unsupported(peer_pair: Any, monkeypatch: Any) -> None:
     server_a, server_b, _host, _port = peer_pair
     _dialable_devices(peer_pair, monkeypatch)

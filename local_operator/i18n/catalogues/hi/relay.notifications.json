@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "सूचना लोड हो रही है…",
   "relay.notifications.detail.kind": "{priority, select, high {उच्च प्राथमिकता} normal {सामान्य प्राथमिकता} other {निम्न प्राथमिकता}} · {kind, select, ask {सवाल} other {अपडेट}}",
   "relay.notifications.detail.open_conversation": "बातचीत खोलें",
+  "relay.notifications.detail.receipt_open_unverified": "पहुँच की पुष्टि अभी नहीं हुई है। जाँचने के लिए बातचीत खोलें।",
+  "relay.notifications.detail.receipt_open_denied": "इस सूचना से यह बातचीत नहीं खोली जा सकती।",
   "relay.notifications.detail.mark_read": "पढ़ा हुआ करें",
   "relay.notifications.detail.mark_unread": "अपठित करें",
   "relay.notifications.detail.dismiss": "हटाएँ",

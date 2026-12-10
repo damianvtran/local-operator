@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "اطلاع لوڈ ہو رہی ہے…",
   "relay.notifications.detail.kind": "{priority, select, high {اعلیٰ ترجیح} normal {عام ترجیح} other {کم ترجیح}} · {kind, select, ask {سوال} other {اپ ڈیٹ}}",
   "relay.notifications.detail.open_conversation": "گفتگو کھولیں",
+  "relay.notifications.detail.receipt_open_unverified": "ابھی رسائی کی تصدیق نہیں ہوئی۔ جانچنے کے لیے گفتگو کھولیں۔",
+  "relay.notifications.detail.receipt_open_denied": "اس اطلاع سے یہ گفتگو نہیں کھولی جا سکتی۔",
   "relay.notifications.detail.mark_read": "پڑھا ہوا کریں",
   "relay.notifications.detail.mark_unread": "ناپڑھا کریں",
   "relay.notifications.detail.dismiss": "خارج کریں",

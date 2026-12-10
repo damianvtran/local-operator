@@ -42,15 +42,19 @@ construction carries that why).
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from time import time as _wall_time
 from typing import Any, NamedTuple
 
 from local_operator.notification_claims import (
     NoticeClaim,
-    TeamNotAttached,
+    RemoteTeamRestore,
+    TeamRestoreSource,
     is_team_not_attached_key,
 )
 from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
@@ -79,6 +83,95 @@ LISTING_TTL_S = _TTL_S
 _CACHE: dict[str, tuple[float, tuple[SessionRow, ...], tuple[UnansweredPeer, ...], int]] = {}
 
 
+@dataclass
+class TeamRestorePull:
+    """Attempt state for ONE authenticated relay read, not a cache generation."""
+
+    listing: tuple[SessionRow, ...]
+    claims: tuple[tuple[str, RemoteTeamRestore], ...]
+    # Only genuine catalogue replies can tell an absent VIEW slot from a peer
+    # that never answered. A seeded row can veto but cannot supply this fact.
+    answered: frozenset[str]
+    attempted: bool = False
+    refused_views: set[tuple[str, str]] = dataclass_field(default_factory=set)
+
+
+_TYPED_PULLS: dict[str, TeamRestorePull] = {}
+_TYPED_LOCK = threading.Lock()
+
+
+def take_team_restore_pull(root: Path, rows: object) -> TeamRestorePull | None:
+    """Each genuine pull authorizes one attempt, even across local watchers."""
+    with _TYPED_LOCK:
+        pull = _TYPED_PULLS.get(str(root))
+        if pull is None or not pull.claims or pull.listing is not rows or pull.attempted:
+            return None
+        pull.attempted = True
+        return pull
+
+
+def current_team_restore_pull(
+    root: Path, pull: TeamRestorePull, *, session_id: str, holder: str
+) -> bool:
+    """A newer read or an independently observed conflict can veto, not grant."""
+    with _TYPED_LOCK:
+        return _TYPED_PULLS.get(str(root)) is pull and not any(
+            row.id == session_id and row.owner_device != holder for row in pull.listing
+        )
+
+
+class TeamRestoreView(NamedTuple):
+    row: SessionRow
+    source: TeamRestoreSource
+    pull: TeamRestorePull
+
+
+class HeldTeamRestoreView(NamedTuple):
+    view: TeamRestoreView | None = None
+    source: TeamRestoreSource | None = None
+    denied: bool = False
+
+
+def held_team_restore_view(root: Path, session_id: str, issuer: str) -> HeldTeamRestoreView:
+    """Peek at exact VIEW evidence; no answer from the issuer is not a denial."""
+    key = str(root)
+    with _TYPED_LOCK:
+        cached, pull = _CACHE.get(key), _TYPED_PULLS.get(key)
+        if cached is None:
+            return HeldTeamRestoreView()
+        if pull is not None and (session_id, issuer) in pull.refused_views:
+            return HeldTeamRestoreView(denied=True)
+        fresh = time.monotonic() - cached[0] < _TTL_S
+        rows = [row for row in cached[1] if row.id == session_id]
+        if (fresh or cached[0] == float("-inf")) and any(
+            row.owner_device != issuer for row in rows
+        ):
+            return HeldTeamRestoreView(denied=True)
+        if pull is None or pull.listing is not cached[1]:
+            return HeldTeamRestoreView()
+        source = next(
+            (
+                typed.source
+                for sid, typed in pull.claims
+                if sid == session_id and typed.source.device_id == issuer
+            ),
+            None,
+        )
+        if not fresh or issuer not in pull.answered:
+            # The previous authenticated source can identify a local revocation;
+            # only a fresh VIEW-checked slot can authorize a transcript read.
+            return HeldTeamRestoreView(source=source)
+        if source is None or len(rows) != 1 or not rows[0].reachable:
+            return HeldTeamRestoreView(denied=True)
+        return HeldTeamRestoreView(TeamRestoreView(rows[0], source, pull), source)
+
+
+def refuse_team_restore_view(view: TeamRestoreView) -> None:
+    """An explicit refusal supersedes this held snapshot, not a later genuine poll."""
+    with _TYPED_LOCK:
+        view.pull.refused_views.add((view.row.id, view.source.device_id))
+
+
 def _wall_ms() -> int:
     """This device's wall clock in ms, the clock the inbox's ``updated_at`` uses.
 
@@ -91,7 +184,9 @@ def _wall_ms() -> int:
 
 def clear_cache() -> None:
     """Forget every cached read. For tests: a fixture's rows must not leak on."""
-    _CACHE.clear()
+    with _TYPED_LOCK:
+        _CACHE.clear()
+        _TYPED_PULLS.clear()
 
 
 class UnansweredPeer(NamedTuple):
@@ -343,24 +438,31 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     """
     key = "" if root is None else str(root)
     device = str(row.owner_device or "")
-    cached = _CACHE.get(key)
-    if cached is None:
-        # Wall time 0: a create is not a listing, so this entry may never
-        # settle a forwarded row (``listing_read_at_ms``).
-        _CACHE[key] = (float("-inf"), (row,), (), 0)
-        return
-    moment, rows, unanswered, read_at_ms = cached
-    merged: list[SessionRow] = []
-    replaced = False
-    for existing in rows:
-        if existing.id == row.id and str(existing.owner_device or "") == device:
+    with _TYPED_LOCK:
+        cached = _CACHE.get(key)
+        if cached is None:
+            # Wall time 0: a create is not a listing, so this entry may never
+            # settle a forwarded row (``listing_read_at_ms``).
+            _CACHE[key] = (float("-inf"), (row,), (), 0)
+            return
+        moment, rows, unanswered, read_at_ms = cached
+        merged: list[SessionRow] = []
+        replaced = False
+        for existing in rows:
+            if existing.id == row.id and str(existing.owner_device or "") == device:
+                merged.append(row)
+                replaced = True
+            else:
+                merged.append(existing)
+        if not replaced:
             merged.append(row)
-            replaced = True
-        else:
-            merged.append(existing)
-    if not replaced:
-        merged.append(row)
-    _CACHE[key] = (moment, tuple(merged), unanswered, read_at_ms)
+        listing = tuple(merged)
+        _CACHE[key] = (moment, listing, unanswered, read_at_ms)
+        pull = _TYPED_PULLS.get(key)
+        if pull is not None and pull.listing is rows:
+            # Preserve the authenticated claims/attempt of the original read.
+            # A locally seeded row cannot add a claim or trigger a retry.
+            pull.listing = listing
 
 
 def select_peer_session(
@@ -581,7 +683,6 @@ class RemoteNotice(NamedTuple):
     #: the session, for a forwarded ask's body. ``""`` is no label (the plain
     #: "runs on <device>" body). Display-only.
     started_by_agent_on: str = ""
-    team_restore: TeamNotAttached | None = None
 
 
 def _carry_silent(
@@ -635,11 +736,12 @@ def notice_edges(
         # and the origin stamps ``updated_at`` in write order, so raising in
         # wire order put the newest notice BELOW the older one in the inbox.
         for claim in reversed(row.remote_notices or ()):
-            if not claim or not claim[0]:
-                continue
-            content = claim[3]
-            typed = isinstance(content, TeamNotAttached)
-            if typed != is_team_not_attached_key(claim[0]):
+            if (
+                not claim
+                or not claim[0]
+                or is_team_not_attached_key(claim[0])
+                or not isinstance(claim[3], str)
+            ):
                 continue
             key = (device_id, row.id, claim[0])
             current[key] = int(claim[1])
@@ -650,8 +752,7 @@ def notice_edges(
                 key=claim[0],
                 revision=int(claim[1]),
                 priority=claim[2] or "normal",
-                title=content if isinstance(content, str) else "",
-                team_restore=content if isinstance(content, TeamNotAttached) else None,
+                title=claim[3],
                 name=_chosen_name(row),
                 # A 4-tuple (a parse older than ``at``) has no time: 0.
                 at_ms=int(claim[4]) if len(claim) > 4 else 0,
@@ -667,8 +768,6 @@ def _attested_notices(
     peer_row: Any,
     owner_device: str = "",
     bound_nodes: frozenset[str] = frozenset(),
-    *,
-    viewer_device: str = "",
 ) -> tuple[NoticeClaim, ...] | None:
     """The row's forwarded notices, minus ``notify`` items it may not raise here.
 
@@ -701,30 +800,16 @@ def _attested_notices(
     from local_operator.notifications.remote_attention import (
         ASK_NOTICE_PREFIX,
         origin_is_operator_started,
-        team_restore_origin_matches,
     )
 
     origin = getattr(peer_row, "origin", None)
     ordinary = origin_is_operator_started(origin) or (
         owner_device in bound_nodes and _started_on_owner(origin, owner_device)
     )
-    typed = team_restore_origin_matches(
-        origin,
-        getattr(peer_row, "placement", None),
-        source_device=viewer_device,
-        owner_device=owner_device,
-    )
-    # The relay already refused issuers without a live grant. A binding or
-    # ordinary notice/ask exemption is still not a typed origin attestation.
     return tuple(
         claim
         for claim in notices
-        if claim
-        and (
-            typed
-            if isinstance(claim[3], TeamNotAttached)
-            else ordinary or str(claim[0]).startswith(ASK_NOTICE_PREFIX)
-        )
+        if claim and (ordinary or str(claim[0]).startswith(ASK_NOTICE_PREFIX))
     )
 
 
@@ -840,8 +925,42 @@ def _read_all(
     # Taken BEFORE the read: the listing describes the owners no earlier than
     # this, which is the conservative side for ``listing_read_at_ms``.
     read_at_ms = _wall_ms()
-    rows, unanswered = _read(root, catalog)
-    _CACHE[key] = (moment, rows, unanswered, read_at_ms)
+    rows, unanswered, answered = _read(root, catalog)
+    # Only _read's real relay reply can project a typed claim. Include all
+    # holders from that same reply, not just those carrying the typed slot.
+    typed_rows = (
+        [row for row in rows if row.remote_team_restore is not None] if catalog is None else []
+    )
+    owners: dict[str, set[str]] = {row.id: set() for row in typed_rows}
+    if owners:
+        for row in rows:
+            if row.id in owners:
+                owners[row.id].add(row.owner_device)
+    claims = tuple(
+        (row.id, typed)
+        for row in typed_rows
+        if row.reachable
+        and len(owners[row.id]) == 1
+        and (typed := row.remote_team_restore) is not None
+        and typed.source.device_id == row.owner_device
+    )
+    with _TYPED_LOCK:
+        cached = _CACHE.get(key)
+        if cached is None or moment >= cached[0]:
+            # A slow older read must not restore provenance after a newer one.
+            _CACHE[key] = (moment, rows, unanswered, read_at_ms)
+            previous = _TYPED_PULLS.get(key)
+            # Reachability failure cannot clear an explicit VIEW refusal. A
+            # later genuine answer from that issuer can supersede it as before.
+            refused = (
+                {pair for pair in previous.refused_views if pair[1] not in answered}
+                if previous is not None
+                else set()
+            )
+            if answered or refused:
+                _TYPED_PULLS[key] = TeamRestorePull(rows, claims, answered, refused_views=refused)
+            else:
+                _TYPED_PULLS.pop(key, None)
     return rows, unanswered
 
 
@@ -1024,18 +1143,29 @@ def peer_pid_rows(
 
 def _read(
     root: Path | None, catalog: object | None
-) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...]]:
-    """One projection read, or ``((), ())``. Every failure is an empty answer."""
-    catalog = _open_catalog(root, catalog)
-    if catalog is None:
-        return (), ()
+) -> tuple[tuple[SessionRow, ...], tuple[UnansweredPeer, ...], frozenset[str]]:
+    """One projection read; only the local relay can attest a typed pull."""
+    opened = _open_catalog(root, catalog)
+    if opened is None:
+        return (), (), frozenset()
+    from local_operator.network.projection import RelayPeerCatalog
+
+    snapshot = (
+        getattr(opened, "read_snapshot", None)
+        if catalog is None and type(opened) is RelayPeerCatalog
+        else None
+    )
     try:
-        peers = {peer.device_id: peer for peer in catalog.peers()}  # type: ignore[attr-defined]
-        raw = catalog.rows()  # type: ignore[attr-defined]
+        if snapshot is not None:
+            facts, raw = snapshot()
+        else:
+            facts = opened.peers()  # type: ignore[attr-defined]
+            raw = opened.rows()  # type: ignore[attr-defined]
+        peers = {peer.device_id: peer for peer in facts}
     except Exception:  # noqa: BLE001 - a refused or timed-out relay is no rows
-        return (), ()
+        return (), (), frozenset()
     if not peers:
-        return (), ()
+        return (), (), frozenset()
     # The membership names for the tooltip's device-AND-network clause, read
     # ONCE per listing (this whole read is TTL-cached above). Guarded on
     # ``root`` because a root-less call is a test's injected-catalogue call and
@@ -1049,7 +1179,6 @@ def _read(
     # is a routing ambiguity the reader must see, not silently collapse. Within
     # that key the first non-stored row wins, then a stored fallback if necessary.
     seen: set[tuple[str, str]] = set()
-    viewer_device: str | None = None
     # The relay can answer with a stored fallback before a live row for the
     # same device/id (for example through two shared network memberships). The
     # previous first-wins pass kept that fallback and painted an executing
@@ -1068,17 +1197,6 @@ def _read(
             # the session lives and must not guess a heading for it.
             continue
         seen.add((device_id, session_id))
-        if (
-            viewer_device is None
-            and root is not None
-            and any(
-                isinstance(claim[3], TeamNotAttached)
-                for claim in getattr(peer_row, "notices", ()) or ()
-            )
-        ):
-            from local_operator.network.projection import self_device_id
-
-            viewer_device = self_device_id(root)
         rows.append(
             SessionRow(
                 session_id,
@@ -1133,8 +1251,9 @@ def _read(
                 # catalogue double or an older parse has neither attribute, which
                 # is no claim.
                 remote_attention=getattr(peer_row, "attention", None),
-                remote_notices=_attested_notices(
-                    peer_row, facts.device_id, bound_nodes, viewer_device=viewer_device or ""
+                remote_notices=_attested_notices(peer_row, facts.device_id, bound_nodes),
+                remote_team_restore=(
+                    getattr(peer_row, "team_restore", None) if snapshot is not None else None
                 ),
                 remote_attention_unknown=bool(getattr(peer_row, "attention_unknown", False)),
                 pending_queued=bool(getattr(peer_row, "pending_queued", False)),
@@ -1156,7 +1275,8 @@ def _read(
         for device_id, facts in peers.items()
         if not facts.reachable and device_id not in answered
     )
-    return tuple(rows), unanswered
+    replied = frozenset(device_id for device_id, facts in peers.items() if facts.reachable)
+    return tuple(rows), unanswered, replied if snapshot is not None else frozenset()
 
 
 def _network_names(root: Path) -> dict[tuple[str, str], str]:

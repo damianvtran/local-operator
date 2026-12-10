@@ -446,7 +446,7 @@ def operator_fact() -> dict[str, Any]:
     }
 
 
-def _can_sign_here(expected_key_id: str | None = None) -> bool:
+def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
     """Whether THIS host holds the ANCHOR's private half, probed without prompting.
 
     The probe is the operator module's own signer lookup (the anchor names the
@@ -475,7 +475,7 @@ def _can_sign_here(expected_key_id: str | None = None) -> bool:
         backend_name = anchor.backend if anchor else "auto"
         if expected_key_id is None and anchor is not None:
             expected_key_id = str(anchor.key_id or "")
-        signer: Any = choose_backend(backend_name, config_root=config_dir()).load()
+        signer: Any = choose_backend(backend_name, config_root=config_root or config_dir()).load()
         if signer is None:
             return False
         try:

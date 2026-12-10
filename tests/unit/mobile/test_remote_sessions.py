@@ -103,8 +103,10 @@ def test_http_remote_history_forwards_exact_cursors(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(remote, "resolve_owner", lambda *_args: row)
     calls: list[dict[str, Any]] = []
 
-    def read(root: Path, owner: Any, purpose: str, **fields: Any) -> dict[str, Any]:
-        assert root == tmp_path and owner is row and purpose == "history"
+    def read(
+        root: Path, owner: Any, purpose: str, *, receipt_source: Any, **fields: Any
+    ) -> dict[str, Any]:
+        assert root == tmp_path and owner is row and purpose == "history" and receipt_source is None
         calls.append(fields)
         return {
             "mobile_session_read": 1,
@@ -142,12 +144,31 @@ def _older_owner_rows() -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("journal", [False, True])
-def test_http_peer_history_crosses_hidden_pages_with_owner_auth(tmp_path, monkeypatch, journal):
+@pytest.mark.parametrize("receipt_bound", [False, True])
+def test_http_peer_history_crosses_hidden_pages_with_owner_auth(
+    tmp_path, monkeypatch, journal, receipt_bound
+):
     from local_operator.network import relay, store
+    from local_operator.notification_claims import (
+        TEAM_NOT_ATTACHED_SOURCE_FIELD,
+        TeamRestoreSource,
+    )
+    from local_operator.notifications import team_restore
+    from local_operator.session.peer_rows import TeamRestorePull, TeamRestoreView
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
-    monkeypatch.setattr(remote, "resolve_owner", lambda _root, sid: row if sid == row.id else None)
+    path = f"/api/sessions/{row.id}/history"
+    source = TeamRestoreSource(row.owner_device, "n_fixture", 1)
+    view = TeamRestoreView(row, source, TeamRestorePull((row,), (), frozenset({row.owner_device})))
+    if receipt_bound:
+        path = "/api/notifications/n_abcdefghijklmnop/history"
+        admitted = team_restore.TeamRestoreOpen(row.id, row.owner_device, view)
+        monkeypatch.setattr(team_restore, "check_team_restore_item", lambda *a, **kw: admitted)
+    else:
+        monkeypatch.setattr(
+            remote, "resolve_owner", lambda _root, sid: row if sid == row.id else None
+        )
     record = object()
     monkeypatch.setattr(store, "find_own_relay", lambda _root: record)
     rows = _older_owner_rows()
@@ -162,6 +183,11 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(tmp_path, monkey
             row.id,
         )
         assert mobile_session_read == (remote.JOURNAL_HISTORY if journal else "history")
+        # A hidden-only reply must not downgrade the next hop to the ordinary
+        # alias resolver or strip the exact issuer link from a receipt read.
+        assert fields.get(TEAM_NOT_ATTACHED_SOURCE_FIELD) == (
+            vars(source) if receipt_bound else None
+        )
         assert not journal or "after_id" not in fields
         after_id = fields.get("after_id")
         calls.append((before_id, after_id))
@@ -189,7 +215,6 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(tmp_path, monkey
     monkeypatch.setattr(relay, "control_request", owner)
     app = build_app(MobileDaemon(port=0, password="test-only", dial_registrants=False))
     client = TestClient(app)
-    path = f"/api/sessions/{row.id}/history"
     params = {"journal": "1"} if journal else {}
     assert client.get(path, params=params).status_code == 401 and calls == []
     client.post("/login", data={"password": "test-only"})
@@ -197,6 +222,8 @@ def test_http_peer_history_crosses_hidden_pages_with_owner_auth(tmp_path, monkey
     assert response.status_code == 200
     assert response.json()["entries"] == [rows[0], rows[1], rows[2], rows[-1]]
     assert response.json().get("journal_v1", False) is journal
+    if receipt_bound:
+        assert response.headers["Cache-Control"] == "no-store" and "ETag" not in response.headers
 
     calls.clear()
     before_answer = {**params, "before": "answer", "limit": 1}
@@ -313,6 +340,44 @@ async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypat
     wire = json.dumps(events[1][1])
     assert "new-answer" in wire and _MARKER not in wire and "legacy-typed" not in wire
     assert seed["transcript"][-1]["id"] == "typed"  # upstream dict was not mutated
+
+
+@pytest.mark.parametrize("huge_answer", [False, True])
+def test_recovered_seed_stays_inside_its_original_projection_budget(huge_answer):
+    from local_operator.mobile.projection import (
+        PROJECTION_FRAME_SOFT_CAP_BYTES,
+        _frame_bytes,
+    )
+
+    cap = PROJECTION_FRAME_SOFT_CAP_BYTES
+    opener = {"id": "open", "kind": "user", "text": "opener"}
+    control = {"id": "err-control", "kind": "notice", "text": "keep"}
+    frame = {
+        "transcript": [opener, control],
+        "transcript_head_pinned": True,
+        "transcript_has_older": True,
+        "pending": {"description": "p" * (cap // 4)},
+    }
+    answer = {
+        "id": "answer",
+        "kind": "assistant",
+        "text": "a" * (cap if huge_answer else cap // 2),
+    }
+    page = {
+        "entries": [opener, {"id": "dropped", "kind": "user", "text": "u" * (cap // 3)}, answer],
+        "has_more": False,
+    }
+    out = remote._splice_seed_history(frame, page, pinned=True, limit=3)
+    expected = (
+        ["open", "dropped", "answer", "err-control"]
+        if huge_answer
+        else ["open", "answer", "err-control"]
+    )
+    assert [r["id"] for r in out["transcript"]] == expected
+    assert out["transcript_has_older"] is out["transcript_head_pinned"] is not huge_answer
+    assert (out["transcript"][-2].get("text_complete") is False) is huge_answer
+    assert _frame_bytes(out) <= cap and out["pending"] == frame["pending"]
+    assert frame["transcript"] == [opener, control]
 
 
 @pytest.mark.asyncio

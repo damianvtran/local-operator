@@ -326,6 +326,8 @@ export type MessageParams = {
   "relay.notifications.detail.missing.body": undefined;
   "relay.notifications.detail.missing.title": undefined;
   "relay.notifications.detail.open_conversation": undefined;
+  "relay.notifications.detail.receipt_open_denied": undefined;
+  "relay.notifications.detail.receipt_open_unverified": undefined;
   "relay.notifications.detail.restore": undefined;
   "relay.notifications.detail.section.anchor": undefined;
   "relay.notifications.detail.section.from": undefined;
