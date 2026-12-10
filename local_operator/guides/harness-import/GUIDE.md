@@ -102,6 +102,21 @@ chatgpt-exporter's pinned [synthetic graph](https://github.com/pionxzh/chatgpt-e
 and [shard parser](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/src/utils/importFiles.ts),
 and [convoviz's pinned export format notes](https://github.com/mohamed-chs/convoviz/blob/6f94e83599912579eacf13607eebc2bc408667c2/docs/dev/export-format.md).
 
+## Antigravity journals
+
+Use `source="antigravity"` for the local step journals at the
+[`transcriptPath` locations documented by Google](https://antigravity.google/docs/hooks.md):
+`~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<conversation-uuid>/.system_generated/logs/transcript.jsonl`.
+Conversation IDs have distinct `app:`, `cli:`, or `ide:` prefixes even when their
+UUIDs match. Supported journals import chat and verified historical tool call/result
+pairs without running those tools. Checkpoints and recognized system steps are
+redacted provenance only, not context-compaction boundaries or live instructions.
+The adapter does not read arbitrary exports or stream formats, follow attachment
+URIs, import unverified media payloads, or migrate Antigravity memory or settings.
+A missing or unsupported journal is reported per conversation without hiding
+supported siblings. A journal that changed during import can be retried from a
+fresh preview.
+
 ## Memory and instructions
 
 Curated foreign memory becomes Local Operator facts under the core scope rules:

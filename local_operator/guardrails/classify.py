@@ -4742,6 +4742,7 @@ def classify_bash(
         cwd=physical_path(os.path.join(os.getcwd(), os.path.expanduser(cwd))) if cwd else None,
         env=env,
         home=home,
+        scratchpad=scratchpad,
     )
     verdict = classify_targets(
         resolution.targets,

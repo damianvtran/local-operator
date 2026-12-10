@@ -663,7 +663,22 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 415 -> 416 after main's #5035: tests/unit/network/test_mesh_send_queue.py
 #: `self.root.rglob("audit.jsonl*")` reads the test's own isolated config root
 #: (a tmp dir), not product code -- checked, so re-pinned rather than selected.
-_UNSEEN_WALKS = 416
+#: 416 -> 417 after #5091 (e55b77911b70):
+#: tests/unit/server/test_desktop_vault_onboarding.py's `return scandir(path)`
+#: is the monkeypatch fallback in `test_unreadable_vault_directory_is_not_absent`.
+#: The endpoint only calls the patch for `tmp_path / "vault"`, which raises
+#: `PermissionError` before the fallback; it never scans product files.
+#: 417 -> 418 after #5103 (4f6823c3cb54):
+#: tests/unit/harness/test_guard_artifact_handoff.py:220's `folder.iterdir()`
+#: asserts that only `results.txt` remains in the synthetic child's scratchpad
+#: receipts directory under `tmp_path`; it does not scan product files.
+#: 418 -> 424 after #5108: six `iterdir()` calls in
+#: tests/unit/harness_import/test_antigravity.py use `isolated` from conftest.py.
+#: Lines 84, 168, 497 and 587 walk `tmp_path/config` or its `sessions` directory;
+#: lines 136 and 549 walk synthetic journal directories under `tmp_path/home`.
+#: The seventh call, in tests/unit/tools/test_harness_import_tool.py, resolves
+#: through its same-file `import_home` fixture and is already placed outside the repo.
+_UNSEEN_WALKS = 424
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
