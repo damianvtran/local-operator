@@ -6143,6 +6143,11 @@ async def _prepare(
             # MODEL, not an effort, and the clamp makes it safe to keep the
             # configured level across that choice (design D3).
             reasoning_effort=effort_default,
+            # No per-launch pick means ``effort_default`` is the STANDING
+            # ``model_effort``, which yields to a route's sentinel seed (Radient
+            # ``auto``); a pick is honoured as chosen. See
+            # ``model.effort.resolve_configured_effort_in``.
+            reasoning_effort_is_default=not getattr(args, "birth_effort", None),
             **chat_kwargs,
         )
     )

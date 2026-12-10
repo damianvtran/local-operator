@@ -62,10 +62,11 @@ from local_operator.harness.types import (
     one_turn_scrubbed_text,
 )
 from local_operator.model.effort import (
+    AUTO_EFFORT,
     EFFORT_ORDER,
     FALLBACK_EFFORTS,
     SUPPORTED_EFFORTS,
-    resolve_effort_in,
+    resolve_carried_effort_in,
 )
 from local_operator.providers.account_policy import (
     DEFAULT_ACCOUNT_SELECTION_POLICY,
@@ -4606,10 +4607,17 @@ def spec_for_target(base: ModelSpec, target: FallbackTarget) -> ModelSpec:
                 # aggregator only a level the user actually CHOSE may ride. The
                 # seeded default would otherwise reach an aggregator wire that
                 # `build_model_spec` deliberately keeps clear of one.
-                else resolve_effort_in(
+                #
+                # The router's ``auto`` seed carries too (PR #5048 round 2,
+                # MAJOR-2): a default-born Radient ``auto`` base holds it in
+                # place of the standing ``model_effort``, and
+                # ``resolve_carried_effort_in`` maps it back to that standing
+                # level on a target whose ladder has no ``auto``.
+                else resolve_carried_effort_in(
                     target_spec.reasoning_efforts,
                     target_spec.reasoning_default_effort,
                     _carried_effort(base, target_spec.provider, target_spec.model_id)
+                    or (AUTO_EFFORT if base.reasoning_effort == AUTO_EFFORT else None)
                     or target_spec.reasoning_effort,
                 )
             ),
