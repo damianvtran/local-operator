@@ -22,5 +22,6 @@
   "cli.services_heavy.runtime_max": "Thời gian chạy tối đa của lệnh, tính bằng số giây nguyên từ {low} đến {high} (mặc định {default}, hoặc --timeout của run_bounded.py được bao bọc cộng với thời gian ân hạn của nó); quá thời gian này, systemd sẽ dừng lần chạy và mã thoát là {code}",
   "cli.services_heavy.not_runtime_max": "{value} không phải là số giây nguyên từ {low} đến {high}",
   "cli.services_heavy.runtime_exceeded": "stopped: lần chạy đã vượt quá giới hạn thời gian chạy {limit} giây (mã thoát {code}); hãy tăng giới hạn bằng --runtime-max SECONDS, hoặc bằng --timeout trên run_bounded.py mà nó bao bọc",
-  "cli.services_heavy.teardown_unproven": "teardown unproven: một phần của lần chạy vẫn còn tồn tại {wait} giây sau SIGKILL; khe vẫn được giải phóng (mã thoát {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven: một phần của lần chạy vẫn còn tồn tại {wait} giây sau SIGKILL; khe vẫn được giải phóng (mã thoát {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped: không thể xác nhận scope systemd đã khởi động ({reason}); lệnh có thể đã chạy một phần, đã bị dừng và không được chạy lại; hãy kiểm tra tác dụng phụ trước khi thử lại"
 }

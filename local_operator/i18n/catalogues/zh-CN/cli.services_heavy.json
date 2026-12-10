@@ -22,5 +22,6 @@
   "cli.services_heavy.runtime_max": "命令可运行的最长时间，取{low}到{high}之间的整数秒（默认{default}，或被包装的run_bounded.py的--timeout加上其宽限时间）；超过后systemd会停止本次运行，退出状态为{code}",
   "cli.services_heavy.not_runtime_max": "{value}不是{low}到{high}之间的整数秒数",
   "cli.services_heavy.runtime_exceeded": "stopped：本次运行超出了{limit}秒的运行时长限制（退出状态为{code}）；请用--runtime-max SECONDS调高该限制，或在其包装的run_bounded.py上用--timeout调高",
-  "cli.services_heavy.teardown_unproven": "teardown unproven：SIGKILL后{wait}秒，本次运行仍有部分残留；槽位照常释放（退出状态为{code}）"
+  "cli.services_heavy.teardown_unproven": "teardown unproven：SIGKILL后{wait}秒，本次运行仍有部分残留；槽位照常释放（退出状态为{code}）",
+  "cli.services_heavy.start_unconfirmed": "stopped：无法确认systemd scope是否已启动（{reason}）；命令可能已部分运行，已被停止且未再次运行；重试前请先检查是否产生了副作用"
 }

@@ -22,5 +22,6 @@
   "cli.services_heavy.runtime_max": "Максимальное время выполнения команды, в целых секундах от {low} до {high} (по умолчанию {default} или --timeout обёрнутого run_bounded.py плюс его запас); по истечении этого времени systemd останавливает запуск, код выхода {code}",
   "cli.services_heavy.not_runtime_max": "{value} не является целым числом секунд от {low} до {high}",
   "cli.services_heavy.runtime_exceeded": "stopped: запуск превысил лимит времени выполнения {limit} с (код выхода {code}); увеличьте его через --runtime-max SECONDS или через --timeout у обёрнутого им run_bounded.py",
-  "cli.services_heavy.teardown_unproven": "teardown unproven: часть запуска всё ещё существовала через {wait} с после SIGKILL; слот всё равно освобождён (код выхода {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven: часть запуска всё ещё существовала через {wait} с после SIGKILL; слот всё равно освобождён (код выхода {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped: не удалось подтвердить запуск scope-юнита systemd ({reason}); команда могла выполниться частично, была остановлена и повторно не запускалась; перед повторной попыткой проверьте побочные эффекты"
 }

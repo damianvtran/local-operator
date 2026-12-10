@@ -22,5 +22,6 @@
   "cli.services_heavy.runtime_max": "Durée maximale d’exécution de la commande, en secondes entières de {low} à {high} (par défaut {default}, ou le --timeout du run_bounded.py encapsulé plus son délai de grâce) ; au-delà, systemd arrête l’exécution et le code de sortie est {code}",
   "cli.services_heavy.not_runtime_max": "{value} n’est pas un nombre entier de secondes compris entre {low} et {high}",
   "cli.services_heavy.runtime_exceeded": "stopped : l’exécution a dépassé sa limite de durée de {limit} s (code de sortie {code}) ; augmentez-la avec --runtime-max SECONDS, ou avec --timeout sur le run_bounded.py qu’elle encapsule",
-  "cli.services_heavy.teardown_unproven": "teardown unproven : une partie de l’exécution était encore présente {wait} s après SIGKILL ; l’emplacement est tout de même libéré (code de sortie {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven : une partie de l’exécution était encore présente {wait} s après SIGKILL ; l’emplacement est tout de même libéré (code de sortie {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped : le démarrage du scope systemd n’a pas pu être confirmé ({reason}) ; la commande s’est peut-être exécutée en partie, a été arrêtée et n’a pas été relancée ; vérifiez les effets de bord avant de réessayer"
 }

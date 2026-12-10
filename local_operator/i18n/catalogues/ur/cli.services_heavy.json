@@ -22,5 +22,6 @@
   "cli.services_heavy.runtime_max": "کمانڈ زیادہ سے زیادہ کتنی دیر چل سکتی ہے، {low} سے {high} تک پورے سیکنڈوں میں (ڈیفالٹ {default}، یا ریپ کیے گئے run_bounded.py کا --timeout اور اس کی رعایتی مہلت)؛ اس کے بعد systemd رن روک دیتا ہے اور ایگزٹ اسٹیٹس {code} ہوتا ہے",
   "cli.services_heavy.not_runtime_max": "{value} {low} سے {high} تک سیکنڈوں کا پورا عدد نہیں ہے",
   "cli.services_heavy.runtime_exceeded": "stopped: رن اپنی {limit} سیکنڈ کی رن ٹائم حد سے تجاوز کر گیا (ایگزٹ اسٹیٹس {code})؛ اسے --runtime-max SECONDS سے بڑھائیں، یا جس run_bounded.py کو یہ ریپ کرتا ہے اس پر --timeout سے",
-  "cli.services_heavy.teardown_unproven": "teardown unproven: SIGKILL کے {wait} سیکنڈ بعد بھی رن کا کچھ حصہ موجود تھا؛ سلاٹ پھر بھی چھوڑ دیا گیا ہے (ایگزٹ اسٹیٹس {code})"
+  "cli.services_heavy.teardown_unproven": "teardown unproven: SIGKILL کے {wait} سیکنڈ بعد بھی رن کا کچھ حصہ موجود تھا؛ سلاٹ پھر بھی چھوڑ دیا گیا ہے (ایگزٹ اسٹیٹس {code})",
+  "cli.services_heavy.start_unconfirmed": "stopped: systemd scope کے شروع ہونے کی تصدیق نہیں ہو سکی ({reason})؛ ہو سکتا ہے کمانڈ جزوی طور پر چل چکی ہو، اسے روک دیا گیا اور دوبارہ نہیں چلایا گیا؛ دوبارہ کوشش سے پہلے ضمنی اثرات چیک کریں"
 }
