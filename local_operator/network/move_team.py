@@ -24,6 +24,7 @@ from local_operator.i18n.messages import render_resolved
 
 if TYPE_CHECKING:
     from local_operator.agent_profiles import AgentProfile
+    from local_operator.network.team_follow_adoption import FollowOffer
     from local_operator.resume import SessionAttachment
     from local_operator.teams import Team, TeamRegistry
 
@@ -86,6 +87,11 @@ class TeamIdentityRefused(ValueError):
     #: definition names only, so the session may carry it to the admission
     #: refusal every surface shows (``AttachmentUnavailable.detail``).
     widening: bool = False
+    #: Set only for a binding enrolled in team follow (slice 1B): ``pending``
+    #: waits for a verified update, ``refused`` means the chain or its pinned
+    #: HEAD can no longer be verified. Kept apart from ``restore_reason`` so the
+    #: #4939 legacy copy and the #4605 exact-move wait are untouched.
+    follow_state: Literal["pending", "refused"] | None = None
 
     def __init__(
         self, name: str, authority: str = "", *, restore_reason: TeamRestoreReason | None = None
@@ -885,6 +891,11 @@ class TeamAuthority:
     #: authority and not compared: two snapshots of the same objects are equal
     #: whether or not one of them was announced.
     rederived: dict[str, Any] | None = dataclass_field(default=None, compare=False)
+    #: The team-follow receipt this binding now carries (slice 1B), and whether
+    #: this bind ADOPTED a newer accepted publication. Status only, not authority:
+    #: ``record()`` and comparisons never read them.
+    follow: dict[str, Any] | None = dataclass_field(default=None, compare=False)
+    follow_advanced: bool = dataclass_field(default=False, compare=False)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -2832,6 +2843,12 @@ def restore_bound(
 ) -> Team:
     """Resolve the named object; attach still requires its recorded ceiling."""
     expected = _local_binding(directory)
+    if isinstance(expected, dict) and _FOLLOW_KEY in expected:
+        # Enrolled in team follow: the object is the chain's accepted image,
+        # never the (lossy, possibly ahead or behind) definitions mirror row.
+        if pending_move is not None or registry is None:
+            raise TeamIdentityRefused(name)
+        return _managed_team(registry.config_dir, expected, name)
     if pending_move is not None and (
         registry is None
         or expected != pending_move.binding
@@ -2970,7 +2987,12 @@ def is_pending_definition(error: BaseException) -> bool:
 
 
 def authorize_named_team(
-    root: Path, directory: Path, name: str, *, legacy_migration: Literal["fork"] | None = None
+    root: Path,
+    directory: Path,
+    name: str,
+    *,
+    legacy_migration: Literal["fork"] | None = None,
+    follow_offer: tuple[FollowOffer, Team] | None = None,
 ) -> str:
     from local_operator.agents import AgentRegistry
     from local_operator.teams import TeamRegistry
@@ -2979,6 +3001,14 @@ def authorize_named_team(
     team = _resolve(registry, name)
     if team is None:
         raise TeamIdentityRefused(name, "team definition is unavailable")
+    if follow_offer is not None:
+        from local_operator.network.team_follow_publisher import TeamFollowRefused
+
+        # The HEAD's signed baseline is the exact image to bind; the mirror row
+        # only proves this device knows the same stable team under that name.
+        if legacy_migration is not None or follow_offer[1].id != team.id:
+            raise TeamFollowRefused("team follow baseline names a different team")
+        team = follow_offer[1]
     bind_runtime_authority(
         directory,
         team,
@@ -2986,8 +3016,74 @@ def authorize_named_team(
         AgentRegistry(root),
         restoring=False,
         legacy_migration=legacy_migration,
+        follow_offer=follow_offer[0] if follow_offer is not None else None,
     )
     return team.name
+
+
+#: ``team_follow_adoption.FOLLOW_KEY``, spelled here so an unmanaged restore
+#: never imports the follow module (flag-off parity; pinned by a test).
+_FOLLOW_KEY = "team_follow"
+
+
+def followed_receipt(directory: Path) -> dict[str, Any] | None:
+    """This session's team-follow receipt, or ``None`` when its binding is unmanaged."""
+    expected = _local_binding(directory)
+    if isinstance(expected, dict) and isinstance(expected.get(_FOLLOW_KEY), dict):
+        receipt: dict[str, Any] = expected[_FOLLOW_KEY]
+        return receipt
+    return None
+
+
+def _follow_refusal(name: str, state: Literal["pending", "refused"]) -> TeamIdentityRefused:
+    refusal = TeamIdentityRefused(name, "team follow binding is not verified here")
+    refusal.follow_state = state
+    return refusal
+
+
+def _managed_team(root: Path, expected: dict[str, Any], name: str) -> Team:
+    from local_operator.network import team_follow_adoption as follow
+    from local_operator.network.team_follow_publisher import TeamFollowRefused
+
+    try:
+        receipt = follow.receipt_of(expected)
+        assert receipt is not None  # The caller checked the key.
+        return follow.accepted_team(root, receipt, name)
+    except TeamFollowRefused as error:
+        raise _follow_refusal(name, "refused") from error
+
+
+def _compare_follow(expected: dict[str, Any], actual: dict[str, Any]) -> None:
+    """Admit exactly slice 1's edit classes between two checked records.
+
+    The chain already verified the team image edit (briefs, description, whole
+    slot removal). Here the destination's OWN resolved authority must agree:
+    same team, manager and depth, and every remaining role byte-identical to
+    its recorded ceiling (role revisions, tools, pins and delegation frozen).
+    Only the root team's revision and the removed roles may differ.
+    """
+    name = actual["name"]
+    old, new = expected.get("delegation"), actual["delegation"]
+    if (
+        not isinstance(old, dict)
+        or expected.get("name") != name
+        or expected.get("id") != actual["id"]
+        or expected.get("manager") != actual["manager"]
+        or old.get("max_depth") != new["max_depth"]
+        or not isinstance(old.get("roles"), dict)
+        or not isinstance(old.get("teams"), dict)
+        or set(old["teams"]) != set(new["teams"])
+        or not set(new["roles"]) <= set(old["roles"])
+        or any(old["roles"][slot] != role for slot, role in new["roles"].items())
+    ):
+        raise _follow_refusal(name, "refused")
+    for slot, entry in new["teams"].items():
+        prior = old["teams"][slot]
+        if slot == name.casefold():
+            if not isinstance(prior, dict) or prior.get("id") != entry.get("id"):
+                raise _follow_refusal(name, "refused")
+        elif prior != entry:
+            raise _follow_refusal(name, "refused")
 
 
 def bind_runtime_authority(
@@ -3001,6 +3097,7 @@ def bind_runtime_authority(
     legacy_migration: Literal["fork", "restore"] | None = None,
     pending_move: PendingMovedTeam | None = None,
     pending_local_instructions: PendingLocalInstructions | None = None,
+    follow_offer: FollowOffer | None = None,
 ) -> TeamAuthority:
     from local_operator.harness.subagent import read_max_team_depth
 
@@ -3009,6 +3106,12 @@ def bind_runtime_authority(
         if directory is None:
             raise TeamIdentityRefused(team.name)
         expected = _local_binding(directory)
+        if isinstance(expected, dict) and _FOLLOW_KEY in expected:
+            if root is None or pending_move is not None or pending_local_instructions is not None:
+                raise TeamIdentityRefused(team.name)
+            return _bind_followed_authority(
+                root, directory, team, teams, agents, expected, readonly_shell=readonly_shell
+            )
         try:
             depth, confined = _recorded_limits(expected, root, team.manager)
         except TeamIdentityRefused as refusal:
@@ -3079,6 +3182,16 @@ def bind_runtime_authority(
     # ``isinstance``: a restore only reaches here after _compare accepted
     # ``expected`` as a record; anything else must never read as an explicit
     # local choice.
+    follow_receipt: dict[str, Any] | None = None
+    if follow_offer is not None:
+        # Enrol INSIDE the checked new bind, immediately before its one atomic
+        # binding write, so the receipt and the attachment land together or
+        # not at all. Never on a restore, fork or legacy migration.
+        if restoring or directory is None or root is None or legacy_migration is not None:
+            raise TeamIdentityRefused(team.name)
+        from local_operator.network import team_follow_adoption as follow
+
+        follow_receipt = follow.enroll(root, follow_offer, team, session_id=directory.name)
     explicit_local = not restoring or (
         isinstance(expected, dict) and expected.get("explicit_local") is True
     )
@@ -3136,6 +3249,7 @@ def bind_runtime_authority(
                     else {}
                 ),
                 **({ROLE_SUGGESTIONS_KEY: suggestions} if suggestions else {}),
+                **({_FOLLOW_KEY: follow_receipt} if follow_receipt is not None else {}),
             },
         )
         if snapshot.rederived is not None:
@@ -3143,7 +3257,86 @@ def bind_runtime_authority(
             # the session raises from ``snapshot.rederived``) describes a
             # re-derivation that took effect. A failed write raised above.
             _append_rederivation_journal(directory, snapshot.rederived)
+    if follow_receipt is not None:
+        snapshot = replace(snapshot, follow=follow_receipt)
     return snapshot
+
+
+def _bind_followed_authority(
+    root: Path,
+    directory: Path,
+    team: Team,
+    teams: TeamRegistry | None,
+    agents: Any,
+    expected: dict[str, Any],
+    *,
+    readonly_shell: bool,
+) -> TeamAuthority:
+    """Restore or adopt an enrolled binding through the existing owner transition.
+
+    ``team`` must be the chain's exact accepted image (``restore_bound`` returns
+    it, identically for warm and cold runs). The destination re-snapshots its
+    own roles, checks the slice-1 envelope against the recorded ceiling, and
+    CAS-replaces the binding. Ownership facts are carried over unchanged:
+    ``explicit_local`` is the recorded value, never set by an adoption, and no
+    role suggestion is armed. Local re-derivation, roster continuation and
+    recorded-tier substitution do not apply: the signed image is exact.
+    """
+    from local_operator.network import team_follow_adoption as follow
+    from local_operator.network.team_follow_publisher import TeamFollowRefused
+
+    name = team.name
+    try:
+        receipt = follow.receipt_of(expected)
+        assert receipt is not None  # The caller checked the key.
+        advanced = follow.advanced_receipt(root, receipt, team)
+    except TeamFollowRefused as error:
+        raise _follow_refusal(name, "refused") from error
+    depth, confined = _recorded_limits(expected, root, team.manager)
+    try:
+        snapshot = _snapshot(
+            team, teams, agents, max_depth=depth, readonly_shell=readonly_shell or confined
+        )
+    except _DefinitionNotLoaded as missing:
+        # A role this device has not loaded yet: still bound, waiting.
+        raise _follow_refusal(name, "pending") from missing
+    record = snapshot.record()
+    if advanced.generation == receipt.generation:
+        try:
+            _compare(expected, record, local=True, exact_revision=True)
+        except TeamIdentityRefused as error:
+            raise _follow_refusal(name, "refused") from error
+    else:
+        _compare_follow(expected, record)
+    explicit_local = expected.get("explicit_local") is True
+    snapshot = replace(
+        snapshot,
+        explicit_local=explicit_local,
+        role_suggestions=_read_local_role_suggestions(expected) if explicit_local else {},
+        follow=_dump_receipt(advanced),
+        follow_advanced=advanced.generation != receipt.generation,
+    )
+    if advanced.generation != receipt.generation:
+        # CAS on the exact binding this adoption was checked against: a detach,
+        # switch or other adoption that landed meanwhile wins.
+        if _local_binding(directory) != expected:
+            raise _follow_refusal(name, "refused")
+        _write_local_binding(
+            directory,
+            {
+                **{key: value for key, value in expected.items() if key not in record},
+                **record,
+                MEMBER_TIERS_KEY: _member_tiers(snapshot),
+                ROLE_EFFORTS_KEY: _role_efforts(snapshot),
+                _FOLLOW_KEY: _dump_receipt(advanced),
+            },
+        )
+    return snapshot
+
+
+def _dump_receipt(receipt: Any) -> dict[str, Any]:
+    dumped: dict[str, Any] = receipt.model_dump(mode="json")
+    return dumped
 
 
 # ---------------------------------------------------------------------------

@@ -1223,7 +1223,12 @@ def record_session_skill_manifest(
 
 
 def bind_session_attachment(
-    session_dir: Path, *, agent: str, team: str, root: Path | None = None
+    session_dir: Path,
+    *,
+    agent: str,
+    team: str,
+    root: Path | None = None,
+    follow_offer: Any = None,
 ) -> bool:
     """Bind a NEW session to a profile or team before anything runs in it.
 
@@ -1240,6 +1245,11 @@ def bind_session_attachment(
     session's runtime is constructed: ``Session.__init__`` restores the sidecar
     unconditionally, which is what binds the manager role, the briefs and the
     roster on the first turn rather than after it.
+
+    ``follow_offer`` (team follow slice 1B, only ever passed with the code
+    switch on) is the HEAD-signed grant from the create frame. It is verified
+    and consumed inside this checked bind, or the create fails closed: a
+    session asked to follow its team must not silently start unmanaged.
     """
     if team:
         from local_operator.network.move_team import (
@@ -1248,13 +1258,30 @@ def bind_session_attachment(
         )
         from local_operator.paths import config_dir
 
+        bind_root = root if root is not None else config_dir()
         try:
             session_dir.mkdir(parents=True, exist_ok=True)
-            # This is an explicit CREATE, not a file-copy or restore. Publish
-            # its authorization first so a warm runtime can safely adopt it.
-            team = authorize_named_team(
-                root if root is not None else config_dir(), session_dir, team
-            )
+            if follow_offer is not None:
+                from local_operator.network import team_follow_adoption as follow
+                from local_operator.network.team_follow_publisher import (
+                    TeamFollowRefused,
+                )
+
+                try:
+                    checked = follow.check_offer(
+                        bind_root,
+                        follow_offer.get("offer"),
+                        create_key=str(follow_offer.get("create_key") or ""),
+                        requester_device_id=str(follow_offer.get("requester") or ""),
+                        team_name=team,
+                    )
+                    team = authorize_named_team(bind_root, session_dir, team, follow_offer=checked)
+                except TeamFollowRefused:
+                    return False
+            else:
+                # This is an explicit CREATE, not a file-copy or restore. Publish
+                # its authorization first so a warm runtime can safely adopt it.
+                team = authorize_named_team(bind_root, session_dir, team)
         except (OSError, TeamIdentityRefused):
             return False
     write_session_attachment(session_dir, agent=agent, team=team, goal="")

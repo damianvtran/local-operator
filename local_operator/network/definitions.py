@@ -2294,6 +2294,26 @@ def definition_state(
 # ---------------------------------------------------------------------------
 
 
+def _push_follow_proofs(server: "RelayServer", link: Any) -> None:
+    """Team follow slice 1B: deliver this HEAD's signed proofs, separately from rows.
+
+    Runs on every reconcile (create, ``definitions_sync`` and the cadence), so an
+    ordinary save reaches enrolled homes with no gesture. Best effort and
+    isolated: an older peer refuses the unknown phase, and nothing here changes
+    the row push's result. Code switch off: no request, no import.
+    """
+    from local_operator.teams import _TEAM_FOLLOW_PUBLICATION_ENABLED
+
+    if not _TEAM_FOLLOW_PUBLICATION_ENABLED:
+        return
+    from local_operator.network import team_follow_adoption as follow
+
+    try:
+        follow.push(link, server._next_relay_req, server.root, PUSH_TIMEOUT_S)  # noqa: SLF001
+    except Exception:  # noqa: BLE001 — proof delivery never fails the row push
+        logger.debug("definitions: team follow proof push failed", exc_info=True)
+
+
 def push_to_peer(
     server: "RelayServer", device_id: str, *, names: Mapping[str, Iterable[str]] | None = None
 ) -> dict[str, Any]:
@@ -2305,6 +2325,8 @@ def push_to_peer(
     so a name resolves), the local ``definitions_sync`` verb, and the cadence.
     """
     link = server._ensure_link(device_id)  # noqa: SLF001 — the one dial seam
+    if link is not None:
+        _push_follow_proofs(server, link)
     if link is None:
         label = server._member_name(device_id) or device_id  # noqa: SLF001 — the mesh's own name
         return {
@@ -3092,6 +3114,19 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
             except Exception:  # noqa: BLE001 — a record is not a gate
                 logger.debug("definitions: could not record the apply", exc_info=True)
             return {"phase": "apply", **summary}
+        if phase == "follow":
+            from local_operator.network import team_follow_adoption as follow
+
+            # Team follow proofs (slice 1B) ride their own phase, never row
+            # sync: equal rows still get proof-only retransmission, and the
+            # carrying link is NOT an input — every proof is verified against
+            # the HEAD key this device pins. With the code switch off this is
+            # the unknown-phase refusal below, byte for byte.
+            if follow.enabled():
+                try:
+                    return follow.handle_frame(server.root, frame)
+                except follow.TeamFollowRefused as exc:
+                    raise DefinitionsRefused("bad_request", str(exc)) from exc
         raise DefinitionsRefused("bad_request", f"unknown definitions phase {phase!r}")
 
     return _handle

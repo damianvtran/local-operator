@@ -5570,6 +5570,14 @@ class Session:
         self._pending_local_instructions: PendingLocalInstructions | None = None
         self._bound_team_generation_seen: tuple[int, ...] | None = None
         self._bound_team_retry: tuple[tuple[int, ...], float] | None = None
+        # Team follow (slice 1B; only reachable with the code switch on, since
+        # only then can a binding carry a follow receipt). ``pending``/``refused``
+        # is the enrolled binding's unresolved state; the notice pair is the one
+        # typed line per transition, keyed by binding, generation and outcome.
+        self._team_follow_state: Literal["pending", "refused"] | None = None
+        self._team_follow_seen: tuple[int, ...] | None = None
+        self._team_follow_announced: tuple[str, int, str] | None = None
+        self._team_follow_line: Msg | None = None
         #: Monotonic time of the last re-resolve attempt for those names (see
         #: :meth:`_reresolve_unresolved_attachment`); ``None`` until the first.
         self._attachment_reresolved_at: float | None = None
@@ -10680,6 +10688,13 @@ class Session:
             # Reduced, non-Team hosts have no durable attachment authority.
             kind, profile, specialist_prompt, _ = self._resolve_profile_or_specialist(manager_name)
         manager_pins = tuple(profile.tools or ()) if profile is not None else ()
+        if authority is not None and authority.follow is not None and authority.follow_advanced:
+            # The adoption is durable (binding CAS-written) before this line.
+            self._note_team_follow(
+                authority.team.name,
+                authority.follow,
+                "updated" if self.active_team is not None else "reattached",
+            )
         self._team_authority = authority
         if authority is not None and authority.rederived is not None:
             # Journaled once as a transcript notice. Restore runs during
@@ -11033,6 +11048,7 @@ class Session:
             self._pending_local_instructions = None
             self._bound_team_generation_seen = None
             self._bound_team_retry = None
+            self._team_follow_state = None
             self._unresolved_team = ""
             self._unresolved_team_restore_copy = None
             self._unresolved_team_notice = None
@@ -11397,6 +11413,15 @@ class Session:
             except TeamIdentityRefused as refusal:
                 from local_operator.notifications.team_restore import refusal_cause
 
+                if refusal.follow_state is not None:
+                    # Enrolled in team follow: still bound, never the legacy
+                    # "/team" copy or the exact-move wait. Recovers on its own
+                    # at owner admission once a verified update is accepted.
+                    self._unresolved_team = stored.team
+                    self._team_follow_state = refusal.follow_state
+                    self._record_team_state(stored.team, attached=False)
+                    self._note_team_follow(stored.team, None, refusal.follow_state)
+                    return
                 copy = _team_restore_copy(refusal)
                 if is_pending_definition(refusal):
                     # THE RECORD IS INTACT; ONLY THE DEFINITION IS IN FLIGHT
@@ -11541,7 +11566,22 @@ class Session:
         timestamp from disk in the prompt.
         """
         lines: list[str] = []
-        if self._unresolved_team and self.active_team is None:
+        if self._team_follow_line is not None:
+            # One typed line per team-follow transition, consumed once; the
+            # persistent pending/refused state is re-rendered below instead.
+            if self._team_follow_state is None:
+                lines.append(_text(self._team_follow_line))
+                self._team_follow_line = None
+        if self._unresolved_team and self.active_team is None and self._team_follow_state:
+            name = _notice_name(self._unresolved_team)
+            lines.append(
+                _text(
+                    _attach_copy.team_follow_pending(team=name)
+                    if self._team_follow_state == "pending"
+                    else _attach_copy.team_follow_refused(team=name)
+                )
+            )
+        elif self._unresolved_team and self.active_team is None:
             evidence = self._unresolved_team_notice
             cause = evidence.cause if evidence is not None else None
             if cause == "team_definition_changed":
@@ -11620,8 +11660,156 @@ class Session:
             return
         self._restore_attachment()
 
+    def _note_team_follow(self, team: str, receipt: dict[str, Any] | None, outcome: str) -> None:
+        """Record one quiet, typed team-follow status line per transition.
+
+        Deduplicated on (minted session, adopted generation, outcome) — never on
+        text, team name or delivery retries — so duplicate proofs, repeated
+        admissions and restarts that change nothing add no line. The owner sees
+        it through the existing ``attachment_restore_notice`` seam (its own
+        session, which it may VIEW); there is no prompt, action or notification.
+        """
+        session = str((receipt or {}).get("session_id") or self._session_id)
+        recorded = (receipt or {}).get("generation")
+        generation = recorded if type(recorded) is int else -1
+        key = (session, generation, outcome)
+        if key == self._team_follow_announced:
+            return
+        self._team_follow_announced = key
+        name = _notice_name(team)
+        copy = {
+            "updated": _attach_copy.team_follow_updated,
+            "reattached": _attach_copy.team_follow_reattached,
+            "pending": _attach_copy.team_follow_pending,
+        }.get(outcome, _attach_copy.team_follow_refused)(team=name)
+        self._team_follow_line = copy
+        self.attachment_restore_notice = render_resolved(copy)
+        if outcome in ("pending", "refused") and self.active_team is None:
+            # The owner admission refusal reuses this typed copy, never the
+            # legacy "/team" remedy: managed recovery needs no gesture.
+            self._unresolved_team_restore_copy = copy
+            self._attachment_refusal_detail = ""
+
+    def _reconcile_team_follow(self) -> None:
+        """Adopt a newly accepted team-follow publication at the owner seam.
+
+        Warm (team active) and still-bound-but-unresolved sessions both go
+        through ``restore_bound`` + ``attach_team(_verified_bound=True)`` — the
+        same transition and the same stored accepted image as a cold restore —
+        never ``/team`` and never ``explicit_local``. The chain file's stat is a
+        scan throttle only; the restore re-verifies everything.
+        """
+        authority = getattr(self, "_team_authority", None)
+        warm = (
+            authority is not None and authority.follow is not None and self.active_team is not None
+        )
+        if not warm and not (self._team_follow_state and self._unresolved_team):
+            return
+        teams = self.team_registry
+        directory = getattr(self._transcript, "directory", None)
+        if teams is None or directory is None:
+            return
+        from local_operator.network import team_follow_adoption as follow
+        from local_operator.network.move_team import (
+            TeamIdentityRefused,
+            followed_receipt,
+            restore_bound,
+        )
+
+        name = self.active_team.name if warm and self.active_team else self._unresolved_team
+        try:
+            raw = authority.follow if warm and authority else followed_receipt(directory)
+            receipt = follow.parse_receipt(raw) if raw is not None else None
+        except follow.TeamFollowRefused:
+            receipt = None
+        if receipt is None:
+            return
+        generation = follow.chain_generation(teams.config_dir, receipt)
+        if generation is not None and generation == self._team_follow_seen:
+            return
+        self._team_follow_seen = generation
+        tip: int | None = None
+        if warm:
+            try:
+                tip = follow.accepted_image(teams.config_dir, receipt)[0]
+            except follow.TeamFollowRefused:
+                tip = None
+            if tip == receipt.generation:
+                return  # Nothing newer accepted: keep the exact snapshot.
+        try:
+            if warm and tip is None:
+                raise TeamIdentityRefused(name, "team follow chain refused")
+            teams.refresh()
+            agents = self.agent_registry
+            if agents is not None:
+                agents.refresh_now()
+            team = restore_bound(directory, name, teams)
+            self._restoring_attachment = True
+            try:
+                self.attach_team(team, _verified_bound=True)
+            finally:
+                self._restoring_attachment = False
+        except TeamIdentityRefused as refusal:
+            state = refusal.follow_state or "refused"
+            self._team_follow_state = state
+            if not warm:
+                self._unresolved_team = name
+            self._note_team_follow(name, receipt.model_dump(mode="json"), state)
+            logger.debug("team follow adoption refused", exc_info=True)
+            return
+        self._team_follow_state = None
+        current = getattr(self, "_team_authority", None)
+        if current is None or not current.follow_advanced:
+            # Recovered without a new publication (a role row landed): the
+            # pending line is over and there is no update to announce.
+            self.attachment_restore_notice = ""
+
+    def _require_team_follow_handoff(self) -> None:
+        """Design §5 execution gate for a team-follow binding: deny without ordering.
+
+        Runs at the top of every turn (``_prompt_messages``: user prompts,
+        wakes, peer steer/idle deliveries all start there) before any provider
+        send or child start. The durable lifecycle/ordering check this needs
+        does not ship, so managed work is DENIED; an attach or sync success
+        never stands in for it. Unmanaged sessions return immediately.
+        """
+        authority = getattr(self, "_team_authority", None)
+        receipt = authority.follow if authority is not None else None
+        if receipt is None and self._team_follow_state is None:
+            return
+        self._reconcile_team_follow()
+        authority = getattr(self, "_team_authority", None)
+        receipt = authority.follow if authority is not None else None
+        name = (
+            self.active_team.name if self.active_team is not None else self._unresolved_team
+        ) or ""
+        from local_operator.network import team_follow_adoption as follow
+        from local_operator.session.errors import AttachmentUnavailable
+
+        if self._team_follow_state is not None or receipt is None:
+            raise AttachmentUnavailable(
+                team_restore_copy=(
+                    _attach_copy.team_follow_refused(team=_notice_name(name))
+                    if self._team_follow_state == "refused"
+                    else _attach_copy.team_follow_pending(team=_notice_name(name))
+                )
+            )
+        try:
+            follow.require_handoff_ordering(follow.parse_receipt(receipt))
+        except (follow.ManagedExecutionDenied, follow.TeamFollowRefused) as error:
+            raise AttachmentUnavailable(
+                team_restore_copy=_attach_copy.team_follow_execution_blocked(
+                    team=_notice_name(name)
+                )
+            ) from error
+
     def _retry_bound_team_for_admission(self) -> None:
         """Consume a new definition or receipt generation, not a new authorization."""
+        if self._team_follow_state is not None:
+            # Team follow has its own proof-based recovery; never the move or
+            # local-instruction retries below.
+            self._reconcile_team_follow()
+            return
         move = self._pending_moved_team
         local = self._pending_local_instructions if move is None else None
         pending = move or local
@@ -13124,6 +13312,9 @@ class Session:
             from local_operator.session.errors import AttachmentUnavailable
 
             raise AttachmentUnavailable()
+        # Team follow: refuse a managed turn at admission, before the user's
+        # message is journaled, not only inside ``_prompt_messages``.
+        self._require_team_follow_handoff()
         # THE PROBE COMES FIRST, ahead of anything that can touch the disk or a
         # human. Expansion reads every referenced file and can raise a live
         # approval card, so with the probe below it a caller that arrives
@@ -25754,6 +25945,9 @@ class Session:
         from local_operator.guard.session_scope import require_session_writable
 
         require_session_writable(self._config_dir, self._session_id)
+        # Team follow (slice 1B): a managed binding cannot start work until the
+        # design §5 handoff ordering check exists. No-op for unmanaged sessions.
+        self._require_team_follow_handoff()
         # Sampled BEFORE the lock wait, so it dates this work's ARRIVAL rather
         # than the moment it reached the front of the queue. An abort landing
         # during the wait therefore bumps the epoch past this sample, which is
