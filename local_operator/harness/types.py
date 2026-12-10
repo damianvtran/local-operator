@@ -1615,6 +1615,86 @@ Aside = AsideResult | Callable[[], AsideResult]
 
 
 # ---------------------------------------------------------------------------
+# Abort signal
+# ---------------------------------------------------------------------------
+
+
+# Keep this before ToolContext so Pydantic can finish the base callback schema
+# at declaration time, without needing to resolve it in a subclass's module.
+class AbortSignal:
+    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
+
+    The loop and every tool receive one; aborting sets the event, and long
+    operations ``await signal.wait()``-race their work against it.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+        self.reason: str | None = None
+        # Watcher tasks created by ``any_of``; kept so they can be cancelled
+        # when the combined signal fires or is no longer needed (otherwise
+        # they leak for the lifetime of the watched signals).
+        self._watchers: set[asyncio.Task[None]] = set()
+
+    def abort(self, reason: str = "aborted") -> None:
+        if not self._event.is_set():
+            self.reason = reason
+            self._event.set()
+        self._cancel_watchers()
+
+    def cancel(self) -> None:
+        """Cancel any watcher tasks without aborting (the combined signal is
+        no longer needed — e.g. the run that wired it has ended)."""
+        self._cancel_watchers()
+
+    def _cancel_watchers(self) -> None:
+        watchers, self._watchers = self._watchers, set()
+        for task in watchers:
+            if not task.done():
+                task.cancel()
+
+    @property
+    def aborted(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def watchers(self) -> tuple[asyncio.Task[None], ...]:
+        return tuple(self._watchers)
+
+    async def wait(self) -> None:
+        await self._event.wait()
+
+    @staticmethod
+    def any_of(*signals: "AbortSignal") -> "AbortSignal":
+        """Combine signals: aborts when any input aborts. Watcher task
+        references live on the combined signal and are cancelled when it
+        fires or :meth:`cancel` is called. With no running event loop the
+        watchers cannot be created — return an already-aborted signal rather
+        than silently dropping aborts."""
+        combined = AbortSignal()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            combined.abort("no running event loop")
+            return combined
+
+        for sig in signals:
+            if sig.aborted:
+                combined.abort(sig.reason or "aborted")
+                return combined
+
+        async def _watch(sig: "AbortSignal") -> None:
+            await sig.wait()
+            combined.abort(sig.reason or "aborted")
+
+        for sig in signals:
+            task = loop.create_task(_watch(sig))
+            combined._watchers.add(task)
+            task.add_done_callback(combined._watchers.discard)
+        return combined
+
+
+# ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
@@ -3325,84 +3405,6 @@ class AgentTool(BaseModel):
     refuse_args: Callable[[dict[str, Any], frozenset[str]], str | None] | None = Field(
         default=None, exclude=True
     )
-
-
-# ---------------------------------------------------------------------------
-# Abort signal
-# ---------------------------------------------------------------------------
-
-
-class AbortSignal:
-    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
-
-    The loop and every tool receive one; aborting sets the event, and long
-    operations ``await signal.wait()``-race their work against it.
-    """
-
-    def __init__(self) -> None:
-        self._event = asyncio.Event()
-        self.reason: str | None = None
-        # Watcher tasks created by ``any_of``; kept so they can be cancelled
-        # when the combined signal fires or is no longer needed (otherwise
-        # they leak for the lifetime of the watched signals).
-        self._watchers: set[asyncio.Task[None]] = set()
-
-    def abort(self, reason: str = "aborted") -> None:
-        if not self._event.is_set():
-            self.reason = reason
-            self._event.set()
-        self._cancel_watchers()
-
-    def cancel(self) -> None:
-        """Cancel any watcher tasks without aborting (the combined signal is
-        no longer needed — e.g. the run that wired it has ended)."""
-        self._cancel_watchers()
-
-    def _cancel_watchers(self) -> None:
-        watchers, self._watchers = self._watchers, set()
-        for task in watchers:
-            if not task.done():
-                task.cancel()
-
-    @property
-    def aborted(self) -> bool:
-        return self._event.is_set()
-
-    @property
-    def watchers(self) -> tuple[asyncio.Task[None], ...]:
-        return tuple(self._watchers)
-
-    async def wait(self) -> None:
-        await self._event.wait()
-
-    @staticmethod
-    def any_of(*signals: "AbortSignal") -> "AbortSignal":
-        """Combine signals: aborts when any input aborts. Watcher task
-        references live on the combined signal and are cancelled when it
-        fires or :meth:`cancel` is called. With no running event loop the
-        watchers cannot be created — return an already-aborted signal rather
-        than silently dropping aborts."""
-        combined = AbortSignal()
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            combined.abort("no running event loop")
-            return combined
-
-        for sig in signals:
-            if sig.aborted:
-                combined.abort(sig.reason or "aborted")
-                return combined
-
-        async def _watch(sig: "AbortSignal") -> None:
-            await sig.wait()
-            combined.abort(sig.reason or "aborted")
-
-        for sig in signals:
-            task = loop.create_task(_watch(sig))
-            combined._watchers.add(task)
-            task.add_done_callback(combined._watchers.discard)
-        return combined
 
 
 # ---------------------------------------------------------------------------
