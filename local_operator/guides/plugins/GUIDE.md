@@ -1,7 +1,7 @@
 ---
 name: plugins
 summary: Set up the built-in Gmail and Outlook account plugins.
-description: Connect, install, or sign in to the curated Gmail / Google Workspace and Outlook / Microsoft 365 plugins. Enable native plugins, choose mail permissions, add another account, and finish OAuth in the operator's local browser. Not for ordinary inbox reads/sends, account repair, or external MCP installs.
+description: Install or connect the built-in Gmail / Google Workspace and Outlook / Microsoft 365 plugins. Choose mail permissions or add an account; finish OAuth in your local browser.
 ---
 
 # Set up Gmail or Outlook in Local Operator
