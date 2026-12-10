@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from local_operator.harness_import.sources.antigravity import AntigravityAdapter
 from local_operator.harness_import.sources.base import SourceAdapter
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
@@ -18,5 +19,6 @@ def build_adapters(config: Path) -> dict[str, SourceAdapter]:
         CodexAdapter(config),
         OmpAdapter(),
         PiAdapter(),
+        AntigravityAdapter(),
     ]
     return {adapter.source: adapter for adapter in adapters}

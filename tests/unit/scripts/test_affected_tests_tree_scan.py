@@ -672,7 +672,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/harness/test_guard_artifact_handoff.py:220's `folder.iterdir()`
 #: asserts that only `results.txt` remains in the synthetic child's scratchpad
 #: receipts directory under `tmp_path`; it does not scan product files.
-_UNSEEN_WALKS = 418
+#: 418 -> 424 after #5108: six `iterdir()` calls in
+#: tests/unit/harness_import/test_antigravity.py use `isolated` from conftest.py.
+#: Lines 84, 168, 497 and 587 walk `tmp_path/config` or its `sessions` directory;
+#: lines 136 and 549 walk synthetic journal directories under `tmp_path/home`.
+#: The seventh call, in tests/unit/tools/test_harness_import_tool.py, resolves
+#: through its same-file `import_home` fixture and is already placed outside the repo.
+_UNSEEN_WALKS = 424
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
