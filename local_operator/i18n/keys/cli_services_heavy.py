@@ -103,5 +103,9 @@ def uncontained(*, reason: str) -> Msg:
     return Msg("cli.services_heavy.uncontained", {"reason": reason})
 
 
+def uncontained_no_slot(*, reason: str) -> Msg:
+    return Msg("cli.services_heavy.uncontained_no_slot", {"reason": reason})
+
+
 def wait() -> Msg:
     return Msg("cli.services_heavy.wait", {})

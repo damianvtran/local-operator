@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.services_heavy",
-  "history_sha256": "8f2a4a6a7700901698358d508b646fc5e49627e0c891f5a525c369d53317acb7",
+  "history_sha256": "0c2a55c44b1ee5f6b6388d87260d5235487e881bbf60a8f3a6c40f017ca30f70",
   "entries": [
     {
       "locale": "zh-CN",
@@ -176,6 +176,27 @@
       },
       "status": "passed",
       "note": "Independent i18n audit (round 2) for feat/heavy-scope-hold-until-absent at head 1eba23ce9, 2026-12-09. Target zh-CN/cli.services_heavy target_sha256 1514a87c836f661ae55960ed603a98bbf062548815e51b877759f327af6ec2c7 (23 keys). The 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven were read against the current en text and en .context.json notes: meaning preserved; full-width ，；：（） in prose incl. 'stopped：'/'teardown unproven：' after the literal state words (as 'uncontained：'), Latin runs (--runtime-max SECONDS, --timeout, run_bounded.py, SIGKILL, systemd) unspaced as the namespace; one 请 on the directive clause per style guide; '{limit}秒'/'{wait}秒' as late_start '{late}秒'. Terms: 槽位, 退出状态为, 本次运行, 运行时长限制 as uncontained/require_scope. NIT (non-blocking, deferred): teardown_unproven '槽位照常释放' reads 'released as usual'; '槽位仍会释放' would carry 'anyway' more directly; meaning is not lost because the line is a teardown-unproven warning. Placeholders identical and in the same order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Literal tokens kept untranslated: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' kept first; the sidecar calls both the 'literal state word/name' (in this sidecar 'literal' means verbatim, as for 'start-by', '--timeout' and the audited 'uncontained'), and the audit log records result=teardown-unproven, so the English handle stays greppable. NFC; no Cc/Cf/Zl/Zp, NBSP or bidi controls. The 19 previously audited keys are byte-identical to the prior passed target. Translator and auditor are the same model family (disclosed). No native-speaker, rendered or pseudo-localized review claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "34b86e34abbbb479db4e65db900216f004be5dbd28687353413006c4f0a7e51a",
+      "context_sha256": "d28f24988aae825e3eaad8f553054121e90ea58b629adcb1e9b97f48b7e38761",
+      "target_sha256": "473da75492715cbb56470c79af76b7fc596e97771dd8072c25c0ff2149a2f61d",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ff652eed8ec4; ALSO authored the English source of the new key (PR #5071 remediation), so an independent auditor is required",
+        "session": "ff652eed8ec4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for fix/heavy-runner-slot-release (PR #5071 remediation): 1 new key uncontained_no_slot appended after uncontained. Its value is, byte for byte, the first clause of this locale's already-audited uncontained value (everything before the clause that promises the slot is held), so no new wording was introduced; every previously audited value is byte-identical to the prior target (sha256 1514a87c836f661ae55960ed603a98bbf062548815e51b877759f327af6ec2c7). The new English key changed the namespace source hash, so the last passed row is stale and zh-CN must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Placeholder {reason} preserved; 'uncontained' kept literal as the first word per the context sidecar. No rendered, pseudo or native audit claimed."
     }
   ]
 }

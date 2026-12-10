@@ -72,6 +72,12 @@ _FAKE_SYSTEMD_RUN = textwrap.dedent("""\
     fd = int(rest[5])
     os.write(fd, ("S/fake.slice/" + unit + "\\n").encode())
     os.close(fd)
+    if mode == "start-then-fail":
+        # Starts the command (S written), then exits nonzero ITSELF: its exit
+        # code alone looks like systemd-run failing (release condition 1).
+        import subprocess
+        subprocess.run(rest[6:])
+        sys.exit(1)
     os.execvp(rest[6], rest[6:])
     """)
 
@@ -826,6 +832,43 @@ def test_a_start_that_reports_only_after_the_timeout_is_never_run_twice(
     (call,) = fake.calls()
     unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
     assert fake.stops == [unit]  # type: ignore[attr-defined]
+
+
+def test_a_start_left_unconfirmed_after_the_timeout_is_never_run(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Release condition 1: no S line and no EOF after the kill is not proof of no start."""
+    fake.mode("hang")
+
+    def unconfirmed(fd: int, timeout: float | None = None, on_timeout: Any = None) -> Any:
+        time.sleep(0.5)  # the (hanging) launcher has logged its call by now
+        if on_timeout is not None:
+            on_timeout()
+        return heavy_scope.StartReport(None, None, True, unconfirmed=True)
+
+    monkeypatch.setattr(heavy_scope, "read_report", unconfirmed)
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    result = _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert result.is_error, _text(result)
+    assert heavy_scope.SCOPE_START_UNCONFIRMED in _text(result), _text(result)
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
+    assert not counter.exists()
+    (call,) = fake.calls()
+    unit = next(a.split("=", 1)[1] for a in call["argv"] if a.startswith("--unit="))
+    assert fake.stops == [unit]  # type: ignore[attr-defined]
+
+
+def test_a_launcher_that_started_the_command_then_failed_never_reruns_it(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Release condition 1: the S line, not the launcher's exit code, says it started."""
+    fake.mode("start-then-fail")
+    spawned = _spy_spawns(monkeypatch)
+    counter = tmp_path / "ran.count"
+    _run({"command": f"echo x >> {counter}" + HEAVY_TAIL, "memory_mb": 2048})
+    assert counter.read_text() == "x\n"  # exactly once
+    assert len(spawned) == 1  # the launcher only: no uncontained respawn
 
 
 # -- a lifted ceiling is not "contained" (S-2) ----------------------------------------------

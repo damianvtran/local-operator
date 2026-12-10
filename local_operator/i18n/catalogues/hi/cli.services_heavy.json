@@ -17,6 +17,7 @@
   "cli.services_heavy.not_start_by": "{value} न epoch सेकंड है, न ऑफ़सेट या Z वाला ISO-8601 समय",
   "cli.services_heavy.require_scope": "कमांड चलाने से मना करें (एग्ज़िट कोड 69), जब तक वह अपनी मेमोरी और रनटाइम सीमाओं वाले systemd यूज़र scope में न चल सके; {env_name}=require के समान",
   "cli.services_heavy.uncontained": "uncontained: {reason}; इस रन पर systemd की कोई मेमोरी या रनटाइम सीमा नहीं है, और स्लॉट तब तक रखा रहेगा जब तक उसका प्रोसेस ग्रुप खाली न हो जाए",
+  "cli.services_heavy.uncontained_no_slot": "uncontained: {reason}; इस रन पर systemd की कोई मेमोरी या रनटाइम सीमा नहीं है",
   "cli.services_heavy.scope_required": "अस्वीकृत: सीमाबद्ध रन ज़रूरी है (--require-scope या {env_name}=require), लेकिन कोई systemd यूज़र scope उपलब्ध नहीं है ({reason}); कमांड शुरू नहीं हुई",
   "cli.services_heavy.runtime_max": "कमांड अधिकतम कितनी देर चल सकती है, {low} से {high} तक पूरे सेकंड में (डिफ़ॉल्ट {default}, या रैप किए गए run_bounded.py का --timeout और उसका ग्रेस समय); इसके बाद systemd रन रोक देता है और एग्ज़िट कोड {code} होता है",
   "cli.services_heavy.not_runtime_max": "{value} {low} से {high} तक सेकंड की पूर्ण संख्या नहीं है",

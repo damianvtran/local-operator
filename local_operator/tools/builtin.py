@@ -6009,6 +6009,21 @@ async def execute_bash(
                 f"heavy scope start timed out ({reason}); the command had just started "
                 "and was stopped with it. Nothing else ran; run it again.",
             )
+        if started.unconfirmed:
+            # Timed out and killed, and the drain saw neither an S line nor
+            # EOF: whether the command began cannot be proven, so it is never
+            # spawned a second time (PR #5071 release condition 1).
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
+            reason = heavy_scope.SCOPE_START_UNCONFIRMED
+            logger.warning("heavy scope %s: start unconfirmed after the start timeout", unit)
+            plan.fell_back(reason)
+            return (
+                None,
+                plan,
+                f"heavy scope start timed out ({reason}); whether the command had started "
+                "could not be confirmed, so it was stopped and not run again. Run it again.",
+            )
         if started.cgroup is not None and started.errno is None:
             if not started.cgroup.endswith("/" + unit):
                 # Running, but not in the scope asked for: nothing about that

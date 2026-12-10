@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "e74fe4f867192dffd452ccfb88ab0140ef0e3be338446cb64e881f4736857693",
+  "history_sha256": "bc14dd47132c9f7085b2fce7ccd6d0c599e729e3b5580020bf846893ef3d97dc",
   "entries": [
     {
       "locale": "hi",
@@ -176,6 +176,27 @@
       },
       "status": "passed",
       "note": "Independent i18n audit (round 2) for feat/heavy-scope-hold-until-absent at head 1eba23ce9, 2026-12-09. Target hi/cli.services_heavy target_sha256 f130fd82519ff1a21247b4528716ddd5c5560c99c8a2bd385bd5b84be854d84d (23 keys). The 4 new keys runtime_max, not_runtime_max, runtime_exceeded, teardown_unproven were read against the current en text and en .context.json notes: meaning preserved; 'रैप किए गए run_bounded.py का --timeout और उसका ग्रेस समय'; 'इसे --runtime-max SECONDS से बढ़ाएँ' (इसे = सीमा); 'स्लॉट फिर भी छोड़ दिया गया है'. Terms: स्लॉट, एग्ज़िट कोड, रन, रनटाइम सीमा as require_scope/uncontained/start_by; आप-imperative as no_command; '{limit} सेकंड' as late_start. ASCII ':' after the literal state words as 'uncontained:'. Placeholders identical and in the same order ({low} {high} {default} {code}; {value} {low} {high}; {limit} {code}; {wait} {code}). Literal tokens kept untranslated: --runtime-max, SECONDS, --timeout, run_bounded.py, SIGKILL, systemd, and the leading state words 'stopped:' and 'teardown unproven:' kept first; the sidecar calls both the 'literal state word/name' (in this sidecar 'literal' means verbatim, as for 'start-by', '--timeout' and the audited 'uncontained'), and the audit log records result=teardown-unproven, so the English handle stays greppable. NFC; no Cc/Cf/Zl/Zp, NBSP or bidi controls. The 19 previously audited keys are byte-identical to the prior passed target. Translator and auditor are the same model family (disclosed). No native-speaker, rendered or pseudo-localized review claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "34b86e34abbbb479db4e65db900216f004be5dbd28687353413006c4f0a7e51a",
+      "context_sha256": "d28f24988aae825e3eaad8f553054121e90ea58b629adcb1e9b97f48b7e38761",
+      "target_sha256": "4ba57b84994216338f6c9bdfeafdb387ce5368a57d9687216cef890ba96e378e",
+      "translator": {
+        "agent": "local-operator coder agent acting as i18n translator (i18n-translator role not available on this node), session ff652eed8ec4; ALSO authored the English source of the new key (PR #5071 remediation), so an independent auditor is required",
+        "session": "ff652eed8ec4",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for fix/heavy-runner-slot-release (PR #5071 remediation): 1 new key uncontained_no_slot appended after uncontained. Its value is, byte for byte, the first clause of this locale's already-audited uncontained value (everything before the clause that promises the slot is held), so no new wording was introduced; every previously audited value is byte-identical to the prior target (sha256 f130fd82519ff1a21247b4528716ddd5c5560c99c8a2bd385bd5b84be854d84d). The new English key changed the namespace source hash, so the last passed row is stale and hi must not ship cli.services_heavy until an independent i18n-auditor appends a passed receipt against this source hash. Placeholder {reason} preserved; 'uncontained' kept literal as the first word per the context sidecar. No rendered, pseudo or native audit claimed."
     }
   ]
 }

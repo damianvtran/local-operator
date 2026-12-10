@@ -48,9 +48,10 @@ the payload runs as before in its own process group and the hold waits for
 the GROUP to empty, not just the leader. That is all that is provable there:
 a ``setsid`` escape leaves the group, so an empty group is recorded as
 ``group_empty`` and never as ``teardown_proven``, and the audit row records
-``contained=uncontained`` with its reason. stderr says so only where a scope
-was expected (Linux without a usable user session, a failed start, and every
-``off`` run); on macOS, where uncontained is normal, nothing new is printed.
+``contained=uncontained`` with its reason. stderr says so, before the payload
+starts and whether or not a slot is held, wherever a scope was expected (Linux
+without a usable user session, a failed start, and every ``off`` run); on
+macOS, where uncontained is normal, nothing new is printed.
 ``--require-scope`` / ``LOCAL_OPERATOR_HEAVY_SCOPE=require`` refuse with
 :data:`EXIT_NO_SCOPE` instead of degrading.
 
@@ -966,8 +967,8 @@ class Probe:
     here so :func:`scope_argv` can decide ``--expand-environment=`` without a
     subprocess per run. An AVAILABLE probe always carries it: an unknown
     version is reported as not capable (:data:`VERSION_UNKNOWN`), because the
-    flag can neither be guessed (pre-254 rejects it) nor left out (254+ then
-    rewrites the payload's argv).
+    flag can neither be guessed (pre-254 rejects it) nor left out (from 258
+    systemd-run then rewrites the payload's argv).
     """
 
     available: bool
@@ -982,13 +983,22 @@ class Probe:
 
 _PROBE_CACHE: list[Probe] = []
 
-#: The first systemd whose ``systemd-run`` has ``--expand-environment=``, ON by
-#: default: with ``--scope`` it expands ``$VAR``/``${VAR}`` and ``$$`` -> ``$``
-#: in the command argv before the payload runs. Earlier versions neither
-#: expand nor accept the flag.
+#: The first systemd whose ``systemd-run`` accepts ``--expand-environment=``.
+#: The flag is accepted since 254; it is ON by default for ``--scope`` from 258
+#: (v258 NEWS), when ``$VAR``/``${VAR}`` and ``$$`` -> ``$`` in the command
+#: argv are expanded by systemd-run, from its own environment, before the
+#: payload runs. We pass ``=no`` whenever the flag is accepted, so the answer
+#: never depends on which default a 254-257 build shipped. Earlier versions
+#: neither expand nor accept the flag.
 EXPAND_ENVIRONMENT_SINCE = 254
 #: Probe reason when ``systemd-run --version`` fails or does not parse.
 VERSION_UNKNOWN = "systemd-run-version-unknown"
+#: Probe reason when the throwaway trial scope (run's launcher options) fails.
+SCOPE_TRIAL_FAILED = "scope-trial-failed"
+#: ``heavy run``'s start-failure reason when ``systemd-run`` is no longer in
+#: :data:`SYSTEM_BIN_DIRS` at launch (PR #5071 S-1): never fall back to PATH.
+#: The bash path records the same ``<name>-not-in-system-dirs`` shape.
+LAUNCHER_NOT_IN_SYSTEM_DIRS = "systemd-run-not-in-system-dirs"
 _VERSION_LINE = re.compile(r"systemd (\d+)\b")
 
 
@@ -1063,15 +1073,19 @@ def _probe() -> Probe:
     if any(p.startswith(UNIT_PREFIX) and p.endswith(".scope") for p in own.split("/")):
         return Probe(False, "nested-in-heavy-scope", nested=True)
     # System directories only, never PATH (S-5a): the same lookup _run_quiet
-    # uses, so "found" here means the binary every later call will run.
-    if system_binary("systemd-run") is None:
+    # uses, so "found" here means the binary every later call will run. The
+    # resolved path itself answers --version AND runs the trial, and
+    # _run_scoped / the bash path launch system_binary("systemd-run") too
+    # (PR #5071 S-1, release condition 3): one binary from probe to launch.
+    launcher = system_binary("systemd-run")
+    if launcher is None:
         return Probe(False, "no-systemd-run")
     if system_binary("systemctl") is None:
         return Probe(False, "no-systemctl")
     # Read once per process, here, so scope_argv knows whether this systemd-run
     # rewrites argv ($VAR, $$) and must be told not to. Unknown fails closed:
     # the existing disclosed no-scope path, never a guessed flag.
-    code, text = _run_quiet(["systemd-run", "--version"], timeout=2.0)
+    code, text = _run_quiet([launcher, "--version"], timeout=2.0)
     version = parse_systemd_version(text) if code == 0 else None
     if version is None:
         return Probe(False, VERSION_UNKNOWN)
@@ -1092,12 +1106,14 @@ def _probe() -> Probe:
         return Probe(False, "no-user-cgroup")
     if "memory" not in delegated:
         return Probe(False, "memory-not-delegated")
+    # The trial carries the SAME launcher options every run will (PR #5071
+    # S-2), --expand-environment=no included at >= 254: a systemd-run that
+    # reports 254+ but rejects the flag then fails HERE, once, with a named
+    # reason, instead of failing every run's scope start.
     code, _ = _run_quiet(
         [
-            "systemd-run",
-            "--user",
-            "--scope",
-            "--quiet",
+            launcher,
+            *_launcher_options(version),
             "-p",
             "MemoryMax=64M",
             "-p",
@@ -1108,7 +1124,7 @@ def _probe() -> Probe:
         timeout=10.0,
     )
     if code != 0:
-        return Probe(False, "scope-trial-failed")
+        return Probe(False, SCOPE_TRIAL_FAILED)
     return Probe(True, systemd_version=version)
 
 
@@ -1133,6 +1149,18 @@ def unit_name(slot: int | None, pid: int, now: float) -> str:
     return f"{UNIT_PREFIX}{slot_part}-{int(pid)}-{int(now * 1000)}.scope"
 
 
+def _launcher_options(systemd_version: int | None) -> list[str]:
+    """The ``systemd-run`` options shared by every scope AND the probe's trial.
+
+    One helper so the trial exercises exactly what a run will pass (S-2). An
+    unknown version raises: see :func:`scope_argv`.
+    """
+    if systemd_version is None:
+        raise ValueError("systemd-run version unknown: --expand-environment= cannot be decided")
+    literal = ["--expand-environment=no"] if systemd_version >= EXPAND_ENVIRONMENT_SINCE else []
+    return ["--user", "--scope", "--quiet", *literal]
+
+
 def scope_argv(
     unit: str,
     limits: Limits,
@@ -1149,26 +1177,24 @@ def scope_argv(
     hiding the payload's real footprint from MemoryMax. The ceiling must mean
     RAM, so the scope may not swap at all.
 
-    ``--expand-environment=no`` on systemd >= 254 (``systemd_version``, from
-    the probe): from 254 ``systemd-run --scope`` expands ``$VAR``, ``${VAR}``
-    and ``$$`` in the command argv by default, on systemd's side before the
-    payload starts, so ``sh -c 'echo $$'`` ran as ``sh -c 'echo $'`` (hosted
-    gate 48581746478). A heavy payload's ``$VAR`` must come from its own shell
-    and env, not from systemd, so the argv stays literal.
-    Older versions do not expand and reject the flag, so it is never passed
-    there. An unknown version raises rather than guess: the probe already
-    reports such a host as not capable, so this is a programming error.
+    ``--expand-environment=no`` whenever ``systemd_version`` (from the probe)
+    accepts it: the flag is accepted since 254; it is on by default for
+    ``--scope`` from 258, when ``$VAR``, ``${VAR}`` and ``$$`` in the command
+    argv are expanded by systemd-run before the payload starts, so
+    ``sh -c 'echo $$'`` ran as ``sh -c 'echo $'`` (hosted gate 48581746478).
+    We pass ``=no`` whenever accepted. A heavy payload's ``$VAR`` must come
+    from its own shell and env, not from systemd-run, so the argv stays
+    literal. Older versions do not expand and reject the flag, so it is never
+    passed there. An unknown version raises rather than guess: the probe
+    already reports such a host as not capable, so this is a programming error.
+
+    ``argv[0]`` is the bare name; every caller replaces it with
+    :func:`system_binary`'s answer (the binary the probe read), never PATH.
     """
-    if systemd_version is None:
-        raise ValueError("systemd-run version unknown: --expand-environment= cannot be decided")
-    literal = ["--expand-environment=no"] if systemd_version >= EXPAND_ENVIRONMENT_SINCE else []
     memory = "infinity" if limits.memory_max_mb is None else f"{int(limits.memory_max_mb)}M"
     return [
         "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        *literal,
+        *_launcher_options(systemd_version),
         f"--unit={unit}",
         "-p",
         f"MemoryMax={memory}",
@@ -1590,6 +1616,11 @@ MEMORY_CAP_OFF = "memory-cap-off"
 OUTER_SCOPE = "outer-scope"
 SCOPE_START_FAILED = "scope-start-failed"
 SCOPE_START_TIMEOUT = "scope-start-timeout"
+SCOPE_SPAWN_FAILED = "scope-spawn-failed"
+#: Start timed out, the attempt was killed, and whether the trampoline had
+#: started the payload could not be proven (:attr:`StartReport.unconfirmed`):
+#: never a fallback run, which could run the payload twice.
+SCOPE_START_UNCONFIRMED = "scope-start-unconfirmed"
 #: Recorded when the host's RAM is unmeasurable: no half-RAM cap can be set,
 #: and the rule is that a scope is never above it, so none is made.
 HOST_MEMORY_UNKNOWN = "host-memory-unknown"
@@ -1712,12 +1743,21 @@ class StartReport:
     ``started_late``: nothing arrived before the timeout, the attempt was then
     killed, and the drain found an ``S`` line after all: the command DID start
     (and was killed), so it must never be spawned again uncontained.
+
+    ``unconfirmed``: timed out, killed, and the drain saw neither an ``S`` line
+    nor EOF within :data:`KILL_WAIT_S` (some process still holds the write
+    end). Whether the command started cannot be proven either way, so it is
+    never spawned again either (PR #5071 release condition 1). Only a timed-out
+    report with no ``S`` line AND a drain that reached EOF proves "never
+    started": every writer is then dead, and the trampoline writes ``S`` before
+    it execs the command.
     """
 
     cgroup: str | None
     errno: int | None
     timed_out: bool
     started_late: bool = False
+    unconfirmed: bool = False
 
 
 def read_report(
@@ -1729,9 +1769,12 @@ def read_report(
     """The start report from ``fd``; ``timeout`` defaults to :data:`SCOPE_START_TIMEOUT_S`.
 
     On a timeout ``on_timeout`` (the caller's kill of the attempt) runs FIRST,
-    and only then is the pipe drained without blocking: a trampoline that wrote
-    ``S`` between the deadline and the kill is seen, so its command is not run a
-    second time (PR #5026 m3).
+    and only then is the pipe drained: a trampoline that wrote ``S`` between
+    the deadline and the kill is seen, so its command is not run a second time
+    (PR #5026 m3). The drain returns at once on an ``S`` line (started: that
+    is definitive), else waits for EOF, which a SIGKILLed writer gives as it
+    dies, for at most :data:`KILL_WAIT_S` (the bound already allowed for a
+    SIGKILLed group to vanish). No ``S`` and no EOF by then: ``unconfirmed``.
     """
     cgroup, errno, timed_out = _read_report(
         fd, SCOPE_START_TIMEOUT_S if timeout is None else timeout
@@ -1740,16 +1783,7 @@ def read_report(
         return StartReport(cgroup, errno, False)
     if on_timeout is not None:
         on_timeout()
-    late = b""
-    try:
-        os.set_blocking(fd, False)
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            late += chunk
-    except (BlockingIOError, InterruptedError, OSError):
-        pass
+    late, eof = _drain_after_kill(fd, KILL_WAIT_S)
     late_cgroup, late_errno = _parse_report(late)
     started_late = late_cgroup is not None and cgroup is None
     return StartReport(
@@ -1757,7 +1791,35 @@ def read_report(
         errno if errno is not None else late_errno,
         True,
         started_late=started_late,
+        unconfirmed=cgroup is None and late_cgroup is None and not eof,
     )
+
+
+def _drain_after_kill(fd: int, bound: float) -> tuple[bytes, bool]:
+    """``(bytes read, reached EOF)``: stop at EOF, at the first ``S`` line, or at ``bound``."""
+    deadline = time.monotonic() + bound
+    data = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            # A COMPLETE S line (its newline read): a partial one could be a
+            # truncated cgroup path, so keep reading until the line ends.
+            if any(line.startswith(b"S") for line in data.split(b"\n")[:-1]):
+                return data, False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return data, False
+            if not selector.select(min(remaining, 0.5)):
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                return data, False
+            if not chunk:
+                return data, True
+            data += chunk
 
 
 def reset_failed(unit: str) -> None:
@@ -2289,8 +2351,9 @@ def run(
     lease.
 
     The caller is expected to have refused ``require`` already (before taking
-    a slot); here ``require`` only covers a scope that passed the probe but
-    then failed to start, which returns :data:`EXIT_NO_SCOPE` without running.
+    a slot); here ``require`` refuses again (defence in depth) and also covers
+    a scope that passed the probe but then provably failed to start: both
+    return :data:`EXIT_NO_SCOPE` without running the payload.
     """
     limits = limits if limits is not None else resolve_limits(argv, env)
     found = scope_probe if scope_probe is not None else probe()
@@ -2350,6 +2413,13 @@ def _run_guarded(
     reason = found.reason
     if mode(env) == "off":
         found, reason = Probe(False, OFF_BY_ENV), OFF_BY_ENV
+    if require and not found.available and not found.nested:
+        # The CLI refuses this before taking a slot (refuse_if_required); kept
+        # here too so no caller can reach an uncontained payload under
+        # ``require`` (release condition 2): refused, nothing spawned.
+        _disclose_refusal(out, reason)
+        refused = {**base, "contained": "refused", "uncontained_reason": reason}
+        return Outcome(EXIT_NO_SCOPE, False, refused)
     if found.available:
         outcome = _run_scoped(
             argv,
@@ -2387,8 +2457,8 @@ def _run_guarded(
             _disclose_refusal(out, reason)
             refused = {**base, "contained": "refused", "uncontained_reason": reason}
             return Outcome(EXIT_NO_SCOPE, False, refused)
-    if _discloses(found, reason, slot):
-        _disclose_uncontained(out, reason)
+    if _discloses(found, reason):
+        _disclose_uncontained(out, reason, slot)
     outcome = _run_group(
         argv,
         env=env,
@@ -2425,23 +2495,20 @@ def _expected_uncontained(reason: str) -> bool:
     return reason.startswith("platform-")
 
 
-def _discloses(found: Probe, reason: str, slot: int | None) -> bool:
+def _discloses(found: Probe, reason: str) -> bool:
     """Whether ``uncontained: <reason>`` goes to stderr for this run.
 
-    Only where containment was expected and is missing. ``off`` by env:
-    always, on every run, so a forgotten export never goes unnoticed. A
+    Wherever containment was expected and is missing, slot or not (PR #5071
+    S-4 / release condition 2: an uncontained run is never silent, and the
+    line is printed BEFORE the payload starts). ``off`` by env included. A
     platform without systemd (macOS): never (see :func:`_expected_uncontained`).
-    Nested in an outer heavy scope: never, it IS contained. Otherwise (Linux
-    without a usable user session, a scope that failed to start) only with a
-    slot actually held: the line promises the slot is held until the group is
-    empty, which is false with the queue off (that run prints its own "heavy
-    jobs:" line and takes no slot, and no audit row is written either).
+    Nested in an outer heavy scope: never, it IS contained. Whether a slot is
+    held only picks the wording (see :func:`_disclose_uncontained`): the line
+    used to be withheld with no slot because it promised a held slot.
     """
     if reason == OFF_BY_ENV:
         return True
-    if found.nested or _expected_uncontained(reason):
-        return False
-    return slot is not None
+    return not (found.nested or _expected_uncontained(reason))
 
 
 def _report_end(out: IO[str], outcome: Outcome, limits: Limits) -> None:
@@ -2470,11 +2537,16 @@ def _report_end(out: IO[str], outcome: Outcome, limits: Limits) -> None:
     print(tr("cli.services_heavy")(line), file=out, flush=True)
 
 
-def _disclose_uncontained(out: IO[str], reason: str) -> None:
+def _disclose_uncontained(out: IO[str], reason: str, slot: int | None) -> None:
+    """``uncontained: <reason>``; the "slot is held" clause only when one IS held."""
     from local_operator.i18n.keys import cli_services_heavy as copy
     from local_operator.i18n.text import tr
 
-    print(tr("cli.services_heavy")(copy.uncontained(reason=reason)), file=out, flush=True)
+    if slot is None:
+        line = copy.uncontained_no_slot(reason=reason)
+    else:
+        line = copy.uncontained(reason=reason)
+    print(tr("cli.services_heavy")(line), file=out, flush=True)
 
 
 def _disclose_refusal(out: IO[str], reason: str) -> None:
@@ -2533,6 +2605,15 @@ def _run_scoped(
     guardian: _Guardian | None = None,
 ) -> Outcome | str:
     """The scope path; a ``str`` (the reason) when the scope never started."""
+    # The launcher is the system-dir binary the probe read --version from and
+    # trialled, by absolute path, exactly like the bash path (PR #5071 S-1): a
+    # bare "systemd-run" would resolve through the PATH in ``env``, so a
+    # PATH-planted systemd-run (one that ignores --expand-environment=no, say)
+    # would run the scope instead. Gone since the probe: the existing
+    # start-failure path (disclosed in auto, refused under require), never PATH.
+    launcher = system_binary("systemd-run")
+    if launcher is None:
+        return LAUNCHER_NOT_IN_SYSTEM_DIRS
     unit = unit_name(slot, os.getpid(), time.time())
     if guardian is not None:
         # Armed BEFORE the spawn: the unit name is all the guardian needs, so
@@ -2541,35 +2622,54 @@ def _run_scoped(
     read_fd, write_fd = os.pipe()
     try:
         try:
+            command = scope_argv(unit, limits, write_fd, argv, systemd_version=systemd_version)
+            command[0] = launcher
             proc = subprocess.Popen(
-                scope_argv(unit, limits, write_fd, argv, systemd_version=systemd_version),
+                command,
                 stdin=stdin,
                 pass_fds=(*pass_fds, write_fd),
                 start_new_session=True,
                 env=dict(env),
             )
         except OSError:
-            return "scope-spawn-failed"
+            return SCOPE_SPAWN_FAILED
         finally:
             os.close(write_fd)
         on_spawn(proc)
-        cgroup, errno, timed_out = _read_report(read_fd, SCOPE_START_TIMEOUT_S)
-    finally:
-        os.close(read_fd)
-    if cgroup is None:
-        # Nothing was written: the trampoline never ran inside a scope, so the
-        # payload never started. Make sure systemd-run itself is gone.
-        if timed_out and proc.poll() is None:
+
+        def kill_attempt() -> None:
+            # FIRST the kill, THEN read_report drains the pipe: an S line the
+            # trampoline wrote between the deadline and the kill is still seen
+            # (the bash path's PR #5026 m3, now shared by heavy run).
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+        report = read_report(read_fd, SCOPE_START_TIMEOUT_S, on_timeout=kill_attempt)
+    finally:
+        os.close(read_fd)
+    cgroup, errno = report.cgroup, report.errno
+    if cgroup is None and not report.unconfirmed:
+        # PROVEN never started: no S line, and the pipe reached EOF, so every
+        # writer is gone, and the trampoline writes S before it execs the
+        # payload. Only this case returns a reason, i.e. may fall back and run
+        # the payload uncontained (PR #5071 release condition 1).
         proc.wait()
         # A scope systemd registered but whose process died before reporting
         # ends as a FAILED unit that stays loaded (and piles up across runs);
         # clear it. A no-op when systemd never created the unit.
         _run_quiet(["systemctl", "--user", "reset-failed", unit])
-        return "scope-start-timeout" if timed_out else "scope-start-failed"
+        return SCOPE_START_TIMEOUT if report.timed_out else SCOPE_START_FAILED
+    # Started (S line), possibly only after the start timeout killed it, or
+    # unconfirmed (timed out, killed, no S and no EOF): never run the payload
+    # a second time. Hold what is left like any started run; the row names
+    # the start failure, if any, that ended it.
+    start_failure: str | None = None
+    if report.unconfirmed:
+        start_failure = SCOPE_START_UNCONFIRMED
+    elif report.started_late:
+        start_failure = SCOPE_START_TIMEOUT
     on_empty: Callable[[], None] | None = None
     if not cgroup or not cgroup.endswith("/" + unit):
         # Started, but not in the scope we asked for: nothing about its cgroup
@@ -2577,7 +2677,7 @@ def _run_scoped(
         # Only THEN is the group the guardian's to stop (armed here, not for
         # every scope: PR #5071 S-2), and disarmed once _hold sees it empty.
         tracker: _ScopeTracker | _GroupTracker = _GroupTracker(proc.pid)
-        reason: str | None = "scope-cgroup-mismatch"
+        reason: str | None = start_failure if report.unconfirmed else "scope-cgroup-mismatch"
         if guardian is not None:
             guardian.arm_group(proc.pid)
             on_empty = functools.partial(guardian.disarm_group, proc.pid)
@@ -2597,6 +2697,8 @@ def _run_scoped(
     audit = {"unit": unit, **held.audit}
     if reason is not None:
         audit.update(contained="uncontained", uncontained_reason=reason)
+    if start_failure is not None:
+        audit["start_failure"] = start_failure
     if errno is not None:
         return Outcome(_spawn_error(out, argv[0], errno), False, audit)
     return Outcome(held.returncode, True, audit)
