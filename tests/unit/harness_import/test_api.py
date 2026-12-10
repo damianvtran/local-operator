@@ -129,11 +129,16 @@ def test_chatgpt_desktop_lists_hostile_unicode_and_localizes_warning_details(iso
         assert client.get(f"{base}/sessions?source=chatgpt").status_code == 401
         sources = client.get(f"{base}/sources", headers=headers)
         assert sources.status_code == 200 and bad_name not in sources.text
+        chatgpt_source = next(
+            row for row in sources.json()["result"]["sources"] if row["source"] == "chatgpt"
+        )
+        assert chatgpt_source["root"] == "imports/inbox/chatgpt"
         sessions = client.get(f"{base}/sessions?source=chatgpt", headers=headers)
         assert sessions.status_code == 200
         rows = {row["source_id"]: row for row in sessions.json()["result"]["sessions"]}
         assert rows["paper-fold"]["title"] == "Lone high � next to real emoji 😀"
         assert rows["paper-cut"]["title"] == "Paper shapes"
+        assert all(row["path"] == f"imports/inbox/chatgpt/{fixture.name}" for row in rows.values())
         assert unicode_copy in rows["paper-fold"]["warnings"]
         sessions_before = set((config / "sessions").glob("*"))
         preview = client.post(f"{base}/preview", json=body, headers=headers)
@@ -149,13 +154,14 @@ def test_chatgpt_desktop_lists_hostile_unicode_and_localizes_warning_details(iso
         started = client.post(f"{base}/jobs", json=body, headers=headers)
         assert started.status_code == 200
         job_path = f"{base}/jobs/{started.json()['result']['job_id']}"
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = time.monotonic() + 10
+        while True:
             polled = client.get(job_path, headers=headers)
             assert polled.status_code == 200
             outcome = polled.json()["result"]
             if outcome["state"] in ("done", "failed", "cancelled"):
                 break
+            assert time.monotonic() < deadline, f"Import did not finish: {outcome['state']}"
             time.sleep(0.02)
         assert outcome["state"] == "done"
         assert archive_copy in [row["message"] for row in outcome["result"]["warnings"]]

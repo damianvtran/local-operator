@@ -14,6 +14,8 @@ from rich.text import Text
 from local_operator.harness_import import store
 from local_operator.harness_import.jobs import JOBS
 from local_operator.i18n import catalogues, resolve
+from local_operator.i18n.keys import wire_harness_import_detail
+from local_operator.i18n.messages import render
 from local_operator.i18n.text import active_locale, set_active_locale
 from local_operator.paths import config_dir
 from local_operator.slash_commands import SLASH_COMMANDS, slash_command_for
@@ -126,7 +128,9 @@ async def test_chatgpt_preview_fits_localized_details_without_splitting_digits(
             await pilot.pause()
             view = app.query_one(HarnessImportView)
             await settle(
-                pilot, lambda: view._state == "preview", what="ChatGPT preview with details",
+                pilot,
+                lambda: view._state == "preview",
+                what="ChatGPT preview with details",
                 workers=("harness-import",),
             )
             await pilot.pause()
@@ -149,6 +153,50 @@ async def test_chatgpt_preview_fits_localized_details_without_splitting_digits(
             assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
     finally:
         set_active_locale(before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("locale", "size"), [("en", (100, 30)), ("es", (60, 24))])
+async def test_chatgpt_empty_inventory_shows_localized_cause_without_import(
+    monkeypatch, locale, size
+) -> None:
+    root = config_dir() / "imports" / "inbox" / "chatgpt"
+    root.mkdir(parents=True)
+    name = "conversations-001.json"
+    (root / name).write_text('[{"title":"PRIVATE PARSER CONTEXT"', encoding="utf-8")
+    locale_before = active_locale()
+    jobs_before = set(JOBS.jobs)
+    monkeypatch.setenv("LOP_LANG", locale)
+    message = wire_harness_import_detail.chatgpt_archive_unreadable(file=name)
+    expected = render(message.code, message.params, locale=locale)
+    if locale != "en":
+        assert expected != render(message.code, message.params, locale="en")
+    try:
+        app = OperatorApp(lambda: _factory(FakeSession()))
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            set_active_locale(locale)
+            app._run_slash_command("/import run chatgpt all")
+            await pilot.pause()
+            view = app.query_one(HarnessImportView)
+            await settle(
+                pilot,
+                lambda: view._state == "empty",
+                what="ChatGPT empty inventory with the cause",
+                workers=("harness-import",),
+            )
+            await pilot.pause()
+            plain = _plain(view._body_text)
+            rendered = "\n".join(row.text for row in app.screen._compositor.render_strips())
+            assert expected in plain and expected in rendered
+            assert "PRIVATE PARSER CONTEXT" not in rendered and str(root) not in rendered
+            assert not view._hint_enter.display and view._hint_esc.display
+            assert view._request is None and view._preview is None and not view._selected
+            await pilot.press("space", "a", "enter", "enter")
+            assert view._state == "empty" and set(JOBS.jobs) == jobs_before
+            assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
+    finally:
+        set_active_locale(locale_before)
 
 
 @pytest.mark.asyncio

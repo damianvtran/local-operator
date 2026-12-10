@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from collections import Counter
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from local_operator.harness_import.service import (
     target_session_id,
 )
 from local_operator.harness_import.sources import chatgpt
+from local_operator.harness_import.sources.base import UnsupportedBody
 from local_operator.harness_import.types import ImportRequest
 from local_operator.resume import stored_session_title
 from local_operator.session.creation import session_created_at
@@ -184,9 +186,7 @@ async def test_scans_bounded_chunks_and_seeks_only_one_record_per_mapped_row(sta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "bad_tail", [b",]", b"] trailing", b', {"broken":[1}}]', b", NaN]", None]
-)
+@pytest.mark.parametrize("bad_tail", [b",]", b"] trailing", b', {"broken":[1}}]', b", NaN]", None])
 async def test_bad_stream_never_shadows_healthy_duplicate(staged, monkeypatch, bad_tail):
     config, archive, records = staged
     _write(archive, records)
@@ -222,7 +222,7 @@ async def test_framed_oversized_record_only_skips_itself(staged, monkeypatch):
     too_large = {
         **records[0],
         "id": "oversized",
-        "padding": {'quoted delimiters': '\\"]}' * limit, 'nested': [True, {}]},
+        "padding": {"quoted delimiters": '\\"]}' * limit, "nested": [True, {}]},
     }
     _write(archive, [records[0], too_large, records[1]])
     before = archive.read_bytes()
@@ -231,11 +231,92 @@ async def test_framed_oversized_record_only_skips_itself(staged, monkeypatch):
     assert preview.total_sessions == 2 and preview.total_messages == 4
     result = await importer.import_sessions(_REQUEST)
     assert result.messages == 4 and {row.source_id for row in result.sessions} == {
-        "paper-fold", "paper-cut"
+        "paper-fold",
+        "paper-cut",
     }
     (warning,) = result.warnings
     assert warning.code == "archive_record_oversized" and f"{limit} byte" in warning.message
     assert archive.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("between_key_and_value", "tail", "valid"),
+    [
+        (b" ", b'"}', False),  # balanced but missing a colon, even before the cap
+        (b":", b'\xff"}', False),  # a byte past the cap is still part of the shard
+        (b":", b'\xf0\x9f\x98\x80","nested":[null,{},-0.25e+12]}', True),
+    ],
+    ids=["missing-colon", "invalid-utf8", "valid-over-cap"],
+)
+async def test_oversized_record_cannot_make_a_malformed_shard_authoritative(
+    staged, monkeypatch, between_key_and_value, tail, valid
+):
+    config, archive, records = staged
+    newer = copy.deepcopy(records[0])
+    newer["update_time"] += 1
+    _answer(newer)["fallbackMarkdown"] = "NEWER SYNTHETIC BODY"
+    _write(archive, [records[0]])
+    sibling = archive.with_name("conversations-001.json")
+    with sibling.open("wb") as out:
+        out.write(b"[" + json.dumps(newer).encode() + b',{"padding"' + between_key_and_value + b'"')
+        padding = b"x" * chatgpt._SCAN_CHUNK_BYTES
+        for _ in range(store.MAX_LINE_BYTES // len(padding) + 1):
+            out.write(padding)
+        out.write(tail + b"," + json.dumps(records[1]).encode() + b"]")
+    assert sibling.stat().st_size > 16 * 1024 * 1024
+
+    decode = chatgpt._decode_record
+
+    def decode_bounded(body):
+        assert len(body) <= store.MAX_LINE_BYTES
+        return decode(body)
+
+    monkeypatch.setattr(chatgpt, "_decode_record", decode_bounded)
+    result = await HarnessImportService(config).import_sessions(_REQUEST)
+    assert result.state == "done"
+    (warning,) = result.warnings
+    fold = next(row for row in result.sessions if row.source_id == "paper-fold")
+    target = config / "sessions" / fold.target_session_id
+    if valid:
+        assert {row.source_id for row in result.sessions} == {"paper-fold", "paper-cut"}
+        assert warning.code == "archive_record_oversized"
+        assert _history(target)[-1] == ("assistant", "NEWER SYNTHETIC BODY")
+    else:
+        assert [row.source_id for row in result.sessions] == ["paper-fold"]
+        assert warning.code == "archive_unreadable"
+        assert "NEWER SYNTHETIC BODY" not in warning.message
+        assert not any("Duplicate" in warning for warning in fold.warnings)
+        assert _history(target)[-1] == ("assistant", "Fold **once** (`a < b`).")
+
+
+@pytest.mark.parametrize(
+    ("body", "valid"),
+    [
+        (b'{"\xf0\x9f\x98\x80":[true,false,null,0,-1.2E-3,[],{},"\\uD800\\/\\t"]}', True),
+        (b'"quoted\\" backslash\\\\ escaped-control\\n"', True),
+        (b'["\xf0\x9f\x98\xff"]', False),
+        (b'["\xed\xa0\x80"]', False),  # raw UTF-8 surrogate, unlike a JSON escape
+        (b'["\x01"]', False),
+        (b'["\\q"]', False),
+        (b'["\\u12z4"]', False),
+        (b"[1e+]", False),
+        (b"[1.]", False),
+        (b"[01]", False),
+        (b"[NaN]", False),
+        (b"[nullfalse]", False),
+        (b"[1,]", False),
+        (b'{"x":[],}', False),
+        (b'{"x":{} "y":true}', False),
+    ],
+)
+def test_skipped_record_grammar_across_byte_boundaries(monkeypatch, body, valid):
+    monkeypatch.setattr(chatgpt, "_SCAN_CHUNK_BYTES", 1)
+    if valid:
+        chatgpt._validate_skipped_record(io.BytesIO(body), 0, len(body))
+    else:
+        with pytest.raises(UnsupportedBody, match="Unreadable conversation JSON"):
+            chatgpt._validate_skipped_record(io.BytesIO(body), 0, len(body))
 
 
 @pytest.mark.asyncio
@@ -369,7 +450,8 @@ async def test_replaced_archive_after_fingerprint_cannot_replay_new_bytes(staged
     monkeypatch.setattr(chatgpt.ChatGPTAdapter, "snapshot_fingerprint", replace_after_fingerprint)
     result = await HarnessImportService(config).import_sessions(_REQUEST)
     assert {row.source_id: row.outcome for row in result.sessions} == {
-        "paper-fold": "failed", "paper-cut": "imported"
+        "paper-fold": "failed",
+        "paper-cut": "imported",
     }
     (warning,) = result.warnings
     assert warning.code == "import_failed" and "changed" in warning.message

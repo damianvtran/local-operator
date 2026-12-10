@@ -26,6 +26,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,15 @@ class HarnessImportService:
             return list(rows)
 
         return await asyncio.to_thread(detect)
+
+    async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
+        """Give the terminal the staged ChatGPT rows and warnings from one scan."""
+        adapter = self.adapters.get(source)
+        if source == "chatgpt" and isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            return scan.sessions, scan.warnings
+        # Preserve the ordinary listing policy for all other adapters.
+        return await self.list_sessions(source), []
 
     async def list_sessions(
         self, source: str, *, include_subagents: bool = False
@@ -355,7 +365,7 @@ class HarnessImportService:
                     # Full paths, internal digests and staged text stay private.
                     message = ImportDiagnostic(
                         "Staged conversation changed since preview; preview it again.",
-                        _import_details.chatgpt_archive_changed(file=session.source_id),
+                        partial(_import_details.chatgpt_archive_changed, file=session.source_id),
                     )
                     outcome = SessionResult(
                         source=adapter.source,
@@ -578,7 +588,7 @@ class HarnessImportService:
             outcome.outcome = "failed"
             diagnostic = f"{type(exc).__name__}: {exc}"
             if exc.args and isinstance(exc.args[0], ImportDiagnostic):
-                diagnostic = ImportDiagnostic(diagnostic, exc.args[0].display)
+                diagnostic = ImportDiagnostic(diagnostic, exc.args[0].key)
             outcome.warnings.append(diagnostic)
             result.warnings.append(
                 ImportWarning(
