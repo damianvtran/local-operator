@@ -4566,6 +4566,19 @@ class _AttachmentProfileReadError(OSError):
     """Strict profile resolution could not read a definition, before applying it."""
 
 
+def _team_follow_in_memory(session: Any) -> bool:
+    """Whether a session life already holds team-follow state (a receipt or a refusal).
+
+    A deleted or unreadable binding never downgrades that: both §5 gates OR
+    this with the on-disk verdict (review round 2, SEC MAJOR-5 / REV MAJOR-A).
+    Module-level so the dispatch gate reads it off any owner it is bound to.
+    """
+    authority = getattr(session, "_team_authority", None)
+    return (authority is not None and getattr(authority, "follow", None) is not None) or getattr(
+        session, "_team_follow_state", None
+    ) is not None
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -11786,7 +11799,7 @@ class Session:
         # in-memory restore result: a registry gap at open leaves no follow
         # state in memory while the receipt is on disk (review R3 / SEC M1).
         on_disk = managed_binding(directory) if directory is not None else None
-        if on_disk is None and self._team_follow_state is None:
+        if on_disk is None and not _team_follow_in_memory(self):
             return
         self._reconcile_team_follow()
         authority = getattr(self, "_team_authority", None)
@@ -11820,13 +11833,16 @@ class Session:
         sessions return without importing the follow module.
         """
         directory = getattr(self._transcript, "directory", None)
-        if directory is None:
-            return
         from local_operator.network.move_team import managed_binding
 
-        binding = managed_binding(directory)
+        binding = managed_binding(directory) if directory is not None else None
         if binding is None:
-            return
+            if not _team_follow_in_memory(self):
+                return
+            # Memory says managed but the disk shows nothing (the binding was
+            # deleted under a warm session): deny, never fall back to unmanaged
+            # (review round 2, REV MAJOR-A).
+            binding = {}
         from local_operator.network import team_follow_adoption as follow
         from local_operator.session.errors import AttachmentUnavailable
 
@@ -11837,7 +11853,7 @@ class Session:
             receipt = follow.receipt_of(binding)
             if receipt is None:
                 raise follow.TeamFollowRefused("a fresh checked bind is required here")
-            follow.require_own_session(receipt, directory)
+            follow.require_own_session(receipt, cast(Path, directory))
             if not follow.enabled():
                 raise follow.TeamFollowRefused("team follow is disabled on this device")
             follow.require_handoff_ordering(receipt)
@@ -40746,6 +40762,10 @@ class Session:
         Safe to call mid-turn, and the pairing below is what makes that true —
         see :meth:`_wire_legal_snapshot`.
         """
+        # An aside is a provider send under this session's (possibly managed)
+        # team context: the same §5 gate as a turn's send (review round 2,
+        # SEC MINOR-6). A no-op for unmanaged sessions.
+        self._deny_unordered_managed_work()
         blocks, messages = await self._read_only_prompt(turns)
         request = ChatRequest(
             model=self._model,

@@ -3071,12 +3071,22 @@ def managed_binding(directory: Path) -> dict[str, Any] | None:
     """The ON-DISK binding when it is managed by team follow, else ``None``.
 
     Managed means a receipt (any shape: a malformed one is still managed, so it
-    denies rather than runs) or the rebind marker. Read from disk on every
+    denies rather than runs), the rebind marker, or, with the switch on, a
+    binding that cannot be read (returned as ``{}``). Read from disk on every
     call: the execution gates must not trust in-memory restore state, which a
     transient registry failure can leave empty (review R3 / SEC MAJOR-1).
     Never imports the follow module, so unmanaged sessions keep flag-off parity.
     """
     expected = _local_binding(directory)
+    if expected is _UNREADABLE_STAMP:
+        # An unreadable binding (EACCES, invalid JSON, wrong shape) cannot
+        # prove the session is UNmanaged, so with the switch on it counts as
+        # managed and every gate denies (review round 2, SEC MAJOR-5). The
+        # switch is read without importing the follow module, so with it off
+        # this stays ``None`` and behaviour is exactly main's.
+        from local_operator import teams as teams_switch
+
+        return {} if teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED else None
     if isinstance(expected, dict) and (
         _FOLLOW_KEY in expected or expected.get(_REBIND_KEY) is True
     ):

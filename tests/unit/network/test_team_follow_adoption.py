@@ -1422,3 +1422,291 @@ async def test_adoption_carries_explicit_local_unchanged(mesh):
         assert cold._team_authority is not None and not cold._team_authority.explicit_local
     finally:
         await cold.dispose()
+
+
+# ===========================================================================
+# Review round 2 regressions (#5060): unreadable bindings, asides, retirement.
+# ===========================================================================
+
+_CORRUPTIONS = ["deleted", "chmod000", "invalid_json", "wrong_shape"]
+
+
+def _corrupt(m: Mesh, how: str) -> None:
+    """Make the session's on-disk binding absent or unreadable, one way each."""
+    path = session_dir(m) / move_team.LOCAL_BINDING_NAME
+    if how == "deleted":
+        path.unlink()
+    elif how == "chmod000":
+        import os
+
+        if sys.platform == "win32" or os.geteuid() == 0:
+            pytest.skip("permission bits do not deny this reader")
+        path.chmod(0)
+    elif how == "invalid_json":
+        path.write_text("{not json", "utf-8")
+    else:
+        path.write_text(json.dumps({"other": 1}), "utf-8")
+
+
+# --- SEC MAJOR-5 / REV MAJOR-A: an unreadable or deleted binding never opens a gate ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", _CORRUPTIONS)
+async def test_unreadable_binding_keeps_the_provider_send_closed(mesh, monkeypatch, how):
+    assert create(mesh)
+    stream = ScriptedStream([[StreamEndEvent(stop_reason="stop")]] * 4)
+    warm = session(mesh)
+    warm._stream_fn = stream
+    assert warm.active_team is not None and warm._team_authority is not None
+    # Admission bypassed, and the binding goes bad AFTER the turn-start restore:
+    # only the gate at the send itself stands between the turn and the model.
+    monkeypatch.setattr(Session, "_require_team_follow_handoff", lambda self: None)
+    real = Session._reresolve_unresolved_attachment
+    corrupted: list[bool] = []
+
+    def then_corrupt(self: Session) -> Any:
+        result = real(self)
+        if not corrupted:  # Once: the hook can run again within the turn.
+            _corrupt(mesh, how)
+            corrupted.append(True)
+        return result
+
+    monkeypatch.setattr(Session, "_reresolve_unresolved_attachment", then_corrupt)
+    try:
+        message = Message(role="user", content=[TextContent(text="continue")])
+        try:
+            await warm._run_turn([message], opener="continuation")
+        except AttachmentUnavailable:
+            pass
+        assert stream.requests == []
+    finally:
+        await warm.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", _CORRUPTIONS)
+async def test_unreadable_binding_keeps_child_start_closed(mesh, monkeypatch, how):
+    from local_operator.harness import subagent
+
+    assert create(mesh)
+    parent = session(mesh)
+    assert parent._team_authority is not None and parent._team_authority.follow is not None
+    _corrupt(mesh, how)
+    built: list[Any] = []
+
+    async def spy(**kwargs: Any) -> Any:
+        built.append(kwargs)
+        raise RuntimeError("child built")
+
+    monkeypatch.setattr(subagent, "_build_child_session", spy)
+    try:
+        runner = subagent._make_runner(
+            label="child",
+            effective_prompt="do it",
+            parent_session=parent,
+            jobs_manager=cast(Any, SimpleNamespace(get=lambda _id: None)),
+            model_spec=None,
+        )
+        with pytest.raises(AttachmentUnavailable):
+            await runner("job-1", None, lambda _text: None)
+        assert built == []
+    finally:
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", _CORRUPTIONS)
+async def test_unreadable_binding_refuses_a_full_prompt(mesh, how):
+    assert create(mesh)
+    stream = ScriptedStream([[StreamEndEvent(stop_reason="stop")]] * 4)
+    warm = session(mesh)
+    warm._stream_fn = stream
+    assert warm.active_team is not None
+    _corrupt(mesh, how)
+    try:
+        with pytest.raises((AttachmentUnavailable, move_team.TeamIdentityRefused)):
+            await warm.prompt("managed work")
+        assert stream.requests == []
+    finally:
+        await warm.dispose()
+
+
+def _bare_gate_owner(directory: Path) -> Any:
+    """Just what the dispatch gate reads: nothing managed in memory."""
+    return SimpleNamespace(
+        _transcript=SimpleNamespace(directory=directory),
+        _team_authority=None,
+        _team_follow_state=None,
+        active_team=None,
+        _unresolved_team=None,
+    )
+
+
+def test_unreadable_binding_with_the_switch_on_denies_without_memory(mesh):
+    assert create(mesh)
+    _corrupt(mesh, "invalid_json")
+    with pytest.raises(AttachmentUnavailable):
+        Session._deny_unordered_managed_work(_bare_gate_owner(session_dir(mesh)))
+
+
+_SWITCH_OFF_PROBE = r"""
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+directory = Path(sys.argv[1]) / "sessions" / "000000000009"
+directory.mkdir(parents=True)
+from local_operator import teams
+from local_operator.network import move_team
+from local_operator.session.session import Session
+
+assert teams._TEAM_FOLLOW_PUBLICATION_ENABLED is False
+(directory / move_team.LOCAL_BINDING_NAME).write_text("{not json", "utf-8")
+owner = SimpleNamespace(
+    _transcript=SimpleNamespace(directory=directory),
+    _team_authority=None,
+    _team_follow_state=None,
+    active_team=None,
+    _unresolved_team=None,
+)
+print("binding", move_team.managed_binding(directory))
+print("gate", Session._deny_unordered_managed_work(owner))
+print("IMPORTED" if "local_operator.network.team_follow_adoption" in sys.modules else "CLEAN")
+"""
+
+
+def test_switch_off_unreadable_binding_is_unchanged_and_imports_nothing(tmp_path):
+    import os
+    import subprocess
+
+    env = {**os.environ, "HOME": str(tmp_path), "LOCAL_OPERATOR_CONFIG_DIR": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-c", _SWITCH_OFF_PROBE, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=env,
+    )
+    lines = done.stdout.strip().splitlines()
+    assert lines == ["binding None", "gate None", "CLEAN"], done.stdout + done.stderr[-2000:]
+
+
+# --- SEC MINOR-6: an aside is a provider send under the managed context ---
+
+
+@pytest.mark.asyncio
+async def test_aside_on_a_managed_session_sends_nothing(mesh):
+    assert create(mesh)
+    stream = ScriptedStream([[StreamEndEvent(stop_reason="stop")]] * 4)
+    warm = session(mesh)
+    warm._stream_fn = stream
+    try:
+        with pytest.raises(AttachmentUnavailable):
+            await warm.complete_aside([Message(role="user", content=[TextContent(text="btw?")])])
+        assert stream.requests == []
+    finally:
+        await warm.dispose()
+
+
+# --- REV MINOR-3: the rebind marker alone makes a binding managed, and denies ---
+
+
+def _forked_child(m: Mesh) -> Path:
+    child = m.home_root / "sessions" / "0000000000f3"
+    child.mkdir(parents=True)
+    write_session_attachment(child, agent="", team="audit", goal="")
+    move_team.inherit_fork_binding(session_dir(m), child)
+    return child
+
+
+def test_rebind_marker_alone_is_a_managed_binding(mesh):
+    assert create(mesh)
+    child = _forked_child(mesh)
+    managed = move_team.managed_binding(child)
+    assert managed is not None and follow.FOLLOW_KEY not in managed
+
+
+def test_gate_denies_a_marker_without_a_receipt(mesh):
+    assert create(mesh)
+    child = _forked_child(mesh)
+    with pytest.raises(AttachmentUnavailable):
+        Session._deny_unordered_managed_work(_bare_gate_owner(child))
+
+
+# --- REV MAJOR-B: a retired chain is a tombstone, not a permanent block ---
+
+
+def _retire(m: Mesh) -> str:
+    cid = receipt(m).chain_id
+    follow.retire(m.home_root, cid)
+    return cid
+
+
+def _enrol_fresh(m: Mesh, name: str, raw: dict[str, Any]) -> Path:
+    target = m.home_root / "sessions" / name
+    assert bind_session_attachment(
+        target,
+        agent="",
+        team="audit",
+        root=m.home_root,
+        follow_offer={"offer": raw, "create_key": CREATE_KEY, "requester": m.head.device_id},
+    )
+    return target
+
+
+def test_fresh_enrolment_on_the_same_baseline_after_retire(mesh):
+    assert create(mesh)
+    old = receipt(mesh)
+    cid = _retire(mesh)
+    fresh = _enrol_fresh(mesh, "0000000000a1", offer(mesh, binding_id="after-retire"))
+    renewed = follow.parse_receipt(
+        json.loads((fresh / move_team.LOCAL_BINDING_NAME).read_text("utf-8"))[move_team.KEY][
+            follow.FOLLOW_KEY
+        ]
+    )
+    state = follow.load_chain(mesh.home_root, cid)
+    assert renewed.chain_id == cid and state is not None and state.denied is None
+    assert follow.accepted_image(mesh.home_root, renewed)[0] == 0
+    # The tombstoned incarnation is not revived: its receipt never resolves again.
+    with pytest.raises(TeamFollowRefused):
+        follow.accepted_image(mesh.home_root, old)
+
+
+def test_fresh_enrolment_on_a_new_baseline_after_retire(mesh):
+    assert create(mesh)
+    cid = _retire(mesh)
+    base = mesh.evidence.baseline
+    other = FollowBaseline(scope=base.scope, seed_receipt=commitment("reseed"), image=base.image)
+    fresh = _enrol_fresh(mesh, "0000000000a2", offer(mesh, baseline=other, binding_id="new-base"))
+    renewed = follow.parse_receipt(
+        json.loads((fresh / move_team.LOCAL_BINDING_NAME).read_text("utf-8"))[move_team.KEY][
+            follow.FOLLOW_KEY
+        ]
+    )
+    assert renewed.chain_id != cid
+    # A genuine proof on the retired lineage is refused and touches neither chain.
+    save(mesh, description="After")
+    retired_before = follow.chain_path(mesh.home_root, cid).read_bytes()
+    live_before = follow.chain_path(mesh.home_root, renewed.chain_id).read_bytes()
+    assert follow.observe(mesh.home_root, outbox(mesh)[0]) == "denied"
+    assert follow.chain_path(mesh.home_root, cid).read_bytes() == retired_before
+    assert follow.chain_path(mesh.home_root, renewed.chain_id).read_bytes() == live_before
+    assert follow.interest(mesh.home_root) == {renewed.chain_id: 0}
+    # ... and the new lineage is followed: the tombstone beside it is no
+    # "conflicting baseline".
+    step = _publication(mesh, "After").model_copy(update={"predecessor_id": other.predecessor_id()})
+    assert follow.observe(mesh.home_root, sign(mesh, step, _image(mesh, "After"))) == "accepted"
+    assert follow.interest(mesh.home_root) == {renewed.chain_id: 1}
+
+
+def test_proof_to_a_retired_chain_is_refused(mesh):
+    assert create(mesh)
+    cid = _retire(mesh)
+    save(mesh, description="After")
+    before = follow.chain_path(mesh.home_root, cid).read_bytes()
+    assert follow.observe(mesh.home_root, outbox(mesh)[0]) == "denied"
+    assert follow.chain_path(mesh.home_root, cid).read_bytes() == before
+    with pytest.raises(TeamFollowRefused):
+        follow.accepted_image(mesh.home_root, receipt(mesh))
