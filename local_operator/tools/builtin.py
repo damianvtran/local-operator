@@ -37183,6 +37183,19 @@ def _row_model(comms: Any, job_id: str) -> tuple[str, bool | None]:
     return str(getattr(job, "model_label", None) or ""), owns if isinstance(owns, bool) else None
 
 
+def _teamless_whose(born: str) -> str:
+    """``team <name>'s`` for a teamless resume's copy, or generic when unknown.
+
+    ``born`` is the recorded birth team (roster sidecar), so it is rendered
+    only when ``subagent.shown_team_name`` (the restore notice's bound) passes
+    it; a legacy row (no name) or a malformed one reads generically.
+    """
+    from local_operator.harness.subagent import shown_team_name
+
+    shown = shown_team_name(born)
+    return f"team {shown}'s" if shown else "its former team's"
+
+
 def _resumed_line(
     comms: Any,
     label: str,
@@ -37210,6 +37223,14 @@ def _resumed_line(
     it really did run.
     """
     line = f"- {label} ({from_id}): resumed as job {new_job_id}"
+    # A TEAMLESS resume (its team is not attached on this session) is said on
+    # the receipt itself: the parent must not read the child's next result as
+    # work done under that team's brief.
+    teamless_of = getattr(comms, "teamless_state", None)
+    state = teamless_of(new_job_id) if callable(teamless_of) and new_job_id else None
+    teamless, born = state if isinstance(state, tuple) and len(state) == 2 else (False, "")
+    if teamless:
+        line += f" teamless (without {_teamless_whose(born)} brief; its team is not attached here)"
     model, owns = _row_model(comms, new_job_id) if new_job_id else ("", None)
     if not model:
         return line
@@ -38873,6 +38894,12 @@ def _hub_list(
                 # rendered line) so the mobile/desktop projection can show
                 # WHO stopped a child without re-deriving it from prose.
                 "ended_by": row.ended_by,
+                # Only on a teamless resume, so every other row is unchanged.
+                **(
+                    {"teamless": True, "teamless_from": row.teamless_from}
+                    if getattr(row, "teamless", False)
+                    else {}
+                ),
                 # The served/pinned pair behind the rendered model clause.
                 **_model_detail(comms, row.job_id),
             }
@@ -38918,6 +38945,12 @@ def _hub_roster_lines(rows: list[Any], comms: Any = None) -> list[str]:
         if row.resumable and row.session_id:
             extras += f", transcript {row.session_id}"
         lines.append(f"- {row.label} ({row.job_id}): {row.status}{age}{idle} — {extras}")
+        # Reduced row-shaped hosts predate the field (see the getattr reads below).
+        if getattr(row, "teamless", False):
+            lines.append(
+                f"    resumed teamless: runs without {_teamless_whose(row.teamless_from)} brief "
+                "(its team is not attached here)"
+            )
         # The model clause: always for a live row (what answers it NOW), and
         # for a settled row only when it ended on something other than its
         # pin — a long roster of completed children must not pay a line each
