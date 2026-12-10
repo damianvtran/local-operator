@@ -633,7 +633,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ 清除空目录",
   "wire.settings.session_compression.description": "历史完整保留；较早的记录以压缩形式存储，读取时自动还原。关闭时：每条记录都保存为普通文件。",
   "wire.settings.session_compression.title": "记录压缩",
-  "wire.settings.session_compression_after_days.help": "需要开启压缩。记录闲置多少天后压缩；1至3650。默认30。",
+  "wire.settings.session_compression_after_days.help": "需要开启压缩。记录闲置多少天后压缩；1至3650。默认14。",
   "wire.settings.session_compression_after_days.label": "↳ 闲置多少天后压缩",
   "wire.settings.session_compression_enabled.choice.false.description": "所有记录保持原样",
   "wire.settings.session_compression_enabled.choice.true.description": "压缩超过下方时长的记录",
