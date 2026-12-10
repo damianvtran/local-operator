@@ -2737,14 +2737,15 @@ class TestProviderErrorKinds:
         """The provider's typed ``error.code``/``error.type`` outranks its words,
         in both directions, and real quota shapes keep their kind."""
         # A typed request defect never reads as quota, even with no status
-        # (an in-band error frame) or on a 403 whose body echoes the request.
+        # (an in-band error frame).
         assert (
             ProviderError(None, "enum insufficient_quota_bucket", error_code="invalid_value").kind
             != "quota"
         )
+        # ...but 401/402/403 describe the caller's standing, so the code does
+        # not veto them and their text keeps its old role (review M-1(b)).
         assert (
-            ProviderError(403, "quota field invalid", error_code="invalid_request_error").kind
-            == "auth"
+            ProviderError(403, "Quota exceeded", error_code="invalid_request_error").kind == "quota"
         )
         # A typed usage verdict is quota whatever the prose says.
         assert ProviderError(400, "Too many tokens", error_code="rate_limit_exceeded").kind == (
@@ -2759,6 +2760,97 @@ class TestProviderErrorKinds:
         assert ProviderError(402, "Insufficient credits").kind == "quota"
         assert ProviderError(403, "Quota exceeded for model").kind == "quota"
         assert ProviderError(None, "Usage limit reached").kind == "quota"
+
+    def test_caller_standing_statuses_keep_their_usage_verdict(self) -> None:
+        """PR #5053 review M-1(b): the request-code veto is not for 401/402/403.
+
+        DeepSeek reports a spent balance as a 402 whose body ``code`` is
+        ``invalid_request_error``; it must stay the same usage limit (and the
+        same mesh ``quota`` verdict) as OpenRouter's code-less 402, as on base.
+        """
+        from local_operator.network.credentials.store import report_kind_for
+        from local_operator.providers.clients import raise_for_status
+
+        def raised(status: int, body: dict[str, Any], provider: str) -> ProviderError:
+            response = httpx.Response(
+                status,
+                json=body,
+                request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+            )
+            with pytest.raises(ProviderError) as caught:
+                raise_for_status(response, provider=provider)
+            return caught.value
+
+        deepseek = raised(
+            402,
+            {
+                "error": {
+                    "message": "Insufficient Balance",
+                    "type": "unknown_error",
+                    "param": None,
+                    "code": "invalid_request_error",
+                }
+            },
+            "deepseek",
+        )
+        openrouter = raised(
+            402, {"error": {"message": "Insufficient credits", "code": 402}}, "openrouter"
+        )
+        for error in (deepseek, openrouter):
+            assert error.kind == "quota"
+            assert is_usage_limit_error(error) is True
+            assert report_kind_for(error) == "quota"
+
+    def test_a_413_too_large_for_the_token_budget_is_a_request(self) -> None:
+        """m-3: Groq's TPM 413 carries ``code: rate_limit_exceeded``, but a body
+        too large for a per-minute budget never fits until it shrinks: the 413
+        outranks the structured code."""
+        from local_operator.providers.clients import raise_for_status
+
+        response = httpx.Response(
+            413,
+            json={
+                "error": {
+                    "message": "Request too large for model `llama-3.3-70b-versatile` on "
+                    "tokens per minute (TPM): Limit 6000, Requested 9000, please reduce "
+                    "your message size and try again.",
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+            request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        )
+        with pytest.raises(ProviderError) as caught:
+            raise_for_status(response, provider="groq")
+        error = caught.value
+        assert error.kind == "request"
+        assert is_usage_limit_error(error) is False
+        assert is_transient_error(error) is False
+        assert str(error).startswith("invalid request (HTTP 413)")
+
+    def test_a_typed_kind_decides_the_usage_verdict(self) -> None:
+        """``is_usage_limit_error`` agrees with a kind the raiser stated outright."""
+        # Bedrock types ServiceQuotaExceeded on an HTTP 400 (M-1(a)).
+        from local_operator.providers.bedrock.errors import provider_error_for
+
+        quota = provider_error_for("ServiceQuotaExceededException", "Too many tokens", 400)
+        assert (quota.status, quota.kind, quota.error_code) == (
+            400,
+            "quota",
+            "servicequotaexceededexception",
+        )
+        assert is_usage_limit_error(quota) is True
+        assert is_direct_credential_rotation_error(quota) is True
+        # Typed quota counts even without a structured code; a typed 402 stays
+        # out for the sticky-credential reason, as an untyped 402 does.
+        assert is_usage_limit_error(ProviderError(400, "x", kind="quota")) is True
+        assert is_usage_limit_error(ProviderError(402, "spent", kind="quota")) is False
+        # A typed non-quota kind is never a usage limit, whatever its text says.
+        assert is_usage_limit_error(ProviderError(None, "usage quota", kind="transient")) is False
+        assert is_usage_limit_error(wrap_transport_error(ValueError("insufficient data"))) is False
+        # Untyped errors are unchanged: read from status, code and text.
+        assert is_usage_limit_error(ProviderError(None, "Usage limit reached")) is True
+        assert is_usage_limit_error(ProviderError(429, "slow down", retryable=True)) is True
 
     def test_a_403_about_permissions_is_auth_not_quota(self) -> None:
         """Google's real 403 PERMISSION_DENIED text is "Request had insufficient
@@ -9396,3 +9488,48 @@ class TestPrimaryProbeBeforeSettle:
         assert high_calls == 2 and low_calls == 2
         assert route_state.active == lower_effort
         assert route_state.quota_pinned is False
+
+
+async def test_bedrock_service_quota_on_a_400_walks_the_pool_at_the_usage_cap() -> None:
+    """PR #5053 review M-1(a): Bedrock's typed 400 ``ServiceQuotaExceededException``.
+
+    It is a usage limit, so each key gets the usage cap (one request plus two
+    same-credential retries) and the pool walk moves on -- not the generic
+    ``maxRetries`` ladder, which sent 11 requests per key into an exhausted
+    account quota -- and the mesh verdict a lender blocks on is ``quota``.
+    """
+    from local_operator.network.credentials.store import report_kind_for
+    from local_operator.providers.bedrock.errors import provider_error_for
+
+    auth = FakeAuth({"bedrock": ["k1", "k2"]})
+    keys: list[str | None] = []
+
+    class _QuotaExceeded:
+        async def stream(
+            self, request: ChatRequest, api_key: str | None, oauth_access: Any = None
+        ) -> AsyncIterator[Any]:
+            keys.append(api_key)
+            raise provider_error_for(
+                "ServiceQuotaExceededException",
+                "Too many tokens, please wait before trying again.",
+                400,
+                model="amazon.nova-2-lite-v1:0",
+                region="us-east-1",
+            )
+            yield  # pragma: no cover - an async generator that never yields
+
+    async def client_for(_model: ModelSpec) -> _QuotaExceeded:
+        return _QuotaExceeded()
+
+    with pytest.raises(ProviderError) as caught:
+        async for _event in stream_with_failover(
+            _request("bedrock", "amazon.nova-2-lite-v1:0"),
+            auth,
+            {"retry": {"baseDelayMs": 1, "maxRetries": 10}},
+            client_for,
+        ):
+            pass
+    assert (keys.count("k1"), keys.count("k2")) == (3, 3), keys
+    assert caught.value.kind == "quota"
+    assert is_usage_limit_error(caught.value) is True
+    assert report_kind_for(caught.value) == "quota"

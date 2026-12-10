@@ -233,9 +233,18 @@ _WEAK_USAGE_LIMIT_MARKERS = ("usage", "insufficient")
 #: ``clients._extract_error_code`` hands :class:`ProviderError`) that type a
 #: failure as an exhausted rate or quota. Read before any text: a typed verdict
 #: outranks words (OpenAI/Meta ``rate_limit_exceeded``/``insufficient_quota``,
-#: Anthropic ``rate_limit_error``).
+#: Anthropic ``rate_limit_error``, and the lower-cased AWS exception names
+#: ``bedrock.errors.provider_error_for`` passes for a throttle -- AWS sends
+#: ``ServiceQuotaExceededException`` as an HTTP 400 on the streaming invoke).
 _USAGE_LIMIT_ERROR_CODES = frozenset(
-    {"rate_limit_exceeded", "rate_limit_error", "insufficient_quota"}
+    {
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "insufficient_quota",
+        "throttlingexception",
+        "servicequotaexceededexception",
+        "toomanyrequestsexception",
+    }
 )
 
 #: Structured codes/types that type a failure as a defect of THE REQUEST. With
@@ -923,23 +932,35 @@ def _is_usage_limit(
       past the pointless token refresh by
       :func:`is_direct_credential_rotation_error`, without claiming that its
       credential is worth staying on.
-    - **Status and structured fields before text.** The provider's typed
-      ``error.code``/``error.type`` decides first (:data:`_USAGE_LIMIT_ERROR_CODES`,
-      :data:`_REQUEST_ERROR_CODES`), and words never turn a 4xx other than
-      401/402/403 into a usage limit. Found in the Minerva benchmark on v0.118.43: Meta
-      Model API answered HTTP 400 ``invalid_request_error`` "Invalid JSON schema
-      ... null is not of type 'array'", the body ECHOED the tool schema, a tool
-      enum value ``insufficient_evidence`` matched the weak marker, and a schema
-      defect rendered as "rate limit reached (HTTP 429)" -- also writing a
-      usage-limit block against a healthy key through ``rotate_sibling``. A 4xx
-      body is the provider describing OUR request, so it is the one place an
-      echo of the caller's own text is routine. 401/402/403 keep the text
-      branch as it was: those statuses are about the CALLER's standing, not the
-      request (google and openrouter report exhausted quota with a 403; a 401
-      is classified ``auth`` and a 402 ``quota`` by status before this
-      predicate can name a kind, so only ``rotate_sibling``'s reading of them
-      is at stake, and it is unchanged). A status-less in-band error keeps the
-      text branch because it has no status to read.
+    - **Status and structured fields before text.** Found in the Minerva
+      benchmark on v0.118.43: Meta Model API answered HTTP 400
+      ``invalid_request_error`` "Invalid JSON schema ... null is not of type
+      'array'", the body ECHOED the tool schema, a tool enum value
+      ``insufficient_evidence`` matched the weak marker, and a schema defect
+      rendered as "rate limit reached (HTTP 429)" -- also writing a usage-limit
+      block against a healthy key through ``rotate_sibling``. A 4xx body is the
+      provider describing OUR request, so it is the one place an echo of the
+      caller's own text is routine. The order is therefore:
+
+      1. A structured usage code (:data:`_USAGE_LIMIT_ERROR_CODES`, including
+         Bedrock's throttle exception names) is a usage limit, except on a
+         413: a request too large for a per-minute token budget can never fit
+         until it shrinks, so the status wins (Groq answers exactly that).
+      2. 401/402/403 are about the CALLER's standing, not the request, so they
+         keep the text branch exactly as before, and a request-defect code
+         does not veto them: DeepSeek's spent balance is a 402 whose body code
+         is ``invalid_request_error`` ("Insufficient Balance"), and it must stay
+         the same usage limit OpenRouter's code-less 402 "Insufficient
+         credits" is.
+      3. Any other 4xx, or a request-defect code (:data:`_REQUEST_ERROR_CODES`)
+         on a status-less in-band error, is never a usage limit by its words.
+      4. A status-less in-band error otherwise keeps the text branch, because
+         it has no status to read.
+
+      A raiser that TYPES the kind outright (Bedrock's ``provider_error_for``,
+      a wrapper re-wording a provider verdict) is honoured by
+      :func:`is_usage_limit_error` rather than here, because this predicate
+      sees fields, not the error.
     """
     promo_code = extract_radient_promo_code(
         status, message, error_code=error_code, provider=provider
@@ -963,11 +984,12 @@ def _is_usage_limit(
     if status is not None and status >= 500:
         return False
     code = error_code.strip().lower() if isinstance(error_code, str) else ""
-    if code in _USAGE_LIMIT_ERROR_CODES:
+    if code in _USAGE_LIMIT_ERROR_CODES and status != 413:
         return True
-    if code in _REQUEST_ERROR_CODES:
+    caller_standing = status in (401, 402, 403)
+    if code in _REQUEST_ERROR_CODES and not caller_standing:
         return False
-    if status is not None and 400 <= status < 500 and status not in (401, 402, 403):
+    if status is not None and 400 <= status < 500 and not caller_standing:
         return False
     lowered = message.lower()
     if any(marker in lowered for marker in _USAGE_LIMIT_MARKERS):
@@ -2395,12 +2417,33 @@ def is_rendered_billing_error(rendered_error: str) -> bool:
 
 
 def is_usage_limit_error(error: BaseException) -> bool:
-    """402/429 or provider-reported quota/rate exhaustion."""
+    """429 or provider-reported quota/rate exhaustion, agreeing with a TYPED kind.
+
+    Where the raiser stated the kind outright (``ProviderError(kind=...)``),
+    the verdict follows it rather than re-reading status and text:
+
+    - a typed non-quota kind is never a usage limit. A transport wrap's text is
+      the exception's (``ValueError('insufficient data in chunk')``), and a
+      wrapper's is lop's own sentence, so neither is evidence about a quota;
+    - a typed ``quota`` kind is one, whatever its status says -- Bedrock types
+      ``ServiceQuotaExceededException`` on an HTTP 400 (PR #5053 review M-1:
+      without this the walk retried an exhausted account 11 times per key),
+      and a wrapper that re-worded a provider's rate-limit verdict keeps it --
+      EXCEPT a 402, which stays out for the sticky-credential reason
+      :func:`_is_usage_limit` gives (a spent balance does not reopen).
+
+    An untyped error is read from its fields by :func:`_is_usage_limit`.
+    """
     if not isinstance(error, ProviderError):
         return False
-    return _is_usage_limit(
+    fields = _is_usage_limit(
         error.status, error.message, error_code=error.error_code, provider=error.provider
     )
+    if not error._explicit_kind:
+        return fields
+    if error.kind != "quota":
+        return False
+    return fields or error.status != 402
 
 
 def is_timeout_error(error: BaseException) -> bool:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import socket
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -366,7 +366,7 @@ async def test_a_prompt_too_large_for_the_window_is_refused_locally_and_never_se
 
 async def _walk_record(
     request: ChatRequest, *, key: str = KEY
-) -> tuple[dict[str, Any], list[httpx.Request]]:
+) -> tuple[dict[str, Any], list[httpx.Request], str]:
     """Drive ONE request through the real failover walk; the record its error yields."""
     sent: list[httpx.Request] = []
     http = httpx.AsyncClient(transport=httpx.MockTransport(_never_called(sent)))
@@ -384,7 +384,7 @@ async def _walk_record(
         await http.aclose()
     record = provider_failure_record(caught.value)
     assert record is not None
-    return json.loads(record.model_dump_json()), sent
+    return json.loads(record.model_dump_json()), sent, str(caught.value)
 
 
 async def _no_op(*_args: Any) -> ToolResult:
@@ -396,51 +396,72 @@ _TOOL = AgentTool(
 )
 
 
-def _request(base: str, model_id: str, **update: Any) -> ChatRequest:
+def _request(
+    base: str,
+    model_id: str,
+    *,
+    tool_choice: Literal["auto", "none", "required"] = "required",
+    **update: Any,
+) -> ChatRequest:
     """``base``'s spec for ``model_id``; ``update`` may re-point it (``provider=``)."""
     spec = build_model_spec(base, model_id)
     if update:
         spec = spec.model_copy(update=update)
     return ChatRequest(
-        model=spec, messages=[Message.user("Reply OK.")], tools=[_TOOL], tool_choice="required"
+        model=spec, messages=[Message.user("Reply OK.")], tools=[_TOOL], tool_choice=tool_choice
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("request_for", "key"),
+    ("request_for", "refusal"),
     [
         # Meta's dialect: required tool choice is refused while building the body.
-        pytest.param(lambda: _request("meta", MODEL_ID), KEY, id="meta-tool-choice-required"),
-        # Muse Code without an ``LLM|`` key: refused while building headers.
         pytest.param(
-            lambda: _request("meta-muse", "muse-spark-1.3"), KEY, id="meta-muse-key-unavailable"
+            lambda: _request("meta", MODEL_ID),
+            "supports automatic tool selection only",
+            id="meta-tool-choice-required",
+        ),
+        # Muse Code without an ``LLM|`` key: refused while building headers. The
+        # tool choice is ``auto`` so the body (built first) is not refused before
+        # the headers are; the Muse wrapper re-words the 401 as a failed request.
+        pytest.param(
+            lambda: _request("meta-muse", "muse-spark-1.3", tool_choice="auto"),
+            "Unofficial Muse Code request failed (HTTP 401)",
+            id="meta-muse-key-unavailable",
         ),
         # OpenAI-compatible body: required tools on a model without tool support.
         pytest.param(
             lambda: _request("deepseek", "deepseek-flash", supports_tools=False),
-            KEY,
+            "does not support required tool use",
             id="chat-completions-required-tools-unsupported",
         ),
-        # Ollama rejects tool_choice, so a required one is refused locally.
+        # Ollama rejects tool_choice, so a required one is refused locally. The
+        # spec keeps Ollama's own (preset) endpoint, so the endpoint check passes.
         pytest.param(
-            lambda: _request(
-                "deepseek", "deepseek-flash", provider="ollama", base_url="http://127.0.0.1:9/v1"
-            ),
-            KEY,
+            lambda: _request("ollama", "qwen3:8b"),
+            "Ollama does not support required tool choice",
             id="ollama-required-tool-choice",
+        ),
+        # A local server whose endpoint no longer matches the configured one.
+        pytest.param(
+            lambda: _request("ollama", "qwen3:8b", base_url="http://127.0.0.1:9/v1"),
+            "Server endpoint changed",
+            id="local-server-endpoint-changed",
         ),
     ],
 )
 async def test_every_local_refusal_before_dispatch_reports_never_sent(
-    request_for: Callable[[], ChatRequest], key: str
+    request_for: Callable[[], ChatRequest], refusal: str
 ):
     """The O-1 audit: each pre-dispatch refusal a client raises carries ``request_sent=False``.
 
     Each one fabricates an HTTP-looking status (400/401) for its own refusal; the
-    record must not publish it as a status anyone received.
+    record must not publish it as a status anyone received. ``refusal`` pins
+    WHICH refusal fired, so a case cannot pass on an earlier one (review m-1).
     """
-    record, sent = await _walk_record(request_for(), key=key)
+    record, sent, error = await _walk_record(request_for())
+    assert refusal in error
     assert sent == []
     assert (record["request_sent"], record["accepted"]) == (False, False)
     assert "status" not in record
