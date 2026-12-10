@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -23,7 +24,7 @@ from local_operator.server.dependencies import get_config_manager
 from local_operator.server.routes import desktop_team_bridge, vault_onboarding
 from local_operator.team_bridge.store import Store
 from local_operator.vault_agent import eligibility as vault
-from local_operator.vault_agent import native_grants
+from local_operator.vault_agent import native_grants, trust
 from tests.unit.vault_agent._v21_harness import TENANT_V2, FixtureAuthority
 from tests.unit.vault_agent.test_eligibility import _enroll_fixture_device
 from tests.unit.vault_agent.test_native_grants import _commit, _grant
@@ -175,8 +176,14 @@ async def read(client: AsyncClient, tenant: str | None = None, account: str = AC
     return response
 
 
-def files(root: Path) -> dict[Path, bytes]:
-    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+def files(root: Path) -> dict[Path, bytes | Path | None]:
+    # A byte-only snapshot misses changes to broken links and empty directories.
+    return {
+        p.relative_to(root): (
+            p.readlink() if p.is_symlink() else p.read_bytes() if p.is_file() else None
+        )
+        for p in root.rglob("*")
+    }
 
 
 def test_onboarding_access_log_omits_even_rejected_query_data() -> None:
@@ -195,8 +202,7 @@ def test_onboarding_access_log_omits_even_rejected_query_data() -> None:
         ),
         None,
     )
-    for access_filter in logging.getLogger("uvicorn.access").filters:
-        assert access_filter.filter(record)
+    assert logging.getLogger("uvicorn.access").filter(record)
     assert record.getMessage() == f'127.0.0.1 - "GET {PATH} HTTP/1.1" 422'
 
 
@@ -386,6 +392,9 @@ async def test_known_ineligible_account_makes_no_vault_request(
         ("paused", "paused", "not_applicable"),
         ("frozen", "paused", "not_applicable"),
         ("local_stop", "paused", "not_applicable"),
+        ("non_directory", "unavailable", "not_applicable"),
+        ("null_stop", "unavailable", "not_applicable"),
+        ("bad_stop", "unavailable", "not_applicable"),
         ("legacy", "unavailable", "unsupported"),
         ("ineligible", "unavailable", "not_applicable"),
         ("foreign", "unavailable", "not_applicable"),
@@ -409,6 +418,13 @@ async def test_selected_team_status_fails_closed(
         wire.status["custody"] = {"mode": "anchored", "assertion_required": True}
     elif condition == "local_stop":
         vault.set_local_stop(tmp_path, True)
+    elif condition == "non_directory":
+        vault.vault_dir(tmp_path).write_text("not a Vault directory", encoding="utf-8")
+    elif condition == "null_stop":
+        vault._write_json(vault.vault_dir(tmp_path) / vault.LOCAL_STOP_NAME, {"stopped": None})
+    elif condition == "bad_stop":
+        vault.vault_dir(tmp_path).mkdir()
+        (vault.vault_dir(tmp_path) / vault.LOCAL_STOP_NAME).write_text("{", encoding="utf-8")
     elif condition == "legacy":
         wire.status["custody"].update(
             generation=1, human_auth_mode="popup_assertion", assertion_required=True
@@ -433,6 +449,73 @@ async def test_selected_team_status_fails_closed(
     result = response.json()["result"]
     assert (result["state"], result["setup"], result["tenant_id"]) == (state, setup, TENANT)
     assert wire.calls == [("/me", None), ("/vaults/status", TENANT)]
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="symlinks require elevated privileges on Windows")
+@pytest.mark.parametrize(
+    "entry", [".", vault.LOCAL_STOP_NAME, vault.ENROLLMENT_NAME, vault.GRANT_NAME, trust.HWM_NAME]
+)
+async def test_dangling_vault_entry_is_not_absent(
+    desktop: AsyncClient, signed_in: None, tmp_path: Path, entry: str
+) -> None:
+    link = vault.vault_dir(tmp_path) / entry
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(tmp_path / "missing", target_is_directory=entry == ".")
+    before = files(tmp_path)
+    response = await read(desktop)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert (result["state"], result["setup"]) == ("unavailable", "not_applicable")
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_unreadable_vault_directory_is_not_absent(
+    desktop: AsyncClient, signed_in: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = vault.vault_dir(tmp_path)
+    directory.mkdir()
+    before = files(tmp_path)
+    scandir = os.scandir
+
+    def deny_vault_scan(path):
+        if path == directory:
+            raise PermissionError(directory)
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_vault_scan)
+        response = await read(desktop)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert (result["state"], result["setup"]) == ("unavailable", "not_applicable")
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["empty", "closed_cache", "device_cache"])
+async def test_existing_directory_only_allows_absent_device_state(
+    desktop: AsyncClient, signed_in: None, tmp_path: Path, mode: str
+) -> None:
+    directory = vault.vault_dir(tmp_path)
+    directory.mkdir()
+    if mode == "closed_cache":
+        # The legacy background refresh writes precisely this on a clean install.
+        vault._write_closed(tmp_path)
+    elif mode == "device_cache":
+        vault._write_closed(tmp_path, endpoint_id="vep_synthetic")
+    before = files(tmp_path)
+    response = await read(desktop)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    expected = (
+        ("unavailable", "not_applicable")
+        if mode == "device_cache"
+        else ("enroll_required", "identity_binding_unavailable")
+    )
+    assert (result["state"], result["setup"]) == expected
     assert files(tmp_path) == before
 
 

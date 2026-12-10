@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import stat
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 from uuid import UUID
@@ -196,6 +199,83 @@ def _read(
         return _project_status(config_dir, receipt, status)
 
 
+def _read_local_record(path: Path, schema: int) -> dict[str, Any] | None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    # Do not follow a replacement link or block on a FIFO swapped in after lstat.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), encoding="utf-8") as handle:
+        if not os.path.samestat(info, os.fstat(handle.fileno())):
+            return None
+        data = json.load(handle)
+    if isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == schema:
+        return data
+    return None
+
+
+def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavailable"]:
+    from local_operator.vault_agent import eligibility as vault
+
+    directory = vault.vault_dir(config_dir)
+    try:
+        before = directory.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unavailable"
+    if not stat.S_ISDIR(before.st_mode):
+        return "unavailable"
+
+    try:
+        with os.scandir(directory) as entries:
+            names = {entry.name for entry in entries}
+        state: Literal["absent", "paused"] = "absent"
+        if vault.LOCAL_STOP_NAME in names:
+            marker = _read_local_record(directory / vault.LOCAL_STOP_NAME, vault.SCHEMA)
+            # Resume removes the marker. Only the writer's explicit stop is
+            # a pause; a null, false, unreadable or malformed marker is unknown.
+            if marker is None or marker.get("stopped") is not True:
+                return "unavailable"
+            state = "paused"
+        elif names == {vault.ELIGIBILITY_NAME}:
+            # The old background refresh writes a closed cache even on a clean
+            # Team device. Recognize only a cache without any device binding.
+            cache = _read_local_record(directory / vault.ELIGIBILITY_NAME, vault.SCHEMA)
+            if (
+                cache is None
+                or cache.get("eligible") is not False
+                or cache.get("delegations_available") is not False
+                or not isinstance(cache.get("base_url"), str)
+                or type(cache.get("checked_at")) not in (int, float)
+                or cache.keys()
+                - {
+                    "schema",
+                    "base_url",
+                    "checked_at",
+                    "eligible",
+                    "delegations_available",
+                    "tenant_id",
+                    "closed_by",
+                }
+            ):
+                return "unavailable"
+        elif names:
+            # Any other entry, including a broken link, could be an enrollment,
+            # trust pin, grant or incomplete setup. No content can prove a person.
+            return "unavailable"
+        after = directory.lstat()
+        if (
+            not os.path.samestat(before, after)
+            or before.st_ctime_ns != after.st_ctime_ns
+            or before.st_mtime_ns != after.st_mtime_ns
+        ):
+            return "unavailable"
+        return state
+    except (OSError, ValueError, RecursionError):
+        return "unavailable"
+
+
 def _project_status(
     config_dir: Path, receipt: VaultOnboardingResult, status: dict[str, Any]
 ) -> VaultOnboardingResult:
@@ -214,7 +294,10 @@ def _project_status(
     ):
         return receipt
     tenant_state = row.get("tenant_state")
-    if tenant_state in ("paused", "frozen") or vault.is_locally_stopped(config_dir):
+    if tenant_state in ("paused", "frozen"):
+        return receipt.model_copy(update={"state": "paused"})
+    local_state = _local_device_state(config_dir)
+    if local_state == "paused":
         return receipt.model_copy(update={"state": "paused"})
     if tenant_state != "enabled" or row["eligible"] is not True:
         return receipt
@@ -231,14 +314,9 @@ def _project_status(
             return receipt.model_copy(update={"setup": "unsupported"})
         return receipt
 
-    # Native endpoint receipts and their local high-water marks bind a tenant,
-    # device key and epochs, but not the Radient account. The grant document is
-    # a lookup hint, not a live approval or proof of no grants. Never classify an
-    # existing/pinned device as this person's device (or invite its replacement).
-    if (
-        vault.is_floor_pinned_gen2(config_dir)
-        or (vault.vault_dir(config_dir) / vault.GRANT_NAME).exists()
-    ):
+    # Native receipts and local pins do not bind the signed-in person. Only a
+    # verified native Team and an absent local device may see the setup prompt.
+    if local_state != "absent":
         return receipt
     return receipt.model_copy(
         update={"state": "enroll_required", "setup": "identity_binding_unavailable"}
