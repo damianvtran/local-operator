@@ -26,6 +26,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,19 +36,25 @@ from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MappedSession, build_mapped_session
 from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.antigravity import AntigravityAdapter
-from local_operator.harness_import.sources.base import SourceAdapter
+from local_operator.harness_import.sources.base import (
+    SnapshotSourceAdapter,
+    SourceAdapter,
+)
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
+    ImportDiagnostic,
     ImportPreview,
     ImportProgress,
     ImportRequest,
     ImportResult,
     ImportWarning,
     SessionResult,
+    SnapshotIdentity,
     SourceInfo,
     SourceSession,
 )
+from local_operator.i18n.keys import wire_harness_import_detail as _import_details
 from local_operator.session.creation import ensure_session_created_at
 from local_operator.session.transcript import ENTRY_COMPACTION, Transcript
 
@@ -107,27 +114,57 @@ class HarnessImportService:
 
         return await asyncio.to_thread(detect)
 
+    async def browse_sessions(self, source: str) -> tuple[list[SourceSession], list[ImportWarning]]:
+        """Give the terminal the staged ChatGPT rows and warnings from one scan."""
+        adapter = self.adapters.get(source)
+        if source == "chatgpt" and isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            return scan.sessions, scan.warnings
+        # Preserve the ordinary listing policy for all other adapters.
+        return await self.list_sessions(source), []
+
     async def list_sessions(
         self, source: str, *, include_subagents: bool = False
     ) -> list[SourceSession]:
         adapter = self.adapters.get(source)
         if adapter is None:
             raise ValueError(f"unknown import source: {source}")
+        if isinstance(adapter, SnapshotSourceAdapter):
+            scan = await asyncio.to_thread(adapter.scan, snapshot_ids=set())
+            return scan.sessions
         return await asyncio.to_thread(adapter.list_sessions, include_subagents=include_subagents)
 
     def _select(
-        self, request: ImportRequest, *, warnings: list[ImportWarning]
+        self,
+        request: ImportRequest,
+        *,
+        warnings: list[ImportWarning],
+        discovered: dict[str, SourceInfo] | None = None,
     ) -> list[tuple[SourceAdapter, SourceSession]]:
         selected: list[tuple[SourceAdapter, SourceSession]] = []
         names = request.sources or list(self.adapters if request.all else request.session_ids)
-        for name in names:
+        for name in dict.fromkeys(names):
             wanted = request.session_ids.get(name, [])
             if not request.all and not wanted:
                 continue
             adapter = self.adapters.get(name)
             if adapter is None:
                 continue
-            sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+            if isinstance(adapter, SnapshotSourceAdapter):
+                # Previews need identities but not event bodies. A job can ask
+                # its adapter to prepare only the approved IDs for later reads.
+                snapshot_ids = (
+                    set() if discovered is not None else (None if request.all else set(wanted))
+                )
+                scan = adapter.scan(snapshot_ids=snapshot_ids)
+                sessions = scan.sessions
+                warnings.extend(scan.warnings)
+                if discovered is not None:
+                    discovered[name] = scan.info
+            else:
+                sessions = adapter.list_sessions(include_subagents=request.include_subagents)
+                if discovered is not None:
+                    discovered[name] = adapter.detect()
             if not request.all:
                 # An explicit selection may have become stale since preview.
                 # Missing IDs are outcomes to report, never a fallback to all.
@@ -160,9 +197,15 @@ class HarnessImportService:
 
     def _preview_sync(self, request: ImportRequest) -> ImportPreview:
         preview = ImportPreview()
-        selected = self._select(request, warnings=preview.warnings)
+        discovered: dict[str, SourceInfo] = {}
+        selected = self._select(request, warnings=preview.warnings, discovered=discovered)
         preview.warnings.extend(self._option_warnings(request, selected))
         for adapter, session in selected:
+            if session.snapshot_digest is not None:
+                preview.snapshot_identities[adapter.source, session.source_id] = (
+                    session.availability,
+                    session.snapshot_digest,
+                )
             row = session.to_dict()
             # Titles are a result surface too: credential-shaped text must not
             # reach the agent from preview while `sessions` redacts it, and
@@ -238,7 +281,11 @@ class HarnessImportService:
                     preview.instruction_review_paths.append(
                         str(memory_import.instruction_path(self.config, source))
                     )
-        preview.sources = [adapter.detect().to_dict() for adapter in self.adapters.values()]
+        # Discovery outside the preview's scope belongs to the sources endpoint;
+        # reading an unrelated staged archive here would repeat work and cross scope.
+        preview.sources = [
+            discovered[name].to_dict() for name in self.adapters if name in discovered
+        ]
         return preview
 
     # -- import -------------------------------------------------------------
@@ -275,6 +322,11 @@ class HarnessImportService:
 
         try:
             selected = await asyncio.to_thread(self._select, request, warnings=result.warnings)
+            expected_snapshots = dict(request.snapshot_identities)
+            # Import and memory must agree on the approved inputs. In particular,
+            # an unsupported preview row must never be promoted by re-staging it
+            # with readable text while the approval prompt is up.
+            memory_eligible: list[tuple[SourceAdapter, SourceSession]] = []
             result.warnings.extend(self._option_warnings(request, selected))
             emit("importing", total=len(selected))
             imported_by_thread: dict[str, dict[str, str]] = {}
@@ -293,9 +345,36 @@ class HarnessImportService:
                     completed=index,
                     total=len(selected),
                 )
-                outcome = await asyncio.to_thread(
-                    self._import_one, adapter, session, request, result
-                )
+                if self._matches_approved_snapshot(adapter, session, expected_snapshots):
+                    outcome = await asyncio.to_thread(
+                        self._import_one, adapter, session, request, result
+                    )
+                    # A staged range can also fail its read-time identity check.
+                    # Do not hand that failed snapshot to a memory reader later.
+                    # Legacy journal memory selection is unchanged.
+                    if outcome.outcome != "failed" or session.snapshot_digest is None:
+                        memory_eligible.append((adapter, session))
+                else:
+                    # Only the agent's approval path supplies these identities.
+                    # Full paths, internal digests and staged text stay private.
+                    message = ImportDiagnostic(
+                        "Staged conversation changed since preview; preview it again.",
+                        partial(_import_details.chatgpt_archive_changed, file=session.source_id),
+                    )
+                    outcome = SessionResult(
+                        source=adapter.source,
+                        source_id=session.source_id,
+                        outcome="failed",
+                        warnings=[message],
+                    )
+                    result.warnings.append(
+                        ImportWarning(
+                            adapter.source,
+                            session.source_id,
+                            "snapshot_changed_since_preview",
+                            message,
+                        )
+                    )
                 result.sessions.append(outcome)
                 if outcome.target_session_id and outcome.outcome in (
                     "imported",
@@ -337,7 +416,7 @@ class HarnessImportService:
                 await asyncio.to_thread(
                     self._import_memory,
                     request,
-                    selected,
+                    memory_eligible,
                     imported_by_thread,
                     imported_by_cwd,
                     session_dirs,
@@ -376,6 +455,15 @@ class HarnessImportService:
 
     # -- per-session --------------------------------------------------------
 
+    @staticmethod
+    def _matches_approved_snapshot(
+        adapter: SourceAdapter,
+        session: SourceSession,
+        expected: dict[tuple[str, str], SnapshotIdentity],
+    ) -> bool:
+        identity = expected.get((adapter.source, session.source_id))
+        return identity is None or identity == (session.availability, session.snapshot_digest)
+
     def _import_one(
         self,
         adapter: SourceAdapter,
@@ -383,15 +471,26 @@ class HarnessImportService:
         request: ImportRequest,
         result: ImportResult,
     ) -> SessionResult:
-        outcome = SessionResult(source=adapter.source, source_id=session.source_id)
+        outcome = SessionResult(
+            source=adapter.source, source_id=session.source_id, warnings=list(session.warnings)
+        )
         if session.availability != "full":
             outcome.outcome = "metadata_only"
-            outcome.warnings.extend(session.warnings)
             return outcome
         try:
+            # Antigravity owns journal revision and append validation; it must
+            # not fall through to either the archive or generic file path.
             if isinstance(adapter, AntigravityAdapter):
                 return self._import_antigravity(adapter, session, outcome)
-            fingerprint = store.fingerprint(self._primary_path(session))
+            # A snapshot adapter can fingerprint the selected conversation rather
+            # than its shared container. It owns validation at read time; never
+            # fall back to the container's prefix or append semantics.
+            is_snapshot = isinstance(adapter, SnapshotSourceAdapter)
+            fingerprint = (
+                adapter.snapshot_fingerprint(session)
+                if is_snapshot
+                else store.fingerprint(self._primary_path(session))
+            )
             manifests = self._existing_manifests(session, adapter.source)
             latest = manifests[0] if manifests else None
             if latest is not None:
@@ -404,9 +503,12 @@ class HarnessImportService:
                 if latest.get("status") == "partial":
                     # A crash left the rows we managed to write. Re-enter the
                     # SAME directory when the source is still a superset of
-                    # those rows; a rewritten source needs a fresh copy.
+                    # those rows; a rewritten source needs a fresh copy. A
+                    # changed snapshot is a rewrite even if the IDs stayed the same.
                     mapped = self._map(adapter, session)
-                    if committed - {row.id for row in mapped.rows}:
+                    if (is_snapshot and not same_source) or (
+                        committed - {row.id for row in mapped.rows}
+                    ):
                         return self._create(
                             adapter,
                             session,
@@ -434,7 +536,7 @@ class HarnessImportService:
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
                     self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
-                if prefix_ok and self._source_grew(latest, session):
+                if prefix_ok and not is_snapshot and self._source_grew(latest, session):
                     mapped = self._map(adapter, session)
                     # SOURCE-GENERIC rewrite check: a linear append keeps every
                     # already-committed row id in the new mapping. A Claude
@@ -482,13 +584,16 @@ class HarnessImportService:
             return outcome
         except Exception as exc:  # noqa: BLE001 - one bad session cannot kill the job
             outcome.outcome = "failed"
-            outcome.warnings.append(f"{type(exc).__name__}: {exc}")
+            diagnostic = f"{type(exc).__name__}: {exc}"
+            if exc.args and isinstance(exc.args[0], ImportDiagnostic):
+                diagnostic = ImportDiagnostic(diagnostic, exc.args[0].key)
+            outcome.warnings.append(diagnostic)
             result.warnings.append(
                 ImportWarning(
                     source=adapter.source,
                     session_id=session.source_id,
                     code="import_failed",
-                    message=f"{type(exc).__name__}: {exc}",
+                    message=diagnostic,
                 )
             )
             return outcome

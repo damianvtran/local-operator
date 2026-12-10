@@ -1,5 +1,20 @@
 {
   "wire.harness_import_detail.omp_missing": "aucun dossier d’agent omp trouvé",
   "wire.harness_import_detail.claude_missing": "aucun stockage Claude à {path}",
-  "wire.harness_import_detail.codex_missing": "aucun stockage Codex à {path}"
+  "wire.harness_import_detail.codex_missing": "aucun stockage Codex à {path}",
+  "wire.harness_import_detail.chatgpt_attachments_omitted": "Pièces jointes ignorées.",
+  "wire.harness_import_detail.chatgpt_references_omitted": "Métadonnées de citation et références structurées ignorées.",
+  "wire.harness_import_detail.chatgpt_unsupported_content": "Contenu non pris en charge ou résumé ignoré.",
+  "wire.harness_import_detail.chatgpt_interactive_reply": "Contenu interactif affiché sous forme de texte, si disponible.",
+  "wire.harness_import_detail.chatgpt_non_chat_omitted": "Messages ignorés : masqués, non conversationnels ou issus d’outils.",
+  "wire.harness_import_detail.chatgpt_malformed_unicode": "Caractères invalides remplacés.",
+  "wire.harness_import_detail.chatgpt_alternate_branches": "Hors de cette branche : {count, plural, one {# nœud ignoré} many {# de nœuds ignorés} other {# nœuds ignorés}}.",
+  "wire.harness_import_detail.chatgpt_no_supported_text": "Aucun texte de conversation pris en charge dans cette branche.",
+  "wire.harness_import_detail.chatgpt_duplicate_id": "Identifiant de conversation en double ; une seule copie conservée.",
+  "wire.harness_import_detail.chatgpt_malformed_path": "La branche active de la conversation est invalide.",
+  "wire.harness_import_detail.chatgpt_archive_unreadable": "Impossible de lire {file}.",
+  "wire.harness_import_detail.chatgpt_archive_oversized": "{file} dépasse la limite de {limit, number} octets par fichier.",
+  "wire.harness_import_detail.chatgpt_record_oversized": "Une conversation dans {file} dépasse la limite de {limit, number} octets par enregistrement.",
+  "wire.harness_import_detail.chatgpt_invalid_records": "{count, plural, one {# conversation invalide ignorée} many {# de conversations invalides ignorées} other {# conversations invalides ignorées}} dans {file}.",
+  "wire.harness_import_detail.chatgpt_archive_changed": "{file} a changé. Relancer l’aperçu."
 }

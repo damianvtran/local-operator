@@ -40,7 +40,8 @@ source names and source session IDs are the whole addressing surface.
    outcome counts and warnings, following any next-page instructions, and
    share the paths of any instruction or memory review artifacts. Only IDs
    actually seen in the preview are eligible: later arrivals are not picked
-   up, and approved IDs that go missing are reported.
+   up, and approved IDs that go missing are reported. If a staged conversation
+   changes after that preview, preview it again before importing it.
 6. Re-run is safe with a fresh preview; each token admits at most one job. An
    unchanged transcript is a no-op, a grown source can resume, and a rewritten
    source creates a new target instead of splicing histories. Restoring a missing
@@ -58,6 +59,48 @@ source names and source session IDs are the whole addressing surface.
   accepts arbitrary paths. `op="sources"` is the current adapter list.
 - It does not append a rewritten Claude branch or Codex rolled-back turn to an
   existing conversation; it creates a new target with a recorded predecessor.
+
+Pi (`source="pi"`) and omp (`source="omp"`) keep the source's active branch and
+compaction boundaries. They are separate sources even when their local stores
+share a directory.
+
+## ChatGPT exports
+
+[Download an official ChatGPT export](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
+from OpenAI and extract it yourself. Copy **only** `conversations.json` or the
+numbered `conversations-000.json`, `conversations-001.json`, … directly into
+`<config>/imports/inbox/chatgpt/` (create the directory if needed; use ordinary
+files, not symlinks). `<config>` is the Local Operator config directory, usually
+`~/.local-operator`. Use one export at a time and copy all its shards; the
+importer does not read manifests or infer whether a numbered shard is missing.
+
+Use the same flow above with `source="chatgpt"`, `all=true` and
+`include_memory=false`: preview once, then start one approved bulk job with
+that preview handle. Only the previewed conversation IDs are eligible. Chats
+with the same title stay separate; duplicate IDs keep the newest exported
+version (ties keep the first in filename/file order). Re-importing an unchanged
+conversation is a no-op even if another chat in the JSON changed. Changes to an
+imported conversation's snapshot create a separate native target.
+
+The import keeps the exported active branch's user text and visible assistant
+text, including visible final and commentary messages, text alongside
+unsupported content, and supplied Markdown for some interactive replies.
+Private channels are not replayed, but still preserve the active path. The
+import reports skipped branches, malformed graphs, and unsupported content
+rather than guessing the conversation path. It does not restore attachments,
+citation widgets, summaries, reasoning panels, tools, account data, or memory,
+and never opens archives, `chat.html`, asset paths, or URLs.
+
+Shards are scanned as UTF-8 JSON arrays, and only the selected records are
+read back for mapping. Each file uses the shared source byte cap; each
+conversation uses the shared record cap. A framed oversized record can be
+skipped without discarding its siblings. A malformed shard is reported and
+never supplies partial results or hides readable shards.
+
+Format evidence: [OpenAI's export naming](https://help.openai.com/en/articles/9106926-transfer-exported-conversations-between-chatgpt-accounts),
+chatgpt-exporter's pinned [synthetic graph](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/tests/process-conversation.test.ts)
+and [shard parser](https://github.com/pionxzh/chatgpt-exporter/blob/8a79b8509a157a28fc7094cd3400de62ba5658ac/src/utils/importFiles.ts),
+and [convoviz's pinned export format notes](https://github.com/mohamed-chs/convoviz/blob/6f94e83599912579eacf13607eebc2bc408667c2/docs/dev/export-format.md).
 
 ## Antigravity journals
 
@@ -94,7 +137,7 @@ this tool in the current slice; do not pass it.
 ## Cancel and failures
 
 `op="cancel"` with a `job_id` stops a running import between write batches. A
-cancelled target is left with a partial manifest; importing the same source
-again resumes it. Per-session failures are reported in the result and do not
-abort the other sessions. If a source is oversized or unreadable, that row is
+cancelled target is left with a partial manifest; an unchanged source can
+resume it. A changed ChatGPT snapshot starts a new target instead. Per-session
+failures are reported in the result and do not abort the other sessions. If a source is oversized or unreadable, that row is
 marked `unsupported` and its siblings remain importable.

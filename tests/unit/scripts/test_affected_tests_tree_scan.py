@@ -678,7 +678,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: lines 136 and 549 walk synthetic journal directories under `tmp_path/home`.
 #: The seventh call, in tests/unit/tools/test_harness_import_tool.py, resolves
 #: through its same-file `import_home` fixture and is already placed outside the repo.
-_UNSEEN_WALKS = 424
+#: 424 -> 431 after #5106: tests/unit/harness_import/test_api.py:143,147
+#: glob `tmp_path/config/sessions` before and after preview. In the same test
+#: package, test_chatgpt.py:68,129 iterate the staged archive inbox under
+#: `tmp_path/config/imports/inbox/chatgpt` to check source immutability;
+#: lines 361, 393 and 458 iterate `tmp_path/config/sessions` to check target
+#: creation. All seven calls use the isolated config, not product sources.
+_UNSEEN_WALKS = 431
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
