@@ -2805,6 +2805,44 @@ def test_start_time_reads_the_same_process_alike_and_a_dead_one_as_unknown() -> 
     assert heavy_scope._start_time(proc.pid) == ""
 
 
+def test_start_time_pins_ps_time_zone_and_locale_on_both_sides() -> None:
+    """The macOS ``ps -o lstart=`` read runs under ``TZ=UTC0 LC_ALL=C`` (PR #5071 S3-4).
+
+    ``lstart`` renders in local time and locale, so a TZ change between arming
+    and checking would read the same process as a different one. Drive the
+    non-/proc branch with fakes; the guardian embeds the same source, so one
+    reader pins both sides.
+    """
+    calls: list[dict[str, Any]] = []
+
+    class _Done:
+        stdout = b"Thu Dec 10 09:00:00   2026\n"
+
+    def fake_run(argv: list[str], **kwargs: Any) -> _Done:
+        calls.append({"argv": argv, **kwargs})
+        return _Done()
+
+    fake_os = type(
+        "FakeOs",
+        (),
+        {
+            "environ": {"TZ": "America/New_York", "LC_ALL": "de_DE.UTF-8", "PATH": "/bin"},
+            "path": type("FakePath", (), {"isdir": staticmethod(lambda _p: False)}),
+        },
+    )
+    ns: dict[str, Any] = {
+        "os": fake_os,
+        "subprocess": type("S", (), {"run": fake_run, "DEVNULL": -3}),
+    }
+    exec(heavy_scope._START_TIME, ns)
+    # A pid with no /proc entry, so the read falls through to ps.
+    assert ns["start_time"](2**22 + 1) == "Thu Dec 10 09:00:00 2026"
+    (call,) = calls
+    assert call["argv"] == ["/bin/ps", "-o", "lstart=", "-p", str(2**22 + 1)]
+    assert call["env"] == {"TZ": "UTC0", "LC_ALL": "C", "PATH": "/bin"}
+    assert heavy_scope._START_TIME in heavy_scope._GUARDIAN
+
+
 @pytest.mark.parametrize("shape", ["queue-off", "leftover-in-linger"])
 def test_a_sigkilled_group_path_heavy_run_stops_payloads_without_the_lock(
     env: dict[str, str], tmp_path: Path, shape: str

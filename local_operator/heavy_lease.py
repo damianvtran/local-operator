@@ -1599,7 +1599,7 @@ def _boot_seconds() -> float | None:
         return None
 
 
-def _unseen_may_hold(pid: int, euid: int, since_boot: float | None) -> bool:
+def _unseen_may_hold(pid: int, since_boot: float | None) -> bool:
     """Whether an fd-unreadable ``pid`` must be assumed to hold the lock.
 
     Only this user's processes (another user's cannot have been passed this
@@ -1612,7 +1612,10 @@ def _unseen_may_hold(pid: int, euid: int, since_boot: float | None) -> bool:
     as a sharer on every release. Unreadable facts answer True (fail closed).
     """
     try:
-        if os.stat(f"/proc/{pid}").st_uid != euid:
+        # ``os.geteuid`` is POSIX-only; read here, inside the try, so the
+        # cross-platform probe (``static.posix_attributes``) sees it guarded.
+        # Only reached on the /proc branch, i.e. Linux, where it always exists.
+        if os.stat(f"/proc/{pid}").st_uid != os.geteuid():
             return False
         with open(f"/proc/{pid}/stat", "rb") as fh:
             fields = fh.read().rsplit(b")", 1)[1].split()
@@ -1662,7 +1665,6 @@ def lock_sharers(
     proc = Path("/proc")
     if (proc / "self" / "fd").is_dir():
         found: set[int] = set()
-        euid = os.geteuid()
         try:
             entries = list(os.scandir(proc))
         except OSError:
@@ -1676,7 +1678,7 @@ def lock_sharers(
                 names = os.listdir(base)
             except PermissionError:
                 # Unreadable: ours, alive and new enough means assume it holds.
-                if _unseen_may_hold(pid, euid, since_boot):
+                if _unseen_may_hold(pid, since_boot):
                     found.add(pid)
                 continue
             except OSError:
@@ -1741,9 +1743,11 @@ class Lease:
         # ``held_s``. None for a Lease built without auditing (tests).
         self._audit = audit
         self._taken = time.monotonic()
-        #: The take on the clock process start times use: only a process
-        #: started after it can hold a descriptor this lease passed down
-        #: (:func:`lock_sharers`' ``since_boot``).
+        #: The take on the clock process start times use (:func:`lock_sharers`'
+        #: ``since_boot``). It reaches processes that INHERITED the lock
+        #: descriptor after the take: only one started after it can have. A
+        #: descriptor passed deliberately to an OLDER process (``SCM_RIGHTS``,
+        #: ``pidfd_getfd``) is not covered; that is accepted (PR #5071 S3-2).
         self.taken_boot = _boot_seconds()
 
     @property

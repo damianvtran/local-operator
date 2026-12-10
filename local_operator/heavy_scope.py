@@ -302,8 +302,11 @@ _GUARDIAN_POLL_S = 0.2
 #: compare like with like. Linux: ``/proc/<pid>/stat`` field 22 (clock ticks
 #: since boot, never repeated for a pid within one boot). Elsewhere (macOS):
 #: ``ps -o lstart=``, one-second resolution, which is enough here: it only
-#: backs up the continuity check. ``''`` means unknown or gone, which never
-#: matches.
+#: backs up the continuity check. ``lstart`` is rendered in the local time
+#: zone and locale, so ``ps`` runs under ``TZ=UTC0 LC_ALL=C`` on both sides
+#: (arming and checking): a time-zone or locale change between the two cannot
+#: turn the same process into a different string (PR #5071 S3-4). ``''``
+#: means unknown or gone, which never matches.
 _START_TIME = (
     "def start_time(pid):\n"
     "    try:\n"
@@ -314,7 +317,8 @@ _START_TIME = (
     "            return ''\n"
     "    try:\n"
     "        out=subprocess.run(['/bin/ps','-o','lstart=','-p',str(pid)],"
-    "stdin=subprocess.DEVNULL,capture_output=True,timeout=5).stdout\n"
+    "stdin=subprocess.DEVNULL,capture_output=True,timeout=5,"
+    "env={**os.environ,'TZ':'UTC0','LC_ALL':'C'}).stdout\n"
     "    except Exception:\n"
     "        return ''\n"
     "    return ' '.join(out.decode(errors='replace').split())\n"
