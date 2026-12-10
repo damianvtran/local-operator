@@ -482,7 +482,11 @@ def test_native_cli_handoff_checks_authority_before_connected(
     ],
 )
 def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
-    config_dir: Path, signed_gen2_person: Transport, monkeypatch: pytest.MonkeyPatch, outcome: str
+    config_dir: Path,
+    tmp_path: Path,
+    signed_gen2_person: Transport,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
     from local_operator.vault_agent import native_grants, resolve
 
@@ -535,6 +539,9 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
         incoming = incoming[:2]
     eligibility.write_grant(config_dir, cached[0], grants=cached)
     cache = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
+    # Root the stage walks in pytest scratch without losing track of the real writer.
+    stage_dir = tmp_path / "config" / "vault"
+    assert stage_dir == cache.parent
     expected_bytes = cache.read_bytes()
     disk_cuts: list[Path] = []
 
@@ -554,7 +561,7 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
             # fsync calls (enrollment and HWM writers also use this primitive).
             is_target = any(
                 os.path.samestat(os.fstat(fd), staged.stat())
-                for staged in target.parent.glob(f".{target.name}.*.tmp")
+                for staged in stage_dir.glob(f".{target.name}.*.tmp")
             )
             fsync(fd)
             if is_target:
@@ -682,7 +689,7 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
         assert disk_cuts == [cache.with_name(eligibility._GRANT_REVISION_NAME)]
     elif outcome in ("expiry_at_grant_fsync", "expiry_at_grant_replace"):
         assert disk_cuts == [cache]
-    assert not list(cache.parent.glob(f".{cache.name}.*.tmp"))
+    assert not list(stage_dir.glob(f".{cache.name}.*.tmp"))
     if outcome.startswith("rotation_") or same_id:
         assert rc == cli.EXIT_OK, err.getvalue()
         assert "Verified read access" in out.getvalue()
