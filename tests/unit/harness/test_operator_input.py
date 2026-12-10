@@ -482,9 +482,57 @@ def test_composer_facts_and_child_status_read_the_live_child(tmp_path):
     assert facts == {"streaming": True, "queued_steers": 0, "input_ready": True, "paused": False}
     status = comms.child_status("j1")
     assert status["live"] is True and status["model"]["label"] == "anthropic/fable-5.2"
+    assert status["model"].get("display_name") is None  # this spec has no resolved name
     assert status["job_id"] == "j1" and status["label"] == "worker"
     child.streaming = False
     assert comms.composer_facts("j1")["streaming"] is False
+
+
+def test_child_status_names_the_selected_model_without_changing_its_selector(tmp_path, monkeypatch):
+    comms, jobs, child, parent = wire(tmp_path)
+    child.model = ModelSpec(
+        provider="google-vertex",
+        model_id="gemini-4-neon",
+        display_name="Gemini 4 Neon",
+        reasoning_effort="high",
+        reasoning_efforts=("low", "high"),
+    )
+    # A launch pin, a serving fallback and the parent's own model can all differ.
+    monkeypatch.setattr(jobs.jobs["j1"], "requested_model_label", "pool/fast", raising=False)
+    monkeypatch.setattr(child, "effective_model_label", "test/fallback", raising=False)
+    parent_model = FABLE.model_copy(update={"display_name": "Claude Fable 5.2"})
+    monkeypatch.setattr(parent, "model", parent_model, raising=False)
+
+    status = comms.child_status("j1")
+
+    assert status["model"] == {
+        "provider": "google-vertex",
+        "model_id": "gemini-4-neon",
+        "label": "google-vertex/gemini-4-neon",
+        "requested_label": "pool/fast",
+        "display_name": "Gemini 4 Neon",
+    }
+    assert status["effort"] == "high" and status["effort_choices"] == ["low", "high"]
+
+
+def test_child_status_keeps_the_settled_selector_without_guessing_a_name(tmp_path, monkeypatch):
+    comms, jobs, child, _parent = wire(tmp_path)
+    child.model = FABLE.model_copy(update={"display_name": "Claude Fable 5.2"})
+    # Only the last served selector is retained; it need not be the selection.
+    job = jobs.jobs["j1"]
+    monkeypatch.setattr(job, "model_label", "openrouter/community/unknown-model", raising=False)
+    job.status = "completed"
+    comms.detach("j1")
+
+    status = comms.child_status("j1")
+
+    assert status["live"] is False
+    assert status["model"] == {
+        "provider": "openrouter",
+        "model_id": "community/unknown-model",
+        "label": "openrouter/community/unknown-model",
+        "requested_label": "",
+    }
 
 
 def test_composer_facts_read_a_real_sessions_streaming_property(tmp_path):
