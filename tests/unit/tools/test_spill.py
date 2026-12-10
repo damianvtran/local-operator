@@ -647,7 +647,10 @@ async def test_failing_command_keeps_its_error_text_in_context(
 async def test_bash_spill_details_carry_the_handle_and_stay_prunable(
     tools: dict[str, AgentTool], context: ToolContext
 ) -> None:
-    cmd = "python3 -c \"print('x' * 80 + '\\n', end='')\" ; " "python3 -c \"print('y\\n' * 20000)\""
+    cmd = (
+        "python3 -c \"print('x' * 80 + '\\n', end='')\" ; "
+        "python3 -c \"print('\\n'.join(f'row-{i:05d}-y' for i in range(4000)))\""
+    )
     result = await _call(tools, "bash", {"command": cmd}, context)
     assert result.details is not None
     handle = result.details["spill"]["handle"]

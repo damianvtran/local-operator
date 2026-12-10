@@ -5253,3 +5253,66 @@ class TestMatchedEvaluationHooks:
         assert len(fake.verify_calls) == 0
         assert outcome["verifier_verdicts"][0]["status"] == "SKIPPED"
         assert outcome["verifier_verdicts"][0]["reason"] == "insufficient-usd-budget"
+
+    @pytest.mark.asyncio
+    async def test_verifier_still_runs_on_small_fresh_budget(self, tmp_path: Path) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_kw: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="model", job_id="v1", commands=0
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "small_budget_ok",
+            max_usd=0.30,
+            verifier_rounds=1,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert outcome["status"] == "completed"
+        assert len(fake.verify_calls) == 1
+        assert outcome["verifier_verdicts"][0]["status"] == "PASS"
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_does_not_swallow_internal_type_error_from_prompt(
+        self, tmp_path: Path
+    ) -> None:
+        calls: list[tuple[str | None, bool | None]] = []
+
+        class RaisingFake(FakeSession):
+            async def prompt(
+                self,
+                text: str,
+                images: Sequence[ImageContent] | None = None,
+                *,
+                input_surface: str | None = None,
+                inline_ui: bool | None = None,
+            ) -> None:
+                del text, images
+                calls.append((input_surface, inline_ui))
+                raise TypeError("internal prompt bug")
+
+        fake = RaisingFake(on_prompt=lambda *_a, **_k: None)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "prompt_type_error", verifier_rounds=0, warm_audit_rounds=0)
+        outcome = await run_guest_worker(cfg, session_opener=opener, capture_screen_fn=lambda: b"")
+        assert calls == [("sdk", False)]
+        assert outcome["status"] == "failed"
+        assert "internal prompt bug" in str(outcome.get("error", ""))

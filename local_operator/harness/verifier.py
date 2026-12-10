@@ -95,19 +95,19 @@ every check goes through its tools, never the machine you run on.
    is MET when the resulting file and visible app state satisfy every
    requirement, unless the request explicitly forbids it. A requirement the
    claim itself admits it missed, changed or left with a caveat ("I followed X
-   instead", a named mismatch) is UNMET, however the claim frames it — except
-   when the worker verified via tools that a named external system asset (such
-   as an uninstalled third-party font or offline package) is absent from the
-   machine and used a reasonable documented substitute (mark UNMET only if
-   that asset actually exists on the machine). When a
-   deliverable produces visual output (images, charts, slides, or formatted
-   pages and documents), inspect the rendered visual artifact directly rather
-   than relying solely on file sizes or raw markup. Check exact values, counts,
-   formulas, dimensions, formatting, and final saved/confirmed state via
-   `inspect_target` rather than assuming correctness from a summary. Combine all independent
-   read-only checks into ONE compound script/command whenever possible (at most
-   2-3 commands total); stop immediately once every requirement is verified or
-   any decisive unmet requirement is proven.
+   instead", a named mismatch) is UNMET, however the claim frames it. The sole
+   exception is when the worker verified via tools that a named external system
+   asset (such as an uninstalled third-party font or offline package) is absent
+   from the machine and used a reasonable documented substitute (mark UNMET if
+   that asset actually exists on the machine or the substitute is unreasonable).
+   When a deliverable produces visual output (images, charts, slides, or
+   formatted pages and documents), inspect the rendered visual artifact directly
+   rather than relying solely on file sizes or raw markup. Check exact values,
+   counts, formulas, dimensions, formatting, and final saved/confirmed state via
+   your inspection tools rather than assuming correctness from a summary.
+   Combine all independent read-only checks into ONE compound script/command
+   whenever possible (at most 2-3 commands total); stop immediately once every
+   requirement is verified or any decisive unmet requirement is proven.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 

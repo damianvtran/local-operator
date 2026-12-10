@@ -36,6 +36,7 @@ import asyncio
 import base64
 import errno
 import gzip
+import inspect
 import io
 import json
 import math
@@ -2238,16 +2239,19 @@ async def run_guest_worker(
                 nonlocal in_active_prompt
 
                 async def _invoke_prompt() -> None:
+                    prompt_kwargs: dict[str, Any] = {"images": images}
                     try:
-                        await session.prompt(
-                            text,
-                            images=images,
-                            input_surface="sdk",
-                            inline_ui=False,
-                        )
-                    except TypeError:
-                        # Lightweight test fakes may only accept ``(text, images=...)``.
-                        await session.prompt(text, images=images)
+                        params = inspect.signature(session.prompt).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    has_var_kw = any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                    if has_var_kw or "input_surface" in params:
+                        prompt_kwargs["input_surface"] = "sdk"
+                    if has_var_kw or "inline_ui" in params:
+                        prompt_kwargs["inline_ui"] = False
+                    await session.prompt(text, **prompt_kwargs)
 
                 prompt_task: asyncio.Task[Any] = asyncio.create_task(_invoke_prompt())
                 wall_wait_task: asyncio.Task[bool] = asyncio.create_task(wall_event.wait())
@@ -2538,16 +2542,20 @@ async def run_guest_worker(
                             }
                         )
                         break
-                    if admission is not None and admission.remaining_usd() < 0.50:
-                        verifier_verdicts.append(
-                            {
-                                "round": round_idx + 1,
-                                "status": "SKIPPED",
-                                "reason": "insufficient-usd-budget",
-                                "remaining_usd": round(admission.remaining_usd(), 4),
-                            }
+                    if admission is not None:
+                        min_verifier_remaining_usd = min(
+                            0.50, 0.50 * (admission.cap_micros / 1_000_000.0)
                         )
-                        break
+                        if admission.remaining_usd() < min_verifier_remaining_usd:
+                            verifier_verdicts.append(
+                                {
+                                    "round": round_idx + 1,
+                                    "status": "SKIPPED",
+                                    "reason": "insufficient-usd-budget",
+                                    "remaining_usd": round(admission.remaining_usd(), 4),
+                                }
+                            )
+                            break
 
                     _, screen_img, obs_summary = await _capture_bounded_screenshot_async(
                         capture_fn, timeout_s=teardown_timeout_s

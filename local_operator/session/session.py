@@ -5745,12 +5745,13 @@ class Session:
         #: offending block is IN the history, so an un-degraded retry sends it
         #: again, and the session is otherwise unusable for good.
         self._images_rejected = False
-        #: Set once a provider responds cleanly (``stop`` or ``toolUse``) to a
-        #: request carrying ``ImageContent`` on the active model without image
-        #: rejection. Cleared on genuine model switch or image rejection so
-        #: ``verify_completion`` can recognize live-proven vision capability
-        #: when an aggregator catalog lookup timed out on startup.
-        self._images_accepted_live = False
+        #: Set to ``(provider, model_id)`` once the active primary model responds
+        #: cleanly (``stop`` or ``toolUse``, no error, no active fallback) to a
+        #: request still carrying ``ImageContent`` after per-image rejection
+        #: stripping. Cleared on image rejection, model switch, fallback pin
+        #: changes, or route transitions so ``verify_completion`` only promotes
+        #: ``supports_images_stated`` for the exact live-proven primary route.
+        self._images_accepted_live_route: tuple[str, str] | None = None
         #: Host-code-only flag for isolated disposable sandboxes with no
         #: interactive ``ask`` channel; skips only the interactive ``review``
         #: delete judge while keeping CRITICAL/credential/policy guards active.
@@ -8528,7 +8529,7 @@ class Session:
             return True
 
         self._images_rejected = True
-        self._images_accepted_live = False
+        self._images_accepted_live_route = None
         # Marks this strip as provider-scoped, so a later switch can lift it
         # (see the field, and ``set_model``). Set together with the flag it
         # qualifies so the two can never disagree.
@@ -8604,7 +8605,7 @@ class Session:
                 self._images_rejected_for_size = False
             return
         self._images_rejected = True
-        self._images_accepted_live = False
+        self._images_accepted_live_route = None
         self._images_rejected_for_size = count_only
         logger.warning(
             "provider rejected an image; dropping images from this session's context (%s)",
@@ -10012,7 +10013,7 @@ class Session:
         # same-pair early return above, so an `/effort` keystroke does not
         # discard a limit that is still in force (round 1 review, R4a).
         self._wire_budget_override = None
-        self._images_accepted_live = False
+        self._images_accepted_live_route = None
         if self._images_rejected_for_size:
             # Same argument, same evidence, so the same lifetime: a strip we
             # applied because the request was too big for the DEPARTED provider
@@ -10192,6 +10193,7 @@ class Session:
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
+        self._images_accepted_live_route = None
         # Releasing a fallback pin switches the serving route back to primary
         # (a fresh provider cache namespace); clear pinned reminder wire state.
         self._dispatched_reminder_wire.clear()
@@ -25152,6 +25154,7 @@ class Session:
             self._active_route = None
             self._active_route_reason = None
             if had_fallback:
+                self._images_accepted_live_route = None
                 self._dispatched_reminder_wire.clear()
                 self._todo_render_origins.clear()
             await self._persist_active_route(self._model)
@@ -25199,6 +25202,7 @@ class Session:
         ):
             # Settling onto a different serving model starts a new provider
             # cache namespace; drop pinned reminder wire state from the old one.
+            self._images_accepted_live_route = None
             self._dispatched_reminder_wire.clear()
             self._todo_render_origins.clear()
         await self._persist_active_route(self._model)
@@ -27553,14 +27557,39 @@ class Session:
                             if (
                                 isinstance(event, StreamEndEvent)
                                 and event.stop_reason in ("toolUse", "stop")
+                                and event.error is None
                                 and not self._images_rejected
-                                and any(
-                                    isinstance(block, ImageContent)
-                                    for msg in request.messages
-                                    for block in msg.content
+                                and self._active_fallback is None
+                                and (request.model.provider, request.model.model_id)
+                                == (self._model.provider, self._model.model_id)
+                                and (
+                                    event.usage is None
+                                    or (
+                                        (
+                                            not event.usage.provider
+                                            or event.usage.provider == self._model.provider
+                                        )
+                                        and (
+                                            not event.usage.model_id
+                                            or event.usage.model_id == self._model.model_id
+                                        )
+                                    )
                                 )
                             ):
-                                self._images_accepted_live = True
+                                from local_operator.providers.image_rejection import (
+                                    with_rejected_images_replaced,
+                                )
+
+                                delivered = with_rejected_images_replaced(request)
+                                if any(
+                                    isinstance(block, ImageContent)
+                                    for msg in delivered.messages
+                                    for block in msg.content
+                                ):
+                                    self._images_accepted_live_route = (
+                                        self._model.provider,
+                                        self._model.model_id,
+                                    )
                             if (
                                 binding is not None
                                 and evidence is not None
@@ -30053,14 +30082,20 @@ class Session:
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
         verifier_model = self._resolve_verifier_model(reasoning_effort)
+        primary_route = (self._model.provider, self._model.model_id)
         if (
-            self._images_accepted_live
+            self._active_fallback is None
             and not self._images_rejected
+            and self._images_accepted_live_route == primary_route
             and self._model.supports_images
             and not self._model.supports_images_stated
         ):
             base_model = verifier_model if verifier_model is not None else self._model
-            if base_model.supports_images and not base_model.supports_images_stated:
+            if (
+                (base_model.provider, base_model.model_id) == primary_route
+                and base_model.supports_images
+                and not base_model.supports_images_stated
+            ):
                 verifier_model = base_model.model_copy(update={"supports_images_stated": True})
         try:
             try:
