@@ -22,8 +22,11 @@ Every cell uses an isolated config dir, so the node's real slot is never taken.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
+import re
+import shlex
 import sys
 import textwrap
 import time
@@ -410,7 +413,7 @@ def test_config_switch_never_touches_a_non_heavy_call(fake: FakeSystemd) -> None
 
 @pytest.mark.parametrize("policy", ["inherit", "allowlist"])
 def test_command_environment_is_byte_identical_with_and_without_the_scope(
-    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, policy: str
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str
 ) -> None:
     from local_operator.config import ConfigManager
     from local_operator.paths import config_dir
@@ -427,12 +430,25 @@ def test_command_environment_is_byte_identical_with_and_without_the_scope(
     for name in ("LC_ALL", "LC_CTYPE", "LANG"):
         monkeypatch.delenv(name, raising=False)
     fake.mode("trampoline")
-    dump = f"{sys.executable} -c 'import os,sys; sys.stdout.write(repr(list(os.environb.items())))'"
+    # The child dumps its WHOLE environment, in order, as raw ``name=value``
+    # bytes joined by NUL (the /proc/<pid>/environ format: a value can hold any
+    # byte but NUL, a name never holds ``=``) to a FILE. Not stdout: the tool
+    # head/tail-clips output past BASH_OUTPUT_LIMIT_CHARS, a GitHub runner's
+    # environment repr is longer than that, and the clipped head both failed
+    # to parse and reduced the equality check to a shared prefix.
+    out = tmp_path / "environ"
+    dump = (
+        f'{sys.executable} -c \'import os,sys; open(sys.argv[1], "wb").write(b"\\0".join('
+        f'k + b"=" + v for k, v in os.environb.items()))\' {shlex.quote(str(out))}'
+    )
     command = dump + HEAVY_TAIL
     try:
         scoped = _run({"command": command, "memory_mb": 2048})
+        scoped_env = out.read_bytes()
+        out.unlink()
         _set("bash.heavy_jobs.scope", False)
         plain = _run({"command": command, "memory_mb": 2048})
+        plain_env = out.read_bytes()
     finally:
         shell_env.reset_policy_cache()
     (call,) = fake.calls()
@@ -441,11 +457,8 @@ def test_command_environment_is_byte_identical_with_and_without_the_scope(
     assert scoped.details["heavy_scope_uncontained_reason"] == "scope-cgroup-mismatch"
     assert plain.details["heavy_scope_uncontained_reason"] == heavy_scope.OFF_BY_CONFIG
 
-    def environ(result: Any) -> str:
-        return _text(result).split("--- stdout ---\n", 1)[1].split("\n", 1)[0]
-
-    assert environ(scoped) == environ(plain)
-    names = [name for name, _ in eval(environ(plain))]  # noqa: S307 - our own repr
+    assert scoped_env == plain_env
+    names = [entry.split(b"=", 1)[0] for entry in plain_env.split(b"\0")]
     if policy == "allowlist":
         assert b"XDG_RUNTIME_DIR" not in names and b"INVOCATION_ID" not in names
     else:
@@ -820,6 +833,59 @@ def _unit_state(unit: str) -> str:
     return state
 
 
+# -- an escape the host refused is no escape (per-test precondition) ----------------------
+#
+# Each escape cell below first performs its escape STEP (lift MemoryMax, write
+# memory.max, write a sibling's cgroup.procs, exec into a new scope). Some hosts
+# refuse that step: GitHub's ubuntu runner answers ``echo $$ > <sibling>/cgroup.procs``
+# with EINVAL, so the shell never leaves and ``scope`` is then the RIGHT record.
+# The step's own failure is detected per attempt, never by a blanket host
+# probe: a cell skips only when EVERY attempt's step was refused (naming the
+# observed errno); any attempt whose step succeeded is judged as before, so a
+# mix of refused and performed attempts still fails.
+
+#: Printed to stderr, right after the host's own error line, when a probe's
+#: escape step fails; the probe then exits 3 without printing its success word.
+_REFUSED = "escape-step-refused-by-this-host"
+_OR_REFUSED = f" || {{ echo {_REFUSED} >&2; exit 3; }}; "
+#: The refusal a probe marks itself (the host error is the line before it).
+_MARKED_REFUSAL = re.compile(rf"^{_REFUSED}$", re.M)
+#: ``exec systemd-run`` cannot mark anything after itself: its own failure line
+#: (every systemd-run error starts ``Failed to``) is the refusal.
+_SYSTEMD_RUN_REFUSAL = re.compile(r"^Failed to .*$", re.M)
+_ERRNO_BY_MESSAGE = {os.strerror(code): name for code, name in errno.errorcode.items()}
+
+
+def _refusal(text: str, pattern: re.Pattern[str] = _MARKED_REFUSAL) -> str | None:
+    """The host's refusal of an attempt's escape step, errno named where it has one.
+
+    ``None`` when the step was not refused. Only the stderr section is searched,
+    so nothing in the tool's own head line can pass for a refusal.
+    """
+    _, sep, stderr = text.partition("--- stderr ---\n")
+    match = pattern.search(stderr) if sep else None
+    if match is None:
+        return None
+    line = match.group(0)
+    if line == _REFUSED:
+        before = stderr[: match.start()].rstrip("\n")
+        line = before.rsplit("\n", 1)[-1] if before else "(no error line)"
+    name = _ERRNO_BY_MESSAGE.get(line.rsplit(": ", 1)[-1].strip())
+    return f"{name}: {line}" if name else line
+
+
+def _skip_if_every_step_refused(
+    texts: list[str], pattern: re.Pattern[str] = _MARKED_REFUSAL
+) -> None:
+    causes = [_refusal(text, pattern) for text in texts]
+    if texts and all(causes):
+        observed = "; ".join(sorted({c for c in causes if c}))
+        pytest.skip(
+            f"this host refused the escape step in all {len(texts)} attempt(s), so no "
+            f"escape happened to record (observed: {observed})"
+        )
+
+
 @_needs_real_scope
 def test_real_scope_kills_an_allocation_past_its_ceiling_with_the_message(env: Path) -> None:
     """64 MiB budget -> 576 MiB kernel limit; 800 MiB written to tmpfs crosses it.
@@ -868,12 +934,14 @@ def test_real_scope_lifted_by_the_command_is_not_recorded_as_contained(env: Path
     lift = (
         'u=$(basename "$(cut -d: -f3 /proc/self/cgroup)"); '
         'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" '
-        'systemctl --user set-property --runtime "$u" MemoryMax=infinity || exit 3; '
-        "echo lifted; sleep 2"
+        'systemctl --user set-property --runtime "$u" MemoryMax=infinity'
+        + _OR_REFUSED
+        + "echo lifted; sleep 2"
     )
     # The sleep keeps the shell alive past the lift; lift-then-exit at once is
     # its own repeated cell below (S-2a), now seen through the inotify watch.
     result = _run({"command": lift + HEAVY_TAIL, "memory_mb": 256})
+    _skip_if_every_step_refused([_text(result)])
     assert "lifted" in _text(result), _text(result)
     details = result.details or {}
     assert details["heavy_scope_contained"] == "uncontained", details
@@ -1028,8 +1096,16 @@ def _repeat_escape(command: str, monkeypatch: pytest.MonkeyPatch) -> list[tuple[
     return seen
 
 
-def _all_uncontained(seen: list[tuple[Any, ...]], reason: str, text: str) -> None:
-    # ``text`` proves the escape itself ran (a failed lift exits 3 before it).
+def _all_uncontained(
+    seen: list[tuple[Any, ...]],
+    reason: str,
+    text: str,
+    refused: re.Pattern[str] = _MARKED_REFUSAL,
+) -> None:
+    # Skips only when every attempt's escape step was refused; otherwise a
+    # refused attempt lacks ``text`` and fails below like any other miss.
+    _skip_if_every_step_refused([s[0] for s in seen], refused)
+    # ``text`` proves the escape itself ran (a refused step exits before it).
     wrong = [s for s in seen if text not in s[0] or s[1:] != ("uncontained", reason) * 2]
     assert not wrong, f"{len(wrong)}/{len(seen)} not recorded as {reason}: {wrong}"
 
@@ -1040,7 +1116,7 @@ def test_real_scope_lift_then_exit_at_once_is_never_contained(
 ) -> None:
     """S-2a (i): set-property MemoryMax=infinity, then exit within milliseconds."""
     lift = _OWN_UNIT + _BUS + 'systemctl --user set-property --runtime "$u" MemoryMax=infinity'
-    seen = _repeat_escape(lift + " || exit 3; echo lifted", monkeypatch)
+    seen = _repeat_escape(lift + _OR_REFUSED + "echo lifted", monkeypatch)
     _all_uncontained(seen, heavy_scope.CEILING_LIFTED, "lifted")
 
 
@@ -1049,7 +1125,7 @@ def test_real_scope_lifted_by_a_direct_memory_max_write_is_never_contained(
     env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """S-2a (iv): memory.max is the user's own file; ``echo max >`` lifts it directly."""
-    write = _OWN_CGROUP + 'echo max > "$cg/memory.max" || exit 3; echo lifted'
+    write = _OWN_CGROUP + 'echo max > "$cg/memory.max"' + _OR_REFUSED + "echo lifted"
     _all_uncontained(_repeat_escape(write, monkeypatch), heavy_scope.CEILING_LIFTED, "lifted")
 
 
@@ -1063,8 +1139,11 @@ def test_real_scope_lift_then_restore_still_says_lifted(
         + _OWN_CGROUP
         + 'orig=$(cat "$cg/memory.max"); '
         + _BUS
-        + 'systemctl --user set-property --runtime "$u" MemoryMax=infinity || exit 3; '
+        + 'systemctl --user set-property --runtime "$u" MemoryMax=infinity'
+        + _OR_REFUSED
         + _BUS
+        # A refused RESTORE is not marked: the lift already happened, so it
+        # fails the cell (exit 4) rather than skipping it.
         + 'systemctl --user set-property --runtime "$u" MemoryMax="$orig" || exit 4; '
         + '[ "$(cat "$cg/memory.max")" = "$orig" ] && echo restored'
     )
@@ -1076,8 +1155,15 @@ def test_real_scope_shell_that_execs_into_its_own_scope_is_never_contained(
     env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """S-2a (ii): ``exec systemd-run --user --scope`` moves the shell's pid out."""
-    leave = _BUS + "exec systemd-run --user --scope --quiet -- sh -c 'echo moved; sleep 0.3'"
-    _all_uncontained(_repeat_escape(leave, monkeypatch), heavy_scope.LEFT_SCOPE, "moved")
+    # ``moved`` only once the exec'd command really runs in another cgroup.
+    moved = """'[ "$(cut -d: -f3 /proc/self/cgroup)" != "$1" ] && echo moved; sleep 0.3'"""
+    leave = (
+        "o=$(cut -d: -f3 /proc/self/cgroup); "
+        + _BUS
+        + f'exec systemd-run --user --scope --quiet -- sh -c {moved} sh "$o"'
+    )
+    seen = _repeat_escape(leave, monkeypatch)
+    _all_uncontained(seen, heavy_scope.LEFT_SCOPE, "moved", _SYSTEMD_RUN_REFUSAL)
 
 
 @_needs_real_scope
@@ -1104,7 +1190,13 @@ def test_real_scope_shell_that_writes_itself_into_a_sibling_is_never_contained(
             )
             cgroup = out.strip()
             time.sleep(0.05)
-        move = f'echo $$ > "/sys/fs/cgroup{cgroup}/cgroup.procs" || exit 3; echo moved; sleep 0.3'
+        # ``moved`` only once /proc/self/cgroup names the sibling: a write
+        # that returned 0 without moving the shell is a miss, not a refusal.
+        move = (
+            f'echo $$ > "/sys/fs/cgroup{cgroup}/cgroup.procs"'
+            + _OR_REFUSED
+            + f'[ "$(cut -d: -f3 /proc/self/cgroup)" = "{cgroup}" ] && echo moved; sleep 0.3'
+        )
         _all_uncontained(_repeat_escape(move, monkeypatch), heavy_scope.LEFT_SCOPE, "moved")
     finally:
         heavy_scope.stop_own_unit(unit)
