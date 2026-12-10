@@ -260,7 +260,11 @@ from local_operator.incidents import (
     format_cut_off_raw,
     render_cut_off_reason,
 )
-from local_operator.model.effort import cheapest_real_rung, resolve_effort_in
+from local_operator.model.effort import (
+    cheapest_real_rung,
+    resolve_carried_effort_in,
+    resolve_effort_in,
+)
 from local_operator.monitors.classify import MonitorClassify
 from local_operator.monitors.delivery import (
     MonitorDelivery,
@@ -44470,7 +44474,10 @@ class Session:
             # switch to a model that can express it carries the choice again.
             spec = spec.model_copy(
                 update={
-                    "reasoning_effort": resolve_effort_in(
+                    # ``resolve_carried_effort_in``: a row holding the router's
+                    # ``auto`` (a parked switch off Radient ``auto``) means the
+                    # standing level on a target without it (PR #5048 MAJOR-2).
+                    "reasoning_effort": resolve_carried_effort_in(
                         spec.reasoning_efforts, spec.reasoning_default_effort, effort
                     )
                 }

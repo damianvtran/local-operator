@@ -2140,6 +2140,7 @@ def _try_apply_cold_local(
             build_model_spec,
             cached_model_info_stale_ok,
             model_unknown_refusal,
+            with_router_sentinels,
         )
         from local_operator.model.discovery import (
             cached_available_models,
@@ -2151,7 +2152,9 @@ def _try_apply_cold_local(
             wanted = mid.lower()
             row = next((r for r in rows if r.id == mid or r.id.lower() == wanted), None)
             if row is not None and row.reasoning_efforts is not None:
-                return tuple(row.reasoning_efforts)
+                # The router's sentinel (Radient ``auto``) is never in a listing
+                # row; re-prefix it as ``build_model_spec`` does.
+                return with_router_sentinels(prov, mid, row.reasoning_efforts)
             return tuple(build_model_spec(prov, mid, info=info).reasoning_efforts)
 
         if kind == "model":

@@ -1212,3 +1212,38 @@ async def test_private_bookkeeping_never_reaches_clients(api, tmp_path) -> None:
     assert not [k for k in listed[SID]["model"] if k.startswith("_")]
     frames = app.state.settings_applier.frames
     assert frames and not [k for _, _, i in frames if i for k in i if k.startswith("_")]
+
+
+# -- PR #5048 round 1, MAJOR-1: the router's Auto through the desktop validators --
+
+_RADIENT_AUTO_ROW = ("minimal", "low", "medium", "high", "xhigh", "max")  # listing 2026-12-09
+
+
+def _cached_radient_auto_row(monkeypatch) -> None:
+    """A cached Radient listing whose ``auto`` row states depths but no sentinel,
+    exactly the shape the live listing published when Auto became unpickable."""
+    from types import SimpleNamespace
+
+    from local_operator.model import discovery
+
+    row = SimpleNamespace(id="auto", reasoning_efforts=list(_RADIENT_AUTO_ROW))
+
+    def cached(provider, **_kwargs):
+        return ([row] if provider == "radient" else []), None
+
+    monkeypatch.setattr(discovery, "cached_available_models", cached)
+    monkeypatch.setattr(discovery, "offered_model_ids", lambda provider: None)
+
+
+@pytest.mark.asyncio
+async def test_validate_model_accepts_auto_on_radient_auto_over_a_cached_row(monkeypatch):
+    _cached_radient_auto_row(monkeypatch)
+    # Accepted: the sentinel is re-prefixed onto the cached row's ladder.
+    await desktop_settings_intents._validate_model("radient/auto", "auto")
+    await desktop_settings_intents._validate_model("radient/auto", "max")
+    # A word on no ladder is still refused.
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as refused:
+        await desktop_settings_intents._validate_model("radient/auto", "turbo")
+    assert refused.value.status_code == 422

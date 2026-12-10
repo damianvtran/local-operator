@@ -30,7 +30,14 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from copy import deepcopy
@@ -66,6 +73,8 @@ from local_operator.model.defaults import (
 )
 from local_operator.model.effort import (
     default_effort,
+    is_effort_sentinel,
+    resolve_configured_effort_in,
     resolve_effort_in,
     supported_efforts,
 )
@@ -693,6 +702,43 @@ def aggregator_router_effort_ladder(provider: str, model_id: str) -> tuple[str, 
     return ()
 
 
+def with_router_sentinels(provider: str, model_id: str, levels: Sequence[str]) -> tuple[str, ...]:
+    """A LISTING's effort ladder with the router's sentinels re-prefixed.
+
+    Radient's listing publishes an ``auto`` row whose ``reasoning_efforts`` are
+    the ROUTED model's depths (``none/low/high/xhigh/max``, later
+    ``minimal..max``, once ``auto`` began routing to Muse Ember) -- a true
+    statement about which depths reach upstream, so it still narrows the depth
+    rungs. It never lists the ``auto`` sentinel, because the sentinel is not a
+    depth: it is the instruction agent-server resolves itself
+    (``resolveEffortForBinding``: the binding's ``DefaultAutoEffort``, else
+    ``max``). Taking the listing wholesale dropped it, which unseeded the
+    router (every born-at-default session OMITTED the field and ran the
+    vendor's own default instead of the server's ``max``), clamped an explicit
+    ``auto`` to the same omission, and made the desktop validators refuse an
+    Auto the picker offered (operator report 2026-12-09).
+
+    THE ONE OWNER of the rule, because every reader of a cached listing ladder
+    must apply it: ``build_model_spec`` and the desktop settings-intent
+    validators (``server.utils.settings_intents`` cold path and
+    ``server.routes.desktop_settings_intents._validate_model``) read the same
+    row, and a rule spelled in one of them is the split brain this fixes.
+
+    An EMPTY listing ladder is a stated "no effort knob" and is left empty: a
+    sentinel is only re-prefixed onto rungs the listing actually offers.
+    Non-router routes, and routers whose ladder carries no sentinel
+    (OpenRouter), are returned unchanged.
+    """
+    ladder = tuple(levels)
+    router = aggregator_router_effort_ladder(provider, model_id)
+    if not ladder or not router:
+        return ladder
+    sentinels = tuple(
+        level for level in router if is_effort_sentinel(level) and level not in ladder
+    )
+    return (*sentinels, *ladder)
+
+
 def aggregator_router_effort_default(provider: str, model_id: str) -> str | None:
     """The level an aggregator ROUTER route seeds, or ``None`` when not a router.
 
@@ -1048,9 +1094,10 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     direct_deepseek = bool(direct_levels)
     # An aggregator ROUTER route owns its own ladder, and it is checked BEFORE
     # the listing and the table for the same reason the deepseek arm is: the
-    # route is the only thing that knows the router's capability, and no
-    # listing row exists for a route neither aggregator publishes (``auto`` is
-    # absent from both cached listings) and no ``model.effort`` row can exist
+    # route is the only thing that knows the router's capability (Radient's
+    # listing does publish an ``auto`` row, but its ladder names the routed
+    # model's depths and never the sentinel -- see the re-prefix just below the
+    # ladder choice) and no ``model.effort`` row can exist
     # for a word that is a model on another provider. See
     # ``aggregator_router_effort_ladder`` for why the vocabulary is the
     # aggregator's and why this route seeds a default where every other
@@ -1069,6 +1116,9 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     # measurements, including why the earlier route-keyed form was wrong.
     requires_reasoning_echo = reasoning_echo_required(canonical, model_name)
     effort_levels = listing_levels if listing_levels is not None else fallback_levels
+    # THE ROUTER'S SENTINEL SURVIVES A LISTING: see ``with_router_sentinels``.
+    if listing_levels is not None:
+        effort_levels = with_router_sentinels(canonical, model_name, listing_levels)
     # THE LADDER and THE SEED are two separate questions with two different
     # answers, and conflating them is what made two earlier revisions wrong.
     #
@@ -3596,6 +3646,7 @@ def configure_model(
     stop: Optional[list[str]] = None,
     seed: Optional[int] = None,
     reasoning_effort: str | None = None,
+    reasoning_effort_is_default: bool = False,
 ) -> ModelConfiguration:
     """Configure a model for ``hosting``.
 
@@ -3708,10 +3759,14 @@ def configure_model(
     # leaves the spec builder's own seeding (Anthropic's ``high``) alone. The
     # guard also skips a needless ``model_copy`` when the resolved value equals
     # what the spec already carries.
+    #
+    # ``reasoning_effort_is_default`` says the level is the STANDING
+    # ``model_effort`` rather than a per-launch pick, and routes it through
+    # ``resolve_configured_effort_in``: a route whose own seed is a sentinel
+    # (Radient ``auto``) keeps that seed instead of the configured depth.
     if reasoning_effort:
-        clamped = resolve_effort_in(
-            spec.reasoning_efforts, spec.reasoning_default_effort, reasoning_effort
-        )
+        clamp = resolve_configured_effort_in if reasoning_effort_is_default else resolve_effort_in
+        clamped = clamp(spec.reasoning_efforts, spec.reasoning_default_effort, reasoning_effort)
         if clamped is not None and clamped != spec.reasoning_effort:
             spec = spec.model_copy(update={"reasoning_effort": clamped})
     # Radient base URL is env-overridable (legacy EnvConfig behaviour).
