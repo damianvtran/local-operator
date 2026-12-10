@@ -3241,7 +3241,10 @@ async def _op_org(
         ):
             return _error(tool_call_id, "agent", hub_pull_refusal(reason))
 
-    def run(admit: Callable[[], bool] | None = None) -> str:
+    def run(
+        admit: Callable[[], bool] | None = None,
+        policy_commit_admit: Callable[[], bool] | None = None,
+    ) -> str:
         from local_operator.hub_org.pull import OnConflict, pull_all
 
         manager, client, account = state["manager"], state["client"], state["account"]
@@ -3330,6 +3333,7 @@ async def _op_org(
                     pinned_plan.new_items if bound_plan and pinned_plan is not None else None
                 ),
                 admit=admit,
+                policy_commit_admit=policy_commit_admit,
             )
         lines = state["header"] + [
             f"{i.kind} {i.name} id={i.hub_id}: {i.outcome}" + (f" ({i.detail})" if i.detail else "")
@@ -3345,7 +3349,13 @@ async def _op_org(
             from local_operator.hub_org.consent import apply_linked
 
             lines += apply_linked(
-                manager, plan, client=client, agent_registry=account, role=role, admit=admit
+                manager,
+                plan,
+                client=client,
+                agent_registry=account,
+                role=role,
+                admit=admit,
+                policy_commit_admit=policy_commit_admit,
             )
             lines += [f"{r['kind']} {r['name']}: up-to-date" for r in plan.current]
             lines += [f"{k}: check failed ({c})" for k, c in plan.errors.items()]
@@ -3363,14 +3373,14 @@ async def _op_org(
         standing = str(authorized_by).startswith("auto-policy:hub_pull:")
         stopped = False
 
-        def admit() -> bool:
+        def admit(*, local_only: bool = False) -> bool:
             nonlocal stopped
             # Keep the client used for the reads. A replacement bearer may
             # never finish a plan prepared from a different person's content.
             if not stopped:
                 stopped = not (
                     selected is not None
-                    and subscription_is_current(config_dir, selected)
+                    and subscription_is_current(config_dir, selected, local_only=local_only)
                     and selected.enabled(config_dir) == enabled
                     and (not standing or standing_policy_covers(config_dir, saved_plan))
                 )
@@ -3381,7 +3391,7 @@ async def _op_org(
                 return "The organization pull is busy; no changes made. Retry shortly."
             if not admit():
                 return "The signed-in Team account or subscription changed; no changes made."
-            text = run(admit)
+            text = run(admit, policy_commit_admit=lambda: admit(local_only=True))
             if stopped:
                 text += (
                     "\nThe signed-in Team account or subscription changed; "

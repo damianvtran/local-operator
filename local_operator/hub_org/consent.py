@@ -285,6 +285,7 @@ def apply_linked(
     agent_registry: Any = None,
     role: str = "member",
     admit: Callable[[], bool] | None = None,
+    policy_commit_admit: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Apply the plan's linked updates and re-subscriptions; one report line each.
 
@@ -334,6 +335,7 @@ def apply_linked(
             team_registry=None,
             allow_llm=False,
             admit=admit,
+            policy_commit_admit=policy_commit_admit,
         )
         for row in plan.resubscribe:
             item = plan.linked_items.get((row["kind"], row.get("hub_id", "")))

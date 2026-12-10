@@ -123,6 +123,7 @@ class _Run:
         team_registry: Any,
         allow_llm: bool,
         admit: Callable[[], bool] | None = None,
+        policy_commit_admit: Callable[[], bool] | None = None,
     ) -> None:
         from local_operator.hub_sync import service as svc
 
@@ -149,6 +150,7 @@ class _Run:
                 config_manager,
                 lambda scope: client if scope == tenant else None,
                 admit=admit,
+                policy_commit_admit=policy_commit_admit,
             )
             if admit is not None
             else svc.sync_context(config_manager)
@@ -689,6 +691,11 @@ def _apply_policy(
         auto_push=push,
         can_enable_auto_push=bool(eligibility.get("can_auto_push")),
         ineligible_reason=str(eligibility.get("reason") or "unsupported-precondition"),
+        commit_precondition=(
+            (lambda: run.ctx.require_admission(policy_commit=True))
+            if run.ctx.admit is not None
+            else None
+        ),
     )
     return note
 
@@ -723,6 +730,7 @@ def pull_all(
     prepared_teams: PreparedTeams | None = None,
     planned_items: Sequence[CatalogueItem] | None = None,
     admit: Callable[[], bool] | None = None,
+    policy_commit_admit: Callable[[], bool] | None = None,
 ) -> OrgPullReport:
     """Pull every org item of ``kinds`` (or the ``names``: hub ids or names).
 
@@ -756,6 +764,7 @@ def pull_all(
         team_registry=team_registry,
         allow_llm=allow_llm,
         admit=admit,
+        policy_commit_admit=policy_commit_admit,
     )
     run.prepared_teams = prepared_teams
     run.pinned = planned_items is not None

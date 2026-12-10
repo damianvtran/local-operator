@@ -53,11 +53,28 @@ def resolve_subscription(config_dir: Path, tenant: str) -> tuple[TeamSubscriptio
     return None
 
 
-def subscription_is_current(config_dir: Path, subscription: TeamSubscription) -> bool:
+def subscription_is_current(
+    config_dir: Path, subscription: TeamSubscription, *, local_only: bool = False
+) -> bool:
     # Try the cheap configured/cached gates first (e.g. sign-out or base move).
     tenant = subscription.tenant_id
     if current_subscription(config_dir, tenant, subscription.account_id) != subscription:
         return False
+    if local_only:
+        from local_operator.providers.auth_store import AuthStore
+        from local_operator.providers.radient_credentials import (
+            org_oauth_destination_allowed,
+        )
+
+        if not org_oauth_destination_allowed(subscription.base_url):
+            return False
+        # The locked writer may inspect committed local login state, but must
+        # not enter the OAuth refresh or mesh broker lock/dial paths.
+        store = AuthStore.open_read_only(config_dir / "auth.db")
+        try:
+            return store.current_local_oauth_account("radient") == subscription.account_id
+        finally:
+            store.close()
     live = resolve_subscription(config_dir, tenant)
     return live is not None and live[0] == subscription
 

@@ -347,10 +347,13 @@ def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
     tenant = ref.tenant_id
     stopped = False
 
-    def admitted() -> bool:
+    def admitted(*, local_only: bool = False) -> bool:
         nonlocal stopped
         if not stopped:
-            stopped = not (cat.subscription_is_current(config_dir, ref) and ref.enabled(config_dir))
+            stopped = not (
+                cat.subscription_is_current(config_dir, ref, local_only=local_only)
+                and ref.enabled(config_dir)
+            )
         return not stopped
 
     if not admitted():
@@ -390,6 +393,7 @@ def _enrol_teams(config_dir: Path, ref: TeamSubscription, client: Any) -> float:
             auto_push=False,
             prepared_teams=prepared,
             admit=admitted,
+            policy_commit_admit=lambda: admitted(local_only=True),
         )
         outcomes.update({hub_id: "failed" for hub_id in prepared.errors})
         outcomes.update((item.hub_id, item.outcome) for item in report.items if item.kind == "team")

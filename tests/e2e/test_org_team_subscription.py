@@ -443,6 +443,61 @@ async def test_authority_change_during_private_detail_cannot_import_or_spend_old
             store.close()
 
 
+async def _queued_only(_questions) -> None:
+    raise AssertionError("private approval must take the queued door")
+
+
+def _script_ask_continuation(session, ctx, monkeypatch):
+    """Supply a model decision, but let the real queue open and run the answer turn."""
+    from local_operator.harness.types import ToolExecutionEndEvent
+    from local_operator.tools.agent_tool import build_agent_tool
+    from tests.e2e.harness import ScriptedStream, text_turn, tool_call_turn
+
+    stream = ScriptedStream([])
+    monkeypatch.setattr(session, "_stream_fn", stream)
+    agent = build_agent_tool(ctx)
+    assert agent is not None
+    session.refresh_tools([agent])
+    finished: asyncio.Queue[list[str]] = asyncio.Queue()
+    results = {}
+    prompt = session._prompt_messages
+
+    async def observe_prompt(messages, **kwargs):
+        await prompt(messages, **kwargs)
+        if kwargs.get("opener") == "ask":
+            finished.put_nowait([m.details["ask_id"] for m in messages])
+
+    def observe_result(event):
+        if isinstance(event, ToolExecutionEndEvent):
+            results[event.tool_call_id] = event.result
+
+    monkeypatch.setattr(session, "_prompt_messages", observe_prompt)
+    session.subscribe(observe_result)
+
+    def script(args, call):
+        stream.turns.extend(
+            [
+                tool_call_turn(
+                    text="Checking the answer.",
+                    tool_name="agent",
+                    tool_call_id=call,
+                    arguments=args,
+                ),
+                text_turn("Done."),
+            ]
+        )
+
+    async def wait(ask_id, call):
+        # Waiting for the entire scheduled turn keeps its run flags from racing
+        # the next prompt. Never construct or re-admit an answer row by hand.
+        assert await asyncio.wait_for(finished.get(), 5) == [ask_id]
+        assert session.ask_queue().find(ask_id)["delivered"]
+        assert stream.exhausted_at is None and len(stream.requests) == len(stream.turns)
+        return results.pop(call)
+
+    return script, wait
+
+
 @pytest.mark.parametrize("agent_variant", ["revisioned", "legacy"])
 async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_local_answer(
     headless_tui_env, monkeypatch, agent_variant
@@ -493,10 +548,7 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
         }
         session = _session(stores)
 
-        async def queued_only(_questions) -> None:
-            raise AssertionError("private approval must take the queued door")
-
-        session._ask_user = queued_only
+        session._ask_user = _queued_only
         queue = session.ask_queue()
         ctx = _context(session, stores)
         ctx.withdraw_ask = session.withdraw_ask
@@ -512,6 +564,7 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
         try:
             _login(store, "a")
             assert len(await asyncio.to_thread(el.refresh, root, boundary="test", force=True)) == 1
+            script, wait = _script_ask_continuation(session, ctx, monkeypatch)
             start(CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
             refusal = await pull("peer")
             assert refusal.is_error and not queue.open_records()
@@ -524,6 +577,8 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
                 answers = {
                     "hub_pull": [row["consent"]["decline" if answer == "decline" else "affirm"]]
                 }
+                call = f"answer-{answer}"
+                script(args, call)
                 if answer == "agent":
                     result = await execute_ask_withdraw(
                         "settle",
@@ -538,8 +593,7 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
                     assert session.respond_ask(ask_id, answers, by="desktop")["ok"]
                 if answer == "stale":
                     stub.teams[TEAM_ONE].update(revision='"newer"', instructions="A new revision.")
-                start(queue._response_message(queue.find(ask_id)))
-                spent = await pull(f"answer-{answer}")
+                spent = await wait(ask_id, call)
                 assert bool(spent.is_error) == (answer != "affirm")
                 should_install = answer == "affirm" and agent_variant == "revisioned"
                 assert (
@@ -576,9 +630,10 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
                 assert issued.details is not None and issued.details["status"] == "ask_queued"
                 ask_id = issued.details["ask_id"]
                 label = queue.find(ask_id)["consent"][pick]
+                call = f"subscribe-{pick}"
+                script(subscribe_args, call)
                 assert session.respond_ask(ask_id, {"org_subscribe": [label]}, by="desktop")["ok"]
-                start(queue._response_message(queue.find(ask_id)))
-                receipt = await execute_agent("subscribe-answer", subscribe_args, None, None, ctx)
+                receipt = await wait(ask_id, call)
                 assert not receipt.is_error
                 assert pref.enabled(root) == (pick == "affirm")
                 if pick == "decline":
@@ -610,6 +665,157 @@ async def test_exact_private_pull_rejects_chat_settlement_and_accepts_actual_loc
                     assert_launch(worker)
                 finally:
                     await worker.dispose()
+        finally:
+            await session.dispose()
+            store.close()
+
+
+@pytest.mark.parametrize("move", ["unchanged", "unchanged-off", "account", "off", "refresh"])
+async def test_exact_private_resubscribe_rechecks_authority_after_waiting_for_config_lock(
+    headless_tui_env, monkeypatch, move
+) -> None:
+    from contextlib import contextmanager
+
+    from local_operator.config import ConfigManager, read_config_values
+    from local_operator.config_writer import config_write_lock
+    from local_operator.harness.types import Message
+    from local_operator.hub_org import enrol
+    from local_operator.hub_sync import policies, provenance
+    from local_operator.profile_scope import scope_agent_registry, scope_team_registry
+    from local_operator.providers import radient_credentials
+    from local_operator.providers.auth_store import AuthStore
+    from tests.unit.session.test_account_profile_consent import (
+        _context,
+        _session,
+        _start_run,
+    )
+
+    root = headless_tui_env
+    stub = TeamHub()
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        store = AuthStore(db_path=root / "auth.db", config_dir=root)
+        session_dir = root / "sessions" / "112233445588"
+        stores = {
+            "session_dir": session_dir,
+            "agents": scope_agent_registry(AgentRegistry(root), session_dir),
+            "teams": scope_team_registry(TeamRegistry(root), session_dir),
+        }
+        session = _session(stores)
+
+        session._ask_user = _queued_only
+        ctx = _context(session, stores)
+        queue = session.ask_queue()
+        args = {"op": "org_pull", "org": T1, "kinds": "team", "name": TEAM_ONE}
+        try:
+            a, b = _login(store, "a"), _login(store, "b")
+            store.deprioritize_credential("radient", b.id)
+            pref_a = TeamSubscription(hub, "a", T1)
+            pref_a.set_enabled(root, True)
+            TeamSubscription(hub, "b", T1).set_enabled(root, False)
+            await asyncio.to_thread(el.refresh, root, boundary="test", force=True)
+            await asyncio.to_thread(enrol.sync_new_teams, root)
+            if move == "unchanged-off":
+                pref_a.set_enabled(root, False)  # explicit link consent is independent of standing
+            team = TeamRegistry(root).get_team_by_name("release-crew")
+            assert team is not None
+            baseline = provenance.read_baseline(root, "team", team.id)
+            assert baseline is not None and baseline.identity is not None
+            identity = baseline.identity
+            manager = ConfigManager(root)
+
+            def saved():
+                values = read_config_values(root)
+                assert values is not None
+                return policies.read_policy(values, identity)
+
+            before = policies.update_policy(
+                manager, identity, expected_revision=saved().revision, subscribe=False
+            )
+            script, wait = _script_ask_continuation(session, ctx, monkeypatch)
+            _start_run(session, Message.user("Re-subscribe to the release team."))
+            issued = await execute_agent("issue", args, None, None, ctx)
+            assert issued.details is not None and issued.details["status"] == "ask_queued"
+            ask_id = issued.details["ask_id"]
+            answers = {"hub_pull": [queue.find(ask_id)["consent"]["affirm"]]}
+            script(args, "resubscribe")
+
+            waiting = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            link_writes: list[bool] = []
+            set_value = ConfigManager.set_config_value
+            resolve_oauth = radient_credentials.resolve_radient_oauth_access
+            inside_policy_lock = False
+            auth_io_under_lock: list[bool] = []
+
+            async def observe_oauth(*args, **kwargs):
+                if inside_policy_lock:
+                    auth_io_under_lock.append(True)
+                    raise AssertionError("policy commit must not try to refresh or borrow OAuth")
+                return await resolve_oauth(*args, **kwargs)
+
+            @contextmanager
+            def observe_policy_lock(config_dir):
+                # Signal precisely at the policy writer's lock boundary, after
+                # the tool's preliminary admission. Do not stand in for the lock.
+                nonlocal inside_policy_lock
+                loop.call_soon_threadsafe(waiting.set)
+                with config_write_lock(config_dir):
+                    inside_policy_lock = True
+                    try:
+                        yield
+                    finally:
+                        inside_policy_lock = False
+
+            def observe_write(self, key, value, **kwargs):
+                set_value(self, key, value, **kwargs)
+                if self.config_dir == root and key == "hub":
+                    links = value.get("links", {})
+                    if identity.link_id in links:
+                        link_writes.append(links[identity.link_id]["subscribe"])
+
+            monkeypatch.setattr(policies, "config_write_lock", observe_policy_lock)
+            monkeypatch.setattr(ConfigManager, "set_config_value", observe_write)
+            monkeypatch.setattr(radient_credentials, "resolve_radient_oauth_access", observe_oauth)
+            with config_write_lock(root):
+                assert session.respond_ask(ask_id, answers, by="desktop")["ok"]
+                await asyncio.wait_for(waiting.wait(), 5)
+                assert saved() == before and link_writes == []
+                if move == "account":
+                    store.disable_credential(a.id, "invalid_grant")
+                    active = await asyncio.to_thread(el.person_client, root)
+                    assert active is not None and active[1] == "b"
+                    assert not TeamSubscription(hub, "b", T1).enabled(root)
+                elif move == "off":
+                    pref_a.set_enabled(root, False)
+                    assert not pref_a.enabled(root)
+                elif move == "refresh":
+                    # A once-valid login now requires an IdP round trip. The
+                    # locked recheck must refuse rather than attempt one.
+                    def expire(row):
+                        row["expires"] = 0
+                        return True
+
+                    assert store.update_credential_payload(a.id, expire)
+            receipt = await wait(ask_id, "resubscribe")
+            assert not auth_io_under_lock
+            text = " ".join(b.text for b in receipt.content if isinstance(b, TextContent))
+            assert queue.find(ask_id)["consent_used"]
+            if move in ("unchanged", "unchanged-off"):
+                assert link_writes == [True] and saved().policy.subscribe
+                assert text.count("release-crew: re-subscribed") == 1
+            else:
+                assert saved() == before and link_writes == [], text
+                assert "not re-subscribed" in text and "account or subscription changed" in text
+                assert "release-crew: re-subscribed" not in text
+                # The link's ordinary writer is independent of new-Team consent.
+                updated = policies.update_policy(
+                    manager, identity, expected_revision=before.revision, subscribe=True
+                )
+                assert link_writes == [True] and saved() == updated
         finally:
             await session.dispose()
             store.close()

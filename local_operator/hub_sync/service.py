@@ -158,9 +158,15 @@ class HubSyncContext:
     # Only private team plans supply this. Ordinary linked updates have their
     # own policy and never depend on the new-team subscription.
     admit: Callable[[], bool] | None = None
+    # A policy commit holds the config writer lock: no OAuth refresh or broker
+    # calls are allowed. Bound callers must supply a local-only check for it.
+    policy_commit_admit: Callable[[], bool] | None = None
 
-    def require_admission(self) -> None:
-        if self.admit is not None and not self.admit():
+    def require_admission(self, *, policy_commit: bool = False) -> None:
+        if self.admit is None:
+            return
+        check = self.policy_commit_admit if policy_commit else self.admit
+        if check is None or not check():
             raise PermissionError("the signed-in Team account or subscription changed")
 
     def agents(self) -> Any:
