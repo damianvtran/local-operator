@@ -3260,6 +3260,9 @@ class SessionPickerScreen(ModalScreen[str | None]):
     #: * `remote_started_by_agent_on` labels a forwarded ask's inbox body;
     #:   `remote_team_restore` is an inbox-only claim. Neither changes the
     #:   rendered picker row.
+    #: * `team_attached` qualifies a remote row's `team` (excluded above for the
+    #:   same reason): the desktop's `binding` and the `sessions` tool read it;
+    #:   no picker pixel paints it yet.
     #: * `temporary` is the scan's temporary-chat verdict. The resume picker
     #:   never asks for temporary rows (``include_temporary`` defaults off), so
     #:   every row it holds carries ``False`` and the field cannot differ
@@ -3281,6 +3284,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         "remote_asks_unknown",
         "remote_started_by_agent_on",
         "remote_team_restore",
+        "team_attached",
     )
 
     # BIDIRECTIONAL, and that is the whole point of it. The previous form

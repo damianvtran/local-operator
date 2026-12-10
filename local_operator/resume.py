@@ -3132,6 +3132,17 @@ class SessionRow(NamedTuple):
     remote_started_by_agent_on: str = ""
     #: A separate typed claim with the receiving relay's issuing-hop evidence.
     remote_team_restore: RemoteTeamRestore | None = None
+    #: Whether a REMOTE row's ``team`` is in force on its owner, as the owner's
+    #: runtime last observed it (``PeerRow.team_attached``, from the owner's
+    #: ``team-state.json`` via ``relay._row_binding``). The owner's
+    #: ``attachment.json`` keeps a team's name after a refused restore, so
+    #: ``team`` alone cannot tell "running under lopdev" from "lopdev was
+    #: dropped". ``None`` is NO CLAIM: every local row (its binding is read from
+    #: this device's own store), and every remote row whose owner predates the
+    #: key. Kept apart from ``remote_team_restore``: that is a notice claim with
+    #: issuing-hop evidence, this is the row's binding state. Appended last and
+    #: defaulted, the file's rule.
+    team_attached: bool | None = None
 
     @property
     def is_remote(self) -> bool:

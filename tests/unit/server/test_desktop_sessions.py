@@ -11201,6 +11201,9 @@ async def test_a_local_row_answers_its_binding_once(draft_api) -> None:
     (row,) = answer.json()["result"]["sessions"]
     assert row["binding"] == {"agent": None, "team": "lopdev"}
     assert "team" not in row and "agent" not in row, sorted(row)
+    # The remote-only ``team_attached`` qualifier (a peer owner's verdict on its
+    # team) never appears on a local row, at the top level or in ``binding``.
+    assert "team_attached" not in row, sorted(row)
 
 
 # -- the hub check a session start asks for ------------------------------------------------

@@ -12289,6 +12289,10 @@ class DesktopSessions:
                 # (review round 1, R1 on #2754).
                 row.pop("team", None)
                 row.pop("agent", None)
+                # Same rule for the remote-only ``team_attached`` qualifier: a
+                # local row's binding is read from its own attachment below, and
+                # publishing a top-level ``null`` would change every local row.
+                row.pop("team_attached", None)
                 stored = read_session_attachment(self.root / "sessions" / entry.id)
                 # Read once per row: the ownership stamp is the durable carrier of
                 # placement, and its ABSENCE is the statement "no mesh has ever
