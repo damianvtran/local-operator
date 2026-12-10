@@ -1040,6 +1040,11 @@ class LibraryStore:
                 if current == 3 and SCHEMA_VERSION == 4:
                     migrated_in_place = self._migrate_v3_to_v4(connection)
                 if not migrated_in_place:
+                    # Re-read schema_version before dropping: another process may
+                    # have completed the v3 -> v4 upgrade between our pre-check
+                    # and fallback.
+                    row = self._state_value(connection, STATE_SCHEMA)
+                    current = int(row) if row and row.isdigit() else None
                     if current is not None and current != SCHEMA_VERSION:
                         # These tables are derived: an older (<3) or future
                         # version discards them and the indexer rebuilds. Never
@@ -1096,6 +1101,17 @@ class LibraryStore:
         """
         try:
             connection.execute("BEGIN IMMEDIATE")
+            # Re-read schema_version AFTER acquiring the write lock: if a peer
+            # process finished migrating v3 -> v4 while we waited, observe v4
+            # cleanly without re-running DDL or touching the migrated tables.
+            live_row = LibraryStore._state_value(connection, STATE_SCHEMA)
+            live_ver = int(live_row) if live_row and live_row.isdigit() else None
+            if live_ver == SCHEMA_VERSION:
+                connection.rollback()
+                return True
+            if live_ver != 3:
+                connection.rollback()
+                return False
             existing_cols = {
                 str(row[1]) for row in connection.execute("PRAGMA table_info(idx_assets)")
             }
@@ -1177,9 +1193,14 @@ class LibraryStore:
             connection.commit()
             logger.info("library: migrated derived index schema v3 -> v4 in place")
             return True
-        except sqlite3.Error:
+        except sqlite3.Error as error:
             with suppress(sqlite3.Error):
                 connection.rollback()
+            if _is_transient(error):
+                # Lock contention (e.g. peer process currently migrating v3 -> v4)
+                # is NEVER schema corruption: surface a transient refusal so the
+                # caller retries instead of falling back to ``_drop_derived``.
+                raise IndexUnavailable(str(error), corrupt=False) from error
             logger.warning(
                 "library: in-place v3 -> v4 migration failed; rebuilding derived tables",
                 exc_info=True,
@@ -2806,7 +2827,6 @@ class LibraryStore:
             return None
         digest = hashlib.sha256(thumb_bytes).hexdigest()[:16]
         key = f"{digest}-{width}"
-        ext = thumb_ext if thumb_ext in (".jpg", ".jpeg", ".png") else ".jpg"
         Image = _image_module()
         target: Path
         temp: Path | None = None
@@ -2823,15 +2843,21 @@ class LibraryStore:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     temp = unique_temp(target)
                     image.save(temp, "WEBP", quality=quality)
-                    os.replace(temp, target)
-                    temp = None
             else:
-                target = self._thumb_target(key, ext)
+                # Pillow-absent fallback: verify actual JPEG/PNG magic bytes
+                # rather than trusting archive member extensions blindly.
+                if thumb_bytes.startswith(b"\xff\xd8\xff"):
+                    sniffed_ext = ".jpg"
+                elif thumb_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    sniffed_ext = ".png"
+                else:
+                    return None
+                target = self._thumb_target(key, sniffed_ext)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temp = unique_temp(target)
                 temp.write_bytes(thumb_bytes)
-                os.replace(temp, target)
-                temp = None
+            os.replace(temp, target)
+            temp = None
         except Exception:  # noqa: BLE001 - thumbnail caching is best-effort
             if temp is not None:
                 with suppress(OSError):
@@ -2851,36 +2877,55 @@ class LibraryStore:
     def thumb_size(self) -> tuple[int, int]:
         """``(files, bytes)`` of the thumbnail cache (both flat and sharded)."""
         root = self.config_dir / "cache" / "library" / "thumbs"
+        if root.is_symlink() or not root.is_dir():
+            return (0, 0)
         files = 0
         total = 0
         try:
-            entries = list(root.iterdir())
+            entries = list(os.scandir(root))
         except OSError:
             return (0, 0)
         for entry in entries:
             try:
-                if entry.is_dir():
-                    for child in entry.iterdir():
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    for child in os.scandir(entry.path):
                         try:
-                            info = child.stat()
+                            if child.is_symlink() or not child.is_file(follow_symlinks=False):
+                                continue
+                            size = child.stat(follow_symlinks=False).st_size
                         except OSError:
                             continue
-                        if child.is_file() and info.st_size:
+                        if size:
                             files += 1
-                            total += info.st_size
-                else:
-                    info = entry.stat()
-                    if info.st_size:
+                            total += size
+                elif entry.is_file(follow_symlinks=False):
+                    size = entry.stat(follow_symlinks=False).st_size
+                    if size:
                         files += 1
-                        total += info.st_size
+                        total += size
             except OSError:
                 continue
         return (files, total)
 
     def prune_orphan_thumbnails(self, *, grace_s: float = 60.0) -> int:
-        """Delete cached thumbnail files no longer referenced by ``idx_thumbnails``."""
+        """Delete cached thumbnail files no longer referenced by ``idx_thumbnails``.
+
+        Strict containment & concurrency rules:
+        - Never follows symlinks (neither shard directories nor leaf files) and
+          verifies ``resolved.is_relative_to(root.resolve())`` before unlinking.
+        - Applies ``grace_s`` to ALL candidate files (including ``.webp``/``.jpg``
+          /``.png``/``.tmp``) so a thumbnail just published by ``library-thumbs``
+          between our DB snapshot and its ``INSERT INTO idx_thumbnails`` commit
+          is never deleted mid-flight.
+        """
         root = self.config_dir / "cache" / "library" / "thumbs"
-        if not root.is_dir():
+        if root.is_symlink() or not root.is_dir():
+            return 0
+        try:
+            root_resolved = root.resolve()
+        except OSError:
             return 0
         try:
             with self.read() as connection:
@@ -2892,43 +2937,55 @@ class LibraryStore:
         except IndexUnavailable:
             return 0
         cutoff = time.time() - max(0.0, grace_s)
-        removed = 0
+        candidates: list[Path] = []
+        shard_dirs: list[Path] = []
         try:
-            top_entries = list(root.iterdir())
+            with os.scandir(root) as top_iter:
+                for entry in top_iter:
+                    if entry.is_symlink():
+                        continue
+                    entry_path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        try:
+                            if not entry_path.resolve().is_relative_to(root_resolved):
+                                continue
+                        except OSError:
+                            continue
+                        shard_dirs.append(entry_path)
+                        try:
+                            with os.scandir(entry.path) as child_iter:
+                                for child in child_iter:
+                                    if child.is_symlink() or not child.is_file(
+                                        follow_symlinks=False
+                                    ):
+                                        continue
+                                    candidates.append(Path(child.path))
+                        except OSError:
+                            continue
+                    elif entry.is_file(follow_symlinks=False):
+                        candidates.append(entry_path)
         except OSError:
             return 0
-        for entry in top_entries:
-            if entry.is_dir():
-                try:
-                    children = list(entry.iterdir())
-                except OSError:
+        removed = 0
+        for candidate in candidates:
+            try:
+                if candidate.is_symlink():
                     continue
-                for child in children:
-                    if not child.is_file():
-                        continue
-                    try:
-                        resolved = str(child.resolve())
-                        if resolved in live:
-                            continue
-                        if child.name.endswith(".tmp") and child.stat().st_mtime > cutoff:
-                            continue
-                        child.unlink()
-                        removed += 1
-                    except OSError:
-                        continue
-                with suppress(OSError):
-                    entry.rmdir()
-            elif entry.is_file():
-                try:
-                    resolved = str(entry.resolve())
-                    if resolved in live:
-                        continue
-                    if entry.name.endswith(".tmp") and entry.stat().st_mtime > cutoff:
-                        continue
-                    entry.unlink()
-                    removed += 1
-                except OSError:
+                resolved_path = candidate.resolve()
+                if not resolved_path.is_relative_to(root_resolved):
                     continue
+                if str(resolved_path) in live:
+                    continue
+                if candidate.lstat().st_mtime > cutoff:
+                    continue
+                candidate.unlink()
+                removed += 1
+            except OSError:
+                continue
+        for shard_dir in shard_dirs:
+            with suppress(OSError):
+                if not shard_dir.is_symlink() and shard_dir.resolve().is_relative_to(root_resolved):
+                    shard_dir.rmdir()
         return removed
 
     # -- previews -----------------------------------------------------------
@@ -2936,23 +2993,38 @@ class LibraryStore:
     def preview_candidates(
         self, asset_ids: Iterable[str] | None = None, *, limit: int = 200
     ) -> list[str]:
-        """Local previewable assets missing an ``idx_previews`` row, kept first."""
+        """Local previewable assets to extract or refresh, kept first.
+
+        When ``asset_ids`` is ``None`` (the startup sweep), returns only assets
+        missing an ``idx_previews`` row. When explicit ``asset_ids`` are passed
+        (dirty/re-indexed assets), includes already-cached rows so modified local
+        files refresh their snippet and OOXML thumbnail while ``ensure_preview``
+        skips unchanged stamps cheaply.
+        """
         kinds = sorted(library_previews.PREVIEWABLE_KINDS)
         kind_placeholders = ",".join("?" * len(kinds))
         params: list[Any] = list(kinds)
         ids = list(dict.fromkeys(asset_ids or ()))
-        id_clause = ""
         if ids:
             id_placeholders = ",".join("?" * len(ids))
-            id_clause = f" AND i.asset_id IN ({id_placeholders})"
             params.extend(ids)
+            params.append(max(1, int(limit)))
+            with self.read() as connection:
+                rows = connection.execute(
+                    "SELECT i.asset_id FROM idx_assets i "
+                    f"WHERE i.remote = 0 AND i.kind IN ({kind_placeholders}) "
+                    f"AND i.asset_id IN ({id_placeholders}) "
+                    "ORDER BY i.is_final DESC, i.last_ts DESC LIMIT ?",
+                    params,
+                )
+                return [str(row["asset_id"]) for row in rows]
         params.append(max(1, int(limit)))
         with self.read() as connection:
             rows = connection.execute(
                 "SELECT i.asset_id FROM idx_assets i "
                 "LEFT JOIN idx_previews p ON p.asset_id = i.asset_id "
                 f"WHERE i.remote = 0 AND i.kind IN ({kind_placeholders}) "
-                f"AND p.asset_id IS NULL{id_clause} "
+                "AND p.asset_id IS NULL "
                 "ORDER BY i.is_final DESC, i.last_ts DESC LIMIT ?",
                 params,
             )

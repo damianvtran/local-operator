@@ -690,6 +690,36 @@ class MetadataStore:
             "updated_at": row["updated_at"],
         }
 
+    @staticmethod
+    def _materialize_from_index(
+        connection: sqlite3.Connection, asset_id: str, stamp: float
+    ) -> bool:
+        """Lazily materialize an authoritative ``assets`` row from ``idx_assets``.
+
+        Because scanning and read paths no longer insert derived stubs into
+        ``assets``, direct ``MetadataStore`` writers (``update_fields``,
+        ``set_asset_tags``, ``set_chat``) may meet an indexed asset that has no
+        metadata row yet. Creating the row here inside the write transaction
+        preserves backwards compatibility without reintroducing scan-time bloat
+        and still rejects unknown/unindexed asset IDs.
+        """
+        try:
+            indexed = connection.execute(
+                "SELECT key, derived_name FROM idx_assets WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        if indexed is None:
+            return False
+        connection.execute(
+            "INSERT OR IGNORE INTO assets("
+            "asset_id, key, name, name_source, created_at, updated_at) "
+            "VALUES(?, ?, ?, 'derived', ?, ?)",
+            (asset_id, indexed["key"], indexed["derived_name"] or None, stamp, stamp),
+        )
+        return True
+
     def update_fields(
         self,
         asset_id: str,
@@ -732,7 +762,14 @@ class MetadataStore:
                     "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if before is None:
-                    return None
+                    created_at = _now() if at is None else at
+                    if not self._materialize_from_index(connection, asset_id, created_at):
+                        return None
+                    before = connection.execute(
+                        "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if before is None:
+                        return None
                 # ``locked`` protects a row from every non-user writer, not
                 # only the Librarian: an ordinary agent is the other unattended
                 # caller, and the design's rule is about the asset, not the role.
@@ -1050,7 +1087,13 @@ class MetadataStore:
                     "SELECT asset_id, locked FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if asset is None:
-                    raise TagRefused("asset_not_found")
+                    if not self._materialize_from_index(connection, asset_id, stamp):
+                        raise TagRefused("asset_not_found")
+                    asset = connection.execute(
+                        "SELECT asset_id, locked FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if asset is None:
+                        raise TagRefused("asset_not_found")
                 if actor != "user" and asset["locked"]:
                     raise TagRefused("asset_locked")
                 if unique:
@@ -1212,7 +1255,13 @@ class MetadataStore:
                     "SELECT asset_id FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if asset is None:
-                    raise TagRefused("asset_not_found")
+                    if not self._materialize_from_index(connection, asset_id, stamp):
+                        raise TagRefused("asset_not_found")
+                    asset = connection.execute(
+                        "SELECT asset_id FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if asset is None:
+                        raise TagRefused("asset_not_found")
                 connection.execute(
                     "INSERT INTO chats(asset_id, session_id, created_at, last_used_at) "
                     "VALUES(?, ?, ?, ?) ON CONFLICT(asset_id) DO UPDATE SET "

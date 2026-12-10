@@ -395,3 +395,102 @@ def test_store_ensure_preview_caches_ooxml_thumb_and_negative_stamp(
     assert store.ensure_preview(broken_id) is False
     assert len(calls) == 1
     assert broken_id not in store.preview_candidates(limit=50)
+
+
+def test_digest_attachment_preview_allowed_and_secret_derived_name_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Digest blobs under active <config>/attachments extract unless derived_name is secret."""
+    from local_operator.session.attachments import AttachmentStore
+    from local_operator.session_files import service as files_service
+
+    root = config_root(monkeypatch, tmp_path)
+    attachments = AttachmentStore(root / "attachments")
+    deny = files_service.make_deny(root)
+
+    benign_ref = attachments.put_bytes(
+        b"# Uploaded Spec\n\nSummary from a digest attachment.\n",
+        "text/markdown",
+    )
+    assert benign_ref is not None
+    benign_path = attachments.path_for(benign_ref.digest)
+    out = previews.extract_preview(
+        benign_path, "markdown", "uploaded.md", config_dir=root, deny=deny, allow_heavy=False
+    )
+    assert out is not None
+    assert out.meta is not None and out.meta["format"] == "markdown"
+    assert "Uploaded Spec" in (out.snippet or "")
+
+    secret_ref = attachments.put_bytes(
+        b"OPENAI_API_KEY=sk-secret-value\n",
+        "text/plain",
+    )
+    assert secret_ref is not None
+    secret_path = attachments.path_for(secret_ref.digest)
+    for bad_name in (".env", ".ｅｎｖ", "credentials.json", "docker-compose.yml", "id_rsa"):
+        assert (
+            previews.extract_preview(
+                secret_path, "text", bad_name, config_dir=root, deny=deny, allow_heavy=True
+            )
+            is None
+        ), f"secret derived_name {bad_name!r} leaked preview"
+
+
+def test_xml_dtd_guard_rejects_large_comment_utf16_and_corrupt_deflate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expat DTD/entity guard blocks >4 KiB comment prefix & UTF-16; corrupt DEFLATE is safe."""
+    # 1. >4 KiB leading XML comment before <!DOCTYPE>/<!ENTITY> must still be rejected.
+    big_comment_docx = tmp_path / "comment_xxe.docx"
+    big_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<!-- {'x' * 5000} -->"
+        '<!DOCTYPE foo [<!ENTITY leak "EXPANDED_ENTITY">]>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&leak;</w:t></w:r></w:p></w:body></w:document>"
+    )
+    with zipfile.ZipFile(big_comment_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", big_xml)
+    assert (
+        previews.extract_preview(big_comment_docx, "docx", big_comment_docx.name, allow_heavy=True)
+        is None
+    )
+
+    # 2. UTF-16 encoded XML member with <!DOCTYPE>/<!ENTITY> must also be rejected.
+    utf16_docx = tmp_path / "utf16_xxe.docx"
+    utf16_xml = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE foo [<!ENTITY leak "UTF16_EXPANDED">]>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&leak;</w:t></w:r></w:p></w:body></w:document>"
+    ).encode("utf-16")
+    with zipfile.ZipFile(utf16_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", utf16_xml)
+    assert previews.extract_preview(utf16_docx, "docx", utf16_docx.name, allow_heavy=True) is None
+
+    # 3. Valid ZIP header with corrupted DEFLATE payload must return None (never raise zlib.error)
+    # and persist a negative stamp via store.ensure_preview().
+    deflate_root = tmp_path / "deflate_root"
+    deflate_root.mkdir()
+    root = config_root(monkeypatch, deflate_root)
+    corrupt_docx = tmp_path / "bad_deflate.docx"
+    _make_docx(corrupt_docx, with_thumb=False)
+    raw = bytearray(corrupt_docx.read_bytes())
+    # Corrupt compressed payload bytes inside the local file entry (keeping central directory).
+    with zipfile.ZipFile(corrupt_docx, "r") as zf:
+        info = zf.getinfo("word/document.xml")
+        payload_start = info.header_offset + 30 + len(info.filename)
+    for idx in range(payload_start, min(payload_start + 16, len(raw))):
+        raw[idx] ^= 0xFF
+    corrupt_docx.write_bytes(bytes(raw))
+    assert (
+        previews.extract_preview(corrupt_docx, "docx", corrupt_docx.name, allow_heavy=True) is None
+    )
+
+    session(root, SESSION, write_rows("w1", 1.0, corrupt_docx))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    with store.read() as conn:
+        aid = conn.execute("SELECT asset_id FROM idx_assets").fetchone()[0]
+    assert store.ensure_preview(aid) is True
+    assert store.ensure_preview(aid) is False

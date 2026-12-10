@@ -25,16 +25,20 @@ from __future__ import annotations
 import csv
 import io
 import json
+import lzma
 import os
 import re
 import stat
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Final
+from xml.parsers import expat
 
 from local_operator.library import classify
 
@@ -162,7 +166,6 @@ _MD_IMAGE_RE: Final = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _MD_LINK_RE: Final = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _MD_EMPH_RE: Final = re.compile(r"[*_~`]+")
 _WS_RE: Final = re.compile(r"\s+")
-_XML_DANGEROUS: Final = (b"<!DOCTYPE", b"<!ENTITY")
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +190,8 @@ def is_fast_previewable(kind: str, derived_name: str) -> bool:
 
 def is_secret_filename(name: str) -> bool:
     """True for credential/secret basenames that must never be snippet-extracted."""
-    base = os.path.basename(name or "").lower()
+    normalized = unicodedata.normalize("NFKC", name or "")
+    base = os.path.basename(normalized).lower()
     if not base:
         return False
     if base in _SECRET_BASENAMES:
@@ -196,6 +200,22 @@ def is_secret_filename(name: str) -> bool:
         return True
     _, ext = os.path.splitext(base)
     return ext in _SECRET_SUFFIXES
+
+
+def _is_attachment_blob(path: Path, real: str, config_dir: Path) -> bool:
+    """True only for non-symlink files strictly inside ``<config_dir>/attachments/``."""
+    try:
+        if path.is_symlink():
+            return False
+        cfg_real = os.path.realpath(str(config_dir))
+    except OSError:
+        return False
+    attach_real = os.path.join(cfg_real, "attachments") + os.sep
+    attach_raw = os.path.join(os.path.abspath(str(config_dir)), "attachments") + os.sep
+    raw_abs = os.path.abspath(str(path))
+    return real.startswith(attach_real) and (
+        raw_abs.startswith(attach_raw) or raw_abs.startswith(attach_real)
+    )
 
 
 def _inside_config_non_artifact(spelling: str, config_dir: Path) -> bool:
@@ -218,9 +238,26 @@ def _inside_config_non_artifact(spelling: str, config_dir: Path) -> bool:
 def _is_denied(
     path: Path,
     *,
+    derived_name: str = "",
     config_dir: Path | None,
     deny: Callable[[str], bool] | None,
 ) -> bool:
+    from local_operator.supplements import denylist
+
+    # Always check ``derived_name`` first: digest-backed attachments are stored
+    # under ``<config>/attachments/<ab>/<sha256>.bin`` with an opaque filename,
+    # so the logical name is the only signal for ``.env`` / ``credentials.json``
+    # / ``docker-compose.yml`` / NFKC-obfuscated secrets.
+    if derived_name:
+        if is_secret_filename(derived_name):
+            return True
+        norm_name = unicodedata.normalize("NFKC", derived_name)
+        base_name = os.path.basename(norm_name)
+        if denylist.is_sensitive(norm_name) or (
+            base_name and denylist.is_sensitive(os.sep + base_name)
+        ):
+            return True
+
     raw = str(path)
     if is_secret_filename(raw):
         return True
@@ -230,6 +267,14 @@ def _is_denied(
         return True
     if is_secret_filename(real):
         return True
+
+    # Non-symlink digest attachments live inside ``<config_dir>/attachments/``:
+    # exempt ONLY ``RULE_CONFIG_DIR`` (matching ``service._resolve_content_for_asset``)
+    # while keeping every other denylist rule and the ``derived_name`` guard active.
+    if config_dir is not None and _is_attachment_blob(path, real, config_dir):
+        rule = denylist.is_sensitive(real)
+        return bool(rule and rule != denylist.RULE_CONFIG_DIR)
+
     if config_dir is not None and (
         _inside_config_non_artifact(os.path.abspath(raw), config_dir)
         or _inside_config_non_artifact(real, config_dir)
@@ -241,8 +286,6 @@ def _is_denied(
         from local_operator.session_files import service as files_service
 
         return bool(files_service.make_deny(config_dir)(raw))
-    from local_operator.supplements import denylist
-
     return bool(denylist.is_sensitive(raw) or denylist.is_sensitive(real))
 
 
@@ -505,19 +548,47 @@ def _read_zip_member(archive: zipfile.ZipFile, member: str, max_bytes: int) -> b
     try:
         with archive.open(info, "r") as handle:
             data = handle.read(max_bytes + 1)
-    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+    except (
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        lzma.LZMAError,
+        RuntimeError,
+        ValueError,
+    ):
         return None
     if len(data) > max_bytes:
         return None
     return data
 
 
+class _ForbiddenXmlConstruct(Exception):
+    """Raised when Expat encounters a DTD or entity declaration."""
+
+
+def _forbid_xml_dtd(*_args: Any, **_kwargs: Any) -> Any:
+    raise _ForbiddenXmlConstruct()
+
+
 def _read_safe_xml(archive: zipfile.ZipFile, member: str) -> bytes | None:
+    """Read a bounded XML member and reject any DTD/entity declaration via Expat.
+
+    Validating with Expat handles every XML encoding (UTF-8, UTF-16LE/BE,
+    ISO-8859-1, etc.) and arbitrarily long leading comments/whitespace, and
+    aborts on the first ``<!DOCTYPE`` or ``<!ENTITY`` before expansion.
+    """
     data = _read_zip_member(archive, member, MAX_XML_MEMBER_BYTES)
     if data is None:
         return None
-    upper = data[:4096].upper()
-    if any(token in upper for token in _XML_DANGEROUS):
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _forbid_xml_dtd
+    parser.EntityDeclHandler = _forbid_xml_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_xml_dtd
+    parser.ExternalEntityRefHandler = _forbid_xml_dtd
+    try:
+        parser.Parse(data, True)
+    except (_ForbiddenXmlConstruct, expat.ExpatError):
         return None
     return data
 
@@ -844,28 +915,29 @@ def _extract_pdf(path: Path) -> ExtractedPreview | None:
     except ImportError:
         return None
     try:
-        reader = pypdf.PdfReader(str(path), strict=False)
-        if getattr(reader, "is_encrypted", False):
-            # Never hang or fail on password-protected PDFs; try empty password only.
-            try:
-                if not reader.decrypt(""):
+        with path.open("rb") as handle:
+            reader = pypdf.PdfReader(handle, strict=False)
+            if getattr(reader, "is_encrypted", False):
+                # Never hang or fail on password-protected PDFs; try empty password only.
+                try:
+                    if not reader.decrypt(""):
+                        return None
+                except Exception:  # noqa: BLE001
                     return None
-            except Exception:  # noqa: BLE001
-                return None
-        pages = len(reader.pages)
-        title = ""
-        raw_meta = getattr(reader, "metadata", None)
-        if raw_meta is not None:
-            raw_title = getattr(raw_meta, "title", None)
-            if isinstance(raw_title, str):
-                title = _clip(_norm_ws(raw_title), 120)
-        excerpt = ""
-        if pages > 0:
-            try:
-                page_text = reader.pages[0].extract_text() or ""
-                excerpt = _clip(_norm_ws(page_text), 360)
-            except Exception:  # noqa: BLE001
-                excerpt = ""
+            pages = len(reader.pages)
+            title = ""
+            raw_meta = getattr(reader, "metadata", None)
+            if raw_meta is not None:
+                raw_title = getattr(raw_meta, "title", None)
+                if isinstance(raw_title, str):
+                    title = _clip(_norm_ws(raw_title), 120)
+            excerpt = ""
+            if pages > 0:
+                try:
+                    page_text = reader.pages[0].extract_text() or ""
+                    excerpt = _clip(_norm_ws(page_text), 360)
+                except Exception:  # noqa: BLE001
+                    excerpt = ""
     except Exception:  # noqa: BLE001
         return None
 
@@ -986,7 +1058,7 @@ def extract_preview(
     """
     if kind not in PREVIEWABLE_KINDS:
         return None
-    if _is_denied(path, config_dir=config_dir, deny=deny):
+    if _is_denied(path, derived_name=derived_name, config_dir=config_dir, deny=deny):
         return None
     try:
         info = os.stat(path)

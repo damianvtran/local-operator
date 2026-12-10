@@ -1957,18 +1957,185 @@ def test_sharded_thumbnails_backwards_compat_and_orphan_prune(tmp_path, monkeypa
     assert built.parent.parent == thumbs
     assert len(built.parent.name) == 2
 
-    # Drop an unreferenced orphan WebP under a shard directory; prune must remove only it.
+    # Freshly created orphan WebP (< grace_s) must survive so in-flight writes
+    # published before INSERT INTO idx_thumbnails are never deleted mid-flight.
     orphan_dir = thumbs / "ff"
     orphan_dir.mkdir(parents=True, exist_ok=True)
     orphan = orphan_dir / "ffdeadbeef000000.webp"
     orphan.write_bytes(b"stale")
-    removed = store.prune_orphan_thumbnails()
+    assert store.prune_orphan_thumbnails(grace_s=60.0) == 0
+    assert orphan.is_file()
+
+    # Symlinked shard directories or leaf files pointing outside thumbs/ must
+    # NEVER be traversed or unlinked, even when aged past grace_s.
+    outside = tmp_path / "outside_precious"
+    outside.mkdir()
+    precious = outside / "precious.txt"
+    precious.write_text("keep me", encoding="utf-8")
+    old_mtime = time.time() - 3600.0
+    os.utime(precious, (old_mtime, old_mtime))
+    os.utime(orphan, (old_mtime, old_mtime))
+    sym_dir = thumbs / "ee"
+    sym_dir.symlink_to(outside)
+    sym_file = orphan_dir / "link.webp"
+    sym_file.symlink_to(precious)
+
+    removed = store.prune_orphan_thumbnails(grace_s=60.0)
     assert removed == 1
     assert not orphan.exists()
     assert built.is_file()
+    assert precious.is_file(), "prune_orphan_thumbnails followed a symlink outside thumbs/"
 
     # Backwards-compat: a legacy flat <key>.webp file still resolves via thumb_is_live.
     flat = thumbs / built.name
     built.rename(flat)
     resolved = store.thumb_is_live(asset_id, 480)
     assert resolved == flat
+
+
+def test_v3_to_v4_migration_busy_and_already_migrated_never_drop_derived(
+    tmp_path, monkeypatch
+) -> None:
+    """Lock contention or peer-completed migration must never fall back to _drop_derived."""
+    root = config_root(monkeypatch, tmp_path)
+    meta = MetadataStore(root)
+    assert meta.ensure_schema() is True
+    db_path = LibraryStore(root).path
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("""
+            CREATE TABLE idx_assets(
+                asset_id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL,
+                path TEXT, digest TEXT, derived_name TEXT NOT NULL,
+                effective_name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL, kind TEXT NOT NULL, content_type TEXT,
+                origin TEXT NOT NULL, origin_group TEXT NOT NULL,
+                origins TEXT NOT NULL, highlighted INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER, width INTEGER, height INTEGER, duration_s REAL,
+                first_ts REAL NOT NULL, last_ts REAL NOT NULL,
+                is_final INTEGER NOT NULL DEFAULT 0,
+                tag_names TEXT NOT NULL DEFAULT '',
+                session_titles TEXT NOT NULL DEFAULT '',
+                remote TEXT, remote_device TEXT, remote_device_name TEXT,
+                indexed_at REAL NOT NULL);
+            CREATE TABLE idx_occurrences(
+                asset_id TEXT NOT NULL, key TEXT NOT NULL,
+                session_id TEXT NOT NULL, title TEXT NOT NULL, origin TEXT NOT NULL,
+                child_id TEXT, label TEXT, tool TEXT, intent TEXT,
+                first_ts REAL NOT NULL, last_ts REAL NOT NULL,
+                first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+                touches INTEGER NOT NULL, highlighted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(asset_id, session_id, origin));
+            CREATE TABLE idx_sessions(
+                session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                sig_size INTEGER NOT NULL, sig_mtime REAL NOT NULL,
+                sig_inode INTEGER NOT NULL, title_key TEXT NOT NULL,
+                roster_key TEXT NOT NULL, revision REAL NOT NULL,
+                complete INTEGER NOT NULL, indexed_at REAL NOT NULL,
+                last_error TEXT, origin_device TEXT NOT NULL DEFAULT '',
+                misses INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE idx_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE idx_counts(
+                scope TEXT NOT NULL, bucket TEXT NOT NULL, value TEXT NOT NULL,
+                n INTEGER NOT NULL, PRIMARY KEY(scope, bucket, value));
+            CREATE TABLE idx_thumbnails(
+                asset_id TEXT NOT NULL, width INTEGER NOT NULL,
+                path TEXT NOT NULL, key TEXT NOT NULL,
+                src TEXT NOT NULL, created_at REAL NOT NULL,
+                PRIMARY KEY(asset_id, width));
+            CREATE VIRTUAL TABLE idx_assets_fts USING fts5(
+                name, description, tags, sessions, path,
+                tokenize='unicode61 remove_diacritics 2');
+            """)
+        aid = "la_aaaaaaaaaaaaaaaa"
+        conn.execute(
+            "INSERT INTO idx_assets(asset_id, key, path, derived_name, effective_name, "
+            "category, kind, origin, origin_group, origins, first_ts, last_ts, "
+            "is_final, indexed_at) VALUES(?, 'p:/tmp/keep.md', '/tmp/keep.md', "
+            "'keep.md', 'keep.md', 'document', 'markdown', 'written', 'created', "
+            "'[\"written\"]', 1.0, 2.0, 1, 2.0)",
+            (aid,),
+        )
+        conn.execute("INSERT INTO idx_state(key, value) VALUES('schema_version', '3')")
+        conn.execute("INSERT INTO idx_state(key, value) VALUES('backfill_done', '1')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    drop_calls: list[int] = []
+    real_drop = LibraryStore._drop_derived
+
+    def spy_drop(connection):
+        drop_calls.append(1)
+        return real_drop(connection)
+
+    monkeypatch.setattr(LibraryStore, "_drop_derived", staticmethod(spy_drop))
+
+    # Case A: Peer holds BEGIN IMMEDIATE (simulating ongoing v3 -> v4 migration).
+    holder = sqlite3.connect(db_path, timeout=0.1, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        peer_conn = sqlite3.connect(db_path, timeout=0.05, isolation_level=None)
+        try:
+            peer_conn.execute("PRAGMA busy_timeout=50")
+            with pytest.raises(store_module.IndexUnavailable) as exc_info:
+                LibraryStore._migrate_v3_to_v4(peer_conn)
+            assert exc_info.value.corrupt is False
+        finally:
+            peer_conn.close()
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert drop_calls == []
+
+    # Now let the real v3 -> v4 migration succeed cleanly.
+    store = LibraryStore(root)
+    assert store.ensure_schema() is True
+    assert drop_calls == []
+    assert store.state()["schema_version"] == "4"
+    assert store.state()["backfill_done"] == "1"
+
+    # Case B: Re-entering _migrate_v3_to_v4 after a peer already migrated to v4
+    # returns True cleanly without touching rows or calling _drop_derived.
+    with store.read() as read_conn:
+        assert LibraryStore._migrate_v3_to_v4(read_conn) is True
+        count = read_conn.execute("SELECT COUNT(*) FROM idx_assets").fetchone()[0]
+    assert count == 1
+    assert drop_calls == []
+
+
+def test_preview_candidates_refreshes_modified_files_and_ooxml_magic_sniff(
+    tmp_path, monkeypatch
+) -> None:
+    """Explicit asset_ids refresh modified previews, and raw OOXML fallback sniffs magic."""
+    root = config_root(monkeypatch, tmp_path)
+    note = tmp_path / "live.md"
+    note.write_text("# Version One\n\nInitial copy.\n", encoding="utf-8")
+    session(root, SESSION, write_rows("w1", 1.0, note))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    with store.read() as conn:
+        asset_id = conn.execute("SELECT asset_id FROM idx_assets").fetchone()[0]
+
+    assert store.ensure_preview(asset_id) is True
+    # Startup sweep (asset_ids=None) skips already-populated rows ...
+    assert asset_id not in store.preview_candidates(limit=50)
+    # ... while explicit dirty asset_ids still include it so edits refresh.
+    assert asset_id in store.preview_candidates(asset_ids=[asset_id], limit=50)
+
+    # Modify the file on disk (different size/mtime) and verify ensure_preview updates it.
+    note.write_text("# Version Two\n\nUpdated body text with more words.\n", encoding="utf-8")
+    assert store.ensure_preview(asset_id) is True
+    with store.read() as conn:
+        snippet = conn.execute(
+            "SELECT snippet FROM idx_previews WHERE asset_id = ?", (asset_id,)
+        ).fetchone()[0]
+    assert "Version Two" in snippet
+
+    # Pillow-absent fallback in save_ooxml_thumbnail refuses non-image bytes and accepts PNG.
+    monkeypatch.setattr(store_module, "_image_module", lambda: None)
+    assert store.save_ooxml_thumbnail(asset_id, b"<html>not an image</html>", ".jpg", "s1") is None
+    saved = store.save_ooxml_thumbnail(asset_id, png(), ".jpg", "s1")
+    assert saved is not None and saved.endswith(".png")
