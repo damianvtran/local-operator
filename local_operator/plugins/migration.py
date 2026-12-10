@@ -1599,7 +1599,9 @@ def _server_needs_oauth(
         if plugin is not None:
             if plugin.auth_mode == "mcp_oauth" or (plugin.mcp is not None and plugin.mcp.oauth):
                 return True
-            if plugin.auth_mode == "keyless":
+            if plugin.auth_mode in ("keyless", "provider_setup"):
+                # Keep explicit imported OAuth above, but do not promise
+                # generic sign-in for an app that needs registered credentials.
                 return False
     has_header_auth = any(h.location in ("header", "input") for h in secrets) or any(
         k.lower() not in _BENIGN_HEADER_NAMES for k in cand.headers

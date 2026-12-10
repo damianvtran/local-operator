@@ -575,6 +575,27 @@ class TestAllElevenHarnessesScan:
 
 
 class TestApplyMigrationAndSealing:
+    def test_provider_setup_keeps_explicit_imported_oauth_only(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        home.mkdir()
+        source = home / ".claude.json"
+        original = {
+            "mcpServers": {
+                "slack": {"url": "https://mcp.slack.com/mcp"},
+                "hubspot": {"url": "https://mcp.hubspot.com", "auth": {"type": "oauth"}},
+            }
+        }
+        source.write_text(json.dumps(original), encoding="utf-8")
+        root = tmp_path / "config"
+        result = apply_harness_migration(home_dir=home, config_root=root, harnesses=["claude-code"])
+        assert result.errors == {}
+        assert set(result.imported) == {"slack", "hubspot"}
+        assert result.needs_oauth == ["hubspot"]
+        stored = json.loads((root / "mcp.json").read_bytes())["mcpServers"]
+        assert "auth" not in stored["slack"]
+        assert stored["hubspot"]["auth"] == {"type": "oauth"}
+        assert json.loads(source.read_bytes()) == original
+
     def test_apply_seals_into_real_encrypted_store_records_provenance_and_oauth(
         self, tmp_path: Path
     ) -> None:

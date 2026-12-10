@@ -485,6 +485,7 @@ class PluginStore:
         config_values: Mapping[str, str] | None = None,
         marketplace_id: str = "local-operator-curated",
         secrets_writer: Callable[[str, str], None] | None = None,
+        auth_type: Literal["apikey"] | None = None,
     ) -> InstalledPlugin:
         """Install a curated or marketplace plugin.
 
@@ -526,6 +527,9 @@ class PluginStore:
                 "use install_local_plugin for bundles",
                 code="invalid_config",
             )
+
+        if target.auth_mode == "provider_setup":
+            raise PluginStoreError("this connector requires provider setup", code="provider_setup")
 
         spec = target.mcp
         target_server = (server_name or spec.server_name).strip()
@@ -641,6 +645,7 @@ class PluginStore:
                     url=resolved_url,
                     headers=resolved_headers or None,
                     oauth=spec.oauth,
+                    auth_type=auth_type,
                     transport=spec.transport,
                     scope=scope,
                     cwd=cwd,

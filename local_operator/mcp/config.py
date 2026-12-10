@@ -18,20 +18,22 @@ over a per-server ``enabled: false``.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
 import tomllib
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from local_operator.config_writer import config_write_lock
 from local_operator.paths import config_dir
 
 logger = logging.getLogger(__name__)
@@ -601,6 +603,7 @@ def load_all_mcp_configs(
     *,
     boundary: Path | None = None,
     config_root: Path | None = None,
+    declarations: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, MCPServerConfig], dict[str, str]]:
     """Load every MCP server config visible from ``cwd``.
 
@@ -627,6 +630,10 @@ def load_all_mcp_configs(
     copy the operator meant to disable. Suppressed foreign imports are skipped
     so they retain their existing fallback behavior. Higher-priority project
     declarations still win before a user-level disabled declaration is reached.
+
+    ``declarations``, when supplied, also collects ``name -> {source: raw}``
+    before validation and suppression. A no-overwrite installer must not
+    confuse a disabled or malformed definition with an unused name.
 
     ``boundary`` is the world boundary a bounded caller validated (the
     benchmark's SDK world — see ``SessionSpec.world_root``). When set, EVERY
@@ -726,6 +733,8 @@ def load_all_mcp_configs(
             else:
                 server_entries = _imported_servers(doc, key_path)
             for name, raw in server_entries.items():
+                if declarations is not None:
+                    declarations.setdefault(name, {})[str(path)] = raw
                 cfg = _coerce_server_config(raw)
                 if cfg is None:
                     continue  # unparsable entry; validation flags it if referenced
@@ -1011,6 +1020,36 @@ def _drop_from_disabled_servers(doc: dict[str, Any], name: str) -> None:
         doc.pop("disabledServers", None)
 
 
+@contextmanager
+def mcp_config_write_transaction(config_root: Path | None = None) -> Iterator[None]:
+    """Share a profile's lock across the workspace collision check and MCP writes.
+
+    Lock the profile, not the destination file: a global install checks project
+    names too, and a direct CLI add in either scope must not race that check.
+    """
+    try:
+        with config_write_lock(_effective_config_dir(config_root)):
+            yield
+    except OSError as exc:
+        raise MCPConfigWriteError([str(exc)]) from exc
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _serialized_mcp_write(function: Callable[_P, _T]) -> Callable[_P, _T]:
+    @functools.wraps(function)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        # Every decorated writer that accepts a root declares it keyword-only.
+        root = cast(Path | None, kwargs.get("config_root"))
+        with mcp_config_write_transaction(root):
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+@_serialized_mcp_write
 def add_server(
     name: str,
     *,
@@ -1020,6 +1059,7 @@ def add_server(
     url: str | None = None,
     headers: dict[str, str] | None = None,
     oauth: bool = False,
+    auth_type: Literal["apikey"] | None = None,
     transport: Literal["http", "sse"] | None = None,
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
@@ -1030,7 +1070,8 @@ def add_server(
     ``oauth=True`` writes the canonical remote auth block used by the SDK's
     dynamic client-registration flow (supported for both ``http`` and ``sse``
     transports). It is rejected for stdio because that transport owns
-    authentication inside its child process.
+    authentication inside its child process. ``auth_type='apikey'`` explicitly
+    rules OAuth out; the credential still comes from a header secret reference.
 
     Returns the path written, so a caller can NAME the file in its receipt —
     scope is otherwise an invisible default and "added" gives the user no way
@@ -1043,6 +1084,8 @@ def add_server(
         raise MCPConfigWriteError(["a server needs a command (stdio) or a url (http)"])
     if oauth and not url:
         raise MCPConfigWriteError(["OAuth is supported only for remote HTTP/SSE servers"])
+    if auth_type is not None and (oauth or not url):
+        raise MCPConfigWriteError(["an explicit API key requires a non-OAuth remote server"])
     if transport is not None and command:
         raise MCPConfigWriteError(["transport override is supported only for remote URL servers"])
 
@@ -1058,8 +1101,8 @@ def add_server(
         raw = {"type": remote_type, "url": url}
         if headers:
             raw["headers"] = headers
-        if oauth:
-            raw["auth"] = {"type": "oauth"}
+        if oauth or auth_type is not None:
+            raw["auth"] = {"type": "oauth" if oauth else auth_type}
 
     cfg = _coerce_server_config(raw)
     errors = validate_server_config(name, cfg)
@@ -1068,11 +1111,14 @@ def add_server(
     _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
 
     path = _scope_path(cwd, scope, config_root=config_root)
-    doc = _read_json(path) or {}
+    doc = _read_json(path)
+    if doc is None:
+        if path.exists() or path.is_symlink():
+            raise MCPConfigWriteError([f"{path} is not valid JSON"], "invalid_config")
+        doc = {}
     servers = doc.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        servers = {}
-        doc["mcpServers"] = servers
+        raise MCPConfigWriteError([f"{path} has an invalid mcpServers map"], "invalid_config")
     if name in servers:
         raise MCPConfigWriteError([f"server {name!r} already exists in {path}"], "exists")
     servers[name] = raw
@@ -1113,15 +1159,16 @@ def set_http_oauth_server(
         return 1
 
     path = _scope_path(cwd, scope)
-    doc = _read_json(path) or {}
-    servers = doc.setdefault("mcpServers", {})
-    if not isinstance(servers, dict):
-        servers = {}
-        doc["mcpServers"] = servers
-    servers[name] = raw
     try:
-        _write_json_atomic(path, doc)
-    except OSError as exc:
+        with mcp_config_write_transaction():
+            doc = _read_json(path) or {}
+            servers = doc.setdefault("mcpServers", {})
+            if not isinstance(servers, dict):
+                servers = {}
+                doc["mcpServers"] = servers
+            servers[name] = raw
+            _write_json_atomic(path, doc)
+    except MCPConfigWriteError as exc:
         print(f"error: could not write {path}: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -1177,6 +1224,7 @@ class HeaderBinding:
     after_bytes: bytes
 
 
+@_serialized_mcp_write
 def bind_header_secret(
     name: str,
     header: str,
@@ -1251,6 +1299,7 @@ def bind_header_secret(
     )
 
 
+@_serialized_mcp_write
 def unbind_header_secret(binding: HeaderBinding) -> None:
     """Undo :func:`bind_header_secret` when the value could not be stored.
 
@@ -1296,6 +1345,7 @@ def unbind_header_secret(binding: HeaderBinding) -> None:
         raise MCPConfigWriteError([f"could not write {path}: {exc}"]) from exc
 
 
+@_serialized_mcp_write
 def remove_server(
     name: str,
     *,
@@ -1325,6 +1375,7 @@ def remove_server(
     return path
 
 
+@_serialized_mcp_write
 def set_server_enabled(
     name: str,
     enabled: bool,
