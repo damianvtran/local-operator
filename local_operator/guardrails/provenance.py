@@ -151,7 +151,7 @@ _CARVE_OUT_RE = re.compile(
 #: "minus", "stays" — is not settled here; the judge reads its text. A prefix
 #: match let "Yes for es; no for fr" approve all three files.
 _BARE_AFFIRM_RE = re.compile(
-    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|allow(?:ed)?|proceed|do it"
+    r"(?i)\W*(?:yes|yep|yeah|ok|okay|sure|go ahead|go for it|approved?|proceed|do it"
     r"|please do|confirm(?:ed)?|sounds good|lgtm)"
     r"(?:[\s,]+(?:and\s+)?(?:copy|delete|remove|move|proceed|do it|go ahead)"
     r"(?:\s+(?:it|them|those|these|all|all of them|everything|the files))?)?"
@@ -165,16 +165,42 @@ _BARE_AFFIRM_RE = re.compile(
 #: "Go ahead", "Delete both". "Delete es only" or "Delete the es receipt"
 #: does not match, so it approves only the paths its own label names.
 _WHOLE_SET_OPTION_RE = re.compile(
-    r"(?i)\W*(?:yes|ok|okay|sure|approved?|allow(?:ed)?|go ahead|proceed|confirm|do it"
+    r"(?i)\W*(?:yes|ok|okay|sure|approved?|go ahead|proceed|confirm|do it"
     r"|delete|remove|copy|move|overwrite|replace|clean ?up)"
     r"(?:[\s,]+(?:and\s+)?(?:delete|remove|copy|move|overwrite|replace|proceed|go ahead|do it))?"
     r"(?:\s+(?:all(?:\s+(?:\d+|of\s+them|them))?|them(?:\s+all)?|everything|both|it|these|those))?"
     r"\W*"
 )
 _AFFIRM_OPTION_RE = re.compile(
-    r"(?i)^\W*(?:yes|ok|okay|sure|approve[ds]?|allow(?:ed|s)?|go ahead|proceed|confirm|do it"
+    r"(?i)^\W*(?:yes|ok|okay|sure|approve[ds]?|go ahead|proceed|confirm|do it"
     r"|delete|remove|copy|move|overwrite|replace|clean ?up)\b"
 )
+#: A question or picked label asking ONLY to read/inspect without mutating.
+#: Never populates ``OperatorWords.approved`` / ``.firm`` so a read approval
+#: cannot settle a later ``rm -rf`` deterministically without the judge
+#: (review R2-BLOCKER-1): read approvals still reach the judge via ``text``
+#: and ``picked``.
+_READ_ONLY_ASK_RE = re.compile(
+    r"(?i)\b(?:read[- ]only|without\s+(?:changing|modifying|mutating|writing|deleting)"
+    r"|(?:allow|approve)\s+reading|read\s+access)\b"
+)
+_READ_VERB_RE = re.compile(
+    r"(?i)\b(?:read|reading|inspect|inspecting|hash|hashing|checksum|view|list)\b"
+)
+_MUTATING_VERB_RE = re.compile(
+    r"(?i)\b(?:delete|remove|rm|purge|prune|clean|wipe|destroy|overwrite|replace"
+    r"|copy|move|mv|write|modify|edit|update|patch|append|import|merge|drop|reset|clear|truncate)\b"
+)
+
+
+def _is_read_only_proposition(text: str) -> bool:
+    """True when ``text`` describes a read/inspect-only action, never a mutation."""
+    if _READ_ONLY_ASK_RE.search(text):
+        return True
+    prose = _PATHISH.sub(" ", text)
+    return bool(_READ_VERB_RE.search(prose)) and not _MUTATING_VERB_RE.search(prose)
+
+
 #: Pointer-less ask lookup in the lineage (``lineage_asks``): recent only.
 _LINEAGE_ASK_WINDOW_MS = 24 * 3600 * 1000
 _LINEAGE_ASKS_PER_SESSION = 8
@@ -6333,6 +6359,14 @@ def _approved_text(
         # A qualified typed answer is the judge's to read (R1-B2); the
         # question text is never approved by it, nor are picks beside it.
         return []
+    question_text = str(q.get("question") or "")
+    # A read-only / non-mutating ask never grants judge-free deterministic
+    # settlement for destructive calls (review R2-BLOCKER-1): its text and
+    # picked option still reach the judge, which verifies non-mutating use.
+    if _is_read_only_proposition(question_text) or any(
+        _is_read_only_proposition(str(o.get("label") or "")) for o in affirmed
+    ):
+        return []
     # Only the label: it is what the operator read and chose. The label's own
     # paths are approved; a description is context, never consent (R2-M1).
     out.extend(str(o.get("label") or "") for o in affirmed)
@@ -6340,7 +6374,7 @@ def _approved_text(
     yes_no = bool(picked) and bool(others) and all(_DECLINE_RE.search(lbl) for lbl in others)
     whole = all(_WHOLE_SET_OPTION_RE.fullmatch(str(o.get("label") or "")) for o in affirmed)
     if (yes_no and whole) or (typed and not picked):
-        out.append(str(q.get("question") or ""))
+        out.append(question_text)
     return out
 
 

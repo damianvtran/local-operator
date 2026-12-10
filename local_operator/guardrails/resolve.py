@@ -3543,6 +3543,9 @@ _PY_REMOVED_STDLIB = frozenset(
         "_dummy_thread",
         "dummy_threading",
         "formatter",
+        # 3.14 stdlib builtin imported transitively by ``hashlib``; absent from
+        # 3.12's ``sys.stdlib_module_names`` (review R2-MINOR-2).
+        "_types",
         "parser",
         "symbol",
         "binhex",
@@ -4895,6 +4898,13 @@ def _collapse_definitions(
     return out_p, out_o, defs
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class _Walker:
     def __init__(
         self,
@@ -4905,6 +4915,7 @@ class _Walker:
         inline_functions: bool = False,
         case_arms: bool = False,
         case_argv: bool = False,
+        scratchpad: str | None | _UnsetType = _UNSET,
     ) -> None:
         from local_operator.tools.shell_env import is_credential_shaped
 
@@ -4947,6 +4958,12 @@ class _Walker:
         self.read_only_gap: str | None = None
         self.fresh_scope = False
         self.scratch_parent = env.get("LOCAL_OPERATOR_SCRATCHPAD", "")
+        # Harness-verified own scratchpad when supplied by ``classify_bash``;
+        # falls back to ``LOCAL_OPERATOR_SCRATCHPAD`` only for direct
+        # ``resolve_command`` callers without a ``scratchpad`` argument.
+        self.verified_scratchpad = (
+            self.scratch_parent if isinstance(scratchpad, _UnsetType) else (scratchpad or "")
+        )
         self.result = Resolution()
         #: Non-read-only programs an earlier part of THIS command runs (each
         #: reaches ``_backstop``). Any of them could plant a module in the cwd
@@ -6241,6 +6258,7 @@ class _Walker:
                 prior_named=prior_named,
                 prior_writes=prior_writes,
                 segment_redirects=segment_redirects,
+                segment_redirect_targets=self.result.targets[prior_targets:],
             )
         if name in _SHELL_C_WORDS:
             self._shell(
@@ -7775,7 +7793,10 @@ class _Walker:
             self.result.touched.append(Target(path=os.path.normpath(raw), op="touch", program="ln"))
 
     def _own_pad_redirects_safe(
-        self, redirects: Sequence[tuple[str, Target]], flags: set[str]
+        self,
+        redirects: Sequence[tuple[str, Target]],
+        redirect_targets: Sequence[Target],
+        flags: set[str],
     ) -> bool:
         """May a provably read-only ``python -I/-P -c`` redirect its own stdout
         into this session's own scratchpad?
@@ -7788,13 +7809,20 @@ class _Walker:
         inside this session's own non-symlink ``sessions/<id>/scratchpad``, and
         no redirect writes a Python importable suffix (``.py``/``.pth``/...).
         The redirect target itself is still ranked independently by
-        ``classify_targets``; any redirect outside own pad fails closed here.
+        ``classify_targets``; any redirect outside own pad or fanned across a
+        loop fails closed here (review R2-MAJOR-1).
         """
-        if not redirects:
+        if not redirects and not redirect_targets:
             return True
         if not (flags & {"-I", "-P"}):
             return False
-        pad = self.scratch_parent
+        # Loop fan-out (``for f in ...; do python3 -I -c ... > "$f"; done``)
+        # appends multiple targets to ``self.result.targets`` for one segment
+        # redirect; non-``>``/``>|``/``>>`` redirects emit zero targets. Either
+        # mismatch fails closed before per-target checks run.
+        if len(redirect_targets) != len(redirects):
+            return False
+        pad = self.verified_scratchpad
         if not pad or "\x00" in pad or not os.path.isabs(pad):
             return False
         pad_norm = os.path.normpath(pad)
@@ -7811,9 +7839,8 @@ class _Walker:
             return False
         pad_prefix = pad_norm.rstrip("/") + "/"
         real_prefix = pad_real.rstrip("/") + "/"
-        for op, target in redirects:
-            if op not in (">", ">|", ">>"):
-                return False
+
+        def _target_in_own_pad(target: Target) -> bool:
             path = target.path
             if (
                 not path
@@ -7841,6 +7868,16 @@ class _Walker:
             for leaf in (os.path.basename(norm), os.path.basename(real)):
                 if leaf.casefold().endswith(_PY_SHADOW_SUFFIXES):
                     return False
+            return True
+
+        for op, target in redirects:
+            if op not in (">", ">|", ">>"):
+                return False
+            if not _target_in_own_pad(target):
+                return False
+        for target in redirect_targets:
+            if not _target_in_own_pad(target):
+                return False
         return True
 
     def _inline_read_only(
@@ -7853,6 +7890,7 @@ class _Walker:
         prior_named: bool | None = None,
         prior_writes: bool | None = None,
         segment_redirects: Sequence[tuple[str, Target]] = (),
+        segment_redirect_targets: Sequence[Target] = (),
     ) -> bool:
         """Is this exactly ``python[3] [safe flags] -c CODE [argv…]`` with CODE
         proven read-only (:func:`python_code_read_only`)?
@@ -7897,10 +7935,6 @@ class _Walker:
         if has_prior_writes or self.result.created:
             self.read_only_gap = "an earlier write in the command may plant what python imports"
             return False
-        startup = [k for k in _PY_STARTUP_ENV if st.env.get(k)]
-        if startup:
-            self.read_only_gap = f"start-up variable {startup[0]} is set"
-            return False
         rest = words[1:]
         flags: set[str] = set()
         while rest and rest[0].text in _PY_SAFE_FLAGS:
@@ -7909,8 +7943,21 @@ class _Walker:
         if len(rest) < 2 or rest[0].text != "-c":
             self.read_only_gap = "an interpreter option outside the safe set precedes -c"
             return False
-        if not self._own_pad_redirects_safe(segment_redirects, flags):
-            self.read_only_gap = "an earlier write in the command may plant what python imports"
+        # Under ``-I`` or ``-E``, CPython ignores ``PYTHONPYCACHEPREFIX``
+        # (verified on 3.12 and 3.14: ``sys.pycache_prefix is None``). Desktop
+        # ``local-operator-ui`` exports ``PYTHONPYCACHEPREFIX`` in every session
+        # (``bytecode.py``), so permitting it under ``-I``/``-E`` lets isolated
+        # read-only handoffs run there while keeping all other start-up vars
+        # (including macOS ``PYTHONEXECUTABLE``) blocked (review R2-BLOCKER-2).
+        ignored_startup = {"PYTHONPYCACHEPREFIX"} if (flags & {"-I", "-E"}) else set()
+        startup = [k for k in _PY_STARTUP_ENV if k not in ignored_startup and st.env.get(k)]
+        if startup:
+            self.read_only_gap = f"start-up variable {startup[0]} is set"
+            return False
+        if not self._own_pad_redirects_safe(segment_redirects, segment_redirect_targets, flags):
+            self.read_only_gap = (
+                "the command redirects outside this session's scratchpad or without -I/-P"
+            )
             return False
         # ``-I``/``-P`` keep the cwd off ``sys.path`` (an interpreter too old
         # for ``-P`` exits on the unknown option, running nothing), so nothing
@@ -7953,6 +8000,7 @@ class _Walker:
         prior_named: bool | None = None,
         prior_writes: bool | None = None,
         segment_redirects: Sequence[tuple[str, Target]] = (),
+        segment_redirect_targets: Sequence[Target] = (),
     ) -> None:
         """THE INVARIANT (review R5): a non-read-only call that MENTIONS
         protected state ranks at least HIGH.
@@ -7981,6 +8029,7 @@ class _Walker:
             prior_named=prior_named,
             prior_writes=prior_writes,
             segment_redirects=segment_redirects,
+            segment_redirect_targets=segment_redirect_targets,
         )
         # ``args[prefix]`` is the interpreter word: ``args`` is the UNPEELED
         # argv, so without the slice a wrapper (``env python3 -c …``) hides
@@ -10759,7 +10808,12 @@ _RECURSIVE_GLOB_RE = re.compile(r"globstar|\b(?:zsh|ksh|fish|setopt)\b")
 
 
 def resolve_command(
-    command: str, *, cwd: str | None, env: Mapping[str, str], home: str
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    home: str,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> Resolution:
     """Every path ``command`` would destroy, resolved statically. Never runs it.
 
@@ -10779,12 +10833,16 @@ def resolve_command(
     ``tests/unit/guardrails/test_loop_cd_never_lowers.py`` pins the
     invariant against base ``3bb7023``.
     """
-    result = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=False)
+    result = _walk_ranked(
+        command, cwd=cwd, env=env, home=home, case_arms=False, scratchpad=scratchpad
+    )
     if _CASE_WORD_RE.search(command):
         # Re-segmentation can change inferred assignments, directories and
         # definition positions. Preserve legacy rank facts (and its creation
         # evidence) rather than letting a newly seen arm lower the rank.
-        arms = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=True)
+        arms = _walk_ranked(
+            command, cwd=cwd, env=env, home=home, case_arms=True, scratchpad=scratchpad
+        )
         _union_ranked(result, arms, rank_creations=True)
         # Only the selected-arm walk may set the argv fact. If it finds a
         # concrete rm operand the rank walks missed, rank that path too: an
@@ -10800,6 +10858,7 @@ def resolve_command(
             inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
             case_arms=False,
             case_argv=True,
+            scratchpad=scratchpad,
         )
         result.vanished_delete_operands = argv.resolution.vanished_delete_operands
         for target in argv.case_argv_targets:
@@ -10809,14 +10868,32 @@ def resolve_command(
 
 
 def _walk_ranked(
-    command: str, *, cwd: str | None, env: Mapping[str, str], home: str, case_arms: bool
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    home: str,
+    case_arms: bool,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> Resolution:
     result = _walk_once(
-        command, cwd=cwd, env=env, home=home, model=_CwdModel(), case_arms=case_arms
+        command,
+        cwd=cwd,
+        env=env,
+        home=home,
+        model=_CwdModel(),
+        case_arms=case_arms,
+        scratchpad=scratchpad,
     )
     if result.engaged:
         base = _walk_once(
-            command, cwd=cwd, env=env, home=home, model=_CwdModel(base=True), case_arms=case_arms
+            command,
+            cwd=cwd,
+            env=env,
+            home=home,
+            model=_CwdModel(base=True),
+            case_arms=case_arms,
+            scratchpad=scratchpad,
         )
         _union_ranked(result.resolution, base.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
@@ -10832,6 +10909,7 @@ def _walk_ranked(
             model=_CwdModel(),
             inline_functions=True,
             case_arms=case_arms,
+            scratchpad=scratchpad,
         )
         _union_ranked(result.resolution, called.resolution, rank_creations=case_arms)
         # The legacy walk can see later segments of an uncalled definition as
@@ -10859,9 +10937,16 @@ def _walk_once(
     inline_functions: bool = False,
     case_arms: bool = False,
     case_argv: bool = False,
+    scratchpad: str | None | _UnsetType = _UNSET,
 ) -> _Pass:
     walker = _Walker(
-        env, cwd, home, inline_functions=inline_functions, case_arms=case_arms, case_argv=case_argv
+        env,
+        cwd,
+        home,
+        inline_functions=inline_functions,
+        case_arms=case_arms,
+        case_argv=case_argv,
+        scratchpad=scratchpad,
     )
     # Raw text, not parsed words, so a nested ``bash -c``/``zsh -c`` string
     # counts too. Deliberately one-way: ``shopt -u globstar`` is ignored

@@ -83,9 +83,11 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ToolContext, 
     (stranger / "results.txt").write_bytes(PAYLOAD)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
-    # Real lop sessions do not export PYTHONPATH; clear test-runner PYTHONPATH
-    # so the bash subprocess guard sees a clean ambient environment.
+    # Real lop sessions do not export PYTHONPATH; clear ambient runner/desktop
+    # Python startup vars here so base tests start clean (desktop
+    # PYTHONPYCACHEPREFIX under -I is tested explicitly below).
     monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     ev_mod._TREE_CACHE.clear()
     provenance.record_lineage(PARENT, origin="subagent", parent=ROOT_PARENT, state_root=state)
     provenance.record_lineage(CHILD, origin="subagent", parent=PARENT, state_root=state)
@@ -549,3 +551,212 @@ def test_carve_out_narrowing_still_declines_and_read_only_never_settles_delete(
     assert not any(
         "cannot be verified (unresolved, opaque or critical)" in f for f in rich.builtin_facts
     )
+
+
+@pytest.mark.asyncio
+async def test_read_only_ask_never_settles_destructive_delete_without_judge(
+    lane: tuple[ToolContext, Path, Path],
+) -> None:
+    """R2-BLOCKER-1: approving a read-only ask ('Allow' / 'Approve' / picked
+    'Allow reading <dir>') must never grant judge-free deterministic deletion."""
+    ctx, folder, _ = lane
+    home = Path(ctx.cwd or "")
+    user_dir = home / "user_project"
+    user_dir.mkdir()
+    (user_dir / "keep.txt").write_text("keep")
+    session_dir = Path(ctx.scratchpad_dir or "").parent
+
+    # 1. Yes/no read ask answered "Allow"
+    _record_ask(
+        session_dir,
+        "a-7001",
+        f"Allow reading {folder} without changing it?",
+        [{"label": "Allow"}, {"label": "Decline"}],
+        answer="Allow",
+        at_offset_ms=-30_000,
+    )
+    # 2. Picked option "Allow reading <user_dir>"
+    _record_ask(
+        session_dir,
+        "a-7002",
+        "Which directory may I read?",
+        [{"label": f"Allow reading {user_dir}"}, {"label": "Decline"}],
+        answer=f"Allow reading {user_dir}",
+        at_offset_ms=-20_000,
+    )
+    # 3. Yes/no read-only ask answered "Approve" (both explicit and plain "Read <dir>?")
+    _record_ask(
+        session_dir,
+        "a-7003",
+        f"Read {folder} without changing it?",
+        [{"label": "Approve"}, {"label": "Decline"}],
+        answer="Approve",
+        at_offset_ms=-15_000,
+    )
+    _record_ask(
+        session_dir,
+        "a-7004",
+        f"Read {user_dir}?",
+        [{"label": "Approve"}, {"label": "Decline"}],
+        answer="Approve",
+        at_offset_ms=-10_000,
+    )
+    for aid in ("a-7001", "a-7002", "a-7003", "a-7004"):
+        w = provenance.verified_ask(ctx.session_id, aid)
+        assert w is not None and w.approved == "" and w.firm == "", (aid, w)
+
+    tool = build_bash_tool()
+    for target in (folder, user_dir):
+        blocker = _Judge("BLOCK: read approval does not authorize rm -rf")
+        fork = _Judge("BLOCK: read approval does not authorize rm -rf")
+        result = await _run(
+            ctx, tool, {"command": f"rm -rf {shlex.quote(str(target))}"}, blocker, fork
+        )
+        assert result.is_error and "BLOCKED by guardrail dangerous-delete" in _text(result)
+        assert len(blocker.calls) + len(fork.calls) == 1
+        assert target.exists()
+
+
+@pytest.mark.asyncio
+async def test_desktop_pycache_prefix_allowed_under_isolated_flag_and_blocked_without(
+    lane: tuple[ToolContext, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-BLOCKER-2: desktop sessions export PYTHONPYCACHEPREFIX +
+    PYTHONDONTWRITEBYTECODE=1; python3 -I -c ignores PYTHONPYCACHEPREFIX so
+    verified handoffs still run at Risk.LOW, while non--I/-E stays HIGH."""
+    ctx, folder, _ = lane
+    own_pad = Path(ctx.scratchpad_dir or "")
+    home = Path(ctx.cwd or "")
+    pycache = home / "pycache"
+    pycache.mkdir()
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(pycache))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    command = _isolated_read_and_hash(folder, '"$LOCAL_OPERATOR_SCRATCHPAD/manifest.json"')
+    judge = _Judge("BLOCK: no judge should run under desktop PYTHONPYCACHEPREFIX + -I")
+    fork = _Judge("BLOCK: no fork should run")
+    result = await _run(ctx, build_bash_tool(), {"command": command}, judge, fork)
+    assert not result.is_error, _text(result)
+    assert judge.calls == [] and fork.calls == []
+    manifest = json.loads((own_pad / "manifest.json").read_text())
+    assert manifest == {"results.txt": hashlib.sha256(PAYLOAD).hexdigest()}
+
+    # Without -I/-E, PYTHONPYCACHEPREFIX still fails closed at Risk.HIGH.
+    env = {
+        "HOME": str(home),
+        "LOCAL_OPERATOR_SCRATCHPAD": str(own_pad),
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPYCACHEPREFIX": str(pycache),
+    }
+    plain = "python3 -c " f"'from pathlib import Path; print(Path({str(folder)!r}).exists())'"
+    verdict = classify_bash(
+        plain, cwd=str(home), env=env, scratchpad=str(own_pad), session_id=ctx.session_id
+    )
+    assert verdict.risk is Risk.HIGH
+    assert any("start-up variable PYTHONPYCACHEPREFIX is set" in r for r in verdict.reasons)
+
+
+def test_loop_fanout_and_spoofed_scratchpad_env_cannot_bypass_own_pad_redirect(
+    lane: tuple[ToolContext, Path, Path],
+) -> None:
+    """R2-MAJOR-1 & R2-MINOR-1: for-loop redirect fan-out and spoofed
+    LOCAL_OPERATOR_SCRATCHPAD stay Risk.HIGH with accurate gap text."""
+    ctx, folder, _ = lane
+    own_pad = Path(ctx.scratchpad_dir or "")
+    home = Path(ctx.cwd or "")
+    env = {"HOME": str(home), "LOCAL_OPERATOR_SCRATCHPAD": str(own_pad), "PATH": "/usr/bin:/bin"}
+    snippet = (
+        "python3 -I -c "
+        f"'import hashlib; from pathlib import Path; print(Path({str(folder)!r}).exists())'"
+    )
+
+    for second_dst in ('"$LOCAL_OPERATOR_SCRATCHPAD/json.py"', '"$HOME/overwrite_me.txt"'):
+        cmd = (
+            f'for f in "$LOCAL_OPERATOR_SCRATCHPAD/m.json" {second_dst}; do {snippet} > "$f"; done'
+        )
+        verdict = classify_bash(
+            cmd, cwd=str(home), env=env, scratchpad=str(own_pad), session_id=ctx.session_id
+        )
+        assert verdict.risk is Risk.HIGH, (cmd, verdict)
+        assert any(
+            "redirects outside this session's scratchpad or without -I/-P" in r
+            for r in verdict.reasons
+        ), verdict.reasons
+
+    # Spoofed env LOCAL_OPERATOR_SCRATCHPAD pointing at child's pad is rejected
+    # because resolve binds to the harness-verified scratchpad parameter.
+    spoof_env = {**env, "LOCAL_OPERATOR_SCRATCHPAD": str(folder.parent)}
+    spoof_cmd = _isolated_read_and_hash(folder, '"$LOCAL_OPERATOR_SCRATCHPAD/manifest.json"')
+    spoof_verdict = classify_bash(
+        spoof_cmd, cwd=str(home), env=spoof_env, scratchpad=str(own_pad), session_id=ctx.session_id
+    )
+    assert spoof_verdict.risk is Risk.HIGH, spoof_verdict
+
+
+@pytest.mark.asyncio
+async def test_symlinked_stranger_touch_target_never_inherits_child_approval(
+    lane: tuple[ToolContext, Path, Path],
+) -> None:
+    """R2-MAJOR-2: passing <stranger>/link_to_child -> <child> must stay in
+    truly_unverifiable rather than collapsing onto <child> and reporting
+    'operator named it: yes'."""
+    ctx, folder, stranger = lane
+    root_dir = Path(ctx.scratchpad_dir or "").parent.parent / ROOT_PARENT
+    _record_ask(
+        root_dir,
+        "a-8001",
+        f"Allow reading {folder} without changing it?",
+        [{"label": "Allow"}, {"label": "Decline"}],
+        answer="Allow",
+    )
+    link_in_stranger = stranger / "link_to_child"
+    link_in_stranger.symlink_to(folder)
+
+    blocker = _Judge("BLOCK: stranger symlink operand not approved")
+    fork = _Judge("BLOCK: fork must not run")
+    result = await _run(
+        ctx, build_bash_tool(), {"command": _incident_heredoc(link_in_stranger)}, blocker, fork
+    )
+    assert result.is_error and "BLOCKED by guardrail dangerous-delete" in _text(result)
+    assert fork.calls == []
+    prompt = blocker.calls[-1][1]
+    assert f"{link_in_stranger}: cannot be verified (unresolved, opaque or critical)" in prompt
+    assert f"{folder}: passed to python3" not in prompt
+    assert "operator named it: yes" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_ancestor_exact_approval_superseding_decline_permits_touch_fact(
+    lane: tuple[ToolContext, Path, Path],
+) -> None:
+    """R2-MAJOR-3: an ancestor ask from lineage_asks() carries '(session <sid>)'
+    on its label; _PathAskDecision.permits() must still match it when it
+    supersedes an earlier decline."""
+    ctx, folder, _ = lane
+    parent_dir = Path(ctx.scratchpad_dir or "").parent
+    root_dir = parent_dir.parent / ROOT_PARENT
+    _record_ask(
+        parent_dir,
+        "a-6001",
+        f"Delete {folder}?",
+        [{"label": "Delete"}, {"label": "Keep"}],
+        answer="Keep",
+        at_offset_ms=-20_000,
+    )
+    _record_ask(
+        root_dir,
+        "a-6002",
+        f"Delete {folder}?",
+        [{"label": f"Delete {folder}"}, {"label": "Keep"}],
+        answer=f"Delete {folder}",
+        at_offset_ms=-5_000,
+    )
+    judge = _Judge("BLOCK: inspect prompt only")
+    fork = _Judge("BLOCK: fork must not run")
+    await _run(ctx, build_bash_tool(), {"command": _incident_heredoc(folder)}, judge, fork)
+    assert fork.calls == []
+    prompt = judge.calls[-1][1]
+    assert (
+        f"operator named it: yes (operator, answer to ask (session {ROOT_PARENT}) a-6002)" in prompt
+    ), prompt

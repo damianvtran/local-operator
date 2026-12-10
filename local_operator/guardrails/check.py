@@ -41,7 +41,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1764,9 +1764,17 @@ class _PathAskDecision:
 
     def permits(self, words: Any) -> bool:
         # A citation cannot do what the veto could not: only the verified
-        # exact winner supersedes a contrary decision. Compare the answer,
-        # not just its ask id, which survives revisions.
-        return self.contrary is None or (self.exact is not None and self.exact.answer == words)
+        # exact winner supersedes a contrary decision. Compare every answer
+        # field (not just ask_id, which survives revisions), ignoring only the
+        # display-only `` (session <sid>)`` label suffix that ``lineage_asks``
+        # appends for ancestor sessions (review R2-MAJOR-3).
+        if self.contrary is None:
+            return True
+        if self.exact is None or self.exact.answer is None or words is None:
+            return False
+        if self.exact.answer == words:
+            return True
+        return replace(words, label=self.exact.answer.label) == self.exact.answer
 
 
 def _path_ask_decision(
@@ -2187,6 +2195,29 @@ def operator_of(ctx: CallContext) -> Any:
     return brief
 
 
+def _touch_traverses_symlink(path: str, resolved: str, roots: Sequence[str]) -> bool:
+    """True when ``path`` is a symlink or traverses one below ``roots``.
+
+    A symlink inside another session's scratchpad pointing at an approved
+    child folder (``<stranger>/link -> <child>``) still hands the stranger
+    operand to the program, so it must stay in ``truly_unverifiable`` rather
+    than collapsing to its pointee and inheriting ``operator named it: yes``
+    (review R2-MAJOR-2).
+    """
+    norm = os.path.normpath(path)
+    if os.path.islink(norm):
+        return True
+    for root in sorted((os.path.normpath(r) for r in roots if r), key=len, reverse=True):
+        prefix = root.rstrip("/") + "/"
+        if norm.startswith(prefix):
+            root_real = _safe_realpath(root)
+            if root_real is None:
+                return True
+            rebased = os.path.normpath(root_real.rstrip("/") + "/" + norm[len(prefix) :])
+            return rebased != resolved
+    return norm != resolved
+
+
 def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     """Extract operator words, evidence and per-target facts for a HIGH delete."""
     import glob as _glob
@@ -2239,7 +2270,17 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
         if t.op == "touch":
             unverifiable.append(ranked.path)
             resolved = _safe_realpath(t.path) if t.pattern is None else None
-            if resolved is None:
+            symlinked = resolved is not None and (
+                _touch_traverses_symlink(t.path, resolved, (*prot.homes, *prot.state_roots))
+                or (
+                    bool(t.raw_path)
+                    and os.path.isabs(t.raw_path)
+                    and _touch_traverses_symlink(
+                        t.raw_path, resolved, (*prot.homes, *prot.state_roots)
+                    )
+                )
+            )
+            if resolved is None or symlinked:
                 truly_unverifiable.append(ranked.path)
             elif resolved not in touch_targets:
                 touch_targets[resolved] = (t.program or "", ranked.reason)
