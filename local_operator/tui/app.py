@@ -19381,11 +19381,16 @@ class OperatorApp(App[None]):
         situation is described one way on both surfaces.
         """
         from local_operator.session.remote_open import (
+            PeerSessionAmbiguous,
             remote_row_for,
             unreachable_peer_sentence,
         )
 
-        row = remote_row_for(session_id, root)
+        try:
+            row = remote_row_for(session_id, root)
+        except PeerSessionAmbiguous as error:
+            self._system_notice(str(error), "warning")
+            return True  # Handled; do not start a local resume.
         if row is None:
             return False
         if not row.reachable:
@@ -38473,9 +38478,12 @@ class OperatorApp(App[None]):
             return await asyncio.to_thread(
                 _offload_target_refusal, request.to, session_id, root, leaving=leaving
             )
-        row, unanswered = await asyncio.to_thread(
-            remote_open.remote_row_and_silence, session_id, root
-        )
+        try:
+            row, unanswered = await asyncio.to_thread(
+                remote_open.remote_row_and_silence, session_id, root
+            )
+        except remote_open.PeerSessionAmbiguous as error:
+            return str(error)
         if row is not None:
             # A KNOWN HOLDER: the one sentence the pick uses for this state, so a
             # recall is refused in the words the rest of the surface already says.

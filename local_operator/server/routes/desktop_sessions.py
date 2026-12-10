@@ -172,7 +172,10 @@ from local_operator.session.frontend_state import (
 )
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import inline_ui_opt_in
-from local_operator.session.remote_open import PeerSessionUnresolved
+from local_operator.session.remote_open import (
+    PeerSessionAmbiguous,
+    PeerSessionUnresolved,
+)
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
@@ -2392,6 +2395,14 @@ async def _queue_or_refuse(
     }
 
 
+def peer_session_ambiguity(error: PeerSessionAmbiguous) -> HTTPException:
+    return HTTPException(
+        409,
+        _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+        | {"candidates": error.candidate_payload()},
+    )
+
+
 @asynccontextmanager
 async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> AsyncIterator[None]:
     """The control plane's shared failure ladder.
@@ -2443,6 +2454,10 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         raise HTTPException(
             404, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
         ) from None
+    except PeerSessionAmbiguous as error:
+        # The pool refused before attaching to any owner; this is neither a
+        # missing session nor a transport failure to retry on another device.
+        raise peer_session_ambiguity(error) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
         # (mesh slice DB2). 409 with the family's own code, which is the answer

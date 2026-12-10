@@ -305,17 +305,9 @@ def peer_session_rows(
 ) -> tuple[SessionRow, ...]:
     """Every session another device is holding, as rows for THIS device's list.
 
-    ONE ROW PER SESSION, and that is a property of the SESSION rather than of the
-    read (QA round 1, Q1): a session lives on ONE device, and a device that shares
-    two networks with this one is still one device holding it. The relay's fan-out
-    asks every shared network's member table, so a session on such a device is
-    reported once per shared network — two rows for one conversation, four for two
-    — and every reader of this function inherited it (the chat list de-duplicated
-    by accident because it keys rows by id, the search did not, and
-    ``peer_catalogue`` counted memberships instead of sessions). The de-duplication
-    belongs HERE rather than in each reader: this function is the published answer
-    to "what does the mesh hold", and a consumer should not have to know how many
-    networks two devices happen to share.
+    ONE ROW PER (DEVICE, SESSION). A device that shares two networks with this
+    one is still one holder, not two. Conversely, two devices can report the
+    same id; keeping both rows lets a routing caller refuse that ambiguity.
 
     Returns ``()`` — not ``None``, and without raising — for every reason there is
     nothing to show: no network on this device, no relay record, a relay that did
@@ -343,11 +335,8 @@ def unanswered_peers(
     functions read the same cache entry and a caller that asks for both cannot
     see a peer listed and missing at the same instant.
 
-    IT DOES NOT REQUIRE A PRIOR POLL, and that is deliberate:
-    ``peer_session_row`` is cache-only because it sits in front of every
-    ``/resume``, but a selector that answered "no peers are silent" because
-    nobody had polled yet would be the same silent-empty failure this function
-    exists to remove. A cold call reads, exactly as an empty cache makes
+    It does not require a prior poll: "nobody polled yet" is not evidence that
+    every peer answered. A cold call reads, exactly as an empty cache makes
     :func:`peer_session_rows` read.
 
     The result is a peer the relay NAMED as unanswered — nothing here guesses
@@ -358,14 +347,10 @@ def unanswered_peers(
 
 
 def peer_session_row(session_id: str, root: Path | None = None) -> SessionRow | None:
-    """The CACHED row for ``session_id``, or ``None``. Never reads, never dials.
+    """Cache-only existence probe: a row, not a resolution of its owner.
 
-    Deliberately cache-only: this answers "is this id a session on another
-    device", which the resume path asks BEFORE it decides whether to boot a
-    session, and a guard that dialled would put a peer's latency in front of
-    every ``/resume``. It does not even refresh the cache — that is the sidebar
-    poll's job (``peer_session_rows`` on its own cadence), and a miss here is
-    simply a miss: the local path is unchanged either way.
+    Callers that route an operation must inspect every holder, not use this
+    first match. The orphan guard only needs to know there is a cached row.
     """
     cached = _CACHE.get("" if root is None else str(root))
     if cached is None:
@@ -377,24 +362,24 @@ def peer_session_row(session_id: str, root: Path | None = None) -> SessionRow | 
 
 
 def peer_session_holders(session_id: str, root: Path | None = None) -> list[SessionRow]:
-    """EVERY cached remote row for ``session_id``, one per holding device.
-
-    Cache-only, like :func:`peer_session_row`, which answers "is it remote?"
-    with the FIRST match. A caller about to ACT on the answer — the ``send``
-    tool delivering to the holder without an explicit ``peer`` — needs to know
-    whether that first match is the only one: two devices reporting one id
-    (a stale row after a move, or a collision) is ambiguity it must refuse, not
-    a choice it may make. Rows without an owning device are not a holder
-    anyone could be routed to and are skipped.
-    """
+    """Every cached holder for ``session_id``. Never reads, never dials."""
     cached = _CACHE.get("" if root is None else str(root))
-    if cached is None:
-        return []
+    return session_holders(session_id, cached[1]) if cached is not None else []
+
+
+def session_holders(session_id: str, rows: Iterable[SessionRow]) -> list[SessionRow]:
+    """One remote row per device, from this one listing or cache snapshot.
+
+    Memberships can duplicate a device; two *device IDs* holding the same
+    session (even under the same name) are a conflict, not duplicates.
+    """
     holders: list[SessionRow] = []
     seen: set[str] = set()
-    for row in cached[1]:
-        device = str(row.owner_device or "")
-        if row.id != session_id or not row.is_remote or not device or device in seen:
+    for row in rows:
+        if row.id != session_id or not row.is_remote:
+            continue
+        device = row.owner_device
+        if not device or device in seen:
             continue
         seen.add(device)
         holders.append(row)
@@ -407,8 +392,8 @@ def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     WHY THIS EXISTS (the operator-blocking defect, 2026-10-06). ``/new remote
     <peer>`` is answered by the peer's mint: the id in that reply names a
     conversation that exists. But every other local route resolves ids through
-    the cached listing (``peer_session_row`` above), and a listing read a moment
-    before the create cannot contain the id — so the message sent to the
+    the cached listing (``remote_open``), and a listing read a moment before
+    the create cannot contain the id — so the message sent to the
     just-created conversation was refused with "This conversation no longer
     exists, so your message wasn't sent", and the id resolved only when the
     next federated sidebar read landed. The create's own reply is authoritative

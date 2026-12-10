@@ -6,6 +6,7 @@ import asyncio
 import base64
 import threading
 from collections.abc import MutableMapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -128,6 +129,245 @@ async def test_codeless_lost_view_stream_refusal_stays_mobile_forbidden(
 @pytest.fixture()
 def peer_pair(request: pytest.FixtureRequest) -> Any:
     return request.getfixturevalue("devices")
+
+
+@pytest.mark.asyncio
+async def test_http_open_refuses_a_session_id_held_by_two_paired_devices(
+    peer_pair: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from contextlib import AsyncExitStack
+
+    from httpx import ASGITransport, AsyncClient
+
+    from local_operator.config import ConfigManager
+    from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.network import identity
+    from local_operator.server.utils.desktop_sessions import DesktopSessions
+    from local_operator.session import peer_rows
+    from tests.unit.network.test_relay_e2e import _pair_settled, serve_shaped_relay
+    from tests.unit.network.test_session_plane import _seed_journal, _start_real_session
+
+    owner_a, owner_b, host_a, port_a = peer_pair
+    host_b, port_b = owner_b.bind()
+    owner_b.bind_control()
+    owner_b.start()
+    # A third relay is a read-only member of both owners' networks. Neither
+    # owner is a valid observer: its own durable journal would win locally.
+    root = tmp_path / "observer"
+    viewer = serve_shaped_relay(root, monkeypatch, identity=identity.mint(root, name="observer"))
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(asyncio.to_thread, viewer.stop)
+        _, port = viewer.bind()
+        viewer.bind_control()
+        viewer.start()
+        for owner, host, owner_port in [(owner_a, host_a, port_a), (owner_b, host_b, port_b)]:
+            await asyncio.to_thread(
+                _pair_settled,
+                (owner, viewer, host, owner_port),
+                monkeypatch,
+                role="read",
+                settings=relay.NetworkSettings(port=port, listen_address="127.0.0.1"),
+            )
+        capsys.readouterr()  # Drop the fixture's pairing ceremony output, not the HTTP evidence.
+        sid, unique = "aabbcc123456", "123456aabbcc"
+        _seed_journal(owner_a.root, sid, ["First owner's copy"])
+        _seed_journal(owner_b.root, sid, ["Second owner's copy"])
+        _seed_journal(owner_a.root, unique, ["Unique peer copy"])
+        # Start the unique-owner control before the apps so their viewers
+        # close before this runtime, and this runtime before the observer.
+        with monkeypatch.context() as runtime_env:
+            runtime_env.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(owner_a.root))
+            live = await asyncio.to_thread(
+                _start_real_session, owner_a.root, unique, str(owner_a.root)
+            )
+        stack.push_async_callback(asyncio.to_thread, live.stop)
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
+        actual = sorted((row.owner_device, row.owner_device_name) for row in rows if row.id == sid)
+        assert not silent and actual == sorted(
+            (owner.identity.device_id, owner.identity.name) for owner in (owner_a, owner_b)
+        )
+
+        # Observe real calls (including stream admission), not a fake listing.
+        calls: list[tuple[str, str, str]] = []
+        catalogue: list[str] = []
+        request = relay.PeerLink.request
+
+        def observe(link, frame, **kwargs):
+            if link.server is viewer:
+                if frame.get("session_id") in (sid, unique):
+                    calls.append((link.device_id, frame["op"], frame.get("action", "")))
+                if frame.get("op") == "net_catalog" and not frame.get("session_id"):
+                    catalogue.append(link.device_id)
+            return request(link, frame, **kwargs)
+
+        monkeypatch.setattr(relay.PeerLink, "request", observe)
+        from local_operator.server.app import app as desktop
+
+        pool = DesktopSessions(root)
+        monkeypatch.setattr(desktop.state, "desktop_sessions", pool, raising=False)
+        monkeypatch.setattr(desktop.state, "config_manager", ConfigManager(root), raising=False)
+        monkeypatch.setattr(desktop.state, "settings_applier", None, raising=False)
+        desktop_bearer = "test-only"
+        monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", desktop_bearer)
+        stack.push_async_callback(pool.close)
+        client = await stack.enter_async_context(
+            AsyncClient(
+                transport=ASGITransport(app=desktop),
+                base_url="http://localhost",
+                headers={"Authorization": f"Bearer {desktop_bearer}"},
+            )
+        )
+        daemon = MobileDaemon(port=0, password="test-only", dial_registrants=False)
+        phone = build_app(daemon)
+        cookie = f"{COOKIE_NAME}={sign_cookie('test-only')}".encode()
+
+        async def phone_open(session_id: str) -> tuple[int, bytes]:
+            # Exercise the app's SSE route even on a broken build (200 and an
+            # ongoing stream). Disconnect after the first event, not on a timer.
+            path = f"/api/sessions/{session_id}/events"
+            frames = []
+
+            async def receive():
+                await asyncio.Future()
+
+            async def send(frame):
+                frames.append(frame)
+                if frame.get("body", b"").startswith(b"event:"):
+                    raise asyncio.CancelledError
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [(b"cookie", cookie)],
+                "server": ("localhost", 80),
+                "client": ("synthetic", 1),
+            }
+            try:
+                await asyncio.wait_for(phone(scope, receive, send), timeout=5)
+            except asyncio.CancelledError:
+                assert frames[-1].get("body", b"").startswith(b"event:")
+            return frames[0]["status"], b"".join(frame.get("body", b"") for frame in frames)
+
+        path = f"/v1/desktop/sessions/{sid}"
+        async with AsyncClient(
+            transport=ASGITransport(app=desktop), base_url="http://localhost"
+        ) as anon:
+            denied_desktop = await anon.get(path)
+        async with AsyncClient(
+            transport=ASGITransport(app=phone), base_url="http://localhost"
+        ) as anon:
+            denied_phone = await anon.get(f"/api/sessions/{sid}/events")
+        for denied in (denied_desktop, denied_phone):
+            assert denied.status_code == 401 and "candidates" not in denied.text
+            assert all(name not in denied.text for _, name in actual)
+        assert not calls and not catalogue
+
+        async def assert_refusal(target: str, *, source: str) -> None:
+            refused = await client.get(f"/v1/desktop/sessions/{target}")
+            phone_status, phone_body = await phone_open(target)
+            print(
+                "PAIRED_OPEN",
+                source,
+                refused.status_code,
+                phone_status,
+                [name for _, name in actual],
+                "target_calls",
+                calls,
+            )
+            assert (refused.status_code, phone_status) == (409, 409)
+            for payload in (refused.json()["detail"], json.loads(phone_body)):
+                assert payload["code"] == "session_ambiguous"
+                assert payload["candidates"] == [
+                    {"device_id": device_id, "name": name} for device_id, name in actual
+                ]
+                text = payload.get("text") or payload["message"]
+                assert all(name in text for _, name in actual)
+            assert not calls, "no session-bound read, stream open or command reached either owner"
+            assert target not in daemon.table.session_subscribers
+            assert not (root / "sessions" / target).exists()
+            assert not list((root / "running").glob("*"))
+
+        # The snapshot starts cold; the phone then sees that real listing cached.
+        peer_rows.clear_cache()
+        await assert_refusal(sid, source="cold/stored")
+        assert sorted(catalogue) == [device_id for device_id, _ in actual]
+        assert sid not in pool.bridges
+
+        # Siblings of Open must not turn the typed conflict into a 500 or
+        # dispatch work through the old first-match result.
+        attachment = await client.get(f"{path}/attachments/{'ab' * 16}")
+        files = await client.get(f"{path}/files")
+        intent = await client.post(
+            f"{path}/settings-intents",
+            json={"kind": "effort", "value": "high", "request_id": "collision"},
+        )
+        for response in (attachment, files, intent):
+            assert response.status_code == 409
+            assert response.json()["detail"]["code"] == "session_ambiguous"
+        assert not calls and not (root / "sessions" / sid).exists()
+
+        # Past-session resume is a local-only entry point, not a remote selector.
+        async with AsyncClient(
+            transport=ASGITransport(app=phone),
+            base_url="http://localhost",
+            headers={"Cookie": cookie.decode()},
+        ) as phone_client:
+            past = await phone_client.post("/api/sessions/resume", json={"session_id": sid})
+            assert past.status_code == 404
+            command = await phone_client.post(
+                f"/api/sessions/{sid}/command", json={"op": "interrupt"}
+            )
+            assert command.status_code == 409 and command.json()["code"] == "session_ambiguous"
+        assert not calls and not (root / "sessions" / sid).exists()
+
+        # A proven local journal still wins even while both peers advertise that id.
+        catalogue.clear()
+        _seed_journal(root, sid, ["Proven local copy"])
+        local_desktop = await client.get(path)
+        local_status, local_phone = await phone_open(sid)
+        assert (local_desktop.status_code, local_status) == (200, 200)
+        assert "Proven local copy" in local_desktop.text and b"Proven local copy" in local_phone
+        assert not calls and not catalogue
+
+        # A unique live owner is a positive control for actual stream admission.
+        unique_path = f"/v1/desktop/sessions/{unique}"
+        unique_desktop = await client.get(unique_path)
+        unique_status, unique_phone = await phone_open(unique)
+        assert (unique_desktop.status_code, unique_status) == (200, 200)
+        assert "Unique peer copy" in unique_desktop.text and b"Unique peer copy" in unique_phone
+        assert {device for device, _, _ in calls} == {owner_a.identity.device_id}
+        assert (owner_a.identity.device_id, "net_stream", "open") in calls
+        assert unique in pool.bridges, "the next snapshot must test the resident bridge path"
+
+        # Once the second holder appears in a genuine listing, the resident
+        # bridge is not permission to take a new handout from the old binding.
+        _seed_journal(owner_b.root, unique, ["Other stored copy"])
+        rows, silent = await asyncio.to_thread(peer_rows.read_listing, root, ttl_s=0)
+        assert (
+            not silent
+            and sorted(
+                (row.owner_device, row.owner_device_name) for row in rows if row.id == unique
+            )
+            == actual
+        )
+        assert [row.owner_device for row in rows if row.id == unique and row.live_state] == [
+            owner_a.identity.device_id
+        ]
+        calls.clear()
+        catalogue.clear()
+        await assert_refusal(unique, source="resident/live+stored")
+        assert not catalogue
 
 
 def seed(server: relay.RelayServer) -> tuple[str, bytes]:

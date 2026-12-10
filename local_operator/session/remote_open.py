@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, NamedTuple, Sequence
 
 from local_operator.network.types import MeshRefusal
 
@@ -179,8 +179,69 @@ class PeerSessionUnresolved(MeshRefusal):
         self.unanswered = tuple(unanswered)
 
 
+class PeerOwnerCandidate(NamedTuple):
+    device_id: str
+    name: str
+
+
+class PeerSessionAmbiguous(MeshRefusal):
+    """Multiple known holders: not a miss, and never permission to pick one."""
+
+    def __init__(self, session_id: str, holders: Sequence["SessionRow"]) -> None:
+        import json
+
+        from local_operator.ansi import sanitize_prompt_line
+
+        self.session_id = session_id
+        # Only the device identity from the already visible catalogue crosses
+        # the refusal boundary. Membership names are free text, not markup or
+        # control sequences; identical or missing names still have distinct IDs.
+        candidates: list[PeerOwnerCandidate] = []
+        for row in sorted(holders, key=lambda row: row.owner_device):
+            # Reject unpaired surrogates as well: JSON's ASCII escape can carry
+            # one into Python, but a UTF-8 refusal must still be serializable.
+            name = sanitize_prompt_line(row.owner_device_name or "")
+            name = name.encode("utf-8", errors="replace").decode("utf-8")
+            candidates.append(PeerOwnerCandidate(row.owner_device, name or row.owner_device))
+        self.candidates = tuple(candidates)
+        labels = ", ".join(
+            (
+                device_id
+                if name == device_id
+                else f"{json.dumps(name, ensure_ascii=False)} ({device_id})"
+            )
+            for device_id, name in self.candidates
+        )
+        code = "session_ambiguous"
+        super().__init__(code, f"{code}: {labels}")
+
+    def candidate_payload(self) -> list[dict[str, str]]:
+        return [{"device_id": device_id, "name": name} for device_id, name in self.candidates]
+
+
+def _unique_holder(
+    session_id: str, holders: Sequence["SessionRow"], owner_device: str = ""
+) -> "SessionRow | None":
+    if owner_device:
+        # Only an already owner-bound caller may narrow the address. A wrong
+        # owner is a miss, never consent to route to a different device.
+        return next((row for row in holders if row.owner_device == owner_device), None)
+    if len(holders) > 1:
+        raise PeerSessionAmbiguous(session_id, holders)
+    return holders[0] if holders else None
+
+
+def cached_remote_row_for(
+    session_id: str, root: Path, *, owner_device: str = ""
+) -> "SessionRow | None":
+    """Resolve a cached holder or refuse a known conflict without a relay read."""
+    from local_operator.session.peer_rows import peer_session_holders
+
+    return _unique_holder(session_id, peer_session_holders(session_id, root), owner_device)
+
+
 def remote_row_and_silence(
-    session_id: str, root: Path
+    session_id: str, root: Path, *, owner_device: str = ""
 ) -> tuple["SessionRow | None", tuple["UnansweredPeer", ...]]:
     """The peer's row for ``session_id``, AND the silence from the SAME read.
 
@@ -196,38 +257,31 @@ def remote_row_and_silence(
     one call, one dial, one answer — true by construction rather than by a
     duration argument.
 
-    THE POLICY IS UNCHANGED from :func:`remote_row_for`: cache first, and ONE
-    genuine read (``ttl_s=0``) only when this device holds no directory for the
-    id, so a local resume never waits on a peer and the created-on-a-peer race
-    still resolves. The local-directory case returns ``((None, ()))`` — no read
-    means no silence to report, which is exactly the residue corner's answer.
+    Cache first, and ONE genuine read (``ttl_s=0``) on a miss when there is no
+    local directory. Both paths consider all holders in their snapshot before
+    selecting a row. Silence alone is not evidence of a second holder, just as
+    it isn't proof of absence. A known conflict must not become ``None``, which
+    callers could take as permission to open locally. ``owner_device`` is only
+    for an existing owner-bound address (e.g. an indexed attachment); it does
+    not grant access and limits both the returned row and any silence.
 
     Blocking: call off the loop.
     """
-    from local_operator.session.peer_rows import peer_session_row, read_listing
+    from local_operator.session.peer_rows import read_listing, session_holders
 
     root = Path(root)
-    row = peer_session_row(session_id, root)
+    row = cached_remote_row_for(session_id, root, owner_device=owner_device)
     if row is not None:
-        return _as_peer_row(row), ()
+        return row, ()
     if (root / "sessions" / session_id).is_dir():
         return None, ()
     rows, unanswered = read_listing(root, ttl_s=0)
-    for candidate in rows:
-        if candidate.id == session_id:
-            # A row the peers answered WITH is the device answering; the same
-            # read cannot also be reporting that device silent (``_read``
-            # excludes answered devices from ``unanswered``), so the empty half
-            # is the read's own fact rather than a convenience.
-            return _as_peer_row(candidate), ()
+    row = _unique_holder(session_id, session_holders(session_id, rows), owner_device)
+    if row is not None:
+        return row, ()
+    if owner_device:
+        unanswered = tuple(peer for peer in unanswered if peer.device_id == owner_device)
     return None, unanswered
-
-
-def _as_peer_row(row: "SessionRow") -> "SessionRow | None":
-    """The row as a PEER's row, or ``None`` when it is not one."""
-    if not row.is_remote or not row.owner_device:
-        return None
-    return row
 
 
 def remote_row_for(session_id: str, root: Path) -> "SessionRow | None":
@@ -266,6 +320,9 @@ async def open_remote_viewer(
     slash_consumers: Sequence[str] | None = None,
 ) -> "AttachedSession | None":
     """A COLD viewer whose owner is the peer, or ``None`` when the id is not remote.
+
+    An ID-only lookup with multiple holders raises :class:`PeerSessionAmbiguous`
+    before creating a viewer. An already resolved ``row`` stays owner-bound.
 
     ``None`` MEANS "THIS DEVICE HOLDS IT, OR NOBODY DOES" and nothing weaker:
     when the id does not resolve AND a device did not answer the read that

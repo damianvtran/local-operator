@@ -35,11 +35,14 @@ from typing import Any
 
 import pytest
 
+from local_operator.mobile.remote_sessions import RemoteSessionError, resolve_owner
 from local_operator.network import projection, store
-from local_operator.resume import UNNAMED_DEVICE
+from local_operator.resume import UNNAMED_DEVICE, SessionRow
 from local_operator.session import peer_rows as peer_rows_mod
 from local_operator.session.peer_rows import UnansweredPeer, peer_session_row
 from local_operator.session.remote_open import (
+    PeerOwnerCandidate,
+    PeerSessionAmbiguous,
     PeerSessionUnresolved,
     open_remote_viewer,
     remote_row_and_silence,
@@ -124,6 +127,120 @@ def test_a_listed_row_resolves_without_a_read(
     row = remote_row_for("s_1", root)
     assert row is not None and row.owner_device == "d_aa"
     assert catalog.calls == 1, "the cached answer must not trigger a second read"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_remote_id_on_two_devices_refuses_instead_of_picking_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    catalog = _relay(
+        monkeypatch,
+        _Catalog(
+            [
+                _Facts("d_bb", "build-box", reachable=True),
+                _Facts("d_aa", "laptop", reachable=True),
+                _Facts("d_cc", "silent-peer", reachable=False),
+            ],
+            [
+                _Row("shared-id", "d_bb"),
+                _Row("shared-id", "d_bb", state="stored"),
+                _Row("shared-id", "d_aa", state="stored"),
+                _Row("shared-id", "d_unknown"),
+            ],
+        ),
+    )
+    if cached:
+        assert len(peer_rows_mod.peer_session_rows(tmp_path)) == 2
+
+    with pytest.raises(PeerSessionAmbiguous) as caught:
+        remote_row_and_silence("shared-id", tmp_path)
+
+    assert caught.value.code == "session_ambiguous"
+    assert caught.value.candidates == (
+        PeerOwnerCandidate("d_aa", "laptop"),
+        PeerOwnerCandidate("d_bb", "build-box"),
+    )
+    assert "laptop" in str(caught.value) and "build-box" in str(caught.value)
+    assert "silent-peer" not in str(caught.value)
+    assert catalog.calls == 1
+
+
+def test_seeded_rows_do_not_confuse_memberships_with_devices(tmp_path: Path) -> None:
+    row = SessionRow("shared-id", 0, "private title", locality="remote", owner_device="d_aa")
+    peer_rows_mod.seed_peer_row(tmp_path, row)
+    peer_rows_mod.seed_peer_row(tmp_path, row._replace(owner_network_name="other network"))
+    assert remote_row_for(row.id, tmp_path).owner_device == "d_aa"
+
+    name = "\x1b[2Kbuild\nbox\u202e\ud800"
+    for device in ("d_cc", "d_bb"):
+        peer_rows_mod.seed_peer_row(
+            tmp_path, row._replace(owner_device=device, owner_device_name=name)
+        )
+    with pytest.raises(PeerSessionAmbiguous) as caught:
+        remote_row_for(row.id, tmp_path)
+
+    assert caught.value.candidates == (
+        PeerOwnerCandidate("d_aa", "d_aa"),
+        PeerOwnerCandidate("d_bb", "build box\\u202e?"),
+        PeerOwnerCandidate("d_cc", "build box\\u202e?"),
+    )
+    assert all(
+        token not in str(caught.value) for token in ("private title", "\x1b", "\n", "\u202e")
+    )
+    str(caught.value).encode("utf-8")
+
+
+def test_silence_is_not_a_conflict_or_a_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = _relay(
+        monkeypatch,
+        _Catalog(
+            [_Facts("d_aa", "laptop", reachable=True), _Facts("d_bb", "offline", reachable=False)],
+            [_Row("known", "d_aa")],
+        ),
+    )
+    known = resolve_owner(tmp_path, "known")
+    assert known is not None and known.owner_device == "d_aa"
+    assert catalog.calls == 1
+
+    peer_rows_mod.seed_peer_row(tmp_path, known._replace(reachable=False))
+    with pytest.raises(RemoteSessionError) as unreachable:
+        resolve_owner(tmp_path, "known")
+    assert unreachable.value.code == "remote_unreachable"
+    assert catalog.calls == 1
+    with pytest.raises(RemoteSessionError) as unresolved:
+        resolve_owner(tmp_path, "unknown")
+    assert unresolved.value.code == "remote_owner_unresolved"
+    assert catalog.calls == 2
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_internal_owner_binding_never_falls_back_to_another_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    catalog = _relay(
+        monkeypatch,
+        _Catalog(
+            [
+                _Facts("d_aa", "one", reachable=True),
+                _Facts("d_bb", "two", reachable=True),
+                _Facts("d_cc", "silent", reachable=False),
+            ],
+            [_Row("shared-id", "d_aa"), _Row("shared-id", "d_bb")],
+        ),
+    )
+    if cached:
+        assert len(peer_rows_mod.peer_session_rows(tmp_path)) == 2
+    row, unanswered = remote_row_and_silence("shared-id", tmp_path, owner_device="d_bb")
+    assert row is not None and row.owner_device == "d_bb" and not unanswered
+    assert catalog.calls == 1
+
+    assert remote_row_and_silence("shared-id", tmp_path, owner_device="d_wrong") == (None, ())
+    assert catalog.calls == 2
+    row, unanswered = remote_row_and_silence("shared-id", tmp_path, owner_device="d_cc")
+    assert row is None and [peer.device_id for peer in unanswered] == ["d_cc"]
+    assert catalog.calls == 3
 
 
 def test_a_local_directory_keeps_the_peer_off_the_path(

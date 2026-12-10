@@ -9513,7 +9513,9 @@ async def peer_blob(
     )
 
 
-def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
+def peer_row(
+    root: Path, session_id: str, *, owner: str = "", silence_owner: str = ""
+) -> SessionRow:
     """The owner's row for a peer session whose bytes are NOT on this device. Blocking.
 
     Called only after :func:`local_peer_blob` missed: the row is what a PULL needs,
@@ -9521,18 +9523,18 @@ def peer_row(root: Path, session_id: str, *, owner: str = "") -> SessionRow:
     holds the id (the ordinary 404). When the read missed and a device stayed
     SILENT, the owner may simply be asleep — its sessions drop out of the listing —
     so the answer is the retryable 504, never a "not found" this device cannot
-    support (#3872 Q3-1/Q3-2). ``owner`` (the Library's indexed origin device)
-    narrows that silence to the device that holds it: an owner that answered
-    without the session no longer has it.
+    support (#3872 Q3-1/Q3-2). An indexed asset occurrence can bind ``owner``:
+    a different holder of the same id is not that asset's origin. An ID-only
+    caller's last-seen index entry can narrow the silence, not pick a holder.
     """
     from local_operator.resume import UNNAMED_DEVICE
     from local_operator.session.remote_open import remote_row_and_silence
 
-    row, silent = remote_row_and_silence(session_id, root)
+    row, silent = remote_row_and_silence(session_id, root, owner_device=owner)
     if row is not None:
         return row
-    if owner:
-        silent = tuple(peer for peer in silent if peer.device_id == owner)
+    if silence_owner:
+        silent = tuple(peer for peer in silent if peer.device_id == silence_owner)
     if not silent:
         raise KeyError("Unknown session")
     names = dict.fromkeys(peer.name or UNNAMED_DEVICE for peer in silent)
@@ -9585,7 +9587,7 @@ async def local_peer_blob(
         blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
         if blob is not None:
             return blob, None
-    row = await asyncio.to_thread(peer_row, root, session_id, owner=known)
+    row = await asyncio.to_thread(peer_row, root, session_id, owner=owner, silence_owner=known)
     return await peer_blob(root, session_id, row, digest, member_id=member_id), row
 
 
@@ -13406,6 +13408,14 @@ class DesktopSessions:
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
+            if flight is None and bridge.remote_row is not None:
+                from local_operator.session.remote_open import cached_remote_row_for
+
+                # A fresh list can expose a conflict after the bridge was
+                # built. Do not hand out that old binding for a new ID-only
+                # request. Check outside the lock without another fan-out or
+                # tearing down a viewer already holding the bridge.
+                cached_remote_row_for(session_id, self.root)
             if ingress_trace is not None:
                 await bridge.acquire(
                     read=read, control_only=control_only, ingress_trace=ingress_trace

@@ -26,6 +26,7 @@ from fastapi import HTTPException
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.network.types import MeshRefusal
+from local_operator.session.remote_open import PeerSessionAmbiguous
 
 #: The download copy's block: RAM stays flat however large the file is.
 COPY_BLOCK = 1024 * 1024
@@ -103,6 +104,8 @@ async def listing(
 
     try:
         detail, row = await ask(config_dir, session_id, phase="list", index=index, query=query)
+    except PeerSessionAmbiguous:
+        raise  # No owner was selected; the caller's error ladder reports the conflict.
     except MeshRefusal as refusal:
         row = await asyncio.to_thread(_row_for, config_dir, session_id)
         device = device_of(row)["name"] or UNNAMED_DEVICE
@@ -138,6 +141,8 @@ async def _resolve(config_dir: Path, session_id: str, file_id: str) -> tuple[Any
 
     try:
         detail, row = await ask(config_dir, session_id, phase="row", file_id=file_id)
+    except PeerSessionAmbiguous:
+        raise  # No owner was selected; the caller's error ladder reports the conflict.
     except MeshRefusal as refusal:
         row = await asyncio.to_thread(_row_for, config_dir, session_id)
         if refusal.code == "not_found":

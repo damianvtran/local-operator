@@ -19815,6 +19815,7 @@ def main() -> int:
                 # computed); the ``viewer_factory`` arm further down guards the
                 # mid-session ``/resume`` path, which never passes through here.
                 from local_operator.session.remote_open import (
+                    PeerSessionAmbiguous,
                     remote_row_and_silence,
                     unreachable_peer_sentence,
                     unresolved_peer_sentence,
@@ -19827,7 +19828,11 @@ def main() -> int:
                 # evidence about them: they keep their own refusals ("no previous
                 # session to resume", "not a session id") rather than being
                 # reported as a peer's silence.
-                remote_row, silent = remote_row_and_silence(str(args.resume), config_dir())
+                try:
+                    remote_row, silent = remote_row_and_silence(str(args.resume), config_dir())
+                except PeerSessionAmbiguous as error:
+                    print(str(error), file=sys.stderr)
+                    return 1
                 if (
                     remote_row is None
                     and silent

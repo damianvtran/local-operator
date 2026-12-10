@@ -55,8 +55,12 @@ def owner_offline(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
 
     calls: dict[str, list[Any]] = {"rows": [], "relay": [], "pulls": []}
 
-    def silent(session_id: str, _root: Path) -> tuple[None, tuple[UnansweredPeer, ...]]:
+    def silent(
+        session_id: str, _root: Path, *, owner_device: str = ""
+    ) -> tuple[None, tuple[UnansweredPeer, ...]]:
         calls["rows"].append(session_id)
+        if owner_device not in ("", OWNER):
+            return None, ()
         return None, (UnansweredPeer(OWNER, "owner box", "not answering"),)
 
     def relay(*args: Any, **kwargs: Any) -> Any:
@@ -141,13 +145,15 @@ async def test_r3_2_an_uncached_asset_with_its_owner_offline_is_retryable_not_mi
 async def test_r3_2_an_owner_that_answered_without_the_session_is_still_404(
     library, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Negative control: silence from ANOTHER device says nothing about this owner."""
-    from local_operator.session import remote_open
+    """Neither a different holder nor a silent peer is the asset's known owner."""
+    from local_operator.resume import SessionRow
+    from local_operator.session import peer_rows
 
+    other = SessionRow(SID, 0, "Wrong journal", locality="remote", owner_device="d_other")
     monkeypatch.setattr(
-        remote_open,
-        "remote_row_and_silence",
-        lambda _sid, _root: (None, (UnansweredPeer("d_other", "other box", "asleep"),)),
+        peer_rows,
+        "read_listing",
+        lambda _root, *, ttl_s: ((other,), (UnansweredPeer("d_silent", "spare", "asleep"),)),
     )
     client, asset, _root = library
     asset("ab" * 16, "image/png", "pic.png")
@@ -249,13 +255,32 @@ async def test_q3_2_an_uncached_attachment_with_its_owner_offline_is_504_not_404
 
 
 @pytest.mark.asyncio
+async def test_id_only_attachment_cannot_choose_the_holder_in_the_library_index(transcript) -> None:
+    from local_operator.resume import SessionRow
+    from local_operator.server.utils.desktop_sessions import indexed_owner
+    from local_operator.session import peer_rows
+
+    client, root = transcript
+    assert indexed_owner(root, SID) == OWNER
+    row = SessionRow(SID, 0, "Indexed journal", locality="remote", owner_device=OWNER)
+    peer_rows.seed_peer_row(root, row)
+    peer_rows.seed_peer_row(root, row._replace(owner_device="d_other"))
+
+    response = await client.get(f"/v1/desktop/sessions/{SID}/attachments/{'cd' * 16}")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "session_ambiguous"
+    assert {candidate["device_id"] for candidate in detail["candidates"]} == {OWNER, "d_other"}
+
+
+@pytest.mark.asyncio
 async def test_q3_2_a_session_nobody_holds_keeps_its_refusals(
     transcript, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Negative control: every device answered and none holds it — unchanged answers."""
     from local_operator.session import remote_open
 
-    monkeypatch.setattr(remote_open, "remote_row_and_silence", lambda _sid, _root: (None, ()))
+    monkeypatch.setattr(remote_open, "remote_row_and_silence", lambda _sid, _root, **_: (None, ()))
     client, _root = transcript
     parent = await client.get(f"/v1/desktop/sessions/{SID}/attachments/{'cd' * 16}")
     assert parent.status_code == 404, parent.text
@@ -270,7 +295,7 @@ async def test_q3_2_an_id_this_device_never_recorded_cannot_read_the_cache(
     """The session id stays an existence check: guessing one reads nothing."""
     from local_operator.session import remote_open
 
-    monkeypatch.setattr(remote_open, "remote_row_and_silence", lambda _sid, _root: (None, ()))
+    monkeypatch.setattr(remote_open, "remote_row_and_silence", lambda _sid, _root, **_: (None, ()))
     client, root = transcript
     digest = _cache(root, b"\x89PNG\r\n\x1a\n" + b"someone-elses" * 16, "image/png")
     for url in (
