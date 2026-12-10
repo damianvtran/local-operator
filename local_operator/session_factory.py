@@ -2193,8 +2193,6 @@ class _KnowledgeHooks:
     #: (``Session._inline_ui_advertised``). ``None``/False suppresses automatic
     #: ``guide://inline-ui`` recommendations while keeping direct reads intact.
     inline_ui_eligible: Callable[[], bool] | bool | None = None
-    #: Live Session probe: does this task id name the current local owner's Cloud CLI request?
-    gcloud_setup_requested: Callable[[str | None], bool] | None = None
     #: Whether THIS session's code-request ledger has any rows, as a CALLABLE
     #: because the answer moves during the session (the first PR opens it).
     #: WRITTEN BY THE SESSION beside ``tool_roster`` (``set_knowledge_hooks`` /
@@ -4355,7 +4353,7 @@ def _is_recommendation_eligible(
     if kind == "guide":
         if name == "gcloud-setup":
             # Semantic routing and the shared knowledge snapshot cannot witness
-            # local operator input. The owning provider pins this guide separately.
+            # local operator input. Session may attach a live request-only hint.
             return False
         if name == "inline-ui":
             return inline_ui_eligible
@@ -5118,19 +5116,6 @@ def _make_system_blocks_provider(
             )
         except Exception:  # noqa: BLE001 — never break the turn
             knowledge_block = ""
-        if (
-            hooks.include_resources_catalog
-            and (gcloud_guide := hooks.guides_by_name.get("gcloud-setup")) is not None
-            and hooks.gcloud_setup_requested is not None
-            and hooks.gcloud_setup_requested(task_id)
-        ):
-            from local_operator.skills.api import render_block
-
-            # Render the pin in the normal append-only knowledge tail, but not
-            # in the frozen selection that children inherit. Recheck live input
-            # even when scheduled or relayed work leaves the last user id intact.
-            gcloud_hint = render_block([gcloud_guide])
-            knowledge_block = "\n\n".join(filter(None, (gcloud_hint, knowledge_block)))
         date_str = datetime.now().strftime("%Y-%m-%d")
         goal = goal_state.text if goal_state is not None else ""
         # The goal block is withheld once the goal is DONE: `mark_done` keeps the

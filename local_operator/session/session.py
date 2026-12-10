@@ -19363,7 +19363,6 @@ class Session:
             name for tool in self._tools if (name := str(getattr(tool, "name", "") or ""))
         )
         hooks.inline_ui_eligible = self._inline_ui_advertised
-        hooks.gcloud_setup_requested = self._gcloud_setup_requested
         # The code-requests recommendation's ledger probe rides the same attach
         # point (it is session-owned state the factory's construction-time object
         # cannot read): a CALLABLE because the answer moves — the first open
@@ -20899,7 +20898,7 @@ class Session:
         _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
         return "allowed" if operator_opened else "not_requested"
 
-    def _gcloud_setup_requested(self, task_id: str | None) -> bool:
+    def _gcloud_setup_requested(self, newest: Message) -> bool:
         """Recommend setup only on the current local owner row, never from history."""
         if (
             not self._local_plugin_setup_host
@@ -20915,8 +20914,10 @@ class Session:
             or self._shell_write_root is not None
             or not self._run_owner_texts
             or not self._run_owner_entry_ids
-            or not task_id
-            or self._run_owner_entry_ids[-1] != task_id
+            or not newest.id
+            or self._run_owner_entry_ids[-1] != newest.id
+            or _input_surface_of(newest) not in {"desktop", "tui"}
+            or self._delegated_input_of(newest) is not None
         ):
             return False
         from local_operator.classification.gcloud_setup import requested_gcloud_setup
@@ -20927,9 +20928,14 @@ class Session:
         ):
             return False
         # A seemingly local typed row in an agent-opened workstream is not
-        # consent to start a sign-in. An unreadable lineage is not consent either.
+        # consent to start a sign-in. A damaged registry must not look absent.
         try:
-            _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
+            _, operator_opened = session_lineage(
+                self._session_id,
+                self._ancestor_session_ids(),
+                state_root=self._config_dir,
+                strict=True,
+            )
         except Exception:  # noqa: BLE001 — fail closed without breaking an unrelated guide render
             logger.debug("Cloud CLI setup: lineage unreadable", exc_info=True)
             return False
@@ -27247,7 +27253,7 @@ class Session:
             return messages
 
     def _compose_transform_context(self) -> Any:
-        """The loop's one ``transform_context``: excerpts, the live frame, then the voice note."""
+        """The loop's one ``transform_context`` for live, request-only context."""
         frame = self._pending_body_turn
         bridge = getattr(self, "bridge_runtime", None) is not None
 
@@ -27255,9 +27261,30 @@ class Session:
             shaped = self._bridge_history_transform(messages) if bridge else messages
             if frame is not None:
                 shaped = frame.transform(shaped)
-            return self._with_voice_note(shaped)
+            return self._with_voice_note(self._with_gcloud_setup_hint(shaped))
 
         return transform
+
+    def _with_gcloud_setup_hint(self, messages: list[Any]) -> list[Any]:
+        # Standing system blocks and knowledge deltas survive the turn. Only
+        # the physical request may carry this hint, and only while the latest
+        # user row still owns the live admission (including during steering).
+        hooks = self._knowledge_hooks
+        if hooks is None or not hooks.include_resources_catalog or not self._run_owner_entry_ids:
+            return messages
+        guide = hooks.guides_by_name.get("gcloud-setup")
+        if guide is None:
+            return messages
+        newest = next(
+            (m for m in reversed(messages) if isinstance(m, Message) and m.role == "user"), None
+        )
+        if newest is None or not self._gcloud_setup_requested(newest):
+            return messages
+        from local_operator.skills.api import render_block
+
+        hint = Message.user(render_block([guide]))
+        hint._ephemeral = True  # Do not put the provider cache breakpoint on the hint.
+        return [*messages, hint]
 
     def _with_voice_note(self, messages: list[Any]) -> list[Any]:
         """``messages`` plus the spoken-summary note, when the newest user turn earns it.

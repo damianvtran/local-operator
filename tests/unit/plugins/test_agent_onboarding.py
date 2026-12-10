@@ -27,7 +27,9 @@ from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
 from local_operator.config_writer import ConfigWriteLockTimeout, config_write_lock
 from local_operator.guides.discovery import discover_guides, make_guide_resolver
+from local_operator.harness.intent import DelegatedInput
 from local_operator.harness.types import (
+    ChatRequest,
     ModelSpec,
     NoticeEvent,
     StreamEndEvent,
@@ -1255,39 +1257,96 @@ def test_gcloud_setup_recognizes_only_affirmative_cloud_cli_requests(text, expec
         assert requested_plugin_setup(text) == {}  # not native mail consent
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "origin", ["desktop", "tui", "mobile", "remote", "relayed", "child", "job", "ssh", "workstream"]
-)
-async def test_gcloud_guide_pin_requires_current_local_operator(tmp_path, monkeypatch, origin):
-    from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, mark_session_origin
+@asynccontextmanager
+async def _gcloud_session(tmp_path, monkeypatch, *, resume=None, **session_kwargs):
     from local_operator.skills import api as skills_api
 
     # A harness scratch tree can sit below the operator's real home. Restrict
     # skill discovery's ancestor walk without making the Session a confined run.
     skill_roots = skills_api.default_skill_roots
-    monkeypatch.setattr(
-        skills_api,
-        "default_skill_roots",
-        lambda cwd, *, boundary=None: skill_roots(cwd, boundary=boundary or tmp_path),
-    )
     root = tmp_path / "config"
     project = tmp_path / "project"
-    project.mkdir()
+    project.mkdir(exist_ok=True)
     script = Script()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            skills_api,
+            "default_skill_roots",
+            lambda cwd, *, boundary=None: skill_roots(cwd, boundary=boundary or tmp_path),
+        )
+        args = _script_factory(patch, script, **session_kwargs)
+        args.resume = resume
+        session = await factory.create_session(
+            args,
+            ConfigManager(root),
+            AgentRegistry(root),
+            cwd=str(project),
+            owner_prompt_consent=True,
+            local_plugin_setup_host=True,
+        )
+        assert isinstance(session, Session)
+        try:
+            assert session._config_dir == root
+            assert session._transcript.directory.parent == root / "sessions"
+            session.subscribe(script.event)
+            yield session, script
+        finally:
+            await session.dispose()
+
+
+def _turn_requests(script: Script, after: int = 0) -> list[ChatRequest]:
+    requests = [request for request in script.requests[after:] if request.purpose == "turn"]
+    assert requests, "the real loop must dispatch a model turn"
+    return requests
+
+
+def _assert_gcloud_hint(request: ChatRequest, *, expected: bool) -> None:
+    # A fresh snapshot can retract a pin while the provider still replays it
+    # in a frozen prefix or historical session-state delta. Inspect both wires.
+    assert all(_GCLOUD_HINT not in block for block in request.system_blocks)
+    hints = [row for row in request.messages if _GCLOUD_HINT in row.text]
+    if expected:
+        assert hints == [request.messages[-1]] and hints[0]._ephemeral
+    else:
+        assert not hints
+
+
+def _assert_no_gcloud_hint_in_journal(session: Session) -> None:
+    path = session._transcript.directory / "transcript.jsonl"
+    assert _GCLOUD_HINT not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "desktop",
+        "tui",
+        "mobile",
+        "remote",
+        "relayed",
+        "injected",
+        "delegated",
+        "child",
+        "job",
+        "ssh",
+        "workstream",
+        "registry-only",
+        "unrelated-lineage",
+        "damaged-lineage",
+        "invalid-lineage-row",
+        "unreadable-lineage",
+        "empty-origin",
+    ],
+)
+async def test_gcloud_guide_pin_requires_current_local_operator(tmp_path, monkeypatch, origin):
+    from local_operator.guardrails.provenance import lineage_path, record_lineage
+    from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, mark_session_origin
+
+    root = tmp_path / "config"
+    registry = lineage_path(root)
     shape = {"child": {"parent_session_id": "f01d"}, "job": {"job_id": "scheduled-fixture"}}
-    args = _script_factory(monkeypatch, script, **shape.get(origin, {}))
-    session = await factory.create_session(
-        args,
-        ConfigManager(root),
-        AgentRegistry(root),
-        cwd=str(project),
-        owner_prompt_consent=True,
-        local_plugin_setup_host=True,
-    )
-    assert isinstance(session, Session)
-    session.subscribe(script.event)
-    try:
+    async with _gcloud_session(tmp_path, monkeypatch, **shape.get(origin, {})) as (session, script):
         if origin == "ssh":
             monkeypatch.setenv("SSH_TTY", "/dev/pts/99")
         if origin == "workstream":
@@ -1296,30 +1355,112 @@ async def test_gcloud_guide_pin_requires_current_local_operator(tmp_path, monkey
                 ORIGIN_AGENT_WORKSTREAM,
                 opened_by={"session": "f01d"},
             )
+        if origin in {"registry-only", "unrelated-lineage", "damaged-lineage"}:
+            # No origin sidecar: the registry alone must veto an agent opener,
+            # even when a torn write means its row cannot be parsed anymore.
+            child = "f02d" if origin == "unrelated-lineage" else session._session_id
+            record_lineage(child, origin=ORIGIN_AGENT_WORKSTREAM, opener="f01d", state_root=root)
+            if origin == "damaged-lineage":
+                registry.write_bytes(registry.read_bytes()[:-2])
+        if origin == "invalid-lineage-row":
+            registry.parent.mkdir(parents=True, exist_ok=True)
+            registry.write_text('{"child":"f01d"}\n', encoding="utf-8")
+        if origin == "unreadable-lineage":
+            registry.mkdir(parents=True)  # A path exists but cannot be read as a registry file.
+        if origin == "empty-origin":
+            (session._transcript.directory / "origin.json").write_text("{}", encoding="utf-8")
         if origin == "desktop":
+            assert not registry.exists()  # A genuine owner does not need a registry file.
             script.calls.append(("read", {"path": _GCLOUD_GUIDE}))
+        message_id = "test-gcloud-input"
+        if origin == "delegated":
+            session.expect_delegated_prompt(message_id, DelegatedInput())
         surface = origin if origin in {"desktop", "tui", "mobile", "remote"} else "desktop"
-        await session.prompt(_GCLOUD_DRAFT, input_surface=surface, owner_typed=origin != "relayed")
-        request = script.requests[0]
-        # The host may have already published the prefix during warmup. Live
-        # knowledge reaches the actual request either there or in a state delta.
-        wire_knowledge = "\n".join(
-            request.system_blocks[3:]
-            + [row.text for row in request.messages if row.text.startswith("[session-state]")]
+        await session.prompt(
+            _GCLOUD_DRAFT,
+            message_id=message_id,
+            input_surface=surface,
+            owner_typed=origin != "relayed",
+            harness_injected=origin == "injected",
         )
-        assert (_GCLOUD_HINT in wire_knowledge) == (origin in {"desktop", "tui"})
-        assert "guide://plugins" not in wire_knowledge
-        assert session._knowledge_hooks is not None
-        assert _GCLOUD_HINT not in (session._knowledge_hooks.frozen_block or "")
+        for request in _turn_requests(script):
+            _assert_gcloud_hint(request, expected=origin in {"desktop", "tui", "unrelated-lineage"})
+            knowledge = [
+                row.text for row in request.messages if row.text.startswith("[session-state]")
+            ]
+            assert "guide://plugins" not in "\n".join(request.system_blocks[3:] + knowledge)
+        _assert_no_gcloud_hint_in_journal(session)
         assert not (root / "plugins.json").exists()
         if origin == "desktop":
             guide = script.result("read").text
             assert "brew install --cask gcloud-cli" in guide
+            assert "Python virtual environment under `~/.config/gcloud`" in guide
             assert "gcloud auth login --brief --no-activate" in guide
             assert "secret_ref" in guide and "guide://mcp" in guide
-            # Synthetic continuations can keep the same semantic task id. A
-            # frozen selection must never keep owner setup live in that run.
-            await session.prompt(_GCLOUD_DRAFT, input_surface="desktop", harness_injected=True)
-            assert _GCLOUD_HINT not in "\n".join(session._last_system_blocks or [])
-    finally:
-        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_gcloud_hint_never_replays_after_the_owner_turn(tmp_path, monkeypatch, warm):
+    async with _gcloud_session(tmp_path, monkeypatch) as (session, script):
+        if warm:
+            await session.prompt("Say hello.", input_surface="tui")
+            for request in _turn_requests(script):
+                _assert_gcloud_hint(request, expected=False)
+            assert session._transcript.latest_custom("system_prefix") is not None
+        sent = len(script.requests)
+        await session.prompt(_GCLOUD_DRAFT, input_surface="tui")
+        for request in _turn_requests(script, sent):
+            _assert_gcloud_hint(request, expected=True)
+        _assert_no_gcloud_hint_in_journal(session)
+
+        for text, surface, owner_typed in (
+            ("Stop. Do not sign in.", "desktop", True),
+            ("Tell me about a different topic.", "desktop", True),
+            (_GCLOUD_DRAFT, "mobile", False),
+            (_GCLOUD_DRAFT, "remote", False),
+        ):
+            sent = len(script.requests)
+            await session.prompt(text, input_surface=surface, owner_typed=owner_typed)
+            for request in _turn_requests(script, sent):
+                _assert_gcloud_hint(request, expected=False)
+        _assert_no_gcloud_hint_in_journal(session)
+        session_id = session._session_id
+
+    async with _gcloud_session(tmp_path, monkeypatch, resume=session_id) as (session, script):
+        await session.prompt("What was the last task?", input_surface="remote", owner_typed=False)
+        for request in _turn_requests(script):
+            # This is a replay of the eligible input, not a new empty session.
+            assert any(row.text == _GCLOUD_DRAFT for row in request.messages)
+            _assert_gcloud_hint(request, expected=False)
+        _assert_no_gcloud_hint_in_journal(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steer_kind", ["cancel", "local-setup", "mobile-setup"])
+async def test_gcloud_hint_follows_current_owner_steer(tmp_path, monkeypatch, steer_kind):
+    async with _gcloud_session(tmp_path, monkeypatch) as (session, script):
+        other = "Do not sign in. Tell me about the plugin directory."
+        start = other if steer_kind == "local-setup" else _GCLOUD_DRAFT
+        steer = other if steer_kind == "cancel" else _GCLOUD_DRAFT
+        surface = "mobile" if steer_kind == "mobile-setup" else "desktop"
+        steer_id = "cloud-setup-steer"
+        script.calls.append(("read", {"path": "guide://plugins"}))
+
+        def steer_after_read(event):
+            if isinstance(event, ToolExecutionEndEvent) and event.tool_name == "read":
+                session.steer(
+                    steer,
+                    message_id=steer_id,
+                    input_surface=surface,
+                    owner_typed=surface == "desktop",
+                )
+
+        session.subscribe(steer_after_read)
+        await session.prompt(start, input_surface="desktop")
+        initial, redirected = _turn_requests(script)
+        # The mobile steer repeats the same words; prove its new row arrived.
+        assert any(row.id == steer_id and row.text == steer for row in redirected.messages)
+        _assert_gcloud_hint(initial, expected=start == _GCLOUD_DRAFT)
+        _assert_gcloud_hint(redirected, expected=steer_kind == "local-setup")
+        _assert_no_gcloud_hint_in_journal(session)
