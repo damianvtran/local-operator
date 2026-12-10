@@ -701,9 +701,10 @@ def test_pre_enrollment_closed_eligibility_and_corrupt_eligibility_fail_closed(
     assert person_calls["n"] == 1
     assert obs.state == "signed_out"
 
-    # 2. clear_eligibility (called at the end of enroll_device) removes stale cache so gate opens!
+    # 2. Clearing the stale cache on enrolment is not a person-authenticated
+    # native status read. The newly enrolled device still needs a refresh.
     eligibility.clear_eligibility(config_dir)
-    assert eligibility.gate(config_dir) is not None
+    assert eligibility.gate(config_dir) is None
 
     # 3. S-9: corrupt eligibility.json alongside valid enrollment.json MUST fail closed!
     elig_path.write_text("{corrupt-json", encoding="utf-8")

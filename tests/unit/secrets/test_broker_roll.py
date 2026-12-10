@@ -28,6 +28,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from collections.abc import Iterator
@@ -795,7 +796,7 @@ def test_reconcile_keeps_the_deferral_reason() -> None:
 
 
 def test_the_successor_socket_fits_wherever_the_canonical_one_does(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression: ``broker.sock.next`` overflowed sun_path beside a 103-byte socket.
 
@@ -806,15 +807,21 @@ def test_the_successor_socket_fits_wherever_the_canonical_one_does(
     from local_operator.paths import CONFIG_DIR_ENV
     from local_operator.secrets.protocol import MAX_SOCKET_PATH
 
-    # config/secrets/broker.sock: pad the config dir so the canonical is 103 bytes.
-    suffix = len("/secrets/broker.sock")
-    stem = str(tmp_path / "c")
-    root = Path(stem + "x" * (MAX_SOCKET_PATH - suffix - len(stem)))
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
-    canonical = socket_path(root)
-    assert canonical.parent == root / "secrets" and len(str(canonical)) == MAX_SOCKET_PATH
-    assert len(str(successor_socket_path(root))) <= MAX_SOCKET_PATH
-    assert successor_socket_path(root).parent == canonical.parent
+    # xdist's per-test tmp_path can exceed the limit before we add any padding.
+    # Use a unique private anchor directly under TMPDIR and count sun_path bytes.
+    with tempfile.TemporaryDirectory(prefix="lop-roll-") as anchor:
+        stem = Path(anchor) / "c"
+        padding = MAX_SOCKET_PATH - len(os.fsencode(stem / "secrets" / "broker.sock"))
+        assert padding >= 0, "the temporary anchor is too deep for a boundary-length socket"
+        root = stem.with_name(stem.name + "x" * padding)
+        monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
+        canonical = socket_path(root)
+        successor = successor_socket_path(root)
+        assert (
+            canonical.parent == root / "secrets" and len(os.fsencode(canonical)) == MAX_SOCKET_PATH
+        )
+        assert len(os.fsencode(successor)) <= MAX_SOCKET_PATH
+        assert successor.parent == canonical.parent
 
 
 # --- round-1 remediation (ledger 4389-r1) ---------------------------------------

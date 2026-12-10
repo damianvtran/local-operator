@@ -4351,6 +4351,10 @@ def _is_recommendation_eligible(
             kind == "guide" or tool_names is None or "plugins" in tool_names
         )
     if kind == "guide":
+        if name == "gcloud-setup":
+            # Semantic routing and the shared knowledge snapshot cannot witness
+            # local operator input. Session may attach a live request-only hint.
+            return False
         if name == "inline-ui":
             return inline_ui_eligible
         if name == "browser":
@@ -6125,6 +6129,11 @@ async def _prepare(
             # MODEL, not an effort, and the clamp makes it safe to keep the
             # configured level across that choice (design D3).
             reasoning_effort=effort_default,
+            # No per-launch pick means ``effort_default`` is the STANDING
+            # ``model_effort``, which yields to a route's sentinel seed (Radient
+            # ``auto``); a pick is honoured as chosen. See
+            # ``model.effort.resolve_configured_effort_in``.
+            reasoning_effort_is_default=not getattr(args, "birth_effort", None),
             **chat_kwargs,
         )
     )

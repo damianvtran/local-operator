@@ -2590,6 +2590,11 @@ def _destination_move(
             unattended=unattended,
         ),
     )
+    # A rebind-marked arrival lists as detached from the promote on, not only
+    # after its first open (#5060 round 2 MINOR-1). Into STAGING, beside the
+    # stamp, so no reader ever sees the session without it; ``team-state.json``
+    # is outside the copy set, so neither content digest covers it.
+    move_team.mark_arrival_detached(staging, team_identity)
     # ORIGIN_FORK FOR BOTH MODES, and this is not cosmetic: ``resume`` decides
     # whether an install's picker shows a directory as the USER's conversation from
     # ``origin.json`` alone (``resume.USER_ORIGINS`` is ``{fork}``, and

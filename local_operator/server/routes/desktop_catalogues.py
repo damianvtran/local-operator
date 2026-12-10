@@ -184,6 +184,84 @@ def _read_auth_catalogue_state(controller: Any) -> _AuthCatalogueState:
     )
 
 
+def _rank_catalogue_entries(entries: list[Any]) -> list[Any]:
+    """Catalogue entries in the picker's empty-query order, membership unchanged.
+
+    ``GET /v1/desktop/models`` used to emit provider-grouped registry order
+    (``_chat_providers`` lists OpenRouter before Radient), so a desktop client
+    filtering this list saw ``openrouter/openrouter/auto`` ahead of
+    ``radient/auto`` — two very different routers, one keystroke apart. The
+    TUI/phone pickers already lead with Radient Auto via
+    :func:`local_operator.model.ranking.rank_rows`; this route now emits that
+    same empty-query order (connected tier, direct over aggregated,
+    preferred-router rung, provider, version) so ANY client filtering the
+    list inherits it.
+
+    REUSE, NOT REIMPLEMENT — but only the ORDER comes from ``rank_rows``.
+    ``providers.catalogue.picker_rows`` is deliberately NOT called: it also
+    applies the access filter and rewrites OpenAI context windows, either of
+    which would change this route's ``scope=all`` membership/numbers. Entries
+    are converted to ``ModelRow`` carrying only the ranking-relevant fields
+    (``connected``/``aggregated``/provider/id/label/listing_name — the rest
+    default, mirroring ``_version_key``'s inputs), ``rank_rows(rows, "")``
+    supplies the order, and entries are mapped back by ``(provider, model_id)``
+    with a per-selector queue so a duplicated selector keeps every copy.
+
+    MEMBERSHIP INVARIANT: the result holds exactly the input entries.
+    Ranking runs after the ``split_by_access`` filter on the live path and
+    before it on the initial path (inside ``_assemble_initial_catalogue_offloop``).
+    The two agree because ``rank_rows("")`` sort keys are per-row: filtering a
+    ranked list preserves relative order, so ``scope=all`` and
+    ``scope=usable`` can never disagree on relative order.
+    ``rank_rows`` drops decision/speech/media-only providers, but every
+    builder feeding this route already excludes them
+    (``_chat_providers``); if a future row somehow mapped to a dropped
+    provider it is re-appended in input order below rather than silently
+    lost — the route's membership is this function's contract, not the
+    ranker's.
+    """
+    if len(entries) < 2:
+        return list(entries)
+    from collections import deque
+
+    from local_operator.model.ranking import ModelRow, rank_rows
+
+    ranked = rank_rows(
+        [
+            ModelRow(
+                provider=entry.provider,
+                model_id=entry.model_id,
+                label=entry.label,
+                listing_name=entry.listing_name,
+                connected=entry.connected,
+                aggregated=entry.aggregated,
+            )
+            for entry in entries
+        ],
+        "",
+    )
+    queues: dict[tuple[str, str], Any] = {}
+    for entry in entries:
+        queues.setdefault((entry.provider, entry.model_id), deque()).append(entry)
+    ordered: list[Any] = []
+    for row in ranked:
+        key = (row.provider, row.model_id)
+        queue = queues.get(key)
+        if queue:
+            ordered.append(queue.popleft())
+        # A ranked row with no queued entry cannot happen (the map is built
+        # from ``entries`` itself); guard anyway so a future ranker change
+        # degrades to input order instead of raising on the picker path.
+    if len(ordered) != len(entries):
+        # ``rank_rows`` dropped a row this route serves (a provider the
+        # builders let through but the ranker refuses). Preserve membership:
+        # append whatever remains queued, in input order, after the ranked
+        # prefix. This branch is the fail-safe the docstring promises.
+        remaining = {id(entry) for queue in queues.values() for entry in queue}
+        ordered.extend(entry for entry in entries if id(entry) in remaining)
+    return ordered
+
+
 def _assemble_initial_catalogue_offloop(
     auth_state: _AuthCatalogueState,
 ) -> tuple[list[Any], set[str] | None]:
@@ -331,7 +409,13 @@ def _assemble_initial_catalogue_offloop(
         )
         for row in base_entries
     ]
-    return entries, effective_usable
+    # Rank AFTER the effective-connected flags above are stamped: the
+    # connected tier is the first rung, so ranking the cached `connected=False`
+    # base rows would misorder every provider the user can actually run.
+    # Callers that then apply ``split_by_access`` (scope=usable) filter this
+    # order without reshuffling it. The command-entities caller shares this
+    # "catalogue entries" contract, so it inherits the same order.
+    return _rank_catalogue_entries(entries), effective_usable
 
 
 def _read_live_auth_snapshot(
@@ -438,6 +522,10 @@ def _finish_live_catalogue_offloop(
     filtered = entries
     if scope == "usable":
         filtered, hidden = split_by_access(entries, usable=effective_usable, current=current)
+    # Rank the FILTERED rows (see ``_rank_catalogue_entries``): their
+    # ``connected`` flags are the live builder's, and filtering first keeps
+    # both scopes in the same relative order.
+    filtered = _rank_catalogue_entries(list(filtered))
     projected = [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered]
     return projected, failures, credentials_known, hidden
 
@@ -656,6 +744,10 @@ async def models(
                         filtered, hidden_count = split_by_access(
                             entries, usable=usable, current=current
                         )
+                    # Same empty-query order as the standard live path
+                    # (``_rank_catalogue_entries``) so a stub controller's
+                    # rows cannot diverge from a real controller's.
+                    filtered = _rank_catalogue_entries(list(filtered))
                     return (
                         [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
                         hidden_count,
@@ -683,6 +775,9 @@ async def models(
                         built_entries, hidden_count = split_by_access(
                             built_entries, usable=effective_usable, current=current
                         )
+                    # Already ranked by ``_assemble_initial_catalogue_offloop``
+                    # (after effective-connected stamping); ``split_by_access``
+                    # above only filters, preserving that order.
                     rows = [
                         dataclasses.asdict(row) | {"selector": row.selector}
                         for row in built_entries
@@ -711,6 +806,7 @@ async def models(
                         filtered, hidden_count = split_by_access(
                             entries, usable=usable, current=current
                         )
+                    filtered = _rank_catalogue_entries(list(filtered))
                     return (
                         [dataclasses.asdict(row) | {"selector": row.selector} for row in filtered],
                         hidden_count,
@@ -1834,10 +1930,14 @@ async def entities(
                     rows = await run_interactive(request.app, _build_model_entities)
                 else:
                     entries = controller.initial_catalogue()
+                    # Ranked like the standard branch above (which inherits
+                    # the order from ``_assemble_initial_catalogue_offloop``)
+                    # so the composer's inline list cannot diverge.
                     rows = await run_interactive(
                         request.app,
                         lambda: [
-                            dataclasses.asdict(row) | {"value": row.selector} for row in entries
+                            dataclasses.asdict(row) | {"value": row.selector}
+                            for row in _rank_catalogue_entries(list(entries))
                         ],
                     )
                 current = state.selected_model

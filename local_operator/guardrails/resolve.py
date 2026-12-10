@@ -295,6 +295,438 @@ def _read_sub(text: str, i: int, *, heredocs: bool = True) -> tuple[str, int, bo
     return text[i:], n, False
 
 
+# ---------------------------------------------------------------------------
+# Redirect process substitutions: the WHOLE body, read from the original text
+# ---------------------------------------------------------------------------
+#
+# Why a second reader beside :func:`lex` and :func:`_read_sub` (PR #5070, review
+# round 1 F1/F2): the shared lexer splits segments at ``|``, ``;``, ``&&`` and
+# newlines even inside ``<(…)``/``>(…)``, so a redirect target such as
+# ``< <(ls | sort)`` reached the segment scanner as a cut-off, "broken" body,
+# and ``_read_sub``'s plain paren count closes a body at the ``)`` of an
+# unparenthesised ``case`` pattern, so ``> >(case … in PAT) cmd;; esac)`` was
+# read as the harmless ``case … in PAT`` with the arm's command leaking into the
+# outer command. Changing the shared lexer would move every guard that uses
+# it, so this reader is used only to find the bodies of REDIRECT-position
+# process substitutions; the segment walker then walks the whole body in place
+# of the cut one it scanned (``_Walker._whole_redirect_body``). The command
+# text and its segments are left untouched, so every other check still reads
+# exactly what it read before.
+#
+# Safety direction: closing a body LATER than bash only fails closed (the
+# reader reports it open/unsure and the old fail-closed path applies); closing
+# it EARLIER than bash would leak part of the body. So ``case`` is recognised
+# eagerly (any command-position word), while ``esac`` is recognised only where
+# bash itself accepts it, and any ``)`` met while a ``case`` at the same level
+# is in an arm body (a bash syntax error) is reported unsure, not trusted.
+
+#: Words after which the next word is still in command position, so a
+#: ``case`` there is the keyword. Eager on purpose (see above).
+_CMD_POSITION_WORDS = frozenset(
+    {"then", "do", "else", "elif", "if", "while", "until", "!", "time", "{", "}", "coproc"}
+)
+_PSUB_REDIRECT_OP_RE = re.compile(r"&>>|&>|>>|>\||>&|<&|<<<|<<-|<<|<>|>|<")
+_PSUB_LIST_OP_RE = re.compile(r";;&|;;|;&|&&|;|&")
+_PSUB_OK, _PSUB_OPEN, _PSUB_UNSURE = "ok", "open", "unsure"
+
+
+@dataclass
+class _WholeBody:
+    """A redirect process substitution's whole body, and whether a walk used it."""
+
+    body: str
+    used: bool = False
+
+
+#: One redirect process substitution body found by :func:`_psub_scan`:
+#: ``(source, start, end)`` with ``source[start:end]`` the whole body, or
+#: ``end == -1`` when the reader could not read it (callers fail closed on
+#: ``source[start:]``). ``source`` is the scanned text itself, except for a body
+#: inside backticks, which is read from the backtick body with bash's ``\``
+#: escapes undone (the text a nested walk of that body sees).
+_PsubSpan = tuple[str, int, int]
+
+
+@dataclass
+class _PsubLevel:
+    """One ``walk`` level's text and the redirect bodies read from it (and from
+    every substitution nested in it)."""
+
+    text: str
+    bodies: list[_WholeBody]
+
+
+def _psub_backtick_end(text: str, j: int) -> int:
+    """Index just past the backtick closing one opened at ``text[j - 1]``; -1 if none."""
+    n = len(text)
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "`":
+            return j + 1
+        j += 1
+    return -1
+
+
+def _psub_paren_group_end(
+    text: str, j: int, found: list[_PsubSpan] | None = None
+) -> tuple[int, str]:
+    """Skip a non-command ``(…)`` group (extglob, array value, arithmetic) at ``text[j] == '('``.
+
+    Quote- and expansion-aware, depth-counted; returns ``(index_after, status)``.
+    Redirect bodies inside substitutions in the group go to ``found``.
+    """
+    depth = 0
+    n = len(text)
+    while j < n:
+        ch = text[j]
+        if ch in "'\"`$\\":
+            k, status = _psub_word_piece(text, j, found)
+            if status != _PSUB_OK:
+                return n, status
+            j = k
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1, _PSUB_OK
+        j += 1
+    return n, _PSUB_OPEN
+
+
+def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) -> tuple[int, str]:
+    """Skip one quoted/escaped/expansion piece of a word at ``text[j]``.
+
+    ``text[j]`` is one of ``' " ` $ \\``. Returns ``(index_after, status)``.
+    Command substitutions recurse into :func:`_psub_scan` so a ``case`` or
+    nested process substitution inside them is read by the same rules.
+
+    ``found`` (when given) collects the redirect bodies read inside the
+    piece's substitutions, at any depth (PR #5070 round 2, R2-1): the shared
+    lexer cuts a nested ``$(…)``/backtick/``<(…)`` text at ``;``, ``|`` or
+    newline inside a redirect body, so the nested walk level only ever sees
+    the cut body; the whole one has to come from the level that read it.
+    """
+    n = len(text)
+    ch = text[j]
+    if ch == "\\":
+        return min(j + 2, n), _PSUB_OK
+    if ch == "'":
+        close = text.find("'", j + 1)
+        return (n, _PSUB_OPEN) if close == -1 else (close + 1, _PSUB_OK)
+    if ch == "`":
+        end = _psub_backtick_end(text, j + 1)
+        if end == -1:
+            return n, _PSUB_OPEN
+        if found is not None and ("<(" in text[j:end] or ">(" in text[j:end]):
+            # Bash undoes ``\\``, ``\```` and ``\$`` in a backtick body before
+            # running it; read that text, which is what its nested walk sees.
+            inner = re.sub(r"\\([\\`$])", r"\1", text[j + 1 : end - 1])
+            _e, _s, spans = _psub_scan(inner, 0, closing=False)
+            found.extend(spans)
+        return end, _PSUB_OK
+    if ch == '"':
+        k = j + 1
+        while k < n:
+            c = text[k]
+            if c == '"':
+                return k + 1, _PSUB_OK
+            if c in "\\`$":
+                if c == "$" and text[k + 1 : k + 2] not in ("(", "{", "["):
+                    k += 1
+                    continue
+                k, status = _psub_word_piece(text, k, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            k += 1
+        return n, _PSUB_OPEN
+    # ch == "$"
+    nxt = text[j + 1 : j + 2]
+    if nxt == "'":
+        end = _ansi_c_end(text, j + 2)
+        return (n, _PSUB_OPEN) if end == -1 else (end + 1, _PSUB_OK)
+    if text.startswith("$((", j):
+        # Bash tries arithmetic first and, when that does not parse, reads a
+        # command substitution that opens with a subshell (``$( (cd D; ls) >
+        # >(BODY))`` written without the space). A paren count cannot tell the
+        # two apart (a ``case`` pattern's ``)`` skews it), so the text is also
+        # read as commands; when that reading is whole, it is the one used.
+        end, status, spans = _psub_scan(text, j + 2, closing=True)
+        if status == _PSUB_OK:
+            if found is not None:
+                found.extend(spans)
+            return end, status
+        return _psub_paren_group_end(text, j + 1, found)
+    if nxt == "(":
+        end, status, spans = _psub_scan(text, j + 2, closing=True)
+        if found is not None:
+            found.extend(spans)
+        return end, status
+    if nxt == "{":
+        # Not ``_match_brace``: a ``}`` inside a nested ``$(…)`` or backtick
+        # (``${x:-$(echo })}``) must not end the expansion, as in bash.
+        k = j + 2
+        depth = 1
+        while k < n:
+            c = text[k]
+            if c in "'\"`\\" or (c == "$" and text[k + 1 : k + 2] in ("(", "{", "[", "'")):
+                k, status = _psub_word_piece(text, k, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return k + 1, _PSUB_OK
+            k += 1
+        return n, _PSUB_OPEN
+    if nxt == "[":
+        end = _match_bracket(text, j + 2)
+        return (n, _PSUB_OPEN) if end == -1 else (end + 1, _PSUB_OK)
+    return j + 1, _PSUB_OK
+
+
+def _psub_word_end(
+    text: str, j: int, found: list[_PsubSpan] | None, *, redirect: bool = False
+) -> tuple[int, str]:
+    """Index just past the shell word at ``text[j]``, and a status.
+
+    A process substitution inside the word (``>(…)``, also mid-word as in
+    ``a<(…)``, which bash runs) is read whole. When the word is a redirect
+    target (``redirect``), each one's own body span is appended to ``found``;
+    the redirect bodies nested inside ANY substitution of the word (operand
+    or redirect) are appended too (round 2, R2-1).
+    """
+    n = len(text)
+    start = j
+    while j < n:
+        ch = text[j]
+        if ch.isspace() or ch in ";&|)":
+            break
+        if ch in "<>":
+            if text[j + 1 : j + 2] != "(":
+                break
+            end, status, spans = _psub_scan(text, j + 2, closing=True)
+            if found is not None:
+                if redirect:
+                    # Unreadable (-1): the caller fails closed on the text
+                    # from this opener onward.
+                    found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
+                found.extend(spans)
+            if status != _PSUB_OK:
+                return n, status
+            j = end
+            continue
+        if ch == "(":
+            if j > start and text[j - 1] in "?*+@!=":
+                j, status = _psub_paren_group_end(text, j, found)
+                if status != _PSUB_OK:
+                    return n, status
+                continue
+            break
+        if ch in "'\"`$\\":
+            j, status = _psub_word_piece(text, j, found)
+            if status != _PSUB_OK:
+                return n, status
+            continue
+        j += 1
+    return j, _PSUB_OK
+
+
+def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_PsubSpan]]:
+    """Read a shell command list from ``text[i]``, bash-style enough to find its end.
+
+    ``closing=True``: ``text[i]`` is just past ``<(``/``>(``/``$(``; returns
+    the index just past the matching ``)``. ``closing=False``: reads to the end
+    of the text. Also returns the body spans (:data:`_PsubSpan`) of every
+    process substitution that is a REDIRECT target, at this level (subshells
+    and groups included) AND nested inside any ``$(…)``, ``$((…))``,
+    ``${…}``, double-quoted string, backtick or process substitution read on
+    the way (round 2, R2-1: a nested walk only sees the lexer's cut body).
+    Single-quoted text and heredoc bodies are data and are not read. Status is
+    ``ok``, ``open`` (text ends first) or ``unsure`` (grammar this reader does
+    not trust; callers fail closed).
+
+    Heredoc bodies are skipped as data, ``#`` comments run to the newline, and
+    ``case`` arms are tracked so an unparenthesised pattern's ``)`` does not
+    end the body (bash parses the ``case`` grammar, not a paren count).
+    """
+    n = len(text)
+    depth = 0  # subshell parens opened inside this list
+    #: Open ``case`` frames: [paren depth, phase]; phase is "subject", "in",
+    #: "pattern" (start of a pattern list), "inpat" (inside one) or "body".
+    cases: list[list[int | str]] = []
+    found: list[_PsubSpan] = []
+    pending: list[str] = []
+    cmd_pos = True
+    j = i
+    while j < n:
+        ch = text[j]
+        frame = cases[-1] if cases and cases[-1][0] == depth else None
+        if ch == "\n" and pending:
+            end = _skip_heredoc_bodies(text, j, pending)
+            pending = []
+            if end == -1:
+                return n, _PSUB_OPEN, found
+            j = end
+            continue
+        if ch.isspace():
+            if ch == "\n" and frame is not None and frame[1] in ("subject", "in"):
+                # Bash accepts a newline before ``in``; this reader does not
+                # model that header shape, so it fails closed.
+                return n, _PSUB_UNSURE, found
+            if ch == "\n" and (frame is None or frame[1] == "body"):
+                cmd_pos = True
+            j += 1
+            continue
+        if ch == "\\" and text[j + 1 : j + 2] == "\n":
+            j += 2
+            continue
+        if ch == "#" and (j == i or text[j - 1].isspace() or text[j - 1] in ";&|()"):
+            nl = text.find("\n", j)
+            j = n if nl == -1 else nl
+            continue
+        if frame is not None and frame[1] in ("subject", "in") and ch in ";&|()<>":
+            return n, _PSUB_UNSURE, found
+        if frame is not None and frame[1] in ("pattern", "pattern_alt", "inpat") and ch in "<>&;":
+            # No redirection or list operator belongs inside a pattern list.
+            return n, _PSUB_UNSURE, found
+        if ch == ";" or ch == "&" and text[j + 1 : j + 2] != ">":
+            run = _PSUB_LIST_OP_RE.match(text, j)
+            op = run.group(0) if run else ch
+            if op in (";;", ";&", ";;&"):
+                if frame is None or frame[1] != "body":
+                    return n, _PSUB_UNSURE, found
+                frame[1] = "pattern"
+            cmd_pos = True
+            j += len(op)
+            continue
+        if ch == "|":
+            if frame is not None and frame[1] == "inpat":
+                # ``a|b)``: alternatives of one pattern, not a pipeline.
+                frame[1] = "pattern_alt"
+                j += 1
+                continue
+            if frame is not None and frame[1] in ("pattern", "pattern_alt"):
+                return n, _PSUB_UNSURE, found
+            j += 2 if text[j + 1 : j + 2] in ("|", "&") else 1
+            cmd_pos = True
+            continue
+        if ch == "(":
+            if frame is not None and frame[1] == "pattern":
+                # ``(PAT)``: the optional leading paren of a case pattern; a
+                # pattern word must follow (``esac`` is no longer the keyword).
+                frame[1] = "pattern_alt"
+                j += 1
+                continue
+            if frame is not None and frame[1] in ("inpat", "pattern_alt"):
+                return n, _PSUB_UNSURE, found
+            depth += 1
+            cmd_pos = True
+            j += 1
+            continue
+        if ch == ")":
+            if frame is not None:
+                if frame[1] != "inpat":
+                    # ``)`` while an arm body (or nothing) is open: bash
+                    # rejects it; never let it end the body early.
+                    return n, _PSUB_UNSURE, found
+                frame[1] = "body"
+                cmd_pos = True
+                j += 1
+                continue
+            if depth == 0:
+                if closing:
+                    return j + 1, _PSUB_OK, found
+                return n, _PSUB_UNSURE, found
+            depth -= 1
+            cmd_pos = True  # ``(…) esac`` / ``f() case``: bash keeps going
+            j += 1
+            continue
+        if ch in "<>" and text[j + 1 : j + 2] == "(":
+            # An operand process substitution (or the start of a word): its
+            # own body is read whole but not reported (out of this fix's
+            # scope); redirect bodies nested inside it are.
+            end, status = _psub_word_end(text, j, found)
+            if status != _PSUB_OK:
+                return n, status, found
+            j = end
+            cmd_pos = False
+            continue
+        if ch in "<>" or ch == "&":
+            m = _PSUB_REDIRECT_OP_RE.match(text, j)
+            op = m.group(0) if m else ch
+            if op in ("<<", "<<-"):
+                opener = heredoc_opener(text, j)
+                if opener is None or opener[0] == HEREDOC_UNREADABLE:
+                    return n, _PSUB_UNSURE, found
+                pending.append(opener[0])
+                j = opener[1]
+                continue
+            j += len(op)
+            while j < n and text[j] in " \t":
+                j += 1
+            end, status = _psub_word_end(text, j, found, redirect=True)
+            if status != _PSUB_OK:
+                return n, status, found
+            j = end
+            continue
+        # A plain word.
+        end, status = _psub_word_end(text, j, found)
+        if status != _PSUB_OK:
+            return n, status, found
+        if end == j:
+            # A character no branch consumed (stray operator): never loop.
+            return n, _PSUB_UNSURE, found
+        word = text[j:end]
+        j = end
+        if frame is not None and frame[1] == "subject":
+            frame[1] = "in"
+            continue
+        if frame is not None and frame[1] == "in":
+            if word != "in":
+                return n, _PSUB_UNSURE, found
+            frame[1] = "pattern"
+            continue
+        if frame is not None and frame[1] in ("pattern", "pattern_alt"):
+            if word == "esac" and frame[1] == "pattern":
+                cases.pop()
+                cmd_pos = False
+            else:
+                frame[1] = "inpat"
+            continue
+        if frame is not None and frame[1] == "inpat":
+            # ``a b)`` is not a pattern bash accepts.
+            return n, _PSUB_UNSURE, found
+        if cmd_pos and word == "esac" and frame is not None and frame[1] == "body":
+            # The last arm may end without ``;;`` (``x) cmd; esac``).
+            cases.pop()
+            cmd_pos = False
+            continue
+        if word == "case":
+            # Recognised in ANY position, not just where bash reads a keyword
+            # (after ``time -p``, ``coproc NAME {``, ...): a false start only
+            # fails closed (a ``case`` with no ``in`` is ``unsure``), while a
+            # missed one would let its pattern's ``)`` end the body early.
+            cases.append([depth, "subject"])
+            cmd_pos = False
+            continue
+        cmd_pos = cmd_pos and word in _CMD_POSITION_WORDS
+    if pending:
+        return n, _PSUB_OPEN, found
+    if closing:
+        return n, _PSUB_OPEN, found
+    if cases or depth:
+        return n, _PSUB_UNSURE, found
+    return n, _PSUB_OK, found
+
+
 def _read_dollar(text: str, i: int, word: _RawWord, kind: str) -> int:
     """Consume a ``$…`` form at ``text[i] == '$'`` into ``word``; return next index."""
     n = len(text)
@@ -2735,6 +3167,34 @@ _DELETE_WORD_RE = re.compile(
     r"(?<![\w.-])(rm|grm|rmdir|unlink|shred|truncate|rsync|mv|find|rmtree|unlinkSync|"
     r"remove|removedirs|rimraf)(?![\w-])"
 )
+#: Deleters :data:`_DELETE_WORD_RE` does not name but the classifier ranks
+#: HIGH or CRITICAL: the GNU ``g``-prefixed names and ``git … clean``.
+_PSUB_EXTRA_DELETE_RE = re.compile(
+    r"(?<![\w.-])(?:gunlink|gmv|gfind|gtruncate|gshred|grmdir)(?![\w-])"
+    r"|(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])clean(?![\w-])"
+)
+_PSUB_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+
+
+def _psub_names_delete(text: str) -> bool:
+    """Does ``text`` name a delete-capable program, even spelled indirectly?
+
+    The fail-closed gate for redirect process substitution bodies this
+    module cannot read or place (PR #5070 round 2, S2-2). A raw-text match
+    missed a command name bash still runs: an escaped or quote-split name
+    (``r\\m``, ``r''m``, ``"r"m``), a ``$'…'``-encoded one, and ``git clean``.
+    So the text is matched as written AND with ``$'…'`` decoded, backslash
+    escapes undone and quote characters dropped. Over-matching only keeps an
+    unreadable body at HIGH, which is the safe direction.
+    """
+    if _DELETE_WORD_RE.search(text) or _PSUB_EXTRA_DELETE_RE.search(text):
+        return True
+    plain = _PSUB_ANSI_C_RE.sub(lambda m: _decode_ansi_c(m.group(1)), text)
+    plain = re.sub(r"\\(.)", r"\1", plain.replace("\\\n", ""), flags=re.S)
+    plain = plain.replace("'", "").replace('"', "")
+    return bool(_DELETE_WORD_RE.search(plain) or _PSUB_EXTRA_DELETE_RE.search(plain))
+
+
 #: Interpreter one-liner flags whose argument is code (Q3 — v1 only scans the
 #: text for a delete call and ranks it HIGH; v2 may parse the language).
 _INTERPRETER_CODE_FLAGS = {
@@ -3761,6 +4221,38 @@ def _group_closes(text: str) -> int:
             continue
         break
     return count
+
+
+#: A redirect whose target word starts with a process substitution.
+_REDIRECT_PSUB_RE = re.compile(r"(?:^|(?<=\s))\d*(?:&>>|&>|>>|>\||>&|<&|<<<|<>|>|<)\s*[<>]\(")
+#: Words before a compound command's opener in one piece (``do {``, ``! (``).
+_COMPOUND_LEAD_RE = re.compile(r"^(?:(?:!|time(?:\s+-p)?|do|then|else)\s+)+")
+
+
+def _compound_opens(text: str) -> int:
+    """Groups/compound commands a piece opens, after ``!``/``time``/``do``/``then``/``else``."""
+    return _group_opens(_COMPOUND_LEAD_RE.sub("", text.strip()))
+
+
+def _compound_closes(text: str, *, case_pattern: bool) -> int:
+    """Groups/compound commands a piece closes, read BEFORE any redirect psub.
+
+    ``_group_closes`` strips trailing redirects with a one-word regex, which a
+    ``> >(…)`` target (spaces inside) defeats, so ``} > >(…)`` read as no
+    closer. A case pattern's ``x)`` is not a subshell closer.
+    """
+    m = _REDIRECT_PSUB_RE.search(text)
+    tail = (text if m is None else text[: m.start()]).strip()
+    closes = 0
+    while not case_pattern and tail.endswith(")") and tail.count(")") > tail.count("("):
+        closes += 1
+        tail = tail[:-1].rstrip()
+    return closes + _group_closes(tail)
+
+
+def _cwd_key(snap: _Snapshot) -> tuple[object, ...]:
+    """The directory part of a snapshot: did a compound body move it?"""
+    return (snap.cwd, snap.cwd_fan, snap.cwd_later_unknown, snap.physical, snap.private_cwd)
 
 
 #: A word that changes the shell's directory, or how a later ``cd`` resolves,
@@ -4797,6 +5289,15 @@ class _Walker:
         #: before a later ``python -c``, so ``_inline_read_only`` holds only
         #: for the first one (see there).
         self.programs_run = 0
+        #: Per ``walk`` level (innermost last): the whole bodies of the
+        #: redirect-position process substitutions in that level's text, read
+        #: by :func:`_psub_scan`, and whether a segment walk has used each
+        #: (see ``_whole_redirect_body``).
+        self.psub_levels: list[_PsubLevel] = []
+        #: The state a compound command OPENED in, for the piece that closes
+        #: it with a trailing redirect process substitution (round 2, S2-1).
+        #: Set by ``_walk_pieces`` just before that piece's ``_segment``.
+        self.compound_open_snap: _Snapshot | None = None
         #: Paths an earlier segment of THIS command made into a symlink (S7):
         #: what they point at is resolved only at run time.
         self.linked: set[str] = set()
@@ -4914,6 +5415,154 @@ class _Walker:
             # an unknown writer in a substitution/subshell/pipeline.
             self._forget_fresh_directories()
 
+    def _redirect_process_bodies(self, command: str) -> list[_WholeBody]:
+        """Whole bodies of the redirect ``<(…)``/``>(…)`` targets in ``command``.
+
+        PR #5070 round 1 (F1/F2): the shared lexer splits segments inside a
+        process substitution, so ``cat < <(ls | sort)`` reached the segment
+        scanner as the cut body ``ls``, and an unparenthesised ``case``
+        pattern ended a body early. :func:`_psub_scan` reads each REDIRECT
+        target's body whole from this level's text; the segment walker swaps
+        its cut body for the whole one (``_whole_redirect_body``), so the body
+        is classified as one child shell, in order, in the cwd it really runs
+        in (``< <(cd D; rm -rf R)`` keeps the bare body's tier). Returns
+        entries in text order.
+
+        A redirect body the reader cannot read (unterminated, or grammar it
+        does not trust) ranks at least HIGH here when the text from it onward
+        names a delete-capable program: an unknowable body that could delete
+        is never LOW, and a harmless one keeps the tier it had before this fix
+        (coordinator ruling on round 1 F2).
+
+        Round 2 (R2-1): the entries include the redirect bodies nested in any
+        substitution of ``command`` (``$(…)``, backticks, ``$((…))``,
+        ``${…}``, an operand ``<(…)``), because the nested walk of such a
+        substitution gets the lexer's text, cut at the first ``;``/``|``/
+        newline inside the redirect body, and could not read the whole body
+        itself. The unreadable check reads the text from the opener onward
+        in THIS level's text, not the cut text, and matches escaped or
+        quote-split command names too (S2-2, :func:`_psub_names_delete`).
+        """
+        if "<(" not in command and ">(" not in command:
+            return []
+        try:
+            _end, status, spans = _psub_scan(command, 0, closing=False)
+        except RecursionError:
+            status, spans = _PSUB_OK, [(command, 0, -1)]
+        if status != _PSUB_OK:
+            # Round 3 (R3-1/M1): the reader gave up (``unsure``/``open``) and
+            # reports no span for any redirect body past that point, so those
+            # bodies would get no check here at all. Every later redirect
+            # opener in this text counts as unreadable (coordinator's binding
+            # rule: an unreadable body keeps the delete-word test). "Later"
+            # means past the last body this level read in its own text.
+            read_to = max(
+                (end if end >= 0 else start for source, start, end in spans if source is command),
+                default=0,
+            )
+            seen = {start for source, start, _e in spans if source is command}
+            spans = spans + [
+                (command, m.end(), -1)
+                for m in _REDIRECT_PSUB_RE.finditer(command)
+                if m.end() >= read_to and m.end() not in seen
+            ]
+        bodies: list[_WholeBody] = []
+        flagged = False
+        for source, start, end in spans:
+            if end >= 0:
+                bodies.append(_WholeBody(source[start:end]))
+            elif (
+                not flagged
+                and _psub_names_delete(source[start:])
+                and not self._read_by_outer_level(source[start:])
+            ):
+                flagged = True
+                self.result.opaque_reasons.append(
+                    "process substitution in a redirect target could not be parsed"
+                )
+        return bodies
+
+    def _whole_redirect_body(self, part: str) -> str | None:
+        """The whole body read for the redirect substitution the segment scanner cut to ``part``.
+
+        The lexer cuts a body only at an operator (``|``, ``;``, ``&&``,
+        newline), a comment, a heredoc or a ``case`` pattern's ``)``, so the
+        cut body is the whole body's text up to such a boundary. The match
+        prefers a body no walk has used yet, innermost ``walk`` level first;
+        None when nothing matches (the caller keeps the old, fail-closed path).
+
+        Round 2 (R2-1): an outer level also holds the bodies nested in its
+        substitutions, so a nested level whose own text was cut still finds
+        its whole body there. The same body is then held by two levels; once
+        one is used, the identical entry on every other level is marked used
+        too, so the after-the-fact safety net in ``walk`` does not walk (and
+        flag) a body that was already walked in place.
+        """
+        key = part.rstrip()
+        if not key:
+            return None
+        fallback: _WholeBody | None = None
+        for level in reversed(self.psub_levels):
+            for entry in level.bodies:
+                body = entry.body
+                if not body.startswith(key):
+                    continue
+                if len(body) != len(key) and body[len(key)] not in " \t\n;&|#)":
+                    continue
+                if not entry.used:
+                    entry.used = True
+                    self._mark_twins_used(entry)
+                    return body
+                if fallback is None:
+                    fallback = entry
+        return fallback.body if fallback is not None else None
+
+    def _read_by_outer_level(self, cut: str) -> bool:
+        """Did an enclosing walk level read the whole body this level's text cut to ``cut``?
+
+        A nested level's text is the lexer's, cut inside the redirect body
+        (R2-1), so its own reader reports that body unterminated. When an
+        enclosing level read the same body whole, the segment walk swaps it
+        in (``_whole_redirect_body``) and classifies it; failing closed on
+        the cut copy would only rank a harmless body HIGH.
+        """
+        key = cut.rstrip()
+        if not key:
+            return False
+        for level in self.psub_levels:
+            for entry in level.bodies:
+                body = entry.body
+                if body.startswith(key) and (
+                    len(body) == len(key) or body[len(key)] in " \t\n;&|#)"
+                ):
+                    return True
+        return False
+
+    def _mark_twins_used(self, used: _WholeBody) -> None:
+        """Mark one unused entry with ``used``'s body on each other level as used."""
+        for level in self.psub_levels:
+            for entry in level.bodies:
+                if entry is not used and not entry.used and entry.body == used.body:
+                    entry.used = True
+                    break
+
+    def _psub_tail(self, part: str) -> str:
+        """The text a cut redirect body ``part`` came from, from its opener onward.
+
+        Read from the OUTERMOST walk level's text (round 2, R2-1): a nested
+        level's text was cut by the lexer, so the delete word of a body it
+        cannot read may sit past the cut. Unfound, the whole outermost text
+        (fail closed).
+        """
+        if not self.psub_levels:
+            return part
+        text = self.psub_levels[0].text
+        for opener in ("<(", ">("):
+            at = text.find(opener + part)
+            if at != -1:
+                return text[at:]
+        return text
+
     def _isolated_walk(self, command: str, depth: int) -> None:
         """Walk text that runs in a CHILD shell: its cd/assignments never leak."""
         snap = self._save()
@@ -5001,16 +5650,47 @@ class _Walker:
             if self.case_arms:
                 pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
         outer_open_subscript, self.open_subscript = self.open_subscript, False
-        self._walk_pieces(pieces, owned_bodies, depth)
-        if self.open_subscript and _DELETE_WORD_RE.search(command):
-            # Bash reads ``NAME[`` through its matching ``]`` as one word,
-            # wherever that is; this walk lost the close (a redirect took it,
-            # or the segment splitter cut the word), so which word is the
-            # program is a guess. A delete word anywhere fails toward scrutiny.
-            self.result.opaque_reasons.append(
-                "array subscript in command position whose end was not found"
-            )
-        self.open_subscript = outer_open_subscript
+        level = _PsubLevel(command, self._redirect_process_bodies(command))
+        self.psub_levels.append(level)
+        try:
+            self._walk_pieces(pieces, owned_bodies, depth)
+            for entry in level.bodies:
+                if entry.used:
+                    continue
+                # Safety net: no segment walk used this body (a function never
+                # called, or a shape the segment scanner reads differently).
+                # Walk it anyway, after the fact; its cwd may then be a guess,
+                # so a body that could delete also stays at least HIGH. The
+                # level stays on the stack, and the body's twins on outer
+                # levels are marked, so a body is never walked twice this way.
+                entry.used = True
+                self._mark_twins_used(entry)
+                before = len(self.result.targets)
+                self._isolated_walk(entry.body, depth + 1)
+                # Round 2: flag on what the walk FOUND (a delete, move or
+                # clean target), not on a delete word anywhere in the text:
+                # the outer level now also holds bodies nested in backticks
+                # and arithmetic, which no segment walk reaches, and a word
+                # match there ranked ``> >(grep -c rm)`` HIGH.
+                if any(
+                    target.op in ("delete", "move", "clean")
+                    for target in self.result.targets[before:]
+                ):
+                    self.result.opaque_reasons.append(
+                        "process substitution in a redirect target could not be placed"
+                    )
+            if self.open_subscript and _DELETE_WORD_RE.search(command):
+                # Bash reads ``NAME[`` through its matching ``]`` as one word,
+                # wherever that is; this walk lost the close (a redirect took
+                # it, or the segment splitter cut the word), so which word is
+                # the program is a guess. A delete word anywhere fails toward
+                # scrutiny.
+                self.result.opaque_reasons.append(
+                    "array subscript in command position whose end was not found"
+                )
+        finally:
+            self.psub_levels.pop()
+            self.open_subscript = outer_open_subscript
         if not complete:
             # A same-shell eval can leave bindings unknown for its caller.
             # Isolated shells restore the caller's proof state with its env.
@@ -5045,6 +5725,7 @@ class _Walker:
         # (``cat <<EOF | bash``) is therefore the script a pipe-fed shell runs.
         upstream_bodies: list[str] = []
         groups: list[_Snapshot] = []
+        compound_opens: list[_Snapshot] = []
         # R4-1: whether a stage reads the previous one's stdout comes from the
         # PREVIOUS piece's operator. ``_split`` reports ``|&`` as a ``|`` run
         # followed by an ``&`` that clears its own ``piped`` flag, so the flag
@@ -5139,6 +5820,16 @@ class _Walker:
             while tail.endswith(")") and tail.count(")") > tail.count("("):
                 closes += 1
                 tail = tail[:-1].rstrip()
+            # S2-1 (PR #5070 round 2): the state each open compound command
+            # started in, so the piece closing it walks a trailing redirect
+            # process substitution where bash runs it (``_segment``). Its own
+            # count, separate from ``groups``: it must see brace groups,
+            # loops and ``if`` too, and read closers before a ``> >(…)``.
+            for _ in range(_compound_opens(text)):
+                compound_opens.append(self._save())
+            compound_closes = _compound_closes(text, case_pattern=pattern_position[index])
+            if compound_closes and _REDIRECT_PSUB_RE.search(text) and compound_opens:
+                self.compound_open_snap = compound_opens[-min(compound_closes, len(compound_opens))]
             brace_opens = _group_opens(text)
             for _ in range(brace_opens):
                 group_bodies.append([])
@@ -5204,6 +5895,8 @@ class _Walker:
                 if groups:
                     self._restore(groups.pop())
                     self.subshell_depth -= 1
+            self.compound_open_snap = None
+            del compound_opens[max(0, len(compound_opens) - compound_closes) :]
         # A subshell left open by this text (a parse this walker cannot
         # close) must not leak its depth into the caller's walk.
         self.subshell_depth -= len(groups)
@@ -5638,6 +6331,9 @@ class _Walker:
         feed: _Feed | None = None,
         case_position: bool = False,
     ) -> None:
+        # Taken at entry, before anything nested can run ``_segment`` again:
+        # it belongs to THIS piece's trailing redirects only (S2-1).
+        open_snap, self.compound_open_snap = self.compound_open_snap, None
         # Both the POSITION (``_case_pattern_positions``) and the shape: read
         # before ``_strip_grouping``, which drops the arm's bare ``)``.
         case_pattern = case_position and _case_pattern_head(text)
@@ -5693,6 +6389,7 @@ class _Walker:
                 if body.strip() and body.strip() not in _EMPTY_BODIES:
                     self._isolated_walk(body, depth + 1)
         self._walk_heredoc_substitutions(redirects, heredocs or [], depth)
+        self._walk_redirect_process_substitutions(redirects, depth, open_snap)
         herestrings: list[str] = []
         for op, raw in redirects:
             if op in (">", ">|", ">>", ">&", "<>"):
@@ -6630,6 +7327,77 @@ class _Walker:
                     for body in exp.substitutions:
                         if body.strip() and body.strip() not in _EMPTY_BODIES:
                             self._isolated_walk(body, depth + 1)
+
+    def _walk_redirect_process_substitutions(
+        self,
+        redirects: list[tuple[str, _RawWord]],
+        depth: int,
+        open_snap: _Snapshot | None = None,
+    ) -> None:
+        """Walk the commands a process substitution in a REDIRECT target runs.
+
+        ``> >(…)``, ``2> >(…)``, ``< <(…)``, ``<<< <(…)``: bash runs the body as
+        a command exactly as it does for an operand (``tee >(…)``), and the
+        target becomes a ``/dev/fd`` path. :func:`expand_one` records the body
+        in ``substitutions`` either way, but redirect words were only expanded
+        for their target path (skipped as ``/dev/…``), so the body was never
+        classified and ``printf x > >(rm -rf ~)`` ranked LOW. Each body is
+        walked here like an operand's, in a child shell, so it gets its own
+        tier. Heredoc delimiters (``<<``/``<<-``) are not expanded by bash and
+        are skipped.
+
+        Each body is first swapped for the WHOLE body read from this walk
+        level's text (round 1 F2: the lexer's segments cut a body at ``|``,
+        ``;``, ``&&``, newline or a ``case`` pattern's ``)``). A body with no
+        whole match is unknowable, however the lexer cut it: it is still
+        walked (it may name a target), and when the text from its opener
+        onward names a delete-capable program it is also kept as an opaque
+        reason, so it ranks at least HIGH and never LOW.
+        """
+        for op, raw in redirects:
+            if op in ("<<", "<<-"):
+                continue
+            bodies = [part.text for part in raw.parts if part.kind == "proc"]
+            if not bodies:
+                continue
+            whole = [self._whole_redirect_body(body) for body in bodies]
+            unread = [body for body, full in zip(bodies, whole) if full is None]
+            if (
+                unread
+                # Round 3 (R3-1/M1): ANY body with no whole match is
+                # unreadable, including one the lexer cut cleanly (at an
+                # unparenthesised ``case`` pattern's ``)``) after an earlier
+                # word stopped the reader; the round-1 rule, not only broken
+                # or open cuts. Round 2 (R2-1/S2-2): the cut body may stop
+                # before the delete word, so read from its opener onward in
+                # the whole command.
+                and any(_psub_names_delete(self._psub_tail(body)) for body in unread)
+            ):
+                self.result.opaque_reasons.append(
+                    "process substitution in a redirect target could not be parsed"
+                )
+            bodies = [full if full is not None else body for body, full in zip(bodies, whole)]
+            for body in bodies:
+                if not body.strip() or body.strip() in _EMPTY_BODIES:
+                    continue
+                if open_snap is None:
+                    self._isolated_walk(body, depth + 1)
+                    continue
+                # Round 2 (S2-1): a compound command's redirections are set
+                # up BEFORE its body runs, so bash starts this substitution in
+                # the directory the compound OPENED in, not the one its body
+                # left behind (the state here). Walk it there. If the body
+                # moved the directory, walk it in the moved one as well: ranks
+                # union, so a miscounted group can only raise the tier.
+                here = self._save()
+                # A copy: the walk mutates the restored env dict in place.
+                self._restore(dataclasses.replace(open_snap, env=dict(open_snap.env)))
+                try:
+                    self._isolated_walk(body, depth + 1)
+                finally:
+                    self._restore(here)
+                if _cwd_key(here) != _cwd_key(open_snap):
+                    self._isolated_walk(body, depth + 1)
 
     def _walk_stdin_bodies(self, heredocs: list[str], herestrings: list[str], depth: int) -> None:
         for body in list(herestrings) + list(heredocs):
