@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "Добавить новые элементы и обновить те, что у вас уже есть. Ваши правки сохранятся.",
   "wire.hub_pull.ask.resubscribe": "{count, plural, one {# элемент снова будет обновляться} few {# элемента снова будут обновляться} many {# элементов снова будут обновляться} other {# элемента снова будут обновляться}}: {names}",
   "wire.hub_pull.ask.title": "Обновить ваши элементы {org} из хаба вашей организации?",
-  "wire.hub_pull.ask.updates": "{count, plural, one {# обновление} few {# обновления} many {# обновлений} other {# обновления}}: {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, one {# обновление} few {# обновления} many {# обновлений} other {# обновления}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: Автоимпорт новых команд?",
+  "wire.hub_pull.team_subscription.ask.enable": "Включить автоимпорт",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Новые команды, которыми поделится эта организация, будут добавляться на это устройство по мере их появления."
 }

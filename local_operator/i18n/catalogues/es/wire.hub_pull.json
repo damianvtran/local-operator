@@ -8,5 +8,8 @@
   "wire.hub_pull.ask.option.update.description": "Añadir los elementos nuevos y actualizar los que ya tienes. Tus cambios se conservan.",
   "wire.hub_pull.ask.resubscribe": "{count, plural, one {# elemento volverá a mantenerse al día} many {# de elementos volverán a mantenerse al día} other {# elementos volverán a mantenerse al día}}: {names}",
   "wire.hub_pull.ask.title": "¿Actualizar tus elementos de {org} desde el hub de tu organización?",
-  "wire.hub_pull.ask.updates": "{count, plural, one {# actualización} many {# de actualizaciones} other {# actualizaciones}}: {names}"
+  "wire.hub_pull.ask.updates": "{count, plural, one {# actualización} many {# de actualizaciones} other {# actualizaciones}}: {names}",
+  "wire.hub_pull.team_subscription.ask.title": "{org}: ¿Autoimportar nuevos equipos?",
+  "wire.hub_pull.team_subscription.ask.enable": "Activar importación automática",
+  "wire.hub_pull.team_subscription.ask.enable.description": "Los nuevos equipos que comparta esta organización se añadirán a este dispositivo en cuanto estén disponibles."
 }
