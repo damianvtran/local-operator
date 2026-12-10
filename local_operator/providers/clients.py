@@ -1538,7 +1538,30 @@ def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     # verdict past the message cap, and an HTML error page's scripts or a JSON
     # key elsewhere in the body must not stop a real outage at hop 0.
     error.content_verdict_seen = _names_content_verdict(payload)
+    # Typed failure evidence (``providers/failure_evidence.py``): this error IS
+    # the HTTP status line, so no response event can have streamed, and the
+    # provider's own ``error.type``/``error.code`` strings ride beside the
+    # message (raw here; allowlisted where they are published).
+    error.response_status_error = True
+    error.wire_error_type, error.wire_error_code = _wire_error_type_and_code(payload)
     raise error
+
+
+def _wire_error_type_and_code(payload: Any) -> tuple[str | None, str | None]:
+    """The nested ``error.type``/``error.code`` strings of an error body, raw.
+
+    Deliberately separate from :func:`_extract_error_code`, which folds the two
+    into one "most useful identifier" (``code`` else ``type``) for
+    classification; the evidence record needs each under its own name.
+    """
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if not isinstance(error, Mapping):
+        return None, None
+    kind, code = error.get("type"), error.get("code")
+    return (
+        kind.strip() if isinstance(kind, str) and kind.strip() else None,
+        code.strip() if isinstance(code, str) and code.strip() else None,
+    )
 
 
 #: Bound on each error field scanned for content-verdict wording.
@@ -2205,6 +2228,12 @@ def _effective_max_tokens(request: ChatRequest) -> int:
                 f"reply. {advice}"
             ),
             kind="request",
+            # Raised while BUILDING the body, before any client opens a
+            # connection: the provider never saw this prompt. Without the flag
+            # ``agent_end.provider_failure`` published ``request_sent: true``
+            # for a turn that never left the machine (release review O-1, PR
+            # #5041), which tells a supervisor work may have started upstream.
+            request_sent=False,
         )
     return available
 
@@ -2485,7 +2514,11 @@ class WireCannotCarryAudio(ProviderError):
     """
 
     def __init__(self, sentence: str) -> None:
-        super().__init__(400, sentence, retryable=False)
+        # Raised by the renderers, so before any HTTP call: the 400 is the
+        # harness's own classification, never a status the provider sent, and
+        # ``request_sent=False`` keeps ``agent_end.provider_failure`` from
+        # reporting either as received.
+        super().__init__(400, sentence, retryable=False, request_sent=False)
 
 
 def audio_format_refusal(model: ModelSpec, mime: str) -> str | None:
@@ -4565,7 +4598,11 @@ class OpenAICompatClient:
             "messages": messages,
         }
         if request.tools and request.tool_choice == "required" and not request.model.supports_tools:
-            raise ProviderError(400, "The selected model does not support required tool use.")
+            # Local refusals while building the body: the 400 is ours and
+            # nothing was sent (``agent_end.provider_failure`` reads the flag).
+            raise ProviderError(
+                400, "The selected model does not support required tool use.", request_sent=False
+            )
         if request.tools and request.model.supports_tools:
             if request.model.provider == "ollama":
                 # Ollama rejects tool_choice. Dropping only the control for
@@ -4575,6 +4612,7 @@ class OpenAICompatClient:
                         400,
                         "Ollama does not support required tool choice; use auto or another server.",
                         retryable=False,
+                        request_sent=False,
                     )
                 if request.tool_choice != "none":
                     body["tools"] = _tools_to_openai(request.tools)
@@ -5281,6 +5319,7 @@ class OpenAICompatClient:
                     400,
                     "Server endpoint changed. Select the model again with "
                     "/model saved before continuing.",
+                    request_sent=False,
                 )
         url = f"{self._request_base_url(oauth_access)}/chat/completions"
         scope = credential_scope(api_key, oauth_access)
@@ -9357,12 +9396,15 @@ class GoogleClient:
                 or (os.environ.get("VERTEX_PROJECT") or "").strip()
             )
             if not project_id:
+                # Configuration refusals while building the URL, before any
+                # request: the 400s here are ours, never Vertex's.
                 raise ProviderError(
                     400,
                     "Google Vertex AI OAuth/service-account credentials require a GCP project ID. "
                     "Set GOOGLE_CLOUD_PROJECT (or VERTEX_PROJECT) or re-run "
                     "`/login google-vertex`.",
                     retryable=False,
+                    request_sent=False,
                 )
             location = vertex_location(str(raw.get("location") or ""))
             if not PROJECT_ID_RE.fullmatch(project_id) or ".." in project_id:
@@ -9370,6 +9412,7 @@ class GoogleClient:
                     400,
                     f"Invalid Google Vertex AI project ID {project_id[:80]!r}.",
                     retryable=False,
+                    request_sent=False,
                 )
             if not LOCATION_RE.fullmatch(location):
                 raise ProviderError(
@@ -9377,6 +9420,7 @@ class GoogleClient:
                     f"Invalid Google Vertex AI location {location[:80]!r} "
                     "(expected 'global' or a region such as 'us-central1').",
                     retryable=False,
+                    request_sent=False,
                 )
             # Only synthesize the regional host when the client is on Vertex's
             # default global host; preserve an explicit custom base URL override
@@ -9941,6 +9985,13 @@ def client_for_spec(
         from local_operator.providers.meta_muse_client import MetaMuseClient
 
         return MetaMuseClient(base_url=base, http_client=http_client, openai_api="responses")
+    if spec.provider == "meta":
+        # The pay-as-you-go Meta Model API: the same Responses dialect, its own
+        # key gate (``meta_model_api_client``). A separate branch, never the
+        # Muse client with a flag, so neither route can serve the other's key.
+        from local_operator.providers.meta_model_api_client import MetaModelApiClient
+
+        return MetaModelApiClient(base_url=base, http_client=http_client, openai_api="responses")
     extra_headers = None
     if spec.provider == "openrouter":
         extra_headers = openrouter_attribution_headers()

@@ -28,6 +28,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from local_operator.plugins.ui_schema import PluginUiViewSpec
+
 PluginCategory = Literal[
     "productivity",
     "communication",
@@ -57,6 +59,7 @@ PLUGIN_CATEGORIES: tuple[PluginCategory, ...] = (
 PluginAuthMode = Literal[
     "builtin_oauth_multi",
     "mcp_oauth",
+    "provider_setup",  # OAuth requires a provider-registered client; no generic install.
     "api_key",
     "keyless",
     "stdio",
@@ -267,7 +270,9 @@ class PluginManifest(BaseModel):
     routing_hint: str | None = None
     routing_objects: list[str] = Field(default_factory=list)
     match_hosts: list[str] = Field(default_factory=list)
+    match_exact_endpoint: bool = False
     match_packages: list[str] = Field(default_factory=list)
+    ui_views: list[PluginUiViewSpec] = Field(default_factory=list)
     source_format: PluginSourceFormat = "local-operator"
 
     @field_validator("id")
@@ -492,6 +497,18 @@ def _extract_mcp_servers_doc(
     return result
 
 
+def _extract_raw_ui_views(doc: Mapping[str, Any]) -> list[Any]:
+    """Read optional ``ui_views`` (or camelCase ``uiViews``) from any manifest format."""
+    raw = doc.get("ui_views")
+    if raw is None:
+        raw = doc.get("uiViews")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PluginManifestError("'ui_views' must be a list of view specifications")
+    return list(raw)
+
+
 def _extract_author(raw_author: Any) -> str:
     if isinstance(raw_author, str):
         return raw_author.strip()
@@ -610,6 +627,7 @@ def _load_local_or_antigravity_dir(
     skills = _safe_contained_relative_paths(root, doc.get("skills"))
     if doc.get("skills") is None and _contained_dir(root / "skills", root):
         skills = ["skills"]
+    raw_ui_views = _extract_raw_ui_views(doc)
 
     if is_antigravity:
         raw_id = doc.get("id") or doc.get("name") or root.name
@@ -638,6 +656,7 @@ def _load_local_or_antigravity_dir(
             "auth_mode": _infer_bundle_auth_mode(mcp_servers),
             "mcp_servers": mcp_servers,
             "skills": skills,
+            "ui_views": raw_ui_views,
             "source_format": "antigravity",
         }
         return parse_plugin_manifest(
@@ -651,6 +670,8 @@ def _load_local_or_antigravity_dir(
     # traversal entries never leak through from ``doc``.
     normalized = dict(doc)
     normalized.pop("mcpServers", None)
+    normalized.pop("uiViews", None)
+    normalized["ui_views"] = raw_ui_views
     if "id" not in normalized:
         normalized["id"] = normalize_plugin_id(str(normalized.get("name") or root.name))
     if "name" not in normalized:
@@ -731,6 +752,8 @@ def _load_claude_plugin_dir(
     keywords = doc.get("keywords")
     tags = [str(k) for k in keywords if isinstance(k, str)] if isinstance(keywords, list) else []
 
+    raw_ui_views = _extract_raw_ui_views(doc)
+
     normalized: dict[str, Any] = {
         "schema_version": 1,
         "id": normalize_plugin_id(raw_name),
@@ -747,6 +770,7 @@ def _load_claude_plugin_dir(
         "auth_mode": _infer_bundle_auth_mode(mcp_servers),
         "mcp_servers": mcp_servers,
         "skills": skills,
+        "ui_views": raw_ui_views,
         "source_format": "claude-code",
     }
     return parse_plugin_manifest(
@@ -792,6 +816,8 @@ def _load_codex_plugin_dir(
         website = interface.get("websiteURL")
         homepage = website if isinstance(website, str) else None
 
+    raw_ui_views = _extract_raw_ui_views(doc)
+
     normalized: dict[str, Any] = {
         "schema_version": 1,
         "id": normalize_plugin_id(raw_name),
@@ -810,6 +836,7 @@ def _load_codex_plugin_dir(
         "auth_mode": _infer_bundle_auth_mode(mcp_servers),
         "mcp_servers": mcp_servers,
         "skills": skills,
+        "ui_views": raw_ui_views,
         "source_format": "openai",
     }
     return parse_plugin_manifest(

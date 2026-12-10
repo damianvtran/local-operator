@@ -1,0 +1,69 @@
+{
+ "schema": 1,
+ "kind": "independent i18n audit, round 1 (Wave 1)",
+ "status": "failed",
+ "auditor": {"agent": "reviewer subagent", "session": "42d017d55874", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09", "fallback": "none observed"},
+ "translator": {"agent": "coder subagent", "session": "4b81a3d86b51", "model": "anthropic/claude-opus-5-5", "date": "2026-12-09"},
+ "independence": "The auditor (session 42d017d55874) is a different agent instance from the translator (4b81a3d86b51). Both run the same model family, disclosed here. The auditor edited no catalogue value.",
+ "repository": "local-operator",
+ "branch": "feat/meta-model-api",
+ "pr": "none open at audit time (gh pr list --head feat/meta-model-api returned [])",
+ "head": "3b2bc4632312580b8dd1134cb4fe17ad02c873df",
+ "merge_base": "f284194c8083e7fe6f98c9515abbfd1cd2113b5b",
+ "namespace": "providers.meta_model_api",
+ "keys": 16,
+ "hashes": {
+  "en_source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45",
+  "en_context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa",
+  "targets": {
+   "es": "d74de896c836cb0e7a4af7d6bb7640d6407fe45d34319c2304adbe11cf2bb6f6",
+   "fr": "b2fd06bacf826b9c700d52a2f93a50ebc835539eb95b3595a8b53ab031cbcd1b",
+   "hi": "44e3af463059a94649d99dcc9f64791992b08b3c70c97b4be5736b9e79b10989",
+   "ru": "753e83a4966e0beb451081ac4dbfbc040801daefab5f635bb57656eead7ce67f",
+   "ur": "1d032f13e9a0ae521ce7e70e03a5e4cdafc0d51b438a0abed1fb175fc0b588c0",
+   "vi": "4cbb7e5e52e5882c631f64363922c468b787150136eba4e4cede498712942de2",
+   "zh-CN": "533ad002dee9160964d57dba6084fd4e9883d6e85598740d866d168178f864f4"
+  }
+ },
+ "languages_json": "en plus es fr hi ru ur vi zh-CN: exactly the 7 audited target locales, none missing",
+ "mechanical_checks": {
+  "key_parity": "16/16 in every locale",
+  "placeholders": "{status} and {details} byte-exact; the namespace has no ICU or plural arms",
+  "verbatim_tokens": "Meta Model API, Muse Code, /login meta, /login meta-muse, /model, META_API_KEY, HTTP {status}, HTTP 429, Contributor, Standard and lop appear as often as in en in every value",
+  "NFC": "all values",
+  "bidi_controls": "none",
+  "fr": "no ASCII apostrophe; U+202F before every ; : ! ?",
+  "ur": "only ۔ ، ؛ used; no ।; no Latin period after Urdu text",
+  "hi": "danda । only",
+  "zh-CN": "no 您; full-width punctuation; no space between CJK and Latin",
+  "picker_cells_max36_rich_cell_len": {"en": 26, "fr": 29, "es": 32, "hi": 24, "ru": 28, "ur": 29, "vi": 23, "zh-CN": 22},
+  "runtime_render": "keys.providers_meta_model_api.*.envelope(locale=...) rendered all 8 locales with status=503 and 401 and details='type=invalid_request_error; param=tools'"
+ },
+ "verdicts": {"es": "FAIL (1 MAJOR)", "fr": "PASS (1 MINOR)", "hi": "PASS (1 MINOR)", "ru": "PASS (0 findings)", "ur": "PASS (1 MINOR)", "vi": "PASS (0 findings)", "zh-CN": "PASS (1 MINOR, binding style-guide rule)"},
+ "findings": [
+  {"id": "I18N-1", "severity": "MAJOR", "locale": "es", "key": "providers.meta_model_api.inference.rate_limited",
+   "problem": "'límite de uso' turns a rate limit into a usage or spend limit, which is a different billing concept on a pay-as-you-go surface. The shipped es catalogue says 'límite de peticiones' (tui.review.notice_cooling).",
+   "replacement": "Este equipo alcanzó el límite de peticiones de Meta Model API (HTTP 429). Espera y vuelve a intentarlo, o cambia a un modelo de respaldo configurado."},
+  {"id": "I18N-2", "severity": "MINOR", "locale": "zh-CN", "keys": ["providers.meta_model_api.inference.request_rejected", "providers.meta_model_api.inference.request_rejected_details"],
+   "problem": "Bare '不要原样重试' appears in an error body that is not a safety refusal. The zh-CN guide uses 请勿 for prohibitions in prose bodies and keeps bare 不要 for blunt safety refusals (see browser.site_approval.refused_*).",
+   "replacement": {"request_rejected": "Meta Model API拒绝了此请求。请勿原样重试：请修改请求，或用/model选择其他模型。", "request_rejected_details": "Meta Model API拒绝了此请求。请勿原样重试：请修改请求，或用/model选择其他模型。详情：{details}。"}},
+  {"id": "I18N-3", "severity": "MINOR", "locale": "hi", "key": "providers.meta_model_api.inference.rate_limited",
+   "problem": "'दर सीमा' is a stilted calque. The hi guide prefers the living loanword, and the shipped catalogue says 'रेट-लिमिट' (tui.usage, relay.usage_reset, tui.review).",
+   "replacement": "इस टीम के लिए Meta Model API की रेट-लिमिट पूरी हो गई (HTTP 429)। थोड़ी देर बाद फिर कोशिश करें, या कॉन्फ़िगर किए गए फ़ॉलबैक मॉडल पर जाएँ।"},
+  {"id": "I18N-4", "severity": "MINOR", "locale": "ur", "key": "providers.meta_model_api.inference.rate_limited",
+   "problem": "'شرح کی حد' is a literal calque (شرح is the interest-rate sense). The shipped ur catalogue says 'ریٹ لِمٹ' (tui.usage, relay.usage_reset).",
+   "replacement": "اس ٹیم کے لیے Meta Model API کی ریٹ لِمٹ پوری ہو گئی (HTTP 429)۔ انتظار کر کے دوبارہ کوشش کریں، یا کنفیگر کیے گئے فال بیک ماڈل پر جائیں۔"},
+  {"id": "I18N-5", "severity": "MINOR", "locale": "fr", "key": "providers.meta_model_api.login.description",
+   "problem": "'clé Meta Model API à l’usage' is elliptical: 'à l’usage' does not attach naturally to 'clé'. This row exists to separate pay-as-you-go from the Muse Code subscription row next to it, and the sibling key.subscription_key already says 'clé facturée à l’usage'.",
+   "replacement": "Collez une clé Meta Model API facturée à l’usage"}
+ ],
+ "semantics_verified": "Verified: the PAYG vs subscription contrast in login.description and key.subscription_key, and the rule that one key type is never used for the other; 'configured fallback model' read as a switch the user sets up, not an automatic one; Contributor and Standard kept as recognisable English mode names (the glossary has no row for them); contributor_refused keeps both 'lop does not offer' and the consent-to-train meaning; request_rejected keeps 'do not retry unchanged'.",
+ "checks_at_head": {
+  "generate_check": "rc=1, stale: shipped.json and bundled.gen.ts changed, bundled.{es,fr,hi,ru,ur,vi,zh-CN}.gen.ts orphaned. No passed ledger rows exist yet, so regenerating would un-ship all 7 locales. Expected until receipts land.",
+  "check_audit_base_origin_main": "rc=1, 'audit history: audit suffix file deletion is forbidden'. origin/main c625b2af added i18n/audit-history/*/relay.notifications.json after merge-base f284194c, so the branch is behind, not deleting. The same command with --audit-base f284194c reports 'check.py: ok'.",
+  "generate_write": "Not run. No receipts were appended, so there is nothing to regenerate, and running it would write an un-shipping shipped.json into the frozen worktree."
+ },
+ "ledger_action": "None appended. es failed, so under the brief nothing is committed. Appending uncommitted rows for fr, hi, ur and zh-CN would mark as passed the bytes the remediation is expected to change (the shipped gate checks source_sha256 only). Draft receipts for fr, hi, ru, ur, vi and zh-CN at the target hashes above passed 'ledger.py append --dry-run' (rc=0, empty history sha 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945). Each has status=passed, auditor.result=passed, unresolved_blocker_major=0, and findings equal to the verdict count. Reuse a draft only if its target hash is unchanged; otherwise re-audit.",
+ "wave2_plan": "The coder applies I18N-1 (required), ideally with I18N-2 to I18N-5, in one commit. Wave 2 re-audits only the changed values and appends 7 receipts. Before running generate.py, generate.py --check and check.py, converge the base with origin/main, or run check.py --audit-base <merge-base>. Then commit 'chore(i18n): record independent audit receipts for providers.meta_model_api'.",
+ "limitations": ["No native-speaker certification is claimed.", "No rendered TUI frame and no Urdu bidi shaping check; width was measured with rich.cells.cell_len only.", "Code-side technical-token declaration for Urdu display_tr was not reviewed (outside this i18n audit's scope)."]
+}

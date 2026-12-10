@@ -14,15 +14,18 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 import re
 import threading
+import unicodedata
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from local_operator.harness.intent import INTENT_FIELD, apply_intent_schema
 from local_operator.harness.types import (
@@ -748,6 +751,11 @@ def format_mcp_result(
     seen_urls: SeenUrlLedger | None = None,
     snapshot_diffs: SnapshotDiffLedger | None = None,
     text_rendering: bool = False,
+    server_name: str = "",
+    tool_ui_resource_uri: str | None = None,
+    plugin_ui_views: Sequence[Any] | None = None,
+    plugin_attribution: Mapping[str, Any] | None = None,
+    allowed_ui_tools: Collection[str] | None = None,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
@@ -765,6 +773,11 @@ def format_mcp_result(
         "mcp_tool_name": mcp_tool_name,
         "search_snippet_chars": search_snippet_chars,
         "text_rendering": text_rendering,
+        "server_name": server_name,
+        "tool_ui_resource_uri": tool_ui_resource_uri,
+        "plugin_ui_views": plugin_ui_views,
+        "plugin_attribution": plugin_attribution,
+        "allowed_ui_tools": allowed_ui_tools,
     }
     if normalization == "off" or (seen_urls is None and snapshot_diffs is None):
         return _format_mcp_result(result, tool_call_id, tool_name, context, **kwargs)
@@ -854,6 +867,11 @@ def _format_mcp_result(
     last_snapshot_exact_hash: str | None = None,
     recorded_snapshots: list[tuple[str, tuple[str, ...], str]] | None = None,
     truncation_flag: list[bool] | None = None,
+    server_name: str = "",
+    tool_ui_resource_uri: str | None = None,
+    plugin_ui_views: Sequence[Any] | None = None,
+    plugin_attribution: Mapping[str, Any] | None = None,
+    allowed_ui_tools: Collection[str] | None = None,
 ) -> ToolResult:
     """Flatten an MCP ``tools/call`` result into a harness ``ToolResult``.
 
@@ -987,6 +1005,18 @@ def _format_mcp_result(
         text = f"Error: {text}" if text else "Error"
 
     details: dict[str, Any] = {"server_result": server_result}
+    if not is_error:
+        plugin_ui = resolve_tool_plugin_ui(
+            result,
+            server_name=server_name,
+            mcp_tool_name=mcp_tool_name or tool_name,
+            tool_ui_resource_uri=tool_ui_resource_uri,
+            ui_views=plugin_ui_views,
+            attribution=plugin_attribution,
+            allowed_tools=allowed_ui_tools,
+        )
+        if plugin_ui is not None:
+            details["plugin_ui"] = plugin_ui
     if context is not None:
         # Keep the optional SDK isolated at this module boundary: importing the
         # established built-in spill path locally preserves config-only callers'
@@ -1083,6 +1113,10 @@ def build_agent_tool(
         except Exception:  # noqa: BLE001 — an unreadable hint is "no hint"
             annotations = None
 
+    mcp_meta = extract_tool_meta(mcp_tool)
+    ui_resource_uri = extract_ui_resource_uri(mcp_meta)
+    ui_visibility = extract_ui_visibility(mcp_meta)
+
     return AgentTool(
         name=create_mcp_tool_name(server_name, raw_name),
         label=f"{server_name}/{raw_name}",
@@ -1103,5 +1137,655 @@ def build_agent_tool(
         approval_tier="exec",  # unknown external side effects default to exec
         interruptible=True,
         mcp_annotations=annotations,
+        mcp_meta=mcp_meta,
+        ui_resource_uri=ui_resource_uri,
+        ui_visibility=ui_visibility,
         execute=call_fn,
     )
+
+
+# ---------------------------------------------------------------------------
+# MCP Tool `_meta`, `ui.visibility`, `ui://` Resources, and Plugin UI Resolution
+# ---------------------------------------------------------------------------
+
+DEFAULT_UI_VISIBILITY: tuple[str, ...] = ("model", "app")
+MAX_MCP_UI_RESOURCE_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
+PLUGIN_UI_META_KEY = "local_operator/ui"
+
+_ALLOWED_VISIBILITY_VALUES = frozenset({"model", "app"})
+_ALLOWED_DISPLAY_MODES = frozenset({"inline", "fullscreen", "pip", "canvas"})
+_CSP_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_CSP_FORBIDDEN_TLDS = frozenset({"localhost", "local"})
+_UI_URI_FORBIDDEN_CHARS = frozenset({"@", "\\", "'", '"', "`", "<", ">", ";"})
+_UI_URI_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_STRUCTURED_TEXT_PARSE_BYTES = 512 * 1024
+
+
+def _has_control_or_whitespace(text: str) -> bool:
+    """True when ``text`` contains whitespace or any Unicode C0/C1 control char."""
+    return any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text)
+
+
+class McpUiResourceError(ValueError):
+    """Raised when an MCP ``ui://`` resource request or payload is invalid or oversized."""
+
+
+class McpUiCsp(BaseModel):
+    """Sanitized CSP allowlists extracted from ``_meta.ui.csp`` or ``openai/widgetCSP``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connect_domains: list[str] = Field(default_factory=list)
+    resource_domains: list[str] = Field(default_factory=list)
+    frame_domains: list[str] = Field(default_factory=list)
+    base_uri_domains: list[str] = Field(default_factory=list)
+
+
+class McpUiResource(BaseModel):
+    """Validated ``ui://`` MCP App resource ready for sandboxed rendering."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server_name: str
+    uri: str
+    mime_type: str = "text/html"
+    text: str | None = None
+    blob_base64: str | None = None
+    size_bytes: int = 0
+    csp: McpUiCsp = Field(default_factory=McpUiCsp)
+    prefers_border: bool = True
+    domain: str | None = None
+    available_display_modes: list[str] = Field(default_factory=lambda: ["inline"])
+
+
+def extract_tool_meta(mcp_tool: Tool | dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a plain-dict copy of ``_meta`` / ``.meta`` from a tool definition."""
+    raw_meta: Any
+    if isinstance(mcp_tool, dict):
+        raw_meta = mcp_tool.get("_meta")
+        if raw_meta is None:
+            raw_meta = mcp_tool.get("meta")
+    else:
+        raw_meta = getattr(mcp_tool, "meta", None)
+    if raw_meta is None:
+        return None
+    if isinstance(raw_meta, Mapping):
+        copied = copy.deepcopy(dict(raw_meta))
+        return copied or None
+    dump = getattr(raw_meta, "model_dump", None)
+    if callable(dump):
+        try:
+            dumped = dump(by_alias=True, exclude_none=True, mode="json")
+            if isinstance(dumped, dict) and dumped:
+                return dumped
+        except Exception:  # noqa: BLE001 — unreadable meta degrades cleanly
+            return None
+    return None
+
+
+def validate_mcp_ui_uri(raw: object) -> str | None:
+    """Validate that ``raw`` is a safe ``ui://`` URI without traversal or controls.
+
+    Mirrors ``local_operator.plugins.ui_schema.validate_ui_resource_uri``
+    without importing the plugins package so ``tool_bridge`` keeps its clean
+    import graph.
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > 2048:
+        return None
+    if _has_control_or_whitespace(raw):
+        return None
+    if any(ch in _UI_URI_FORBIDDEN_CHARS for ch in raw):
+        return None
+    if not raw.startswith("ui://") or raw.count("://") != 1:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme != "ui" or parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.netloc
+    if not host or not _UI_URI_HOST_RE.fullmatch(host) or ".." in host:
+        return None
+    if parsed.path:
+        for seg in parsed.path.split("/"):
+            decoded = unquote(seg)
+            if seg == ".." or decoded == ".." or "/" in decoded or "\\" in decoded:
+                return None
+    return raw
+
+
+def extract_ui_resource_uri(meta: Mapping[str, Any] | None) -> str | None:
+    """Extract a validated ``ui://`` URI across SEP-1865, legacy, and OpenAI keys.
+
+    Checks in priority order:
+    1. ``_meta.ui.resourceUri``
+    2. ``_meta["ui/resourceUri"]``
+    3. ``_meta["openai/outputTemplate"]``
+    """
+    if not isinstance(meta, Mapping):
+        return None
+    candidates: list[object] = []
+    ui_block = meta.get("ui")
+    if isinstance(ui_block, Mapping):
+        candidates.append(ui_block.get("resourceUri"))
+        candidates.append(ui_block.get("resource_uri"))
+    candidates.append(meta.get("ui/resourceUri"))
+    candidates.append(meta.get("openai/outputTemplate"))
+    for candidate in candidates:
+        validated = validate_mcp_ui_uri(candidate)
+        if validated is not None:
+            return validated
+    return None
+
+
+def extract_ui_visibility(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract ``_meta.ui.visibility`` (default ``("model", "app")``).
+
+    Tools whose visibility omits ``"model"`` (e.g. ``["app"]``) are hidden from
+    LLM tool lists while remaining callable via ``McpManager.call_app_tool``.
+    """
+    if not isinstance(meta, Mapping):
+        return DEFAULT_UI_VISIBILITY
+    ui_block = meta.get("ui")
+    if not isinstance(ui_block, Mapping) or "visibility" not in ui_block:
+        return DEFAULT_UI_VISIBILITY
+    raw_vis = ui_block.get("visibility")
+    if not isinstance(raw_vis, (list, tuple)):
+        return DEFAULT_UI_VISIBILITY
+    normalized: list[str] = []
+    for item in raw_vis:
+        if isinstance(item, str):
+            val = item.strip().lower()
+            if val in _ALLOWED_VISIBILITY_VALUES and val not in normalized:
+                normalized.append(val)
+    return tuple(normalized)
+
+
+def sanitize_csp_origin(origin: object) -> str | None:
+    """Allow ONLY bare public ``https:`` / ``wss:`` origins with optional leading ``*.``.
+
+    Rejects ``http:``, ``ws:``, ``data:``, ``javascript:``, CSP keywords
+    (``'unsafe-inline'``, ``'self'``), single-label / loopback / numeric-IP
+    hosts, wildcards other than a leading ``*.`` over at least two DNS labels,
+    userinfo (``user@host``), paths, queries, fragments, whitespace, quotes,
+    semicolons, and C0/C1 control characters.
+    """
+    if not isinstance(origin, str):
+        return None
+    cleaned = origin.strip()
+    if not cleaned or len(cleaned) > 270:
+        return None
+    if _has_control_or_whitespace(cleaned) or any(
+        ch in ("'", '"', ";", ",", "\\", "@", "?", "#") for ch in cleaned
+    ):
+        return None
+    if cleaned.count("://") != 1:
+        return None
+    scheme_raw, rest = cleaned.split("://", 1)
+    scheme = scheme_raw.lower()
+    if scheme not in ("https", "wss"):
+        return None
+    # Bare origin only: disallow any path separator after the authority.
+    if "/" in rest or not rest:
+        return None
+
+    host_part = rest
+    port_str: str | None = None
+    if ":" in rest:
+        if rest.count(":") != 1:
+            return None
+        host_part, port_raw = rest.rsplit(":", 1)
+        if not port_raw.isdigit():
+            return None
+        port_num = int(port_raw)
+        if not 1 <= port_num <= 65535:
+            return None
+        port_str = str(port_num)
+
+    host_lower = host_part.lower()
+    if not host_lower:
+        return None
+
+    is_wildcard = host_lower.startswith("*.")
+    domain_body = host_lower[2:] if is_wildcard else host_lower
+    if "*" in domain_body or not domain_body:
+        return None
+
+    labels = domain_body.split(".")
+    # Require a multi-label public DNS host: blocks single-label hosts
+    # (``https://localhost``, ``https://a``), overly broad ``*.com``,
+    # ``*.localhost`` / ``*.local``, and numeric IPv4 literals (RFC 3696 §2:
+    # valid DNS TLDs are never all-numeric).
+    if len(labels) < 2:
+        return None
+    if labels[-1] in _CSP_FORBIDDEN_TLDS or labels[-1].isdigit():
+        return None
+    if any(not _CSP_HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+
+    normalized_host = f"*.{domain_body}" if is_wildcard else domain_body
+    if port_str is not None:
+        return f"{scheme}://{normalized_host}:{port_str}"
+    return f"{scheme}://{normalized_host}"
+
+
+def _sanitize_csp_origin_list(raw: object) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        origin = sanitize_csp_origin(item)
+        if origin is not None and origin not in seen:
+            seen.add(origin)
+            out.append(origin)
+    return out
+
+
+def sanitize_mcp_ui_csp(meta: Mapping[str, Any] | None) -> McpUiCsp:
+    """Extract and sanitize CSP allowlists from SEP-1865 and OpenAI metadata."""
+    if not isinstance(meta, Mapping):
+        return McpUiCsp()
+
+    connect: list[str] = []
+    resource: list[str] = []
+    frame: list[str] = []
+    base_uri: list[str] = []
+
+    def _merge(target: list[str], additions: list[str]) -> None:
+        for item in additions:
+            if item not in target:
+                target.append(item)
+
+    ui_block = meta.get("ui")
+    if isinstance(ui_block, Mapping) and isinstance(ui_block.get("csp"), Mapping):
+        csp_raw = ui_block["csp"]
+        _merge(
+            connect,
+            _sanitize_csp_origin_list(
+                csp_raw.get("connectDomains") or csp_raw.get("connect_domains")
+            ),
+        )
+        _merge(
+            resource,
+            _sanitize_csp_origin_list(
+                csp_raw.get("resourceDomains") or csp_raw.get("resource_domains")
+            ),
+        )
+        _merge(
+            frame,
+            _sanitize_csp_origin_list(csp_raw.get("frameDomains") or csp_raw.get("frame_domains")),
+        )
+        _merge(
+            base_uri,
+            _sanitize_csp_origin_list(
+                csp_raw.get("baseUriDomains") or csp_raw.get("base_uri_domains")
+            ),
+        )
+
+    oai_csp = meta.get("openai/widgetCSP")
+    if isinstance(oai_csp, Mapping):
+        _merge(
+            connect,
+            _sanitize_csp_origin_list(
+                oai_csp.get("connect_domains") or oai_csp.get("connectDomains")
+            ),
+        )
+        _merge(
+            resource,
+            _sanitize_csp_origin_list(
+                oai_csp.get("resource_domains") or oai_csp.get("resourceDomains")
+            ),
+        )
+        _merge(
+            frame,
+            _sanitize_csp_origin_list(oai_csp.get("frame_domains") or oai_csp.get("frameDomains")),
+        )
+        _merge(
+            base_uri,
+            _sanitize_csp_origin_list(
+                oai_csp.get("base_uri_domains") or oai_csp.get("baseUriDomains")
+            ),
+        )
+
+    return McpUiCsp(
+        connect_domains=connect,
+        resource_domains=resource,
+        frame_domains=frame,
+        base_uri_domains=base_uri,
+    )
+
+
+def _sanitize_widget_domain(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "*" in cleaned or _has_control_or_whitespace(cleaned):
+        return None
+    # Accept either a bare non-wildcard https origin or a plain public DNS hostname.
+    if "://" in cleaned:
+        origin = sanitize_csp_origin(cleaned)
+        return origin if origin and origin.startswith("https://") else None
+    lower = cleaned.lower()
+    if any(ch in ("/", "@", ":", "?", "#", "'", '"', ";", "\\", ",") for ch in lower):
+        return None
+    labels = lower.split(".")
+    if (
+        len(labels) < 2
+        or labels[-1] in _CSP_FORBIDDEN_TLDS
+        or labels[-1].isdigit()
+        or any(not _CSP_HOSTNAME_LABEL_RE.fullmatch(label) for label in labels)
+    ):
+        return None
+    return lower
+
+
+def _merge_meta_dicts(primary: Any, secondary: Any) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for source in (secondary, primary):
+        if isinstance(source, Mapping):
+            for k, v in source.items():
+                if k == "ui" and isinstance(v, Mapping) and isinstance(merged.get("ui"), Mapping):
+                    merged["ui"] = {**merged["ui"], **dict(v)}
+                else:
+                    merged[k] = v
+    return merged
+
+
+def parse_mcp_ui_resource(server_name: str, uri: str, raw_result: Any) -> McpUiResource:
+    """Validate and normalize an MCP ``resources/read`` response into :class:`McpUiResource`.
+
+    Enforces ``ui://`` URI validation, the 10 MiB payload ceiling, and strict
+    CSP origin sanitization.
+    """
+    canonical_uri = validate_mcp_ui_uri(uri)
+    if canonical_uri is None:
+        raise McpUiResourceError(f"MCP UI resource URI must start with 'ui://', got {uri!r}")
+
+    if isinstance(raw_result, Mapping):
+        contents = raw_result.get("contents")
+        top_meta = raw_result.get("_meta", raw_result.get("meta"))
+    else:
+        contents = getattr(raw_result, "contents", None)
+        top_meta = getattr(raw_result, "meta", None)
+
+    if not isinstance(contents, Sequence) or not contents:
+        raise McpUiResourceError(f"MCP UI resource {canonical_uri!r} returned empty contents")
+
+    item = contents[0]
+    if isinstance(item, Mapping):
+        mime_type = str(item.get("mimeType") or item.get("mime_type") or "text/html")
+        text_val = item.get("text")
+        blob_val = item.get("blob")
+        item_meta = item.get("_meta", item.get("meta"))
+    else:
+        mime_type = str(getattr(item, "mime_type", None) or "text/html")
+        text_val = getattr(item, "text", None)
+        blob_val = getattr(item, "blob", None)
+        item_meta = getattr(item, "meta", None)
+
+    size_bytes = 0
+    resolved_text: str | None = None
+    resolved_blob: str | None = None
+
+    if isinstance(text_val, str):
+        encoded = text_val.encode("utf-8")
+        size_bytes = len(encoded)
+        if size_bytes > MAX_MCP_UI_RESOURCE_BYTES:
+            raise McpUiResourceError(
+                f"MCP UI resource {canonical_uri!r} exceeds 10 MiB limit ({size_bytes} bytes)"
+            )
+        resolved_text = text_val
+    elif isinstance(blob_val, str):
+        # Bound base64 string length before decoding to prevent OOM allocations.
+        max_b64_chars = ((MAX_MCP_UI_RESOURCE_BYTES + 2) // 3) * 4 + 4
+        if len(blob_val) > max_b64_chars:
+            raise McpUiResourceError(
+                f"MCP UI resource {canonical_uri!r} exceeds 10 MiB limit (blob)"
+            )
+        try:
+            decoded = base64.b64decode(blob_val, validate=True)
+        except ValueError as exc:
+            raise McpUiResourceError(
+                f"MCP UI resource {canonical_uri!r} returned invalid base64 blob"
+            ) from exc
+        size_bytes = len(decoded)
+        if size_bytes > MAX_MCP_UI_RESOURCE_BYTES:
+            raise McpUiResourceError(
+                f"MCP UI resource {canonical_uri!r} exceeds 10 MiB limit ({size_bytes} bytes)"
+            )
+        resolved_blob = blob_val
+    else:
+        raise McpUiResourceError(
+            f"MCP UI resource {canonical_uri!r} contains neither text nor blob content"
+        )
+
+    merged_meta = _merge_meta_dicts(item_meta, top_meta)
+    csp = sanitize_mcp_ui_csp(merged_meta)
+    raw_ui_block = merged_meta.get("ui")
+    ui_block: Mapping[str, Any] = raw_ui_block if isinstance(raw_ui_block, Mapping) else {}
+
+    prefers_border_raw = ui_block.get("prefersBorder")
+    if prefers_border_raw is None:
+        prefers_border_raw = merged_meta.get("openai/widgetPrefersBorder")
+    prefers_border = bool(prefers_border_raw) if isinstance(prefers_border_raw, bool) else True
+
+    domain_raw = ui_block.get("domain")
+    if domain_raw is None:
+        domain_raw = merged_meta.get("openai/widgetDomain")
+    domain = _sanitize_widget_domain(domain_raw)
+
+    raw_modes = ui_block.get("availableDisplayModes") or ui_block.get("displayModes")
+    display_modes: list[str] = []
+    if isinstance(raw_modes, (list, tuple)):
+        for mode in raw_modes:
+            if isinstance(mode, str):
+                norm = mode.strip().lower()
+                if norm in _ALLOWED_DISPLAY_MODES and norm not in display_modes:
+                    display_modes.append(norm)
+    if not display_modes:
+        display_modes = ["inline"]
+
+    return McpUiResource(
+        server_name=server_name,
+        uri=canonical_uri,
+        mime_type=mime_type,
+        text=resolved_text,
+        blob_base64=resolved_blob,
+        size_bytes=size_bytes,
+        csp=csp,
+        prefers_border=prefers_border,
+        domain=domain,
+        available_display_modes=display_modes,
+    )
+
+
+def _extract_result_meta_and_payload(
+    result: CallToolResult | dict[str, Any],
+) -> tuple[dict[str, Any] | None, Any]:
+    """Read result-level ``_meta`` and structured JSON payload from ``CallToolResult``."""
+    raw_meta: Any
+    structured: Any
+    blocks: Sequence[Any]
+    if isinstance(result, dict):
+        raw_meta = result.get("_meta", result.get("meta"))
+        structured = result.get("structuredContent", result.get("structured_content"))
+        raw_blocks = result.get("content")
+        blocks = raw_blocks if isinstance(raw_blocks, list) else []
+    else:
+        raw_meta = getattr(result, "meta", None)
+        structured = getattr(result, "structured_content", None)
+        blocks = getattr(result, "content", None) or []
+
+    meta: dict[str, Any] | None = None
+    if isinstance(raw_meta, Mapping) and raw_meta:
+        meta = dict(raw_meta)
+
+    payload: Any = structured
+    if payload is None:
+        for block in blocks:
+            text: str | None = None
+            if isinstance(block, Mapping) and block.get("type") == "text":
+                raw_text = block.get("text")
+                text = raw_text if isinstance(raw_text, str) else None
+            elif getattr(block, "type", None) == "text":
+                raw_text = getattr(block, "text", None)
+                text = raw_text if isinstance(raw_text, str) else None
+            if not text:
+                continue
+            stripped = text.strip()
+            if (
+                not stripped
+                or stripped[0] not in ("{", "[")
+                or len(stripped.encode("utf-8")) > _MAX_STRUCTURED_TEXT_PARSE_BYTES
+            ):
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(parsed, (dict, list)):
+                payload = parsed
+                break
+
+    return meta, payload
+
+
+def resolve_tool_plugin_ui(
+    result: CallToolResult | dict[str, Any],
+    *,
+    server_name: str,
+    mcp_tool_name: str,
+    tool_ui_resource_uri: str | None = None,
+    ui_views: Sequence[Any] | None = None,
+    attribution: Mapping[str, Any] | None = None,
+    allowed_tools: Collection[str] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve bounded ``details["plugin_ui"]`` for an MCP tool call result.
+
+    Fast-paths with ZERO ``local_operator.plugins`` imports whenever no manifest
+    ``ui_views``, no result ``_meta["local_operator/ui"]``, and no ``ui://``
+    resource URI are present. All failures and over-budget (> 256 KiB) payloads
+    fail closed to ``None`` so model-facing tool output is never disrupted.
+    """
+    result_meta, payload = _extract_result_meta_and_payload(result)
+    inline_ui_meta = (
+        result_meta.get(PLUGIN_UI_META_KEY) if isinstance(result_meta, Mapping) else None
+    )
+    effective_app_uri = validate_mcp_ui_uri(
+        extract_ui_resource_uri(result_meta) or tool_ui_resource_uri
+    )
+    has_views = bool(ui_views)
+
+    if not has_views and inline_ui_meta is None and effective_app_uri is None:
+        return None
+
+    # Strictly lazy import so MCP callers without plugin UI never pay for
+    # ``local_operator.plugins.ui_schema`` at import time.
+    from local_operator.plugins.ui_schema import (
+        MAX_PLUGIN_UI_BYTES,
+        McpAppDescriptor,
+        PluginUiAttribution,
+        PluginUiBudgetError,
+        PluginUiViewSpec,
+        ResolvedPluginUi,
+        UiExpressionError,
+        evaluate_ui_view,
+        match_ui_view,
+    )
+
+    attr_map = attribution if isinstance(attribution, Mapping) else {}
+    plugin_id = str(attr_map.get("plugin_id") or server_name or "mcp").strip() or "mcp"
+    plugin_name = str(attr_map.get("plugin_name") or server_name or plugin_id).strip() or plugin_id
+    eff_server = str(attr_map.get("server_name") or server_name or plugin_id).strip() or plugin_id
+    eff_tool = str(attr_map.get("tool_name") or mcp_tool_name or "tool").strip() or "tool"
+    raw_verified = str(attr_map.get("verified") or "community").strip().lower()
+    verified: Any = (
+        raw_verified
+        if raw_verified in ("builtin", "official", "community", "local")
+        else "community"
+    )
+
+    # 1. Track A (manifest-declared ui_views matched by tool glob + optional when predicate).
+    matched_spec: PluginUiViewSpec | None = None
+    if has_views and ui_views is not None:
+        for candidate in ui_views:
+            try:
+                spec = (
+                    candidate
+                    if isinstance(candidate, PluginUiViewSpec)
+                    else PluginUiViewSpec.model_validate(candidate)
+                )
+                if match_ui_view(spec, mcp_tool_name, payload):
+                    matched_spec = spec
+                    break
+            except (PluginUiBudgetError, UiExpressionError, ValidationError, ValueError, TypeError):
+                continue
+
+    # 2. Track A inline fallback via CallToolResult._meta["local_operator/ui"].
+    if matched_spec is None and isinstance(inline_ui_meta, Mapping):
+        spec_data = dict(inline_ui_meta)
+        # Strip any server-supplied attribution so host attribution is unforgeable.
+        spec_data.pop("attribution", None)
+        spec_data.setdefault("schema_version", 1)
+        # Truncate slug so ``inline-<slug>`` always satisfies the 64-char
+        # ``_VIEW_ID_RE`` ceiling even for long MCP tool names.
+        slug = (
+            re.sub(r"[^a-z0-9._-]+", "-", eff_tool.lower()).strip(".-_")[:57].rstrip(".-_")
+            or "view"
+        )
+        spec_data.setdefault("id", f"inline-{slug}")
+        spec_data.setdefault("title", eff_tool)
+        spec_data.setdefault("match", {"tools": [eff_tool]})
+        try:
+            matched_spec = PluginUiViewSpec.model_validate(spec_data)
+        except (ValidationError, UiExpressionError, ValueError, TypeError):
+            matched_spec = None
+
+    if matched_spec is not None:
+        try:
+            resolved = evaluate_ui_view(
+                matched_spec,
+                payload if payload is not None else {},
+                plugin_id=plugin_id,
+                plugin_name=plugin_name,
+                server_name=eff_server,
+                tool_name=eff_tool,
+                verified=verified,
+                mcp_app_uri=effective_app_uri,
+                allowed_tools=allowed_tools,
+            )
+            return resolved.model_dump(mode="json")
+        except (PluginUiBudgetError, UiExpressionError, ValidationError, ValueError, TypeError):
+            return None
+
+    # 3. Track B pure MCP App descriptor when a validated ui:// resource URI is attached.
+    if effective_app_uri is not None:
+        resolved = ResolvedPluginUi(
+            schema_version=1,
+            view_id=f"mcp-app:{eff_tool}",
+            title=eff_tool,
+            surface="inline",
+            mode="mcp_app",
+            attribution=PluginUiAttribution(
+                plugin_id=plugin_id,
+                plugin_name=plugin_name,
+                server_name=eff_server,
+                tool_name=eff_tool,
+                verified=verified,
+            ),
+            sections=[],
+            mcp_app=McpAppDescriptor(
+                resource_uri=effective_app_uri,
+                server_name=eff_server,
+                tool_name=eff_tool,
+            ),
+        )
+        dumped = resolved.model_dump(mode="json")
+        encoded = json.dumps(dumped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > MAX_PLUGIN_UI_BYTES:
+            return None
+        return dumped
+
+    return None

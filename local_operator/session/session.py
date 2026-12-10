@@ -433,8 +433,12 @@ if TYPE_CHECKING:
         PendingLocalInstructions,
         PendingMovedTeam,
         TeamIdentityRefused,
+        TeamRestoreRevision,
     )
-    from local_operator.notifications.team_restore import TeamRestoreRefusal
+    from local_operator.notifications.team_restore import (
+        TeamRestoreCause,
+        TeamRestoreRefusal,
+    )
 
     # Type-only: the contract itself is built by the host that installs it
     # (``exec_startup`` / ``sdk._build_session``), and the session holds the
@@ -479,18 +483,15 @@ _APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
 )
 
 
-def _team_restore_copy(refusal: TeamIdentityRefused) -> Msg | None:
-    """Only an allowlisted cause and a valid command token reach human copy."""
-    team = refusal.display_name
-    if not team:
-        return None
-    if refusal.restore_reason == "team_definition_changed":
-        return _attach_copy.team_definition_changed(team=team)
-    if refusal.restore_reason == "team_definition_missing":
-        return _attach_copy.team_definition_missing(team=team)
-    if refusal.restore_reason == "team_authority_missing":
-        return _attach_copy.team_authority_missing(team=team)
-    return None
+def _team_restore_copy(
+    refusal: TeamIdentityRefused, observation: TeamRestoreRefusal | None = None
+) -> Msg | None:
+    """Adopt can use local evidence; the existing admission copy stays undated."""
+    from local_operator.notifications.team_restore import restore_copy
+
+    if observation is not None:
+        return observation.owner_copy(refusal.display_name)
+    return restore_copy(refusal.display_name, refusal.restore_reason)
 
 
 #: The fallback remedy for a refusal without its own one-step repair.
@@ -533,10 +534,43 @@ def _team_rederivation_entry_id(record: dict[str, Any]) -> str:
     return f"team-rederived-{key}"
 
 
-def _generic_team_restore_notice() -> str:
+def _render_team_restore_notice(copy: Msg | None) -> str:
     # Neither an inconclusive lookup nor an unsafe name can support a specific
-    # diagnosis. Keep this local notice separate from the typed refusal copy.
-    return render_resolved(_attach_copy.team_restore_unverified())
+    # diagnosis. Keep the neutral fallback separate from typed refusal copy.
+    return render_resolved(copy if copy is not None else _attach_copy.team_restore_unverified())
+
+
+def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | None) -> str:
+    """The owner's transcript notice for a locally authorized refused team.
+
+    A widening refusal names WHAT widened (``role 'reviewer' gained tool pins:
+    web_fetch``, a nested team's roster change) and its one-step repair. The
+    typed cause sentence (possibly dated from local mirror evidence) says WHY
+    the team is not active, but not what to review before re-accepting it, so
+    it leads and the widening detail follows on its own line. That line is the
+    exact admission detail (``attachment_refusal_detail``), which stays undated
+    because it also reaches exec, desktop and attached viewers. Keeping the
+    localized sentence as its own paragraph lets the TUI paint it unchanged
+    (``tui.team_restore_notice.resume_display_rows``). An unvetted team name
+    has no typed sentence, so the detail alone carries the notice.
+
+    The detail follows ONLY a ``team_definition_changed`` cause (PR #5032 M2).
+    An authority refusal can still carry a widening computed against the very
+    record that failed verification (a binding without its root ``structure``
+    reads as a roster change), so pairing it with "recorded authority couldn't
+    be verified" would claim an edit that never happened and suggest accepting
+    it -- the edit-versus-fault ambiguity this notice exists to remove. Those
+    causes keep their sentence alone; the admission detail is untouched.
+    """
+    from local_operator.notifications.team_restore import refusal_cause
+
+    if not refusal.widening:
+        return _render_team_restore_notice(owner_copy)
+    if owner_copy is None:
+        return _with_team_remedy(refusal)
+    if refusal_cause(refusal) != "team_definition_changed":
+        return render_resolved(owner_copy)
+    return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
 
 
 def _stamp_remote_prompt(message: Any) -> None:
@@ -727,6 +761,8 @@ def _notice(
     *,
     kind: Literal["info", "warning", "error"] = "warning",
     headline: str = "",
+    attention: Literal["user_action"] | None = None,
+    tool_call_id: str | None = None,
 ) -> NoticeEvent:
     """One typed notice: catalogue text plus its additive ``code``/``params``.
 
@@ -745,6 +781,8 @@ def _notice(
         params=body["params"],
         kind=kind,
         headline=headline,
+        attention=attention,
+        tool_call_id=tool_call_id,
     )
 
 
@@ -1562,6 +1600,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # every interactive session while the stub-context QA passed. Appended last
     # for the same prefix reason as ``sessions``.
     "integrations",
+    # Owner-only lifecycle: the warm factory does not hold a live typed turn
+    # or the MCP manager that is later attached to this Session.
+    "plugins",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the
@@ -4536,6 +4577,19 @@ class _AttachmentProfileReadError(OSError):
     """Strict profile resolution could not read a definition, before applying it."""
 
 
+def _team_follow_in_memory(session: Any) -> bool:
+    """Whether a session life already holds team-follow state (a receipt or a refusal).
+
+    A deleted or unreadable binding never downgrades that: both §5 gates OR
+    this with the on-disk verdict (review round 2, SEC MAJOR-5 / REV MAJOR-A).
+    Module-level so the dispatch gate reads it off any owner it is bound to.
+    """
+    authority = getattr(session, "_team_authority", None)
+    return (authority is not None and getattr(authority, "follow", None) is not None) or getattr(
+        session, "_team_follow_state", None
+    ) is not None
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -4574,6 +4628,8 @@ class Session:
         #: ``no_seam`` refusal byte for byte; the CLI headless path and the
         #: runtime that serves the TUI/desktop/phone turn it on.
         owner_prompt_consent: bool = False,
+        # The attached runtime opts in separately from headless profile consent.
+        local_plugin_setup_host: bool = False,
         goal_wake_due: int | None = None,
         #: HOST-ONLY taint snapshot for a subagent: whether ANY ancestor run
         #: (parent, grandparent, ...) had read untrusted input when this child
@@ -5536,15 +5592,18 @@ class Session:
         # the refusal after a completed miss so provider-side restore cannot try
         # again with weaker identity checks or fall through to a packaged seed.
         self._standalone_agent_recovery: Literal["pending", "refused"] | None = None
-        #: Why ``_unresolved_team`` is set: ``"authority"`` when the authority
-        #: gate refused the stored name, ``""`` for any other miss (definition
-        #: not landed, registry unreadable). Only selects the notice's reason
-        #: clause; it never decides whether a brief is granted.
-        self._unresolved_team_reason: str = ""
         self._pending_moved_team: PendingMovedTeam | None = None
         self._pending_local_instructions: PendingLocalInstructions | None = None
         self._bound_team_generation_seen: tuple[int, ...] | None = None
         self._bound_team_retry: tuple[tuple[int, ...], float] | None = None
+        # Team follow (slice 1B; only reachable with the code switch on, since
+        # only then can a binding carry a follow receipt). ``pending``/``refused``
+        # is the enrolled binding's unresolved state; the notice pair is the one
+        # typed line per transition, keyed by binding, generation and outcome.
+        self._team_follow_state: Literal["pending", "refused"] | None = None
+        self._team_follow_seen: tuple[int, ...] | None = None
+        self._team_follow_announced: tuple[str, int, str] | None = None
+        self._team_follow_line: Msg | None = None
         #: Monotonic time of the last re-resolve attempt for those names (see
         #: :meth:`_reresolve_unresolved_attachment`); ``None`` until the first.
         self._attachment_reresolved_at: float | None = None
@@ -5749,6 +5808,17 @@ class Session:
         #: offending block is IN the history, so an un-degraded retry sends it
         #: again, and the session is otherwise unusable for good.
         self._images_rejected = False
+        #: Set to ``(provider, model_id)`` once the active primary model responds
+        #: cleanly (``stop`` or ``toolUse``, no error, no active fallback) to a
+        #: request still carrying ``ImageContent`` after per-image rejection
+        #: stripping. Cleared on image rejection, model switch, fallback pin
+        #: changes, or route transitions so ``verify_completion`` only promotes
+        #: ``supports_images_stated`` for the exact live-proven primary route.
+        self._images_accepted_live_route: tuple[str, str] | None = None
+        #: Host-code-only flag for isolated disposable sandboxes with no
+        #: interactive ``ask`` channel; skips only the interactive ``review``
+        #: delete judge while keeping CRITICAL/credential/policy guards active.
+        self._ephemeral_sandbox_deletes = False
         # Harness-selected required media is opt-in, never inferred from a
         # mutable role name. Ordinary sessions keep their text degradation.
         self._required_image_evidence = False
@@ -5912,6 +5982,7 @@ class Session:
         self._request_approval = request_approval
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
+        self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
         if authorize_durable_write is None and owner_prompt_consent:
             # Children inherit this seam (``harness.subagent``) with the
@@ -6055,6 +6126,7 @@ class Session:
         # only for diagnostics — the session never drives the manager itself,
         # it just governs its lifetime through a dispose hook.
         self.mcp_manager: McpManager | None = None
+        self.native_plugin_mcp_wiring: asyncio.Task[None] | None = None
         # What that wiring actually achieved, recorded as data so a front end
         # can render it. ``None`` means MCP wiring never ran on this session at
         # all, which is distinct from "it ran and found nothing configured" —
@@ -8522,6 +8594,7 @@ class Session:
             return True
 
         self._images_rejected = True
+        self._images_accepted_live_route = None
         # Marks this strip as provider-scoped, so a later switch can lift it
         # (see the field, and ``set_model``). Set together with the flag it
         # qualifies so the two can never disagree.
@@ -8597,6 +8670,7 @@ class Session:
                 self._images_rejected_for_size = False
             return
         self._images_rejected = True
+        self._images_accepted_live_route = None
         self._images_rejected_for_size = count_only
         logger.warning(
             "provider rejected an image; dropping images from this session's context (%s)",
@@ -10004,6 +10078,7 @@ class Session:
         # same-pair early return above, so an `/effort` keystroke does not
         # discard a limit that is still in force (round 1 review, R4a).
         self._wire_budget_override = None
+        self._images_accepted_live_route = None
         if self._images_rejected_for_size:
             # Same argument, same evidence, so the same lifetime: a strip we
             # applied because the request was too big for the DEPARTED provider
@@ -10183,6 +10258,7 @@ class Session:
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
+        self._images_accepted_live_route = None
         # Releasing a fallback pin switches the serving route back to primary
         # (a fresh provider cache namespace); clear pinned reminder wire state.
         self._dispatched_reminder_wire.clear()
@@ -10640,6 +10716,13 @@ class Session:
             # Reduced, non-Team hosts have no durable attachment authority.
             kind, profile, specialist_prompt, _ = self._resolve_profile_or_specialist(manager_name)
         manager_pins = tuple(profile.tools or ()) if profile is not None else ()
+        if authority is not None and authority.follow is not None and authority.follow_advanced:
+            # The adoption is durable (binding CAS-written) before this line.
+            self._note_team_follow(
+                authority.team.name,
+                authority.follow,
+                "updated" if self.active_team is not None else "reattached",
+            )
         self._team_authority = authority
         if authority is not None and authority.rederived is not None:
             # Journaled once as a transcript notice. Restore runs during
@@ -10681,6 +10764,9 @@ class Session:
             # may take it away. The persist/refresh below are unconditional
             # because the team BRIEF is now empty either way.
             self._persist_attachment()
+            # No team is named any more, so there is no attachment state to
+            # report; a stale record must not outlive the slot it described.
+            self._record_team_state("", attached=False)
             self.refresh_frontend_state()
             return None
         preamble = getattr(team, "manager_preamble", lambda: "")()
@@ -10721,6 +10807,10 @@ class Session:
             # Clearing the hint, refusing a reattach, or dismissing the inbox
             # item is not evidence that team authority ever returned.
             self._queue_team_restore_update(None)
+            # The same admission is what flips a remote listing's row back to
+            # attached (``resume.write_team_state``): restore, bound retry,
+            # re-resolve and an explicit ``/team <name>`` all land here.
+            self._record_team_state(self.active_team_name, attached=True)
         return replaced or None
 
     def _team_manager_name(self) -> str:
@@ -10986,24 +11076,80 @@ class Session:
             self._pending_local_instructions = None
             self._bound_team_generation_seen = None
             self._bound_team_retry = None
+            self._team_follow_state = None
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
             self._unresolved_team_notice = None
         else:
             self._unresolved_agent = ""
             self._standalone_agent_recovery = None
 
-    def _remember_team_restore_refusal(self, name: str, cause: str) -> None:
+    def _record_team_state(self, team: str, *, attached: bool) -> None:
+        """Journal whether ``team`` is in force, for this device's listing rows.
+
+        Not suppressed by ``_restoring_attachment`` (unlike the attachment
+        write): a restore's verdict is exactly the observation this records.
+        Best-effort by contract; a reduced host without a transcript directory
+        records nothing, which every reader treats as no claim.
+        """
+        from local_operator.resume import write_team_state
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None:
+            return
+        try:
+            write_team_state(Path(directory), team, attached=attached)
+        except Exception:  # noqa: BLE001 — a status record never fails an attach
+            logger.debug("could not record team attachment state", exc_info=True)
+
+    def _withdraw_stale_team_claim(self) -> None:
+        """Turn this session's ``attached: true`` record into ``false``.
+
+        Called as a restore STARTS: a record left by an earlier run is that
+        run's observation, and until this run admits the team again nothing
+        about it is in force here. Rewritten rather than erased so the name
+        stays (the listing still knows WHICH team was refused) and so no file
+        removal happens inside a session directory. Skipped while a team is
+        already in force in this process (the re-resolve and late-adoption
+        passes), where the record is this run's own and true.
+        """
+        if self.active_team is not None:
+            return
+        from local_operator.resume import read_team_state
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None:
+            return
+        try:
+            state = read_team_state(Path(directory))
+        except Exception:  # noqa: BLE001 — a status record never fails a restore
+            logger.debug("could not read team attachment state", exc_info=True)
+            return
+        if state is not None and state.attached:
+            self._record_team_state(state.team, attached=False)
+
+    def _remember_team_restore_refusal(
+        self, name: str, cause: TeamRestoreCause, *, revision: TeamRestoreRevision | None = None
+    ) -> TeamRestoreRefusal | None:
         from local_operator.notifications.team_restore import TeamRestoreRefusal
 
+        # EVERY team-restore refusal funnels through here (construction-time
+        # restore, the authority gate, an unreadable registry, the bound retry
+        # at admission), and for children and jobs too — unlike the inbox
+        # notice queued below it. That makes it the one seat where "the named
+        # team is not in force" is known for every session kind.
+        self._record_team_state(name, attached=False)
         directory = getattr(self._transcript, "directory", None)
         if directory is not None:
             try:
-                self._unresolved_team_notice = TeamRestoreRefusal.capture(directory, name, cause)
+                root = getattr(self.team_registry, "config_dir", None)
+                self._unresolved_team_notice = TeamRestoreRefusal.capture(
+                    directory, name, cause, root=root, revision=revision
+                )
             except Exception:  # noqa: BLE001 — observations must not change restore/admission
                 self._unresolved_team_notice = None
                 logger.debug("could not capture team restore notice evidence", exc_info=True)
+        return self._unresolved_team_notice
 
     def _queue_team_restore_update(self, refusal: TeamRestoreRefusal | None) -> None:
         # A human's fork also records a provenance parent. The worker uses
@@ -11113,17 +11259,25 @@ class Session:
             read_local_attachment,
         )
 
-        # The reason describes THIS pass's miss (PR #4583 review R1-1). Only the
-        # authority branch below sets it, so it must start empty every pass:
-        # otherwise a session first refused for authority whose definition later
-        # went missing (a re-resolve landing on another miss site) would keep
-        # telling the model "authority could not be verified" — the wrong cause
-        # and the wrong remedy. Empty reads as the neutral "unavailable" reason.
-        self._unresolved_team_reason = ""
+        # Copy describes THIS comparison (PR #4583 review R1-1), not an
+        # earlier miss. A later missing definition may invalidate its cause
+        # and any application time, even while the carried name survives.
+        self._unresolved_team_notice = None
         self._unresolved_team_restore_copy = None
         directory = getattr(self._transcript, "directory", None)
         if directory is None:
             return
+        # Withdraw any "attached" claim BEFORE anything below can raise (PR #5040
+        # review R1 MAJOR 1). Several paths refuse by RAISING rather than through
+        # ``_remember_team_restore_refusal`` (a moved session's bound refusal, a
+        # bound attachment whose evidence is unreadable, an unexpected error in
+        # the attach itself), and each left the previous run's ``attached: true``
+        # standing, so a remote listing said "(attached)" for a session that could
+        # not even reopen. Neutralising first means every exit is honest without
+        # auditing each one: an admitted attach writes ``True`` again
+        # (``attach_team``), a recorded refusal writes ``False``, and a raise
+        # leaves this ``False``.
+        self._withdraw_stale_team_claim()
         # Known bindings with lost evidence must fail before any authority can
         # enter the runtime. For a never-bound conversation, keep the history
         # open but report that attachment restoration was refused.
@@ -11169,15 +11323,13 @@ class Session:
             # binding, no mesh team record, grandfather declined): say WHY in
             # the per-turn notice, because it is the one cause the re-resolve
             # loop can never cure on its own — only an explicit attach can.
-            self._unresolved_team_reason = "authority"
-            self._remember_team_restore_refusal(stored.team, "team_authority_missing")
+            observation = self._remember_team_restore_refusal(stored.team, "team_authority_missing")
             # The carried hint is not safe display text. Use the same vetted
-            # copy as a bound restore refusal; the model notice stays separate.
+            # copy as a bound restore refusal; the model sanitizes separately.
             refusal = TeamIdentityRefused(stored.team, restore_reason="team_authority_missing")
-            copy = _team_restore_copy(refusal)
-            self._unresolved_team_restore_copy = copy
-            self.attachment_restore_notice = (
-                render_resolved(copy) if copy is not None else _generic_team_restore_notice()
+            self._unresolved_team_restore_copy = _team_restore_copy(refusal)
+            self.attachment_restore_notice = _render_team_restore_notice(
+                _team_restore_copy(refusal, observation)
             )
             return
         if stored.agent or stored.team:
@@ -11289,10 +11441,16 @@ class Session:
             except TeamIdentityRefused as refusal:
                 from local_operator.notifications.team_restore import refusal_cause
 
+                if refusal.follow_state is not None:
+                    # Enrolled in team follow: still bound, never the legacy
+                    # "/team" copy or the exact-move wait. Recovers on its own
+                    # at owner admission once a verified update is accepted.
+                    self._unresolved_team = stored.team
+                    self._team_follow_state = refusal.follow_state
+                    self._record_team_state(stored.team, attached=False)
+                    self._note_team_follow(stored.team, None, refusal.follow_state)
+                    return
                 copy = _team_restore_copy(refusal)
-                notice = (
-                    render_resolved(copy) if copy is not None else _generic_team_restore_notice()
-                )
                 if is_pending_definition(refusal):
                     # THE RECORD IS INTACT; ONLY THE DEFINITION IS IN FLIGHT
                     # (Q-R5-1). Definitions reconciliation runs independently of a
@@ -11304,7 +11462,9 @@ class Session:
                     # grants nothing; a RECORD that does not match still raises
                     # below, exactly as before.
                     self._unresolved_team = stored.team
-                    self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                    observation = self._remember_team_restore_refusal(
+                        stored.team, refusal_cause(refusal)
+                    )
                     if self.team_registry is not None and self._pending_moved_team is None:
                         root = getattr(self.team_registry, "config_dir", None)
                         if root is not None:
@@ -11312,27 +11472,37 @@ class Session:
                                 root, directory, stored.team, refusal
                             )
                     self._unresolved_team_restore_copy = copy
-                    self.attachment_restore_notice = notice
+                    self.attachment_restore_notice = _render_team_restore_notice(
+                        _team_restore_copy(refusal, observation)
+                    )
                     self._attachment_refusal_detail = ""
                     return
                 if not was_authorized_locally(directory):
                     # This failure still prevents reopen. Keep its exception
-                    # type and cause, but do not display comparison internals.
-                    refusal.args = (notice,)
+                    # type and cause, but do not display comparison internals
+                    # or the local mirror's clock to remote admission callers.
+                    refusal.args = (_render_team_restore_notice(copy),)
+                    # Not a recorded refusal (it raises instead), yet the named
+                    # team is just as surely not in force here: say so
+                    # explicitly rather than leaning only on the withdrawal at
+                    # the top of ``_restore_attachment``.
+                    if self.active_team is None:
+                        self._record_team_state(stored.team, attached=False)
                     raise
                 self._unresolved_team = stored.team
-                self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                observation = self._remember_team_restore_refusal(
+                    stored.team, refusal_cause(refusal), revision=refusal.restore_revision
+                )
                 local_wait = refusal.pending_local_instructions
                 if local_wait is not None and self._pending_local_instructions is None:
                     self._pending_local_instructions = local_wait
                     self._bound_team_generation_seen = local_wait.generation
-                # Widening already carries its own reason and repair to the
-                # owner and attached viewers. Do not also emit localized copy.
+                # Preserve the existing admission detail and undated codes.
+                # Local adopt may instead use exactly what the model/inbox know.
                 self._attachment_refusal_detail = str(refusal) if refusal.widening else ""
                 self._unresolved_team_restore_copy = None if refusal.widening else copy
-                self.attachment_restore_notice = (
-                    _with_team_remedy(refusal) if refusal.widening else notice
-                )
+                owner_copy = _team_restore_copy(refusal, observation)
+                self.attachment_restore_notice = _owner_team_restore_notice(refusal, owner_copy)
                 return
         # A stored agent name is SUPERSEDED, not missing, when the same sidecar
         # named a team (issue #2014): the team owns the agent slot, so the
@@ -11419,21 +11589,44 @@ class Session:
         retry cannot disagree about whether the slot is still missing. It
         grants nothing: it names the miss and the remedy, never the brief.
 
-        The sentence is the keyed ``session.attachment`` copy pinned to
-        English (model-facing; see :func:`_text`), so the model, the TUI line
-        and the admission refusal a peer decodes all say the same thing.
+        Render in English for the model. Use the same typed observation as
+        owner copy, but never include refusal prose, a role name, or a raw
+        timestamp from disk in the prompt.
         """
         lines: list[str] = []
-        if self._unresolved_team and self.active_team is None:
-            reason = (
-                _attach_copy.reason_authority()
-                if self._unresolved_team_reason == "authority"
-                else _attach_copy.reason_unavailable()
+        if self._team_follow_line is not None:
+            # One typed line per team-follow transition, consumed once; the
+            # persistent pending/refused state is re-rendered below instead.
+            if self._team_follow_state is None:
+                lines.append(_text(self._team_follow_line))
+                self._team_follow_line = None
+        if self._unresolved_team and self.active_team is None and self._team_follow_state:
+            name = _notice_name(self._unresolved_team)
+            lines.append(
+                _text(
+                    _attach_copy.team_follow_pending(team=name)
+                    if self._team_follow_state == "pending"
+                    else _attach_copy.team_follow_refused(team=name)
+                )
             )
+        elif self._unresolved_team and self.active_team is None:
+            evidence = self._unresolved_team_notice
+            cause = evidence.cause if evidence is not None else None
+            if cause == "team_definition_changed":
+                reason = "its definition changed"
+                if evidence is not None and evidence.updated_here_on is not None:
+                    reason += f" (updated here on {evidence.updated_here_on})"
+                reason += "."
+            elif cause == "team_authority_missing":
+                reason = "its recorded authority could not be verified on this device."
+            elif cause == "team_definition_missing":
+                reason = "its definition is not available on this device."
+            else:
+                reason = _text(_attach_copy.reason_unavailable())
             lines.append(
                 _text(
                     _attach_copy.team_unrestored(
-                        team=_notice_name(self._unresolved_team), reason=_text(reason)
+                        team=_notice_name(self._unresolved_team), reason=reason
                     )
                 )
             )
@@ -11495,8 +11688,204 @@ class Session:
             return
         self._restore_attachment()
 
+    def _note_team_follow(self, team: str, receipt: dict[str, Any] | None, outcome: str) -> None:
+        """Record one quiet, typed team-follow status line per transition.
+
+        Deduplicated on (minted session, adopted generation, outcome) — never on
+        text, team name or delivery retries — so duplicate proofs, repeated
+        admissions and restarts that change nothing add no line. The owner sees
+        it through the existing ``attachment_restore_notice`` seam (its own
+        session, which it may VIEW); there is no prompt, action or notification.
+        """
+        session = str((receipt or {}).get("session_id") or self._session_id)
+        recorded = (receipt or {}).get("generation")
+        generation = recorded if type(recorded) is int else -1
+        key = (session, generation, outcome)
+        if key == self._team_follow_announced:
+            return
+        self._team_follow_announced = key
+        name = _notice_name(team)
+        copy = {
+            "updated": _attach_copy.team_follow_updated,
+            "reattached": _attach_copy.team_follow_reattached,
+            "pending": _attach_copy.team_follow_pending,
+        }.get(outcome, _attach_copy.team_follow_refused)(team=name)
+        self._team_follow_line = copy
+        self.attachment_restore_notice = render_resolved(copy)
+        if outcome in ("pending", "refused") and self.active_team is None:
+            # The owner admission refusal reuses this typed copy, never the
+            # legacy "/team" remedy: managed recovery needs no gesture.
+            self._unresolved_team_restore_copy = copy
+            self._attachment_refusal_detail = ""
+
+    def _reconcile_team_follow(self) -> None:
+        """Adopt a newly accepted team-follow publication at the owner seam.
+
+        Warm (team active) and still-bound-but-unresolved sessions both go
+        through ``restore_bound`` + ``attach_team(_verified_bound=True)`` — the
+        same transition and the same stored accepted image as a cold restore —
+        never ``/team`` and never ``explicit_local``. The chain file's stat is a
+        scan throttle only; the restore re-verifies everything.
+        """
+        authority = getattr(self, "_team_authority", None)
+        warm = (
+            authority is not None and authority.follow is not None and self.active_team is not None
+        )
+        if not warm and not (self._team_follow_state and self._unresolved_team):
+            return
+        teams = self.team_registry
+        directory = getattr(self._transcript, "directory", None)
+        if teams is None or directory is None:
+            return
+        from local_operator.network import team_follow_adoption as follow
+        from local_operator.network.move_team import (
+            TeamIdentityRefused,
+            follow_inputs_generation,
+            followed_receipt,
+            restore_bound,
+        )
+
+        name = self.active_team.name if warm and self.active_team else self._unresolved_team
+        try:
+            raw = authority.follow if warm and authority else followed_receipt(directory)
+            receipt = follow.parse_receipt(raw) if raw is not None else None
+        except follow.TeamFollowRefused:
+            receipt = None
+        if receipt is None:
+            return
+        # The retry key covers every input a refusal can depend on (chain file,
+        # binding, the role/team rows it names), not just the chain (review R7).
+        generation = (
+            *(follow.chain_generation(teams.config_dir, receipt) or (-1,)),
+            *follow_inputs_generation(teams.config_dir, directory),
+        )
+        if generation == self._team_follow_seen:
+            return
+        self._team_follow_seen = generation
+        tip: int | None = None
+        if warm:
+            try:
+                tip = follow.accepted_image(teams.config_dir, receipt)[0]
+            except follow.TeamFollowRefused:
+                tip = None
+            if tip == receipt.generation:
+                return  # Nothing newer accepted: keep the exact snapshot.
+        try:
+            if warm and tip is None:
+                raise TeamIdentityRefused(name, "team follow chain refused")
+            teams.refresh()
+            agents = self.agent_registry
+            if agents is not None:
+                agents.refresh_now()
+            team = restore_bound(directory, name, teams)
+            self._restoring_attachment = True
+            try:
+                self.attach_team(team, _verified_bound=True)
+            finally:
+                self._restoring_attachment = False
+        except TeamIdentityRefused as refusal:
+            state = refusal.follow_state or "refused"
+            self._team_follow_state = state
+            if not warm:
+                self._unresolved_team = name
+            self._note_team_follow(name, receipt.model_dump(mode="json"), state)
+            logger.debug("team follow adoption refused", exc_info=True)
+            return
+        self._team_follow_state = None
+        current = getattr(self, "_team_authority", None)
+        if current is None or not current.follow_advanced:
+            # Recovered without a new publication (a role row landed): the
+            # pending line is over and there is no update to announce.
+            self.attachment_restore_notice = ""
+
+    def _require_team_follow_handoff(self) -> None:
+        """Design §5 execution gate for a team-follow binding: deny without ordering.
+
+        Runs at the top of every turn (``_prompt_messages``: user prompts,
+        wakes, peer steer/idle deliveries all start there) before any provider
+        send or child start. The durable lifecycle/ordering check this needs
+        does not ship, so managed work is DENIED; an attach or sync success
+        never stands in for it. Unmanaged sessions return immediately.
+        """
+        directory = getattr(self._transcript, "directory", None)
+        from local_operator.network.move_team import managed_binding
+
+        # The DURABLE binding decides whether this session is managed, not the
+        # in-memory restore result: a registry gap at open leaves no follow
+        # state in memory while the receipt is on disk (review R3 / SEC M1).
+        on_disk = managed_binding(directory) if directory is not None else None
+        if on_disk is None and not _team_follow_in_memory(self):
+            return
+        self._reconcile_team_follow()
+        authority = getattr(self, "_team_authority", None)
+        receipt = authority.follow if authority is not None else None
+        name = (
+            self.active_team.name if self.active_team is not None else self._unresolved_team
+        ) or ""
+        from local_operator.session.errors import AttachmentUnavailable
+
+        if self._team_follow_state is not None or receipt is None:
+            raise AttachmentUnavailable(
+                team_restore_copy=(
+                    _attach_copy.team_follow_refused(team=_notice_name(name))
+                    if self._team_follow_state == "refused"
+                    else _attach_copy.team_follow_pending(team=_notice_name(name))
+                )
+            )
+        # The receipt is this session's own and verified: the ordering check
+        # itself is the same one the dispatch gate runs.
+        self._deny_unordered_managed_work()
+
+    def _deny_unordered_managed_work(self) -> None:
+        """The §5 gate at the HANDOFF itself: every provider send and child start.
+
+        Independent of turn admission (review R3): a path that reaches dispatch
+        without ``_require_team_follow_handoff`` (an auto-continuation, a future
+        opener) is still refused. Reads the binding ON DISK each time. A managed
+        binding (receipt or rebind marker) runs only when its receipt is this
+        session's own, the feature is on, and the durable ordering check passes;
+        with the flag off it refuses rather than running unmanaged. Unmanaged
+        sessions return without importing the follow module.
+        """
+        directory = getattr(self._transcript, "directory", None)
+        from local_operator.network.move_team import managed_binding
+
+        binding = managed_binding(directory) if directory is not None else None
+        if binding is None:
+            if not _team_follow_in_memory(self):
+                return
+            # Memory says managed but the disk shows nothing (the binding was
+            # deleted under a warm session): deny, never fall back to unmanaged
+            # (review round 2, REV MAJOR-A).
+            binding = {}
+        from local_operator.network import team_follow_adoption as follow
+        from local_operator.session.errors import AttachmentUnavailable
+
+        name = (
+            self.active_team.name if self.active_team is not None else self._unresolved_team
+        ) or str(binding.get("name") or "")
+        try:
+            receipt = follow.receipt_of(binding)
+            if receipt is None:
+                raise follow.TeamFollowRefused("a fresh checked bind is required here")
+            follow.require_own_session(receipt, cast(Path, directory))
+            if not follow.enabled():
+                raise follow.TeamFollowRefused("team follow is disabled on this device")
+            follow.require_handoff_ordering(receipt)
+        except (follow.ManagedExecutionDenied, follow.TeamFollowRefused) as error:
+            raise AttachmentUnavailable(
+                team_restore_copy=_attach_copy.team_follow_execution_blocked(
+                    team=_notice_name(name)
+                )
+            ) from error
+
     def _retry_bound_team_for_admission(self) -> None:
         """Consume a new definition or receipt generation, not a new authorization."""
+        if self._team_follow_state is not None:
+            # Team follow has its own proof-based recovery; never the move or
+            # local-instruction retries below.
+            self._reconcile_team_follow()
+            return
         move = self._pending_moved_team
         local = self._pending_local_instructions if move is None else None
         pending = move or local
@@ -11581,7 +11970,9 @@ class Session:
             if isinstance(error, TeamIdentityRefused):
                 from local_operator.notifications.team_restore import refusal_cause
 
-                self._remember_team_restore_refusal(pending.team, refusal_cause(error))
+                self._remember_team_restore_refusal(
+                    pending.team, refusal_cause(error), revision=error.restore_revision
+                )
             # Existing owner admission still returns AttachmentUnavailable. No
             # name-only fallback, grandfathering or sync request from this path.
             logger.debug("bound attachment still unavailable at admission", exc_info=True)
@@ -11731,8 +12122,8 @@ class Session:
         )
         if team_done and pending_team:
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
+            self._unresolved_team_notice = None
         if agent_done and pending_agent:
             self._unresolved_agent = ""
         if team_done and agent_done:
@@ -12997,6 +13388,9 @@ class Session:
             from local_operator.session.errors import AttachmentUnavailable
 
             raise AttachmentUnavailable()
+        # Team follow: refuse a managed turn at admission, before the user's
+        # message is journaled, not only inside ``_prompt_messages``.
+        self._require_team_follow_handoff()
         # THE PROBE COMES FIRST, ahead of anything that can touch the disk or a
         # human. Expansion reads every referenced file and can raise a live
         # approval card, so with the probe below it a caller that arrives
@@ -19700,6 +20094,18 @@ class Session:
             raise ValueError("economic_compaction_enabled must be a bool")
         self._economic_compaction_enabled = enabled
 
+    def set_ephemeral_sandbox_deletes(self, enabled: bool) -> None:
+        """Opt an isolated disposable sandbox host out of interactive delete review.
+
+        Host-code-only (never config-driven or model-callable). Interactive
+        sessions default to ``False``; when ``True``, CRITICAL/credential/
+        policy-write/cleanup-hold guardrails remain enforced, and only the
+        interactive human-``ask`` delete review judge is bypassed.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("ephemeral_sandbox_deletes must be a bool")
+        self._ephemeral_sandbox_deletes = enabled
+
     def _has_active_scoped_request_budget(self) -> bool:
         """Whether this session currently has any active bounded request budget."""
         local_budgets = getattr(self, "_scoped_request_budgets", None)
@@ -20459,6 +20865,86 @@ class Session:
         if admission is None or admission != self._owner_turn_admission:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
+
+    def _plugin_setup_authority(
+        self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
+    ) -> str:
+        """Use the current local owner's own request, not model assent or history."""
+        if not self._owner_prompt_consent or not self._profile_owner_consent():
+            return "not_requested"
+        if not self._local_plugin_setup_host or self._run_input_surface not in {"desktop", "tui"}:
+            return "local_browser_required"
+        if (
+            not self._has_local_foreground_approval_input()
+            or self._run_last_trigger != TRIGGER_TYPED
+            or not self._run_owner_texts
+            or self._run_owner_turn_admission is None
+            or self._run_owner_turn_admission != self._owner_turn_admission
+            or self._job_id is not None
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+        ):
+            return "not_requested"
+        from local_operator.classification.plugin_setup import requested_plugin_setup
+        from local_operator.guardrails.provenance import session_lineage
+
+        query = self._run_owner_texts[-1]
+        requested = requested_plugin_setup(query).get(plugin_id)
+        if requested is None:
+            return "not_requested"
+        expected_op = "install" if requested.action == "install" else "connect"
+        if operation != expected_op or add_account != (requested.action == "add"):
+            return "not_requested"
+        if requested.bundles != frozenset(bundles):
+            return "not_requested"
+        # An agent-opened session can otherwise carry a seemingly typed turn.
+        # Use the same durable lineage proof as the owner-turn witness.
+        _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
+        return "allowed" if operator_opened else "not_requested"
+
+    def _native_plugin_mount(self, plugin_id: str, activate: bool) -> str:
+        manager = self.mcp_manager
+        if manager is not None:
+            return manager.native_plugin_mount(plugin_id, activate)
+        task = self.native_plugin_mcp_wiring
+        return "starting" if task is not None and not task.done() else "unavailable"
+
+    async def _await_native_plugin_mcp(self, signal: AbortSignal | None) -> None:
+        task = self.native_plugin_mcp_wiring
+        if self.mcp_manager is not None or task is None or task.done():
+            return
+        from local_operator.session.declared_mcp_ready import (
+            DECLARED_MCP_READY_TIMEOUT_S,
+        )
+
+        # Reuse the existing first-turn MCP readiness budget. Timeout or Stop
+        # ends only this wait; the published runtime continues its own wiring.
+        stop = asyncio.create_task(signal.wait()) if signal is not None else None
+        try:
+            await asyncio.wait(
+                {task, stop} if stop is not None else {task},
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=DECLARED_MCP_READY_TIMEOUT_S,
+            )
+        finally:
+            if stop is not None:
+                stop.cancel()
+
+    async def _native_plugin_oauth_waiting(self, plugin_id: str, tool_call_id: str) -> None:
+        provider = "Gmail" if plugin_id == "google-workspace" else "Outlook"
+        key = (
+            _nt.plugin_oauth_waiting_desktop
+            if self._run_input_surface == "desktop"
+            else _nt.plugin_oauth_waiting_tui
+        )
+        await self._emit(
+            _notice(
+                key(provider=provider),
+                kind="info",
+                attention="user_action",
+                tool_call_id=tool_call_id,
+            )
+        )
 
     def _profile_owner_consent(self) -> bool:
         """Only a top-level owner's clean run may authorize account writes."""
@@ -25131,6 +25617,7 @@ class Session:
             self._active_route = None
             self._active_route_reason = None
             if had_fallback:
+                self._images_accepted_live_route = None
                 self._dispatched_reminder_wire.clear()
                 self._todo_render_origins.clear()
             await self._persist_active_route(self._model)
@@ -25178,6 +25665,7 @@ class Session:
         ):
             # Settling onto a different serving model starts a new provider
             # cache namespace; drop pinned reminder wire state from the old one.
+            self._images_accepted_live_route = None
             self._dispatched_reminder_wire.clear()
             self._todo_render_origins.clear()
         await self._persist_active_route(self._model)
@@ -25613,6 +26101,9 @@ class Session:
         from local_operator.guard.session_scope import require_session_writable
 
         require_session_writable(self._config_dir, self._session_id)
+        # Team follow (slice 1B): a managed binding cannot start work until the
+        # design §5 handoff ordering check exists. No-op for unmanaged sessions.
+        self._require_team_follow_handoff()
         # Sampled BEFORE the lock wait, so it dates this work's ARRIVAL rather
         # than the moment it reached the front of the queue. An abort landing
         # during the wait therefore bumps the epoch past this sample, which is
@@ -27355,6 +27846,10 @@ class Session:
                     # frame. Refuse dispatch, rather than just stopping future
                     # transforms after these bytes have crossed the boundary.
                     raise RuntimeError("bridge body authority changed before dispatch")
+                # PROVIDER SEND is a design §5 handoff (review R3): checked here,
+                # per round-trip, so no opener or continuation can reach the
+                # model under a managed binding without the ordering check.
+                self._deny_unordered_managed_work()
                 request = request.model_copy()
                 if getattr(self, "_required_image_evidence", False):
                     request.required_image_count = sum(
@@ -27530,6 +28025,42 @@ class Session:
                                     await self._settle_held_job_results(carried_job_ids)
                                     carried_job_ids.clear()
                             if (
+                                isinstance(event, StreamEndEvent)
+                                and event.stop_reason in ("toolUse", "stop")
+                                and event.error is None
+                                and not self._images_rejected
+                                and self._active_fallback is None
+                                and (request.model.provider, request.model.model_id)
+                                == (self._model.provider, self._model.model_id)
+                                and (
+                                    event.usage is None
+                                    or (
+                                        (
+                                            not event.usage.provider
+                                            or event.usage.provider == self._model.provider
+                                        )
+                                        and (
+                                            not event.usage.model_id
+                                            or event.usage.model_id == self._model.model_id
+                                        )
+                                    )
+                                )
+                            ):
+                                from local_operator.providers.image_rejection import (
+                                    with_rejected_images_replaced,
+                                )
+
+                                delivered = with_rejected_images_replaced(request)
+                                if any(
+                                    isinstance(block, ImageContent)
+                                    for msg in delivered.messages
+                                    for block in msg.content
+                                ):
+                                    self._images_accepted_live_route = (
+                                        self._model.provider,
+                                        self._model.model_id,
+                                    )
+                            if (
                                 binding is not None
                                 and evidence is not None
                                 and isinstance(event, StreamEndEvent)
@@ -27637,6 +28168,7 @@ class Session:
                 guard_judge=self._guard_judge,
                 guard_judge_forked=self._guard_judge_forked,
                 guard_override_authorised=lambda: frozenset(self._guard_authorised_loosenings),
+                guard_ephemeral_sandbox_deletes=bool(self._ephemeral_sandbox_deletes),
                 # The request render, not the bare one: the stored-location
                 # hints for the turn's images ride the wire from HERE and from
                 # ``_read_only_prompt`` — the same function, so the aside
@@ -29316,6 +29848,18 @@ class Session:
             note_waiting=self._note_waiting,
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
+            plugin_setup_authority=(
+                self._plugin_setup_authority
+                if self._owner_prompt_consent
+                and not self._parent_session_id
+                and self._job_id is None
+                and self._confinement_root is None
+                and self._shell_write_root is None
+                else None
+            ),
+            native_plugin_mount=self._native_plugin_mount,
+            await_native_plugin_mcp=self._await_native_plugin_mcp,
+            native_plugin_oauth_waiting=self._native_plugin_oauth_waiting,
             cwd=self._cwd,
             # This builder is the real per-turn host boundary, including child
             # sessions. Repeated provider/tool batches share this one context;
@@ -30020,6 +30564,21 @@ class Session:
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
         verifier_model = self._resolve_verifier_model(reasoning_effort)
+        primary_route = (self._model.provider, self._model.model_id)
+        if (
+            self._active_fallback is None
+            and not self._images_rejected
+            and self._images_accepted_live_route == primary_route
+            and self._model.supports_images
+            and not self._model.supports_images_stated
+        ):
+            base_model = verifier_model if verifier_model is not None else self._model
+            if (
+                (base_model.provider, base_model.model_id) == primary_route
+                and base_model.supports_images
+                and not base_model.supports_images_stated
+            ):
+                verifier_model = base_model.model_copy(update={"supports_images_stated": True})
         try:
             try:
                 job_id = run_subagent(
@@ -40310,6 +40869,10 @@ class Session:
         Safe to call mid-turn, and the pairing below is what makes that true —
         see :meth:`_wire_legal_snapshot`.
         """
+        # An aside is a provider send under this session's (possibly managed)
+        # team context: the same §5 gate as a turn's send (review round 2,
+        # SEC MINOR-6). A no-op for unmanaged sessions.
+        self._deny_unordered_managed_work()
         blocks, messages = await self._read_only_prompt(turns)
         request = ChatRequest(
             model=self._model,

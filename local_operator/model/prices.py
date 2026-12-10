@@ -208,6 +208,13 @@ _PRICE_CATALOGUE_KEYS: dict[str, tuple[str, ...]] = {
     # falls through to the OpenRouter leg and then the registry — which is
     # why the registry rows carry Meta's published prices outright.
     "meta-muse": ("meta",),
+    # The pay-as-you-go Meta Model API reads the SAME models.dev key (same
+    # bare ids, Meta's Standard-mode per-token table), but it is NOT in
+    # ``_PLAN_BILLED_KEYS``: a PAYG call is billed per token, so a stated zero
+    # there would be a real quoted zero. The shipped ``meta`` registry rows are
+    # fully priced, so this leg only prices an id discovery surfaced first
+    # (a new point release). Contributor ids are never offered on ``meta``.
+    "meta": ("meta",),
 }
 
 #: The models.dev keys whose ``0/0`` means "billed in plan credits", NOT "free".
@@ -266,6 +273,12 @@ OPENROUTER_NAMESPACE: dict[str, str] = {
     # note Wonder is ``meta/muse-wonder`` there, without the ``-1.0`` the
     # first-party id carries, so that one spelling is the registry's job).
     "meta-muse": "meta",
+    # Same namespace for the PAYG route; the per-token rates are the same
+    # Standard-mode table (verified against GET /api/v1/models, 2026-12-09:
+    # ``meta/muse-spark-1.3`` at $1.25/$4.25). Note ``meta/muse-ember`` and
+    # ``meta/muse-wonder`` are un-versioned there, so 1.x ids miss this leg
+    # and the shipped rows answer.
+    "meta": "meta",
 }
 
 #: The OpenRouter document's name in the catalogue cache, for the keyless read

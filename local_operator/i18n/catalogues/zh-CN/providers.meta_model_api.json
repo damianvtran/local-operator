@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "粘贴按量付费的Meta Model API密钥",
+  "providers.meta_model_api.login.picker_description": "粘贴Meta Model API密钥",
+  "providers.meta_model_api.key.subscription_key": "这是Muse Code订阅密钥。Meta Model API需要从Meta Model API控制台获取的按量付费密钥；Muse Code订阅请使用/login meta-muse。",
+  "providers.meta_model_api.key.missing": "未设置Meta Model API密钥。请运行/login meta或设置META_API_KEY。",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API未接受此API密钥（HTTP {status}）。请检查密钥，或重新运行/login meta。",
+  "providers.meta_model_api.inference.rate_limited": "此团队已达到Meta Model API速率限制（HTTP 429）。请稍后重试，或切换到已配置的备用模型。",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API拒绝了此请求。请勿原样重试：请修改请求，或用/model选择其他模型。",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API拒绝了此请求。请勿原样重试：请修改请求，或用/model选择其他模型。详情：{details}。",
+  "providers.meta_model_api.inference.context_too_long": "此对话超出了模型的上下文窗口。请缩短对话上下文或开始新对话。",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API未能完成请求（HTTP {status}）。",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API未能完成请求。",
+  "providers.meta_model_api.inference.connection_failed": "无法连接到Meta Model API。",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API在完成前就结束了响应。",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API仅支持自动选择工具。",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API不支持自定义工具。",
+  "providers.meta_model_api.inference.contributor_refused": "lop不提供Meta Model API的Contributor模式模型：这类模型允许Meta使用你的提示词和回复来训练其模型。请用/model选择Standard模式模型。"
+}

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "session.attachment",
-  "history_sha256": "3e3dea396daa592f7e9531b7f829fb704da077aa09011f190758b7ad214d5d8a",
+  "history_sha256": "0b67c81b2567634ce58671b22bcdcb73f64b62e5150996fe970f0eab24833f95",
   "entries": [
     {
       "locale": "vi",
@@ -111,6 +111,61 @@
       "keys_reviewed": [
         "session.attachment.team_restore_unverified"
       ]
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.attachment",
+      "source_sha256": "786b90b77f6562f4a9a3b2bfe32a1017ddc286026e7d49bcf93546d2b4383b88",
+      "context_sha256": "446142f39cb665ad5e0eb3144de6e19394a45bfec8a28b2f609cf5403253817a",
+      "target_sha256": "ef7554481be3bec6a695433ef424a1462b9da022da424b8e305590b070757931",
+      "translator": {
+        "agent": "i18n-translator (job 9068976cdee8; commit 71e47f0d81f3)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed_here",
+        "session.attachment.team_authority_missing"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 5c1e42a89a0d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
+      "note": "Retained independent Wave 1 semantics, verified exact unchanged catalogue bytes and two-key parity in Wave 2. Distinct dated change and unverified authority; literal /team token and preformatted UTC preserved."
+    },
+    {
+      "locale": "vi",
+      "namespace": "session.attachment",
+      "source_sha256": "e91e8231c0799239a6d8d8789833f41e1a63c0d9225d57cee83775b715c709cf",
+      "context_sha256": "7bdc757f1192d195d3de3ecd8460b12b0f58490195342f9b76131c44cb166221",
+      "target_sha256": "43a4958044f11303daff0692a2ec8fcb4e8c2fa9532699b840718f381249422e",
+      "translator": {
+        "agent": "i18n-translator (c5a91f643418; commits 425601d45c4c + fr/ru audit fixes)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_follow_pending",
+        "session.attachment.team_follow_updated",
+        "session.attachment.team_follow_reattached",
+        "session.attachment.team_follow_refused",
+        "session.attachment.team_follow_execution_blocked"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 3eddd953d46b)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "425601d45c4c337f36bf4de9518f0ff7897acc64",
+      "note": "Wave 1 independent audit, 5 new team_follow_* keys: {team} once, no bidi controls, no click/command/retry implied; team, re-attach, verify and owner terms match the catalogue; unchanged keys byte-identical. 0 BLOCKER/MAJOR; minors/nits deferred in PR thread."
     }
   ]
 }

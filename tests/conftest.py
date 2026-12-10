@@ -50,6 +50,10 @@ import pytest
 #: variable names a session, window, socket, directory or credential.
 _AMBIENT_VARS = (
     "LOCAL_OPERATOR_CONFIG_DIR",
+    # Native plugin setup must not mistake the test runner's inherited GUI
+    # session for a synthetic local owner/browser endpoint.
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
     # The community pilot switch (``community.community_enabled``). Inherited
     # from a pilot machine's shell it would light ``/v1/desktop/community/*``,
     # the relay door and ``features.community`` in every cell, so the dark-by-
@@ -2958,6 +2962,10 @@ def _reset_library_indexer_after_test() -> Iterator[None]:
     if library_store is not None and getattr(library_store, "_KEEPERS", None):
         with _suspend_test_cache_recording("local_operator.library.store"):
             library_store.release_keepers()
+    library_metadata: Any = sys.modules.get("local_operator.library.metadata")
+    if library_metadata is not None and getattr(library_metadata, "_KEEPERS", None):
+        with _suspend_test_cache_recording("local_operator.library.metadata"):
+            library_metadata.release_keepers()
 
 
 @pytest.fixture(autouse=True)

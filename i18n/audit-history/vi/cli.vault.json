@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.vault",
-  "history_sha256": "2c55797df50cb4cd0031243cb4ae6f2fea9139ba46e5191db54a9ebc91341195",
+  "history_sha256": "46518dd53c9e94ab068754f38022d2f25cdb9d96e96d5cee032f124a677308d8",
   "entries": [
     {
       "locale": "vi",
@@ -66,6 +66,71 @@
       },
       "status": "passed",
       "note": "Independent round-3 delta audit (not the translator) of cli.vault at source hash f984257db196 after remediation 9d46fbe9421 (supersedes the 3241500 row at the old hash). Scope: ONE new key, cli.vault.title_bare; the other 31 keys are byte-unchanged since 3241500 (git diff shows only the added line in every locale) and carry the round-1 (0753443) and round-2 (3241500) audits — transitive coverage, no full re-audit claimed. Checks: key set/order parity with en; no placeholders in source or translation; 'Radient Vault' verbatim; NFC, no bidi/zero-width controls; context-note rule verified mechanically — the translation equals this locale's cli.vault.title with exactly ' · {org}' removed, so the bare and org-qualified headings read identically. Accuracy/idiom/register inherit the round-2-audited title wording. 0 findings. Unresolved blocker/major: 0. The commit's invalid_id text is the INVALID_ID constant in local_operator/vault_agent/resolve.py, a model-facing tool refusal (English by design per that module's docstring and the glossary §1 model-facing rule), not a catalogue key, so it is out of scope. Single independent audit pass by a different agent on the same model family as the translator (anthropic/claude-opus-5-5); no cross-model second audit; no native-speaker or rendered-frame certification."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.vault",
+      "source_sha256": "5935a4132504cb0fe3b7d0fa8243ca271045c8f443d150d0723e48b8a2db9d83",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session_id": "0ad4b34668f9",
+        "fallback": null
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session_id": "e2287e75ca78",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0,
+        "report_sha256": "c530e007c1e0855456eb3631e8c762650308b544f9dd5e4d0200ad268ed629ab"
+      },
+      "status": "passed",
+      "note": "Copy and independent safety audits passed. Render proof: FR 92x25 PTY timeout, zh-TW to EN fallback, UR browser 400 (RTL, LTR command). Representative synthetic runs; not all locales/states, Urdu terminal shaping, packaged or live Vault.",
+      "metadata": {
+        "target_sha256": "62ede1fed4f5971f939e33a5ad07618c2298b9929ad3d6a3c7a77b47aced7997",
+        "source_context_sha256": "fea2d2cd1eab38bb83f6637ddbeb4724c6542663599c686e828781e5512972c3",
+        "safety_auditor": {
+          "agent": "i18n-auditor",
+          "model": "openai/gpt-6.2-sol",
+          "date": "2026-12-10",
+          "session_id": "425419f66dbf",
+          "fallback": null,
+          "result": "passed",
+          "findings": 0,
+          "report_sha256": "f3e43f5dd2d68eb832a36eb7efbe5283782a90c278e3697261fb3555ed0f3316"
+        },
+        "round": 2,
+        "audited_added_keys": 22,
+        "carried_unchanged_keys": 32,
+        "evidence_scope": "copy-audits-and-representative-runtime-rendering",
+        "render_evidence": {
+          "producer_session_id": "8f98387dacd5",
+          "verified_utc_date": "2026-12-10",
+          "verification": "Primary auditor opened both frames and the CLI transcript, compared all SHA-256 hashes to producer pins, and reviewed the parent-reported browser geometry and fixture provenance.",
+          "artifacts": [
+            {
+              "name": "vault-fr-cli-timeout.png",
+              "sha256": "d69215489ae4e089404e6044e02fd0a5142eb4933223d83c47057f158737cc5d",
+              "observation": "FR actual 92x25 PTY, offscreen reconstruction. Wrap crosses connect; transcript confirms full command."
+            },
+            {
+              "name": "vault-cli-localized-proof.log",
+              "sha256": "25cb41397f87a529108ee1ea14cc3f0d2e4acba2a7c9d4c5daa2a7de736dff62",
+              "observation": "Real CLI: FR and unsupported zh-TW to EN read-only timeout, exit 1 each, synthetic and no credentials."
+            },
+            {
+              "name": "vault-ur-callback-failure.png",
+              "sha256": "f57bfad012b572ac89672645683c2c167a6b2b40077aa6781b2515d01fa66365",
+              "observation": "Real browser: HTTP 400 invalid receipt. Parent measured lang=ur, dir=rtl, code dir=ltr, unicode-bidi:isolate, 187.84 x 15 px."
+            }
+          ],
+          "fixture_limits": "Synthetic read-only, not packaged or live Vault. Production locale resolution unchanged; generated key functions loaded in memory. Not full locale/state coverage or Urdu terminal shaping."
+        }
+      }
     }
   ]
 }

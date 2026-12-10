@@ -3118,6 +3118,14 @@ def _make_runner(
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
 
+        # CHILD START is a design §5 handoff (review R3): a parent bound to a
+        # team-follow binding starts no child until the durable ordering check
+        # exists. Read from the parent's on-disk binding, independent of the
+        # turn admission gate; covers hub resume, which re-enters here.
+        deny_managed = getattr(parent_session, "_deny_unordered_managed_work", None)
+        if callable(deny_managed):
+            deny_managed()
+
         try:
             child = await _build_child_session(
                 label=label,

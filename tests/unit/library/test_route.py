@@ -591,3 +591,57 @@ async def test_an_empty_library_answers_ready_not_building(api) -> None:
     assert response.status_code == 200, response.text
     page = response.json()["result"]
     assert page["state"] == "ready" and page["rows"] == [] and page["total"] == 0
+
+
+async def test_ooxml_thumbnail_route_and_additive_preview_fields(api) -> None:
+    """HTTP listing exposes additive preview fields and /thumbnail streams cached OOXML WebP."""
+    from local_operator.library import indexer
+    from local_operator.library.store import LibraryStore
+    from tests.unit.library.test_previews import _make_pptx
+    from tests.unit.library.test_store import session, write_rows
+
+    client, root = api
+    deck = root.parent / "launch.pptx"
+    _make_pptx(deck, with_thumb=True)
+    plain = root.parent / "no_thumb.pptx"
+    _make_pptx(plain, with_thumb=False)
+    session(
+        root,
+        SESSION,
+        write_rows("w1", 1.0, deck) + write_rows("w2", 2.0, plain),
+    )
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    with store.read() as conn:
+        ids = {
+            r["derived_name"]: r["asset_id"]
+            for r in conn.execute("SELECT asset_id, derived_name FROM idx_assets")
+        }
+    asset_id = ids["launch.pptx"]
+    plain_id = ids["no_thumb.pptx"]
+
+    # Before preview extraction caches the embedded thumbnail, /thumbnail returns 404.
+    before = await client.get(f"/v1/desktop/library/assets/{asset_id}/thumbnail?w=480")
+    assert before.status_code == 404
+
+    assert store.ensure_preview(asset_id) is True
+    assert store.ensure_preview(plain_id) is True
+
+    # PPTX without an embedded docProps/thumbnail stays 404 even after extraction.
+    plain_thumb = await client.get(f"/v1/desktop/library/assets/{plain_id}/thumbnail?w=480")
+    assert plain_thumb.status_code == 404
+
+    after_list = await client.get("/v1/desktop/library/assets?scope=all")
+    assert after_list.status_code == 200, after_list.text
+    rows = {r["derived_name"]: r for r in after_list.json()["result"]["rows"]}
+    preview = rows["launch.pptx"]["preview"]
+    assert preview["has_thumbnail"] is True
+    assert preview["pages"] == 2
+    assert preview["meta"]["format"] == "pptx"
+    assert preview["snippet"]
+    assert rows["no_thumb.pptx"]["preview"]["has_thumbnail"] is False
+
+    thumb = await client.get(f"/v1/desktop/library/assets/{asset_id}/thumbnail?w=480")
+    assert thumb.status_code == 200, thumb.text
+    assert thumb.headers["content-type"].startswith("image/webp")
+    assert len(thumb.content) > 0

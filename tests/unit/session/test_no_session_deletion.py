@@ -2509,6 +2509,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.unlink",
         "that temp FILE, only while the write above is failing",
     ),
+    (
+        "local_operator/mcp/config.py::_McpScopeSavepoint.restore",
+        "<path>.unlink",
+        "only the new mcp.json FILE named by _scope_path, after matching its published bytes "
+        "under the profile lock and proving there was no previous file",
+    ),
     # The daemon's file-descriptor limits record (`mobile/fdlimit.py`), read back
     # by `lop mobile doctor`. `record` writes `<path>.tmp` then atomically replaces
     # `limits_path()`, which takes NO arguments and is always
@@ -2904,14 +2910,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "removes its own fold-on-open temp FILE (transcript.jsonl.fold), never a directory",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_publish_claim",
         "os.replace",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "synced .execution-lease.<generation>.tmp FILE -> .execution-lease FILE in the same "
+        "session directory, only under the recovery lock after rechecking the exact dead claim",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_stage_claim",
         "<path>.unlink",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "unlinks only its O_EXCL-created .execution-lease.<generation>.tmp FILE, never the "
+        "session directory or the lease pathname; not called after rename consumes the stage",
     ),
     # -- in-memory .replace(), not the filesystem ---------------------------
     (
@@ -4359,6 +4367,19 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.remove",
         "list.remove on the IN-MEMORY schedule list when it exceeds the cap; no path",
     ),
+    # Team follow (#5060): ``_durable_bytes`` writes one chain FILE under
+    # ``<config>/team-follow/`` (never under sessions/) by tmp-file -> file
+    # replace, and unlinks only its own failed temp FILE.
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "os.replace",
+        "atomic tmp->file write of <config>/team-follow/<chain>.json; no session path",
+    ),
+    (
+        "local_operator/network/team_follow_adoption.py::_durable_bytes",
+        "<path>.unlink",
+        "removes its own failed temp FILE beside <config>/team-follow/<chain>.json",
+    ),
     # The sidebar's deliberate-unpin ledger: a FILE beside the pin index under
     # the config root. Emptying the set removes that file; the replace is the
     # same tmp-file->file atomic write its sibling ``_write_pins`` is allowed.
@@ -4408,6 +4429,37 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "WebP under <config>/cache/library/thumbs); never sessions/",
     ),
     (
+        "local_operator/library/store.py::LibraryStore.ensure_thumbnail",
+        "<path>.rmdir",
+        "non-recursive rmdir of the empty 2-char shard dir created under "
+        "<config>/cache/library/thumbs/<shard>/ on a failed encode; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "os.replace",
+        "publishes atomic.unique_temp OOXML thumbnail FILE under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "<path>.unlink",
+        "removes only its OWN failed-encode temp (atomic.unique_temp) under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.unlink",
+        "removes only non-symlink unreferenced thumbnail files whose resolved path "
+        "stays strictly inside <config>/cache/library/thumbs and older than grace_s; "
+        "never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.rmdir",
+        "non-recursive rmdir of empty non-symlink 2-char shard directories strictly "
+        "inside <config>/cache/library/thumbs; never sessions/",
+    ),
+    (
         "local_operator/library/store.py::LibraryStore._swap_in_database",
         "os.replace",
         "a fresh copy of <config>/library/library.sqlite3 replaces the unreadable "
@@ -4418,6 +4470,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "removes the old file's stale -wal/-shm siblings BEFORE the replace "
         "(after it they would attach to the new file); never sessions/",
+    ),
+    (
+        "local_operator/library/metadata.py::drop_foreign_siblings",
+        "<path>.unlink",
+        "removes only the -wal/-shm siblings of <config>/library/library.sqlite3, and "
+        "only when the opened file is not in WAL mode, asked under its exclusive lock "
+        "(they then belong to a file that path used to name); never sessions/",
     ),
     (
         "local_operator/library/store.py::LibraryStore._clean_stale_rebuilds",
@@ -4883,10 +4942,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
     # -- Radient Vault agent grant cache --------------------------------------
-    # ``vault_agent/eligibility.py`` writes through the hub record's writer above
-    # (no replace of its own). Each unlink helper removes ONE fixed file under
-    # ``<config>/vault/`` (``vault_dir`` + a module constant): no caller-supplied
-    # path, so no session directory is reachable.
+    # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
+    # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``
+    # + a module constant), never a session ID or transcript. Unlink refuses a
+    # directory and does not follow a leaf symlink.
     (
         "local_operator/vault_agent/eligibility.py::clear_grant",
         "<path>.unlink",
@@ -4898,14 +4957,21 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/vault/enrollment.json record on disconnect/re-enrol",
     ),
     (
+        "local_operator/vault_agent/eligibility.py::clear_device_access",
+        "<path>.unlink",
+        "Removes only <config>/vault/agent_access.json and <config>/vault/enrollment.json "
+        "under one grant lock on disconnect",
+        2,
+    ),
+    (
         "local_operator/vault_agent/eligibility.py::clear_eligibility",
         "<path>.unlink",
         "Removes the fixed <config>/vault/eligibility.json cache after v2.1 enrolment",
     ),
     (
-        "local_operator/vault_agent/eligibility.py::set_local_stop",
+        "local_operator/vault_agent/eligibility.py::_set_local_stop_unlocked",
         "<path>.unlink",
-        "Removes the fixed <config>/vault/local_stop.json marker when resuming locally",
+        "Removes only <config>/vault/local_stop.json on local resume or disconnect",
     ),
     (
         "local_operator/hub_sync/skill_bundle.py::extract_archive",
@@ -5717,7 +5783,9 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript.py::Transcript._replace_file",  # tmp -> transcript
         # fold-on-open tmp FILE -> transcript.jsonl in the same session directory
         "local_operator/session/transcript.py::Transcript._rewrite_without_lines",
-        "local_operator/session_lease.py::acquire_session_lease",  # tmp -> lease FILE
+        # Same-directory .execution-lease.<generation>.tmp FILE -> .execution-lease FILE;
+        # destination must still contain the rechecked dead claim under the recovery lock.
+        "local_operator/session_lease.py::_publish_claim",
         # The handoff journal: a tmp FILE -> ``<config>/network/pending-move.json``.
         # Its receiver is that file, and the move's own reader turns a missing one
         # into "no handoff in flight".

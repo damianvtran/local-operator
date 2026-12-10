@@ -318,32 +318,38 @@ def _hwm_lock_path(config_dir: Path) -> Path:
 
 
 @contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Portable process lock on a dedicated file that is never replaced or unlinked."""
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows xplat lock
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def _hwm_lock(config_dir: Path) -> Iterator[None]:
     """Serialize read-modify-write of ``trust_hwm.json`` across threads and processes (S-5)."""
 
-    lock_path = _hwm_lock_path(config_dir)
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _HWM_THREAD_LOCK:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if os.name == "nt":  # pragma: no cover - Windows xplat lock
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with _HWM_THREAD_LOCK, _file_lock(_hwm_lock_path(config_dir)):
+        yield
 
 
 def _parse_optional_rfc3339(data: Mapping[str, Any], key: str) -> str | None:
@@ -1054,6 +1060,7 @@ class TrustAnchor:
         eid: str | None = None,
         row_rev: int | None = None,
         ae: int | None = None,
+        persist_hwm: bool = True,
     ) -> None:
         if krl_epoch > bootstrap.krl.krl_epoch:
             raise TrustError(
@@ -1087,7 +1094,7 @@ class TrustAnchor:
             eid=eid,
             row_rev=row_rev,
             ae=ae,
-            persist=True,
+            persist=persist_hwm,
         )
 
     def verify_intake_receipt(
@@ -1276,11 +1283,6 @@ class TrustAnchor:
         except ValueError as exc:
             raise TrustError("trust_invalid_object", "Invalid ledger string in challenge.") from exc
         ae = _parse_u64(raw, "ae")
-        if ae != expected_ae:
-            raise TrustError(
-                "trust_invalid_object",
-                f"Challenge ae {ae} does not match expected endpoint epoch {expected_ae}.",
-            )
         de_epoch = _parse_u64(raw, "de")
         dg_epoch = _parse_u64(raw, "dg")
         krl_epoch = _parse_u64(raw, "krl_epoch")
@@ -1322,7 +1324,12 @@ class TrustAnchor:
             config_dir=config_dir,
             eid=eid,
             ae=ae,
+            persist_hwm=ae == expected_ae,
         )
+        if ae != expected_ae:
+            # Only current, cryptographically bound evidence can diagnose a stale local
+            # activation. A refusal never advances the device epoch or authorizes an op.
+            raise TrustError("trust_endpoint_epoch_mismatch", "Challenge endpoint epoch mismatch.")
         return VerifiedChallenge(
             challenge_id=challenge_id,
             op_kind=op_kind,

@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "cuộc trò chuyện này được liên kết với một dự án nên không thể chuyển thành tạm thời — hãy hủy liên kết trước",
   "tui.notices.temporary_deleted": "cuộc trò chuyện tạm thời {session_id} đã bị xóa sau khi không hoạt động. Bắt đầu cuộc mới: lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [tin nhắn] bắt đầu một cuộc trò chuyện tạm thời, không lưu vào lịch sử và bị xóa khi không hoạt động",
-  "tui.notices.temporary_refused": "cuộc trò chuyện này không thể chuyển thành tạm thời: {reason}"
+  "tui.notices.temporary_refused": "cuộc trò chuyện này không thể chuyển thành tạm thời: {reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}: Hoàn tất đăng nhập trên trình duyệt. Để hủy, chọn “Dừng” tại đây.",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}: Hoàn tất đăng nhập trên trình duyệt. Nhấn Ctrl+C tại đây để hủy.",
+  "tui.notices.plugin_oauth_not_completed": "Không thể hoàn tất đăng nhập. Đóng thẻ này và quay lại Local Operator."
 }

@@ -162,18 +162,26 @@ def _match_indexes() -> tuple[
     dict[str, PluginManifest],
     dict[str, PluginManifest],
     dict[str, PluginManifest],
+    dict[str, PluginManifest],
 ]:
+    by_endpoint: dict[str, PluginManifest] = {}
     by_host: dict[str, PluginManifest] = {}
     by_package: dict[str, PluginManifest] = {}
     by_name: dict[str, PluginManifest] = {}
 
     for plugin in load_curated_catalog():
-        by_name[_normalize_slug_key(plugin.id)] = plugin
-        if plugin.mcp is not None:
-            by_name.setdefault(_normalize_slug_key(plugin.mcp.server_name), plugin)
-            host = _normalize_host(plugin.mcp.url)
-            if host:
-                by_host.setdefault(host, plugin)
+        endpoint = plugin.mcp.url if plugin.mcp is not None else None
+        host = _normalize_host(endpoint)
+        # A shared website domain is not a dedicated MCP host. If requested,
+        # infer OAuth only for the actual endpoint, not an unrelated URL or name.
+        if endpoint and plugin.match_exact_endpoint:
+            by_endpoint.setdefault(endpoint.rstrip("/"), plugin)
+        else:
+            by_name[_normalize_slug_key(plugin.id)] = plugin
+            if plugin.mcp is not None:
+                by_name.setdefault(_normalize_slug_key(plugin.mcp.server_name), plugin)
+                if host:
+                    by_host.setdefault(host, plugin)
         for host in plugin.match_hosts:
             h = host.strip().lower()
             if h:
@@ -182,7 +190,7 @@ def _match_indexes() -> tuple[
             p = pkg.strip().lower()
             if p:
                 by_package.setdefault(p, plugin)
-    return by_host, by_package, by_name
+    return by_endpoint, by_host, by_package, by_name
 
 
 def match_server_to_catalog(
@@ -195,11 +203,14 @@ def match_server_to_catalog(
     """Match an external or existing MCP server config against the curated catalog.
 
     Match precedence:
-    1. Exact hostname match against ``match_hosts`` / curated MCP endpoint host.
-    2. Exact package token match against ``match_packages`` (ignoring ``@version``).
-    3. Normalized server name match against ``plugin.id`` or ``mcp.server_name``.
+    1. Exact URL for manifests that opt out of host-wide and name matching.
+    2. Exact hostname match against ``match_hosts`` / dedicated MCP endpoint host.
+    3. Exact package token match against ``match_packages`` (ignoring ``@version``).
+    4. Normalized server name match against ``plugin.id`` or ``mcp.server_name``.
     """
-    by_host, by_package, by_name = _match_indexes()
+    by_endpoint, by_host, by_package, by_name = _match_indexes()
+    if url and (plugin := by_endpoint.get(url.strip().rstrip("/"))) is not None:
+        return plugin
 
     host = _normalize_host(url)
     if host is not None:

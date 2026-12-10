@@ -1615,6 +1615,86 @@ Aside = AsideResult | Callable[[], AsideResult]
 
 
 # ---------------------------------------------------------------------------
+# Abort signal
+# ---------------------------------------------------------------------------
+
+
+# Keep this before ToolContext so Pydantic can finish the base callback schema
+# at declaration time, without needing to resolve it in a subclass's module.
+class AbortSignal:
+    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
+
+    The loop and every tool receive one; aborting sets the event, and long
+    operations ``await signal.wait()``-race their work against it.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+        self.reason: str | None = None
+        # Watcher tasks created by ``any_of``; kept so they can be cancelled
+        # when the combined signal fires or is no longer needed (otherwise
+        # they leak for the lifetime of the watched signals).
+        self._watchers: set[asyncio.Task[None]] = set()
+
+    def abort(self, reason: str = "aborted") -> None:
+        if not self._event.is_set():
+            self.reason = reason
+            self._event.set()
+        self._cancel_watchers()
+
+    def cancel(self) -> None:
+        """Cancel any watcher tasks without aborting (the combined signal is
+        no longer needed — e.g. the run that wired it has ended)."""
+        self._cancel_watchers()
+
+    def _cancel_watchers(self) -> None:
+        watchers, self._watchers = self._watchers, set()
+        for task in watchers:
+            if not task.done():
+                task.cancel()
+
+    @property
+    def aborted(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def watchers(self) -> tuple[asyncio.Task[None], ...]:
+        return tuple(self._watchers)
+
+    async def wait(self) -> None:
+        await self._event.wait()
+
+    @staticmethod
+    def any_of(*signals: "AbortSignal") -> "AbortSignal":
+        """Combine signals: aborts when any input aborts. Watcher task
+        references live on the combined signal and are cancelled when it
+        fires or :meth:`cancel` is called. With no running event loop the
+        watchers cannot be created — return an already-aborted signal rather
+        than silently dropping aborts."""
+        combined = AbortSignal()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            combined.abort("no running event loop")
+            return combined
+
+        for sig in signals:
+            if sig.aborted:
+                combined.abort(sig.reason or "aborted")
+                return combined
+
+        async def _watch(sig: "AbortSignal") -> None:
+            await sig.wait()
+            combined.abort(sig.reason or "aborted")
+
+        for sig in signals:
+            task = loop.create_task(_watch(sig))
+            combined._watchers.add(task)
+            task.add_done_callback(combined._watchers.discard)
+        return combined
+
+
+# ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
@@ -2683,6 +2763,25 @@ class ToolContext(BaseModel):
     # Resolve once at the host boundary so an injected/configured root cannot
     # drift to the process-global default on a later tool invocation.
     memory_config_dir: str | None = None
+    # Host-owned onboarding capability, absent on delegated/SDK/bounded runs.
+    # Arguments describe the requested effect; the host checks its own current
+    # typed input before authorizing any account-wide mutation.
+    plugin_setup_authority: Callable[[str, str, bool, tuple[str, ...]], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # Inspect (False) or activate (True) one native server in this session's
+    # existing lazy MCP registry; the tool cannot choose a manager or config.
+    native_plugin_mount: Callable[[str, bool], str] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # Joining deferred MCP startup is opt-in and cannot cancel session wiring.
+    await_native_plugin_mcp: Callable[[AbortSignal | None], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    # A browser handoff stays visible even if the frontend folds tool progress.
+    native_plugin_oauth_waiting: Callable[[str, str], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     # Which BACKGROUND JOB this execution belongs to, so a host can scope an
     # approval decision to the work that provoked it instead of to every
     # request that follows. ``None`` is the foreground: the session's own turn.
@@ -3266,6 +3365,14 @@ class AgentTool(BaseModel):
     #: ``annotations.readOnlyHint is True`` — and `exclude=True` like the other
     #: plumbing fields so it never reaches a provider wire object.
     mcp_annotations: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: MCP tool ``_meta`` captured from ``tools/list`` (e.g. SEP-1865
+    #: ``io.modelcontextprotocol/ui`` and ``openai/outputTemplate``). Host-side
+    #: only (``exclude=True``) so it never crosses onto LLM provider tool schemas.
+    mcp_meta: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: Validated ``ui://`` MCP App resource URI extracted from ``mcp_meta``, or ``None``.
+    ui_resource_uri: str | None = Field(default=None, exclude=True)
+    #: Validated ``_meta.ui.visibility`` tuple (default ``("model", "app")``).
+    ui_visibility: tuple[str, ...] = Field(default=("model", "app"), exclude=True)
     #: Per-CALL tier override. A tool whose tier is the highest of its ops
     #: (``hub``: resume starts a session, so the tool is write-tier) still has
     #: read-only ops (``list``, ``peek``) that must not prompt; this hook lets
@@ -3301,84 +3408,6 @@ class AgentTool(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Abort signal
-# ---------------------------------------------------------------------------
-
-
-class AbortSignal:
-    """asyncio-flavored AbortSignal. Composable via :meth:`any_of`.
-
-    The loop and every tool receive one; aborting sets the event, and long
-    operations ``await signal.wait()``-race their work against it.
-    """
-
-    def __init__(self) -> None:
-        self._event = asyncio.Event()
-        self.reason: str | None = None
-        # Watcher tasks created by ``any_of``; kept so they can be cancelled
-        # when the combined signal fires or is no longer needed (otherwise
-        # they leak for the lifetime of the watched signals).
-        self._watchers: set[asyncio.Task[None]] = set()
-
-    def abort(self, reason: str = "aborted") -> None:
-        if not self._event.is_set():
-            self.reason = reason
-            self._event.set()
-        self._cancel_watchers()
-
-    def cancel(self) -> None:
-        """Cancel any watcher tasks without aborting (the combined signal is
-        no longer needed — e.g. the run that wired it has ended)."""
-        self._cancel_watchers()
-
-    def _cancel_watchers(self) -> None:
-        watchers, self._watchers = self._watchers, set()
-        for task in watchers:
-            if not task.done():
-                task.cancel()
-
-    @property
-    def aborted(self) -> bool:
-        return self._event.is_set()
-
-    @property
-    def watchers(self) -> tuple[asyncio.Task[None], ...]:
-        return tuple(self._watchers)
-
-    async def wait(self) -> None:
-        await self._event.wait()
-
-    @staticmethod
-    def any_of(*signals: "AbortSignal") -> "AbortSignal":
-        """Combine signals: aborts when any input aborts. Watcher task
-        references live on the combined signal and are cancelled when it
-        fires or :meth:`cancel` is called. With no running event loop the
-        watchers cannot be created — return an already-aborted signal rather
-        than silently dropping aborts."""
-        combined = AbortSignal()
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            combined.abort("no running event loop")
-            return combined
-
-        for sig in signals:
-            if sig.aborted:
-                combined.abort(sig.reason or "aborted")
-                return combined
-
-        async def _watch(sig: "AbortSignal") -> None:
-            await sig.wait()
-            combined.abort(sig.reason or "aborted")
-
-        for sig in signals:
-            task = loop.create_task(_watch(sig))
-            combined._watchers.add(task)
-            task.add_done_callback(combined._watchers.discard)
-        return combined
-
-
-# ---------------------------------------------------------------------------
 # Events — the engine→UI boundary
 # ---------------------------------------------------------------------------
 
@@ -3404,6 +3433,58 @@ class AgentStartEvent(AgentEvent[Literal["agent_start"]]):
     # Per-session monotonic turn counter; lets UIs drop a superseded
     # agent_end that arrives after the next agent_start.
     generation: int = 0
+
+
+class ProviderFailure(BaseModel):
+    """Typed evidence about the LAST failed provider request of a failed turn.
+
+    Published on ``agent_end.provider_failure`` for an external supervisor that
+    must decide, without reading prose, whether the request could have started
+    work (``providers/failure_evidence.py`` has the why and the sources; the
+    exec NDJSON contract is in ``docs/EXEC.md``). Every field is
+    harness-authored typed state, never parsed from a message. ``None`` fields
+    are OMITTED from every dump: absent reads as "not proven", never as false.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    #: lop hosting id and exact model id of the failing request.
+    provider: str
+    model_id: str
+    #: HTTP status received, or absent when none was (transport failure, or a
+    #: local refusal before dispatch).
+    status: int | None = None
+    #: ``ProviderErrorKind``: billing|quota|auth|timeout|transient|request|aborted|unknown.
+    kind: str = "unknown"
+    #: The provider's ``error.type``/``error.code``, from a finite allowlist
+    #: (``failure_evidence.ERROR_TYPES``/``ERROR_CODES``); ``""`` when absent or
+    #: outside it.
+    error_type: str = ""
+    error_code: str = ""
+    #: False ONLY when the socket provably never wrote the request (dns/connect/
+    #: tls failure, or a local pre-dispatch refusal).
+    request_sent: bool | None = None
+    #: True once the provider streamed any response event for this request;
+    #: False when the status line itself was the error or the socket failed
+    #: before a response could start; absent when unknown.
+    accepted: bool | None = None
+    #: dns|connect|tls|write|read for a transport failure, else ``""``.
+    transport_phase: str = ""
+    #: The provider's Retry-After (or equivalent reset), in milliseconds.
+    retry_after_ms: int | None = None
+    #: The selector the turn started from, when lop itself moved to another
+    #: provider/model before this request (same meaning as
+    #: ``AgentEndEvent.failover_from``); ``""`` otherwise.
+    failover_from: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unproven(self, handler: Any, info: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for field in ("status", "request_sent", "accepted", "retry_after_ms"):
+                if data.get(field) is None:
+                    data.pop(field, None)
+        return data
 
 
 class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
@@ -3437,6 +3518,12 @@ class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
     #: attribution (the same story ``cut_off`` tells above).
     failing_model: str = ""
     failover_from: str = ""
+    #: The LAST failed provider request of a FAILED turn, as typed evidence
+    #: (:class:`ProviderFailure`); ``None`` -- and then OMITTED from the frame,
+    #: see the serializer below -- on a successful or aborted turn, and on a
+    #: failure that was not a provider request's. Additive on the same terms as
+    #: ``cut_off`` above: old viewers keep it as an extra.
+    provider_failure: ProviderFailure | None = None
     # A post-turn compaction happens after the loop creates this event but before
     # the session releases it. Keep the billed messages intact while letting the
     # session replace their now-invalid pre-compaction occupancy reading.
@@ -3463,6 +3550,19 @@ class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
     #: commits acceptance. Defaults never reconstruct authority on replay.
     quiet_requested: bool = False
     quiet_accepted: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_provider_failure(self, handler: Any, info: Any) -> Any:
+        """Leave ``provider_failure`` out of every dump when there is none.
+
+        A serializer rather than ``exclude_if`` for ``Usage``'s reason (pydantic
+        floor is 2.7): the contract is that a successful turn's frame carries no
+        such key at all, at every dump site.
+        """
+        data = handler(self)
+        if isinstance(data, dict) and data.get("provider_failure") is None:
+            data.pop("provider_failure", None)
+        return data
 
 
 class ProviderTurnStartEvent(AgentEvent[Literal["provider_turn_start"]]):
@@ -3774,6 +3874,12 @@ class NoticeEvent(AgentEvent[Literal["notice"]]):
     code: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
     kind: Literal["info", "warning", "error"] = "info"
+    # A nonterminal handoff can need attention independent of notice severity.
+    # Correlate with the running call, not the translated text or a provider URL.
+    attention: Literal["user_action"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A SHORT glance for the boot toast, when the emitter knows the state.
     #:
     #: While the splash is up a notice is shown twice — as a durable splash row
@@ -4632,6 +4738,11 @@ class LoopConfig(BaseModel):
     guard_override_authorised: Callable[[], "frozenset[str] | bool"] | None = Field(
         default=None, exclude=True
     )
+    #: Host-code-only flag passed to ``guardrails.check.CallContext`` for
+    #: isolated disposable sandboxes with no interactive ``ask`` channel.
+    #: Skips only the interactive ``review``-tier delete judge after CRITICAL,
+    #: credential, policy, and cleanup-hold checks pass; never config-driven.
+    guard_ephemeral_sandbox_deletes: bool = Field(default=False, exclude=True)
 
     interrupt_mode: Literal["immediate", "wait"] = "wait"
     # Epoch-ms deadline for the whole run, if any.

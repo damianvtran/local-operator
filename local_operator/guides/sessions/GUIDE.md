@@ -76,7 +76,10 @@ takes every local window — `steps`, `head` (the original request),
 `before_id`/`around_id`, `query`/`regex`, `digest` — and the OWNER reads its
 own journal with the same readers and budgets as a local peek, so stored
 sessions are readable and nothing is started there. A peer-side `regex` is
-length-capped and may not nest quantifiers (it runs on the owner's CPU). An
+length-capped and may not nest quantifiers (it runs on the owner's CPU). A
+peer-side `query` counts matches in the NEWEST 16 MiB of the owner's transcript
+and names that span plus the older bytes it left unscanned (`head=N` or
+`before_id` reach them). An
 owner on an older build answers the newest `steps` of a LIVE session instead,
 and the result's note names the reason and the dropped windows.
 Message delivery to a session on another device is `send` with `peer`;
@@ -112,6 +115,20 @@ OOMed one on 2026-11-16), up to four on larger ones. Switch:
 checks, JS test runners and `pytest -n` queue for a slot and say whom they wait
 behind; watchers and dev servers never queue; `lop services status` names the
 holder.
+On Linux a heavy `bash` call also runs in a systemd scope whose kernel limit is
+its memory budget (`memory_mb`) x1.25 (at least +512 MiB), never above half the
+machine's RAM; a kernel kill there reads `MEMORY LIMIT EXCEEDED: the kernel
+stopped…`, and the limit counts tmpfs/`/tmp` writes and file cache. It is a
+ceiling against accidental spikes, not a boundary: `systemctl --user
+set-property`, `echo max > memory.max` (the file is yours), a nested `systemd-run
+--scope` or a `cgroup.procs` write escapes it. The release row says
+`uncontained` when it SAW a lift (even one restored later) or the shell alive
+outside the scope; it does not see a child that leaves, a shell that moves and
+exits at once, or a lift undone within microseconds.
+Turning it off (`bash.heavy_jobs.scope` or `bash.memory.enabled` false) is an
+operator action: `lop config edit <key> false` or /settings, no restart. The
+agent `setting` tool refuses it; that closes only that tool, and a bash
+`lop config edit` still writes the key.
 Quick iterations: pass `-n 0` to stay off the slot.
 Wait or retry; never escape the queue by backgrounding a build with
 `nohup`/`setsid` or splitting it across sessions. `systemd-run --user --scope

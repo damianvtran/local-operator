@@ -921,7 +921,7 @@ BROWSER_OPEN_TIMEOUT_S = 5.0
 _BROWSER_OPEN_SNIPPET = "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)"
 
 
-async def open_browser_quietly(url: str) -> bool:
+async def open_browser_quietly(url: str, *, force_quiet: bool = False) -> bool:
     """Open ``url`` in a browser without letting it print over the frame.
 
     ``webbrowser.open`` spawns the browser with fd 1 and fd 2 INHERITED — the
@@ -940,11 +940,12 @@ async def open_browser_quietly(url: str) -> bool:
     Only while the console is silenced. With the terminal ours — ``local-
     operator mcp login`` — a browser's complaint on stderr is exactly what the
     user should see, and paying for an interpreter start to hide it would be
-    backwards.
+    backwards. A running tool may opt in regardless of terminal logging so
+    a foreground browser launcher cannot block its session's event loop.
     """
     from local_operator.logger import console_is_silenced
 
-    if not console_is_silenced():
+    if not force_quiet and not console_is_silenced():
         import webbrowser
 
         try:

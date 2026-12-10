@@ -40,5 +40,8 @@
   "tui.notices.temporary_refused_project": "此对话已关联到项目，不能设为临时——请先取消关联",
   "tui.notices.temporary_deleted": "临时对话 {session_id} 因闲置已被删除。开始新的临时对话：lop --temporary",
   "tui.notices.temporary_new_hint": "/new temporary [消息] 开始一个临时对话：不计入历史记录，闲置后删除",
-  "tui.notices.temporary_refused": "此对话不能设为临时：{reason}"
+  "tui.notices.temporary_refused": "此对话不能设为临时：{reason}",
+  "tui.notices.plugin_oauth_waiting_desktop": "{provider}：请在浏览器中完成登录。如需取消，请在此点击“停止”。",
+  "tui.notices.plugin_oauth_waiting_tui": "{provider}：请在浏览器中完成登录。如需取消，请在此按Ctrl+C。",
+  "tui.notices.plugin_oauth_not_completed": "未能完成登录。请关闭此标签页并返回Local Operator。"
 }

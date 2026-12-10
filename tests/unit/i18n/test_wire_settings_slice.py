@@ -47,6 +47,10 @@ from local_operator.i18n import catalogues, messages
 FIXTURES = Path(__file__).parent / "fixtures"
 PREAUTH = "wire.settings.network_preauth"
 PREAUTH_FIELDS = {"first_byte_timeout_s", "max_handshakes_per_source"}
+#: The heavy-job memory scope switch (PR #5026) is its own child namespace, so
+#: the audited parent catalogue and its golden stay byte-identical to main.
+HEAVY_SCOPE = "wire.settings.heavy_jobs_scope"
+HEAVY_SCOPE_KEY = "bash.heavy_jobs.scope"
 
 
 def _snake(text: object) -> str:
@@ -64,6 +68,18 @@ def _live_slots() -> dict[str, str]:
 
     for setting in settings_io.SETTINGS:
         parent, _, field = setting.key.rpartition(".")
+        if setting.key == HEAVY_SCOPE_KEY:
+            for kind, value in (("label", setting.label), ("help", setting.help)):
+                slot = f"{HEAVY_SCOPE}.{kind}"
+                message = getattr(value, "message", None)
+                assert message is not None and message.code == slot
+                record(slot, value)
+            for choice in setting.choices:
+                record(f"{HEAVY_SCOPE}.choice.{_snake(choice.value)}.label", choice.label)
+                record(
+                    f"{HEAVY_SCOPE}.choice.{_snake(choice.value)}.description", choice.description
+                )
+            continue
         if parent == "network" and field in PREAUTH_FIELDS:
             # These additions are pinned under their own catalogue IDs so the
             # established parent golden needs no change. Check the attached
@@ -103,8 +119,13 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
     child = json.loads(
         (FIXTURES / "wire_settings_network_preauth_en_golden.json").read_text(encoding="utf-8")
     )
+    heavy = json.loads(
+        (FIXTURES / "wire_settings_heavy_jobs_scope_en_golden.json").read_text(encoding="utf-8")
+    )
     assert not (golden.keys() & child.keys())
+    assert not (golden.keys() & heavy.keys())
     golden.update(child)
+    golden.update(heavy)
     current = _live_slots()
     missing = sorted(set(golden) - set(current))
     added = sorted(set(current) - set(golden))

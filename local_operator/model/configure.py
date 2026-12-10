@@ -92,6 +92,7 @@ from local_operator.model.registry import (
     bedrock_family_model_info,
     bedrock_supports_1h_cache,
     get_model_info,
+    meta_model_api_family_model_info,
     meta_muse_family_model_info,
     unknown_model_info,
 )
@@ -180,6 +181,9 @@ _FAMILY_MODEL_RESOLVERS: dict[str, Callable[[str], ModelInfo | None]] = {
     # registry has not been taught (a new Spark point release, Wonder
     # Full). Limits are inherited, prices are not — see the resolver.
     "meta-muse": meta_muse_family_model_info,
+    # The PAYG Meta Model API: same tier inheritance, its own (public API)
+    # limits, never a contributor id, never a borrowed price.
+    "meta": meta_model_api_family_model_info,
 }
 
 #: Per-provider fallback templates for an id neither the registry nor a family
@@ -1040,6 +1044,13 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
         # discovered model with no bundled row (not a fabricated Full alias).
         supports_responses_api = True
         supports_cache = False
+    if canonical == "meta":
+        # The PAYG client (``meta_model_api_client``) speaks only the Responses
+        # dialect -- stateless ``store: false`` with encrypted reasoning replay,
+        # which is what a Zero Data Retention team requires -- so a discovered
+        # id with no bundled row must not fall back to Chat Completions.
+        # Caching stays as the row states: PAYG publishes a cached-input rate.
+        supports_responses_api = True
     if canonical == "openai" and _OPENAI_RESPONSES_API.search(model_name.lower()):
         supports_responses_api = True
         supports_cache = True
@@ -1599,6 +1610,9 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
         "https://generativelanguage.googleapis.com/v1/models", header_style="x-goog-api-key"
     ),
     "mistral": ValidationDescriptor("https://api.mistral.ai/v1/models"),
+    # Authenticated listing (``GET /v1/models`` answers 401 to a bad key, verified
+    # 2026-12-09); costs no inference.
+    "meta": ValidationDescriptor("https://api.meta.ai/v1/models"),
     "ollama": ValidationDescriptor("http://localhost:11434/api/tags", header_style="none"),
     "xai": ValidationDescriptor("https://api.x.ai/v1/models"),
     # Validated against the coding-plan base so a key that works here is a key

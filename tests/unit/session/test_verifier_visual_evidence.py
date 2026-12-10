@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -885,3 +887,112 @@ async def test_late_inspection_requires_actual_image_delivery(
                     assert "wall" in result.caps_hit
         finally:
             await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_live_vision_acceptance_unblocks_verifier_when_catalog_lookup_omits_stated_flag(
+    tmp_path: Path,
+) -> None:
+    """When an aggregator catalog lookup timed out on startup
+    (``supports_images=True, supports_images_stated=False``) but the active
+    primary model already proved live vision acceptance without rejection or
+    failover, ``verify_completion`` promotes ``supports_images_stated=True``
+    only for that exact route; model switches, failover withdrawal, and
+    per-image stripping never leak live vision proof."""
+    from local_operator.providers.image_rejection import (
+        forget_rejected_images,
+        remember_rejected_image,
+    )
+
+    seen_models: list[Any] = []
+
+    def handler(req: Any) -> list[Any]:
+        seen_models.append(req.model)
+        if any(
+            isinstance(block, TextContent) and "requirements" in block.text
+            for msg in req.messages
+            for block in msg.content
+        ):
+            return text_turn(payload(row("visual check", modality="image", refs=("frame:1",))))
+        return text_turn("saw image")
+
+    parent = make_parent(tmp_path, TreeStream(handler))
+    try:
+        unverified = parent.model.model_copy(
+            update={"supports_images": True, "supports_images_stated": False}
+        )
+        parent._model = unverified
+        # Before any live vision proof, verify_completion still fails closed.
+        before = await parent.verify_completion(
+            request="Check screen",
+            claim="Done",
+            typed_evidence=VerifierEvidence((VerifierEvidenceItem("frame:1", image()),)),
+        )
+        assert before.status == "INCONCLUSIVE"
+        assert "cannot be served" in before.findings
+        assert seen_models == []
+
+        # Per-image rejection stripping must NOT count as live vision acceptance.
+        stripped_img = image()
+        remember_rejected_image(unverified.provider, stripped_img.data)
+        try:
+            await parent.prompt("Inspect stripped", images=[stripped_img])
+            assert parent._images_accepted_live_route is None
+        finally:
+            forget_rejected_images()
+
+        # Live image acceptance while pinned to a fallback must NOT prove primary vision.
+        fallback_spec = unverified.model_copy(
+            update={"provider": "anthropic", "model_id": "claude-sonnet-4-6"}
+        )
+        parent._active_fallback = fallback_spec
+        await parent.prompt("Inspect on fallback", images=[image()])
+        assert parent._images_accepted_live_route is None
+        parent.set_model(unverified, explicit=True)
+        assert parent._active_fallback is None
+        assert parent._images_accepted_live_route is None
+
+        # Real live image acceptance on the primary route unlocks verification.
+        seen_models.clear()
+        await parent.prompt("Inspect on primary", images=[image()])
+        assert parent._images_accepted_live_route == (unverified.provider, unverified.model_id)
+        seen_models.clear()
+        after = await parent.verify_completion(
+            request="Check screen",
+            claim="Done",
+            typed_evidence=VerifierEvidence((VerifierEvidenceItem("frame:1", image()),)),
+        )
+        assert after.status == "PASS", after
+        assert len(seen_models) == 1 and seen_models[0].supports_images_stated is True
+
+        # Switching models clears live proof so an unverified model cannot ride it.
+        other = parent.model.model_copy(
+            update={"model_id": "other-unverified-model", "supports_images_stated": False}
+        )
+        parent.set_model(other)
+        assert parent._images_accepted_live_route is None
+        blocked_other = await parent.verify_completion(
+            request="Check screen",
+            claim="Done",
+            typed_evidence=VerifierEvidence((VerifierEvidenceItem("frame:1", image()),)),
+        )
+        assert blocked_other.status == "INCONCLUSIVE"
+        assert "cannot be served" in blocked_other.findings
+
+        # Mid-flight model switch: a departing stream's StreamEndEvent must not
+        # stamp live vision proof onto the newly selected model.
+        mid_switched = False
+
+        def switching_handler(req: Any) -> list[Any]:
+            nonlocal mid_switched
+            if not mid_switched:
+                mid_switched = True
+                parent.set_model(unverified)
+            return text_turn("departed stream")
+
+        parent._stream_fn = TreeStream(switching_handler)
+        await parent.prompt("Departing image turn", images=[image()])
+        assert parent.model.model_id == unverified.model_id
+        assert parent._images_accepted_live_route is None
+    finally:
+        await parent.dispose()

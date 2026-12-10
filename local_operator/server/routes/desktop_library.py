@@ -397,7 +397,11 @@ async def library_content(
         # finds the cache first, so this never dials while the bytes are here.
         return await _remote_content(request, config, asset_id, download)
     try:
-        size = content.path.stat().st_size  # type: ignore[union-attr]
+        size = (
+            content.size_bytes
+            if content.size_bytes is not None
+            else await asyncio.to_thread(lambda: content.path.stat().st_size)
+        )
     except OSError:
         raise HTTPException(
             404,
@@ -479,13 +483,21 @@ async def library_thumbnail(
             message.envelope(code=f"library_{error.code}"),
         ) from None
     try:
-        data = content.path.read_bytes()  # type: ignore[union-attr]
+        size = (
+            content.size_bytes
+            if content.size_bytes is not None
+            else await asyncio.to_thread(lambda: content.path.stat().st_size)
+        )
     except OSError:
         raise HTTPException(
             404,
             _wd.library_content_missing().envelope(code="library_content_missing"),
         ) from None
-    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"}
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=86400",
+        "Content-Length": str(size),
+    }
     media_type = content.content_type
     if content.remote:
         from local_operator.server.utils.remote_session_files import servable_type
@@ -494,7 +506,9 @@ async def library_thumbnail(
         # route's allowlist and sandbox, not that type inline (#3872 R3-3).
         media_type = servable_type(media_type)
         headers["Content-Security-Policy"] = "sandbox"
-    return StreamingResponse(iter((data,)), media_type=media_type, headers=headers)
+    # Stream through Starlette's threadpool generator rather than ``read_bytes()``
+    # on the event loop so concurrent thumbnail fetches never stall FastAPI.
+    return StreamingResponse(_stream(content.path, 0, size), media_type=media_type, headers=headers)
 
 
 @router.get("/v1/desktop/library/assets/{asset_id}/waveform")
@@ -542,7 +556,9 @@ async def put_library_chat(asset_id: AssetID, body: LibraryChatWrite, request: R
     """
     config = _config_dir(request)
     session_id = body.session_id
-    if not SessionIDShape.match(session_id) or not (config / "sessions" / session_id).is_dir():
+    if not SessionIDShape.match(session_id) or not await asyncio.to_thread(
+        (config / "sessions" / session_id).is_dir
+    ):
         raise HTTPException(
             422,
             _wd.library_chat_session_missing().envelope(code="library_chat_session_missing"),

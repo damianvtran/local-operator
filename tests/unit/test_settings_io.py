@@ -214,6 +214,7 @@ def _consumer_defaults() -> dict[str, object]:
         DEFAULT_SLIM_CHILD_KNOWLEDGE,
     )
     from local_operator.heavy_lease import HEAVY_JOBS_ENABLED_DEFAULT
+    from local_operator.heavy_scope import BASH_SCOPE_ENABLED_DEFAULT
     from local_operator.hook_forwarding import (
         FORWARD_CLAUDE_DEFAULT,
         FORWARD_CODEX_DEFAULT,
@@ -443,6 +444,9 @@ def _consumer_defaults() -> dict[str, object]:
         # The heavy-job queue switch; its consumer constant sits beside the
         # reader in heavy_lease.py.
         "bash.heavy_jobs.enabled": HEAVY_JOBS_ENABLED_DEFAULT,
+        # The bash tool's heavy-call scope switch; its constant sits beside
+        # its reader in heavy_scope.py.
+        "bash.heavy_jobs.scope": BASH_SCOPE_ENABLED_DEFAULT,
         # The three search_interception keys. The consumer constants live next to
         # the reader in tools/builtin.py, so this mapping is what stops the
         # registry default and the code default drifting.
@@ -1722,6 +1726,24 @@ def test_heavy_jobs_row_shares_the_consumer_path(manager: ConfigManager) -> None
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(manager.config_dir))
         assert heavy_lease.configured_settings().enabled is False
+
+
+def test_heavy_jobs_scope_row_shares_the_consumer_path(manager: ConfigManager) -> None:
+    """``bash.heavy_jobs.scope`` writes exactly where ``heavy_scope`` reads it.
+
+    It is the node-wide, no-restart off switch for the bash tool's scope; a
+    row writing elsewhere would paint an off switch that does nothing. Absent
+    means on.
+    """
+    from local_operator import heavy_scope
+
+    row = settings_io.BY_KEY["bash.heavy_jobs.scope"]
+    assert row.path == heavy_scope.BASH_SCOPE_ENABLED_PATH
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(manager.config_dir))
+        assert heavy_scope.bash_scope_enabled() is True
+        settings_io.write_setting(manager, row, False)
+        assert heavy_scope.bash_scope_enabled() is False
 
 
 def test_memory_guard_rows_share_the_consumer_paths(manager: ConfigManager) -> None:

@@ -125,6 +125,15 @@ class PluginAccountSummary(BaseModel):
 
 
 @dataclass(frozen=True)
+class PluginAccountAddition:
+    """Token-free result of the store's add-only identity decision."""
+
+    summary: PluginAccountSummary
+    added: bool
+    disabled: bool
+
+
+@dataclass(frozen=True)
 class ResolvedPluginAccount:
     """Result of resolving a tool call's optional ``account`` parameter."""
 
@@ -295,6 +304,8 @@ def summarize_credential_row(
     data = row.data if isinstance(row.data, dict) else {}
     now = now_ms if now_ms is not None else int(time.time() * 1000)
     status, dead_reason = _account_status_from_data(data, now_ms=now)
+    if row.disabled_cause is not None or row.credential_type != "oauth":
+        status = "needs_reauth"
 
     raw_account_id = data.get("account_id") or row.identity_key or str(row.id)
     account_id = str(raw_account_id).strip()
@@ -408,6 +419,56 @@ def has_connected_account(
     )
 
 
+def _account_payload(canonical: str, credential: Mapping[str, Any]) -> dict[str, Any]:
+    payload = dict(credential)
+    payload["type"] = "oauth"
+    raw_account_id = payload.get("account_id")
+    if not isinstance(raw_account_id, str) or not raw_account_id.strip():
+        raise PluginAccountError(
+            f"Cannot store account for '{canonical}' without a verified account_id.",
+            code="invalid_account",
+        )
+    payload["account_id"] = raw_account_id.strip()
+    payload["bundles"] = _coerce_str_list(payload.get("bundles"))
+    payload["scopes"] = _coerce_str_list(payload.get("scopes"))
+    return payload
+
+
+def add_plugin_account(
+    provider: str,
+    credential: Mapping[str, Any],
+    *,
+    required_bundle: str,
+    config_root: Path | None = None,
+    auth_store: AuthStore | None = None,
+) -> PluginAccountAddition:
+    """Persist only a usable new account. Never repair the selected identity."""
+    canonical = normalize_plugin_auth_provider(provider)
+    payload = _account_payload(canonical, credential)
+    payload["label"] = _default_label_for_account(
+        email=str(payload.get("email") or "").strip(),
+        account_type=_coerce_account_type(payload.get("account_type")),
+        domain=str(payload.get("domain") or "").strip().lower() or None,
+    )
+    _register_tokens_for_redaction(payload)
+
+    def validate_new() -> None:
+        if (
+            required_bundle not in payload["bundles"]
+            or _account_status_from_data(payload, now_ms=int(time.time() * 1000))[0] != "connected"
+        ):
+            raise PluginAccountError(
+                "The new grant does not have usable minimum mail access.",
+                code="insufficient_mail_grant",
+            )
+
+    store = _store_for_write(config_root=config_root, auth_store=auth_store)
+    row, added = store.add_plugin_oauth_credential(canonical, payload, validate_new=validate_new)
+    return PluginAccountAddition(
+        summary=summarize_credential_row(row), added=added, disabled=row.disabled_cause is not None
+    )
+
+
 def upsert_plugin_account(
     provider: str,
     credential: Mapping[str, Any],
@@ -425,18 +486,8 @@ def upsert_plugin_account(
     """
     canonical = normalize_plugin_auth_provider(provider)
     store = _store_for_write(config_root=config_root, auth_store=auth_store)
-
-    payload = dict(credential)
-    payload["type"] = "oauth"
-    raw_account_id = payload.get("account_id")
-    if not isinstance(raw_account_id, str) or not raw_account_id.strip():
-        raise PluginAccountError(
-            f"Cannot store account for '{canonical}' without a verified account_id.",
-            code="invalid_account",
-        )
-    account_id = raw_account_id.strip()
-    payload["account_id"] = account_id
-
+    payload = _account_payload(canonical, credential)
+    account_id = payload["account_id"]
     existing_rows = [r for r in store.list_credentials(canonical) if r.credential_type == "oauth"]
     existing_same = next(
         (
@@ -484,9 +535,6 @@ def upsert_plugin_account(
         target_default = not other_rows or not has_other_default
 
     payload["is_default"] = target_default
-    payload["bundles"] = _coerce_str_list(payload.get("bundles"))
-    payload["scopes"] = _coerce_str_list(payload.get("scopes"))
-
     _register_tokens_for_redaction(payload)
     stored = store.upsert_credential(canonical, payload)
 

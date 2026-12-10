@@ -41,7 +41,9 @@ from typing import TYPE_CHECKING, Any, Callable
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.content import Content
 from textual.message import Message
+from textual.selection import Selection
 from textual.timer import Timer
 from textual.widgets import Static
 
@@ -50,7 +52,7 @@ from local_operator.notification_claims import mirrored_team_restore_issuer
 from local_operator.paths import config_dir
 from local_operator.tui import notifications_model as model
 from local_operator.tui import notifications_render as render
-from local_operator.tui.i18n_status import display_tr
+from local_operator.tui.i18n_status import display_tr, strip_display_controls
 
 if TYPE_CHECKING:
     from local_operator.notifications.team_restore import TeamRestoreOpen
@@ -108,6 +110,16 @@ class NotificationsViewCountsChanged(Message):
     def __init__(self, counts: dict[str, int]) -> None:
         super().__init__()
         self.counts = counts
+
+
+class _InboxText(Static):
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        # The list/detail may paint zero-cell bidi isolates around local copy.
+        # Remove them before applying the selection offsets, as the transcript does.
+        visual = self._render()
+        if isinstance(visual, Content):
+            return selection.extract(strip_display_controls(visual.plain)), "\n"
+        return super().get_selection(selection)
 
 
 class _Body(ScrollableContainer):
@@ -191,10 +203,10 @@ class NotificationsView(Vertical):
         self._now = now_ms or (lambda: int(time.time() * 1000))
         self._title = Static(classes="settings-view-title notifications-view-header")
         self._rule = Static(classes="settings-view-rule")
-        self._list_text = Static(classes="notifications-view-text")
+        self._list_text = _InboxText(classes="notifications-view-text")
         self._list = _Body(self._list_text, classes="settings-view-body notifications-view-list")
         self._edge = Static(classes="notifications-view-edge")
-        self._detail_text = Static(classes="notifications-view-text")
+        self._detail_text = _InboxText(classes="notifications-view-text")
         self._detail = _Body(
             self._detail_text, classes="settings-view-body notifications-view-detail"
         )

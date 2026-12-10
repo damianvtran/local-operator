@@ -281,8 +281,10 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
             with pytest.raises(AttachmentUnavailable) as refused:
                 await send()
             # The real serving admission names WHAT widened and the repair
-            # (review round 1, R1 on #4983), not only the generic sentence.
-            assert refused.value.detail == resumed.attachment_restore_notice
+            # (review round 1, R1 on #4983), not only the generic sentence. The
+            # owner's notice leads with the typed cause (PR #5032), then ends
+            # with exactly this undated detail.
+            assert resumed.attachment_restore_notice.endswith("\n" + refused.value.detail)
             assert f"run /team {team.name} in this session" in str(refused.value)
             assert not handle.has_admitted_command(command_id) and not stream.requests
             assert json.loads(binding.read_bytes())[move_team.KEY] == original

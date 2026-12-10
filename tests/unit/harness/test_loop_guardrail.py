@@ -520,3 +520,89 @@ async def test_loop_fault_in_the_guard_still_closes_for_guard_key_material(
     assert [(r.outcome, r.rule_class) for r in collect.records] == [
         (gd.OUTCOME_BLOCK, gd.RULE_CLASS_GUARD_ERROR)
     ]
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_sandbox_deletes_skips_review_judge_but_keeps_critical_and_credentials(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host-code-only ``guard_ephemeral_sandbox_deletes`` skips ONLY the
+    interactive ``review`` delete judge (zero judge LLM calls), while CRITICAL
+    root/home deletes, vanished operands, and credential paths remain blocked."""
+    victim = home / "projects-x"
+    victim.mkdir(parents=True)
+    (victim / "data.txt").write_text("stale", encoding="utf-8")
+    cred_dir = home / "secret-cred-dir"
+    cred_dir.mkdir(parents=True)
+    monkeypatch.setenv("TEST_SERVICE_TOKEN_FILE", str(cred_dir))
+    monkeypatch.delenv("UNBOUND_DELETE_TARGET", raising=False)
+
+    async def _run_sandbox(
+        command: str, *, ephemeral: bool
+    ) -> tuple[ToolResult, list[str], list[Any]]:
+        executed: list[str] = []
+        judge = _Judge("BLOCK: should not run in ephemeral sandbox")
+
+        async def execute(call_id: str, args: dict[str, Any], *_: Any) -> ToolResult:
+            executed.append(args["command"])
+            return ToolResult(
+                tool_call_id=call_id, tool_name="bash", content=[TextContent(text="ok")]
+            )
+
+        tool = AgentTool(
+            name="bash",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            execute=execute,
+            approval_tier="write",
+        )
+        context = LoopContext(
+            messages=[Message.user("Clean up temporary work files")],
+            tool_context=ToolContext(cwd=str(home), session_id="sandbox-own"),
+        )
+        config = LoopConfig(
+            model=MODEL,
+            convert_to_llm=lambda messages: [m for m in messages if isinstance(m, Message)],
+            stream_fn=lambda *_: None,
+            guard_judge=judge,
+            guard_judge_forked=judge,
+            guard_ephemeral_sandbox_deletes=ephemeral,
+        )
+        args = {"command": command}
+        call = ToolCall(id="b1", name="bash", arguments=args, raw_arguments=json.dumps(args))
+        res = await AgentLoop()._runner_result(
+            _PlannedCall(call=call, tool=tool, args=args), context, config, None, asyncio.Queue()
+        )
+        return res, executed, judge.calls
+
+    # Default (interactive): review judge runs and blocks unapproved delete.
+    res_default, exec_default, judge_default = await _run_sandbox(
+        "rm -rf ~/projects-x", ephemeral=False
+    )
+    assert res_default.is_error and exec_default == [] and len(judge_default) >= 1
+
+    # Ephemeral sandbox: non-critical delete succeeds with zero judge LLM calls.
+    res_sbx, exec_sbx, judge_sbx = await _run_sandbox("rm -rf ~/projects-x", ephemeral=True)
+    assert not res_sbx.is_error and exec_sbx == ["rm -rf ~/projects-x"] and judge_sbx == []
+
+    # Ephemeral sandbox STILL blocks CRITICAL deletes!
+    res_crit, exec_crit, _ = await _run_sandbox("rm -rf ~/.local-operator", ephemeral=True)
+    assert res_crit.is_error and exec_crit == []
+    assert _text(res_crit).startswith("BLOCKED by guardrail dangerous-delete (critical)")
+
+    # Ephemeral sandbox STILL blocks vanished-operand deletes deterministically!
+    res_van, exec_van, judge_van = await _run_sandbox(
+        "rm -rf $UNBOUND_DELETE_TARGET", ephemeral=True
+    )
+    assert res_van.is_error and exec_van == [] and judge_van == []
+
+    # Ephemeral sandbox STILL blocks credential-derived deletes (BUILTIN_REFUSE_CREDENTIAL)!
+    res_cred, exec_cred, judge_cred = await _run_sandbox(
+        'rm -rf "$TEST_SERVICE_TOKEN_FILE/.."', ephemeral=True
+    )
+    assert res_cred.is_error and exec_cred == [] and judge_cred == []
+    # Ephemeral sandbox STILL blocks Radient Guard credential paths (guard-credential)!
+    res_guard, exec_guard, judge_guard = await _run_sandbox(
+        "rm -rf ~/.local-operator/guard/install.key", ephemeral=True
+    )
+    assert res_guard.is_error and exec_guard == [] and judge_guard == []
+    assert "guard-credential" in _text(res_guard)

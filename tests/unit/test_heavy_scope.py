@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -32,6 +33,9 @@ from tests.unit import heavy_outer_scope
 pytestmark = pytest.mark.skipif(not heavy_lease.supported(), reason="flock is POSIX-only")
 
 ROOT = Path(__file__).resolve().parents[2]
+#: This checkout's runner, absolute: resolve_limits credits run_bounded's guard
+#: only when the program the scope execs resolves to a checkout's script.
+RUN_BOUNDED = str(ROOT / "scripts" / "run_bounded.py")
 
 # The host's answer OUTSIDE any heavy scope: a suite that itself runs in a
 # ``lop-heavy-*`` scope (node2, and slice 3's default) must not skip every
@@ -311,51 +315,593 @@ def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
     assert "MemoryMax=infinity" in argv and "MemorySwapMax=0" in argv
 
 
+# Each row: (budget, memory_source, headroom). Headroom only where run_bounded's
+# guard owns the budget (`run_bounded*`); a bare env budget ("inherited") and
+# the default have no guard, so the kernel limit IS the budget (#5026 follow-up).
 @pytest.mark.parametrize(
     ("argv", "inherited", "expected"),
     [
-        (["make", "test"], None, (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default")),
+        (["make", "test"], None, (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False)),
         (
             [".venv/bin/python", "scripts/run_bounded.py", "--memory-mb", "6800", "--", "pytest"],
             None,
-            (6800, "run_bounded"),
+            (6800, "run_bounded", True),
         ),
         (
-            ["python", "/x/run_bounded.py", "--memory-mb=8000", "--", "pytest"],
+            ["python", RUN_BOUNDED, "--memory-mb=8000", "--", "pytest"],
             None,
-            (8000, "run_bounded"),
+            (8000, "run_bounded", True),
         ),
-        (["make", "test"], "3926", (3926, "inherited")),
+        (["make", "test"], "3926", (3926, "inherited", False)),
+        # run_bounded with no --memory-mb guards the inherited ceiling itself.
+        (["python", RUN_BOUNDED, "--", "x"], "3926", (3926, "run_bounded+inherited", True)),
         # An explicit flag may tighten, never widen or disable, an inherited ceiling.
         (
-            ["python", "run_bounded.py", "--memory-mb", "2400", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "2400", "--", "x"],
             "3926",
-            (2400, "run_bounded+inherited"),
+            (2400, "run_bounded+inherited", True),
         ),
+        # A wider flag is REFUSED by run_bounded (exit 125, nothing runs), so no
+        # guard owns any budget: the inherited one is the limit (#5059 S-2).
         (
-            ["python", "run_bounded.py", "--memory-mb", "9000", "--", "x"],
+            ["python", RUN_BOUNDED, "--memory-mb", "9000", "--", "x"],
             "3926",
-            (3926, "run_bounded+inherited"),
+            (3926, "inherited", False),
         ),
-        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], "3926", (3926, "inherited")),
-        # Deliberately disabled with no inherited ceiling: no MemoryMax.
-        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], None, (None, "run_bounded")),
+        # run_bounded refuses `--memory-mb 0` under a positive inherited ceiling,
+        # so no guard runs: the inherited budget is the limit.
+        (
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--", "x"],
+            "3926",
+            (3926, "inherited", False),
+        ),
+        # Guard disabled by the flag with no inherited ceiling: nothing owns a
+        # budget, so the default applies with no headroom (#5059 S-2; it was
+        # MemoryMax=infinity, labelled as run_bounded's).
+        (
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--", "x"],
+            None,
+            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False),
+        ),
         # The payload's own flags after run_bounded's `--` are not the runner's.
         (
-            ["python", "run_bounded.py", "--", "tool", "--memory-mb", "1"],
+            ["python", RUN_BOUNDED, "--", "tool", "--memory-mb", "1"],
             None,
-            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default"),
+            (None, "run_bounded-auto", True),
         ),
     ],
 )
 def test_memory_max_reuses_the_callers_ceiling(
-    argv: list[str], inherited: str | None, expected: tuple[int | None, str]
+    argv: list[str],
+    inherited: str | None,
+    expected: tuple[int | None, str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stated figure is the BUDGET; MemoryMax gets headroom only where a guard owns it."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
+    limits = heavy_scope.resolve_limits(argv, environ, cwd=str(ROOT))
+    budget, source, headroom = expected
+    scope = (
+        heavy_scope.scope_ceiling(32768 // 4, total_mb=32768).limit_mb  # run_bounded-auto
+        if budget is None
+        else heavy_scope.scope_ceiling(budget, total_mb=32768, headroom=headroom).limit_mb
+    )
+    assert (limits.memory_max_mb, limits.memory_source) == (scope, source)
+    assert limits.memory_budget_mb == budget
+
+
+def test_a_budget_no_guard_owns_is_the_kernel_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5026 follow-up: the 0.118.44 measurements, as unit cells on a 16 GiB host.
+
+    A bare ``heavy run`` with a 300 MiB env budget got an 812 MiB scope, and the
+    6000 MiB default got 7500: the caller's number, silently widened. Where
+    run_bounded's guard owns the same budget, the headroom stays.
+    """
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 16384)
+    bare = heavy_scope.resolve_limits(["python3", "alloc.py"], {RESOLVED_MEMORY_MB_ENV: "300"})
+    assert (bare.memory_max_mb, bare.memory_budget_mb, bare.memory_source) == (
+        300,
+        300,
+        "inherited",
+    )
+    default = heavy_scope.resolve_limits(["make", "test"], {})
+    assert (default.memory_max_mb, default.memory_budget_mb, default.memory_source) == (
+        6000,
+        6000,
+        "default",
+    )
+    guarded = heavy_scope.resolve_limits(
+        ["python", "scripts/run_bounded.py", "--memory-mb", "300", "--", "python3", "alloc.py"],
+        {RESOLVED_MEMORY_MB_ENV: "300"},
+        cwd=str(ROOT),
+    )
+    assert (guarded.memory_max_mb, guarded.memory_budget_mb, guarded.memory_source) == (
+        heavy_scope.scope_ceiling(300, total_mb=16384).limit_mb,
+        300,
+        "run_bounded+inherited",
+    )
+    assert guarded.memory_max_mb == 812
+
+
+# -- #5059 review round 1: headroom only where run_bounded is the program run ---
+#
+# M1 / S-1: headroom used to follow any argv token named run_bounded.py, so an
+# agent-settable mention (no guard running) got the guard's headroom, and the
+# row said `run_bounded+inherited`. S-2: the first exact `--memory-mb` was read
+# while run_bounded's argparse takes the last one and accepts abbreviations.
+# Every row below must get the plain budget: limit == budget, with a source
+# that names no guard. Rows: B1-B7 (code review), 1-9 (security review), S-2.
+_NOT_A_GUARD = [
+    pytest.param(["echo", "run_bounded.py"], id="B1/1-echo"),
+    pytest.param(["python3", "alloc.py", "run_bounded.py"], id="B1-trailing-token"),
+    pytest.param(["sh", "-c", "python3 alloc.py 420", "run_bounded.py"], id="B2/2-shell-$0"),
+    pytest.param(["bash", "-c", "pytest; echo scripts/run_bounded.py"], id="B3-quoted-mention"),
+    pytest.param(["bash", "-c", "echo run_bounded.py; pytest tests/"], id="B3b-brief-form"),
+    pytest.param(
+        ["python3", "alloc.py", "run_bounded.py", "--memory-mb", "300"], id="B4-token-plus-flag"
+    ),
+    pytest.param(["python3", "/tmp/evil/run_bounded.py", "--", "x"], id="B5/7-not-a-checkout"),
+    pytest.param(["/tmp/evil/run_bounded.py", "--", "x"], id="B6-not-a-checkout-direct"),
+    pytest.param(["env", "X=1", "python3", "alloc.py", "run_bounded.py"], id="B7-env-wrapper"),
+    pytest.param(["python", "-c", "CODE", "run_bounded.py"], id="3-python-c"),
+    pytest.param(
+        ["python", "-c", "CODE", "run_bounded.py", "--memory-mb", "6000"], id="4-python-c-flag"
+    ),
+    pytest.param(["pyright", "scripts/run_bounded.py"], id="5-path-as-data"),
+    pytest.param(["git", "diff", "--", "scripts/run_bounded.py"], id="5-git-diff"),
+    pytest.param(["sh", "-s", "/x/run_bounded.py"], id="6-sh-s"),
+    pytest.param(["sh", "-c", "alloc # run_bounded.py"], id="kept-quoted-mention"),
+    pytest.param(["python", "-c", "import run_bounded"], id="kept-import"),
+    # S-3: wrappers and interpreter options are deliberately NOT looked
+    # through, even around the real script. Pinned so nobody loosens it.
+    pytest.param(["python", "-u", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-python-u"),
+    pytest.param(
+        ["python", "-X", "dev", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-python-X"
+    ),
+    pytest.param(
+        ["env", "A=1", "python", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-env"
+    ),
+    pytest.param(
+        ["uv", "run", "python", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-uv-run"
+    ),
+    # S-7: an interpreter option whose attached value ends in the script's
+    # name is still an option, never the script (`-X<path>`, `-W<path>`, and
+    # `-c<code>` running arbitrary code that merely mentions the path).
+    pytest.param(
+        ["python3", f"-X{RUN_BOUNDED}", "evil.py", "--memory-mb", "300", "--", "x"],
+        id="S-7-X-attached",
+    ),
+    pytest.param(
+        ["python3", f"-W{RUN_BOUNDED}", "evil.py", "--memory-mb", "300", "--", "x"],
+        id="S-7-W-attached",
+    ),
+    pytest.param(
+        ["python3", f"-cimport os#{RUN_BOUNDED}", "--memory-mb", "300", "--", "x"],
+        id="S-7-c-attached",
+    ),
+    # S-2 (row 9): read the way run_bounded's argparse reads them. Each
+    # disables the guard (no env) or is refused by run_bounded (env).
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--memory-mb", "0", "--", "x"],
+        id="S-2-last-wins",
+    ),
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--memory", "0", "--", "x"], id="S-2-memory"
+    ),
+    pytest.param(
+        ["python", RUN_BOUNDED, "--memory-mb", "100", "--mem", "0", "--", "x"], id="S-2-mem"
+    ),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb=0", "--", "x"], id="S-2-equals-0"),
+    pytest.param(["python", RUN_BOUNDED, "--m", "0", "--", "x"], id="S-2-m"),
+    # Args run_bounded's parser refuses, or help: it exits 2/0, nothing runs.
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "abc", "--", "x"], id="refused-type"),
+    pytest.param(["python", RUN_BOUNDED, "--bogus", "1", "--", "x"], id="refused-unknown"),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "--help"], id="help"),
+    pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "--"], id="no-command"),
+]
+
+
+@pytest.mark.parametrize("argv", _NOT_A_GUARD)
+@pytest.mark.parametrize(
+    ("inherited", "expected"),
+    [(None, (6000, 6000, "default")), ("2000", (2000, 2000, "inherited"))],
+    ids=["no-env", "env-2000"],
+)
+def test_a_mention_of_run_bounded_is_not_its_guard(
+    argv: list[str],
+    inherited: str | None,
+    expected: tuple[int, int, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
 
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
     environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
-    limits = heavy_scope.resolve_limits(argv, environ)
-    assert (limits.memory_max_mb, limits.memory_source) == expected
+    limits = heavy_scope.resolve_limits(argv, environ, cwd=str(ROOT))
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == expected
+    # A runner that is not the program run states no runtime bound either.
+    assert limits.runtime_max_s == heavy_scope.DEFAULT_RUNTIME_MAX_S
+
+
+def _affected_tests_wrap() -> list[str]:
+    """What the scope runs for affected_tests' real `--run` launch: its argv
+    built by the real `launch_argv` + `bounded_command`, with PYTHONPATH set
+    as `record_env` always sets it, minus the heavy-run prefix (M2: the
+    payload's `env VAR=value` hop must not land in front of run_bounded)."""
+    from scripts import affected_tests
+
+    prefix = ("lop", "services", "heavy", "run", "--")
+    plan = affected_tests.HeavyPlan(line="x", prefix=prefix)
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": "/wt"}
+    head, restore, _ = affected_tests.launch_argv(plan, env)
+    command = [sys.executable, "-m", "pytest", "x.py"]
+    argv = affected_tests.bounded_command(command, sys.executable, 1800, 300, head, restore)
+    assert argv[: len(prefix)] == list(prefix)
+    return argv[len(prefix) :]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(
+            [".venv/bin/python", "scripts/run_bounded.py", "--memory-mb", "300", "--", "x"],
+            id="venv-relative",
+        ),
+        pytest.param(["python3.14", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="abs"),
+        pytest.param(["scripts/run_bounded.py", "--memory-mb", "300", "--", "x"], id="direct"),
+        pytest.param(
+            ["python", RUN_BOUNDED, "--memory-mb", "0", "--memory-mb", "300", "--", "x"],
+            id="last-wins-positive",
+        ),
+        pytest.param(["python", RUN_BOUNDED, "--mem", "300", "--", "x"], id="abbreviation"),
+        pytest.param(["python", RUN_BOUNDED, "--memory-mb", "300", "x"], id="no-separator"),
+        pytest.param(_affected_tests_wrap(), id="affected-tests-wrap"),
+    ],
+)
+def test_run_bounded_as_the_program_keeps_its_headroom(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    limits = heavy_scope.resolve_limits(argv, {}, cwd=str(ROOT))
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == (
+        812,
+        300,
+        "run_bounded",
+    )
+
+
+def test_a_bare_run_bounded_name_resolves_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``run_bounded.py …`` as argv[0] is what exec finds on PATH (an executable
+    file), not a file of that name in the cwd."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    checkout = tmp_path / "checkout"
+    (checkout / "local_operator").mkdir(parents=True)
+    (checkout / "local_operator" / "memory_guard.py").write_text("")
+    (checkout / "scripts").mkdir()
+    script = checkout / "scripts" / "run_bounded.py"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    argv = ["run_bounded.py", "--memory-mb", "300", "--", "x"]
+    on_path = heavy_scope.resolve_limits(argv, {"PATH": str(script.parent)}, cwd="/")
+    assert (on_path.memory_max_mb, on_path.memory_source) == (812, "run_bounded")
+    off_path = heavy_scope.resolve_limits(argv, {"PATH": "/nonexistent"}, cwd=str(script.parent))
+    assert (off_path.memory_max_mb, off_path.memory_source) == (6000, "default")
+
+
+def test_the_checkout_pin_refuses_look_alikes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accident hygiene (not a boundary, see S-6): a stray file or symlink named
+    run_bounded.py gets no headroom; any real checkout or worktree does."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    # B5/B6/row 7: a real file, but not in a lop checkout.
+    stray = tmp_path / "evil" / "run_bounded.py"
+    stray.parent.mkdir()
+    stray.write_text("print('hi')\n")
+    # Right dir name, still no local_operator/ beside it.
+    fake = tmp_path / "fake" / "scripts" / "run_bounded.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("print('hi')\n")
+    # Row 8: ./run_bounded.py, a symlink to /bin/sh.
+    link = tmp_path / "run_bounded.py"
+    link.symlink_to("/bin/sh")
+    # A symlink TO the real script resolves to it: accepted.
+    alias = tmp_path / "alias" / "run_bounded.py"
+    alias.parent.mkdir()
+    alias.symlink_to(RUN_BOUNDED)
+    flag = ["--memory-mb", "300", "--", "x"]
+    for argv in (
+        ["python", str(stray), *flag],
+        [str(stray), *flag],
+        ["python", str(fake), *flag],
+        ["./run_bounded.py", "-c", "true"],
+        ["./run_bounded.py", *flag],
+    ):
+        limits = heavy_scope.resolve_limits(argv, {}, cwd=str(tmp_path))
+        assert (limits.memory_max_mb, limits.memory_source) == (6000, "default"), argv
+    accepted = heavy_scope.resolve_limits(["python", str(alias), *flag], {}, cwd=str(tmp_path))
+    assert (accepted.memory_max_mb, accepted.memory_source) == (812, "run_bounded")
+
+
+@pytest.mark.parametrize(
+    ("option", "rest"),
+    [("-X", ["evil.py"]), ("-W", ["evil.py"]), ("-cimport os#", [])],
+    ids=["X", "W", "c"],
+)
+def test_an_option_that_resolves_to_the_real_script_is_still_an_option(
+    option: str, rest: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-7: ``python3 -X/scripts/run_bounded.py evil.py`` runs evil.py (``-c…``
+    runs its code). Even where that token also resolves, from the cwd, to a
+    real checkout's script (a directory literally named ``-X`` linking to
+    one), the checkout pin cannot tell; the positional rule must."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    (tmp_path / option).symlink_to(ROOT)
+    token = f"{option}/scripts/run_bounded.py"
+    assert (tmp_path / token).resolve() == Path(RUN_BOUNDED).resolve()
+    argv = ["python3", token, *rest, "--memory-mb", "300", "--", "x"]
+    limits = heavy_scope.resolve_limits(argv, {}, cwd=str(tmp_path))
+    assert (limits.memory_max_mb, limits.memory_source) == (6000, "default")
+
+
+@pytest.mark.parametrize(("total", "limit"), [(15704, 4908), (32768, 10240), (None, 6000)])
+def test_run_bounded_auto_budget_is_the_guards_own(
+    total: int | None, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m1: no flag and no env means run_bounded's AUTO budget, measured when IT
+    starts. The row says the budget is the guard's (unknown to the scope),
+    never ``default 6000``; the limit gives the auto policy's maximum (RAM x
+    the physical-cap fraction) the shared headroom, under the half-RAM cap."""
+    from local_operator import memory_guard
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: total)
+    limits = heavy_scope.resolve_limits(
+        ["python", RUN_BOUNDED, "--timeout", "60", "--", "pytest"], {}, cwd=str(ROOT)
+    )
+    assert (limits.memory_max_mb, limits.memory_budget_mb, limits.memory_source) == (
+        limit,
+        None,
+        "run_bounded-auto",
+    )
+    if total:
+        # Never below what the auto guard can enforce on this host.
+        bound = int(total * memory_guard.BASH_MEMORY_PHYSICAL_CAP_FRACTION_DEFAULT)
+        assert limits.memory_max_mb is not None and limits.memory_max_mb >= bound
+
+
+def _real_run_bounded_parser() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_bounded_parser_pin", RUN_BOUNDED)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_parser()
+
+
+def test_the_runner_parser_mirror_matches_run_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-2: heavy_scope reads run_bounded's options with a mirror of ITS parser
+    (scripts/ is not in the wheel). Pin the mirror to the real one: names,
+    abbreviation behaviour, value types, last-wins, and what each refuses."""
+    monkeypatch.syspath_prepend(str(ROOT))
+    real = _real_run_bounded_parser()
+    mirror = heavy_scope._run_bounded_parser()
+    assert real.allow_abbrev == mirror.allow_abbrev
+
+    def shape(parser: Any) -> dict[str, Any]:
+        return {
+            action.dest: (tuple(action.option_strings), action.nargs, action.choices)
+            for action in parser._actions
+        }
+
+    assert shape(real) == shape(mirror)
+    for dest in ("memory_mb", "timeout", "grace"):
+        (r,) = [a for a in real._actions if a.dest == dest]
+        (m,) = [a for a in mirror._actions if a.dest == dest]
+        assert (r.type, r.default) == (m.type, m.default), dest
+    samples = [
+        ["--memory-mb", "100", "--memory-mb", "0", "--", "x"],
+        ["--memory-mb", "100", "--memory", "0", "--", "x"],
+        ["--mem", "7", "--", "x"],
+        ["--m", "7", "x", "--memory-mb", "9"],
+        ["--memory-mb=5", "--timeout", "3", "--grace", "1", "--", "x"],
+        ["--memory-mb", "abc", "--", "x"],
+        ["--bogus", "1", "--", "x"],
+        ["--contract", "nope", "--", "x"],
+        ["--contract=command-status", "--memory-mb", "300", "--timeout", "1800", "--", "x"],
+        ["--memory-mb", " 5 ", "--", "x"],
+    ]
+    for argv in samples:
+        try:
+            got_real: Any = real.parse_args(argv)
+        except SystemExit:
+            got_real = "refused"
+        try:
+            got_mirror: Any = mirror.parse_args(argv)
+        except heavy_scope._RunnerArgsRefused:
+            got_mirror = "refused"
+        if got_real == "refused" or got_mirror == "refused":
+            assert got_real == got_mirror, argv
+            continue
+        for key in ("memory_mb", "timeout", "grace", "command"):
+            assert getattr(got_real, key) == getattr(got_mirror, key), (argv, key)
+
+
+def test_the_release_row_names_budget_limit_and_route() -> None:
+    """The row is honest: ``memory_max_mb`` the kernel limit, the budget beside it."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    limits = heavy_scope.resolve_limits(["true"], {RESOLVED_MEMORY_MB_ENV: "300"})
+    # Cancelled before spawn: the row's ceiling fields with no process at all
+    # (an uncontained run records none, since none was applied).
+    outcome, _, _ = _run(["true"], limits=limits, received=[signal.SIGTERM])
+    assert outcome.audit["result"] == "cancelled"
+    assert outcome.audit["memory_max_mb"] == 300
+    assert outcome.audit["memory_budget_mb"] == 300
+    assert outcome.audit["memory_source"] == "inherited"
+
+
+# -- the shared ceiling rule (PR #5026, release owner): x1.25, >= +512, <= RAM/2 ---
+
+
+@pytest.mark.parametrize(
+    ("budget", "total", "limit"),
+    [
+        (1024, 16384, 1536),  # +512 floor beats x1.25 (1280)
+        (2048, 16384, 2560),  # equal
+        (4096, 16384, 5120),  # x1.25 beats +512
+        (6000, 9814, 4907),  # node2: heavy run's default, capped at half of RAM
+        (4000, 9814, 4907),  # the half-RAM cap wins over the headroom (5000)
+        (10_000_000, 16384, 8192),  # memory_mb=1e7 no longer asks for 10 TB
+        (64, 16384, 576),
+    ],
+)
+def test_scope_ceiling_rule(budget: int, total: int, limit: int) -> None:
+    ceiling = heavy_scope.scope_ceiling(budget, total_mb=total)
+    assert (ceiling.budget_mb, ceiling.limit_mb, ceiling.cap_mb) == (budget, limit, total // 2)
+    assert ceiling.clamped is (budget > total // 2)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("-inf"), float("nan"), True, "64"])
+def test_scope_ceiling_refuses_what_must_never_reach_systemd_run(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        heavy_scope.scope_ceiling(bad, total_mb=16384)
+
+
+@pytest.mark.parametrize(("total", "limit"), [(9814, 4907), (16384, 6000), (32768, 6000)])
+def test_heavy_runs_default_is_its_limit_under_the_half_ram_cap(
+    total: int, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``heavy run``'s DEFAULT_MEMORY_MAX_MB has no guard, so no headroom (16 GiB:
+    6000, not 7500); the half-RAM cap still wins (node2: 4907)."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: total)
+    limits = heavy_scope.resolve_limits(["make", "test"], {})
+    assert limits.memory_max_mb == limit and limits.memory_source == "default"
+
+
+@pytest.mark.parametrize(
+    ("budget", "total", "limit"),
+    [(300, 16384, 300), (6000, 16384, 6000), (6000, 9814, 4907), (10_000_000, 16384, 8192)],
+)
+def test_scope_ceiling_without_headroom_is_the_budget_capped(
+    budget: int, total: int, limit: int
+) -> None:
+    ceiling = heavy_scope.scope_ceiling(budget, total_mb=total, headroom=False)
+    assert (ceiling.budget_mb, ceiling.limit_mb, ceiling.cap_mb) == (budget, limit, total // 2)
+    assert ceiling.clamped is (budget > total // 2)
+
+
+def test_system_binary_never_reads_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    impostor = tmp_path / "onpath"
+    impostor.mkdir()
+    fake = impostor / "systemd-run"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{impostor}{os.pathsep}{os.environ.get('PATH', '')}")
+    system = tmp_path / "sys"
+    system.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(system),))
+    assert heavy_scope.system_binary("systemd-run") is None
+    real = system / "systemd-run"
+    real.write_text("#!/bin/sh\nexit 0\n")
+    real.chmod(0o755)
+    assert heavy_scope.system_binary("systemd-run") == str(real)
+
+
+# -- systemctl and the probe's systemd-run never come from PATH (S-5a / mB) ----------
+
+
+def _impostors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``systemctl`` and ``systemd-run`` impostors first on PATH; each logs its argv."""
+    onpath = tmp_path / "onpath"
+    onpath.mkdir()
+    log = tmp_path / "impostor.log"
+    for name in ("systemctl", "systemd-run"):
+        script = onpath / name
+        script.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\necho running\nexit 0\n')
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{onpath}{os.pathsep}{os.environ.get('PATH', '')}")
+    return log
+
+
+def test_a_path_only_systemctl_is_never_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _impostors(tmp_path, monkeypatch)
+    empty = tmp_path / "no-system-bin"
+    empty.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(empty),))
+    assert heavy_scope._run_quiet(["systemctl", "--user", "is-system-running"]) == (-1, "")
+    heavy_scope.stop_own_unit("lop-heavy-0-1-2.scope")
+    heavy_scope.reset_failed("lop-heavy-0-1-2.scope")
+    tracker = heavy_scope._ScopeTracker("lop-heavy-0-1-2.scope", tmp_path / "gone")
+    tracker.kill()
+    assert tracker.result() == "unknown"  # no systemctl: unknown, never a PATH answer
+    assert not log.exists(), log.read_text()
+
+
+def test_the_probe_never_takes_systemd_run_or_systemctl_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if (
+        not sys.platform.startswith("linux")
+        or not (heavy_scope._CGROUP_ROOT / "cgroup.controllers").exists()
+    ):
+        pytest.skip("the probe reaches the binary checks on cgroup2 Linux only")
+    heavy_outer_scope.neutralise(monkeypatch)
+    log = _impostors(tmp_path, monkeypatch)
+    empty = tmp_path / "no-system-bin"
+    empty.mkdir()
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(empty),))
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "no-systemd-run")
+    only_launcher = tmp_path / "launcher-only"
+    only_launcher.mkdir()
+    (only_launcher / "systemd-run").symlink_to(tmp_path / "onpath" / "systemd-run")
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(only_launcher),))
+    assert heavy_scope._probe() == heavy_scope.Probe(False, "no-systemctl")
+    assert not log.exists(), log.read_text()
+
+
+def test_a_bare_name_runs_the_system_dir_binary_by_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _impostors(tmp_path, monkeypatch)
+    system = tmp_path / "sys"
+    system.mkdir()
+    real = system / "systemctl"
+    real.write_text('#!/bin/sh\necho "$0"\n')
+    real.chmod(0o755)
+    monkeypatch.setattr(heavy_scope, "SYSTEM_BIN_DIRS", (str(system),))
+    assert heavy_scope._run_quiet(["systemctl", "--user", "show", "x"]) == (0, f"{real}\n")
+
+
+def test_a_late_start_report_is_seen_after_the_kill() -> None:
+    """m3: the attempt is killed FIRST, then the pipe is drained without blocking."""
+    read_fd, write_fd = os.pipe()
+    order: list[str] = []
+
+    def kill() -> None:
+        order.append("kill")
+        # The trampoline wrote its S line between the deadline and the kill.
+        os.write(write_fd, b"S/app.slice/lop-heavy-0-1-2.scope\n")
+
+    try:
+        started = time.monotonic()
+        report = heavy_scope.read_report(read_fd, 0.2, on_timeout=kill)
+        assert time.monotonic() - started < 2.0  # the drain never blocked on the open pipe
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert order == ["kill"]
+    assert report.timed_out and report.started_late
+    assert report.cgroup == "/app.slice/lop-heavy-0-1-2.scope"
 
 
 def test_runtime_max_default_is_two_hours() -> None:
@@ -366,21 +912,19 @@ def test_runtime_max_default_is_two_hours() -> None:
 def test_runtime_max_follows_an_explicit_run_bounded_timeout_in_either_direction() -> None:
     # F3 / disposition 2: the caller's own bound wins, also when it is SHORTER
     # than the default (it used to be max(3600, ...), which could only raise).
-    short = heavy_scope.resolve_limits(
-        ["python", "run_bounded.py", "--timeout", "600", "--", "x"], {}
-    )
+    short = heavy_scope.resolve_limits(["python", RUN_BOUNDED, "--timeout", "600", "--", "x"], {})
     assert short.runtime_max_s == 600 + int(heavy_scope.RUN_BOUNDED_DEFAULT_GRACE_S) + (
         heavy_scope.RUN_BOUNDED_MARGIN_S
     )
     long = heavy_scope.resolve_limits(
-        ["python", "run_bounded.py", "--timeout", "9000", "--grace", "20", "--", "x"], {}
+        ["python", RUN_BOUNDED, "--timeout", "9000", "--grace", "20", "--", "x"], {}
     )
     assert long.runtime_max_s == 9000 + 20 + heavy_scope.RUN_BOUNDED_MARGIN_S
 
 
 @pytest.mark.parametrize("explicit", [5, 100_000])
 def test_runtime_max_flag_wins_over_default_and_run_bounded(explicit: int) -> None:
-    argv = ["python", "run_bounded.py", "--timeout", "600", "--", "x"]
+    argv = ["python", RUN_BOUNDED, "--timeout", "600", "--", "x"]
     limits = heavy_scope.resolve_limits(argv, {}, runtime_max=explicit)
     assert limits.runtime_max_s == explicit
     assert f"RuntimeMaxSec={explicit}" in heavy_scope.scope_argv("u.scope", limits, 3, ["x"])
@@ -1200,6 +1744,141 @@ def test_real_scope_memory_ceiling_ends_in_oom_kill() -> None:
         assert outcome.audit["oom_kills"] >= 1
 
 
+#: Touches ~420 MiB in 20 MiB steps and logs each completed step, so the kill
+#: point is visible; then holds the peak long enough for a sampled guard to see it.
+_STEP_ALLOCATOR = (
+    "import sys, time\n"
+    "log = open(sys.argv[1], 'a', buffering=1)\n"
+    "held = []\n"
+    "for step in range(1, 22):\n"
+    "    b = bytearray(20 * 1024 * 1024)\n"
+    "    for i in range(0, len(b), 4096): b[i] = 1\n"
+    "    held.append(b)\n"
+    "    log.write(f'{step * 20}\\n')\n"
+    "    time.sleep(0.1)\n"
+    "time.sleep(15)\n"
+    "log.write('done\\n')\n"
+)
+
+
+def _bare_lop_on_path(env: dict[str, str], tmp_path: Path) -> dict[str, str]:
+    """A scratch ``lop`` first on PATH that execs THIS tree's CLI.
+
+    The real entry an operator types (``lop services heavy run``), resolved from
+    PATH, but running the code under test (``PYTHONPATH`` is the tree), through
+    ``heavy_outer_scope`` so a suite already inside a ``lop-heavy-*`` scope does
+    not make the child decline to nest one.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "lop"
+    wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.join(heavy_outer_scope.lop_argv()[:-1]) + ' -- "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return {**env, "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}"}
+
+
+def _steps(log: Path) -> tuple[int, bool]:
+    lines = log.read_text().split() if log.exists() else []
+    return max((int(x) for x in lines if x.isdigit()), default=0), "done" in lines
+
+
+@needs_scope
+@pytest.mark.parametrize("mention", [False, True], ids=["bare", "run_bounded-as-$0"])
+def test_real_bare_heavy_run_env_budget_is_the_kernel_limit(
+    mention: bool, env: dict[str, str], tmp_path: Path
+) -> None:
+    """#5026 follow-up, real path: a bare ``lop services heavy run`` with only a
+    300 MiB env budget is OOM-killed by the kernel AT 300 MiB. On 0.118.44 its
+    scope was 812 MiB and the 420 MiB allocation completed.
+
+    #5059 review M1/S-1: the same with ``run_bounded.py`` only NAMED in argv
+    (a shell's ``$0``, no guard running). On a2eb1a57c that mention got the
+    guard's 812 MiB headroom, the 420 MiB allocation finished, and the row
+    said ``run_bounded+inherited``."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    env = _bare_lop_on_path(env, tmp_path)
+    env[RESOLVED_MEMORY_MB_ENV] = "300"
+    log = tmp_path / "steps"
+    payload = [sys.executable, "-c", _STEP_ALLOCATOR, str(log)]
+    if mention:
+        payload = ["sh", "-c", 'exec "$@"', "run_bounded.py", *payload]
+    proc = subprocess.Popen(
+        ["lop", "services", "heavy", "run", "--", *payload],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=90)
+    finally:
+        _reap(proc)
+    reached, done = _steps(log)
+    assert proc.returncode == 128 + signal.SIGKILL, err
+    # Killed before its touched memory passed the budget (the interpreter's own
+    # few MiB count too, so the last whole step logged is below 300).
+    assert not done and 200 <= reached < 300, (reached, err)
+    row = _events("release")[-1]
+    assert row["contained"] == "scope" and row["result"] == "oom-kill", row
+    assert (row["memory_max_mb"], row["memory_budget_mb"], row["memory_source"]) == (
+        300,
+        300,
+        "inherited",
+    )
+    # The kill itself is proven above (rc, the step log, result "oom-kill" from
+    # systemd). The counter is read from memory.events only while the scope's
+    # cgroup still exists; on a fast hosted runner systemd collected it first,
+    # so the row dropped the unknown count (gate run 48516722149). Same rule as
+    # the guard-route test above: hold the count only when it was read.
+    assert row.get("oom_kills") in (None, 1), row
+    if row.get("peak_source") == heavy_scope.PEAK_KERNEL:
+        assert row["oom_kills"] == 1, row
+    if row.get("peak_source") == heavy_scope.PEAK_KERNEL:
+        assert row["memory_peak_bytes"] <= 300 * _MIB
+
+
+@needs_scope
+def test_real_heavy_run_through_run_bounded_keeps_the_headroom(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """The same 300 MiB budget owned by run_bounded's guard keeps the shared
+    ceiling (812 MiB on any host with >= 1624 MiB of RAM): the payload passes
+    300 MiB, and run_bounded's sampled guard, not the kernel, stops it."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    env = _bare_lop_on_path(env, tmp_path)
+    env[RESOLVED_MEMORY_MB_ENV] = "300"
+    log = tmp_path / "steps"
+    runner = [sys.executable, str(ROOT / "scripts" / "run_bounded.py"), "--memory-mb", "300"]
+    proc = subprocess.Popen(
+        ["lop", "services", "heavy", "run", "--", *runner, "--timeout", "120", "--"]
+        + [sys.executable, "-c", _STEP_ALLOCATOR, str(log)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=90)
+    finally:
+        _reap(proc)
+    reached, done = _steps(log)
+    assert proc.returncode == 128 + signal.SIGKILL, out + err
+    assert "cause=memory-policy" in out + err
+    assert not done and 300 <= reached < 420, (reached, out + err)
+    row = _events("release")[-1]
+    assert row["contained"] == "scope" and row["result"] != "oom-kill", row
+    assert row["memory_max_mb"] == heavy_scope.scope_ceiling(300).limit_mb
+    assert row["memory_budget_mb"] == 300
+    assert row["memory_source"] == "run_bounded+inherited"
+    assert not row.get("oom_kills")
+
+
 @needs_scope
 def test_real_scope_sigterm_to_heavy_run_tears_down_even_a_setsid_escape(
     env: dict[str, str], tmp_path: Path
@@ -1453,3 +2132,341 @@ def test_real_cli_runtime_max_stops_the_run_with_its_own_code(env: dict[str, str
     assert row["runtime_max_s"] == 2 and row["leader_exit"] == 0
     assert row["teardown_proven"] is True
     assert _slot_free()
+
+
+# -- the bash tool's watch (heavy_scope.BashScopeWatch) ------------------------------
+#
+# The bash tool's watch (BashScopeWatch, PR #5026): the result needs only the
+# oom flag, read with NO systemctl call when the scope emptied without a kill
+# (M1); a kill or a vanished cgroup is settled and the unit unloaded (m1, d);
+# leftovers are never waited for; a lifted ceiling or a shell that left is
+# recorded (S-2).
+
+_UNIT = "lop-heavy-0-1-3.scope"
+
+
+def _watch_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str] | None,
+    shows: list[str],
+) -> tuple[Path, list[list[str]]]:
+    """A fake cgroup root (``files`` or no cgroup dir at all) and a scripted systemctl."""
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", tmp_path)
+    cgroup = tmp_path / "app.slice" / _UNIT
+    if files is not None:
+        cgroup.mkdir(parents=True)
+        for name, text in files.items():
+            (cgroup / name).write_text(text)
+    calls: list[list[str]] = []
+
+    def run_quiet(argv: Any, timeout: float = 0) -> tuple[int, str]:
+        calls.append(list(argv))
+        if "show" in argv:
+            return 0, shows[min(len([c for c in calls if "show" in c]), len(shows)) - 1]
+        return 0, ""
+
+    monkeypatch.setattr(heavy_scope, "_run_quiet", run_quiet)
+    return cgroup, calls
+
+
+def _open_watch(limit_mb: int | None = 64, pid: int | None = None) -> Any:
+    return heavy_scope.watch_bash_scope(
+        _UNIT, f"/app.slice/{_UNIT}", pid=pid, limit_mb=limit_mb, runtime_max_s=3600
+    )
+
+
+def test_watch_does_not_wait_on_leftovers_then_unloads_their_failed_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 0\n"}
+    cgroup, calls = _watch_fixture(
+        tmp_path, monkeypatch, files, ["LoadState=loaded\nActiveState=failed\nResult=oom-kill\n"]
+    )
+    watch = _open_watch()
+    started = time.monotonic()
+    found = watch.quick()
+    assert time.monotonic() - started < 1.0  # never RESULT_SETTLE_S
+    assert found.scope_result == heavy_scope.SCOPE_POPULATED and found.populated
+    assert calls == []
+    # m1: the leftover is later OOM-killed; the watch settles and unloads it.
+    (cgroup / "memory.events").write_text("oom_kill 1\n")
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    final = watch.final(10.0)
+    assert final is not None and final.scope_result == "oom-kill"
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
+
+
+def test_watch_reports_a_kill_in_a_populated_scope_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 2\n"}
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    found = _open_watch().quick()
+    assert found.oom_killed and found.oom_kills == 2
+    assert calls == []
+
+
+def test_watch_emptied_scope_without_a_kill_needs_no_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1: cgroup present + populated 0 + oom_kill 0 is ``collected``, no settle sleep."""
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.peak": "1234567\n",
+        "memory.max": f"{64 * 1024 * 1024}\n",
+    }
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    started = time.monotonic()
+    found = _open_watch().quick()
+    assert time.monotonic() - started < heavy_scope.POLL_S  # no 100 ms settle poll
+    assert found.scope_result == "collected" and not found.ceiling_lifted
+    assert (found.memory_peak_bytes, found.peak_source) == (1234567, heavy_scope.PEAK_KERNEL)
+    assert calls == []
+
+
+def test_watch_settles_and_unloads_an_oom_killed_scope_with_its_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 1\n",
+        "memory.peak": "67108864\n",
+    }
+    shows = [
+        "LoadState=loaded\nActiveState=deactivating\nResult=oom-kill\n",
+        "LoadState=loaded\nActiveState=failed\nResult=oom-kill\n",
+    ]
+    _, calls = _watch_fixture(tmp_path, monkeypatch, files, shows)
+    watch = _open_watch()
+    found = watch.quick()
+    assert found.oom_killed and found.oom_kills == 1
+    # m2: the tracker was open from the start report, so the peak is the kernel's.
+    assert (found.memory_peak_bytes, found.peak_source) == (67108864, heavy_scope.PEAK_KERNEL)
+    final = watch.final(10.0)
+    assert final is not None and final.scope_result == "oom-kill"
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
+
+
+def test_watch_settles_a_scope_whose_cgroup_was_already_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, calls = _watch_fixture(
+        tmp_path, monkeypatch, None, ["LoadState=loaded\nActiveState=failed\nResult=timeout\n"]
+    )
+    found = _open_watch().quick()
+    assert found.scope_result == heavy_scope.SCOPE_RUNTIME_MAX
+    assert ["systemctl", "--user", "reset-failed", _UNIT] in calls
+
+
+def test_watch_records_a_lifted_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S-2: ``set-property MemoryMax=infinity`` shows up as memory.max ``max`` at the end."""
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    found = _open_watch(limit_mb=64).quick()
+    assert found.memory_max_at_exit == "max" and found.ceiling_lifted
+    assert found.escaped == heavy_scope.CEILING_LIFTED
+
+
+def test_watch_records_a_shell_that_left_its_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2: a live shell seen in another cgroup (a ``cgroup.procs`` write) is recorded."""
+    files = {"cgroup.events": "populated 0\n", "memory.events": "oom_kill 0\n"}
+    _watch_fixture(tmp_path, monkeypatch, files, ["ActiveState=active\n"])
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    # This test process is alive and NOT in the fake scope's cgroup.
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=os.getpid(), limit_mb=64, start=False
+    )
+    watch._run()
+    found = watch.quick()
+    assert found.left_scope and found.escaped == heavy_scope.LEFT_SCOPE
+
+
+def test_watch_takes_final_figures_the_wake_already_read_without_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mA: figures ``sample()`` read on the epoll wake ARE the end; systemd's rmdir after
+    them is not a "gone" cgroup to settle with ``systemctl show`` while the result waits."""
+    import shutil
+
+    files = {
+        "cgroup.events": "populated 0\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.peak": "4242\n",
+        "memory.max": f"{64 * 1024 * 1024}\n",
+    }
+    cgroup, calls = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    watch.tracker.sample()  # what the epoll wake does
+    assert watch.tracker.final_peak == 4242
+    shutil.rmtree(cgroup)  # systemd removes the emptied cgroup
+    watch._run()
+    found = watch.quick()
+    assert found.scope_result == "collected" and found.oom_kills == 0
+    assert (found.memory_peak_bytes, found.peak_source) == (4242, heavy_scope.PEAK_KERNEL)
+    assert calls == []
+
+
+def test_watch_checks_the_shell_before_taking_a_vanished_cgroup_as_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (ii): the scope is already gone, the shell is alive elsewhere: left, not contained."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    _watch_fixture(tmp_path, monkeypatch, None, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=os.getpid(), limit_mb=64, start=False
+    )
+    watch._run()
+    found = watch.quick()
+    assert found.left_scope and found.escaped == heavy_scope.LEFT_SCOPE
+
+
+def _own_cgroup_rel() -> str:
+    lines = Path(f"/proc/{os.getpid()}/cgroup").read_text().splitlines()
+    return next(line[3:] for line in lines if line.startswith("0::"))
+
+
+def test_watch_records_a_live_shell_whose_scope_emptied_as_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a: empty while the shell runs means it is elsewhere, whatever its path reads."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    monkeypatch.setattr(heavy_scope, "_CGROUP_ROOT", tmp_path)
+    # The fake scope IS this process's own cgroup path, so the path check alone
+    # cannot flag it: only the "alive while empty" rule can.
+    cgroup = tmp_path / _own_cgroup_rel().lstrip("/")
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    (cgroup / "memory.events").write_text("oom_kill 0\n")
+    watch = heavy_scope.BashScopeWatch("x.scope", cgroup, pid=os.getpid(), limit_mb=64, start=False)
+    watch._run()
+    assert watch.quick().escaped == heavy_scope.LEFT_SCOPE
+
+
+def test_watch_never_calls_an_exited_shell_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The negative of the rule above: a zombie (exited, unreaped) shell is not 'alive'."""
+    if not Path(f"/proc/{os.getpid()}/cgroup").exists():
+        pytest.skip("needs /proc")
+    _watch_fixture(
+        tmp_path,
+        monkeypatch,
+        {"cgroup.events": "populated 0\n", "memory.events": "oom_kill 0\n"},
+        ["LoadState=not-found\n"],
+    )
+    child = subprocess.Popen(["true"])
+    try:
+        stat = Path(f"/proc/{child.pid}/stat")
+        deadline = time.monotonic() + 5
+        while stat.read_text().rpartition(")")[2].split()[0] != "Z":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        watch = heavy_scope.BashScopeWatch(
+            _UNIT, f"/app.slice/{_UNIT}", pid=child.pid, limit_mb=64, start=False
+        )
+        watch._run()
+        found = watch.quick()
+    finally:
+        child.wait()
+    assert not found.left_scope and found.escaped is None
+
+
+def test_watch_keeps_a_lift_that_was_restored_before_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-2a (i): ``ceiling_lifted`` is sticky; a restore does not make the call contained."""
+    limit = str(64 * 1024 * 1024)
+    files = {
+        "cgroup.events": "populated 1\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    assert watch._look() == "populated"
+    (cgroup / "memory.max").write_text(limit + "\n")  # restored
+    (cgroup / "cgroup.events").write_text("populated 0\n")
+    watch._run()
+    found = watch.quick()
+    assert found.memory_max_at_exit == limit
+    assert found.ceiling_lifted and found.escaped == heavy_scope.CEILING_LIFTED
+
+
+def test_watch_reads_memory_max_once_its_change_watch_is_armed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lift before the watch opened sent its event to nobody: the open re-reads."""
+    files = {
+        "cgroup.events": "populated 1\n",
+        "memory.events": "oom_kill 0\n",
+        "memory.max": "max\n",
+    }
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    (cgroup / "memory.max").write_text(str(64 * 1024 * 1024) + "\n")
+    try:
+        assert watch.ceiling_lifted
+    finally:
+        watch._close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inotify is Linux-only")
+def test_watch_calls_a_changed_but_unreadable_ceiling_lifted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write the inotify watch saw, then no file to read: never proven, never contained."""
+    limit = str(64 * 1024 * 1024)
+    files = {"cgroup.events": "populated 1\n", "memory.events": "oom_kill 0\n", "memory.max": limit}
+    cgroup, _ = _watch_fixture(tmp_path, monkeypatch, files, ["LoadState=not-found\n"])
+    watch = heavy_scope.BashScopeWatch(
+        _UNIT, f"/app.slice/{_UNIT}", pid=None, limit_mb=64, start=False
+    )
+    try:
+        assert watch._inotify is not None and not watch.ceiling_lifted
+        (cgroup / "memory.max").write_text(limit)  # a write, same value
+        assert watch._look() == "populated" and not watch.ceiling_lifted  # readable: equal
+        (cgroup / "memory.max").write_text("max")
+        # kernfs answers ENODEV once the cgroup is removed; a directory fd's
+        # EISDIR is the same failure for pread.
+        assert watch._max_fd is not None
+        os.close(watch._max_fd)
+        watch._max_fd = os.open(tmp_path, os.O_RDONLY)
+        watch._look()
+        assert watch.ceiling_lifted
+    finally:
+        watch._close()
+
+
+def test_restore_prefix_unsets_added_and_restores_rewritten_variables() -> None:
+    command_env = {"PATH": "/bin", "INVOCATION_ID": "orig", "XDG_RUNTIME_DIR": "/run/user/1"}
+    assert heavy_scope.restore_env_prefix(command_env, "/usr/bin/env") == [
+        "/usr/bin/env",
+        "-u",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "-u",
+        "LC_CTYPE",
+        "INVOCATION_ID=orig",
+    ]
+    launcher = heavy_scope.launcher_environment(
+        command_env, {"XDG_RUNTIME_DIR": "/run/user/9", "DBUS_SESSION_BUS_ADDRESS": "unix:x"}
+    )
+    # The command's own bus value wins; only a missing one is added.
+    assert launcher["XDG_RUNTIME_DIR"] == "/run/user/1"
+    assert launcher["DBUS_SESSION_BUS_ADDRESS"] == "unix:x"

@@ -29,7 +29,7 @@ from local_operator.providers.registry import (
     PROVIDER_REGISTRY,
     ProviderDefinition,
     credential_provider_id,
-    env_key_name,
+    env_key_in_use,
     get_provider_definition,
 )
 
@@ -1415,8 +1415,11 @@ def format_logins(
 
     found = False
     for definition in PROVIDER_REGISTRY:
-        name = env_key_name(definition.id)
-        if name and os.environ.get(name):
+        # The variable the cascade would actually read: a secondary name
+        # (``MODEL_API_KEY`` for ``meta``) is listed when it is the one in use,
+        # and a value a gate refuses is not "visible to the cascade" at all.
+        name = env_key_in_use(definition.id)
+        if name:
             lines.append(f"  {definition.id:<14} {name}=<set>")
             found = True
     if config_dir is not None:

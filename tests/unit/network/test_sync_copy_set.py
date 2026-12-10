@@ -306,6 +306,10 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/tools/plugins_tool.py": (
+        1,
+        "``_NAME`` is the public tool identifier, not a session directory entry.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         1,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
@@ -326,6 +330,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "the owner's registry row under ``<config>/teams/<team-id>/``. The team row "
         "transaction commits it beside the team definition; it is not a session "
         "directory entry and does not travel with session transfer.",
+    ),
+    "local_operator/network/team_follow_adoption.py": (
+        1,
+        "``STATE_DIR`` ('team-follow') is the home's follow-chain store directly under "
+        "the config root (``<config>/team-follow/<chain>.json`` and its single-use "
+        "grant markers), never a session-directory entry. Follow state must NOT travel "
+        "with a session: a moved or forked session carries only the rebind marker in "
+        "its binding and is denied managed work until its own checked bind (#5060 R6).",
     ),
     "local_operator/team_bridge/responders/pinned_credentials.py": (
         2,
@@ -388,15 +400,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "entry to copy or exclude.",
     ),
     "local_operator/vault_agent/eligibility.py": (
-        4,
+        6,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
-        "``ENROLLMENT_NAME`` ('enrollment.json'), and ``LOCAL_STOP_NAME`` "
-        "('local_stop.json') live in the per-MACHINE <config>/vault/ directory, never "
-        "inside a session directory -- and must NOT travel with one: the gate record is "
-        "this machine's cached route-1 answer, the enrollment/grant records bind to THIS "
-        "machine's Authority endpoint id and delegation key, and the local-stop marker "
-        "halts Vault requests on this device only. Copying them to another device could "
-        "only mislead.",
+        "``ENROLLMENT_NAME`` ('enrollment.json'), ``LOCAL_STOP_NAME`` ('local_stop.json'), "
+        "``_GRANT_LOCK_NAME`` ('agent_access.lock'), and ``_GRANT_REVISION_NAME`` "
+        "('agent_access_revision.json') live in the per-MACHINE <config>/vault/ directory, "
+        "never inside a session directory. The gate, enrollment, grant and stop records "
+        "are specific to this device's Authority identity and state. The lock and revision "
+        "serialize this device's grant writes; copying them cannot coordinate another device.",
     ),
     "local_operator/vault_agent/trust.py": (
         2,

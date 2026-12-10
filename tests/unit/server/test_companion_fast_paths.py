@@ -66,6 +66,7 @@ def _cleanup_shared_state():
         inbox._SHARED_REGISTRIES.clear()
     for entry in entries:
         entry.close()
+        entry._thread.join(timeout=5.0)
     agents_mod._AGENT_YAML_CACHE.clear()
     teams_mod._TEAM_YAML_CACHE.clear()
 
@@ -282,6 +283,18 @@ async def test_desktop_projects_reuses_shared_registry_and_reflects_all_mutation
 
     # Warm one read so the shared registry snapshot is current.
     assert len((await client.get("/v1/desktop/projects")).json()["result"]["projects"]) == 3
+
+    # Stop and join the background refresher thread before asserting exact
+    # synchronous `json.load` counts and performing an in-place `write_text`:
+    # the `PATCH` below calls `invalidate()` and wakes
+    # `lop-inbox-projects-refresh`, which can otherwise read `ids[1].json`
+    # mid-truncate (`O_TRUNC` -> `write`), log a `JSONDecodeError`, and add a
+    # second `json.load` call. `registry_for_read()` and `_reload()` remain
+    # completely live and synchronous after `close()`.
+    shared_reg = inbox.shared_project_registry(root)
+    shared_reg.close()
+    shared_reg._thread.join(timeout=5.0)
+    assert not shared_reg._thread.is_alive()
 
     inits = 0
     json_loads = 0

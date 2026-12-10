@@ -5,7 +5,13 @@
   "session.attachment.agent_unrestored": "配置档{agent}未附加：其定义在本设备上不可用。只有操作者才能重新附加，方法是在本会话的输入框中运行/agent {agent}。",
   "session.attachment.refusal": "本会话的团队或配置档无法恢复，因此消息未发送。请在本会话中运行/team <name>或/agent <name>重新附加，或用/team clear或/agent clear解除。",
   "session.attachment.team_definition_changed": "团队{team}的定义已变更，团队未在此处启用。请先核对定义，再运行/team {team}重新附加。",
+  "session.attachment.team_definition_changed_here": "团队{team}未启用：定义已变更（本设备于{updated_at}应用了该版本）。仅限操作者重新附加：请先核对定义，再运行/team {team}。",
   "session.attachment.team_definition_missing": "团队{team}在此处暂不可用。请等待定义同步后重试。",
-  "session.attachment.team_authority_missing": "无法验证团队{team}的附加关系，因此该团队未在此处启用。如需附加，请手动运行/team {team}。",
-  "session.attachment.team_restore_unverified": "本会话的团队未在此处启用，因为无法验证其附加关系。只有操作者才能用/team重新附加该团队。"
+  "session.attachment.team_authority_missing": "团队{team}未在此处启用：无法验证本会话的团队授权记录。只有操作者才能运行/team {team}重新附加。",
+  "session.attachment.team_restore_unverified": "本会话的团队未在此处启用，因为无法验证其附加关系。只有操作者才能用/team重新附加该团队。",
+  "session.attachment.team_follow_pending": "团队{team}尚未在此处启用：正在等待经过验证的更新。",
+  "session.attachment.team_follow_updated": "团队{team}已自动更新。",
+  "session.attachment.team_follow_reattached": "团队{team}已自动更新并重新附加。",
+  "session.attachment.team_follow_refused": "无法在此处验证团队{team}：新任务已被阻止。",
+  "session.attachment.team_follow_execution_blocked": "团队{team}会跟随其所有者的编辑同步更新，但本设备暂时阻止在该团队下执行新任务。"
 }

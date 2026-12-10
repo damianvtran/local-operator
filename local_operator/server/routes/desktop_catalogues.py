@@ -380,9 +380,9 @@ def _finish_live_catalogue_offloop(
     from local_operator.providers.local import configured_local_providers
     from local_operator.providers.registry import (
         PROVIDER_REGISTRY,
-        credential_file_names,
         credential_provider_id,
         get_provider_definition,
+        stored_env_key_configures,
         stored_provider_env_keys,
     )
 
@@ -401,8 +401,11 @@ def _finish_live_catalogue_offloop(
                 storage = credential_provider_id(definition.id)
                 if definition.store_credentials_as and storage in oauth_providers:
                     continue
-                if storage in stored or any(
-                    name in legacy for name in credential_file_names(definition.id)
+                # The same gated name rung as ``persisted_providers``: a
+                # foreign key under ``meta``'s generic ``MODEL_API_KEY`` must
+                # not engage Meta (#5036 m-4).
+                if storage in stored or stored_env_key_configures(
+                    definition.id, legacy, base=config_dir
                 ):
                     engaged.add(definition.id)
 

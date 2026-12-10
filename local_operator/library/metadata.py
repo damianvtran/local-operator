@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -82,6 +83,16 @@ CREATE TABLE IF NOT EXISTS edits(
     actor TEXT NOT NULL, fields TEXT NOT NULL, before TEXT, after TEXT,
     at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Partial and covering indexes on authoritative metadata tables so
+-- ``MetadataStore.stats()``, tag joins, and per-asset edit lookups never full-scan.
+CREATE INDEX IF NOT EXISTS idx_assets_organized_at
+    ON assets(organized_at) WHERE organized_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_assets_favorite
+    ON assets(favorite) WHERE favorite = 1;
+CREATE INDEX IF NOT EXISTS idx_asset_tags_tag
+    ON asset_tags(tag_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_edits_asset_id
+    ON edits(asset_id, id DESC);
 """
 
 
@@ -176,6 +187,158 @@ class Attribution:
     organized_at: float
 
 
+#: One idle connection per library database file, held for the process life.
+#: Shared by ``MetadataStore`` and ``LibraryStore`` (both open the same
+#: ``library.sqlite3`` file) so closing a short-lived read/write connection does
+#: not trigger a WAL checkpoint + ``-shm`` rebuild on every call.
+_KEEPERS: dict[str, tuple[int, sqlite3.Connection]] = {}
+_KEEPERS_LOCK: Final = threading.Lock()
+_KEEPER_LIMIT: Final = 4
+
+
+def _close_quietly(connection: sqlite3.Connection) -> None:
+    try:
+        connection.close()
+    except sqlite3.Error:
+        pass
+
+
+def _keep_open(path: Path) -> None:
+    """Make sure one idle connection holds ``path`` open (see ``_KEEPERS``)."""
+    if os.name == "nt":
+        return
+    key = str(path)
+    try:
+        inode = path.stat().st_ino
+    except OSError:
+        return
+    with _KEEPERS_LOCK:
+        held = _KEEPERS.get(key)
+        if held is not None and held[0] == inode:
+            return
+        if held is not None:
+            _close_quietly(_KEEPERS.pop(key)[1])
+        while len(_KEEPERS) >= _KEEPER_LIMIT:
+            _close_quietly(_KEEPERS.pop(next(iter(_KEEPERS)))[1])
+        try:
+            keeper = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
+            # One completed statement attaches it to the wal-index without
+            # leaving a read transaction open that would pin WAL checkpoints.
+            keeper.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            # Held only once WAL mode is active; rollback-journal opens retry later.
+            mode = keeper.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                _close_quietly(keeper)
+                return
+        except sqlite3.Error:
+            return
+        _KEEPERS[key] = (inode, keeper)
+
+
+def release_keepers(path: Path | None = None) -> None:
+    """Close the held connection for ``path`` (every one when ``None``)."""
+    with _KEEPERS_LOCK:
+        keys = list(_KEEPERS) if path is None else [str(path)]
+        for key in keys:
+            held = _KEEPERS.pop(key, None)
+            if held is not None:
+                _close_quietly(held[1])
+
+
+def _journal_mode(connection: sqlite3.Connection) -> str:
+    """The journal mode of the file ``connection`` has open, lower-cased."""
+    row = connection.execute("PRAGMA journal_mode").fetchone()
+    return str(row[0]).lower() if row else ""
+
+
+def drop_foreign_siblings(connection: sqlite3.Connection, path: Path) -> None:
+    """Unlink a ``-wal``/``-shm`` left at ``path`` by a file it used to name.
+
+    Called by both bootstraps (``MetadataStore`` here, ``LibraryStore`` in
+    ``store.py``) immediately before their ``PRAGMA journal_mode=WAL``, on the
+    handle that is about to run it.
+
+    WHY. Both stores heal a database that was removed under a live process, and
+    removing ``library.sqlite3`` leaves its ``-shm`` (and ``-wal``) behind for as
+    long as any handle on the OLD file is open (the idle keeper above, or a
+    worker thread mid-transaction) and, as observed in review, after the last
+    such handle has closed as well. SQLite finds both siblings by NAME, so the
+    switch to WAL on the recreated file opened the old file's ``-shm`` as its own
+    wal-index while those handles still had it mapped. The lock that keeps a
+    wal-index consistent is tracked per inode inside one process, so it excluded
+    neither database from the other: one commit through the old handle rewrote
+    the frame map the new file reads its own WAL with. Full-suite run
+    48509505357 met that as ``database disk image is malformed`` out of the
+    derived bootstrap, and the authoritative tables live in the same file.
+
+    WHY UNDER THE EXCLUSIVE LOCK, AND ONLY WHEN NOT WAL. A database uses these
+    two files only once its header says WAL, and the header cannot change while
+    this handle holds the file's exclusive lock. "Not WAL, asked under that
+    lock" therefore proves that NO connection to this file, in this process or
+    another, has either sibling open, so what sits at those names belongs to a
+    file that is gone. A database already in WAL mode returns before the lock is
+    even taken: its ``-wal`` may hold committed frames that exist nowhere else,
+    and nothing here may ever unlink it. ``ROLLBACK``, not ``COMMIT``: the lock
+    is the whole point and there is nothing to write.
+
+    WHAT HAPPENS TO THE HANDLES ON THE OLD FILE. They keep their descriptors and
+    their mapping of the now-unlinked siblings, so they stay consistent among
+    themselves and can no longer touch the new database. Every store call opens
+    its own connection, so a worker's NEXT call lands on the new file, and the
+    keeper is re-attached there by ``_keep_open``'s inode check on the next
+    connect. What an in-flight transaction commits through an old handle goes
+    to a file nothing can open again: it succeeds, is not retried and is NOT
+    REPORTED. For derived rows the next reconcile rebuilds them; for an
+    authored write (a name, a tag) that is a silent loss, the same loss as
+    every other row of the file that was deleted, and an open item rather than
+    something this guard fixes.
+
+    NOT COVERED, by construction, and each a few statements wide:
+
+    * a handle opened on the old file that has not yet run a statement finds its
+      siblings by name on first use, so it can still attach to the new file's;
+    * ONE removal between this handle's open and the unlink is enough to aim the
+      unlink at another file: this handle has just created the file (not WAL)
+      and not bootstrapped it yet, the path is replaced, another connection
+      takes the replacement to WAL, and the unlink below then removes the
+      replacement's LIVE siblings. The lock does not help, because it is held on
+      the file this handle opened and the unlink goes by path. Before this guard
+      the same interleave was the adoption defect itself, so the window is not
+      new.
+
+    Closing either needs the file's identity, which ``sqlite3`` does not expose.
+    """
+    if _journal_mode(connection) == "wal":
+        return
+    connection.execute("BEGIN EXCLUSIVE")
+    try:
+        # Asked again under the lock: the first answer is this handle's view from
+        # before it, and another connection may have completed its own switch in
+        # between (the siblings are then live and belong to this file).
+        if _journal_mode(connection) != "wal":
+            for suffix in ("-wal", "-shm"):
+                try:
+                    # ``missing_ok``: the usual case is that there is nothing to
+                    # remove, and SQLite itself deletes a stale ``-wal`` beside an
+                    # empty database, possibly between any check and this call.
+                    Path(f"{path}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    # Not worse than before this guard existed: the bootstrap
+                    # proceeds, and the reason it may now misbehave is on record.
+                    logger.warning(
+                        "library: could not remove the stale %s beside %s",
+                        suffix,
+                        path,
+                        exc_info=True,
+                    )
+    finally:
+        connection.rollback()
+
+
+#: ``state`` key marking one-time compaction of pure derived stubs complete.
+COMPACT_STUBS_KEY: Final = "compacted_derived_stubs_v1"
+
+
 class MetadataStore:
     """The authoritative metadata store. Construct per config root, cheap.
 
@@ -255,6 +418,7 @@ class MetadataStore:
                 # for it here takes a write lock and answers "database is
                 # locked" while another connection is writing.
                 connection.execute("PRAGMA busy_timeout=5000")
+                connection.execute("PRAGMA synchronous=NORMAL")
                 connection.execute("PRAGMA foreign_keys=OFF")
                 # Same file as the derived index, same reason: temp structures
                 # in RAM, not ``etilqs_*`` disk files (see ``LibraryStore``).
@@ -262,6 +426,12 @@ class MetadataStore:
             except sqlite3.DatabaseError as error:
                 # A corrupt file may fail here (``file is not a database``).
                 raise MetadataUnavailable(str(error)) from error
+            # Attach the keeper ONLY once this process has verified the schema:
+            # attaching while initial bootstrap DDL is still running traps page 1
+            # in ``-wal`` instead of letting the bootstrap close checkpoint it,
+            # which causes a later out-of-band file swap to replay the old WAL.
+            if self._key in self._ready_paths:
+                _keep_open(self.path)
             if not self._schema_present(connection):
                 # Migrate on the handle we are about to serve from: the stored
                 # verdict was about a file, and this is the file that will be
@@ -297,6 +467,9 @@ class MetadataStore:
             try:
                 # Bootstrap only, outside any transaction: WAL is a database
                 # property, and a dead connection belongs in the typed refusal.
+                # First, though, a recreated file must not inherit the siblings
+                # of the one it replaced (see ``drop_foreign_siblings``).
+                drop_foreign_siblings(connection, self.path)
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.executescript(_SCHEMA)
                 connection.execute(
@@ -311,6 +484,7 @@ class MetadataStore:
                         (str(SCHEMA_VERSION),),
                     )
                     connection.commit()
+                    self._ready_paths.add(self._key)
                     return True
                 try:
                     version = int(row["value"])
@@ -609,6 +783,36 @@ class MetadataStore:
             "updated_at": row["updated_at"],
         }
 
+    @staticmethod
+    def _materialize_from_index(
+        connection: sqlite3.Connection, asset_id: str, stamp: float
+    ) -> bool:
+        """Lazily materialize an authoritative ``assets`` row from ``idx_assets``.
+
+        Because scanning and read paths no longer insert derived stubs into
+        ``assets``, direct ``MetadataStore`` writers (``update_fields``,
+        ``set_asset_tags``, ``set_chat``) may meet an indexed asset that has no
+        metadata row yet. Creating the row here inside the write transaction
+        preserves backwards compatibility without reintroducing scan-time bloat
+        and still rejects unknown/unindexed asset IDs.
+        """
+        try:
+            indexed = connection.execute(
+                "SELECT key, derived_name FROM idx_assets WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        if indexed is None:
+            return False
+        connection.execute(
+            "INSERT OR IGNORE INTO assets("
+            "asset_id, key, name, name_source, created_at, updated_at) "
+            "VALUES(?, ?, ?, 'derived', ?, ?)",
+            (asset_id, indexed["key"], indexed["derived_name"] or None, stamp, stamp),
+        )
+        return True
+
     def update_fields(
         self,
         asset_id: str,
@@ -651,7 +855,14 @@ class MetadataStore:
                     "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if before is None:
-                    return None
+                    created_at = _now() if at is None else at
+                    if not self._materialize_from_index(connection, asset_id, created_at):
+                        return None
+                    before = connection.execute(
+                        "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if before is None:
+                        return None
                 # ``locked`` protects a row from every non-user writer, not
                 # only the Librarian: an ordinary agent is the other unattended
                 # caller, and the design's rule is about the asset, not the role.
@@ -969,7 +1180,13 @@ class MetadataStore:
                     "SELECT asset_id, locked FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if asset is None:
-                    raise TagRefused("asset_not_found")
+                    if not self._materialize_from_index(connection, asset_id, stamp):
+                        raise TagRefused("asset_not_found")
+                    asset = connection.execute(
+                        "SELECT asset_id, locked FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if asset is None:
+                        raise TagRefused("asset_not_found")
                 if actor != "user" and asset["locked"]:
                     raise TagRefused("asset_locked")
                 if unique:
@@ -1131,7 +1348,13 @@ class MetadataStore:
                     "SELECT asset_id FROM assets WHERE asset_id = ?", (asset_id,)
                 ).fetchone()
                 if asset is None:
-                    raise TagRefused("asset_not_found")
+                    if not self._materialize_from_index(connection, asset_id, stamp):
+                        raise TagRefused("asset_not_found")
+                    asset = connection.execute(
+                        "SELECT asset_id FROM assets WHERE asset_id = ?", (asset_id,)
+                    ).fetchone()
+                    if asset is None:
+                        raise TagRefused("asset_not_found")
                 connection.execute(
                     "INSERT INTO chats(asset_id, session_id, created_at, last_used_at) "
                     "VALUES(?, ?, ?, ?) ON CONFLICT(asset_id) DO UPDATE SET "
@@ -1260,6 +1483,85 @@ class MetadataStore:
                 "schema_version": SCHEMA_VERSION,
                 "available": True,
             }
+
+    def compact_derived_stubs(
+        self,
+        *,
+        batch_size: int = 5000,
+        sleep_s: float = 0.02,
+        min_age_s: float = 60.0,
+        force: bool = False,
+        stop_event: threading.Event | None = None,
+    ) -> int:
+        """Delete orphaned pure-derived stub rows from ``assets`` in bounded chunks.
+
+        Older builds eagerly inserted a derived stub into ``assets`` on every
+        session scan and read-only detail fetch, bloating ``assets`` with tens
+        of thousands of untouched rows. Only rows with zero user/Librarian/agent
+        provenance, default flags, older than ``min_age_s`` (so an in-flight
+        ``ensure_asset`` immediately preceding ``update_fields`` is never raced),
+        and zero references in ``asset_tags``, ``chats``, ``chat_history``, or
+        ``edits`` are eligible.
+
+        Chunked ``BEGIN IMMEDIATE`` commits with short yields prevent huge WAL
+        bursts and avoid starving concurrent writes. Records
+        :data:`COMPACT_STUBS_KEY` only after every eligible stub is gone so an
+        interrupted pass resumes cleanly on the next writer startup.
+        """
+        if not force and self.state_value(COMPACT_STUBS_KEY) == "1":
+            return 0
+        chunk = max(1, int(batch_size))
+        cutoff = _now() - max(0.0, float(min_age_s))
+        total_deleted = 0
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return total_deleted
+            try:
+                with self._write() as connection:
+                    cursor = connection.execute(
+                        "DELETE FROM assets WHERE asset_id IN ("
+                        "  SELECT a.asset_id FROM assets a "
+                        "  WHERE (a.name_source IS NULL OR a.name_source = 'derived') "
+                        "    AND (a.description_source IS NULL "
+                        "         OR a.description_source = 'derived') "
+                        "    AND a.favorite = 0 AND a.locked = 0 AND a.archived = 0 "
+                        "    AND a.organized_at IS NULL AND a.organized_by IS NULL "
+                        "    AND a.confidence IS NULL "
+                        "    AND a.updated_at <= ? "
+                        "    AND NOT EXISTS ("
+                        "      SELECT 1 FROM asset_tags at WHERE at.asset_id = a.asset_id"
+                        "    ) "
+                        "    AND NOT EXISTS ("
+                        "      SELECT 1 FROM chats c WHERE c.asset_id = a.asset_id"
+                        "    ) "
+                        "    AND NOT EXISTS ("
+                        "      SELECT 1 FROM chat_history ch WHERE ch.asset_id = a.asset_id"
+                        "    ) "
+                        "    AND NOT EXISTS ("
+                        "      SELECT 1 FROM edits e WHERE e.asset_id = a.asset_id"
+                        "    ) "
+                        "  LIMIT ?"
+                        ")",
+                        (cutoff, chunk),
+                    )
+                    deleted = max(0, int(cursor.rowcount or 0))
+                    total_deleted += deleted
+                    if deleted < chunk:
+                        connection.execute(
+                            "INSERT INTO state(key, value) VALUES(?, '1') "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (COMPACT_STUBS_KEY,),
+                        )
+                        connection.execute("PRAGMA optimize")
+                        return total_deleted
+            except MetadataUnavailable:
+                return total_deleted
+            if sleep_s > 0:
+                if stop_event is not None:
+                    if stop_event.wait(sleep_s):
+                        return total_deleted
+                else:
+                    time.sleep(sleep_s)
 
     def schema_version(self) -> int | None:
         with self._read() as connection:

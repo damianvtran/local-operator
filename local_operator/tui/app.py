@@ -24516,7 +24516,9 @@ class OperatorApp(App[None]):
         """
         detail = str(getattr(session, "attachment_restore_notice", "") or "")
         if detail:
-            self._system_notice(detail, "warning")
+            from local_operator.tui.team_restore_notice import resume_display_rows
+
+            self._system_notice_block(detail, "warning", display_rows=resume_display_rows)
         goal = str(getattr(session, "goal", "") or "").strip()
         if goal and goal != self._interaction.restored_goal_notice:
             self._interaction.restored_goal_notice = goal
@@ -45879,6 +45881,7 @@ class OperatorApp(App[None]):
         *,
         fold_width: int = 0,
         wrap_atoms: tuple[str, ...] = (),
+        display_rows: Callable[[str, int], list[str] | None] | None = None,
     ) -> NoticeBlock:
         """The same notice, handing back the block it created.
 
@@ -45899,7 +45902,9 @@ class OperatorApp(App[None]):
         1, Q1 measured it on the real fixture: nine rows at ``[2,1,2,2,1,1,1,2,2]``
         with ``gap-above`` on all of them, then all 1 row with one gap.
         """
-        block = NoticeBlock(body, kind, fold_width=fold_width, wrap_atoms=wrap_atoms)
+        block = NoticeBlock(
+            body, kind, fold_width=fold_width, wrap_atoms=wrap_atoms, display_rows=display_rows
+        )
         # While the boot CARD is up the notice is part of a centred composition;
         # below the card threshold the input is a full-width bar and the spine is
         # the axis everything shares. `_append_block` recomputes the boot layout
@@ -66540,6 +66545,33 @@ class OperatorApp(App[None]):
             self._announce_on_splash(
                 message.text, message.kind, headline=getattr(message, "headline", "") or None
             )
+            return
+        if message.code in {
+            "tui.notices.plugin_oauth_waiting_tui",
+            "tui.notices.plugin_oauth_waiting_desktop",
+        } and message.params.get("provider") in ("Gmail", "Outlook"):
+            from local_operator.i18n.messages import render_record
+            from local_operator.i18n.text import active_locale
+            from local_operator.tui.i18n_status import (
+                technical_literal_spans,
+                technical_parameter_spans,
+                wrapped_display_rows,
+            )
+
+            # This handoff asks the user to act. Draw it at note weight, outside
+            # the tool ledger, and resolve against this terminal's locale.
+            record = render_record(message.code, message.params, locale=active_locale())
+            spans = technical_parameter_spans(record, message.params, ("provider",))
+            spans += technical_literal_spans(record, ("Ctrl+C",))
+
+            def display_rows(_raw: str, cells: int) -> list[str] | None:
+                return (
+                    wrapped_display_rows(record, cells, spans)
+                    if record.source_locale == "ur"
+                    else None
+                )
+
+            self._append_block(NoticeBlock(record.text, "note", display_rows=display_rows))
             return
         self._append_block(NoticeBlock(message.text, message.kind))
 

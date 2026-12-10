@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "providers.meta_model_api",
+  "history_sha256": "bb5722b1b0bb4330cb87404d90724ab7d2e9866f6a81aba433f95a2a715ff105",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "providers.meta_model_api",
+      "source_sha256": "cb8d243c54325c59638178831fd87ea0f2a6852b9d339a1f0094d4cb334eff45",
+      "context_sha256": "cf2ad789e7c0ee217886123470cf472ab5e24cb0e6d987692f25c55103915aaa",
+      "target_sha256": "91934d00be47f8837bd5e5e40118c0a4cb3df453d21723647f460a8ab78c563d",
+      "translator": {
+        "agent": "coder subagent (session 4b81a3d86b51)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "reviewer subagent (session e851351fefaf)",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Round 2 independent delta audit at head dd82f1f057f0. Round 1 (reviewer subagent, session 42d017d55874) raised I18N-4 (MINOR); the replacement is applied byte-exactly and reads idiomatically against the glossary and the ur style guide. No other value in the namespace changed since the round-1-audited bytes (3b2bc46); round 1 passed those. en source and context hashes unchanged. Not a native-speaker certification.",
+      "head": "dd82f1f057f01c3dd9d1c2f837a89aab59d33771",
+      "keys_reviewed": [
+        "providers.meta_model_api.inference.rate_limited"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "Dán khóa Meta Model API trả theo mức sử dụng",
+  "providers.meta_model_api.login.picker_description": "Dán khóa Meta Model API",
+  "providers.meta_model_api.key.subscription_key": "Đây là khóa gói đăng ký Muse Code. Meta Model API cần khóa trả theo mức sử dụng từ bảng điều khiển Meta Model API; hãy dùng /login meta-muse cho gói đăng ký Muse Code.",
+  "providers.meta_model_api.key.missing": "Chưa thiết lập khóa Meta Model API. Hãy chạy /login meta hoặc đặt META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API không chấp nhận khóa API này (HTTP {status}). Hãy kiểm tra khóa hoặc chạy lại /login meta.",
+  "providers.meta_model_api.inference.rate_limited": "Nhóm này đã đạt giới hạn tốc độ của Meta Model API (HTTP 429). Hãy chờ rồi thử lại, hoặc chuyển sang một mô hình dự phòng đã cấu hình.",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API đã từ chối yêu cầu này. Đừng thử lại mà không thay đổi gì: hãy sửa yêu cầu hoặc chọn mô hình khác bằng /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API đã từ chối yêu cầu này. Đừng thử lại mà không thay đổi gì: hãy sửa yêu cầu hoặc chọn mô hình khác bằng /model. Chi tiết: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "Cuộc trò chuyện này quá dài so với cửa sổ ngữ cảnh của mô hình. Hãy rút gọn ngữ cảnh cuộc trò chuyện hoặc bắt đầu cuộc trò chuyện mới.",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API không thể hoàn tất yêu cầu (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API không thể hoàn tất yêu cầu.",
+  "providers.meta_model_api.inference.connection_failed": "Không thể kết nối với Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API đã kết thúc phản hồi trước khi hoàn chỉnh.",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API chỉ hỗ trợ tự động chọn công cụ.",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API không hỗ trợ công cụ tùy chỉnh.",
+  "providers.meta_model_api.inference.contributor_refused": "lop không cung cấp các mô hình Meta Model API ở chế độ Contributor: chúng cho phép Meta dùng prompt và phản hồi của bạn để huấn luyện mô hình của Meta. Hãy chọn một mô hình ở chế độ Standard bằng /model."
+}

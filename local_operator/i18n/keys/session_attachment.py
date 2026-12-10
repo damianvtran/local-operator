@@ -33,8 +33,35 @@ def team_definition_changed(*, team: str) -> Msg:
     return Msg("session.attachment.team_definition_changed", {"team": team})
 
 
+def team_definition_changed_here(*, team: str, updated_at: str) -> Msg:
+    return Msg(
+        "session.attachment.team_definition_changed_here",
+        {"team": team, "updated_at": updated_at},
+    )
+
+
 def team_definition_missing(*, team: str) -> Msg:
     return Msg("session.attachment.team_definition_missing", {"team": team})
+
+
+def team_follow_execution_blocked(*, team: str) -> Msg:
+    return Msg("session.attachment.team_follow_execution_blocked", {"team": team})
+
+
+def team_follow_pending(*, team: str) -> Msg:
+    return Msg("session.attachment.team_follow_pending", {"team": team})
+
+
+def team_follow_reattached(*, team: str) -> Msg:
+    return Msg("session.attachment.team_follow_reattached", {"team": team})
+
+
+def team_follow_refused(*, team: str) -> Msg:
+    return Msg("session.attachment.team_follow_refused", {"team": team})
+
+
+def team_follow_updated(*, team: str) -> Msg:
+    return Msg("session.attachment.team_follow_updated", {"team": team})
 
 
 def team_restore_unverified() -> Msg:

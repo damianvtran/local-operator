@@ -964,6 +964,20 @@ def _read_all(
     return rows, unanswered
 
 
+def _team_attached(peer_row: object) -> bool | None:
+    """The owner's ``team_attached`` claim beside a named team, else ``None``.
+
+    ``PeerRow.from_json`` already admits only a bool beside a team; this re-checks
+    because the catalogue seam takes any row object, and a claim with no team to
+    be about is no claim (the desktop's ``binding`` would otherwise say a team
+    that is ``null`` is attached).
+    """
+    value = getattr(peer_row, "team_attached", None)
+    if not isinstance(value, bool) or not str(getattr(peer_row, "team", "") or ""):
+        return None
+    return value
+
+
 def _last_user_epoch(peer_row: object) -> float | None:
     """The peer's ``last_user_at`` claim, or ``None`` — NO claim — for anything else.
 
@@ -1247,6 +1261,10 @@ def _read(
                 # claim rather than an error.
                 team=str(getattr(peer_row, "team", "") or ""),
                 agent=str(getattr(peer_row, "agent", "") or ""),
+                # Whether that team is IN FORCE on the owner. Only a real bool is
+                # a claim (``PeerRow`` already refused anything else); a double or
+                # an older parse without the attribute is ``None``, no claim.
+                team_attached=_team_attached(peer_row),
                 # The origin-only facts (``notifications/remote_attention``); a
                 # catalogue double or an older parse has neither attribute, which
                 # is no claim.

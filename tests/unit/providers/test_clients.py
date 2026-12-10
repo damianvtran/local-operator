@@ -8515,6 +8515,9 @@ async def test_the_responses_wire_refuses_audio_structurally() -> None:
         _messages_to_openai_responses([_audio_message()])
 
     assert "Responses" in str(excinfo.value)
+    # A renderer refusal precedes any HTTP call: its 400 is lop's own and
+    # ``agent_end.provider_failure`` must read it as never sent (PR #5041 O-1 audit).
+    assert excinfo.value.request_sent is False
 
 
 async def test_anthropic_refuses_audio_structurally() -> None:
