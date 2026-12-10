@@ -39,6 +39,10 @@ class SecretNotFound(SecretStoreError):
     """No record matches the requested name."""
 
 
+class SecretChanged(SecretStoreError):
+    """The record no longer matches the snapshot that authorized the change."""
+
+
 class SecretExists(SecretStoreError):
     """A record with that name is already present.
 

@@ -46,6 +46,7 @@ from typing import (
     Callable,
     Coroutine,
     Iterable,
+    Literal,
     TypeVar,
     cast,
 )
@@ -4228,8 +4229,10 @@ class ServingSessionHandle(SessionHandle):
         while len(settled) > self._SETTLED_FUTURE_MAX:
             settled.pop(min(settled, key=lambda k: settled[k][0]), None)
 
-    async def _resolve_pending(self, request_id: str, value: Any) -> None:
-        """Atomically reserve and settle one gate on its owning event loop."""
+    async def _resolve_pending(
+        self, request_id: str, value: Any, *, kind: Literal["approval", "ask"]
+    ) -> None:
+        """Atomically reserve and settle one gate of the named kind on its owning loop."""
         # THE GATE PATH NEEDS THE REFUSAL TOO (review round 2, UX U8). This is the
         # one body on the decorator half of the seam that touches the loop
         # directly — ``call_soon_threadsafe`` below — so on a closed session loop
@@ -4242,6 +4245,13 @@ class ServingSessionHandle(SessionHandle):
         receipt: concurrent.futures.Future[None] = concurrent.futures.Future()
 
         def settle() -> None:
+            # Ask replies and approvals use different authority. A question
+            # answer must not resolve an approval future, even with a valid id.
+            if request_id in self._pending_futures and (
+                (request_id in self._pending_question_ids) != (kind == "ask")
+            ):
+                receipt.set_exception(ValueError("that prompt needs a different kind of answer"))
+                return
             future = self._pending_futures.pop(request_id, None)
             if future is None or future.done():
                 settled = self._settled_futures.get(request_id)
@@ -8221,7 +8231,9 @@ class ServingSessionHandle(SessionHandle):
             return self._session._profile_actions.activate(
                 request_id, approved=approved, remember=remember
             )
-        await self._resolve_pending(request_id, approved)
+        if type(approved) is not bool:
+            raise ValueError("approval needs a boolean answer")
+        await self._resolve_pending(request_id, approved, kind="approval")
         return "approved" if approved else "denied"
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:
@@ -8272,7 +8284,9 @@ class ServingSessionHandle(SessionHandle):
         # request id, which the harness never saw.
         question_id = self._pending_question_ids.get(request_id, request_id)
         try:
-            await self._resolve_pending(request_id, {question_id: [value]} if value else None)
+            await self._resolve_pending(
+                request_id, {question_id: [value]} if value else None, kind="ask"
+            )
         except ValueError as exc:
             # Human, reconciling copy: a stale tap means another front end won.
             raise ValueError("that question was already answered") from exc

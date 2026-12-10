@@ -543,10 +543,14 @@ class VariableStore:
         self._credential_meta[key] = meta
         return CredentialStoreResult(ok=True, credential=meta, replaced=replaced)
 
-    def forget_credential(self, raw_key: str) -> bool:
-        """Drop a session credential. Returns whether one was actually stored."""
+    def forget_credential(self, raw_key: str, *, expected: SessionCredential | None = None) -> bool:
+        """Drop a session credential, optionally only the instance shown for approval."""
         key = normalize_credential_key(raw_key)
         if key is None or key not in self._credentials:
+            return False
+        # Every capture installs a new metadata object, even for the same name
+        # and source. Identity, not equality, detects a replacement during consent.
+        if expected is not None and self._credential_meta[key] is not expected:
             return False
         del self._credentials[key]
         self._credential_meta.pop(key, None)

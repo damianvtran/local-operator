@@ -676,6 +676,9 @@ export type MessageParams = {
   "wire.console.title": undefined;
   "wire.console.user_reserved.help": undefined;
   "wire.console.user_reserved.label": undefined;
+  "wire.credential_delete.card.confirm": undefined;
+  "wire.credential_delete.card.session": { "name": string };
+  "wire.credential_delete.card.stored": { "name": string };
   "wire.errors.agent_avatar.empty_body": undefined;
   "wire.errors.agent_avatar.imaging_unavailable": undefined;
   "wire.errors.agent_avatar.not_found": undefined;
