@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.settings.heavy_jobs_scope",
+  "history_sha256": "e555d6f38b065b66f466ce306829bdd9b283b930d8806fc318844e5a11b801a8",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.settings.heavy_jobs_scope",
+      "source_sha256": "bf5a5b4ed8fec1151968660775b62260baaba4d4e4e3ce2caa28d545bf1ba821",
+      "context_sha256": "a57119154673ea63e749f4e2ca84e1d8d3746e37c75ae331d738bdbad159b70a",
+      "target_sha256": "3ee257ec1eb5c7150124d1385d8ec1440b05db5633977f440c693fffa41c49e4",
+      "translator": {
+        "agent": "local-operator i18n translator agent (direct LLM translation, no MT service), session 9ee4190faa45; did not author the English source (commit 59689e18f)",
+        "session": "9ee4190faa45",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5026 (feat/heavy-bash-calls-scoped, base head 59689e18f): first receipt for the child namespace wire.settings.heavy_jobs_scope. The 4 keys moved here from wire.settings (bash_heavy_jobs_scope.*); label, choice.true.description and choice.false.description are byte-identical to the vi values of commit 24b4d8cce and were not retranslated. help is retranslated for the reworded English (kernel limit = budget plus headroom capped at half of RAM; an accidental-spike ceiling, explicitly not a security boundary, which a command can lift; only the operator can turn the setting off). Glossary i18n/glossary.md and i18n/style-guides/vi.md. No placeholders or ICU. Kept literal: Linux, bash. NFC; no pronoun; budget → hạn mức (as bash_query_budget_enabled); headroom → khoảng dự phòng; RAM kept (as bash_memory_* vi); ceiling → mức trần; security boundary → ranh giới bảo mật; lift → gỡ bỏ; operator → người vận hành (as browser.site_approval); setting → cài đặt; build/test kept per prior vi value. Label 27/29 cells (rich.cells.cell_len); help has no maxCells. No rendered, pseudo or native audit claimed; vi must not ship wire.settings.heavy_jobs_scope until an independent i18n-auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.settings.heavy_jobs_scope",
+      "source_sha256": "bf5a5b4ed8fec1151968660775b62260baaba4d4e4e3ce2caa28d545bf1ba821",
+      "context_sha256": "a57119154673ea63e749f4e2ca84e1d8d3746e37c75ae331d738bdbad159b70a",
+      "target_sha256": "3ee257ec1eb5c7150124d1385d8ec1440b05db5633977f440c693fffa41c49e4",
+      "translator": {
+        "agent": "local-operator i18n translator agent (direct LLM translation, no MT service), session 9ee4190faa45; did not author the English source (commit 59689e18f)",
+        "session": "9ee4190faa45",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor (Local Operator session f46204e4a747; did not translate or author these values)",
+        "session": "f46204e4a747",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 1
+      },
+      "status": "passed",
+      "note": "Independent audit PR #5026, 4/4 keys: accurate (mức trần, không phải ranh giới bảo mật; chỉ người vận hành tắt), job→tác vụ, budget→hạn mức, label 27/29. 0 BLOCKER/MAJOR/MINOR; 1 NIT: repeated chạy (chạy test … đều chạy). No native QA."
+    }
+  ]
+}

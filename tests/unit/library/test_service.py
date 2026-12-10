@@ -267,7 +267,7 @@ def test_thumbnail_reads_the_index_without_a_session_scan(tmp_path, monkeypatch)
     # wrote under ``cache/library/thumbs``.
     thumbs = root / "cache" / "library" / "thumbs"
     assert first.path == image
-    assert second.path == image or second.path.parent == thumbs
+    assert second.path == image or second.path.is_relative_to(thumbs)
 
 
 class _NoWorker:
@@ -620,3 +620,91 @@ def test_detail_paths_only_rebuild_for_damage(tmp_path, monkeypatch) -> None:
     with pytest.raises(service.LibraryUnavailable):
         service.get_asset(root, asset_id)
     assert calls == [1], "damage does try to recover"
+
+
+def test_reads_and_scans_never_insert_derived_stubs_into_assets(tmp_path, monkeypatch) -> None:
+    """Scanning, listing, detail reads, and content resolution create zero ``assets`` stubs."""
+    import sqlite3
+
+    root = config_root(monkeypatch, tmp_path)
+    note = tmp_path / "memo.md"
+    note.write_text("# Quarterly Memo\n\nBody text.\n", encoding="utf-8")
+    session(root, SESSION, write_rows("w1", 1.0, note))
+    indexer.rebuild_now(root)
+
+    page = listing(root, service.Query())
+    assert page["total"] == 1
+    row = page["rows"][0]
+    asset_id = row["id"]
+    # Cold fast-path returns a markdown preview in memory without writing SQLite.
+    assert row["preview"]["snippet"] is not None
+    assert row["preview"]["meta"]["format"] == "markdown"
+
+    detail = service.get_asset(root, asset_id)
+    assert detail["id"] == asset_id
+    content = service.resolve_content(root, asset_id)
+    assert content.path == note
+    assert content.size_bytes == note.stat().st_size
+
+    store = LibraryStore(root)
+    with sqlite3.connect(store.path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+    assert count == 0, "read/scan paths must not bloat authoritative assets"
+
+    # An actual user write lazily creates the single authoritative metadata row.
+    service.update_asset(root, asset_id, {"name": "Renamed Memo"}, actor="user")
+    with sqlite3.connect(store.path) as conn:
+        count_after = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+    assert count_after == 1
+
+
+def test_librarian_stats_and_ooxml_thumbnail_serving(tmp_path, monkeypatch) -> None:
+    """librarian_stats uses O(1) counts and cached PPTX thumbnails serve via thumbnail()."""
+    from tests.unit.library.test_previews import _make_pptx
+
+    root = config_root(monkeypatch, tmp_path)
+    monkeypatch.setattr(service, "ensure_started", lambda _cfg: _NoWorker())
+    deck = tmp_path / "roadmap.pptx"
+    _make_pptx(deck, with_thumb=True)
+    plain_deck = tmp_path / "plain.pptx"
+    _make_pptx(plain_deck, with_thumb=False)
+    session(
+        root,
+        SESSION,
+        write_rows("w1", 1.0, deck) + write_rows("w2", 2.0, plain_deck),
+    )
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+
+    stats = service.librarian_stats(root)
+    assert stats["total"] == 2
+    assert stats["unorganized"] == 2
+    assert stats["state"] == "ready"
+
+    with store.read() as conn:
+        ids = {
+            r["derived_name"]: r["asset_id"]
+            for r in conn.execute("SELECT asset_id, derived_name FROM idx_assets")
+        }
+    asset_id = ids["roadmap.pptx"]
+    plain_id = ids["plain.pptx"]
+
+    # Before preview extraction caches docProps/thumbnail, thumbnail() refuses non-image.
+    with pytest.raises(service.ContentUnavailable):
+        service.thumbnail(root, asset_id, 480)
+
+    assert store.ensure_preview(asset_id) is True
+    assert store.ensure_preview(plain_id) is True
+    # A PPTX with no embedded thumbnail still refuses /thumbnail cleanly.
+    with pytest.raises(service.ContentUnavailable):
+        service.thumbnail(root, plain_id, 480)
+
+    listed_rows = {row["derived_name"]: row for row in listing(root, service.Query())["rows"]}
+    assert listed_rows["roadmap.pptx"]["preview"]["has_thumbnail"] is True
+    assert listed_rows["roadmap.pptx"]["preview"]["pages"] == 2
+    assert listed_rows["roadmap.pptx"]["preview"]["meta"]["format"] == "pptx"
+    assert listed_rows["plain.pptx"]["preview"]["has_thumbnail"] is False
+
+    ref = service.thumbnail(root, asset_id, 480)
+    assert ref.content_type == "image/webp"
+    assert ref.path.is_file()

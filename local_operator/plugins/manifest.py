@@ -59,6 +59,7 @@ PLUGIN_CATEGORIES: tuple[PluginCategory, ...] = (
 PluginAuthMode = Literal[
     "builtin_oauth_multi",
     "mcp_oauth",
+    "provider_setup",  # OAuth requires a provider-registered client; no generic install.
     "api_key",
     "keyless",
     "stdio",
@@ -269,6 +270,7 @@ class PluginManifest(BaseModel):
     routing_hint: str | None = None
     routing_objects: list[str] = Field(default_factory=list)
     match_hosts: list[str] = Field(default_factory=list)
+    match_exact_endpoint: bool = False
     match_packages: list[str] = Field(default_factory=list)
     ui_views: list[PluginUiViewSpec] = Field(default_factory=list)
     source_format: PluginSourceFormat = "local-operator"

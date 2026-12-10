@@ -429,6 +429,11 @@ class TestCuratedCatalog:
         assert ms is not None and ms.id == "microsoft-365"
         assert match_server_to_catalog(name="totally-unknown-xyz") is None
 
+    def test_gitlab_matches_its_mcp_endpoint_not_the_public_site(self) -> None:
+        gitlab = match_server_to_catalog(url="https://gitlab.com/api/v4/mcp/")
+        assert gitlab is not None and gitlab.id == "gitlab"
+        assert match_server_to_catalog(name="gitlab", url="https://gitlab.com/other/mcp") is None
+
     def test_catalog_package_data_ships_in_pyproject_and_resources(self) -> None:
         pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
         globs = list(pyproject["tool"]["setuptools"]["package-data"]["local_operator"])

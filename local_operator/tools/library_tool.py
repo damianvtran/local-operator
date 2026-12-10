@@ -32,6 +32,7 @@ never overwritten by a later derived refresh.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Callable, Literal
 
@@ -192,7 +193,7 @@ async def execute_library(
         params = LibraryParams(**args)
     except ValidationError as exc:
         return _validation_error(tool_call_id, "library", exc)
-    is_librarian = _is_librarian(context)
+    is_librarian = await asyncio.to_thread(_is_librarian, context)
     if params.actor == "librarian" and not is_librarian:
         return _error(
             tool_call_id,
@@ -221,7 +222,7 @@ async def execute_library(
 async def _dispatch(tool_call_id: str, params: LibraryParams, actor: str) -> ToolResult:
     op = params.op
     if op == "stats":
-        answer = _stats()
+        answer = await asyncio.to_thread(_stats)
         return _text(tool_call_id, "library", _render(answer))
 
     if op == "list":
@@ -246,7 +247,7 @@ async def _dispatch(tool_call_id: str, params: LibraryParams, actor: str) -> Too
             )
         except service.InvalidFilter as exc:
             return _error(tool_call_id, "library", f"bad filter: {exc}")
-        answer = service.list_assets(config_dir(), query, budget_s=None)
+        answer = await asyncio.to_thread(service.list_assets, config_dir(), query, budget_s=None)
         payload = {
             "state": answer["state"],
             "total": answer["total"],
@@ -258,7 +259,7 @@ async def _dispatch(tool_call_id: str, params: LibraryParams, actor: str) -> Too
     if op == "get":
         if not params.asset_id:
             return _error(tool_call_id, "library", "get needs asset_id.")
-        row = service.get_asset(config_dir(), params.asset_id)
+        row = await asyncio.to_thread(service.get_asset, config_dir(), params.asset_id)
         return _text(tool_call_id, "library", _render(row))
 
     if op == "update":
@@ -278,7 +279,8 @@ async def _dispatch(tool_call_id: str, params: LibraryParams, actor: str) -> Too
         }
         if not fields:
             return _error(tool_call_id, "library", "update needs at least one field.")
-        row = service.update_asset(
+        row = await asyncio.to_thread(
+            service.update_asset,
             config_dir(),
             params.asset_id,
             fields,
@@ -292,21 +294,22 @@ async def _dispatch(tool_call_id: str, params: LibraryParams, actor: str) -> Too
         return _text(tool_call_id, "library", _render(_compact(row)))
 
     if op == "tags":
-        return _tags(tool_call_id, params, actor)
+        return await asyncio.to_thread(_tags, tool_call_id, params, actor)
 
     # conventions
     store = _metadata_store()
     if params.body is not None:
         if not params.kind_name:
             return _error(tool_call_id, "library", "setting a convention needs kind_name.")
-        row = store.set_convention(
+        row = await asyncio.to_thread(
+            store.set_convention,
             params.convention_id or params.kind_name,
             params.kind_name,
             params.body,
             actor=actor,
         )
         return _text(tool_call_id, "library", _render(row))
-    rows = store.conventions()
+    rows = await asyncio.to_thread(store.conventions)
     return _text(tool_call_id, "library", _render({"conventions": rows}))
 
 

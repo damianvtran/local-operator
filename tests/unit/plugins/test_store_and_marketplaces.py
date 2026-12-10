@@ -156,6 +156,86 @@ class TestPluginStore:
         assert "notion" not in doc_after["mcpServers"]
         assert "notion" not in store.load_state().mcp_provenance
 
+    @pytest.mark.parametrize(
+        ("plugin_id", "url"),
+        [("gitlab", "https://gitlab.com/api/v4/mcp"), ("minerva", "https://mcp.gominerva.com/mcp")],
+    )
+    def test_new_official_oauth_manifests_install_through_the_store(self, plugin_id, url) -> None:
+        from local_operator.plugins.catalog import get_curated_plugin
+
+        store = PluginStore()
+        manifest = get_curated_plugin(plugin_id)
+        assert manifest is not None and manifest.verified == "official"
+        assert manifest.auth_mode == "mcp_oauth"
+        result = store.install_catalog_plugin(plugin_id)
+        assert result.provenance is not None and result.provenance.plugin_id == plugin_id
+        raw = json.loads((store.config_root / "mcp.json").read_bytes())["mcpServers"][plugin_id]
+        assert raw == {"type": "http", "url": url, "auth": {"type": "oauth"}}
+
+    @pytest.mark.parametrize(
+        ("plugin_id", "url"),
+        [("slack", "https://mcp.slack.com/mcp"), ("hubspot", "https://mcp.hubspot.com")],
+    )
+    def test_provider_setup_is_not_a_generic_install_but_keeps_import_metadata(
+        self, plugin_id, url
+    ) -> None:
+        from local_operator.plugins.catalog import match_server_to_catalog
+
+        store = PluginStore()
+        manifest = match_server_to_catalog(url=url)
+        assert manifest is not None and manifest.id == plugin_id
+        assert manifest.auth_mode == "provider_setup" and manifest.mcp and not manifest.mcp.oauth
+        with pytest.raises(PluginStoreError) as error:
+            store.install_catalog_plugin(plugin_id)
+        assert error.value.code == "provider_setup"
+        assert not store.state_path.exists()
+        assert not (store.config_root / "mcp.json").exists()
+
+    def test_shelf_never_adopts_legacy_github_oauth(self, tmp_path: Path) -> None:
+        from local_operator.mcp.desktop import MCPRefusal
+        from local_operator.server.plugin_catalog import (
+            desktop_plugins,
+            install_desktop_plugin,
+        )
+
+        store = PluginStore()
+        store.install_catalog_plugin("github")
+        before = (store.config_root / "mcp.json").read_bytes(), store.state_path.read_bytes()
+        row = next(
+            item
+            for item in desktop_plugins(str(tmp_path), store.config_root).items
+            if item.id == "github"
+        )
+        assert (row.setup_action, row.installed, row.enabled, row.server_name) == (
+            "token",
+            False,
+            False,
+            None,
+        )
+        with pytest.raises(MCPRefusal) as error:
+            install_desktop_plugin("github", str(tmp_path), store.config_root)
+        assert error.value.code == "exists"
+        assert before == (
+            (store.config_root / "mcp.json").read_bytes(),
+            store.state_path.read_bytes(),
+        )
+
+    @pytest.mark.parametrize("filename", ["mcp.json", "plugins.json"])
+    def test_shelf_never_replaces_an_unreadable_profile(self, tmp_path: Path, filename) -> None:
+        from local_operator.mcp.desktop import MCPRefusal
+        from local_operator.server.plugin_catalog import install_desktop_plugin
+
+        root = tmp_path / "profile"
+        root.mkdir()
+        path = root / filename
+        corrupt = b"{ keep operator's file exactly as it is"
+        path.write_bytes(corrupt)
+        with pytest.raises(MCPRefusal) as error:
+            install_desktop_plugin("minerva", str(tmp_path), root)
+        assert error.value.code == "write_failed"
+        assert path.read_bytes() == corrupt
+        assert not (root / ("plugins.json" if filename == "mcp.json" else "mcp.json")).exists()
+
     def test_parameterized_mcp_install_and_secret_sealing(self, tmp_path: Path) -> None:
         store = PluginStore()
         cwd = tmp_path / "proj"

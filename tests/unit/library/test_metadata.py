@@ -291,3 +291,63 @@ def test_last_edit_at_can_narrow_to_the_edits_that_touched_a_field(tmp_path) -> 
     assert s.last_edit_at(A, actor="agent", fields=("name",)) is None
     unfiltered = s.last_edit_at(A, actor="agent")
     assert unfiltered is not None and unfiltered > 200.0
+
+
+def test_compact_derived_stubs_deletes_only_unreferenced_pure_stubs(tmp_path) -> None:
+    """Compaction drops orphaned pure-derived stubs while preserving every live edit/ref."""
+    s = store(tmp_path)
+    tag = s.create_tag("keep")
+    old_ts = 100.0
+    ids = [f"la_{i:016x}" for i in range(12)]
+
+    for idx, aid in enumerate(ids):
+        s.ensure_asset(aid, f"p:/tmp/f{idx}.txt", derived_name=f"f{idx}.txt")
+
+    # Age all rows except ids[1] (the fresh stub protected by min_age_s=60).
+    with sqlite3.connect(s.path) as conn:
+        for aid in ids:
+            if aid != ids[1]:
+                conn.execute("UPDATE assets SET updated_at = ? WHERE asset_id = ?", (old_ts, aid))
+        conn.commit()
+
+    # Keep conditions across ids[2..11]:
+    s.update_fields(ids[2], {"name": "User Name"}, actor="user", at=old_ts)
+    s.update_fields(
+        ids[3], {"name": "Librarian Name", "organized_at": old_ts}, actor="librarian", at=old_ts
+    )
+    s.update_fields(ids[4], {"description": "Agent Desc"}, actor="agent", at=old_ts)
+    s.update_fields(ids[5], {"favorite": True}, actor="user", at=old_ts)
+    s.update_fields(ids[6], {"locked": True}, actor="user", at=old_ts)
+    s.update_fields(ids[7], {"archived": True}, actor="user", at=old_ts)
+    s.set_asset_tags(ids[8], [tag["id"]], actor="user")
+    s.set_chat(ids[9], "sess_active_1")
+    s.set_chat(ids[10], "sess_hist_1")
+    s.clear_chat(ids[10])  # leaves chat_history row
+    with sqlite3.connect(s.path) as conn:
+        conn.execute(
+            "INSERT INTO edits(asset_id, actor, fields, before, after, at) "
+            "VALUES(?, 'user', '[\"name\"]', '{}', '{}', ?)",
+            (ids[11], old_ts),
+        )
+        conn.commit()
+
+    removed = s.compact_derived_stubs(batch_size=2, sleep_s=0.0, min_age_s=60.0)
+    assert removed == 1
+    assert s.asset(ids[0]) is None
+    # Fresh stub + all protected rows survive.
+    for aid in ids[1:]:
+        assert s.asset(aid) is not None, f"{aid} should have survived compaction"
+
+    # Idempotent once completed unless force=True.
+    assert s.compact_derived_stubs(batch_size=2, sleep_s=0.0, min_age_s=0.0) == 0
+    assert s.asset(ids[1]) is not None
+
+    # Forced pass with min_age_s=0 removes the remaining pure stub only.
+    assert s.compact_derived_stubs(batch_size=2, sleep_s=0.0, min_age_s=0.0, force=True) == 1
+    assert s.asset(ids[1]) is None
+    for aid in ids[2:]:
+        assert s.asset(aid) is not None
+
+    # stats() remains accurate using idx_assets_organized_at.
+    stats = s.stats()
+    assert stats["organized"] == 1

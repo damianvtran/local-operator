@@ -754,6 +754,12 @@ def _library(root: Path, home: Path) -> list[str]:
     rows = []
     for row in frame["rows"]:
         row = {key: value for key, value in row.items() if key != "id"}
+        # Cold read-path preview extraction applies a 15 ms wall-clock cap when
+        # ``idx_previews`` has not been populated yet, so the prefix of rows
+        # receiving ephemeral snippets varies with host load; normalize those
+        # transient fields so we compare the persisted index itself.
+        if isinstance(row.get("preview"), dict):
+            row["preview"] = {**row["preview"], "snippet": None, "meta": None}
         rows.append(json.dumps(row, sort_keys=True).replace(str(home), "<root>"))
     return sorted(rows)
 

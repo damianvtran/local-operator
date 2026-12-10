@@ -58,8 +58,8 @@ from local_operator.mcp.config import (
     _coerce_server_config,
     _read_json,
     _scope_path,
-    _write_bytes_atomic,
     add_server,
+    mcp_scope_savepoint,
     remove_server,
     write_scope_document,
 )
@@ -1599,7 +1599,9 @@ def _server_needs_oauth(
         if plugin is not None:
             if plugin.auth_mode == "mcp_oauth" or (plugin.mcp is not None and plugin.mcp.oauth):
                 return True
-            if plugin.auth_mode == "keyless":
+            if plugin.auth_mode in ("keyless", "provider_setup"):
+                # Keep explicit imported OAuth above, but do not promise
+                # generic sign-in for an app that needs registered credentials.
                 return False
     has_header_auth = any(h.location in ("header", "input") for h in secrets) or any(
         k.lower() not in _BENIGN_HEADER_NAMES for k in cand.headers
@@ -2067,41 +2069,7 @@ def apply_harness_migration(
             if lifted_env:
                 effective_env.update(lifted_env)
 
-        # Read target scope file fresh to decide conflict policy accurately.
-        existed_before = target_path.is_file()
-        before_bytes = target_path.read_bytes() if existed_before else None
-        existing_doc = _read_json(target_path) or {}
-        raw_existing_servers = existing_doc.get("mcpServers")
-        existing_names = (
-            set(raw_existing_servers.keys()) if isinstance(raw_existing_servers, dict) else set()
-        )
-
-        target_name = srv.name
-        replacing_existing = False
-        if target_name in existing_names:
-            if conflict_policy == "skip":
-                result.skipped.append(srv.name)
-                continue
-            if conflict_policy == "rename":
-                target_name = _choose_renamed_server(srv.name, existing_names)
-            elif conflict_policy == "overwrite":
-                replacing_existing = True
-
-        # ALWAYS avoid colliding with pre-existing keys in store.db — even under
-        # conflict_policy="overwrite" — so migration never clobbers unrelated
-        # secrets and rollback by deleting newly created keys remains 100% atomic (B4).
-        store_keys_for_alloc = set(existing_store_keys)
-        server_used_keys = set(used_secret_keys)
-        sanitized_env, sanitized_headers, pending_secrets = _prepare_sanitized_fields(
-            target_name,
-            effective_env,
-            srv.headers,
-            used_keys=server_used_keys,
-            existing_store_keys=store_keys_for_alloc,
-            seal_secrets=seal_secrets,
-        )
-
-        # Determine whether to stamp auth={"type": "oauth"} in mcp.json.
+        # Catalog matching is discovery, not part of the profile mutation.
         catalog_plugin = get_curated_plugin(pub.catalog_id) if pub.catalog_id else None
         write_oauth = bool(
             srv.transport in ("http", "sse")
@@ -2117,122 +2085,138 @@ def apply_harness_migration(
             )
         )
 
-        def _rollback_mcp_file() -> None:
-            if before_bytes is not None:
-                try:
-                    _write_bytes_atomic(target_path, before_bytes)
-                except OSError:
-                    pass
-            else:
-                try:
+        try:
+            with mcp_scope_savepoint(resolved_cwd, scope, config_root=config_root) as savepoint:
+                # The conflict decision, scope write and provenance all use the
+                # same committed profile state as installs and direct MCP writers.
+                existing_doc = _read_json(target_path) or {}
+                raw_existing_servers = existing_doc.get("mcpServers")
+                existing_names = (
+                    set(raw_existing_servers) if isinstance(raw_existing_servers, dict) else set()
+                )
+
+                target_name = srv.name
+                replacing_existing = False
+                if target_name in existing_names:
+                    if conflict_policy == "skip":
+                        result.skipped.append(srv.name)
+                        continue
+                    if conflict_policy == "rename":
+                        target_name = _choose_renamed_server(srv.name, existing_names)
+                    elif conflict_policy == "overwrite":
+                        replacing_existing = True
+
+                # ALWAYS avoid colliding with pre-existing keys in store.db — even under
+                # conflict_policy="overwrite" — so migration never clobbers unrelated
+                # secrets and rollback by deleting newly created keys remains 100% atomic (B4).
+                store_keys_for_alloc = set(existing_store_keys)
+                server_used_keys = set(used_secret_keys)
+                sanitized_env, sanitized_headers, pending_secrets = _prepare_sanitized_fields(
+                    target_name,
+                    effective_env,
+                    srv.headers,
+                    used_keys=server_used_keys,
+                    existing_store_keys=store_keys_for_alloc,
+                    seal_secrets=seal_secrets,
+                )
+
+                if replacing_existing:
                     remove_server(
                         target_name,
                         scope=scope,
                         cwd=resolved_cwd,
                         config_root=config_root,
+                        savepoint=savepoint,
                     )
-                except MCPConfigWriteError:
-                    pass
-
-        try:
-            if replacing_existing:
-                remove_server(
-                    target_name,
-                    scope=scope,
-                    cwd=resolved_cwd,
-                    config_root=config_root,
-                )
-            if srv.transport == "stdio":
-                add_server(
-                    target_name,
-                    command=srv.command,
-                    args=effective_args or None,
-                    env=sanitized_env or None,
-                    scope=scope,
-                    cwd=resolved_cwd,
-                    config_root=config_root,
-                )
-            else:
-                add_server(
-                    target_name,
-                    url=srv.url,
-                    headers=sanitized_headers or None,
-                    oauth=write_oauth,
-                    transport=srv.transport,
-                    scope=scope,
-                    cwd=resolved_cwd,
-                    config_root=config_root,
-                )
-            # Preserve optional migrated fields not accepted by add_server()
-            # (e.g., Codex ``tool_timeout_sec`` -> ``timeout`` ms and stdio ``cwd``).
-            if srv.timeout_ms is not None or (srv.transport == "stdio" and srv.cwd):
-                updated_doc = _read_json(target_path) or {}
-                srv_map = updated_doc.get("mcpServers")
-                if isinstance(srv_map, dict) and isinstance(srv_map.get(target_name), dict):
-                    if srv.timeout_ms is not None:
-                        srv_map[target_name]["timeout"] = srv.timeout_ms
-                    if srv.transport == "stdio" and srv.cwd:
-                        srv_map[target_name]["cwd"] = srv.cwd
-                    write_scope_document(target_path, updated_doc)
-        except MCPConfigWriteError as exc:
-            _rollback_mcp_file()
-            result.errors[group.candidate_id] = f"config write failed ({exc.code})"
-            continue
-        except OSError:
-            _rollback_mcp_file()
-            result.errors[group.candidate_id] = "config write failed (io_error)"
-            continue
-
-        # Seal inline secrets AFTER mcp.json validates/writes so invalid configs
-        # never mutate secrets/store.db; roll back mcp.json and any newly created
-        # secrets if any write fails.
-        sealed_this_server: list[str] = []
-        created_new_keys: list[str] = []
-        seal_failed = False
-        for secret_key, raw_secret in pending_secrets:
-            existed_in_store = secret_key in existing_store_keys
-            try:
-                writer_fn(secret_key, raw_secret)
-                sealed_this_server.append(secret_key)
-                if not existed_in_store:
-                    created_new_keys.append(secret_key)
-                    existing_store_keys.add(secret_key)
-            except Exception as exc:  # noqa: BLE001 — never leak secret values in error text
-                seal_failed = True
-                logger.debug(
-                    "Failed sealing secret key %s during migration for server %s (%s)",
-                    secret_key,
-                    target_name,
-                    type(exc).__name__,
-                )
-                if delete_fn is not None:
-                    for created_key in created_new_keys:
-                        delete_fn(created_key)
-                        existing_store_keys.discard(created_key)
-                _rollback_mcp_file()
-                result.errors[group.candidate_id] = (
-                    f"failed to seal secret key {secret_key!r} ({type(exc).__name__})"
-                )
-                break
-
-        if seal_failed:
-            continue
-
-        used_secret_keys.update(server_used_keys)
-
-        # Record catalog provenance when matched.
-        if pub.catalog_id is not None:
-            try:
-                plugin_store.record_mcp_provenance(
-                    target_name,
-                    McpServerProvenance(
-                        plugin_id=pub.catalog_id,
-                        marketplace_id="local-operator-curated",
+                if srv.transport == "stdio":
+                    add_server(
+                        target_name,
+                        command=srv.command,
+                        args=effective_args or None,
+                        env=sanitized_env or None,
                         scope=scope,
-                    ),
-                )
-            except Exception:  # noqa: BLE001 — provenance is advisory after durable mcp.json write
-                logger.debug("Failed recording migration provenance for %s", target_name)
+                        cwd=resolved_cwd,
+                        config_root=config_root,
+                        savepoint=savepoint,
+                    )
+                else:
+                    add_server(
+                        target_name,
+                        url=srv.url,
+                        headers=sanitized_headers or None,
+                        oauth=write_oauth,
+                        transport=srv.transport,
+                        scope=scope,
+                        cwd=resolved_cwd,
+                        config_root=config_root,
+                        savepoint=savepoint,
+                    )
+                # Preserve optional migrated fields not accepted by add_server()
+                # (e.g., Codex ``tool_timeout_sec`` -> ``timeout`` ms and stdio ``cwd``).
+                if srv.timeout_ms is not None or (srv.transport == "stdio" and srv.cwd):
+                    updated_doc = _read_json(target_path) or {}
+                    srv_map = updated_doc.get("mcpServers")
+                    if isinstance(srv_map, dict) and isinstance(srv_map.get(target_name), dict):
+                        if srv.timeout_ms is not None:
+                            srv_map[target_name]["timeout"] = srv.timeout_ms
+                        if srv.transport == "stdio" and srv.cwd:
+                            srv_map[target_name]["cwd"] = srv.cwd
+                        write_scope_document(target_path, updated_doc, savepoint=savepoint)
+
+                # Only synchronous local secret-store writes run here, AFTER the MCP
+                # config validates. On failure restore this scope before another writer
+                # can commit on top of it, and only delete keys this import created.
+                sealed_this_server: list[str] = []
+                created_new_keys: list[str] = []
+                for secret_key, raw_secret in pending_secrets:
+                    existed_in_store = secret_key in existing_store_keys
+                    try:
+                        writer_fn(secret_key, raw_secret)
+                        sealed_this_server.append(secret_key)
+                        if not existed_in_store:
+                            created_new_keys.append(secret_key)
+                            existing_store_keys.add(secret_key)
+                    except Exception as exc:  # noqa: BLE001
+                        # Secret-store exceptions can quote values, so only log their type.
+                        logger.debug(
+                            "Failed sealing secret key %s during migration for server %s (%s)",
+                            secret_key,
+                            target_name,
+                            type(exc).__name__,
+                        )
+                        if delete_fn is not None:
+                            for created_key in created_new_keys:
+                                delete_fn(created_key)
+                                existing_store_keys.discard(created_key)
+                        raise MCPConfigWriteError(
+                            [f"failed to seal secret key {secret_key!r} ({type(exc).__name__})"],
+                            "seal_failed",
+                        ) from None
+
+                used_secret_keys.update(server_used_keys)
+
+                # Provenance is advisory for imports, unlike managed installs.
+                if pub.catalog_id is not None:
+                    try:
+                        plugin_store.record_mcp_provenance(
+                            target_name,
+                            McpServerProvenance(
+                                plugin_id=pub.catalog_id,
+                                marketplace_id="local-operator-curated",
+                                scope=scope,
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Failed recording migration provenance for %s", target_name)
+        except MCPConfigWriteError as exc:
+            if exc.code == "seal_failed":
+                result.errors[group.candidate_id] = str(exc)
+            elif exc.code == "rollback_failed":
+                logger.error("%s", exc)
+                result.errors[group.candidate_id] = "config rollback failed (rollback_failed)"
+            else:
+                result.errors[group.candidate_id] = f"config write failed ({exc.code})"
+            continue
 
         if target_name not in result.imported:
             result.imported.append(target_name)

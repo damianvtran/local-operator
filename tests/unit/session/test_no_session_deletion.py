@@ -2509,6 +2509,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.unlink",
         "that temp FILE, only while the write above is failing",
     ),
+    (
+        "local_operator/mcp/config.py::_McpScopeSavepoint.restore",
+        "<path>.unlink",
+        "only the new mcp.json FILE named by _scope_path, after matching its published bytes "
+        "under the profile lock and proving there was no previous file",
+    ),
     # The daemon's file-descriptor limits record (`mobile/fdlimit.py`), read back
     # by `lop mobile doctor`. `record` writes `<path>.tmp` then atomically replaces
     # `limits_path()`, which takes NO arguments and is always
@@ -4406,6 +4412,37 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "removes only its OWN failed-encode temp (atomic.unique_temp, beside the "
         "WebP under <config>/cache/library/thumbs); never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.ensure_thumbnail",
+        "<path>.rmdir",
+        "non-recursive rmdir of the empty 2-char shard dir created under "
+        "<config>/cache/library/thumbs/<shard>/ on a failed encode; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "os.replace",
+        "publishes atomic.unique_temp OOXML thumbnail FILE under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.save_ooxml_thumbnail",
+        "<path>.unlink",
+        "removes only its OWN failed-encode temp (atomic.unique_temp) under "
+        "<config>/cache/library/thumbs/<shard>/; never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.unlink",
+        "removes only non-symlink unreferenced thumbnail files whose resolved path "
+        "stays strictly inside <config>/cache/library/thumbs and older than grace_s; "
+        "never sessions/",
+    ),
+    (
+        "local_operator/library/store.py::LibraryStore.prune_orphan_thumbnails",
+        "<path>.rmdir",
+        "non-recursive rmdir of empty non-symlink 2-char shard directories strictly "
+        "inside <config>/cache/library/thumbs; never sessions/",
     ),
     (
         "local_operator/library/store.py::LibraryStore._swap_in_database",

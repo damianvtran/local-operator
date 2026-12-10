@@ -2962,6 +2962,10 @@ def _reset_library_indexer_after_test() -> Iterator[None]:
     if library_store is not None and getattr(library_store, "_KEEPERS", None):
         with _suspend_test_cache_recording("local_operator.library.store"):
             library_store.release_keepers()
+    library_metadata: Any = sys.modules.get("local_operator.library.metadata")
+    if library_metadata is not None and getattr(library_metadata, "_KEEPERS", None):
+        with _suspend_test_cache_recording("local_operator.library.metadata"):
+            library_metadata.release_keepers()
 
 
 @pytest.fixture(autouse=True)

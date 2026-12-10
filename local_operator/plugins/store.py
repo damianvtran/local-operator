@@ -39,6 +39,7 @@ from local_operator.mcp.config import (
     _coerce_server_config,
     add_server,
     load_all_mcp_configs,
+    mcp_scope_savepoint,
     remove_server,
     set_server_enabled,
 )
@@ -284,8 +285,8 @@ class PluginStore:
             self._save_document(document)
 
     def record_mcp_provenance(self, server: str, provenance: McpServerProvenance) -> None:
-        # Callers finish external MCP config and secret operations before this
-        # small metadata transaction; never keep a profile lock across them.
+        # Patch just this row under the reentrant profile lock shared with MCP
+        # savepoints, so a nested write preserves other committed plugin state.
         with self._edit_state() as state:
             state.mcp_provenance[server] = provenance
 
@@ -532,6 +533,7 @@ class PluginStore:
         config_values: Mapping[str, str] | None = None,
         marketplace_id: str = "local-operator-curated",
         secrets_writer: Callable[[str, str], None] | None = None,
+        auth_type: Literal["apikey"] | None = None,
     ) -> InstalledPlugin:
         """Install a curated or marketplace plugin.
 
@@ -569,6 +571,9 @@ class PluginStore:
                 "use install_local_plugin for bundles",
                 code="invalid_config",
             )
+
+        if target.auth_mode == "provider_setup":
+            raise PluginStoreError("this connector requires provider setup", code="provider_setup")
 
         spec = target.mcp
         target_server = (server_name or spec.server_name).strip()
@@ -664,60 +669,57 @@ class PluginStore:
         resolved_env = {k: _subst(v) for k, v in resolved_env.items()}
         resolved_args = [_subst(a) for a in resolved_args]
 
-        # Write mcp.json (carrying only ${VAR} refs, never raw secrets) BEFORE
-        # sealing secrets so duplicate/scope/config refusals never overwrite an
-        # existing secret. Roll back the mcp.json entry if secrets_writer fails.
-        try:
-            if spec.transport == "stdio":
-                add_server(
-                    target_server,
-                    command=spec.command,
-                    args=resolved_args or None,
-                    env=resolved_env or None,
-                    scope=scope,
-                    cwd=cwd,
-                    config_root=self._config_root,
-                )
-            else:
-                add_server(
-                    target_server,
-                    url=resolved_url,
-                    headers=resolved_headers or None,
-                    oauth=spec.oauth,
-                    transport=spec.transport,
-                    scope=scope,
-                    cwd=cwd,
-                    config_root=self._config_root,
-                )
-        except MCPConfigWriteError as exc:
-            code = "already_installed" if exc.code == "exists" else exc.code
-            raise PluginStoreError(str(exc), code=code) from exc
-
-        if pending_secrets and secrets_writer is not None:
-            try:
-                for secret_key, raw_secret in pending_secrets:
-                    secrets_writer(secret_key, raw_secret)
-            except Exception as exc:
-                try:
-                    remove_server(
-                        target_server,
-                        scope=scope,
-                        cwd=cwd,
-                        config_root=self._config_root,
-                    )
-                except MCPConfigWriteError:
-                    pass
-                raise PluginStoreError(
-                    f"failed to seal secret for {target.id!r}: {exc}", code="write_failed"
-                ) from exc
-
         prov = McpServerProvenance(
             plugin_id=target.id,
             marketplace_id=marketplace_id,
             scope=scope,
             config_values=recorded_values,
         )
-        self.record_mcp_provenance(target_server, prov)
+        # Validate and publish references before sealing or recording provenance:
+        # a duplicate/scope refusal must never touch another install's state.
+        # If the second atomic publish refuses, undo only the MCP file we wrote.
+        try:
+            with mcp_scope_savepoint(cwd, scope, config_root=self._config_root) as savepoint:
+                if spec.transport == "stdio":
+                    add_server(
+                        target_server,
+                        command=spec.command,
+                        args=resolved_args or None,
+                        env=resolved_env or None,
+                        scope=scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                        savepoint=savepoint,
+                    )
+                else:
+                    add_server(
+                        target_server,
+                        url=resolved_url,
+                        headers=resolved_headers or None,
+                        oauth=spec.oauth,
+                        auth_type=auth_type,
+                        transport=spec.transport,
+                        scope=scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                        savepoint=savepoint,
+                    )
+
+                if pending_secrets and secrets_writer is not None:
+                    # Synchronous local secret-store writes only; nothing may
+                    # await or contact a provider while the scope is owned.
+                    try:
+                        for secret_key, raw_secret in pending_secrets:
+                            secrets_writer(secret_key, raw_secret)
+                    except Exception as exc:
+                        raise PluginStoreError(
+                            f"failed to seal secret for {target.id!r} ({type(exc).__name__})",
+                            code="write_failed",
+                        ) from exc
+                self.record_mcp_provenance(target_server, prov)
+        except MCPConfigWriteError as exc:
+            code = "already_installed" if exc.code == "exists" else exc.code
+            raise PluginStoreError(str(exc), code=code) from exc
 
         return InstalledPlugin(
             id=target.id,
