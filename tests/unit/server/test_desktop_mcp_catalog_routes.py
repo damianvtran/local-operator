@@ -226,9 +226,30 @@ async def test_plugin_installs_are_global_idempotent_and_share_mcp_controls(app_
     assert (mcp_path.read_bytes(), state_path.read_bytes()) == before
 
 
-async def test_github_installs_reference_only_and_uses_existing_key_write(app_env) -> None:
+@pytest.mark.parametrize("legacy_grant", [False, True])
+async def test_github_installs_reference_only_and_uses_existing_key_write(
+    app_env, legacy_grant: bool
+) -> None:
+    from mcp.shared.auth import OAuthToken
+
+    from local_operator.mcp.auth import McpTokenStorage, server_has_stored_grant
     from local_operator.mcp.config import load_all_mcp_configs
     from local_operator.mcp.secret_refs import resolve_config_secrets
+    from local_operator.providers.auth_store import AuthStore
+
+    url = "https://api.githubcopilot.com/mcp/"
+    auth_path = app_env.config / "auth.db"
+    grant_bytes = None
+    if legacy_grant:
+        store = AuthStore(auth_path)
+        try:
+            await McpTokenStorage(url, store).set_tokens(
+                OAuthToken(access_token="synthetic-legacy-grant", token_type="Bearer")
+            )
+        finally:
+            store.close()
+        assert server_has_stored_grant(url)
+        grant_bytes = auth_path.read_bytes()
 
     key = "synthetic-shelf-key"
     install = await app_env.client.post(INSTALL_PLUGIN, json={"id": "github"})
@@ -242,8 +263,13 @@ async def test_github_installs_reference_only_and_uses_existing_key_write(app_en
         "auth": {"type": "apikey"},
     }
     mcp = _row(_data(await app_env.client.get("/v1/desktop/mcp")), "github")
-    assert mcp["auth"]["secret_refs"] == [{"id": "GITHUB_MCP_TOKEN", "state": "missing"}]
-    assert "set_key" in mcp["actions"] and "login" not in mcp["actions"]
+    assert mcp["auth"] == {
+        "kind": "api_key",
+        "signed_in": False,
+        "secret_refs": [{"id": "GITHUB_MCP_TOKEN", "state": "missing"}],
+    }
+    assert mcp["status"] == "needs_sign_in"
+    assert mcp["actions"] == ["test", "set_key", "remove"]
     refused = await app_env.client.post(
         "/v1/desktop/mcp", json={"action": "login", "name": "github"}
     )
@@ -252,15 +278,101 @@ async def test_github_installs_reference_only_and_uses_existing_key_write(app_en
         "/v1/desktop/mcp/credentials", json={"name": "github", "values": {"GITHUB_MCP_TOKEN": key}}
     )
     assert saved.status_code == 200, saved.text
-    assert _row(_data(saved)["catalog"], "github")["auth"]["secret_refs"] == [
-        {"id": "GITHUB_MCP_TOKEN", "state": "encrypted"}
-    ]
+    assert _row(_data(saved)["catalog"], "github")["auth"] == {
+        "kind": "api_key",
+        "signed_in": True,
+        "secret_refs": [{"id": "GITHUB_MCP_TOKEN", "state": "encrypted"}],
+    }
     cfg = load_all_mcp_configs(app_env.home)[0]["github"]
     resolved = resolve_config_secrets("github", cfg, base=app_env.config)
     assert getattr(resolved, "headers", {}) == {"Authorization": f"Bearer {key}"}
     assert key not in saved.text
     assert key.encode() not in mcp_path.read_bytes()
     assert key.encode() not in (app_env.config / "plugins.json").read_bytes()
+    if grant_bytes is not None:
+        assert auth_path.read_bytes() == grant_bytes
+        assert server_has_stored_grant(url)
+
+
+@pytest.mark.parametrize("with_existing_mcp", [False, True])
+async def test_plugin_install_compensates_a_refused_provenance_write(
+    app_env, monkeypatch: pytest.MonkeyPatch, with_existing_mcp: bool
+) -> None:
+    app_env.config.mkdir()
+    state_path = app_env.config / "plugins.json"
+    original_state = b'{"schema_version":1,"builtins":{"google-workspace":{"enabled":false}}}\n'
+    state_path.write_bytes(original_state)
+    mcp_path = app_env.config / "mcp.json"
+    original_mcp = b'{ "mcpServers": {"sentinel": {"command":"echo"}}, "disabledServers": [] }\n'
+    if with_existing_mcp:
+        mcp_path.write_bytes(original_mcp)
+    replace = os.replace
+    writes = []
+
+    def refuse_state(src, dst) -> None:
+        if dst == mcp_path or dst == state_path:
+            writes.append(dst)
+        if dst == state_path:
+            raise PermissionError("synthetic provenance rename refusal")
+        replace(src, dst)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", refuse_state)
+        response = await app_env.client.post(INSTALL_PLUGIN, json={"id": "minerva"})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "write_failed"
+    assert writes == [mcp_path, state_path] + ([mcp_path] if with_existing_mcp else [])
+    if with_existing_mcp:
+        assert mcp_path.read_bytes() == original_mcp
+    else:
+        assert not mcp_path.exists()
+    assert state_path.read_bytes() == original_state
+    assert not _plugin(await app_env.client.get(PLUGINS), "minerva")["installed"]
+    mcp = _data(await app_env.client.get("/v1/desktop/mcp"))
+    assert {row["name"] for row in mcp["servers"]} == ({"sentinel"} if with_existing_mcp else set())
+    assert _plugin(await app_env.client.post(INSTALL_PLUGIN, json={"id": "minerva"}), "minerva")[
+        "installed"
+    ]
+    assert not json.loads(state_path.read_bytes())["builtins"]["google-workspace"]["enabled"]
+
+
+@pytest.mark.parametrize("external_edit", [False, True])
+async def test_plugin_install_does_not_hide_failed_compensation(
+    app_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, external_edit: bool
+) -> None:
+    app_env.config.mkdir()
+    state_path = app_env.config / "plugins.json"
+    state_path.write_bytes(b"{}\n")
+    mcp_path = app_env.config / "mcp.json"
+    mcp_path.write_bytes(b"{}\n")
+    manual = b'{"mcpServers":{"manual":{"command":"echo"}}}\n'
+    replace = os.replace
+    mcp_writes = 0
+
+    def refuse_compensation(src, dst) -> None:
+        nonlocal mcp_writes
+        if dst == state_path:
+            if external_edit:
+                mcp_path.write_bytes(manual)  # An editor that does not honor the profile lock.
+            raise PermissionError("synthetic provenance refusal")
+        if dst == mcp_path:
+            mcp_writes += 1
+            if mcp_writes == 2:
+                raise PermissionError("synthetic rollback refusal")
+        replace(src, dst)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", refuse_compensation)
+        response = await app_env.client.post(INSTALL_PLUGIN, json={"id": "minerva"})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "write_failed"
+    assert str(mcp_path) not in response.text
+    assert "MCP config rollback failed" in caplog.text
+    assert state_path.read_bytes() == b"{}\n"
+    if external_edit:
+        assert mcp_writes == 1
+        assert mcp_path.read_bytes() == manual
+    else:
+        assert mcp_writes == 2
+        assert "minerva" in json.loads(mcp_path.read_bytes())["mcpServers"]
 
 
 @pytest.mark.parametrize("plugin_id", ["google-workspace", "microsoft-365", "slack", "hubspot"])
@@ -290,7 +402,10 @@ async def test_plugin_install_refuses_same_name_even_if_suppressed(app_env, loca
     assert not (app_env.config / "plugins.json").exists()
 
 
-async def test_shelf_does_not_route_an_installed_name_to_a_project_shadow(app_env) -> None:
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_shelf_does_not_route_an_installed_name_to_a_project_shadow(
+    app_env, disabled: bool
+) -> None:
     from local_operator.mcp.config import set_server_enabled
 
     project = app_env.tmp / "project"
@@ -301,15 +416,55 @@ async def test_shelf_does_not_route_an_installed_name_to_a_project_shadow(app_en
     row = _plugin(await app_env.client.post(INSTALL_PLUGIN, json={"id": "linear"}), "linear")
     assert (row["installed"], row["enabled"], row["server_name"]) == (True, False, None)
     set_server_enabled("linear", True, cwd=app_env.home)
-    (project / ".mcp.json").write_text(
-        '{"mcpServers":{"linear":{"type":"http","url":"https://elsewhere.invalid/mcp"}}}',
+    shadow = project / ".mcp.json"
+    shadow.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "linear": {"url": "https://elsewhere.invalid/mcp", "enabled": not disabled}
+                }
+            }
+        ),
         encoding="utf-8",
     )
+    paths = (shadow, app_env.config / "mcp.json", app_env.config / "plugins.json")
+    before = [path.read_bytes() for path in paths]
     row = _plugin(await app_env.client.get(PLUGINS, params={"cwd": str(project)}), "linear")
     assert (row["installed"], row["enabled"], row["server_name"]) == (True, False, None)
     response = await app_env.client.post(INSTALL_PLUGIN, json={"id": "linear", "cwd": str(project)})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "exists"
     assert _plugin(await app_env.client.get(PLUGINS), "linear")["server_name"] == "linear"
+    assert [path.read_bytes() for path in paths] == before
+
+
+@pytest.mark.parametrize("equivalent", [False, True])
+async def test_shelf_does_not_shadow_its_global_file_by_an_alias(app_env, equivalent: bool) -> None:
+    response = await app_env.client.post(INSTALL_PLUGIN, json={"id": "linear"})
+    assert _plugin(response, "linear")["enabled"]
+    mcp_path = app_env.config / "mcp.json"
+    state_path = app_env.config / "plugins.json"
+    before = (mcp_path.read_bytes(), state_path.read_bytes())
+    project = app_env.tmp / "project"
+    alias = project / ".local-operator" / "mcp.json"
+    alias.parent.mkdir(parents=True)
+    foreign = app_env.tmp / "separate.json"
+    foreign.write_bytes(before[0])  # Same contents are not the same file or ownership.
+    target = mcp_path if equivalent else foreign
+    alias.symlink_to(target)
+    row = _plugin(await app_env.client.get(PLUGINS, params={"cwd": str(project)}), "linear")
+    assert (row["installed"], row["enabled"], row["server_name"]) == (
+        True,
+        equivalent,
+        "linear" if equivalent else None,
+    )
+    repeated = await app_env.client.post(INSTALL_PLUGIN, json={"id": "linear", "cwd": str(project)})
+    if equivalent:
+        assert _plugin(repeated, "linear") == row
+    else:
+        assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "exists"
+    assert alias.is_symlink() and alias.resolve() == target.resolve()
+    assert (mcp_path.read_bytes(), state_path.read_bytes()) == before
+    assert foreign.read_bytes() == before[0]
 
 
 async def test_plugin_install_requires_authorized_local_transport(app_env) -> None:

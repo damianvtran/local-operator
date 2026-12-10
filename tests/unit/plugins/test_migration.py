@@ -828,7 +828,7 @@ class TestApplyMigrationAndSealing:
         # Provenance was not written on failure.
         assert PluginStore(config_root=cfg_root).load_state().mcp_provenance == {}
 
-    def test_rollback_on_new_server_removes_entry_from_mcp_json(self, tmp_path: Path) -> None:
+    def test_rollback_on_first_server_restores_absence_of_mcp_json(self, tmp_path: Path) -> None:
         home = tmp_path / "home"
         cfg_root = tmp_path / "lo-config"
         _write(
@@ -860,8 +860,7 @@ class TestApplyMigrationAndSealing:
         assert res.imported == []
         assert res.secrets_sealed_keys == []
         assert "fresh" in res.errors
-        doc = json.loads((cfg_root / "mcp.json").read_text(encoding="utf-8"))
-        assert "fresh" not in doc.get("mcpServers", {})
+        assert not (cfg_root / "mcp.json").exists()
 
 
 class TestWave1SecurityAndCorrectnessRegressions:

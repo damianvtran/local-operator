@@ -422,13 +422,22 @@ def offers_add_key(cfg: Any) -> bool:
     :func:`~local_operator.mcp.config.bind_header_secret` enforces it. Blocking:
     it reads the grant store.
     """
-    from local_operator.mcp.auth import server_has_stored_grant
     from local_operator.mcp.secret_refs import public_secret_refs
 
-    url = getattr(cfg, "url", None)
-    granted = bool(url) and server_has_stored_grant(url)
+    granted = _has_applicable_grant(cfg)
     refs = [{"id": ref["id"]} for ref in public_secret_refs(cfg)]
     return _needs_unbound_key(cfg, refs, granted)
+
+
+def _has_applicable_grant(cfg: Any) -> bool:
+    from local_operator.mcp.auth import server_has_stored_grant, server_rejects_oauth
+
+    # The cache is URL-keyed: a PAT config can share an endpoint with a
+    # legacy OAuth config. Leave that grant alone; it doesn't authenticate this row.
+    if server_rejects_oauth(cfg):
+        return False
+    url = getattr(cfg, "url", None)
+    return bool(url) and server_has_stored_grant(url)
 
 
 def _auth_facts(cfg: Any, refs: list[dict[str, str]]) -> dict[str, Any]:
@@ -442,11 +451,9 @@ def _auth_facts(cfg: Any, refs: list[dict[str, str]]) -> dict[str, Any]:
     is ``api_key`` with ``signed_in: false`` — ``all()`` over no references is
     ``True``, which would call a server we just watched refuse us signed in.
     """
-    from local_operator.mcp.auth import server_has_stored_grant
-
     url = getattr(cfg, "url", None)
     auth_type = getattr(getattr(cfg, "auth", None), "type", None)
-    granted = bool(url) and server_has_stored_grant(url)
+    granted = _has_applicable_grant(cfg)
     unbound = _needs_unbound_key(cfg, refs, granted)
     if url and (auth_type == "oauth" or granted):
         kind = "oauth"

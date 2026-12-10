@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,6 +13,8 @@ from local_operator.mcp.desktop import MCPRefusal
 from local_operator.plugins.catalog import get_curated_plugin
 from local_operator.plugins.manifest import PluginManifest, PluginMcpSpec
 from local_operator.plugins.store import PluginsState, PluginStore, PluginStoreError
+
+logger = logging.getLogger(__name__)
 
 PluginSetupAction = Literal["native_google", "native_microsoft", "oauth", "token", "provider_setup"]
 
@@ -82,7 +85,12 @@ def _matches(raw: Any, spec: PluginMcpSpec) -> bool:
 class _Shelf:
     def __init__(self, store: PluginStore, state: PluginsState, cwd: str) -> None:
         self.state = state
-        self.global_path = str(store.config_root / "mcp.json")
+        self.global_path = store.config_root / "mcp.json"
+        project = Path(cwd).expanduser()
+        self.project_sources = {
+            str(project / ".local-operator" / "mcp.json"),
+            str(project / ".mcp.json"),
+        }
         self.declarations: dict[str, dict[str, Any]] = {}
         _, self.sources = load_all_mcp_configs(
             cwd, config_root=store.config_root, declarations=self.declarations
@@ -97,8 +105,32 @@ class _Shelf:
             and row.scope == "global"
         )
 
+    def _is_global_source(self, source: str | None) -> bool:
+        if source == str(self.global_path):
+            return True
+        if source is None or source not in self.project_sources:
+            return False
+        # Compare only known workspace paths to the exact profile file. A
+        # project alias is not a shadow, but a foreign config with the same
+        # bytes, or a symlink to one, never gains profile ownership.
+        try:
+            return Path(source).resolve() == self.global_path.parent.resolve() / "mcp.json"
+        except (OSError, RuntimeError):
+            return False
+
+    def has_shadow(self, name: str) -> bool:
+        source = self.sources.get(name)
+        if source is not None and not self._is_global_source(source):
+            return True
+        # Disabled and malformed project rows reserve the same name as active
+        # ones even when the merged catalog has no effective source for them.
+        return any(
+            not self._is_global_source(path)
+            for path in self.project_sources.intersection(self.declarations.get(name, {}))
+        )
+
     def installed(self, plugin_id: str, spec: PluginMcpSpec) -> bool:
-        raw = self.declarations.get(spec.server_name, {}).get(self.global_path)
+        raw = self.declarations.get(spec.server_name, {}).get(str(self.global_path))
         return self.has_provenance(plugin_id, spec.server_name) and _matches(raw, spec)
 
     def document(self) -> DesktopPlugins:
@@ -113,7 +145,7 @@ class _Shelf:
                 enabled = state is not None and state.enabled
             elif action in ("oauth", "token") and (spec := manifest.mcp) is not None:
                 installed = self.installed(plugin_id, spec)
-                enabled = installed and self.sources.get(spec.server_name) == self.global_path
+                enabled = installed and self._is_global_source(self.sources.get(spec.server_name))
                 # An Integrations action must never target another workspace's
                 # same-named server, even if OUR definition is installed globally.
                 name = spec.server_name if enabled else None
@@ -163,8 +195,7 @@ def install_desktop_plugin(plugin_id: str, cwd: str, config_root: Path) -> Deskt
             raise MCPRefusal("write_failed") from None
         shelf = _Shelf(store, state, cwd)
         if shelf.installed(plugin_id, spec):
-            source = shelf.sources.get(name)
-            if source is not None and source != shelf.global_path:
+            if shelf.has_shadow(name):
                 raise MCPRefusal("exists")
             return shelf.document()
         if (
@@ -189,6 +220,10 @@ def install_desktop_plugin(plugin_id: str, cwd: str, config_root: Path) -> Deskt
         except PluginStoreError as error:
             if error.code == "already_installed":
                 raise MCPRefusal("exists") from None
+            if error.code == "rollback_failed":
+                # The wire error must not expose paths or config values. The
+                # daemon log distinguishes failed compensation from a refusal.
+                logger.error("%s", error)
             raise MCPRefusal("write_failed") from None
         return desktop_plugins(cwd, config_root)
 

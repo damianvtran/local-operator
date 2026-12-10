@@ -860,7 +860,9 @@ def list_effective_servers(cwd: str | os.PathLike[str]) -> dict[str, dict[str, A
     return {name: cfg.model_dump(exclude_none=True) for name, cfg in configs.items()}
 
 
-def write_scope_document(path: Path, doc: dict[str, Any]) -> None:
+def write_scope_document(
+    path: Path, doc: dict[str, Any], *, savepoint: _McpScopeSavepoint | None = None
+) -> None:
     """Publish one scope file atomically, at this module's ONE write discipline.
 
     Public seam for a caller that mutates a scope document as a WHOLE (the
@@ -869,7 +871,10 @@ def write_scope_document(path: Path, doc: dict[str, Any]) -> None:
     ``tempfile``+``os.replace`` implementation beside this one would be a
     second write path to keep correct.
     """
-    _write_json_atomic(path, doc)
+    if savepoint is None:
+        _write_json_atomic(path, doc)
+    else:
+        savepoint.publish(path, doc)
 
 
 def _scope_path(
@@ -1034,6 +1039,67 @@ def mcp_config_write_transaction(config_root: Path | None = None) -> Iterator[No
         raise MCPConfigWriteError([str(exc)]) from exc
 
 
+@dataclass
+class _McpScopeSavepoint:
+    path: Path
+    before: bytes | None = None
+    published: bytes | None = None
+
+    def publish(self, path: Path, doc: dict[str, Any]) -> None:
+        if path != self.path or path.is_symlink():
+            raise MCPConfigWriteError(["refusing a write outside the selected MCP scope"])
+        if self.published is None:
+            try:
+                self.before = path.read_bytes()
+            except FileNotFoundError:
+                self.before = None
+        payload = _json_payload(doc)
+        _write_bytes_atomic(path, payload)
+        # An atomic publish that refuses has not dirtied the scope. In
+        # particular, never restore an old snapshot on a no-write `exists`.
+        self.published = payload
+
+    def restore(self) -> None:
+        if self.published is None:
+            return
+        path = self.path
+        try:
+            # External editors don't take our lock. Don't replace their newer
+            # bytes (or remove a new file or link) to compensate our write.
+            if path.is_symlink() or path.read_bytes() != self.published:
+                raise OSError("file changed after publication")
+            if self.before is None:
+                path.unlink()
+            else:
+                _write_bytes_atomic(path, self.before)
+        except OSError as exc:
+            raise MCPConfigWriteError(
+                [f"MCP config rollback failed for {path}: {exc}"], "rollback_failed"
+            ) from exc
+
+
+@contextmanager
+def mcp_scope_savepoint(
+    cwd: str | os.PathLike[str] | None, scope: str, *, config_root: Path | None = None
+) -> Iterator[_McpScopeSavepoint]:
+    """Serialize a scope mutation and restore exact bytes if a later local write refuses.
+
+    Use the ordinary writers with the yielded savepoint; only successful writes
+    are undone. The saved state is bounded to the one scope file, not a journal.
+    """
+    with mcp_config_write_transaction(config_root):
+        _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
+        path = _scope_path(cwd, scope, config_root=config_root)
+        if path.is_symlink():
+            raise MCPConfigWriteError([f"refusing to replace linked MCP config {path}"])
+        savepoint = _McpScopeSavepoint(path)
+        try:
+            yield savepoint
+        except BaseException:
+            savepoint.restore()
+            raise
+
+
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -1064,6 +1130,7 @@ def add_server(
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
     config_root: Path | None = None,
+    savepoint: _McpScopeSavepoint | None = None,
 ) -> Path:
     """Add one server to the scoped mcp.json (``mcp add``).
 
@@ -1125,7 +1192,7 @@ def add_server(
     # Re-adding a server that was previously disabled must come back enabled.
     _drop_from_disabled_servers(doc, name)
     try:
-        _write_json_atomic(path, doc)
+        write_scope_document(path, doc, savepoint=savepoint)
     except OSError as exc:
         raise MCPConfigWriteError([f"could not write {path}: {exc}"]) from exc
     return path
@@ -1352,6 +1419,7 @@ def remove_server(
     scope: str = "global",
     cwd: str | os.PathLike[str] | None = None,
     config_root: Path | None = None,
+    savepoint: _McpScopeSavepoint | None = None,
 ) -> Path:
     """Remove one server from the scoped mcp.json (``mcp remove``).
 
@@ -1369,7 +1437,7 @@ def remove_server(
     del servers[name]
     _drop_from_disabled_servers(doc, name)
     try:
-        _write_json_atomic(path, doc)
+        write_scope_document(path, doc, savepoint=savepoint)
     except OSError as exc:
         raise MCPConfigWriteError([f"could not write {path}: {exc}"]) from exc
     return path

@@ -36,6 +36,8 @@ from local_operator.mcp.config import (
     _coerce_server_config,
     add_server,
     load_all_mcp_configs,
+    mcp_config_write_transaction,
+    mcp_scope_savepoint,
     remove_server,
     set_server_enabled,
 )
@@ -251,6 +253,14 @@ class PluginStore:
         except OSError as exc:
             raise PluginStoreError(f"could not write {path}: {exc}", code="write_failed") from exc
         return path
+
+    def record_mcp_provenance(self, server: str, provenance: McpServerProvenance) -> None:
+        # Re-read under the profile lock; taking a snapshot before acquiring it
+        # would let an import replace another writer's acknowledged provenance.
+        with mcp_config_write_transaction(self.config_root):
+            state = self.load_state()
+            state.mcp_provenance[server] = provenance
+            self.save_state(state)
 
     def discover_local_bundles(
         self,
@@ -625,63 +635,57 @@ class PluginStore:
         resolved_env = {k: _subst(v) for k, v in resolved_env.items()}
         resolved_args = [_subst(a) for a in resolved_args]
 
-        # Write mcp.json (carrying only ${VAR} refs, never raw secrets) BEFORE
-        # sealing secrets so duplicate/scope/config refusals never overwrite an
-        # existing secret. Roll back the mcp.json entry if secrets_writer fails.
-        try:
-            if spec.transport == "stdio":
-                add_server(
-                    target_server,
-                    command=spec.command,
-                    args=resolved_args or None,
-                    env=resolved_env or None,
-                    scope=scope,
-                    cwd=cwd,
-                    config_root=self._config_root,
-                )
-            else:
-                add_server(
-                    target_server,
-                    url=resolved_url,
-                    headers=resolved_headers or None,
-                    oauth=spec.oauth,
-                    auth_type=auth_type,
-                    transport=spec.transport,
-                    scope=scope,
-                    cwd=cwd,
-                    config_root=self._config_root,
-                )
-        except MCPConfigWriteError as exc:
-            code = "already_installed" if exc.code == "exists" else exc.code
-            raise PluginStoreError(str(exc), code=code) from exc
-
-        if pending_secrets and secrets_writer is not None:
-            try:
-                for secret_key, raw_secret in pending_secrets:
-                    secrets_writer(secret_key, raw_secret)
-            except Exception as exc:
-                try:
-                    remove_server(
-                        target_server,
-                        scope=scope,
-                        cwd=cwd,
-                        config_root=self._config_root,
-                    )
-                except MCPConfigWriteError:
-                    pass
-                raise PluginStoreError(
-                    f"failed to seal secret for {target.id!r}: {exc}", code="write_failed"
-                ) from exc
-
-        state = self.load_state()
         prov = McpServerProvenance(
             plugin_id=target.id,
             marketplace_id=marketplace_id,
             scope=scope,
             config_values=recorded_values,
         )
-        state.mcp_provenance[target_server] = prov
-        self.save_state(state)
+        # Validate and publish references before sealing or recording provenance:
+        # a duplicate/scope refusal must never touch another install's state.
+        # If the second atomic publish refuses, undo only the MCP file we wrote.
+        try:
+            with mcp_scope_savepoint(cwd, scope, config_root=self._config_root) as savepoint:
+                if spec.transport == "stdio":
+                    add_server(
+                        target_server,
+                        command=spec.command,
+                        args=resolved_args or None,
+                        env=resolved_env or None,
+                        scope=scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                        savepoint=savepoint,
+                    )
+                else:
+                    add_server(
+                        target_server,
+                        url=resolved_url,
+                        headers=resolved_headers or None,
+                        oauth=spec.oauth,
+                        auth_type=auth_type,
+                        transport=spec.transport,
+                        scope=scope,
+                        cwd=cwd,
+                        config_root=self._config_root,
+                        savepoint=savepoint,
+                    )
+
+                if pending_secrets and secrets_writer is not None:
+                    # Synchronous local secret-store writes only; nothing may
+                    # await or contact a provider while the scope is owned.
+                    try:
+                        for secret_key, raw_secret in pending_secrets:
+                            secrets_writer(secret_key, raw_secret)
+                    except Exception as exc:
+                        raise PluginStoreError(
+                            f"failed to seal secret for {target.id!r} ({type(exc).__name__})",
+                            code="write_failed",
+                        ) from exc
+                self.record_mcp_provenance(target_server, prov)
+        except MCPConfigWriteError as exc:
+            code = "already_installed" if exc.code == "exists" else exc.code
+            raise PluginStoreError(str(exc), code=code) from exc
 
         return InstalledPlugin(
             id=target.id,
