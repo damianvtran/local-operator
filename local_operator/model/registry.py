@@ -3700,6 +3700,12 @@ def meta_muse_family_model_info(model_id: str) -> Optional[ModelInfo]:
 # Cache semantics are the Muse rows' (see above): automatic prefix caching
 # keyed by ``prompt_cache_key``, a cached-input read rate and NO write premium,
 # so ``cache_writes_price`` states the uncached input rate.
+#
+# Names: a model id this route shares with the ``meta-muse`` subscription rows
+# carries ``(Model API)``, as Alibaba's pay-as-you-go rows carry ``(Model
+# Studio)`` beside Token Plan's: two shipped rows must never render the same
+# label (``tests/unit/model/test_naming.py``), or nothing on screen says which
+# product -- and which bill -- is answering. Ember exists only here.
 _META_PAYG_CONTEXT = 1_048_576
 meta_model_api_models: Dict[str, ModelInfo] = {
     "muse-ember-1.1": ModelInfo(
@@ -3744,7 +3750,7 @@ meta_model_api_models: Dict[str, ModelInfo] = {
     ),
     "muse-spark-1.3": ModelInfo(
         id="muse-spark-1.3",
-        name="Muse Spark 1.3",
+        name="Muse Spark 1.3 (Model API)",
         context_window=_META_PAYG_CONTEXT,
         max_tokens=131_072,
         supports_images=True,
@@ -3761,7 +3767,7 @@ meta_model_api_models: Dict[str, ModelInfo] = {
     ),
     "muse-spark-1.2": ModelInfo(
         id="muse-spark-1.2",
-        name="Muse Spark 1.2",
+        name="Muse Spark 1.2 (Model API)",
         context_window=_META_PAYG_CONTEXT,
         max_tokens=131_072,
         supports_images=True,
@@ -3777,7 +3783,7 @@ meta_model_api_models: Dict[str, ModelInfo] = {
     ),
     "muse-spark-1.1": ModelInfo(
         id="muse-spark-1.1",
-        name="Muse Spark 1.1",
+        name="Muse Spark 1.1 (Model API)",
         context_window=_META_PAYG_CONTEXT,
         max_tokens=131_072,
         supports_images=True,
@@ -3793,7 +3799,7 @@ meta_model_api_models: Dict[str, ModelInfo] = {
     ),
     "muse-wonder-1.0": ModelInfo(
         id="muse-wonder-1.0",
-        name="Muse Wonder 1.0",
+        name="Muse Wonder 1.0 (Model API)",
         context_window=_META_PAYG_CONTEXT,
         max_tokens=131_072,
         supports_images=True,

@@ -1996,6 +1996,9 @@ def test_paste_key_providers_declare_that_they_require_a_prompt() -> None:
         # key (or path) -- the one REQUIRED paste that is not an API key.
         "google-vertex-key",
         "google-vertex-sa",
+        # Meta Model API: a pay-as-you-go key pasted from dev.meta.ai. Its
+        # subscription sibling ``meta-muse`` is a device login and stays out.
+        "meta",
     }, required
 
     # And the union a host actually gates on: required plus the browser
