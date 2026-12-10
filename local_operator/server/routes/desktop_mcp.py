@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.mcp.catalog import LiveFacts, live_facts_from_snapshot
@@ -36,8 +36,10 @@ from local_operator.mcp.desktop import (
 from local_operator.server.desktop import require_desktop
 from local_operator.server.mcp_host import mcp_host, resolve_cwd
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.plugin_catalog import DesktopPlugins, desktop_plugin_exists
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring, retiring
 from local_operator.server.routes.desktop_sessions import host, reply
+from local_operator.server.utils.static_roots import is_loopback_host
 
 router = APIRouter(tags=["Desktop MCP"], dependencies=[Depends(require_desktop)])
 
@@ -51,6 +53,18 @@ LIVE_OVERLAY_TIMEOUT_S = 2.0
 class Result(BaseModel):
     data: dict[str, Any]
     replayed: bool = False
+
+
+class PluginInstall(BaseModel):
+    # Never accept URLs, manifests, scope overrides or credential values here.
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    cwd: str | None = Field(default=None, max_length=4096)
+
+
+class PluginResult(BaseModel):
+    data: DesktopPlugins
 
 
 class CatalogControl(MCPControl):
@@ -91,6 +105,21 @@ def _refuse_if_retiring(request: Request) -> None:
     if retiring(request.app):
         error = DaemonRetiring(RETIRING_MESSAGE)
         raise HTTPException(503, _wd.desktop_refusal(error=str(error)).envelope(code=error.code))
+
+
+def _require_local_plugin_install(request: Request) -> None:
+    # The desktop bearer is necessary, but a proxy/relay is not the local
+    # owner. Check the ASGI connection, not Host, Origin or a forwarded claim
+    # (uvicorn can replace the peer address with X-Forwarded-For's value).
+    server = request.scope.get("server")
+    if (
+        request.client is None
+        or not is_loopback_host(request.client.host)
+        or not server
+        or not is_loopback_host(server[0])
+        or any(h == "forwarded" or h.startswith("x-forwarded-") for h in request.headers)
+    ):
+        raise HTTPException(403, refusal_detail("operation_unavailable"))
 
 
 def _same_folder(left: str, right: str) -> bool:
@@ -182,3 +211,24 @@ async def mcp_catalog_credentials(body: CatalogCredentials, request: Request):
     )
     result = await host_.store_credentials(credentials, folder, header=body.header)
     return reply({"data": {**result, "catalog": await host_.catalog(folder)}})
+
+
+@router.get("/v1/desktop/plugins", response_model=CRUDResponse[PluginResult])
+async def list_plugins(request: Request, cwd: str | None = Query(default=None, max_length=4096)):
+    """List the release-owned Plugins shelf and its effective workspace state."""
+    return reply(PluginResult(data=await mcp_host(request.app.state).plugins(_cwd_or_422(cwd))))
+
+
+@router.post("/v1/desktop/plugins/install", response_model=CRUDResponse[PluginResult])
+async def install_plugin(body: PluginInstall, request: Request):
+    """Install a fixed global connector; grant/key entry stays in Integrations."""
+    _require_local_plugin_install(request)
+    _refuse_if_retiring(request)
+    folder = _cwd_or_422(body.cwd)
+    if not desktop_plugin_exists(body.id):
+        raise HTTPException(404, _wd.requested_not_found().envelope(code="unknown_plugin"))
+    try:
+        document = await mcp_host(request.app.state).install_plugin(body.id, folder)
+    except (MCPRefusal, MCPConfigWriteError) as error:
+        raise _refused(error) from None
+    return reply(PluginResult(data=document))

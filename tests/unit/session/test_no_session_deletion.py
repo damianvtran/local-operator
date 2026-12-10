@@ -2509,6 +2509,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.unlink",
         "that temp FILE, only while the write above is failing",
     ),
+    (
+        "local_operator/mcp/config.py::_McpScopeSavepoint.restore",
+        "<path>.unlink",
+        "only the new mcp.json FILE named by _scope_path, after matching its published bytes "
+        "under the profile lock and proving there was no previous file",
+    ),
     # The daemon's file-descriptor limits record (`mobile/fdlimit.py`), read back
     # by `lop mobile doctor`. `record` writes `<path>.tmp` then atomically replaces
     # `limits_path()`, which takes NO arguments and is always

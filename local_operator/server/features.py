@@ -43,6 +43,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "notification_bulk_selection",
         "notification_bulk_ask_read",
         "profile_proposals",
+        "plugins",  # The curated shelf and install routes belong to the desktop owner.
         # The phone relay serves no `/v1/desktop/mobile/password`; a phone
         # client must not be told it can read the portal password it signs in
         # with (routes/desktop_mobile_password.py).
@@ -435,6 +436,8 @@ def static_feature_flags() -> dict[str, Any]:
         # `/mcp ` argument list against a document with no verbs, where
         # every row would be invented client-side.
         "mcp_catalog": 2,
+        # The curated desktop Plugins shelf and its fixed, local-only installs.
+        "plugins": 1,
         "radient": 1,
         # Human profile writes carry a durable login receipt and bounded image
         # relay. Older daemons must not be mistaken for an editable account.
