@@ -835,7 +835,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # Carried into the catalog row (a ``str()`` coercion, not a render). The row is
     # painted by ``network_cli._peer_line`` and the TUI panel, both through the gloss.
-    ("local_operator/network/projection.py", "RelayPeerCatalog.peers", "reason"): (
+    ("local_operator/network/projection.py", "RelayPeerCatalog._parse_peers", "reason"): (
         1,
         "carried into the row; its renderers are glossed",
     ),

@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "Loading notification…",
   "relay.notifications.detail.kind": "{priority, select, high {High priority} normal {Normal priority} other {Low priority}} · {kind, select, ask {Question} other {Update}}",
   "relay.notifications.detail.open_conversation": "Open conversation",
+  "relay.notifications.detail.receipt_open_unverified": "Access hasn’t been verified. Open conversation to check.",
+  "relay.notifications.detail.receipt_open_denied": "This conversation can’t be opened from this notification.",
   "relay.notifications.detail.mark_read": "Mark read",
   "relay.notifications.detail.mark_unread": "Mark unread",
   "relay.notifications.detail.dismiss": "Dismiss",

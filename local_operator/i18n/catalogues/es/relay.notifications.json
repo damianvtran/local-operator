@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "Cargando notificación…",
   "relay.notifications.detail.kind": "{priority, select, high {Prioridad alta} normal {Prioridad normal} other {Prioridad baja}} · {kind, select, ask {Pregunta} other {Actualización}}",
   "relay.notifications.detail.open_conversation": "Abrir conversación",
+  "relay.notifications.detail.receipt_open_unverified": "Acceso sin verificar. Usa “Abrir conversación” para comprobarlo.",
+  "relay.notifications.detail.receipt_open_denied": "Esta conversación no se puede abrir desde esta notificación.",
   "relay.notifications.detail.mark_read": "Marcar leído",
   "relay.notifications.detail.mark_unread": "Marcar no leído",
   "relay.notifications.detail.dismiss": "Descartar",

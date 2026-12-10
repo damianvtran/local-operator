@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "relay.notifications",
+  "history_sha256": "67840ecc4575236e6176ea59027c232722e091686ed0d47389bea233953fd8fe",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "relay.notifications",
+      "source_sha256": "13e4b798f8e221a119f497c967b34fc7bac86927b31cc2264f59d508270704be",
+      "context_sha256": "8594e58fc945c43c1bbf6bad96707115b7591236c0073b0383033f48a591029b",
+      "target_sha256": "5e4a2cb7c4d9c4b8759cfbfc27e1a0123ac943b79d33ba271a64d065664ace64",
+      "translator": {
+        "agent": "i18n-translator (session c6461690adbc)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session 81db9c59c829; job 011919fd2acf)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent auditor passed both H labels in all seven locales: Open checks unverified access; denial is receipt-only. Core and relay validators passed. Verified wrapping copy, not a native capture. This record transcribes the auditor’s direct verdict.",
+      "head": "b94a7522d1f3d908d06fb81c34e0a199b06b9213",
+      "keys_reviewed": [
+        "relay.notifications.detail.receipt_open_unverified",
+        "relay.notifications.detail.receipt_open_denied"
+      ]
+    }
+  ]
+}

@@ -60,6 +60,8 @@
   "relay.notifications.detail.loading": "Загрузка уведомления…",
   "relay.notifications.detail.kind": "{priority, select, high {Высокий приоритет} normal {Обычный приоритет} other {Низкий приоритет}} · {kind, select, ask {Вопрос} other {Обновление}}",
   "relay.notifications.detail.open_conversation": "Открыть беседу",
+  "relay.notifications.detail.receipt_open_unverified": "Доступ не проверен. Для проверки выберите «Открыть беседу».",
+  "relay.notifications.detail.receipt_open_denied": "Эту беседу нельзя открыть из этого уведомления.",
   "relay.notifications.detail.mark_read": "Прочитать",
   "relay.notifications.detail.mark_unread": "Отметить новым",
   "relay.notifications.detail.dismiss": "Скрыть",

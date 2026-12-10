@@ -8002,6 +8002,10 @@ def build_app(daemon: MobileDaemon):
     from local_operator.mobile.remote_sessions import (
         resolve_owner as resolve_remote_owner,
     )
+    from local_operator.notifications.team_restore import (
+        TeamRestoreOpen,
+        check_team_restore_item,
+    )
     from local_operator.paths import config_dir as _relay_config_dir
 
     relay_root = _relay_config_dir()
@@ -10259,6 +10263,21 @@ def build_app(daemon: MobileDaemon):
             return await asyncio.to_thread(_temporary_deleted_response, session_id) or JSONResponse(
                 {"error": "unknown session"}, status_code=404
             )
+        return await serve_history(request, session_id, owner_row, durable_only=entry is None)
+
+    async def serve_history(
+        request: Request,
+        session_id: str,
+        owner_row: Any,
+        *,
+        durable_only: bool,
+        receipt: TeamRestoreOpen | None = None,
+    ) -> Response:
+        # The receipt reader shares cursor/VIEW/render behavior but never the
+        # generic session resolver or the generic reader's ETag cache.
+        def history_response(data: dict[str, Any]) -> Response:
+            return JSONResponse(data) if receipt else _etag_json_response(request, data)
+
         before = request.query_params.get("before")
         # FORWARD CURSOR (delta-sync Phase 2b, ``capabilities.history_after``):
         # the rows NEWER than the newest one the phone holds, so a resume reads
@@ -10288,19 +10307,24 @@ def build_app(daemon: MobileDaemon):
                     before_id=before,
                     limit=limit,
                     **({} if journal else {"after_id": after}),
+                    **(
+                        {"receipt_source": receipt.view.source}
+                        if receipt is not None and receipt.view is not None
+                        else {}
+                    ),
                 )
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
             result.pop("mobile_session_read", None)
             if result.get("reset"):
                 return JSONResponse(result, status_code=409)
-            return _etag_json_response(request, result)
+            return history_response(result)
         page, has_more = await asyncio.to_thread(
             _history_page,
             session_id,
             before,
             limit,
-            durable_only=entry is None,
+            durable_only=durable_only,
             after=after,
             journal=journal,
         )
@@ -10314,8 +10338,7 @@ def build_app(daemon: MobileDaemon):
                 {"error": "history cursor not found", "reset": True, "reason": reset},
                 status_code=409,
             )
-        return _etag_json_response(
-            request,
+        return history_response(
             _history_response(
                 page,
                 has_more,
@@ -11999,9 +12022,13 @@ def build_app(daemon: MobileDaemon):
                     anchor_excerpt=models.anchor_excerpt,
                 )
                 if loaded is not None:
-                    skey = _notification_row_session_id(loaded.get("item"))
-                    (loaded.get("item") or {})["durable"] = (
-                        _durable_user_session_dir(skey) is not None
+                    item = loaded["item"]
+                    # A bare local ID may name an unrelated conversation. Never
+                    # publish local eligibility for a mirrored typed receipt.
+                    item["durable"] = (
+                        "receipt_open_available" not in item
+                        and _durable_user_session_dir(_notification_row_session_id(item))
+                        is not None
                     )
                 return loaded
 
@@ -12017,9 +12044,72 @@ def build_app(daemon: MobileDaemon):
         # it carries a nested `session` block — so the detail answered
         # false/false for EVERY item while the list row said `durable: True`.
         # Same reader, same rules as the list row.
-        session_key = _notification_row_session_id(answer.get("item"))
-        (answer.get("item") or {})["runtime_live"] = _session_is_live(daemon, session_key)
+        item = answer["item"]
+        item["runtime_live"] = "receipt_open_available" not in item and _session_is_live(
+            daemon, _notification_row_session_id(item)
+        )
         return JSONResponse(answer)
+
+    async def api_notification_history(request: Request) -> Response:
+        """Explicit typed Open (and older pages) with no bare session-ID route."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session.peer_rows import refuse_team_restore_view
+
+        # Starlette also maps HEAD to a GET route; it is not a reader action.
+        if request.method != "GET":
+            return Response(status_code=405, headers={"Allow": "GET"})
+        item_id = str(request.path_params["item_id"])
+        if not _notification_models().valid_item_id(item_id):
+            return JSONResponse({"error": "invalid item id"}, status_code=422)
+
+        def unavailable(*, retryable: bool = False) -> Response:
+            code = (
+                RemoteSessionError("remote_unreachable")
+                if retryable
+                else RemoteSessionError("remote_forbidden", 403)
+            )
+            response = remote_failure(code)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        try:
+            target = await asyncio.to_thread(
+                check_team_restore_item, relay_root, item_id, refresh=True
+            )
+            if not isinstance(target, TeamRestoreOpen):
+                return unavailable(retryable=target != "remote_forbidden")
+            view = target.view
+            response = await serve_history(
+                request,
+                target.session_id,
+                view.row if view is not None else None,
+                durable_only=True,
+                receipt=target,
+            )
+            if view is not None and response.status_code in (403, 404):
+                refuse_team_restore_view(view)
+            if response.status_code == 200:
+                current = await asyncio.to_thread(check_team_restore_item, relay_root, item_id)
+                if not isinstance(current, TeamRestoreOpen):
+                    return unavailable(retryable=current != "remote_forbidden")
+                # A move, different source or new conflict vetoes the page.
+                # This re-check is always passive, even on expiry mid-read.
+                if (
+                    current.issuer != target.issuer
+                    or current.session_id != target.session_id
+                    or (current.view.source if current.view is not None else None)
+                    != (view.source if view is not None else None)
+                ):
+                    return unavailable()
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except Exception as error:  # noqa: BLE001 - use the inbox's storage error surface
+            refusal = _notification_refusal(error)
+            if refusal is not None:
+                return refusal
+            raise
 
     async def api_notifications_patch(request: Request) -> Response:
         """``PATCH /api/notifications``: the desktop write, byte for byte.
@@ -14427,6 +14517,7 @@ def build_app(daemon: MobileDaemon):
         # item, the token-bound write and the in-view receipt. The SAME module
         # functions the desktop routes call, so the two surfaces cannot drift.
         Route("/api/notifications", api_notifications),
+        Route("/api/notifications/{item_id:str}/history", api_notification_history),
         Route("/api/notifications/{item_id:str}", api_notification_detail),
         Route("/api/notifications", api_notifications_patch, methods=["PATCH"]),
         Route("/api/notifications/seen", api_notifications_seen, methods=["POST"]),

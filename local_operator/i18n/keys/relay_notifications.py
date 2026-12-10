@@ -105,6 +105,14 @@ def detail_open_conversation() -> Msg:
     return Msg("relay.notifications.detail.open_conversation", {})
 
 
+def detail_receipt_open_denied() -> Msg:
+    return Msg("relay.notifications.detail.receipt_open_denied", {})
+
+
+def detail_receipt_open_unverified() -> Msg:
+    return Msg("relay.notifications.detail.receipt_open_unverified", {})
+
+
 def detail_restore() -> Msg:
     return Msg("relay.notifications.detail.restore", {})
 

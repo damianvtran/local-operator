@@ -527,9 +527,13 @@ def test_an_answered_refusal_is_never_silence(monkeypatch: pytest.MonkeyPatch) -
 
 
 class _RefusingLink:
+    """Keep the handshake route even when the catalogue request goes unanswered."""
+
     capabilities: frozenset[str] = frozenset()
 
-    def __init__(self, reply: dict[str, Any] | None) -> None:
+    def __init__(self, device_id: str, network_id: str, reply: dict[str, Any] | None) -> None:
+        self.device_id = device_id
+        self.network_id = network_id
         self.reply = reply
 
     def request(self, frame: dict[str, Any], timeout: float | None = None) -> Any:
@@ -550,11 +554,14 @@ def test_the_catalogue_marks_a_peer_that_answered_with_a_refusal(
     )
 
     server = _server(tmp_path)
-    _admit_members(server)
+    record = _admit_members(server)
     monkeypatch.setattr(
         server,
         "_ensure_link_with_reason",
-        lambda _device, probe_timeout_s=None: (_RefusingLink(reply), ""),
+        lambda device_id, probe_timeout_s=None: (
+            _RefusingLink(device_id, record.network_id, reply),
+            "",
+        ),
     )
     peers, _sessions = server._fan_out_catalog()  # noqa: SLF001
     assert peers[OWNER]["reachable"] is False
