@@ -1646,7 +1646,8 @@ operator action on pypi.org; agents never delete releases or files.
    review gate applies: an **independent reviewer subagent** — not the owner,
    who is the author — posts `### Agent review — round 1` confirming the
    diff is exactly one line in one file, the version is `<last tag> + the
-   chosen bump`, and no other PR in the window touched `pyproject.toml`.
+   chosen bump`, and no other PR in the window changed the `version =` line.
+   List any other `pyproject.toml` edits from the window in the bump PR body.
    The owner replies with the remediation comment and merges. A bump commit
    that also carries code is a defect — the code belongs in a reviewed PR
    of its own.

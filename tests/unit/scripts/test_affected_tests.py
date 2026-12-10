@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.heavy_scope import scope_ceiling
 from scripts import affected_tests
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -2590,8 +2591,15 @@ def test_real_heavy_run_with_an_isolated_lease_dir(tmp_path: Path) -> None:
     release = [row for row in rows if row["event"] == "release"]
     assert len(release) == 1 and release[0]["exit"] == 0
     if release[0].get("contained") == "scope":
-        assert release[0]["memory_max_mb"] == 1024
-        assert ".scope` memory.max 1073741824 (1024 MiB), inside a heavy run scope" in result.stdout
+        # `--memory-mb 1024` is the run's BUDGET; the release row's
+        # `memory_max_mb` is the scope's kernel MemoryMax, which #5026 derives
+        # from it through the shared ceiling rule (headroom, capped at half of
+        # RAM). Computed through that same function on this host, never pinned:
+        # the bare budget is what a pre-#5026 `lop` recorded.
+        limit_mb = scope_ceiling(1024).limit_mb
+        assert release[0]["memory_max_mb"] == limit_mb
+        memory_max = f"{limit_mb * 1024 * 1024} ({limit_mb} MiB)"
+        assert f".scope` memory.max {memory_max}, inside a heavy run scope" in result.stdout
     elif affected_tests.heavy_scope_of(affected_tests.own_cgroup()):
         # Nested: pytest ran in the OUTER scope, and the evidence names it.
         outer = affected_tests.own_cgroup()

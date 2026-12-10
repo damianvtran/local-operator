@@ -2357,6 +2357,10 @@ export type MessageParams = {
   "wire.settings.account_policy.legacy.label": undefined;
   "wire.settings.account_policy.reset_soonest.description": undefined;
   "wire.settings.account_policy.reset_soonest.label": undefined;
+  "wire.settings.heavy_jobs_scope.choice.false.description": undefined;
+  "wire.settings.heavy_jobs_scope.choice.true.description": undefined;
+  "wire.settings.heavy_jobs_scope.help": undefined;
+  "wire.settings.heavy_jobs_scope.label": undefined;
   "wire.settings.hub_defaults.agents.help": undefined;
   "wire.settings.hub_defaults.agents.label": undefined;
   "wire.settings.hub_defaults.agents.off.description": undefined;

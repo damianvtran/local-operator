@@ -79,6 +79,49 @@ that named both comes back as the team's manager. Stored loop progress remains
 visible, but restarting or resuming never automatically replays iterations.
 Pass a new loop option explicitly to start another loop.
 
+### `--json`: `agent_end.provider_failure`
+
+When a turn FAILS on a provider request, the final `agent_end` frame carries an
+additive `provider_failure` object describing the **last** provider request that
+failed. A supervisor that drives `lop exec --json` can use it to decide whether
+handing the turn to another provider is safe, without parsing `error` text. Every
+field is typed harness state; absent means "not proven", never false. A
+successful or aborted turn, or a failure that was not a provider request's (a
+gate, a tool-progress stop), has no `provider_failure` key at all.
+
+An aborted turn is one stopped by its caller: a graceful stop requested through
+a control surface, or the abort signal of an in-process (SDK) run. **SIGINT to
+`lop exec --json` is different:** the process exits with status 130 and emits
+**no** `agent_end` frame at all, so a supervisor must treat "exited without
+`agent_end`" as "no evidence". It never means the request was safe to resend.
+
+```json
+{"type": "agent_end", "error": "…", "failover_from": "",
+ "provider_failure": {"provider": "meta", "model_id": "muse-ember-1.1",
+   "status": 429, "kind": "quota",
+   "error_type": "rate_limit_error", "error_code": "rate_limit_exceeded",
+   "request_sent": true, "accepted": false, "transport_phase": "",
+   "retry_after_ms": 12000, "failover_from": ""}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `provider`, `model_id` | lop hosting id and exact model id of the failing request. |
+| `status` | HTTP status received; absent when none was (transport failure, local refusal before dispatch). |
+| `kind` | `billing`, `quota`, `auth`, `timeout`, `transient`, `request`, `aborted` or `unknown`. |
+| `error_type`, `error_code` | The provider's own `error.type` / `error.code`, only from a finite allowlist (`local_operator/providers/failure_evidence.py`); `""` otherwise. |
+| `request_sent` | `false` only when the request provably never left: a DNS, connect or TLS failure, or a local refusal before dispatch. |
+| `accepted` | `true` once the provider streamed any response event for this request; `false` when the HTTP status line was the error or the socket failed before a response could start (`dns`/`connect`/`tls`/`write`); absent when unknown (an in-band error before any event, a read that died waiting for headers). |
+| `transport_phase` | `dns`, `connect`, `tls`, `write` or `read` for a transport failure, from the exception type; `""` otherwise. |
+| `retry_after_ms` | The provider's `Retry-After`, in milliseconds, when it sent one. |
+| `failover_from` | Non-empty when lop itself moved to another provider/model inside the turn before this request (same meaning as the frame's own `failover_from`). |
+
+"Last" is the last request lop dispatched, which can differ from the failure
+`error` reports (that one is ranked by diagnostic value). Earlier requests in
+the same turn (a credential rotation, a retry after a timeout) are not
+described: a consumer that needs "no request in this turn could have started
+work" must also watch for `provider_turn_start` frames.
+
 ## `--remote` (preview)
 
 `lop exec --remote` submits a short-lived run to Radient remote compute (tier 1)

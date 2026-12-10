@@ -10,14 +10,19 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import logging
+import os
 import re
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from local_operator.session.transcript import TranscriptEntry
 
 _logger = logging.getLogger(__name__)
 
@@ -40,8 +45,6 @@ class SessionMedia:
 
     def read(self, offset: int, length: int) -> bytes:
         if self.path is not None:
-            import os
-
             with self.path.open("rb") as handle:
                 before = os.fstat(handle.fileno())
                 if (before.st_ino, before.st_size, before.st_mtime_ns) != self.fingerprint:
@@ -55,45 +58,131 @@ class SessionMedia:
         return (self.data or b"")[offset : offset + length]
 
 
-def _entry(directory: Path, entry_id: str) -> Any:
-    from local_operator.session.transcript import read_entry_by_id, read_transcript_page
+# The common writer envelope, up to the payload. A different layout or an
+# escaped id goes through the normal parser instead of silently losing the row.
+_MEDIA_ROW_HEAD = re.compile(
+    rb'\{"id":\s*"([^"\\]*)",\s*"ts":\s*[-+0-9.eE]+,\s*"type":\s*"([a-z_]+)"\s*,'
+)
+_TOOL_CALL_FIELD = re.compile(rb'"tool_call_id"\s*:\s*("[^"\\]*(?:\\.[^"\\]*)*")')
 
-    entry = read_entry_by_id(directory, entry_id)
-    if entry is not None:
-        return entry
-    # Match both phone tool-row spellings. Locate the assistant prefix rather
-    # than splitting once: call ids themselves may contain colons, and the
-    # published composite must still name its actual parent call.
-    call_id = entry_id[3:] if entry_id.startswith("tc-") else ""
-    if not call_id:
-        for cut in reversed([position for position, char in enumerate(entry_id) if char == ":"]):
-            parent = read_entry_by_id(directory, entry_id[:cut])
-            candidate_id = entry_id[cut + 1 :]
-            calls = (parent.payload.get("tool_calls") or []) if parent is not None else []
-            if not isinstance(calls, list):
-                continue
-            if any(isinstance(call, dict) and call.get("id") == candidate_id for call in calls):
-                call_id = candidate_id
-                break
-    if not call_id:
+
+def _entry(directory: Path, entry_id: str) -> TranscriptEntry | None:
+    from local_operator.session import compression
+    from local_operator.session.transcript import TranscriptEntry
+
+    # Synthetic phone ids are not journal cursors. Resolve raw ids, parent
+    # proofs, results and prune markers against one opened journal, without
+    # restarting the walk for each possible prefix or page of older results.
+    archive_proof: list[compression.ArchiveReadProof] = []
+    journal = compression.transcript_for_read(
+        directory, read_only=True, archive_proof=archive_proof
+    )
+    if journal is None:
         return None
-    before = None
-    seen: set[str] = set()
-    while True:
-        if before is not None:
-            if before in seen:
-                return None  # a concurrently replaced journal reconciled us
-            seen.add(before)
-        page = read_transcript_page(directory, before_id=before)
-        for candidate in reversed(page.entries):
-            if (
-                candidate.payload.get("role") == "tool"
-                and candidate.payload.get("tool_call_id") == call_id
+    live_call = entry_id[3:] if entry_id.startswith("tc-") else ""
+    composite = not live_call and ":" in entry_id
+
+    def matches_call(call_id: str) -> bool:
+        if live_call:
+            return call_id == live_call
+        return bool(call_id) and composite and entry_id.endswith(":" + call_id)
+
+    def possible_result(raw: bytes) -> bool:
+        # Filter by the value as well as the key: unrelated tool results can
+        # contain very large payloads. The full parse is still the authority
+        # (e.g. a nested occurrence is not the payload's own call id).
+        for match in _TOOL_CALL_FIELD.finditer(raw):
+            token = match[1]
+            try:
+                call_id = json.loads(token) if b"\\" in token else token[1:-1].decode("utf-8")
+            except ValueError:
+                return True
+            if matches_call(call_id):
+                return True
+        return b"\\u00" in raw  # A foreign serializer may escape ASCII in the key.
+
+    exact: TranscriptEntry | None = None
+    parents: set[str] = set()
+    results: dict[str, TranscriptEntry] = {}
+    pruned: set[str] = set()
+    try:
+        with journal.open("rb") as handle:
+            source_stat = os.fstat(handle.fileno())
+            # The observed EOF is the snapshot cut. Include appends read before
+            # it (including prunes), without rejecting unrelated appends only
+            # the final stat observes. Transcript rewrites replace the inode.
+            for raw in handle:
+                head = _MEDIA_ROW_HEAD.match(raw)
+                if head is not None and head[2] != b"prune":
+                    row_id = head[1].decode("utf-8", errors="replace")
+                    if not (
+                        row_id == entry_id
+                        or (composite and entry_id.startswith(row_id + ":"))
+                        or (
+                            (live_call or composite)
+                            and head[2] == b"message"
+                            and possible_result(raw)
+                        )
+                    ):
+                        continue
+                row = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                if row is None:
+                    continue
+                if row.id == entry_id:
+                    exact = row
+                if row.type == "prune":
+                    target = row.payload.get("target")
+                    if isinstance(target, str):
+                        pruned.add(target)
+                if composite and entry_id.startswith(row.id + ":"):
+                    call_id = entry_id[len(row.id) + 1 :]
+                    calls = row.payload.get("tool_calls")
+                    if (
+                        row.type == "message"
+                        and row.payload.get("role") == "assistant"
+                        and isinstance(calls, list)
+                        and any(
+                            isinstance(call, dict) and call.get("id") == call_id for call in calls
+                        )
+                    ):
+                        parents.add(call_id)
+                    else:
+                        parents.discard(call_id)
+                if row.type == "message" and row.payload.get("role") == "tool":
+                    call_id = row.payload.get("tool_call_id")
+                    if isinstance(call_id, str) and matches_call(call_id):
+                        results[call_id] = row
+            current = journal.stat()
+            if archive_proof:
+                # The decoded file is immutable and must still represent the
+                # preferred archive, not a newly restored or replaced journal.
+                observed = compression.observe_transcript_source(directory)
+                if (
+                    compression.journal_file_stamp(current)
+                    != compression.journal_file_stamp(source_stat)
+                    or observed is None
+                    or archive_proof[0].for_descriptor(source_stat)
+                    != (observed[0], compression.journal_file_stamp(observed[1]))
+                ):
+                    return None
+            elif (
+                (current.st_dev, current.st_ino) != (source_stat.st_dev, source_stat.st_ino)
+                or current.st_size < max(source_stat.st_size, handle.tell())
+                or (
+                    current.st_size == source_stat.st_size
+                    and current.st_mtime_ns != source_stat.st_mtime_ns
+                )
             ):
-                return candidate
-        if not page.has_more or not page.entries:
-            return None
-        before = page.entries[0].id
+                return None
+    except OSError:
+        return None
+
+    if exact is None:
+        # A colon may be part of either id. The longest proven parent wins,
+        # even if it has no result (do not borrow one from a shorter prefix).
+        call_id = live_call or min(parents, key=len, default="")
+        exact = results.get(call_id) if call_id else None
+    return exact if exact is not None and exact.id not in pruned else None
 
 
 def session_media(
@@ -120,28 +209,6 @@ def session_media(
         return None
     entry = _entry(directory, entry_id)
     if entry is None or entry.type != "message":
-        return None
-    # A retained pre-compaction row remains addressable, but an explicitly
-    # pruned row does not. Scan only prune records, without hydrating media.
-    from local_operator.session.compression import transcript_for_read
-    from local_operator.session.transcript import TranscriptEntry
-
-    journal = transcript_for_read(directory, read_only=True)
-    if journal is None:
-        return None
-    try:
-        with journal.open("rb") as handle:
-            for raw in handle:
-                if b'"prune"' not in raw:
-                    continue
-                marker = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
-                if (
-                    marker is not None
-                    and marker.type == "prune"
-                    and marker.payload.get("target") == entry.id
-                ):
-                    return None
-    except OSError:
         return None
     content = entry.payload.get("content")
     if not isinstance(content, list):

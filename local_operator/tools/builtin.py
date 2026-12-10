@@ -83,7 +83,7 @@ from pydantic import (
 )
 from rich.cells import cell_len
 
-from local_operator import heavy_lease, memory_guard
+from local_operator import heavy_lease, heavy_scope, memory_guard
 from local_operator.agent_shell import AGENT_SHELL_ENV, MAY_DELEGATE_ENV
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
 from local_operator.config import CONFIG_FILE_NAME, ConfigManager
@@ -3076,7 +3076,9 @@ async def _acquire_heavy_lease(
 
 
 def _release_heavy_lease_on_exit(
-    process: Any, lease: heavy_lease.Lease | heavy_lease.InheritedLease
+    process: Any,
+    lease: heavy_lease.Lease | heavy_lease.InheritedLease | None,
+    scope: _BashScope | None = None,
 ) -> None:
     """Release ``lease`` when ``process`` exits, however the tool call ends.
 
@@ -3086,18 +3088,310 @@ def _release_heavy_lease_on_exit(
     build actually finishes. ``try/finally`` makes the release unconditional
     even if the wait itself is cancelled; a harness that dies outright drops
     the flock with its descriptors.
+
+    With a ``scope`` (a heavy call contained by a systemd scope, or one that
+    fell back and records why), the release records the scope's verdict on the
+    ``release`` row. The tool result needs only the oom flag; any systemd
+    settle and ``reset-failed`` of the call's own failed unit happen here, off
+    the result path (PR #5026 M1), bounded by ``RESULT_SETTLE_S``. A scope
+    still holding leftovers (``cmd &``) is not waited for: its watch keeps
+    running and unloads the unit later. A long-lived heavy line holds no lease,
+    but still gets the watcher so its scope's verdict is recorded.
     """
 
     async def _watch() -> None:
+        extra: dict[str, Any] | None = None
         try:
             await process.wait()
+            if scope is not None:
+                with contextlib.suppress(Exception):
+                    extra = scope.audit(await scope.settled())
         finally:
             # returncode is None only if the wait itself was cancelled.
-            lease.release(exit_code=getattr(process, "returncode", None))
+            if lease is not None:
+                lease.release(exit_code=getattr(process, "returncode", None), extra=extra)
 
     task = asyncio.get_running_loop().create_task(_watch())
     _HEAVY_LEASE_WATCHERS.add(task)
     task.add_done_callback(_HEAVY_LEASE_WATCHERS.discard)
+
+
+def _bash_scope_platform() -> bool:
+    """Whether a systemd scope is even conceivable here (Linux only).
+
+    Checked BEFORE anything in :mod:`local_operator.heavy_scope` is called, so
+    macOS and Windows hosts run exactly the pre-scope path: no probe, no
+    subprocess, the same argv (release condition b).
+    """
+    return sys.platform.startswith("linux") and os.name == "posix"
+
+
+#: The kernel's accounting, stated beside every scope kill: the cgroup ceiling
+#: charges page cache and tmpfs/shm pages the command wrote, while the sampled
+#: memory guard reads process RSS, so a kill can land below the guard's figure.
+_SCOPE_ACCOUNTING_NOTE = (
+    "kernel cgroup limit: counts process memory plus page cache and tmpfs/shm files "
+    "the command wrote (e.g. under /tmp or /dev/shm); the sampled memory guard reads "
+    "process RSS only"
+)
+
+
+def _scope_memory_exceeded_message(budget_mb: int | None, limit_mb: int | None) -> str:
+    """The head line when the KERNEL, not the sampled guard, stopped the command.
+
+    Agent-facing tool output, like the guard's own MEMORY LIMIT EXCEEDED line
+    (plain English, one line, no backticks: the tool card paints the raw head).
+    It names BOTH figures: the budget the sampled guard and the worker sizing
+    use, and the kernel limit the scope enforced (headroom over the budget,
+    capped at half of RAM), which also charges page cache and tmpfs/shm files
+    the command wrote. The exit code is what this result's ``exit code:`` line
+    shows for a signal kill: -9 (the kernel's SIGKILL) or -15 (systemd's stop).
+    """
+    budget = f"budget {budget_mb} MiB" if budget_mb is not None else "budget unknown"
+    limit = f"kernel limit {limit_mb} MiB" if limit_mb is not None else "kernel limit unknown"
+    return (
+        f"MEMORY LIMIT EXCEEDED: the kernel stopped this command ({budget}, {limit}, which "
+        "also counts temp-filesystem writes and file cache); the exit code (-9/-15) is that "
+        "kill; the session is fine. Pass a larger memory_mb or reduce peak memory."
+    )
+
+
+class _BashScope:
+    """Containment of ONE heavy bash call: where it ran and how its scope ended.
+
+    ``contained`` is ``scope`` (a ``lop-heavy-*`` systemd scope with
+    MemoryMax), ``outer-scope`` (this runtime already runs in one), or
+    ``uncontained`` with ``uncontained_reason``. A scope that was observably
+    lifted or left (``memory.max`` seen other than the limit at any point, by
+    ``set-property`` or a direct write to the user-owned file; the shell seen
+    alive outside the cgroup) is reported ``uncontained`` too, with that
+    reason: the scope is a ceiling against accidents, not a boundary (see
+    :mod:`local_operator.heavy_scope`). NOT observed, so still ``scope``: a
+    child process that leaves (only the shell is followed), a shell that moves
+    out and exits before the watch reads it, and a lift undone within
+    microseconds (:class:`heavy_scope.BashScopeWatch` lists them). The verdict
+    comes from the call's watch, opened when the scope reported.
+    ``notes`` are the one-line disclosures this call adds to its result.
+    """
+
+    def __init__(
+        self,
+        *,
+        contained: str,
+        unit: str | None = None,
+        watch: heavy_scope.BashScopeWatch | None = None,
+        budget_mb: int | None = None,
+        memory_max_mb: int | None = None,
+        runtime_max_s: int | None = None,
+        uncontained_reason: str | None = None,
+    ) -> None:
+        self.contained = contained
+        self.unit = unit
+        self.watch = watch
+        self.budget_mb = budget_mb
+        self.memory_max_mb = memory_max_mb
+        self.runtime_max_s = runtime_max_s
+        self.uncontained_reason = uncontained_reason
+        self.notes: list[str] = []
+        #: The scope's end when no watch ever ran (:meth:`aborted_in`).
+        self.start_result: str | None = None
+        self._quick: asyncio.Future[heavy_scope.Verdict] | None = None
+
+    def aborted_in(self, unit: str) -> "_BashScope":
+        """Aborted during the start, after the command began inside ``unit`` (N-a)."""
+        self.contained, self.unit, self.uncontained_reason = "scope", unit, None
+        self.start_result = heavy_scope.SCOPE_ABORTED
+        return self
+
+    def scoped(self, unit: str, watch: heavy_scope.BashScopeWatch) -> "_BashScope":
+        """This plan, now running in ``unit`` under ``watch``."""
+        self.contained, self.unit, self.watch, self.uncontained_reason = "scope", unit, watch, None
+        return self
+
+    def fell_back(self, reason: str, note: str | None = None) -> "_BashScope":
+        """This plan, now running (or not run) without its scope, and why."""
+        self.contained, self.uncontained_reason = "uncontained", reason
+        if note:
+            self.notes.append(note)
+        return self
+
+    async def verdict(self) -> heavy_scope.Verdict | None:
+        """The oom flag and figures once the shell has exited; None when no scope ran.
+
+        Read once and shared by the result and the lease watcher.
+        """
+        if self.watch is None:
+            return None
+        task = self._quick
+        if task is None:
+            task = self._quick = asyncio.ensure_future(asyncio.to_thread(self.watch.quick))
+        return await asyncio.shield(task)
+
+    async def settled(self) -> heavy_scope.Verdict | None:
+        """systemd's settled verdict for the release row (bounded); the quick one otherwise."""
+        quick = await self.verdict()
+        if self.watch is None or quick is None or quick.populated:
+            return quick
+        final = await asyncio.to_thread(self.watch.final, heavy_scope.RESULT_SETTLE_S + 1.0)
+        return final if final is not None else quick
+
+    def _contained(self, found: heavy_scope.Verdict | None) -> tuple[str, str | None]:
+        escaped = found.escaped if found is not None else None
+        if self.contained == "scope" and escaped is not None:
+            return "uncontained", escaped
+        return self.contained, self.uncontained_reason
+
+    def audit(self, found: heavy_scope.Verdict | None) -> dict[str, Any]:
+        """The ``release`` row's extra fields (None values drop out of the row)."""
+        contained, reason = self._contained(found)
+        scoped = self.contained == "scope"
+        row: dict[str, Any] = {
+            "contained": contained,
+            "unit": self.unit,
+            "uncontained_reason": reason,
+            "memory_budget_mb": self.budget_mb if scoped else None,
+            "memory_max_mb": self.memory_max_mb if scoped else None,
+            "runtime_max_s": self.runtime_max_s if scoped else None,
+        }
+        if found is not None:
+            row["scope_result"] = found.scope_result
+            row["oom_kills"] = found.oom_kills
+            row["peak_source"] = found.peak_source
+            # ``heavy run``'s convention: a sampled figure is a lower bound,
+            # recorded as such and never as the peak.
+            sampled = found.peak_source == heavy_scope.PEAK_SAMPLED
+            row["memory_sampled_max_bytes"] = found.memory_peak_bytes if sampled else None
+            row["memory_peak_bytes"] = None if sampled else found.memory_peak_bytes
+            row["memory_max_at_exit"] = found.memory_max_at_exit
+            row["ceiling_lifted"] = True if found.ceiling_lifted else None
+        else:
+            row["scope_result"] = self.start_result
+        return row
+
+    def details(self, found: heavy_scope.Verdict | None = None) -> dict[str, Any]:
+        """The ToolResult ``details`` keys (None values are dropped by the caller)."""
+        contained, reason = self._contained(found)
+        scoped = self.contained == "scope"
+        return {
+            "heavy_scope_contained": contained,
+            "heavy_scope_unit": self.unit,
+            "heavy_scope_uncontained_reason": reason,
+            "heavy_scope_memory_budget_mb": self.budget_mb if scoped else None,
+            "heavy_scope_memory_max_mb": self.memory_max_mb if scoped else None,
+            "heavy_scope_result": found.scope_result if found is not None else self.start_result,
+            "heavy_scope_memory_max_at_exit": found.memory_max_at_exit if found else None,
+            "heavy_scope_ceiling_lifted": True if found and found.ceiling_lifted else None,
+        }
+
+    def oom_details(self, found: heavy_scope.Verdict) -> dict[str, Any]:
+        """``details`` for a kernel kill: the scope's LIMIT, the result, and the accounting."""
+        ceiling = self.memory_max_mb * 1024 * 1024 if self.memory_max_mb is not None else None
+        return {
+            "memory_exceeded": True,
+            "memory_ceiling_bytes": ceiling,
+            "memory_budget_bytes": (
+                self.budget_mb * 1024 * 1024 if self.budget_mb is not None else None
+            ),
+            "memory_peak_bytes": (
+                None if found.peak_source == heavy_scope.PEAK_SAMPLED else found.memory_peak_bytes
+            ),
+            "memory_peak_source": found.peak_source,
+            "scope_result": found.scope_result,
+            "unit": self.unit,
+            "memory_accounting": _SCOPE_ACCOUNTING_NOTE,
+        }
+
+
+def _scope_start_anomaly_note(reason: str) -> str:
+    """The ONE result line when a scope the probe promised did not start (S-4)."""
+    return (
+        f"note: the kernel memory limit was not applied to this call ({reason}); "
+        "it ran under the sampled memory guard only."
+    )
+
+
+async def _plan_bash_scope(
+    heavy: heavy_lease.HeavyClass | None, memory_budget: memory_guard.Budget
+) -> tuple[heavy_scope.Limits | None, _BashScope | None]:
+    """Decide whether this heavy call runs in a scope, and if not, record why.
+
+    ``(limits, plan)``: contain it with ``limits``; ``plan`` already carries the
+    budget, the limit and any clamp note, and is completed by the spawn.
+    ``(None, scope)``: run it as before, with ``scope`` saying why it is
+    uncontained. ``(None, None)``: not a heavy call, nothing changes and nothing
+    is recorded.
+
+    The BUDGET is the call's resolved memory budget, the SAME number exported as
+    ``LOCAL_OPERATOR_RESOLVED_MEMORY_MB`` (a heavy call's ``memory_mb <= 0`` is
+    already "unset", PR #4104 R3); the scope's MemoryMax is
+    :func:`heavy_scope.scope_ceiling` of it (x1.25, at least +512 MiB, never
+    above half of physical RAM, the cap winning), with no swap. A budget above
+    the cap is clamped and the result says so. The operator's
+    ``bash.memory.enabled=false`` master switch means NO scope. RuntimeMaxSec is
+    only a 7-day backstop: the tool's own timeout and abort still kill the group.
+    ``LOCAL_OPERATOR_HEAVY_SCOPE=require`` is ``heavy run``'s refusal mode; a bash
+    call never refuses for a missing scope, so it is logged and treated as auto.
+    """
+    if heavy is None:
+        return None, None
+    if not _bash_scope_platform():
+        return None, _BashScope(
+            contained="uncontained", uncontained_reason=f"platform-{sys.platform}"
+        )
+    if memory_budget.source == "disabled":
+        return None, _BashScope(
+            contained="uncontained", uncontained_reason=heavy_scope.MEMORY_CAP_OFF
+        )
+    # The operator's node-wide switch, read per call so it applies without a
+    # restart (the env switch below is frozen into each runtime at start).
+    if not await asyncio.to_thread(heavy_scope.bash_scope_enabled):
+        return None, _BashScope(
+            contained="uncontained", uncontained_reason=heavy_scope.OFF_BY_CONFIG
+        )
+    scope_mode = heavy_scope.mode()
+    if scope_mode == "off":
+        return None, _BashScope(contained="uncontained", uncontained_reason=heavy_scope.OFF_BY_ENV)
+    if scope_mode == "require":
+        logger.info(
+            "%s=require applies to `lop services heavy run`; a bash call degrades instead",
+            heavy_scope.SCOPE_ENV,
+        )
+    found = await asyncio.to_thread(heavy_scope.probe)
+    if found.nested:
+        return None, _BashScope(contained=heavy_scope.OUTER_SCOPE)
+    if not found.available:
+        return None, _BashScope(contained="uncontained", uncontained_reason=found.reason)
+    for name in ("systemd-run", "env"):
+        if heavy_scope.system_binary(name) is None:
+            # Never from PATH (S-5): no launcher in a system dir means no scope.
+            return None, _BashScope(
+                contained="uncontained", uncontained_reason=f"{name}-not-in-system-dirs"
+            )
+    try:
+        ceiling = heavy_scope.scope_ceiling(memory_budget.ceiling_mb)
+    except ValueError:
+        return None, _BashScope(contained="uncontained", uncontained_reason="no-memory-budget")
+    if ceiling.cap_mb is None:
+        return None, _BashScope(
+            contained="uncontained", uncontained_reason=heavy_scope.HOST_MEMORY_UNKNOWN
+        )
+    limits = heavy_scope.Limits(
+        memory_max_mb=ceiling.limit_mb,
+        runtime_max_s=heavy_scope.RUNTIME_MAX_MAX_S,
+        memory_source="bash-budget",
+    )
+    plan = _BashScope(
+        contained="planned",
+        budget_mb=ceiling.budget_mb,
+        memory_max_mb=ceiling.limit_mb,
+        runtime_max_s=limits.runtime_max_s,
+    )
+    if ceiling.clamped:
+        plan.notes.append(
+            f"memory: requested {ceiling.budget_mb} MiB, limit {ceiling.limit_mb} MiB "
+            "(the kernel limit is capped at half of this machine's RAM)"
+        )
+    return limits, plan
 
 
 class BashParams(BaseModel):
@@ -3144,6 +3438,17 @@ class BashParams(BaseModel):
     # Highlights pin (``supplements.pins``): files to show under the final answer. Read by
     # the supplement prefilter from the call's arguments, never by the command itself.
     deliver: list[str] = Field(default_factory=list, description=DELIVER_DESCRIPTION)
+
+    @field_validator("memory_mb")
+    @classmethod
+    def _memory_mb_is_finite(cls, value: float | None) -> float | None:
+        # ``inf``/``nan`` are no number of MiB: they crashed the heavy
+        # classifier and the budget (``int(inf)`` OverflowError, ``int(nan)``
+        # ValueError) before ever reaching a scope (PR #5026 S-1). Refused
+        # here, at the argument boundary, so no later step sees one.
+        if value is not None and not math.isfinite(value):
+            raise ValueError("memory_mb must be a finite number of MB")
+        return value
 
 
 #: What the live card shows while the pipe is holding an unterminated line.
@@ -5465,18 +5770,29 @@ async def execute_bash(
     # 3300 s timeout, while every other heavy command was refused at 900 s.
     # Without a passed fd any inherited marker is cleared instead.
     heavy_lease.export_marker(env, passed_lease)
-    # Filesystem clock, not monotonic or wall: compared with the mtime of a
-    # lock git writes during this call (guardrails/interrupted_worktree_add.py).
-    spawned_at = interrupted_worktree_add.spawn_stamp(params.command)
-    try:
+    # A HEAVY call runs inside a transient systemd scope with MemoryMax = its
+    # resolved budget (local_operator/heavy_scope.py; ``heavy run`` #5008 does
+    # the same): the sampled RSS guard cannot stop a spike between two samples,
+    # the kernel can. Decided here, after every refusal and the lease, so the
+    # FINAL argv (sandbox/namespace wrappers included) runs inside the scope.
+    scope_limits, bash_scope = await _plan_bash_scope(heavy_class, memory_budget)
+
+    async def _spawn(
+        argv: Sequence[str], spawn_env: Mapping[str, str], report_fd: int | None = None
+    ) -> asyncio.subprocess.Process:
+        options = dict(spawn_options)
+        if report_fd is not None:
+            # The trampoline's report pipe: passed to the launcher only; the
+            # trampoline marks it close-on-exec, so the shell never holds it.
+            options["pass_fds"] = (*options.get("pass_fds", ()), report_fd)
         # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
         with guard_spawned.spawning():
-            process = await asyncio.create_subprocess_exec(
-                *shell_argv,
+            spawned = await asyncio.create_subprocess_exec(
+                *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
-                env=env,
+                env=dict(spawn_env),
                 # Detachment is platform-specific and `start_new_session=True`,
                 # which this used to pass unconditionally, is SILENTLY IGNORED on
                 # Windows (subprocess documents it "(POSIX only)" and names the
@@ -5485,14 +5801,223 @@ async def execute_bash(
                 # could take it down. procstate.detached_popen_kwargs() returns the
                 # kwargs that really detach on the host, and is exactly
                 # `start_new_session=True` on POSIX.
-                **spawn_options,
+                **options,
             )
             # Which in-process session started this child (review m1, PR #3987):
             # subagents share the harness pid, so the delete guard needs this
             # runtime record to tell this session's shell from a sibling's.
             guard_spawned.record(
-                process.pid, getattr(context, "session_id", None) if context else None, process
+                spawned.pid, getattr(context, "session_id", None) if context else None, spawned
             )
+        return spawned
+
+    def _scoped_start_abort_line() -> str:
+        # The ONE composer of the line a call aborted during its scoped start ends
+        # with: both such exits (killed mid-start in ``_spawn_scoped``, and the
+        # abort that lands just as a failed start fell back) say the same thing,
+        # in the same shape as the unscoped abort lines. The reason is the
+        # AbortSignal's own, authored in this process by the canceller, never a
+        # mesh or peer token (tests/unit/network/test_reason_surfaces.py declares
+        # this read as execute_bash's third abort-line read on that basis). The
+        # read stays inline in the f-string, not in a local, so the reason-surface
+        # guard sees it and the ledger must declare it; composing it here once
+        # keeps a second copy of the line from drifting out of step.
+        return (
+            f"aborted ({(signal.reason or 'aborted') if signal is not None else 'aborted'}): "
+            f"{params.command}"
+        )
+
+    async def _spawn_scoped(
+        limits: heavy_scope.Limits, plan: _BashScope
+    ) -> tuple[asyncio.subprocess.Process | None, _BashScope, str | None]:
+        """Start the command in its scope: ``(process, scope, None)`` once it runs there.
+
+        ``(None, scope, None)``: the scope never started and the command never
+        ran, so the caller spawns it exactly once, uncontained (the result then
+        carries the anomaly note: the probe had promised a scope, S-4).
+        ``(None, scope, message)``: the call must END with ``message`` and run
+        nothing more: it was aborted during the start (whether or not the
+        command had begun, M3, matching the unscoped abort), or the start timed
+        out and the drain then found the command HAD started (m3).
+
+        ``systemd-run --scope`` execs the trampoline and then the command in the
+        SAME process, so pid, pgid and sid are the ones an unscoped spawn has and
+        everything after the spawn (guard, reaper, kill, lease watcher) is
+        unchanged. The launcher alone gets the user-bus variables; the
+        ``env -u …`` prefix gives the command exactly ``env`` back (release
+        condition a). ``systemd-run`` and ``env`` come from fixed system
+        directories, never PATH (S-5; ``_plan_bash_scope`` checked both exist).
+
+        Every path that KILLS the attempt during the start (abort, cancel,
+        timeout) then stops and unloads its own unit (M2: such a scope otherwise
+        stayed loaded and ``active`` with an empty cgroup forever). A
+        ``systemd-run`` that exited on its own only gets ``reset-failed``: its
+        failure can be a name collision, and ``stop`` would end another unit.
+        """
+        unit = heavy_scope.bash_unit_name(heavy_slot.slot if heavy_slot is not None else None)
+        launcher = heavy_scope.system_binary("systemd-run")
+        env_path = heavy_scope.system_binary("env")
+        if launcher is None or env_path is None:
+            # Removed between the plan and now: still never fall back to PATH.
+            missing = "systemd-run" if launcher is None else "env"
+            return None, plan.fell_back(f"{missing}-not-in-system-dirs"), None
+        payload = heavy_scope.restore_env_prefix(env, env_path)
+        read_fd, write_fd = os.pipe()
+        argv = heavy_scope.scope_argv(unit, limits, write_fd, [*payload, *shell_argv])
+        argv[0] = launcher
+        # A fixed description: systemd-run's default is the full command line,
+        # which a failed unit would keep in `systemctl --user status` (and a
+        # command line can carry a token). The unit name already identifies it.
+        argv.insert(1, "--description=lop heavy bash call")
+        try:
+            attempt = await _spawn(argv, heavy_scope.launcher_environment(env), write_fd)
+        except OSError as exc:
+            os.close(read_fd)
+            if exc.filename == cwd:
+                raise  # the session directory, reported exactly as before
+            logger.warning("heavy scope launcher failed to spawn: %s", exc)
+            reason = heavy_scope.SCOPE_START_FAILED
+            return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+        finally:
+            os.close(write_fd)
+
+        def _kill_attempt() -> None:
+            with contextlib.suppress(OSError):
+                os.killpg(attempt.pid, 9)
+
+        def _stop_own_unit_later() -> None:
+            # Cancelled: nothing may be awaited, so the bounded stop runs on
+            # its own daemon thread.
+            threading.Thread(target=heavy_scope.stop_own_unit, args=(unit,), daemon=True).start()
+
+        report = asyncio.ensure_future(
+            asyncio.to_thread(heavy_scope.read_report, read_fd, on_timeout=_kill_attempt)
+        )
+        # Closed only once the reader is done with it (the timeout path drains
+        # it after the kill), even if this task is cancelled mid-wait: a closed
+        # fd under a live read could be reused.
+        report.add_done_callback(lambda _done: os.close(read_fd))
+        killed = False
+        try:
+            while not report.done():
+                await asyncio.wait({report}, timeout=0.05)
+                if not killed and signal is not None and signal.aborted:
+                    # Abort-aware: kill the attempt so the report ends at EOF
+                    # now rather than at the start timeout.
+                    killed = True
+                    _kill_attempt()
+        except BaseException:
+            # Cancelled mid-start: never leave an untracked group running, nor
+            # its scope loaded.
+            _kill_attempt()
+            _stop_own_unit_later()
+            raise
+        started = report.result()
+
+        async def _reap_attempt() -> None:
+            if attempt.returncode is None:
+                _kill_attempt()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(attempt.wait(), timeout=5.0)
+            transport = getattr(attempt, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.close()
+
+        if killed:
+            # Aborted during the start: the call ends as aborted whether or
+            # not the scope had started (M3); the command, if it began, was
+            # killed with its attempt.
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
+            started_inside = started.cgroup is not None and started.errno is None
+            if started_inside and str(started.cgroup).endswith("/" + unit):
+                # The S line arrived (and the exec did not fail): the command
+                # began INSIDE its scope and was killed there, so the row says
+                # ``scope`` with an ``aborted`` result, not uncontained (N-a).
+                plan.aborted_in(unit)
+            else:
+                plan.fell_back("aborted-during-start")
+            return None, plan, _scoped_start_abort_line()
+        if started.started_late:
+            # Timed out, killed, and only then did the drain find the S line:
+            # the command began, so it is never run a second time.
+            await _reap_attempt()
+            await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
+            reason = heavy_scope.SCOPE_START_TIMEOUT
+            logger.warning("heavy scope %s started only after the start timeout", unit)
+            plan.fell_back(reason)
+            return (
+                None,
+                plan,
+                f"heavy scope start timed out ({reason}); the command had just started "
+                "and was stopped with it. Nothing else ran; run it again.",
+            )
+        if started.cgroup is not None and started.errno is None:
+            if not started.cgroup.endswith("/" + unit):
+                # Running, but not in the scope asked for: nothing about that
+                # cgroup is ours. The command already runs, so never respawn.
+                return attempt, plan.fell_back("scope-cgroup-mismatch"), None
+            watch = heavy_scope.watch_bash_scope(
+                unit,
+                started.cgroup,
+                pid=attempt.pid,
+                limit_mb=limits.memory_max_mb,
+                runtime_max_s=limits.runtime_max_s,
+            )
+            return attempt, plan.scoped(unit, watch), None
+        # Not started (or the restore prefix failed to exec): the command never
+        # ran. Reap the attempt, unload what systemd may have registered, and
+        # let the caller spawn it exactly once, uncontained.
+        await _reap_attempt()
+        complaint = b""
+        if attempt.stderr is not None:
+            with contextlib.suppress(Exception):
+                complaint = await asyncio.wait_for(attempt.stderr.read(2048), timeout=1.0)
+        if started.timed_out:
+            # We killed it during the start: stop our own unit too (M2).
+            await asyncio.to_thread(heavy_scope.stop_own_unit, unit)
+            reason = heavy_scope.SCOPE_START_TIMEOUT
+        else:
+            # systemd-run exited by itself: reset-failed only (see docstring).
+            await asyncio.to_thread(heavy_scope.reset_failed, unit)
+            reason = heavy_scope.SCOPE_START_FAILED
+        # The probe succeeded, so this is an anomaly, not a host without scopes.
+        logger.warning(
+            "heavy scope %s did not start (%s): %s",
+            unit,
+            reason,
+            complaint.decode("utf-8", errors="replace").strip(),
+        )
+        return None, plan.fell_back(reason, _scope_start_anomaly_note(reason)), None
+
+    # Filesystem clock, not monotonic or wall: compared with the mtime of a
+    # lock git writes during this call (guardrails/interrupted_worktree_add.py).
+    spawned_at = interrupted_worktree_add.spawn_stamp(params.command)
+    try:
+        scoped: asyncio.subprocess.Process | None = None
+        if scope_limits is not None and bash_scope is not None:
+            scoped, bash_scope, ended = await _spawn_scoped(scope_limits, bash_scope)
+            if ended is None and scoped is None and signal is not None and signal.aborted:
+                # Aborted just as a failed start fell back: nothing runs now.
+                ended = _scoped_start_abort_line()
+            if ended is not None:
+                # The call ends here (see ``_spawn_scoped``): aborted during the
+                # start, or a late start that was stopped. Nothing else runs.
+                if heavy_slot is not None:
+                    heavy_slot.release(extra=bash_scope.audit(None))
+                aborted = signal is not None and signal.aborted
+                return _error(
+                    tool_call_id,
+                    "bash",
+                    ended,
+                    details=(
+                        {FAULT_KEY: FAULT_ABORTED}
+                        if aborted
+                        else {k: v for k, v in bash_scope.details().items() if v is not None}
+                    ),
+                )
+        process = scoped if scoped is not None else await _spawn(shell_argv, env)
     except BaseException as exc:
         # Nothing was spawned, so the heavy slot must go back now; on success it
         # is released when the process exits (``_release_heavy_lease_on_exit``).
@@ -5581,7 +6106,8 @@ async def execute_bash(
     )
     if heavy_slot is not None:
         heavy_slot.note_pgid(spawned_pgid if spawned_pgid is not None else process.pid)
-        _release_heavy_lease_on_exit(process, heavy_slot)
+    if heavy_slot is not None or (bash_scope is not None and bash_scope.contained == "scope"):
+        _release_heavy_lease_on_exit(process, heavy_slot, bash_scope)
     if spawned_pgid is not None:
         with contextlib.suppress(Exception):
             group_reaper.register_group(
@@ -6179,6 +6705,21 @@ async def execute_bash(
                         "memory_ceiling_bytes": guard.hard_bytes if guard else None,
                     }
                 )
+            if bash_scope is not None and process.returncode is not None:
+                # Same rule as the foreground tail: a kernel kill at the scope's
+                # MemoryMax that the sampled guard did not see gets the memory
+                # head line and the structured keys on the job row.
+                found_bg: heavy_scope.Verdict | None = None
+                with contextlib.suppress(Exception):
+                    found_bg = await bash_scope.verdict()
+                report_progress(
+                    {k: v for k, v in bash_scope.details(found_bg).items() if v is not None}
+                )
+                if found_bg is not None and found_bg.oom_killed and not memory_exceeded_bg:
+                    head = _scope_memory_exceeded_message(
+                        bash_scope.budget_mb, bash_scope.memory_max_mb
+                    )
+                    report_progress(bash_scope.oom_details(found_bg))
             if query_stopped_bg:
                 head = query_budget.stop_message(query_elapsed_bg, query_cls or "")
                 report_progress(
@@ -6206,7 +6747,11 @@ async def execute_bash(
             # read (the same reason the stop is a result line and not a log entry).
             if query_advisory_bg is not None and not query_stopped_bg:
                 parts.append(query_advisory_bg)
-            parts.extend((f"exit code: {code}", summary))
+            parts.append(f"exit code: {code}")
+            if bash_scope is not None:
+                # The clamp / start-anomaly disclosures, one line each (S-1, S-4).
+                parts.extend(bash_scope.notes)
+            parts.append(summary)
             return "\n".join(part for part in parts if part)
 
         def _kill_unstarted() -> None:
@@ -6595,6 +7140,20 @@ async def execute_bash(
         parts.insert(1, sed_hint)
     if timed_out:
         parts.insert(0, f"TIMEOUT after {params.timeout}s (process killed)")
+    if bash_scope is not None and bash_scope.notes:
+        # Directly under the exit code, where the tool card keeps it: the clamp
+        # and start-anomaly disclosures (S-1, S-4), one line each.
+        at = next((i for i, part in enumerate(parts) if part.startswith("exit code: ")), 0) + 1
+        parts[at:at] = bash_scope.notes
+    # A heavy call's scope verdict (read once, shared with the lease watcher).
+    # When the KERNEL stopped the command at the scope's MemoryMax and the
+    # sampled guard did not fire, the call is reported exactly like a guard
+    # kill, with its own head line: otherwise a bare 137 reads as a crash.
+    scope_found: heavy_scope.Verdict | None = None
+    if bash_scope is not None and process.returncode is not None:
+        with contextlib.suppress(Exception):
+            scope_found = await bash_scope.verdict()
+    scope_oom = scope_found is not None and scope_found.oom_killed and not memory_exceeded
     if pad_exceeded:
         # Same head position and ordinary-_error choice as the memory line: the
         # command was satisfiable, the machine said no, and the head is what a
@@ -6604,6 +7163,15 @@ async def execute_bash(
         details["scratchpad_cap_exceeded"] = True
         details["scratchpad_held_bytes"] = pad_held
         details["scratchpad_cap_bytes"] = pad_cap
+        return _error(tool_call_id, "bash", "\n".join(parts) + footer, details=details)
+    if scope_oom and bash_scope is not None and scope_found is not None:
+        parts.insert(
+            0, _scope_memory_exceeded_message(bash_scope.budget_mb, bash_scope.memory_max_mb)
+        )
+        details = dict(spill_details or {})
+        details.update({k: v for k, v in bash_scope.details(scope_found).items() if v is not None})
+        details.update(bash_scope.oom_details(scope_found))
+        details["exit_code"] = return_code
         return _error(tool_call_id, "bash", "\n".join(parts) + footer, details=details)
     if memory_exceeded:
         # The MEMORY LIMIT EXCEEDED line goes FIRST, exactly where TIMEOUT goes,
@@ -6742,6 +7310,16 @@ async def execute_bash(
     # always framed with `--- stdout ---/(empty)`.
     result_details = dict(spill_details) if spill_details else {}
     result_details["exit_code"] = return_code
+    if bash_scope is not None:
+        # Where a heavy call ran (scope / outer-scope / uncontained + why) and,
+        # once known, how its scope ended; None values are dropped.
+        result_details.update(
+            {
+                key: value
+                for key, value in bash_scope.details(scope_found).items()
+                if value is not None
+            }
+        )
     # Only a command that printed NOTHING is "returns nothing".
     #
     # AND A SILENT NON-ZERO EXIT IS ONE OF THEM (review round 1, QA Q2):

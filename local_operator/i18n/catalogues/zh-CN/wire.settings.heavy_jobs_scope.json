@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "仅采样式内存防护",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "由内核强制执行限制",
+  "wire.settings.heavy_jobs_scope.help": "在Linux上，bash工具发起的每次构建、类型检查或测试运行都在各自的内核内存限制内执行（其内存预算加上一定余量，最多为本机内存的一半），因此意外的内存峰值只会终止该命令，而不会拖垮整台机器。这是一个上限，而不是安全边界：命令可以自行解除它。关闭后则不设此限制；采样式内存防护仍然有效。只有操作者才能关闭此设置。",
+  "wire.settings.heavy_jobs_scope.label": "重型任务内存限制"
+}

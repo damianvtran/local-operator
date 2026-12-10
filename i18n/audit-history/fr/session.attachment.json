@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "session.attachment",
-  "history_sha256": "f678616edd492a126509ebc0e8e515c655864ac1b07a27a1ccd6643151563db0",
+  "history_sha256": "c4695838355d954f59aca8c326cfee6a5c58d0076bcb2be3c46b2c6422dc7f93",
   "entries": [
     {
       "locale": "fr",
@@ -111,6 +111,32 @@
       "keys_reviewed": [
         "session.attachment.team_restore_unverified"
       ]
+    },
+    {
+      "locale": "fr",
+      "namespace": "session.attachment",
+      "source_sha256": "786b90b77f6562f4a9a3b2bfe32a1017ddc286026e7d49bcf93546d2b4383b88",
+      "context_sha256": "446142f39cb665ad5e0eb3144de6e19394a45bfec8a28b2f609cf5403253817a",
+      "target_sha256": "16c86e13fb63515484569dd3c210483e6ec8af9f173275f4324928ba2d659a19",
+      "translator": {
+        "agent": "i18n-translator (job 9068976cdee8; commit 71e47f0d81f3)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed_here",
+        "session.attachment.team_authority_missing"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 5c1e42a89a0d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
+      "note": "Retained independent Wave 1 semantics, verified exact unchanged catalogue bytes and two-key parity in Wave 2. Distinct dated change and unverified authority; literal /team token and preformatted UTC preserved."
     }
   ]
 }

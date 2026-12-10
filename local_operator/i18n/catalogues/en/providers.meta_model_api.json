@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "Paste a pay-as-you-go Meta Model API key",
+  "providers.meta_model_api.login.picker_description": "Paste a Meta Model API key",
+  "providers.meta_model_api.key.subscription_key": "This is a Muse Code subscription key. Meta Model API needs a pay-as-you-go key from the Meta Model API dashboard; use /login meta-muse for a Muse Code subscription.",
+  "providers.meta_model_api.key.missing": "No Meta Model API key is set. Run /login meta or set META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API didn't accept this API key (HTTP {status}). Check the key, or run /login meta again.",
+  "providers.meta_model_api.inference.rate_limited": "Meta Model API rate limit reached for this team (HTTP 429). Wait and try again, or switch to a configured fallback model.",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API rejected this request. Don't retry it unchanged: change the request, or choose another model with /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API rejected this request. Don't retry it unchanged: change the request, or choose another model with /model. Details: {details}.",
+  "providers.meta_model_api.inference.context_too_long": "This conversation is too long for the model's context window. Shorten the conversation context or start a new conversation.",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API couldn't complete the request (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API couldn't complete the request.",
+  "providers.meta_model_api.inference.connection_failed": "Couldn't connect to Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API ended the response before it was complete.",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API supports automatic tool selection only.",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API doesn't support custom tools.",
+  "providers.meta_model_api.inference.contributor_refused": "Contributor-mode models aren't offered on Meta Model API in lop: they let Meta use your prompts and responses to train its models. Choose a Standard-mode model with /model."
+}

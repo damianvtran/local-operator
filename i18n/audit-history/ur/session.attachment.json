@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "session.attachment",
-  "history_sha256": "c0131c43ae8980db45026f2dc4d3b6ea3a6fcdf7c09acb2c3d3166613e629aef",
+  "history_sha256": "58278ed6951c6eb70d2e91c4ac6d58c0a5c9d3b8189a0e2eb5b92f437ef9d0d5",
   "entries": [
     {
       "locale": "ur",
@@ -161,6 +161,58 @@
       "keys_reviewed": [
         "session.attachment.team_restore_unverified"
       ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "786b90b77f6562f4a9a3b2bfe32a1017ddc286026e7d49bcf93546d2b4383b88",
+      "context_sha256": "446142f39cb665ad5e0eb3144de6e19394a45bfec8a28b2f609cf5403253817a",
+      "target_sha256": "ff65bb15f471b0b36c4500f1315d77a769894dbb83d86fa74c18bdce274ddc03",
+      "translator": {
+        "agent": "i18n-translator (job 9068976cdee8; commit 71e47f0d81f3)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed_here",
+        "session.attachment.team_authority_missing"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session 5c1e42a89a0d)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "head": "41b676f7543dedcbf1805171e273b3afbb286e05",
+      "note": "Wave 2 verified both command and UTC, but standalone 42-ops reversed in all 12 FriBidi/Textual frames. No copy defect. Technical first-name span needed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "session.attachment",
+      "source_sha256": "786b90b77f6562f4a9a3b2bfe32a1017ddc286026e7d49bcf93546d2b4383b88",
+      "context_sha256": "446142f39cb665ad5e0eb3144de6e19394a45bfec8a28b2f609cf5403253817a",
+      "target_sha256": "ff65bb15f471b0b36c4500f1315d77a769894dbb83d86fa74c18bdce274ddc03",
+      "translator": {
+        "agent": "i18n-translator (job 9068976cdee8; commit 71e47f0d81f3)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09"
+      },
+      "keys_reviewed": [
+        "session.attachment.team_definition_changed_here",
+        "session.attachment.team_authority_missing"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor (session cdfc2141d1ad)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-09",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "head": "c8d6f0ac1b4831183d66d5c190eded4e8aa70945",
+      "note": "Independent terminal retest: 42-ops is intact in 12 Textual/FriBidi frames at 56×30 and 150×34; command, UTC, copy and storage remain intact. Not native terminal shaping."
     }
   ]
 }

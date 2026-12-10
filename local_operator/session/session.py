@@ -429,8 +429,12 @@ if TYPE_CHECKING:
         PendingLocalInstructions,
         PendingMovedTeam,
         TeamIdentityRefused,
+        TeamRestoreRevision,
     )
-    from local_operator.notifications.team_restore import TeamRestoreRefusal
+    from local_operator.notifications.team_restore import (
+        TeamRestoreCause,
+        TeamRestoreRefusal,
+    )
 
     # Type-only: the contract itself is built by the host that installs it
     # (``exec_startup`` / ``sdk._build_session``), and the session holds the
@@ -475,18 +479,15 @@ _APPROVAL_RUN: ContextVar[tuple[Session, str | None] | None] = ContextVar(
 )
 
 
-def _team_restore_copy(refusal: TeamIdentityRefused) -> Msg | None:
-    """Only an allowlisted cause and a valid command token reach human copy."""
-    team = refusal.display_name
-    if not team:
-        return None
-    if refusal.restore_reason == "team_definition_changed":
-        return _attach_copy.team_definition_changed(team=team)
-    if refusal.restore_reason == "team_definition_missing":
-        return _attach_copy.team_definition_missing(team=team)
-    if refusal.restore_reason == "team_authority_missing":
-        return _attach_copy.team_authority_missing(team=team)
-    return None
+def _team_restore_copy(
+    refusal: TeamIdentityRefused, observation: TeamRestoreRefusal | None = None
+) -> Msg | None:
+    """Adopt can use local evidence; the existing admission copy stays undated."""
+    from local_operator.notifications.team_restore import restore_copy
+
+    if observation is not None:
+        return observation.owner_copy(refusal.display_name)
+    return restore_copy(refusal.display_name, refusal.restore_reason)
 
 
 #: The fallback remedy for a refusal without its own one-step repair.
@@ -529,10 +530,43 @@ def _team_rederivation_entry_id(record: dict[str, Any]) -> str:
     return f"team-rederived-{key}"
 
 
-def _generic_team_restore_notice() -> str:
+def _render_team_restore_notice(copy: Msg | None) -> str:
     # Neither an inconclusive lookup nor an unsafe name can support a specific
-    # diagnosis. Keep this local notice separate from the typed refusal copy.
-    return render_resolved(_attach_copy.team_restore_unverified())
+    # diagnosis. Keep the neutral fallback separate from typed refusal copy.
+    return render_resolved(copy if copy is not None else _attach_copy.team_restore_unverified())
+
+
+def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | None) -> str:
+    """The owner's transcript notice for a locally authorized refused team.
+
+    A widening refusal names WHAT widened (``role 'reviewer' gained tool pins:
+    web_fetch``, a nested team's roster change) and its one-step repair. The
+    typed cause sentence (possibly dated from local mirror evidence) says WHY
+    the team is not active, but not what to review before re-accepting it, so
+    it leads and the widening detail follows on its own line. That line is the
+    exact admission detail (``attachment_refusal_detail``), which stays undated
+    because it also reaches exec, desktop and attached viewers. Keeping the
+    localized sentence as its own paragraph lets the TUI paint it unchanged
+    (``tui.team_restore_notice.resume_display_rows``). An unvetted team name
+    has no typed sentence, so the detail alone carries the notice.
+
+    The detail follows ONLY a ``team_definition_changed`` cause (PR #5032 M2).
+    An authority refusal can still carry a widening computed against the very
+    record that failed verification (a binding without its root ``structure``
+    reads as a roster change), so pairing it with "recorded authority couldn't
+    be verified" would claim an edit that never happened and suggest accepting
+    it -- the edit-versus-fault ambiguity this notice exists to remove. Those
+    causes keep their sentence alone; the admission detail is untouched.
+    """
+    from local_operator.notifications.team_restore import refusal_cause
+
+    if not refusal.widening:
+        return _render_team_restore_notice(owner_copy)
+    if owner_copy is None:
+        return _with_team_remedy(refusal)
+    if refusal_cause(refusal) != "team_definition_changed":
+        return render_resolved(owner_copy)
+    return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
 
 
 def _stamp_remote_prompt(message: Any) -> None:
@@ -5532,11 +5566,6 @@ class Session:
         # the refusal after a completed miss so provider-side restore cannot try
         # again with weaker identity checks or fall through to a packaged seed.
         self._standalone_agent_recovery: Literal["pending", "refused"] | None = None
-        #: Why ``_unresolved_team`` is set: ``"authority"`` when the authority
-        #: gate refused the stored name, ``""`` for any other miss (definition
-        #: not landed, registry unreadable). Only selects the notice's reason
-        #: clause; it never decides whether a brief is granted.
-        self._unresolved_team_reason: str = ""
         self._pending_moved_team: PendingMovedTeam | None = None
         self._pending_local_instructions: PendingLocalInstructions | None = None
         self._bound_team_generation_seen: tuple[int, ...] | None = None
@@ -5745,6 +5774,17 @@ class Session:
         #: offending block is IN the history, so an un-degraded retry sends it
         #: again, and the session is otherwise unusable for good.
         self._images_rejected = False
+        #: Set to ``(provider, model_id)`` once the active primary model responds
+        #: cleanly (``stop`` or ``toolUse``, no error, no active fallback) to a
+        #: request still carrying ``ImageContent`` after per-image rejection
+        #: stripping. Cleared on image rejection, model switch, fallback pin
+        #: changes, or route transitions so ``verify_completion`` only promotes
+        #: ``supports_images_stated`` for the exact live-proven primary route.
+        self._images_accepted_live_route: tuple[str, str] | None = None
+        #: Host-code-only flag for isolated disposable sandboxes with no
+        #: interactive ``ask`` channel; skips only the interactive ``review``
+        #: delete judge while keeping CRITICAL/credential/policy guards active.
+        self._ephemeral_sandbox_deletes = False
         # Harness-selected required media is opt-in, never inferred from a
         # mutable role name. Ordinary sessions keep their text degradation.
         self._required_image_evidence = False
@@ -8518,6 +8558,7 @@ class Session:
             return True
 
         self._images_rejected = True
+        self._images_accepted_live_route = None
         # Marks this strip as provider-scoped, so a later switch can lift it
         # (see the field, and ``set_model``). Set together with the flag it
         # qualifies so the two can never disagree.
@@ -8593,6 +8634,7 @@ class Session:
                 self._images_rejected_for_size = False
             return
         self._images_rejected = True
+        self._images_accepted_live_route = None
         self._images_rejected_for_size = count_only
         logger.warning(
             "provider rejected an image; dropping images from this session's context (%s)",
@@ -10000,6 +10042,7 @@ class Session:
         # same-pair early return above, so an `/effort` keystroke does not
         # discard a limit that is still in force (round 1 review, R4a).
         self._wire_budget_override = None
+        self._images_accepted_live_route = None
         if self._images_rejected_for_size:
             # Same argument, same evidence, so the same lifetime: a strip we
             # applied because the request was too big for the DEPARTED provider
@@ -10179,6 +10222,7 @@ class Session:
         self._active_fallback = None
         self._active_route = None
         self._active_route_reason = None
+        self._images_accepted_live_route = None
         # Releasing a fallback pin switches the serving route back to primary
         # (a fresh provider cache namespace); clear pinned reminder wire state.
         self._dispatched_reminder_wire.clear()
@@ -10983,23 +11027,28 @@ class Session:
             self._bound_team_generation_seen = None
             self._bound_team_retry = None
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
             self._unresolved_team_notice = None
         else:
             self._unresolved_agent = ""
             self._standalone_agent_recovery = None
 
-    def _remember_team_restore_refusal(self, name: str, cause: str) -> None:
+    def _remember_team_restore_refusal(
+        self, name: str, cause: TeamRestoreCause, *, revision: TeamRestoreRevision | None = None
+    ) -> TeamRestoreRefusal | None:
         from local_operator.notifications.team_restore import TeamRestoreRefusal
 
         directory = getattr(self._transcript, "directory", None)
         if directory is not None:
             try:
-                self._unresolved_team_notice = TeamRestoreRefusal.capture(directory, name, cause)
+                root = getattr(self.team_registry, "config_dir", None)
+                self._unresolved_team_notice = TeamRestoreRefusal.capture(
+                    directory, name, cause, root=root, revision=revision
+                )
             except Exception:  # noqa: BLE001 — observations must not change restore/admission
                 self._unresolved_team_notice = None
                 logger.debug("could not capture team restore notice evidence", exc_info=True)
+        return self._unresolved_team_notice
 
     def _queue_team_restore_update(self, refusal: TeamRestoreRefusal | None) -> None:
         # A human's fork also records a provenance parent. The worker uses
@@ -11109,13 +11158,10 @@ class Session:
             read_local_attachment,
         )
 
-        # The reason describes THIS pass's miss (PR #4583 review R1-1). Only the
-        # authority branch below sets it, so it must start empty every pass:
-        # otherwise a session first refused for authority whose definition later
-        # went missing (a re-resolve landing on another miss site) would keep
-        # telling the model "authority could not be verified" — the wrong cause
-        # and the wrong remedy. Empty reads as the neutral "unavailable" reason.
-        self._unresolved_team_reason = ""
+        # Copy describes THIS comparison (PR #4583 review R1-1), not an
+        # earlier miss. A later missing definition may invalidate its cause
+        # and any application time, even while the carried name survives.
+        self._unresolved_team_notice = None
         self._unresolved_team_restore_copy = None
         directory = getattr(self._transcript, "directory", None)
         if directory is None:
@@ -11165,15 +11211,13 @@ class Session:
             # binding, no mesh team record, grandfather declined): say WHY in
             # the per-turn notice, because it is the one cause the re-resolve
             # loop can never cure on its own — only an explicit attach can.
-            self._unresolved_team_reason = "authority"
-            self._remember_team_restore_refusal(stored.team, "team_authority_missing")
+            observation = self._remember_team_restore_refusal(stored.team, "team_authority_missing")
             # The carried hint is not safe display text. Use the same vetted
-            # copy as a bound restore refusal; the model notice stays separate.
+            # copy as a bound restore refusal; the model sanitizes separately.
             refusal = TeamIdentityRefused(stored.team, restore_reason="team_authority_missing")
-            copy = _team_restore_copy(refusal)
-            self._unresolved_team_restore_copy = copy
-            self.attachment_restore_notice = (
-                render_resolved(copy) if copy is not None else _generic_team_restore_notice()
+            self._unresolved_team_restore_copy = _team_restore_copy(refusal)
+            self.attachment_restore_notice = _render_team_restore_notice(
+                _team_restore_copy(refusal, observation)
             )
             return
         if stored.agent or stored.team:
@@ -11286,9 +11330,6 @@ class Session:
                 from local_operator.notifications.team_restore import refusal_cause
 
                 copy = _team_restore_copy(refusal)
-                notice = (
-                    render_resolved(copy) if copy is not None else _generic_team_restore_notice()
-                )
                 if is_pending_definition(refusal):
                     # THE RECORD IS INTACT; ONLY THE DEFINITION IS IN FLIGHT
                     # (Q-R5-1). Definitions reconciliation runs independently of a
@@ -11300,7 +11341,9 @@ class Session:
                     # grants nothing; a RECORD that does not match still raises
                     # below, exactly as before.
                     self._unresolved_team = stored.team
-                    self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                    observation = self._remember_team_restore_refusal(
+                        stored.team, refusal_cause(refusal)
+                    )
                     if self.team_registry is not None and self._pending_moved_team is None:
                         root = getattr(self.team_registry, "config_dir", None)
                         if root is not None:
@@ -11308,27 +11351,31 @@ class Session:
                                 root, directory, stored.team, refusal
                             )
                     self._unresolved_team_restore_copy = copy
-                    self.attachment_restore_notice = notice
+                    self.attachment_restore_notice = _render_team_restore_notice(
+                        _team_restore_copy(refusal, observation)
+                    )
                     self._attachment_refusal_detail = ""
                     return
                 if not was_authorized_locally(directory):
                     # This failure still prevents reopen. Keep its exception
-                    # type and cause, but do not display comparison internals.
-                    refusal.args = (notice,)
+                    # type and cause, but do not display comparison internals
+                    # or the local mirror's clock to remote admission callers.
+                    refusal.args = (_render_team_restore_notice(copy),)
                     raise
                 self._unresolved_team = stored.team
-                self._remember_team_restore_refusal(stored.team, refusal_cause(refusal))
+                observation = self._remember_team_restore_refusal(
+                    stored.team, refusal_cause(refusal), revision=refusal.restore_revision
+                )
                 local_wait = refusal.pending_local_instructions
                 if local_wait is not None and self._pending_local_instructions is None:
                     self._pending_local_instructions = local_wait
                     self._bound_team_generation_seen = local_wait.generation
-                # Widening already carries its own reason and repair to the
-                # owner and attached viewers. Do not also emit localized copy.
+                # Preserve the existing admission detail and undated codes.
+                # Local adopt may instead use exactly what the model/inbox know.
                 self._attachment_refusal_detail = str(refusal) if refusal.widening else ""
                 self._unresolved_team_restore_copy = None if refusal.widening else copy
-                self.attachment_restore_notice = (
-                    _with_team_remedy(refusal) if refusal.widening else notice
-                )
+                owner_copy = _team_restore_copy(refusal, observation)
+                self.attachment_restore_notice = _owner_team_restore_notice(refusal, owner_copy)
                 return
         # A stored agent name is SUPERSEDED, not missing, when the same sidecar
         # named a team (issue #2014): the team owns the agent slot, so the
@@ -11415,21 +11462,29 @@ class Session:
         retry cannot disagree about whether the slot is still missing. It
         grants nothing: it names the miss and the remedy, never the brief.
 
-        The sentence is the keyed ``session.attachment`` copy pinned to
-        English (model-facing; see :func:`_text`), so the model, the TUI line
-        and the admission refusal a peer decodes all say the same thing.
+        Render in English for the model. Use the same typed observation as
+        owner copy, but never include refusal prose, a role name, or a raw
+        timestamp from disk in the prompt.
         """
         lines: list[str] = []
         if self._unresolved_team and self.active_team is None:
-            reason = (
-                _attach_copy.reason_authority()
-                if self._unresolved_team_reason == "authority"
-                else _attach_copy.reason_unavailable()
-            )
+            evidence = self._unresolved_team_notice
+            cause = evidence.cause if evidence is not None else None
+            if cause == "team_definition_changed":
+                reason = "its definition changed"
+                if evidence is not None and evidence.updated_here_on is not None:
+                    reason += f" (updated here on {evidence.updated_here_on})"
+                reason += "."
+            elif cause == "team_authority_missing":
+                reason = "its recorded authority could not be verified on this device."
+            elif cause == "team_definition_missing":
+                reason = "its definition is not available on this device."
+            else:
+                reason = _text(_attach_copy.reason_unavailable())
             lines.append(
                 _text(
                     _attach_copy.team_unrestored(
-                        team=_notice_name(self._unresolved_team), reason=_text(reason)
+                        team=_notice_name(self._unresolved_team), reason=reason
                     )
                 )
             )
@@ -11577,7 +11632,9 @@ class Session:
             if isinstance(error, TeamIdentityRefused):
                 from local_operator.notifications.team_restore import refusal_cause
 
-                self._remember_team_restore_refusal(pending.team, refusal_cause(error))
+                self._remember_team_restore_refusal(
+                    pending.team, refusal_cause(error), revision=error.restore_revision
+                )
             # Existing owner admission still returns AttachmentUnavailable. No
             # name-only fallback, grandfathering or sync request from this path.
             logger.debug("bound attachment still unavailable at admission", exc_info=True)
@@ -11727,8 +11784,8 @@ class Session:
         )
         if team_done and pending_team:
             self._unresolved_team = ""
-            self._unresolved_team_reason = ""
             self._unresolved_team_restore_copy = None
+            self._unresolved_team_notice = None
         if agent_done and pending_agent:
             self._unresolved_agent = ""
         if team_done and agent_done:
@@ -19696,6 +19753,18 @@ class Session:
             raise ValueError("economic_compaction_enabled must be a bool")
         self._economic_compaction_enabled = enabled
 
+    def set_ephemeral_sandbox_deletes(self, enabled: bool) -> None:
+        """Opt an isolated disposable sandbox host out of interactive delete review.
+
+        Host-code-only (never config-driven or model-callable). Interactive
+        sessions default to ``False``; when ``True``, CRITICAL/credential/
+        policy-write/cleanup-hold guardrails remain enforced, and only the
+        interactive human-``ask`` delete review judge is bypassed.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("ephemeral_sandbox_deletes must be a bool")
+        self._ephemeral_sandbox_deletes = enabled
+
     def _has_active_scoped_request_budget(self) -> bool:
         """Whether this session currently has any active bounded request budget."""
         local_budgets = getattr(self, "_scoped_request_budgets", None)
@@ -25127,6 +25196,7 @@ class Session:
             self._active_route = None
             self._active_route_reason = None
             if had_fallback:
+                self._images_accepted_live_route = None
                 self._dispatched_reminder_wire.clear()
                 self._todo_render_origins.clear()
             await self._persist_active_route(self._model)
@@ -25174,6 +25244,7 @@ class Session:
         ):
             # Settling onto a different serving model starts a new provider
             # cache namespace; drop pinned reminder wire state from the old one.
+            self._images_accepted_live_route = None
             self._dispatched_reminder_wire.clear()
             self._todo_render_origins.clear()
         await self._persist_active_route(self._model)
@@ -27526,6 +27597,42 @@ class Session:
                                     await self._settle_held_job_results(carried_job_ids)
                                     carried_job_ids.clear()
                             if (
+                                isinstance(event, StreamEndEvent)
+                                and event.stop_reason in ("toolUse", "stop")
+                                and event.error is None
+                                and not self._images_rejected
+                                and self._active_fallback is None
+                                and (request.model.provider, request.model.model_id)
+                                == (self._model.provider, self._model.model_id)
+                                and (
+                                    event.usage is None
+                                    or (
+                                        (
+                                            not event.usage.provider
+                                            or event.usage.provider == self._model.provider
+                                        )
+                                        and (
+                                            not event.usage.model_id
+                                            or event.usage.model_id == self._model.model_id
+                                        )
+                                    )
+                                )
+                            ):
+                                from local_operator.providers.image_rejection import (
+                                    with_rejected_images_replaced,
+                                )
+
+                                delivered = with_rejected_images_replaced(request)
+                                if any(
+                                    isinstance(block, ImageContent)
+                                    for msg in delivered.messages
+                                    for block in msg.content
+                                ):
+                                    self._images_accepted_live_route = (
+                                        self._model.provider,
+                                        self._model.model_id,
+                                    )
+                            if (
                                 binding is not None
                                 and evidence is not None
                                 and isinstance(event, StreamEndEvent)
@@ -27633,6 +27740,7 @@ class Session:
                 guard_judge=self._guard_judge,
                 guard_judge_forked=self._guard_judge_forked,
                 guard_override_authorised=lambda: frozenset(self._guard_authorised_loosenings),
+                guard_ephemeral_sandbox_deletes=bool(self._ephemeral_sandbox_deletes),
                 # The request render, not the bare one: the stored-location
                 # hints for the turn's images ride the wire from HERE and from
                 # ``_read_only_prompt`` — the same function, so the aside
@@ -30016,6 +30124,21 @@ class Session:
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
         verifier_model = self._resolve_verifier_model(reasoning_effort)
+        primary_route = (self._model.provider, self._model.model_id)
+        if (
+            self._active_fallback is None
+            and not self._images_rejected
+            and self._images_accepted_live_route == primary_route
+            and self._model.supports_images
+            and not self._model.supports_images_stated
+        ):
+            base_model = verifier_model if verifier_model is not None else self._model
+            if (
+                (base_model.provider, base_model.model_id) == primary_route
+                and base_model.supports_images
+                and not base_model.supports_images_stated
+            ):
+                verifier_model = base_model.model_copy(update={"supports_images_stated": True})
         try:
             try:
                 job_id = run_subagent(

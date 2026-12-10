@@ -5,7 +5,8 @@
   "session.attachment.agent_unrestored": "پروفائل {agent} منسلک نہیں ہے: اس کی تعریف اس ڈیوائس پر دستیاب نہیں۔ صرف آپریٹر ہی اسے دوبارہ منسلک کر سکتا ہے، اس سیشن کے کمپوزر میں /agent {agent} چلا کر۔",
   "session.attachment.refusal": "اس سیشن کی ٹیم یا پروفائل بحال نہیں ہو سکی، اس لیے پیغام نہیں بھیجا گیا۔ اس سیشن میں /team <name> یا /agent <name> چلا کر اسے دوبارہ منسلک کریں، یا /team clear یا /agent clear سے الگ کریں۔",
   "session.attachment.team_definition_changed": "ٹیم {team} کی تعریف بدل گئی ہے اور ٹیم یہاں فعال نہیں ہے۔ تعریف کا جائزہ لیں، پھر دوبارہ منسلک کرنے کے لیے /team {team} چلائیں۔",
+  "session.attachment.team_definition_changed_here": "ٹیم {team} فعال نہیں ہے کیونکہ اس کی تعریف بدل گئی ہے (یہ ورژن اس ڈیوائس پر {updated_at} کو لاگو ہوا)۔ صرف آپریٹر ہی تعریف کا جائزہ لینے کے بعد /team {team} چلا کر اسے دوبارہ منسلک کر سکتا ہے۔",
   "session.attachment.team_definition_missing": "ٹیم {team} ابھی یہاں دستیاب نہیں ہے۔ تعریفوں کے سنک ہونے کا انتظار کریں، پھر دوبارہ کوشش کریں۔",
-  "session.attachment.team_authority_missing": "ٹیم {team} یہاں فعال نہیں ہے کیونکہ اس کے منسلک ہونے کی تصدیق نہیں ہو سکی۔ اگر اسے منسلک کرنا چاہیں تو /team {team} چلائیں۔",
+  "session.attachment.team_authority_missing": "ٹیم {team} یہاں فعال نہیں ہے کیونکہ اس سیشن میں اسے استعمال کرنے کی درج شدہ اجازت کی تصدیق نہیں ہو سکی۔ صرف آپریٹر ہی /team {team} چلا کر اسے دوبارہ منسلک کر سکتا ہے۔",
   "session.attachment.team_restore_unverified": "اس سیشن کی ٹیم یہاں فعال نہیں ہے کیونکہ اس کے منسلک ہونے کی تصدیق نہیں ہو سکی۔ صرف آپریٹر ہی /team چلا کر اسے دوبارہ منسلک کر سکتا ہے۔"
 }

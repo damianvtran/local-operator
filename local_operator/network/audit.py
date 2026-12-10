@@ -238,6 +238,12 @@ EVENT_KINDS: frozenset[str] = frozenset(
         "link_opened",
         "session_stream_opened",
         "session_stream_closed",
+        # A mesh ``send`` that was QUEUED for a peer whose answer was unknown, or
+        # REFUSED (``network/cli._log_send_outcome``). Written by the sending CLI,
+        # not the relay: a send refused before any stream opened left no row at
+        # all (2026-12-09), so an incident review could not see it happened.
+        "session.send_queued",
+        "session.send_refused",
         "session_file_read_admitted",
         "mentioned_file_read_admitted",
         "link_closed",
@@ -643,6 +649,14 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     # The close's `cause` is what tells the four ways a viewer goes away apart.
     "session_stream_opened": frozenset({"stream", "peer", "role"}),
     "session_stream_closed": frozenset({"stream", "peer", "role", "cause"}),
+    # ``code`` is the dial/refusal code, ``elapsed_s`` the send's wall time so far.
+    # ``basis`` is a short machine word, never message text: on a queued row why
+    # the owner's answer was unknown; on a refused row why it was refused
+    # (``answered[:<code>]``, ``no_authority``, ``not_queueable:<gate>``, …), so
+    # an incident review can tell an owner's "no" from a queue that would not
+    # take the message (PR #5035 review m2).
+    "session.send_queued": frozenset({"code", "elapsed_s", "basis", "message_id"}),
+    "session.send_refused": frozenset({"code", "elapsed_s", "basis"}),
     # Owner-observed admission, NOT transfer completion. No file contents or
     # caller-asserted identity belong here; actor is the authenticated peer.
     "session_file_read_admitted": frozenset(

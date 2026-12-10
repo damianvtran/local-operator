@@ -3266,6 +3266,14 @@ class AgentTool(BaseModel):
     #: ``annotations.readOnlyHint is True`` — and `exclude=True` like the other
     #: plumbing fields so it never reaches a provider wire object.
     mcp_annotations: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: MCP tool ``_meta`` captured from ``tools/list`` (e.g. SEP-1865
+    #: ``io.modelcontextprotocol/ui`` and ``openai/outputTemplate``). Host-side
+    #: only (``exclude=True``) so it never crosses onto LLM provider tool schemas.
+    mcp_meta: dict[str, Any] | None = Field(default=None, exclude=True)
+    #: Validated ``ui://`` MCP App resource URI extracted from ``mcp_meta``, or ``None``.
+    ui_resource_uri: str | None = Field(default=None, exclude=True)
+    #: Validated ``_meta.ui.visibility`` tuple (default ``("model", "app")``).
+    ui_visibility: tuple[str, ...] = Field(default=("model", "app"), exclude=True)
     #: Per-CALL tier override. A tool whose tier is the highest of its ops
     #: (``hub``: resume starts a session, so the tool is write-tier) still has
     #: read-only ops (``list``, ``peek``) that must not prompt; this hook lets
@@ -3406,6 +3414,58 @@ class AgentStartEvent(AgentEvent[Literal["agent_start"]]):
     generation: int = 0
 
 
+class ProviderFailure(BaseModel):
+    """Typed evidence about the LAST failed provider request of a failed turn.
+
+    Published on ``agent_end.provider_failure`` for an external supervisor that
+    must decide, without reading prose, whether the request could have started
+    work (``providers/failure_evidence.py`` has the why and the sources; the
+    exec NDJSON contract is in ``docs/EXEC.md``). Every field is
+    harness-authored typed state, never parsed from a message. ``None`` fields
+    are OMITTED from every dump: absent reads as "not proven", never as false.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    #: lop hosting id and exact model id of the failing request.
+    provider: str
+    model_id: str
+    #: HTTP status received, or absent when none was (transport failure, or a
+    #: local refusal before dispatch).
+    status: int | None = None
+    #: ``ProviderErrorKind``: billing|quota|auth|timeout|transient|request|aborted|unknown.
+    kind: str = "unknown"
+    #: The provider's ``error.type``/``error.code``, from a finite allowlist
+    #: (``failure_evidence.ERROR_TYPES``/``ERROR_CODES``); ``""`` when absent or
+    #: outside it.
+    error_type: str = ""
+    error_code: str = ""
+    #: False ONLY when the socket provably never wrote the request (dns/connect/
+    #: tls failure, or a local pre-dispatch refusal).
+    request_sent: bool | None = None
+    #: True once the provider streamed any response event for this request;
+    #: False when the status line itself was the error or the socket failed
+    #: before a response could start; absent when unknown.
+    accepted: bool | None = None
+    #: dns|connect|tls|write|read for a transport failure, else ``""``.
+    transport_phase: str = ""
+    #: The provider's Retry-After (or equivalent reset), in milliseconds.
+    retry_after_ms: int | None = None
+    #: The selector the turn started from, when lop itself moved to another
+    #: provider/model before this request (same meaning as
+    #: ``AgentEndEvent.failover_from``); ``""`` otherwise.
+    failover_from: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unproven(self, handler: Any, info: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for field in ("status", "request_sent", "accepted", "retry_after_ms"):
+                if data.get(field) is None:
+                    data.pop(field, None)
+        return data
+
+
 class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
     type: Literal["agent_end"] = "agent_end"
     messages: list[AgentMessage] = Field(default_factory=list)
@@ -3437,6 +3497,12 @@ class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
     #: attribution (the same story ``cut_off`` tells above).
     failing_model: str = ""
     failover_from: str = ""
+    #: The LAST failed provider request of a FAILED turn, as typed evidence
+    #: (:class:`ProviderFailure`); ``None`` -- and then OMITTED from the frame,
+    #: see the serializer below -- on a successful or aborted turn, and on a
+    #: failure that was not a provider request's. Additive on the same terms as
+    #: ``cut_off`` above: old viewers keep it as an extra.
+    provider_failure: ProviderFailure | None = None
     # A post-turn compaction happens after the loop creates this event but before
     # the session releases it. Keep the billed messages intact while letting the
     # session replace their now-invalid pre-compaction occupancy reading.
@@ -3463,6 +3529,19 @@ class AgentEndEvent(AgentEvent[Literal["agent_end"]]):
     #: commits acceptance. Defaults never reconstruct authority on replay.
     quiet_requested: bool = False
     quiet_accepted: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_provider_failure(self, handler: Any, info: Any) -> Any:
+        """Leave ``provider_failure`` out of every dump when there is none.
+
+        A serializer rather than ``exclude_if`` for ``Usage``'s reason (pydantic
+        floor is 2.7): the contract is that a successful turn's frame carries no
+        such key at all, at every dump site.
+        """
+        data = handler(self)
+        if isinstance(data, dict) and data.get("provider_failure") is None:
+            data.pop("provider_failure", None)
+        return data
 
 
 class ProviderTurnStartEvent(AgentEvent[Literal["provider_turn_start"]]):
@@ -4632,6 +4711,11 @@ class LoopConfig(BaseModel):
     guard_override_authorised: Callable[[], "frozenset[str] | bool"] | None = Field(
         default=None, exclude=True
     )
+    #: Host-code-only flag passed to ``guardrails.check.CallContext`` for
+    #: isolated disposable sandboxes with no interactive ``ask`` channel.
+    #: Skips only the interactive ``review``-tier delete judge after CRITICAL,
+    #: credential, policy, and cleanup-hold checks pass; never config-driven.
+    guard_ephemeral_sandbox_deletes: bool = Field(default=False, exclude=True)
 
     interrupt_mode: Literal["immediate", "wait"] = "wait"
     # Epoch-ms deadline for the whole run, if any.

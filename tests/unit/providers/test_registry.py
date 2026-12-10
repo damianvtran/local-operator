@@ -535,6 +535,9 @@ def test_every_registry_brand_is_pinned() -> None:
 
     assert {definition.id: provider_brand(definition) for definition in PROVIDER_REGISTRY} == {
         "meta-muse": "Muse Code",
+        # The pay-as-you-go API, branded apart from the Muse Code subscription
+        # so the two Meta rows are never read as one product.
+        "meta": "Meta Model API",
         "openai": "OpenAI",
         "openai-device": "OpenAI",
         "anthropic": "Anthropic",

@@ -107,6 +107,24 @@ BILLING_LINKS: dict[str, BillingLink] = {
             "your plan / Billing cycle); no signed-in checkout was exercised"
         ),
     ),
+    # The PAYG Meta Model API: a separate entry from ``meta-muse`` above, because
+    # the remedy differs by product -- a subscription is managed in Accounts
+    # Center, while a Model API team pays per token by card (charged at a
+    # payment threshold and on the 1st of each month,
+    # https://dev.meta.ai/help/billing/api-bill) from the team Billing page.
+    "meta": BillingLink(
+        kind="balance",
+        url="https://dev.meta.ai/billing",
+        dashboard="the Meta Model API Billing page",
+        verified=True,
+        note=(
+            "2026-12-09: the official help article "
+            "https://dev.meta.ai/help/billing/set-up-billing names /billing; "
+            "opened signed in to a Model API business team, it rendered the "
+            "team's 'Billing' page (signed out it redirects to /, which alone "
+            "proves nothing). No payment was exercised."
+        ),
+    ),
     "radient": BillingLink(
         kind="radient",
         url="https://console.radienthq.com/dashboard/billing",

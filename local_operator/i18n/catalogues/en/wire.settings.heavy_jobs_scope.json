@@ -1,0 +1,6 @@
+{
+  "wire.settings.heavy_jobs_scope.choice.false.description": "sampled memory guard only",
+  "wire.settings.heavy_jobs_scope.choice.true.description": "kernel enforces the limit",
+  "wire.settings.heavy_jobs_scope.help": "On Linux, runs each build, type check or test run from the bash tool inside its own kernel memory limit (its memory budget plus headroom, at most half of this machine's RAM), so an accidental spike stops that command instead of the machine. It is a ceiling, not a security boundary: a command can lift it. Off runs them without it; the sampled memory guard still applies. Only the operator can turn it off.",
+  "wire.settings.heavy_jobs_scope.label": "Heavy job memory limit"
+}

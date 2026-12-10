@@ -2153,6 +2153,7 @@ class NoticeBlock(TranscriptBlock):
         fold_width: int = 0,
         accent: str = "",
         wrap_atoms: tuple[str, ...] = (),
+        display_rows: Callable[[str, int], list[str] | None] | None = None,
     ) -> None:
         """``fold_width``: the width this notice is about to be given.
 
@@ -2175,6 +2176,7 @@ class NoticeBlock(TranscriptBlock):
         self._accent = accent
         # Layout only: raw text remains the copy/dedup authority, not metadata.
         self._wrap_atoms = wrap_atoms
+        self._display_rows = display_rows
         self.notice_kind = kind
         self._token = self._KIND_TOKENS.get(kind, "dim")
         self._glyph = NOTICE_GLYPHS.get(kind, "·")
@@ -2416,6 +2418,12 @@ class NoticeBlock(TranscriptBlock):
         paragraph break the author typed. At least one row always survives, so
         an empty notice is still a block with a height.
         """
+        # Opt-in paint needs the final body budget on every refit: wrapping
+        # pre-isolated text here could leave a directional isolate open on a row.
+        if self._display_rows is not None:
+            painted = self._display_rows(self._text, body)
+            if painted is not None:
+                return painted
         rows: list[str] = []
         for line in self._text.split("\n"):
             stripped = line.lstrip(" ")

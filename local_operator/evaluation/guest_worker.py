@@ -36,6 +36,7 @@ import asyncio
 import base64
 import errno
 import gzip
+import inspect
 import io
 import json
 import math
@@ -389,7 +390,7 @@ class GuestWorkerConfig(BaseModel):
     verifier_max_commands: int = Field(default=3, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
     verifier_reasoning_effort: str | None = Field(default=None)
-    verifier_repair_max_requests: int | None = Field(default=8, ge=1)
+    verifier_repair_max_requests: int | None = Field(default=18, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
@@ -691,6 +692,19 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                     "physical_cap_fraction": _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION,
                 }
             },
+            # Dedicated disposable sandbox VM: disable shared-host unbounded-find
+            # refusals and raise scratchpad ceiling to 2 GiB so large archives/
+            # media pipelines run without artificial shared-host stops.
+            "tools": {
+                "search_interception": {
+                    "block": False,
+                }
+            },
+            "session": {
+                "scratchpad": {
+                    "max_bytes": 2 * 1024 * 1024 * 1024,
+                }
+            },
         }
         if config.compaction_threshold_tokens is not None:
             values["compaction"] = {
@@ -737,6 +751,32 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 changed = True
             if "physical_cap_fraction" not in memory_block:
                 memory_block["physical_cap_fraction"] = _DEDICATED_VM_MEMORY_PHYSICAL_CAP_FRACTION
+                changed = True
+            tools_block = values.get("tools")
+            if not isinstance(tools_block, dict):
+                tools_block = {}
+                values["tools"] = tools_block
+                changed = True
+            si_block = tools_block.get("search_interception")
+            if not isinstance(si_block, dict):
+                si_block = {}
+                tools_block["search_interception"] = si_block
+                changed = True
+            if "block" not in si_block:
+                si_block["block"] = False
+                changed = True
+            session_block = values.get("session")
+            if not isinstance(session_block, dict):
+                session_block = {}
+                values["session"] = session_block
+                changed = True
+            scratchpad_block = session_block.get("scratchpad")
+            if not isinstance(scratchpad_block, dict):
+                scratchpad_block = {}
+                session_block["scratchpad"] = scratchpad_block
+                changed = True
+            if "max_bytes" not in scratchpad_block:
+                scratchpad_block["max_bytes"] = 2 * 1024 * 1024 * 1024
                 changed = True
             if config.compaction_threshold_tokens is not None:
                 compaction_block = values.get("compaction")
@@ -835,8 +875,17 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
                 "`read`, `edit`) whenever they are faster and more reliable than GUI driving, "
                 "and use the desktop tools whenever GUI state or visual interaction is needed. "
-                "Combine independent shell/Python checks into one call, and verify every "
-                "requirement on the final saved state before giving your final answer."
+                "Combine independent shell/Python checks into one call (or persistent `eval`), "
+                "inspect multiple frames/pages via a single labeled contact-sheet grid + one "
+                "`read` rather than one-image-per-turn loops, and batch predictable GUI action "
+                "sequences in one call (avoid standalone screenshot-only turns). When layout "
+                "or spatial adjacency matters, verify it directly on the rendered view or "
+                "element coordinates rather than inferring it from raw IDs. Treat the task "
+                "below as explicit user authorization for every action it requests (including "
+                "submitting forms, confirming bookings/purchases, or updating/replacing target "
+                "files in this desktop environment). Keep scripts and printed outputs concise, "
+                "and verify every requirement on the final saved state before giving your "
+                "final answer."
             ),
         ]
     )
@@ -2044,6 +2093,8 @@ async def run_guest_worker(
             # rewrite the warm prefix right before verification.
             if hasattr(session, "set_economic_compaction_enabled"):
                 session.set_economic_compaction_enabled(False)
+            if hasattr(session, "set_ephemeral_sandbox_deletes"):
+                session.set_ephemeral_sandbox_deletes(True)
 
             touched_event_paths: list[str] = []
 
@@ -2186,9 +2237,23 @@ async def run_guest_worker(
                 and exits cleanly.
                 """
                 nonlocal in_active_prompt
-                prompt_task: asyncio.Task[Any] = asyncio.create_task(
-                    session.prompt(text, images=images)
-                )
+
+                async def _invoke_prompt() -> None:
+                    prompt_kwargs: dict[str, Any] = {"images": images}
+                    try:
+                        params = inspect.signature(session.prompt).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    has_var_kw = any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                    if has_var_kw or "input_surface" in params:
+                        prompt_kwargs["input_surface"] = "sdk"
+                    if has_var_kw or "inline_ui" in params:
+                        prompt_kwargs["inline_ui"] = False
+                    await session.prompt(text, **prompt_kwargs)
+
+                prompt_task: asyncio.Task[Any] = asyncio.create_task(_invoke_prompt())
                 wall_wait_task: asyncio.Task[bool] = asyncio.create_task(wall_event.wait())
                 cancel_drain_s = min(5.0, teardown_timeout_s)
                 in_active_prompt = True
@@ -2477,6 +2542,20 @@ async def run_guest_worker(
                             }
                         )
                         break
+                    if admission is not None:
+                        min_verifier_remaining_usd = min(
+                            0.50, 0.50 * (admission.cap_micros / 1_000_000.0)
+                        )
+                        if admission.remaining_usd() < min_verifier_remaining_usd:
+                            verifier_verdicts.append(
+                                {
+                                    "round": round_idx + 1,
+                                    "status": "SKIPPED",
+                                    "reason": "insufficient-usd-budget",
+                                    "remaining_usd": round(admission.remaining_usd(), 4),
+                                }
+                            )
+                            break
 
                     _, screen_img, obs_summary = await _capture_bounded_screenshot_async(
                         capture_fn, timeout_s=teardown_timeout_s

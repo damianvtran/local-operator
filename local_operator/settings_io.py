@@ -76,6 +76,7 @@ from local_operator.i18n.keys import wire_radient_saver as _rsv
 from local_operator.i18n.keys import wire_runtime_memory as _rm
 from local_operator.i18n.keys import wire_settings as _ws
 from local_operator.i18n.keys import wire_settings_account_policy as _ap
+from local_operator.i18n.keys import wire_settings_heavy_jobs_scope as _hjs
 from local_operator.i18n.keys import wire_settings_hub_defaults as _hd
 from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
@@ -131,6 +132,10 @@ logger = logging.getLogger(__name__)
 #: (QA round 1, Q1) while buying nothing the namespace split did not already buy.
 _CHILD_SETTINGS_NAMESPACES = (
     "wire.settings.account_policy",
+    # The bash tool's heavy-job memory scope switch (PR #5026): its own child so
+    # its four keys never move the audited `wire.settings` source hash, and hi's
+    # parent stays under its deferred-namespace size ceiling.
+    "wire.settings.heavy_jobs_scope",
     "wire.settings.hub_defaults",
     "wire.settings.hub_org",
     "wire.settings.keymap",
@@ -5412,6 +5417,25 @@ SETTINGS: tuple[Setting, ...] = (
         choices=_bool_choices(
             _t(_ws.bash_heavy_jobs_enabled_choice_true_description()),
             _t(_ws.bash_heavy_jobs_enabled_choice_false_description()),
+        ),
+    ),
+    # ``path`` mirrors ``heavy_scope.BASH_SCOPE_ENABLED_PATH`` (pinned by
+    # ``test_heavy_jobs_scope_row_shares_the_consumer_path``). The node-wide,
+    # no-restart off switch for the bash tool's kernel memory scope on heavy
+    # calls; LIVE like its section (a fresh ConfigManager per heavy call). The
+    # LOCAL_OPERATOR_HEAVY_SCOPE env switch cannot do this: a running runtime's
+    # environment is fixed at start.
+    Setting(
+        key="bash.heavy_jobs.scope",
+        path=("bash", "heavy_jobs", "scope"),
+        section="heavy_jobs",
+        label=_t(_hjs.label()),
+        kind=Kind.BOOL,
+        default=True,
+        help=_t(_hjs.help()),
+        choices=_bool_choices(
+            _t(_hjs.choice_true_description()),
+            _t(_hjs.choice_false_description()),
         ),
     ),
     # -- query_budget -------------------------------------------------------
