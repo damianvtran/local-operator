@@ -5,35 +5,44 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
 from local_operator.harness.loop import AgentLoop, LoopContext
 from local_operator.harness.types import (
+    ChatRequest,
     CustomMessage,
     Message,
+    ModelSpec,
     StreamEndEvent,
     ToolContext,
+    ToolExecutionEndEvent,
+    ToolResult,
 )
 from local_operator.harness_import.jobs import JOBS
 from local_operator.harness_import.service import (
     HarnessImportService,
     target_session_id,
 )
-from local_operator.harness_import.sources.omp import encode_cwd
-from local_operator.harness_import.types import ImportResult
+from local_operator.harness_import.sources.omp import OmpAdapter, encode_cwd
+from local_operator.harness_import.types import ImportResult, SourceSession
 from local_operator.memory import MemoryIdentity, MemoryStore
+from local_operator.providers.clients import _messages_to_openai_responses
+from local_operator.redaction_shapes import REDACTION_MARKER
 from local_operator.session.transcript import Transcript
 from local_operator.tools.harness_import_tool import _PREVIEWS, execute_harness_import
 from local_operator.tools.registry import TOOL_BUILDERS
-from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_delta
+from local_operator.variables import VariableStore
+from tests.unit.harness.test_loop import make_config, tool_call_delta
 
 FIXTURES = Path(__file__).resolve().parents[1] / "harness_import" / "fixtures"
 SOURCE = "omp"
 SESSION_ID = "omp-synthetic"
+_WIRE_HANDLE = re.compile(r"(?m)^Preview handle: (prev-[0-9a-f]{16})$")
 
 
 @pytest.fixture
@@ -69,32 +78,61 @@ async def _call(args: dict[str, Any]):
     return await execute_harness_import("call-1", args, None, None, _context())
 
 
-async def _agent_call(context: ToolContext, args: dict[str, Any]):
-    # Stub only the provider. The registered tool, approval runner and service
-    # are the same ones used by an agent, including tool schema validation.
+async def _agent_wire(
+    context: ToolContext,
+    args: dict[str, Any],
+    *,
+    follow: Callable[[str], dict[str, Any] | None] | None = None,
+) -> tuple[list[ToolResult], dict[str, str]]:
+    # Stub the provider, not the path to it: only the actual Responses wire
+    # text can drive the next call. ToolResult.details is host-only.
     tool = TOOL_BUILDERS["harness_import"](context)
     assert tool is not None
-    stream = ScriptedStream(
-        [
-            [
-                tool_call_delta(0, id="call-1", name=tool.name, args=json.dumps(args)),
-                StreamEndEvent(stop_reason="toolUse"),
-            ],
-            [StreamEndEvent(stop_reason="stop")],
-        ]
-    )
-    loop_context = LoopContext(tools=[tool], tool_context=context)
-    results = []
+    wire: dict[str, str] = {}
+
+    async def stream(request: ChatRequest, _signal):
+        for item in _messages_to_openai_responses(request.messages, request.model, request=request):
+            if item.get("type") == "function_call_output":
+                output = item["output"]
+                assert isinstance(output, str)
+                wire[item["call_id"]] = output
+        if not wire:
+            step = args
+        elif len(wire) == 1 and follow is not None:
+            step = follow(wire["call-1"])
+        else:
+            step = None
+        if step is None:
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        yield tool_call_delta(
+            0, id=f"call-{len(wire) + 1}", name="harness_import", args=json.dumps(step)
+        )
+        yield StreamEndEvent(stop_reason="toolUse")
+
+    # Exercise the same masking passes as a full session without real variables.
+    variables = VariableStore(env={})
+    results: list[ToolResult] = []
     async for event in AgentLoop().run(
         [Message.user("Import the requested conversations")],
-        loop_context,
-        make_config(stream),
+        LoopContext(tools=[tool], tool_context=context),
+        make_config(
+            stream,
+            model=ModelSpec(provider="openai", model_id="gpt-4.1"),
+            redact_tool_result=variables.redact,
+            redact_tool_arguments=variables.redact_arguments,
+        ),
         None,
     ):
-        if event.type == "tool_execution_end":
+        if isinstance(event, ToolExecutionEndEvent):
             results.append(event.result)
-    assert len(results) == 1
-    return results[0]
+    return results, wire
+
+
+async def _agent_call(context: ToolContext, args: dict[str, Any]) -> ToolResult:
+    results, _ = await _agent_wire(context, args)
+    (result,) = results
+    return result
 
 
 async def _wait_for_job(started) -> str:
@@ -120,6 +158,12 @@ def _text(result) -> str:
 def _details(result) -> dict[str, Any]:
     assert result.details is not None
     return result.details
+
+
+def _next_args(text: str) -> dict[str, Any]:
+    match = re.search(r"(?m)^Next page: harness_import\((\{.*\})\)", text)
+    assert match, text
+    return json.loads(match[1])
 
 
 def _sha(path: Path) -> str:
@@ -150,7 +194,7 @@ async def test_tool_registers_with_no_path_parameter():
     assert "path" not in tool.parameters["properties"]
     tier = tool.call_approval_tier
     assert tier is not None
-    assert tier({"op": "sources"}) == "read"
+    assert all(tier({"op": op}) == "read" for op in ("sources", "sessions", "preview", "status"))
     assert tier({"op": "import"}) == "write"
 
 
@@ -161,14 +205,66 @@ async def test_sources_and_sessions_write_nothing(import_home):
     sources = await _call({"op": "sources"})
     assert not sources.is_error
     assert any(row["source"] == SOURCE for row in _details(sources)["sources"])
-    sessions = await _call({"op": "sessions", "source": SOURCE})
+    (sessions,), wire = await _agent_wire(_context(), {"op": "sessions", "source": SOURCE})
     assert not sessions.is_error
-    assert _details(sessions)["sessions"][0]["source_id"] == SESSION_ID
+    row = _details(sessions)["sessions"][0]
+    assert row["source_id"] == SESSION_ID
+    assert f'"{SESSION_ID}"' in wire["call-1"] and row["title"] in wire["call-1"]
+    _assert_no_paths(wire)
     _assert_no_paths(_details(sources))
     _assert_no_paths(_details(sessions))
     after = sorted(path.relative_to(home) for path in home.rglob("*"))
     assert before == after
     assert not (config / "sessions").exists()
+
+
+@pytest.mark.asyncio
+async def test_session_pages_reach_every_id_in_a_large_inventory(import_home, monkeypatch):
+    _, config = import_home
+    # Repeat a live inventory read, including timestamp ties. A page is not a
+    # cap on which opaque IDs the model can discover and select.
+    rows = [
+        SourceSession(
+            "omp", f"fixture-{i:04d}", Path(f"/foreign/session-{i}.jsonl"), title=f"Row {i}"
+        )
+        for i in reversed(range(1207))
+    ]
+
+    async def inventory(_service, source, *, include_subagents=False):
+        assert source == SOURCE and include_subagents
+        return list(rows)
+
+    monkeypatch.setattr(HarnessImportService, "list_sessions", inventory)
+    args: dict[str, Any] = {"op": "sessions", "source": SOURCE, "include_subagents": True}
+    first = await _call(args)
+    assert "showing 1–20 of 1207" in first.text
+    assert _next_args(first.text) == {**args, "offset": 20, "limit": 20}
+    assert len(_details(first)["sessions"]) == 20
+
+    args["limit"] = 100
+    ids: list[str] = []
+    pages = 0
+    while True:
+        result = await _call(args)
+        pages += 1
+        seen = re.findall(r'^- "(fixture-[0-9]+)":', result.text, re.MULTILINE)
+        assert 0 < len(seen) <= 100 and "/foreign/" not in result.text
+        assert seen == [row["source_id"] for row in _details(result)["sessions"]]
+        ids.extend(seen)
+        if "Next page:" not in result.text:
+            break
+        args = _next_args(result.text)
+        assert args["offset"] == len(ids) and args["include_subagents"] is True
+    assert pages == 13 and "showing 1201–1207 of 1207" in result.text
+    assert ids == [f"fixture-{i:04d}" for i in range(1207)]
+    assert not list(config.iterdir())
+
+
+@pytest.mark.parametrize("page", [{"offset": -1}, {"limit": 0}, {"limit": 101}])
+@pytest.mark.asyncio
+async def test_session_page_bounds_refuse_invalid_reads(import_home, page):
+    result = await _call({"op": "sessions", "source": SOURCE, **page})
+    assert result.is_error and "invalid arguments" in result.text
 
 
 @pytest.mark.asyncio
@@ -323,7 +419,53 @@ async def test_explicit_import_replay_and_source_immutability(import_home):
     await second_job.task
     second_status = await _call({"op": "status", "job_id": _details(second)["job_id"]})
     assert _details(second_status)["result"]["sessions"][0]["outcome"] == "skipped_already_imported"
+    assert "imported: 0; resumed: 0; skipped (already imported): 1" in second_status.text
     assert _sha(source) == before_hash
+
+
+@pytest.mark.parametrize("allow", [True, False], ids=["approve", "deny"])
+@pytest.mark.asyncio
+async def test_agent_import_follows_token_from_openai_responses_wire(import_home, allow):
+    home, config = import_home
+    _two_sources(home)
+    selector = {"sources": ["omp", "claude"], "all": True, "include_memory": False}
+    approvals: list[str] = []
+
+    async def approve(name: str, _summary: str) -> bool:
+        approvals.append(name)
+        assert not JOBS.jobs and not list(config.iterdir())
+        return allow
+
+    def follow(preview: str) -> dict[str, Any] | None:
+        assert not approvals and not JOBS.jobs
+        token = _WIRE_HANDLE.search(preview)
+        if token is not None:
+            return dict(op="import", confirm=True, preview_token=token[1], **selector)
+        return None
+
+    owner = ToolContext(cwd=str(home), session_id="wire-import-test", request_approval=approve)
+    results, wire = await _agent_wire(owner, {"op": "preview", **selector}, follow=follow)
+    assert len(results) == 2 and approvals == ["harness_import"], wire
+    assert set(wire) == {"call-1", "call-2"}
+    if not allow:
+        assert results[1].is_error and "User denied approval" in wire["call-2"]
+        assert not JOBS.jobs and not list(config.iterdir())
+        return
+
+    job_id = re.search(r"\bimp-[0-9a-f]{12}\b", wire["call-2"])
+    assert job_id and not results[1].is_error, wire["call-2"]
+    job = JOBS.get(job_id[0], session_key=owner.session_id)
+    assert job is not None and job.task is not None
+    await job.task
+    assert len(JOBS.jobs) == 1
+    for source, source_id, summary in (
+        ("claude", "sess-claude", "SUMMARY TWO: synthetic later work"),
+        ("omp", SESSION_ID, "OMP SUMMARY"),
+    ):
+        history = Transcript(config / "sessions" / target_session_id(source, source_id))
+        compaction, *messages = history.build_llm_history()
+        assert isinstance(compaction, CustomMessage) and compaction.details["summary"] == summary
+        assert any(isinstance(message, Message) and message.role == "user" for message in messages)
 
 
 @pytest.mark.asyncio
@@ -352,13 +494,15 @@ async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
     denied = await _agent_call(owner, request)
     assert denied.is_error and "User denied approval" in denied.text
     assert len(cards) == 1 and cards[0][0] == "harness_import"
-    assert "claude, omp" in cards[0][1] and "2 sessions" in cards[0][1]
-    assert "include_memory=false" in cards[0][1] and "Synthetic" not in cards[0][1]
+    summary = cards[0][1]
+    assert "2 selected: Claude Code, omp" in summary
+    assert "include_memory=false" in summary and "include_instructions=false" in summary
+    assert "Synthetic" not in summary and "compaction" not in summary
     assert not JOBS.jobs and not list(config.iterdir())
 
     async def approve_invalid(name: str, summary: str) -> bool:
         # A copied token never reveals the owner's preview on the native card.
-        assert "claude, omp" not in summary and "2 sessions" not in summary
+        assert "Claude Code" not in summary and "2 selected" not in summary
         return True
 
     outsider = owner.model_copy(
@@ -436,32 +580,168 @@ async def test_missing_ids_are_reported_and_never_widen_selection(import_home):
     home, config = import_home
     _, omp = _two_sources(home)
     selector = {"session_ids": {"claude": ["sess-claude"], "omp": [SESSION_ID, "old-id"]}}
-    preview = _details(await _call({"op": "preview", **selector}))
-    assert preview["total_sessions"] == 2
-    assert [
-        (row["source"], row["session_id"])
-        for row in preview["warnings"]
-        if row["code"] == "session_not_found"
-    ] == [("omp", "old-id")]
+    approvals: list[str] = []
 
-    # Replace the one approved omp identity with a different one at the same
-    # path. The approved Claude identity must still be imported on its own.
-    omp.write_bytes(omp.read_bytes().replace(b"omp-synthetic", b"different-id"))
+    async def approve(name: str, _summary: str) -> bool:
+        approvals.append(name)
+        assert not JOBS.jobs and not (config / "sessions").exists()
+        body = omp.read_bytes()
+        # A missing requested ID appears INSIDE the approval window, and a
+        # different ID replaces the approved omp row at the same path.
+        omp.with_name("late.jsonl").write_bytes(body.replace(b"omp-synthetic", b"old-id"))
+        omp.write_bytes(body.replace(b"omp-synthetic", b"different-id"))
+        assert {
+            row.source_id for row in await HarnessImportService(config).list_sessions("omp")
+        } == {
+            "old-id",
+            "different-id",
+        }
+        return True
+
+    owner = ToolContext(cwd=str(home), session_id="agent-import-test", request_approval=approve)
+    (_,), wire = await _agent_wire(owner, {"op": "preview", **selector})
+    text = wire["call-1"]
+    assert "2 matched session(s)" in text and "Unavailable: 1 (1 missing requested ID" in text
+    assert 'Warning session_not_found (omp "old-id")' in text
+    handle = _WIRE_HANDLE.search(text)
+    assert handle and not approvals
     job_id = await _wait_for_job(
-        await _call(
-            {"op": "import", **selector, "confirm": True, "preview_token": preview["preview_token"]}
+        await _agent_call(
+            owner, {"op": "import", **selector, "confirm": True, "preview_token": handle[1]}
         )
     )
-    result = _details(await _call({"op": "status", "job_id": job_id}))["result"]
-    assert [row["source"] for row in result["sessions"]] == ["claude"]
-    assert [
-        (row["source"], row["session_id"])
-        for row in result["warnings"]
-        if row["code"] == "session_not_found"
-    ] == [("omp", SESSION_ID)]
-    assert [path.name for path in (config / "sessions").iterdir()] == [
-        target_session_id("claude", "sess-claude")
+    args = {"op": "status", "job_id": job_id, "limit": 1}
+    (_,), wire = await _agent_wire(owner, args)
+    text = wire["call-1"]
+    assert "Approved: 2; imported: 1; resumed: 0; skipped (already imported): 0;" in text
+    assert "failed: 0; unavailable: 1 (1 missing, 0 without an importable transcript)" in text
+    assert "not processed: 0" in text
+    assert 'Warning session_not_found (omp "omp-synthetic")' in text
+    assert "old-id" not in text and "different-id" not in text
+    assert "1 warning(s), 1 session outcome(s)" in text and "imported: claude" not in text
+    _assert_no_paths(text)
+    (_,), next_wire = await _agent_wire(owner, _next_args(text))
+    destination = target_session_id("claude", "sess-claude")
+    assert f'imported: claude "sess-claude" → {destination}' in next_wire["call-1"]
+    assert "Next page:" not in next_wire["call-1"] and approvals == ["harness_import"]
+    assert [path.name for path in (config / "sessions").iterdir()] == [destination]
+
+
+@pytest.mark.asyncio
+async def test_preview_warning_pages_use_the_same_owned_snapshot(import_home):
+    home, config = import_home
+    owner = _context()
+    args = {
+        "op": "preview",
+        "session_ids": {SOURCE: [SESSION_ID, "absent-1", "absent-2"]},
+        "limit": 1,
+    }
+    (_,), wire = await _agent_wire(owner, args)
+    first = wire["call-1"]
+    token = _WIRE_HANDLE.search(first)
+    assert token and 'Warning session_not_found (omp "absent-1")' in first
+    assert "absent-2" not in first and "showing 1–1 of 3" in first
+    assert _next_args(first) == {"op": "preview", "offset": 1, "limit": 1}
+    page = {**_next_args(first), "preview_token": token[1]}
+    outsider = owner.model_copy(update={"session_id": "different-owner"})
+    assert (await _agent_call(outsider, page)).is_error
+
+    omp = next((home / ".omp").rglob("*.jsonl"))
+    omp.with_name("absent-2.jsonl").write_bytes(
+        omp.read_bytes().replace(b"omp-synthetic", b"absent-2")
+    )
+    assert {row.source_id for row in await HarnessImportService(config).list_sessions(SOURCE)} == {
+        SESSION_ID,
+        "absent-2",
+    }
+    (_,), wire = await _agent_wire(owner, page)
+    second = wire["call-1"]
+    assert 'Warning session_not_found (omp "absent-2")' in second and "absent-1" not in second
+    (_,), wire = await _agent_wire(owner, {**_next_args(second), "preview_token": token[1]})
+    assert "preview_counts_estimated" in wire["call-1"] and "Next page:" not in wire["call-1"]
+    assert len(_PREVIEWS) == 1 and not JOBS.jobs and not list(config.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_row_is_unavailable_not_imported(import_home, monkeypatch):
+    home, config = import_home
+    real_listing = OmpAdapter.list_sessions
+
+    def with_metadata(adapter, *, include_subagents=False):
+        return [
+            *real_listing(adapter, include_subagents=include_subagents),
+            SourceSession(
+                "omp",
+                "metadata-fixture",
+                home / "not-a-transcript",
+                availability="metadata_only",
+                warnings=["body unavailable"],
+            ),
+        ]
+
+    monkeypatch.setattr(OmpAdapter, "list_sessions", with_metadata)
+    scope = {"source": SOURCE, "all": True, "include_memory": False}
+    preview = await _call({"op": "preview", **scope})
+    assert "2 matched session(s)" in preview.text
+    assert "Unavailable: 1 (0 missing requested ID(s), 1 matched without" in preview.text
+    assert 'Warning session_warning (omp "metadata-fixture"): body unavailable' in preview.text
+    job_id = await _wait_for_job(
+        await _call(
+            {
+                "op": "import",
+                **scope,
+                "confirm": True,
+                "preview_token": _details(preview)["preview_token"],
+            }
+        )
+    )
+    (_,), wire = await _agent_wire(_context(), {"op": "status", "job_id": job_id})
+    text = wire["call-1"]
+    assert "Approved: 2; imported: 1;" in text
+    assert "failed: 0; unavailable: 1 (0 missing, 1 without an importable transcript)" in text
+    assert "not processed: 0" in text
+    assert '- metadata_only: omp "metadata-fixture"' in text
+    assert sorted(path.name for path in (config / "sessions").iterdir()) == [
+        target_session_id(SOURCE, SESSION_ID)
     ]
+
+
+@pytest.mark.asyncio
+async def test_terminal_status_sanitizes_foreign_warning_text(import_home, monkeypatch):
+    _, config = import_home
+    credential_shape = "ghp_" + "A" * 36
+
+    def fail_read(_adapter, _session):
+        raise OSError(
+            f"Body unreadable '/scratch/foreign home/conversation.jsonl' {credential_shape}\n\u202e"
+        )
+
+    monkeypatch.setattr(OmpAdapter, "read_session", fail_read)
+    scope = {"source": SOURCE, "all": True, "include_memory": False}
+    preview = await _call({"op": "preview", **scope})
+    job_id = await _wait_for_job(
+        await _call(
+            {
+                "op": "import",
+                **scope,
+                "confirm": True,
+                "preview_token": _details(preview)["preview_token"],
+            }
+        )
+    )
+    (result,), wire = await _agent_wire(_context(), {"op": "status", "job_id": job_id})
+    text = wire["call-1"]
+    assert "Approved: 1; imported: 0; resumed: 0; skipped (already imported): 0;" in text
+    assert "failed: 1; unavailable: 0" in text
+    assert "1 warning(s), 1 session outcome(s)" in text
+    diagnostic = 'Warning import_failed (omp "omp-synthetic"): OSError: Body unreadable <path>'
+    assert f"{diagnostic} {REDACTION_MARKER}" in text
+    for public in (text, repr(_details(result))):
+        assert all(
+            marker not in public for marker in ("/scratch/", "foreign home", "ghp_", "\u202e")
+        )
+    assert 'failed: omp "omp-synthetic" →' not in text
+    assert not list((config / "sessions").iterdir())
 
 
 @pytest.mark.asyncio
@@ -715,6 +995,8 @@ async def test_preview_and_sessions_strip_paths_from_titles(import_home):
         title = _details(result)["sessions"][0]["title"]
         assert "/Users/" not in title
         assert "<path>" in title
+        _assert_no_paths(result.text)
+    assert "Investigate <path>" in result.text
 
 
 @pytest.mark.asyncio

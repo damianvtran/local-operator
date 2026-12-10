@@ -7,22 +7,27 @@ description: "Bring conversations and memory from one or more supported harnesse
 
 Use the `harness_import` tool. It is read-only on the other harness and only
 creates Local Operator sessions and memory records after an explicit preview and
-admission through the normal tool approval policy. No filesystem path is
-accepted; source names and source session IDs are the whole addressing surface.
+admission through the normal tool approval policy. No filesystem path is accepted;
+source names and source session IDs are the whole addressing surface.
 
 ## Safe flow
 
 1. `op="sources"` — see which harnesses exist on this machine and how many
    sessions each lists.
-2. `op="sessions", source="omp"` — inspect titles, dates, message/compaction
-   counts and availability. Source paths are never returned.
+2. `op="sessions", source="omp"` — inspect source session IDs, titles, update
+   dates, message/compaction counts and availability. Follow `offset` to later
+   pages of the same source. The read limit matches `sessions`: 20 rows by
+   default, up to 100 per page, with no limit on the import selection. Source
+   paths are never returned.
 3. Use the requested scope in one `op="preview"` call. For all conversations,
    pass `all=true` and either `source="omp"` or `sources=["claude", "omp"]`.
    For particular conversations, pass `session_ids={"claude": ["…"], "omp": ["…"]}`
    with no `all` or `sources`. If the request does not say which conversations
    or sources to import, resolve the scope rather than guessing `all=true`.
-   The preview writes no sessions or memory; it returns counts, any missing-ID
-   warnings, and a session-bound `preview_token`.
+   The preview writes no sessions or memory. Its text includes counts,
+   warnings for missing IDs, and a session-bound handle to pass as
+   `preview_token`. Follow any next-page instruction with that handle to read
+   more warnings from the same preview before starting the import.
 4. Call `op="import", confirm=true, preview_token="…"` once with the same
    selection and options. `confirm=true` is part of the protocol, not person
    approval. In ask mode the normal WRITE approval covers the entire previewed
@@ -30,10 +35,12 @@ accepted; source names and source session IDs are the whole addressing surface.
    scope they already specified. Auto/YOLO follows the configured approval
    policy. There is no default-all import. A source-only preview is shorthand
    for looking at one source; starting that import still requires `all=true`.
-5. Poll `op="status", job_id="…"` until done/cancelled/failed, and surface
-   warnings and any `instruction_review_paths` or `memory_review_paths` (each
-   maps source names to files). Only the IDs actually seen in the preview are
-   eligible: later arrivals are not picked up and missing IDs are reported.
+5. Poll `op="status", job_id="…"` until done/cancelled/failed. `done` means
+   the worker finished, not that every approved ID imported. Report the
+   outcome counts and warnings, following any next-page instructions, and
+   share the paths of any instruction or memory review artifacts. Only IDs
+   actually seen in the preview are eligible: later arrivals are not picked
+   up, and approved IDs that go missing are reported.
 6. Re-run is safe with a fresh preview; each token admits at most one job. An
    unchanged transcript is a no-op, a grown source can resume, and a rewritten
    source creates a new target instead of splicing histories.
@@ -59,7 +66,8 @@ under `<config>/imports/instructions/`; they are never appended to live
 instructions automatically. Tell the operator where the review copy is and let
 them choose what, if anything, to adopt.
 
-`include_memory=false` or `include_instructions=false` skips those stages.
+`include_memory=false` skips both stages. `include_instructions=false` skips
+only instruction review when memory is included.
 `include_subagents` is honored where the source has child transcripts: omp
 includes nested sessions, Claude reports its sidechain boundary, and Codex has
 no child transcript files. `include_cleared_segments` is not a parameter of
