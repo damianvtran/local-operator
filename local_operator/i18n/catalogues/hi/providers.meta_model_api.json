@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "उपयोग के अनुसार भुगतान वाली Meta Model API कुंजी पेस्ट करें",
+  "providers.meta_model_api.login.picker_description": "Meta Model API कुंजी पेस्ट करें",
+  "providers.meta_model_api.key.subscription_key": "यह Muse Code सदस्यता कुंजी है। Meta Model API के लिए Meta Model API डैशबोर्ड से उपयोग के अनुसार भुगतान वाली कुंजी चाहिए; Muse Code सदस्यता के लिए /login meta-muse का उपयोग करें।",
+  "providers.meta_model_api.key.missing": "कोई Meta Model API कुंजी सेट नहीं है। /login meta चलाएँ या META_API_KEY सेट करें।",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API ने इस API कुंजी को स्वीकार नहीं किया (HTTP {status})। कुंजी जाँचें, या /login meta फिर से चलाएँ।",
+  "providers.meta_model_api.inference.rate_limited": "इस टीम के लिए Meta Model API की दर सीमा पूरी हो गई (HTTP 429)। थोड़ी देर बाद फिर कोशिश करें, या कॉन्फ़िगर किए गए फ़ॉलबैक मॉडल पर जाएँ।",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API ने यह अनुरोध अस्वीकार कर दिया। इसे बिना बदले दोबारा न भेजें: अनुरोध बदलें, या /model से कोई दूसरा मॉडल चुनें।",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API ने यह अनुरोध अस्वीकार कर दिया। इसे बिना बदले दोबारा न भेजें: अनुरोध बदलें, या /model से कोई दूसरा मॉडल चुनें। विवरण: {details}।",
+  "providers.meta_model_api.inference.context_too_long": "यह बातचीत मॉडल की संदर्भ विंडो के लिए बहुत लंबी है। बातचीत का संदर्भ छोटा करें या नई बातचीत शुरू करें।",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API अनुरोध पूरा नहीं कर सका (HTTP {status})।",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API अनुरोध पूरा नहीं कर सका।",
+  "providers.meta_model_api.inference.connection_failed": "Meta Model API से कनेक्ट नहीं हो सका।",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API ने उत्तर पूरा होने से पहले ही समाप्त कर दिया।",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API केवल टूल के स्वचालित चयन का समर्थन करता है।",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API कस्टम टूल का समर्थन नहीं करता।",
+  "providers.meta_model_api.inference.contributor_refused": "lop में Meta Model API के Contributor मोड वाले मॉडल उपलब्ध नहीं हैं: वे Meta को आपके प्रॉम्प्ट और उत्तरों से अपने मॉडल प्रशिक्षित करने देते हैं। /model से Standard मोड वाला कोई मॉडल चुनें।"
+}

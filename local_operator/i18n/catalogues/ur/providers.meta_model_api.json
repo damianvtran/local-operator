@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "استعمال کے مطابق ادائیگی والی Meta Model API کلید پیسٹ کریں",
+  "providers.meta_model_api.login.picker_description": "Meta Model API کلید پیسٹ کریں",
+  "providers.meta_model_api.key.subscription_key": "یہ Muse Code سبسکرپشن کلید ہے۔ Meta Model API کو Meta Model API ڈیش بورڈ سے استعمال کے مطابق ادائیگی والی کلید درکار ہے؛ Muse Code سبسکرپشن کے لیے /login meta-muse استعمال کریں۔",
+  "providers.meta_model_api.key.missing": "کوئی Meta Model API کلید سیٹ نہیں ہے۔ /login meta چلائیں یا META_API_KEY سیٹ کریں۔",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API نے یہ API کلید قبول نہیں کی (HTTP {status})۔ کلید چیک کریں، یا /login meta دوبارہ چلائیں۔",
+  "providers.meta_model_api.inference.rate_limited": "اس ٹیم کے لیے Meta Model API کی شرح کی حد پوری ہو گئی (HTTP 429)۔ انتظار کر کے دوبارہ کوشش کریں، یا کنفیگر کیے گئے فال بیک ماڈل پر جائیں۔",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API نے یہ درخواست مسترد کر دی۔ اسے بغیر تبدیلی کے دوبارہ نہ بھیجیں: درخواست تبدیل کریں، یا /model سے کوئی دوسرا ماڈل منتخب کریں۔",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API نے یہ درخواست مسترد کر دی۔ اسے بغیر تبدیلی کے دوبارہ نہ بھیجیں: درخواست تبدیل کریں، یا /model سے کوئی دوسرا ماڈل منتخب کریں۔ تفصیلات: {details}۔",
+  "providers.meta_model_api.inference.context_too_long": "یہ گفتگو ماڈل کی سیاق و سباق ونڈو کے لیے بہت طویل ہے۔ گفتگو کا سیاق و سباق مختصر کریں یا نئی گفتگو شروع کریں۔",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API درخواست مکمل نہیں کر سکا (HTTP {status})۔",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API درخواست مکمل نہیں کر سکا۔",
+  "providers.meta_model_api.inference.connection_failed": "Meta Model API سے کنیکٹ نہیں ہو سکا۔",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API نے جواب مکمل ہونے سے پہلے ہی ختم کر دیا۔",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API صرف ٹولز کے خودکار انتخاب کو سپورٹ کرتا ہے۔",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API حسب ضرورت ٹولز کو سپورٹ نہیں کرتا۔",
+  "providers.meta_model_api.inference.contributor_refused": "lop میں Meta Model API کے Contributor موڈ والے ماڈل دستیاب نہیں: یہ Meta کو آپ کے پرامپٹس اور جوابات سے اپنے ماڈلز کی تربیت کی اجازت دیتے ہیں۔ /model سے Standard موڈ والا کوئی ماڈل منتخب کریں۔"
+}

@@ -1,0 +1,18 @@
+{
+  "providers.meta_model_api.login.description": "Collez une clé Meta Model API à l’usage",
+  "providers.meta_model_api.login.picker_description": "Collez une clé Meta Model API",
+  "providers.meta_model_api.key.subscription_key": "Cette clé correspond à un abonnement Muse Code. Meta Model API nécessite une clé facturée à l’usage, issue du tableau de bord Meta Model API ; utilisez /login meta-muse pour un abonnement Muse Code.",
+  "providers.meta_model_api.key.missing": "Aucune clé Meta Model API n’est définie. Exécutez /login meta ou définissez META_API_KEY.",
+  "providers.meta_model_api.inference.auth_failed": "Meta Model API n’a pas accepté cette clé API (HTTP {status}). Vérifiez la clé ou relancez /login meta.",
+  "providers.meta_model_api.inference.rate_limited": "Limite de débit Meta Model API atteinte pour cette équipe (HTTP 429). Patientez puis réessayez, ou basculez vers un modèle de repli configuré.",
+  "providers.meta_model_api.inference.request_rejected": "Meta Model API a rejeté cette requête. Ne la relancez pas telle quelle : modifiez la requête ou choisissez un autre modèle avec /model.",
+  "providers.meta_model_api.inference.request_rejected_details": "Meta Model API a rejeté cette requête. Ne la relancez pas telle quelle : modifiez la requête ou choisissez un autre modèle avec /model. Détails : {details}.",
+  "providers.meta_model_api.inference.context_too_long": "Cette conversation est trop longue pour la fenêtre de contexte du modèle. Raccourcissez le contexte de la conversation ou démarrez une nouvelle conversation.",
+  "providers.meta_model_api.inference.request_failed": "Meta Model API n’a pas pu traiter la requête (HTTP {status}).",
+  "providers.meta_model_api.inference.request_failed_unknown": "Meta Model API n’a pas pu traiter la requête.",
+  "providers.meta_model_api.inference.connection_failed": "Impossible de se connecter à Meta Model API.",
+  "providers.meta_model_api.inference.stream_failed": "Meta Model API a interrompu la réponse avant qu’elle ne soit complète.",
+  "providers.meta_model_api.inference.tool_choice_required": "Meta Model API ne prend en charge que la sélection automatique des outils.",
+  "providers.meta_model_api.inference.custom_tools": "Meta Model API ne prend pas en charge les outils personnalisés.",
+  "providers.meta_model_api.inference.contributor_refused": "lop ne propose pas les modèles Meta Model API en mode Contributor : ils autorisent Meta à utiliser vos prompts et réponses pour entraîner ses modèles. Choisissez un modèle en mode Standard avec /model."
+}
