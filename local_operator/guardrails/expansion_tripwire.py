@@ -71,6 +71,8 @@ from dataclasses import dataclass, field
 from local_operator.guardrails.resolve import (
     _DELETE_WORD_RE,
     _NON_SHELL_CONSUMERS,
+    _PSUB_OK,
+    _psub_scan,
     _stage_program,
 )
 from local_operator.tools.search_guard import lex
@@ -291,6 +293,81 @@ def without_quoted_heredoc_data(command: str) -> str:
     return _without(command, sunk) if sunk else command
 
 
+#: What bash puts in place of a process substitution: a descriptor path.
+_PSUB_PATH = "/dev/fd/63"
+#: Most distinct backtick texts mapped back to the command per call. Each map
+#: is one pass over the command, so the cap keeps the scan linear (review S5);
+#: past it a body keeps its text (fail closed). Measured: at most 2 per
+#: command on the stored review sets (116,830 commands), 0 on a 24-h journal
+#: (363 calls holding a process substitution).
+_MAX_BACKTICK_SOURCES = 32
+
+
+def without_walked_redirect_bodies(command: str) -> str:
+    """``command`` with each redirect-target ``<(…)``/``>(…)`` the resolver walks
+    replaced by the path bash puts there (the #5070 seam).
+
+    Since #5070 the resolver reads a REDIRECT target's process-substitution
+    body whole with :func:`~local_operator.guardrails.resolve._psub_scan` and
+    walks it as its own command, so a delete word there is examined, not
+    hidden. The SAME reader decides here what counts as read; nothing is
+    re-lexed. Fail closed, keeping the text, whenever the resolver may not
+    have examined it:
+
+    - the reader did not finish (``status`` not ok, a span with no end, a
+      ``RecursionError``): every body stays, as #5070's own safety net keeps
+      an unreadable body's delete-word test;
+    - a shell word anywhere (:func:`_shell_consumes`): a ``< <(…)`` body's
+      OUTPUT may be text a shell runs, which no walk sees;
+    - the body itself holds a construct this tripwire counts, since the walk
+      of the body has the same blind spots;
+    - the body's offsets cannot be tied to ``command`` unambiguously (a body
+      read from an escaped backtick text).
+
+    Operand substitutions (``tee >(…)``) are not reported by the reader and
+    are left alone.
+    """
+    if ("<(" not in command and ">(" not in command) or _shell_consumes(command):
+        return command
+    try:
+        _end, status, spans = _psub_scan(command, 0, closing=False)
+    except RecursionError:
+        return command
+    if status != _PSUB_OK or any(end < 0 for _src, _start, end in spans):
+        return command
+    cuts: list[tuple[int, int, int]] = []
+    offsets: dict[str, int] = {}
+    for source, start, end in spans:
+        if source is not command:
+            # A body inside backticks is read from the backtick text with its
+            # escapes undone. Only an unescaped, unique copy maps back.
+            if source not in offsets:
+                if len(offsets) >= _MAX_BACKTICK_SOURCES:
+                    continue
+                unique = bool(source) and command.count(source) == 1
+                offsets[source] = command.find(source) if unique else -1
+            if offsets[source] < 0:
+                continue
+            start, end = start + offsets[source], end + offsets[source]
+        if command[start - 2 : start] not in ("<(", ">(") or command[end : end + 1] != ")":
+            continue
+        if _scan_text(command[start:end]).constructs:
+            continue
+        cuts.append((start - 2, end + 1, 0))
+    if not cuts:
+        return command
+    parts: list[str] = []
+    last = 0
+    for start, end, _owner in sorted(cuts):
+        if start < last:
+            continue  # nested in a body already replaced
+        parts.append(command[last:start])
+        parts.append(_PSUB_PATH)
+        last = end
+    parts.append(command[last:])
+    return "".join(parts)
+
+
 def _sunk_owners(segments: list[tuple[str, bool, str]], owners: set[int]) -> set[int]:
     """The ``owners`` whose bodies only non-shell programs read.
 
@@ -396,19 +473,22 @@ def scan(command: str) -> Scan:
     Removing quoted heredoc data only deletes whole lines, so it cannot add a
     delete word or a construct: no word, subscript or redirect target spans a
     newline, and order is kept. The one exception is a ``case`` span, which
-    a removed ``esac`` would lengthen. The structural lexer, the costliest
-    step, therefore runs only when a heredoc may exist and the raw text has a
-    delete word plus a construct or a ``case``; that keeps the pass cheap
-    beside the resolver on long inputs (review S5).
+    a removed ``esac`` would lengthen. Replacing a walked redirect body with a
+    plain path (:func:`without_walked_redirect_bodies`) likewise only removes
+    text. The structural readers, the costliest steps, therefore run only
+    when the raw text has a delete word plus a construct or a ``case``, and
+    each only when its opener (``<<``, ``<(``/``>(``) is present; that keeps
+    the pass cheap beside the resolver on long inputs (review S5).
     """
     raw = _scan_text(command)
-    if (
-        "<<" not in command
-        or not raw.delete_word
-        or not (raw.constructs or _CASE_RE.search(command))
-    ):
+    if not raw.delete_word or not (raw.constructs or _CASE_RE.search(command)):
         return raw
-    return _scan_text(without_quoted_heredoc_data(command))
+    # Redirect bodies first, on the original text (the reader's offsets), then
+    # quoted heredoc data on what is left.
+    text = without_walked_redirect_bodies(command)
+    if "<<" in text:
+        text = without_quoted_heredoc_data(text)
+    return raw if text == command else _scan_text(text)
 
 
 def _scan_text(text: str) -> Scan:

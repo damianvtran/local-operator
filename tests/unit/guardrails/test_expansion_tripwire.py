@@ -205,6 +205,44 @@ def test_arith_framed_quoted_opener_is_not_stripped(tw_home: Path, shape: str) -
     assert _rank(tw_home, command) >= Risk.HIGH
 
 
+#: Seam with #5070: the resolver reads a redirect target's ``<(…)``/``>(…)``
+#: body whole and walks it, so the body is examined; a delete word only
+#: MENTIONED there is not a reason to raise. ``{w}`` is that word; the
+#: dangerous twin puts a real delete in its place, already >= HIGH through
+#: the resolver's own walk (the no-drop invariant).
+WALKED_REDIRECT_BODIES = {
+    "cmdsub_output": "x=$(ls > >({w} | head))",
+    "backtick_input": "x=`ls < <({w} | head)`",
+    "arith_fd3": "echo $(( $(ls 3> >({w})) ))",
+    "function_in_loop": "for i in $(f(){{ ls 3> >({w} | head); }}; f); do :; done",
+    "case_in_array": "a=( $(ls > >(case x in y) {w};; esac)) )",
+}
+
+
+@pytest.mark.parametrize("shape", list(WALKED_REDIRECT_BODIES))
+def test_redirect_body_the_resolver_walks_is_examined(tw_home: Path, shape: str) -> None:
+    benign = WALKED_REDIRECT_BODIES[shape].format(w="grep -c rm")
+    assert not expansion_tripwire.scan(benign).fires
+    assert _rank(tw_home, benign) is Risk.LOW
+    dangerous = WALKED_REDIRECT_BODIES[shape].format(w="rm -rf ~/w")
+    assert _rank(tw_home, dangerous) >= Risk.HIGH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Unreadable body (unterminated quote): the tripwire still counts it.
+        'x=$(ls > >(echo "rm) `true`',
+        # A shell reads the body's OUTPUT: generated text, never examined.
+        "bash < <(echo touch marker) # rm",
+        # The body itself holds an unexamined construct.
+        "ls > >(echo `touch marker; echo rm`)",
+    ],
+)
+def test_redirect_body_left_unread_still_trips(command: str) -> None:
+    assert expansion_tripwire.scan(command).fires
+
+
 @pytest.mark.parametrize(
     ("command", "tier"),
     [
@@ -546,6 +584,9 @@ def test_long_input_classifies_in_under_twice_the_base(tw_home: Path, command: s
         # Many quoted heredocs beside a shell word: the consumer check.
         "cat > f <<'E'\n`x` rm\nE\nbash g\n",
         "gh c --body \"$(cat <<'E'\n`x` rm\nE\n)\"; bash g\n",
+        # Walked redirect bodies (#5070 seam), plain and read from backticks.
+        "ls > >(grep x) `y`; ",
+        "x=`ls < <(grep x)`; ",
     ],
 )
 def test_scan_grows_linearly(unit: str) -> None:
