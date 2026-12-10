@@ -253,8 +253,14 @@ def _is_denied(
             return True
         norm_name = unicodedata.normalize("NFKC", derived_name)
         base_name = os.path.basename(norm_name)
-        if denylist.is_sensitive(norm_name) or (
-            base_name and denylist.is_sensitive(os.sep + base_name)
+        # Anchor relative ``derived_name`` to the filesystem root (POSIX ``/`` or
+        # Windows drive root) so ``denylist.is_sensitive`` never inherits
+        # ``os.getcwd()`` when the daemon runs inside ``config_dir`` or ``secrets/``.
+        anchor = os.path.abspath(os.sep)
+        anchored_name = os.path.join(anchor, norm_name.lstrip("/\\"))
+        anchored_base = os.path.join(anchor, base_name) if base_name else ""
+        if denylist.is_sensitive(anchored_name) or (
+            anchored_base and denylist.is_sensitive(anchored_base)
         ):
             return True
 

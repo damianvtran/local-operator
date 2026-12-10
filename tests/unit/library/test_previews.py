@@ -494,3 +494,34 @@ def test_xml_dtd_guard_rejects_large_comment_utf16_and_corrupt_deflate(
         aid = conn.execute("SELECT asset_id FROM idx_assets").fetchone()[0]
     assert store.ensure_preview(aid) is True
     assert store.ensure_preview(aid) is False
+
+
+def test_derived_name_denylist_does_not_inherit_sensitive_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running with cwd inside config_dir or secrets/ must not reject benign derived_name."""
+    from local_operator.session_files import service as files_service
+
+    root = config_root(monkeypatch, tmp_path)
+    deny = files_service.make_deny(root)
+
+    notes = tmp_path / "notes.md"
+    notes.write_text("# Team Notes\n\nAll clear.\n", encoding="utf-8")
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+
+    for sensitive_cwd in (root, secrets_dir):
+        monkeypatch.chdir(sensitive_cwd)
+        out = previews.extract_preview(
+            notes, "markdown", "notes.md", config_dir=root, deny=deny, allow_heavy=False
+        )
+        assert out is not None, f"benign notes.md falsely denied with cwd={sensitive_cwd}"
+        assert "Team Notes" in (out.snippet or "")
+
+        for secret_name in (".env", "credentials.json", "docker-compose.yml"):
+            assert (
+                previews.extract_preview(
+                    notes, "text", secret_name, config_dir=root, deny=deny, allow_heavy=True
+                )
+                is None
+            ), f"secret derived_name {secret_name!r} was not denied with cwd={sensitive_cwd}"
