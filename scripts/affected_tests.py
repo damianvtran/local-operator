@@ -86,7 +86,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
 
 # Imported as `scripts.affected_tests` (tests) or run as a script, whose own
 # directory is then `sys.path[0]`; no sys.path mutation either way.
@@ -577,16 +577,24 @@ def _nearest_test_dir(root: Path, rel: str) -> str | None:
 # The scan's file-name pattern narrows it too: `glob("*/record.json")` under a
 # place is not selected by a `.py` change there.
 #
-# FAILS CLOSED: a `*.py` scan whose directory cannot be evaluated (a fixture
-# argument, an env override) reads "every product root". Only a pattern-less or
-# non-Python scan (`iterdir()`, `rglob("*")`) of an unresolved directory is
-# dropped: most of the ~480 unit test files that call a scan API walk pytest's
-# tmp trees that way, and selecting them all on every diff would be the
-# whole-tree run this helper replaces. Such a scan
-# that filters for `.py` itself (a `".py"` literal in its function) counts as a
-# `*.py` scan. A ratchet in `tests/unit/scripts/test_affected_tests_tree_scan.py` fails
-# when a unit test spells a `*.py` tree scan the detector does not place in
-# the product, unless it is reviewed into that test's non-product list.
+# FAILS CLOSED: a PYTHON scan whose directory cannot be evaluated (a fixture
+# argument, a helper's constant) reads "every product root". A scan is a Python
+# scan when its pattern asks for `*.py`, when it is `pkgutil.walk_packages` /
+# `iter_modules`, or when its function spells a `.py` literal or imports what
+# it finds (`import_module`): `rglob("*")` + `p.suffix == ".py"` reads Python
+# whatever its pattern says, so its `*` counts as `*.py` there, and its other
+# patterns (`*.md` beside `*.py`) are kept too. A NON-Python scan
+# (`iterdir()`, `rglob("*.json")`) of an unresolved directory is dropped: most
+# of the ~480 unit test files that call a scan API walk pytest's tmp trees that
+# way, and selecting them all on every diff would be the whole-tree run this
+# helper replaces. Roots the evaluator can show lie outside the repository
+# (tmp fixtures, absolute literals, `Path.home()`, `pw_dir`, an environment
+# variable without a product default) are dropped as such.
+#
+# A ratchet in `tests/unit/scripts/test_affected_tests_tree_scan.py` runs
+# `tree_scan_audit` over every unit test: each Python scan CALL (not file) that
+# the detector neither places in the product nor shows to lie outside the
+# repository is flagged, unless it is reviewed into that test's list.
 #
 # Cost, measured 2026-12-10 on this host over all 2,827 unit test files: the
 # parse `select` already did takes ~28 s, the scan evaluation adds ~3.5 s.
@@ -600,7 +608,16 @@ _TREE_SCAN_ALL_TRIGGERS = frozenset(
     {"conftest.py", "tests/conftest.py", f"{UNIT_ROOT}/conftest.py"}
 )
 #: The scan APIs, by call name. The pre-filter and the AST pass share it.
-_SCAN_CALLS = frozenset({"rglob", "glob", "iglob", "walk", "listdir", "scandir", "iterdir"})
+_SCAN_CALLS = frozenset(
+    {"rglob", "glob", "iglob", "walk", "listdir", "scandir", "iterdir"}
+    | {"walk_packages", "iter_modules"}
+)
+#: `pkgutil`'s module walkers: they read Python modules whatever else is there.
+_MODULE_WALKS = frozenset({"walk_packages", "iter_modules"})
+#: Calls that import what a scan found: its scan reads Python (`.py`) files.
+_IMPORTS_FOUND = frozenset(
+    {"import_module", "__import__", "spec_from_file_location", "run_path"} | _MODULE_WALKS
+)
 _TREE_SCAN_HINT = re.compile(r"\b(?:" + "|".join(sorted(_SCAN_CALLS)) + r")\(")
 #: Pytest's temporary-directory fixtures: a scan of one reads the test's own
 #: scratch tree, never the product.
@@ -624,6 +641,18 @@ _UNRESOLVED = "?"  # could not evaluate
 _OUTSIDE = "!"  # outside the repository: a tmp dir, an absolute literal
 #: A scanner of every product root: an unresolved `*.py` scan.
 _ANY_PRODUCT = "*"
+
+
+class _Scan(NamedTuple):
+    """One scan call: its line, API, places, the file-name patterns it keeps,
+    and whether it reads Python (see the section comment)."""
+
+    line: int
+    api: str
+    #: `(places, name_glob)` per pattern: `glob("a/*.json")` and
+    #: `glob("b/*.py")` in one loop keep each pattern with its own directory.
+    entries: tuple[tuple[frozenset[str], str], ...]
+    python: bool
 
 
 def _python_pattern(pattern: str) -> bool:
@@ -721,6 +750,9 @@ class _TreeScans:
         self.modules: dict[str, str] = {}
         #: Names bound to a pathlib path type (`from pathlib import Path as _Path`).
         self.path_types: set[str] = set(_PATH_TYPES)
+        #: A bare name -> the module it was imported from (`from os import
+        #: walk` -> `os`): tells a bare `walk(` from `ast.walk`.
+        self.imported_from: dict[str, str] = {}
         #: scope -> name -> bound values; built once per scope, because a big
         #: test module answers many lookups and each would rescan it.
         self._scope_bindings: dict[ast.AST, dict[str, list[ast.expr]]] = {}
@@ -756,6 +788,8 @@ class _TreeScans:
                     dotted = alias.name if alias.asname else top
                     self.modules[alias.asname or top] = dotted
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                self.imported_from[alias.asname or alias.name] = node.module
             if node.module.split(".")[0] in TREE_SCAN_ROOTS:
                 for alias in node.names:
                     dotted = f"{node.module}.{alias.name}"
@@ -765,13 +799,17 @@ class _TreeScans:
                     alias.asname or alias.name for alias in node.names if alias.name in _PATH_TYPES
                 )
 
-    def _module_file(self, dotted: str) -> str:
-        """The file `<dotted>.__file__` names, or UNRESOLVED when `dotted` is
-        not a module here: an imported constant (`PACKAGED_SKILL_ROOT`) is a
-        path the product computes, which may lie anywhere."""
+    def _module_file(self, dotted: str, *, package_dir: bool = False) -> str:
+        """The file `<dotted>.__file__` names (its directory for `__path__`,
+        `package_dir`), or UNRESOLVED when `dotted` is not a module here: an
+        imported constant (`PACKAGED_SKILL_ROOT`) is a path the product
+        computes, which may lie anywhere."""
         base = dotted.replace(".", "/")
         if (self.root / base / "__init__.py").is_file():
-            return f"{base}/__init__.py"
+            return base if package_dir else f"{base}/__init__.py"
+        if package_dir:
+            # A plain module has no `__path__`.
+            return _UNRESOLVED
         if (self.root / f"{base}.py").is_file():
             return f"{base}.py"
         return _UNRESOLVED
@@ -913,17 +951,23 @@ class _TreeScans:
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
             return _join_places(self.places(expr.left, hops), self.places(expr.right, hops))
         if isinstance(expr, ast.Attribute):
-            if expr.attr == "__file__":
+            if expr.attr in ("__file__", "__path__"):
                 # `mod.__file__`, `local_operator.tools.__file__`: the dotted
-                # chain from a product import names a module file.
+                # chain from a product import names a module file; a
+                # package's `__path__` (what `pkgutil.walk_packages` takes)
+                # names its directory.
                 chain: list[str] = []
                 value: ast.expr = expr.value
                 while isinstance(value, ast.Attribute):
                     chain.insert(0, value.attr)
                     value = value.value
                 if isinstance(value, ast.Name) and value.id in self.modules:
-                    return {self._module_file(".".join([self.modules[value.id], *chain]))}
+                    dotted = ".".join([self.modules[value.id], *chain])
+                    return {self._module_file(dotted, package_dir=expr.attr == "__path__")}
                 return {_UNRESOLVED}
+            if expr.attr == "pw_dir":
+                # `pwd.getpwuid(uid).pw_dir`: a home directory, never the repo.
+                return {_OUTSIDE}
             if expr.attr == "parent":
                 return {_parent_place(p) for p in self.places(expr.value, hops)}
             return {_UNRESOLVED}
@@ -937,6 +981,9 @@ class _TreeScans:
                         out = {_parent_place(p) for p in out}
                     return out
                 return {_UNRESOLVED}
+            if _is_environ(value):
+                # `os.environ["X"]`: a machine path (no default to fall to).
+                return {_OUTSIDE}
             # `ROOTS[0]`, `pair[1]`: any element of the container.
             return self.places(value, hops)
         if isinstance(expr, ast.Call):
@@ -978,6 +1025,22 @@ class _TreeScans:
             for extra in args[1:]:
                 out = _join_places(out, self.places(extra, hops))
             return out
+        os_getenv = name == "getenv" and (
+            (isinstance(func, ast.Attribute) and _is_name(func.value, "os"))
+            or (isinstance(func, ast.Name) and self.imported_from.get(name) == "os")
+        )
+        if os_getenv or (
+            name == "get" and isinstance(func, ast.Attribute) and _is_environ(func.value)
+        ):
+            # `os.environ.get("X", default)`, `os.getenv("X", default)`: the
+            # override is a machine path, but the DEFAULT still counts, so an
+            # env-overridable product root (`get("ROOT", REPO / "scripts")`)
+            # stays a product scan.
+            default = args[1] if len(args) > 1 else None
+            for keyword in expr.keywords:
+                if keyword.arg == "default":
+                    default = keyword.value
+            return {_OUTSIDE} | (self.places(default, hops) if default is not None else set())
         if isinstance(func, ast.Attribute):
             if name == "dirname" and args:
                 return {_parent_place(p) for p in self.places(args[0], hops)}
@@ -1012,13 +1075,24 @@ class _TreeScans:
         return {_UNRESOLVED}
 
     def _filters_python(self, node: ast.AST) -> bool:
-        """Whether the function around `node` spells a `.py` literal: a
-        pattern-less walk that then keeps `name.endswith(".py")` reads Python."""
+        """Whether the function around `node` reads Python from what it walks:
+        it spells a `.py` literal (`p.suffix == ".py"`, `endswith(".py")`,
+        a `*.py` pattern beside a `*.md` one) or imports what it found
+        (`import_module`, `pkgutil.walk_packages`)."""
         scope = self._scopes(node)[0]
         if scope not in self._python_scopes:
+            # A function with its nested helpers; the module by its OWN
+            # statements only (every `.py` literal in a big test module
+            # would otherwise make each module-level scan a Python one).
+            nodes = self._own(scope) if scope is self.tree else ast.walk(scope)
             self._python_scopes[scope] = any(
-                isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith(".py")
-                for n in ast.walk(scope)
+                (
+                    isinstance(n, ast.Constant)
+                    and isinstance(n.value, str)
+                    and n.value.endswith(".py")
+                )
+                or (isinstance(n, ast.Call) and _call_name(n) in _IMPORTS_FOUND)
+                for n in nodes
             )
         return self._python_scopes[scope]
 
@@ -1045,32 +1119,49 @@ class _TreeScans:
             out += strings
         return out or None
 
-    def scans(self) -> list[tuple[int, set[str], str]]:
-        """`(line, places, name_glob)` for every scan call in the file.
+    def scans(self) -> list[_Scan]:
+        """One `_Scan` per scan call in the file (a glob over several
+        patterns is still one call: the ratchet checks calls).
 
-        `name_glob` is the file-name pattern the scan keeps (`*.py`,
+        Each entry's name glob is the file-name pattern the scan keeps (`*.py`,
         `record.json`, `*` for a pattern-less walk), so a scan of `*.md` is
         not selected by a `.py` change under its directory. `line` is the line
-        of the API name, which is what the coverage ratchet matches.
+        of the API name.
         """
-        found: list[tuple[int, set[str], str]] = []
+        found: list[_Scan] = []
         for node in self.scan_calls:
-            name = _scan_api(node)
+            name = _scan_api(node) or ""
             func = node.func
             owner = (
                 func.value.id
                 if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
                 else None
             )
-            if isinstance(func, ast.Name) and (name in self.functions or name == "walk"):
+            if isinstance(func, ast.Name) and (
+                name in self.functions or self.imported_from.get(name) == "ast"
+            ):
                 # A local helper named `walk` (`network/test_mesh_origin.py`)
-                # is not `os.walk`; a bare `walk(` imported from `os` is left
-                # unrecognised ON PURPOSE so the coverage ratchet flags it.
+                # is not `os.walk` (the scans in its body are their own
+                # calls), nor is `from ast import walk`. Any other bare
+                # `walk(` / `glob(` (`from os import walk`, a helper's) is
+                # evaluated as a scan of its first argument: fail closed.
                 continue
             line = func.end_lineno or node.lineno
-            # A scan whose pattern cannot be read keeps "*" (any file), or
-            # "*.py" when its function filters for `.py` itself.
-            fallback = "*.py" if self._filters_python(node) else "*"
+            # A scan whose pattern cannot be read keeps "*" (any file).
+            entries: list[tuple[set[str], str]] = []
+            if name in _MODULE_WALKS:
+                # `pkgutil.walk_packages(path)`: `path` (first argument or
+                # keyword) lists directories; none (or None) is sys.path,
+                # unresolved. It reads Python modules only.
+                path = node.args[0] if node.args else None
+                for keyword in node.keywords:
+                    if keyword.arg == "path":
+                        path = keyword.value
+                places = self.places(path) if path is not None else set()
+                found.append(
+                    _Scan(line, name, ((frozenset(places or {_UNRESOLVED}), "*.py"),), True)
+                )
+                continue
             if (
                 isinstance(func, ast.Attribute)
                 and name in ("glob", "iglob", "rglob")
@@ -1080,14 +1171,13 @@ class _TreeScans:
                 # pattern are directories under the receiver.
                 receiver = self.places(func.value)
                 patterns = self._strings(node.args[0]) if node.args else None
-                for pattern in patterns or [fallback]:
+                for pattern in patterns or ["*"]:
                     places = receiver
                     directory = _literal_place(pattern)
                     if directory not in (".", _OUTSIDE, _UNRESOLVED):
                         places = _join_places(places, {directory})
-                    found.append((line, places, _name_glob(pattern)))
-                continue
-            if name in ("glob", "iglob"):
+                    entries.append((places, _name_glob(pattern)))
+            elif name in ("glob", "iglob"):
                 # `glob.glob(os.path.join(root, "**", "*.py"))`: the argument
                 # is both the directory and the pattern.
                 literals = [
@@ -1096,20 +1186,58 @@ class _TreeScans:
                     for n in ast.walk(arg)
                     if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 ]
-                pattern = next((p for p in reversed(literals) if "*" in p or "?" in p), fallback)
+                pattern = next((p for p in reversed(literals) if "*" in p or "?" in p), "*")
                 places = self.places(node.args[0]) if node.args else {_UNRESOLVED}
-                found.append((line, places, _name_glob(pattern)))
-                continue
-            if node.args:
-                # `os.walk(d)`, `os.listdir(d)`, `os.scandir(d)`.
-                places = self.places(node.args[0])
-            elif isinstance(func, ast.Attribute) and owner != "os":
-                # `d.iterdir()`, `d.walk()`; `os.listdir()` is the cwd.
-                places = self.places(func.value)
+                entries.append((places, _name_glob(pattern)))
             else:
-                places = {_UNRESOLVED}
-            found.append((line, places, fallback))
+                if node.args:
+                    # `os.walk(d)`, `os.listdir(d)`, `os.scandir(d)`, a bare
+                    # `walk(d)`.
+                    places = self.places(node.args[0])
+                elif isinstance(func, ast.Attribute) and owner != "os":
+                    # `d.iterdir()`, `d.walk()`; `os.listdir()` is the cwd.
+                    places = self.places(func.value)
+                else:
+                    places = {_UNRESOLVED}
+                entries.append((places, "*"))
+            # A Python scan: a pattern asks for `.py`, or one that can keep a
+            # `.py` name (`*`, `test_*`) sits in a function that filters for
+            # `.py` or imports what it finds; that `*` then reads `*.py`
+            # (`rglob("*")` + `p.suffix == ".py"`). An explicit non-Python
+            # pattern (`*.json`) beside an unrelated `.py` literal is not one.
+            if any(g.endswith("*") for _p, g in entries) and self._filters_python(node):
+                entries = [(p, "*.py" if g == "*" else g) for p, g in entries]
+                python = True
+            else:
+                python = any(_python_pattern(g) for _p, g in entries)
+            # An empty set is a non-path argument (`walk(None)`): unresolved.
+            found.append(
+                _Scan(
+                    line,
+                    name,
+                    tuple((frozenset(p or {_UNRESOLVED}), g) for p, g in entries),
+                    python,
+                )
+            )
         return found
+
+
+def _is_name(expr: ast.expr, name: str) -> bool:
+    return isinstance(expr, ast.Name) and expr.id == name
+
+
+def _is_environ(expr: ast.expr) -> bool:
+    """`os.environ` (or a bare `environ`)."""
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == "environ" and _is_name(expr.value, "os")
+    return _is_name(expr, "environ")
+
+
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else ""
 
 
 def _scan_api(node: ast.AST) -> str | None:
@@ -1135,25 +1263,76 @@ def _name_glob(pattern: str) -> str:
     return "*" if last in ("", "**") else last
 
 
+def _scan_places(scan: _Scan) -> set[tuple[str, str]]:
+    """The product `(place, name_glob)` pairs one scan reads (see
+    `tree_scan_places`)."""
+    out: set[tuple[str, str]] = set()
+    for places, name_glob in scan.entries:
+        for raw in places:
+            place = raw if raw in (_UNRESOLVED, _OUTSIDE) else _normalise_place(raw)
+            if place == _UNRESOLVED:
+                # Fails closed only for a Python scan, and then for ALL its
+                # patterns (`("*.py", "*.md")` in one loop: guides/test_guides
+                # asserts over the `.md` files too).
+                if scan.python:
+                    out.add((_ANY_PRODUCT, name_glob))
+            elif place == "." or place.split("/", 1)[0] in TREE_SCAN_ROOTS:
+                out.add((place, name_glob))
+    return out
+
+
 def tree_scan_places(rel: str, tree: ast.Module, root: Path) -> frozenset[tuple[str, str]]:
     """The product places a test file's scans read, as `(place, name_glob)`.
 
     `place` is a repo-relative path under a `TREE_SCAN_ROOTS` root, "." (the
-    repository), or `_ANY_PRODUCT` (a `*.py` scan whose directory could not be
+    repository), or `_ANY_PRODUCT` (a Python scan whose directory could not be
     evaluated: fails closed). Places outside the product (tests/, tmp dirs,
-    benchmarks/) are dropped, and so is an unresolved scan that does not ask
-    for Python files (see the section comment).
+    benchmarks/) are dropped, and so is an unresolved scan that does not read
+    Python (see the section comment).
     """
     out: set[tuple[str, str]] = set()
-    for _line, places, name_glob in _TreeScans(rel, tree, root).scans():
-        for raw in places:
-            place = raw if raw in (_UNRESOLVED, _OUTSIDE) else _normalise_place(raw)
-            if place == _UNRESOLVED:
-                if _python_pattern(name_glob):
-                    out.add((_ANY_PRODUCT, name_glob))
-            elif place == "." or place.split("/", 1)[0] in TREE_SCAN_ROOTS:
-                out.add((place, name_glob))
+    for scan in _TreeScans(rel, tree, root).scans():
+        out |= _scan_places(scan)
     return frozenset(out)
+
+
+def tree_scan_audit(rel: str, source: str, root: Path) -> list[tuple[int, str, str]]:
+    """The ratchet's view: `(line, api, place)` for every Python scan CALL in
+    `source` that the detector does NOT place in the product, where `place` is
+    each repository place it reads instead (`tests`, `benchmarks/x`).
+
+    WHY per call and on the detector's own scan list: a ratchet that matched
+    `rglob("*.py")` text missed `rglob("*")` + a `.py` filter, a bare `walk(`
+    and `pkgutil.walk_packages`, and one that checked per file passed a file
+    whose OTHER scan was placed. A scan the evaluator shows to lie outside the
+    repository (tmp fixtures, absolute paths, home, environment) is classified
+    and not reported; anything else that reads Python and selects nothing is
+    reported, so a misplaced scanner needs a reviewed entry, never a silent
+    pass. A file that does not parse reports `(0, "?", "?")` (the detector
+    fails it closed, but its scans cannot be audited).
+    """
+    if _TREE_SCAN_HINT.search(source) is None:
+        return []
+    try:
+        tree = ast.parse(source, filename=rel)
+    except (SyntaxError, ValueError):
+        return [(0, "?", _UNRESOLVED)]
+    found: list[tuple[int, str, str]] = []
+    for scan in _TreeScans(rel, tree, root).scans():
+        if not scan.python or _scan_places(scan):
+            continue
+        elsewhere = sorted(
+            {
+                _normalise_place(raw)
+                for places, _glob in scan.entries
+                for raw in places
+                if raw not in (_UNRESOLVED, _OUTSIDE)
+            }
+        )
+        # (An unresolved Python scan never lands here: `_scan_places` fails it
+        # closed as `_ANY_PRODUCT`, which a product change always selects.)
+        found += [(scan.line, scan.api, place) for place in elsewhere]
+    return found
 
 
 def _tree_scan_hit(places: Iterable[tuple[str, str]], paths: Sequence[str]) -> str | None:
