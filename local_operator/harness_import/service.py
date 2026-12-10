@@ -35,6 +35,7 @@ from local_operator.harness_import import memory as memory_import
 from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MappedSession, build_mapped_session
 from local_operator.harness_import.redact import redact_text
+from local_operator.harness_import.sources.antigravity import AntigravityAdapter
 from local_operator.harness_import.sources.base import (
     SnapshotSourceAdapter,
     SourceAdapter,
@@ -484,6 +485,10 @@ class HarnessImportService:
             outcome.outcome = "metadata_only"
             return outcome
         try:
+            # Antigravity owns journal revision and append validation; it must
+            # not fall through to either the archive or generic file path.
+            if isinstance(adapter, AntigravityAdapter):
+                return self._import_antigravity(adapter, session, outcome)
             # A snapshot adapter can fingerprint the selected conversation rather
             # than its shared container. It owns validation at read time; never
             # fall back to the container's prefix or append semantics.
@@ -617,15 +622,87 @@ class HarnessImportService:
                 return path
         return session.path
 
+    def _import_antigravity(
+        self, adapter: AntigravityAdapter, session: SourceSession, outcome: SessionResult
+    ) -> SessionResult:
+        manifests = self._existing_manifests(session, adapter.source)
+        latest = manifests[0] if manifests else None
+        previous = latest.get("source_fingerprint") if latest else None
+        old_size = previous.get("size") if isinstance(previous, dict) else None
+        old_sha = previous.get("sha256_full") if isinstance(previous, dict) else None
+        snapshot = adapter.read_journal_snapshot(
+            session,
+            previous_size=old_size if type(old_size) is int and isinstance(old_sha, str) else 0,
+            check_cancel=self._check_read_cancelled,
+        )
+        fingerprint = snapshot.fingerprint
+        directory: Path | None = None
+        # Step IDs survive in-place edits, even beyond a small generic hash.
+        # A legacy manifest without the full hash cannot establish safe reuse.
+        if latest and old_sha and snapshot.previous_prefix_sha256 == old_sha:
+            candidate = Path(str(latest["target_session_dir"]))
+            status = latest.get("status")
+            if status == "partial":
+                directory = candidate
+            elif status == "complete":
+                target_sha = manifest_store.prefix_sha256(candidate)
+                if target_sha is not None and target_sha == latest.get("target_prefix_sha256"):
+                    if fingerprint["size"] == old_size:
+                        outcome.outcome = "skipped_already_imported"
+                        outcome.target_session_id = candidate.name
+                        self._carry_missing_blob_warning(latest, outcome.warnings)
+                        return outcome
+                    directory = candidate
+        events = []
+        for event in snapshot.events:
+            self._check_read_cancelled()
+            events.append(event)
+        mapped = build_mapped_session(
+            events,
+            source=adapter.source,
+            source_session_id=session.source_id,
+            default_created_ts=session.created_ts,
+        )
+        self._check_read_cancelled()
+        if latest and directory is not None:
+            transcript = Transcript(directory, read_only=True)
+            committed = [row.id for row in transcript.iter_entries()]
+            # Even a byte append can backfill a tool result and change the
+            # mapping of earlier steps. A target can only extend its row prefix.
+            if committed == [row.id for row in mapped.rows[: len(committed)]]:
+                return self._resume(
+                    adapter,
+                    session,
+                    latest,
+                    directory,
+                    fingerprint,
+                    outcome,
+                    mapped,
+                    record_partial=True,
+                )
+        return self._create(
+            adapter,
+            session,
+            self._allocate_directory(
+                adapter.source, session.source_id, force_new=latest is not None
+            ),
+            fingerprint,
+            outcome,
+            latest,
+            mapped,
+        )
+
+    def _check_read_cancelled(self) -> None:
+        if self._cancel.is_set():
+            raise _ImportCancelled("import cancelled while reading source")
+
     def _source_grew(self, manifest: dict[str, Any], session: SourceSession) -> bool:
         previous = manifest.get("source_fingerprint") or {}
         previous_size = int(previous.get("size") or 0)
-        current = self._primary_path(session).stat().st_size
-        if current < previous_size:
-            return False
         head_length = min(previous_size, store.FINGERPRINT_PREFIX)
-        return store.sha256_prefix(self._primary_path(session), head_length) == previous.get(
-            "sha256_prefix"
+        path = self._primary_path(session)
+        return path.stat().st_size >= previous_size and (
+            store.sha256_prefix(path, head_length) == previous.get("sha256_prefix")
         )
 
     def _create(
@@ -708,6 +785,8 @@ class HarnessImportService:
         fingerprint: dict[str, Any],
         outcome: SessionResult,
         mapped: MappedSession,
+        *,
+        record_partial: bool = False,
     ) -> SessionResult:
         target_id = directory.name
         committed = Transcript(directory).entry_ids()
@@ -731,26 +810,52 @@ class HarnessImportService:
             )
             self._apply_stats(outcome, mapped)
             outcome.outcome = "skipped_already_imported"
+            if record_partial:
+                # A stopped job may already have committed the final row but
+                # not its completed index entry.
+                self._update_index(adapter.source, session, target_id, fingerprint, outcome)
             return outcome
+        if record_partial:
+            # Like first import, an append may stop after one write batch.
+            # Persist its verified source before any writes so retry can prove
+            # and preserve the prefix already committed to this target.
+            manifest_store.write_manifest(
+                directory,
+                self._manifest(
+                    source=adapter.source,
+                    session=session,
+                    directory=directory,
+                    fingerprint=fingerprint,
+                    mapped=mapped,
+                    status="partial",
+                    counts=self._counts(mapped),
+                    predecessor=self._carried_predecessor(existing),
+                ),
+            )
         transcript = Transcript(directory)
-        self._append(transcript, mapped, outcome, rows=new_rows)
-        self._apply_stats(outcome, mapped)
-        manifest_store.write_manifest(
-            directory,
-            self._manifest(
-                source=adapter.source,
-                session=session,
-                directory=directory,
-                fingerprint=fingerprint,
-                mapped=mapped,
-                status="complete",
-                counts=self._counts(mapped),
-                predecessor=self._carried_predecessor(existing),
-            ),
-        )
-        self._update_index(adapter.source, session, target_id, fingerprint, outcome)
-        outcome.outcome = "resumed"
-        return outcome
+        try:
+            self._append(transcript, mapped, outcome, rows=new_rows)
+            self._apply_stats(outcome, mapped)
+            manifest_store.write_manifest(
+                directory,
+                self._manifest(
+                    source=adapter.source,
+                    session=session,
+                    directory=directory,
+                    fingerprint=fingerprint,
+                    mapped=mapped,
+                    status="complete",
+                    counts=self._counts(mapped),
+                    predecessor=self._carried_predecessor(existing),
+                ),
+            )
+            outcome.outcome = "resumed"
+            self._update_index(adapter.source, session, target_id, fingerprint, outcome)
+            return outcome
+        finally:
+            # A cancelled write can keep the transcript alive on a traceback;
+            # do not leave its writer lock held until GC or the next import.
+            transcript.close()
 
     # -- target construction ------------------------------------------------
 

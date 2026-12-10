@@ -45,6 +45,50 @@ Text, and rendered frames:
 
 Left in their tree, this is litter they cannot tell apart from output.
 
+## Read a subagent's handed-off artifacts
+
+For a fresh handoff inside your own task tree, prefer one of two verified
+read-only paths that run without invoking Guard's dangerous-delete judge
+(ordinary tool approvals and any stricter rules still apply):
+
+1. **Exact files and shell checksums.** Have the subagent report the exact
+   absolute paths of the finished, non-sensitive regular files it is handing
+   over. Use `read` on each named file (where the format is supported), and for
+   SHA-256 run a standalone `bash` call with literal file operands or a
+   read-only `find` pipeline:
+
+```sh
+shasum -a 256 -- '/absolute/child/scratchpad/receipts/results.txt'
+```
+
+   `sha256sum -- <exact file>` is equivalent where `shasum` is unavailable, and
+   `find '/absolute/child/scratchpad/receipts' -type f -print0 | xargs -0 shasum -a 256`
+   hashes a directory tree without invoking an interpreter.
+
+2. **Isolated provably read-only `python3 -I -c` with own-pad manifest redirect.**
+   When you need structured manifest JSON from a descendant's scratchpad
+   directory, use bare `python3 -I -c` within the read-only AST allowlist
+   (`pathlib`, `json`, `hashlib`, etc.) and redirect stdout (`>`) to a
+   non-Python file strictly inside your own `$LOCAL_OPERATOR_SCRATCHPAD`:
+
+```sh
+python3 -I -c 'import hashlib, json; from pathlib import Path
+root = Path("/absolute/child/scratchpad/receipts")
+print(json.dumps({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in sorted(root.iterdir()) if p.is_file()}))' \
+  > "$LOCAL_OPERATOR_SCRATCHPAD/manifest.json"
+```
+
+Do not follow symlinks out of the handed-off artifacts or include credentials.
+Keep any later publication separate (or chained after the verified read) without
+handing the child directory to an opaque writing interpreter.
+
+Passing a child directory to an opaque or writing interpreter (such as a writing
+Python heredoc `python3 - <child-dir> <<'PY'`) is not this read-only path: Guard
+cannot prove what the program writes or deletes there, so it stays under
+dangerous-delete REVIEW (context-free judge). Use the verified read-only paths
+above for new handoffs, not as a reroute around an existing refusal.
+
 ## Use something else for
 
 - Anything the user asked for as an output → the working directory, at the path

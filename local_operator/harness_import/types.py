@@ -23,10 +23,10 @@ from local_operator.i18n.messages import Msg, render, render_resolved
 if TYPE_CHECKING:
     from local_operator.harness.types import ImageContent, TextContent
 
-SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "chatgpt"]
+SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt"]
 
 #: Stable order used by listings, previews and result summaries.
-SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "opencode", "pi", "chatgpt")
+SOURCES: tuple[SourceKind, ...] = ("claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt")
 
 #: An omitted attachment may still be missing from an already committed row.
 IMAGE_BLOB_MISSING = "image_blob_missing"
