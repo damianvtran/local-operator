@@ -371,24 +371,31 @@ def write_enrollment(config_dir: Path, enrollment: Enrollment) -> None:
         raise ValueError("enrollment eid must be an Authority vep_<32 hex> id")
     with _grant_lock(config_dir):
         _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
-        _write_json(
-            vault_dir(config_dir) / ENROLLMENT_NAME,
-            {
-                "eid": enrollment.eid,
-                "tenant_id": enrollment.tenant_id,
-                "ae": enrollment.ae,
-                "row_rev": enrollment.row_rev,
-                "tm_inc": enrollment.tm_inc,
-                "generation": enrollment.generation,
-                "key_fingerprint": enrollment.key_fingerprint,
-                "state": enrollment.state,
-                "label": enrollment.label,
-                "claimed_bridge_hint": enrollment.claimed_bridge_hint,
-                "authority_time": enrollment.authority_time,
-                "krl_epoch": enrollment.krl_epoch,
-                "floor_serial": enrollment.floor_serial,
-            },
-        )
+        _write_enrollment_unlocked(config_dir, enrollment)
+
+
+def _write_enrollment_unlocked(
+    config_dir: Path, enrollment: Enrollment, *, before_replace: Callable[[], None] | None = None
+) -> None:
+    _write_json(
+        vault_dir(config_dir) / ENROLLMENT_NAME,
+        {
+            "eid": enrollment.eid,
+            "tenant_id": enrollment.tenant_id,
+            "ae": enrollment.ae,
+            "row_rev": enrollment.row_rev,
+            "tm_inc": enrollment.tm_inc,
+            "generation": enrollment.generation,
+            "key_fingerprint": enrollment.key_fingerprint,
+            "state": enrollment.state,
+            "label": enrollment.label,
+            "claimed_bridge_hint": enrollment.claimed_bridge_hint,
+            "authority_time": enrollment.authority_time,
+            "krl_epoch": enrollment.krl_epoch,
+            "floor_serial": enrollment.floor_serial,
+        },
+        before_replace=before_replace,
+    )
 
 
 def clear_enrollment(config_dir: Path) -> None:
@@ -397,14 +404,20 @@ def clear_enrollment(config_dir: Path) -> None:
         (vault_dir(config_dir) / ENROLLMENT_NAME).unlink(missing_ok=True)
 
 
-def clear_device_access(config_dir: Path) -> None:
-    """Forget the grant and enrollment in one CAS transition; retain the trust HWM."""
+def clear_device_access(config_dir: Path) -> int:
+    """Forget the keys, grant and enrollment in one CAS transition; retain the trust HWM."""
+    from local_operator.vault_agent import keys
+
     with _grant_lock(config_dir):
         _advance_grant_revision(config_dir, _read_grant_revision(config_dir))
+        # Sweep keys under the same lock as guided promotion, or a concurrent
+        # install could leave a seed behind after the grant/enrollment is gone.
+        removed = keys.delete_all_seeds(config_dir)
         directory = vault_dir(config_dir)
         (directory / GRANT_NAME).unlink(missing_ok=True)
         (directory / ENROLLMENT_NAME).unlink(missing_ok=True)
         _set_local_stop_unlocked(config_dir, False)
+        return removed
 
 
 def clear_eligibility(config_dir: Path) -> None:

@@ -7,10 +7,16 @@ import http.client
 import http.server
 import io
 import json
+import os
 import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +38,7 @@ from local_operator.vault_agent import (
 from local_operator.vault_agent.client import VaultClient
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VEI_V2, FixtureAuthority
-from .conftest import FakeResponse
+from .conftest import ENDPOINT, TENANT, FakeResponse
 
 
 def _make_fake_jws(claims: dict[str, Any]) -> str:
@@ -344,6 +350,322 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
     finally:
         browser.join()
         oidc.close()
+
+
+# Deliberately distinct from FixtureAuthority's repeated-byte device vector.
+_OTHER_DEVICE_SEED = bytes(range(32))
+
+
+@dataclass(frozen=True)
+class _GuidedFixture:
+    authority: FixtureAuthority = field(repr=False)
+    attempt: enroll.GuidedEnrollmentAttempt
+    install: partial[eligibility.Enrollment] = field(repr=False)
+
+
+def _stored_fingerprint(config_dir: Path, eid: str = EID_V2) -> str | None:
+    seed = keys.load_seed(eid, config_dir)
+    return keys.fingerprint_for_seed(seed) if seed is not None else None
+
+
+@pytest.fixture
+def guided(config_dir: Path) -> _GuidedFixture:
+    authority = FixtureAuthority()
+    anchor = authority.anchor()
+    bootstrap = anchor.verify_bootstrap(authority.make_bootstrap(), now=NOW)
+    attempt = enroll.GuidedEnrollmentAttempt(
+        selected_tenant=TENANT_V2,
+        access_revision=eligibility.grant_cache_revision(config_dir),
+        pk32=keys.public_key_from_seed(authority.dev_seed),
+        issued_at=NOW,
+        expires_at=NOW + 60,
+    )
+    install = partial(
+        enroll.install_guided_enrollment,
+        config_dir,
+        attempt=attempt,
+        seed=authority.dev_seed,
+        raw_receipt=authority.sign_endpoint_receipt(pk32=attempt.pk32),
+        anchor=anchor,
+        bootstrap=bootstrap,
+        clock=lambda: NOW + 1,
+    )
+    return _GuidedFixture(authority, attempt, install)
+
+
+def test_guided_installs_device_without_grants_or_replaying_attempt(
+    config_dir: Path, guided: _GuidedFixture
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    vault = eligibility.vault_dir(config_dir)
+    eligibility._write_json(vault / eligibility.ELIGIBILITY_NAME, {"eligible": False})
+
+    installed = install(label="Synthetic guided device")
+
+    assert installed == eligibility.read_enrollment(config_dir)
+    assert (installed.eid, installed.tenant_id, installed.state) == (EID_V2, TENANT_V2, "active")
+    assert installed.key_fingerprint == wire.key_fingerprint(attempt.pk32)
+    assert _stored_fingerprint(config_dir) == installed.key_fingerprint
+    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == installed.row_rev
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + 1
+    assert eligibility.gate(config_dir) is None
+    assert not (vault / eligibility.GRANT_NAME).exists()
+    assert not (vault / eligibility.ELIGIBILITY_NAME).exists()
+
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(label="Duplicate")
+    assert exc.value.code == "guided_local_state_changed"
+    assert installed == eligibility.read_enrollment(config_dir)
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + 1
+
+
+@pytest.mark.parametrize("forget", [False, True], ids=["stop-clear", "stop-forget"])
+def test_guided_refuses_access_revision_aba(
+    config_dir: Path, guided: _GuidedFixture, forget: bool
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    eligibility.set_local_stop(config_dir, True)
+    if forget:
+        assert cli.disconnect(config_dir, out=io.StringIO(), err=io.StringIO()) == cli.EXIT_OK
+    else:
+        eligibility.set_local_stop(config_dir, False)
+    assert not eligibility.is_locally_stopped(config_dir)
+    revision = eligibility.grant_cache_revision(config_dir)
+    assert revision == attempt.access_revision + 2
+
+    with pytest.raises(enroll.EnrolError) as exc:
+        install()
+    assert exc.value.code == "guided_local_state_changed"
+    assert eligibility.grant_cache_revision(config_dir) == revision
+    assert eligibility.read_enrollment(config_dir) is None
+    assert _stored_fingerprint(config_dir) is None
+
+
+@pytest.mark.parametrize(
+    ("receipt_change", "code"),
+    [
+        ({"tenant": TENANT_V2[:-1] + "6"}, "trust_invalid_object"),
+        ({"authority_time": NOW - 1}, "guided_receipt_stale"),
+        ({"authority_time": NOW + 60}, "guided_receipt_stale"),
+        ({"state": "paused"}, "guided_endpoint_inactive"),
+        ({"state": "revoked"}, "guided_endpoint_inactive"),
+        ({"floor_serial": 0}, "trust_hwm_rollback"),
+    ],
+    ids=["wrong-team", "old", "outside-attempt", "paused", "revoked", "old-floor"],
+)
+def test_guided_refuses_wrong_receipt(
+    config_dir: Path, guided: _GuidedFixture, receipt_change: dict[str, Any], code: str
+) -> None:
+    authority, attempt, install = guided.authority, guided.attempt, guided.install
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(raw_receipt=authority.sign_endpoint_receipt(pk32=attempt.pk32, **receipt_change))
+    assert exc.value.code == code
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision
+    assert eligibility.read_enrollment(config_dir) is None
+    assert _stored_fingerprint(config_dir) is None
+    assert trust.read_hwm(config_dir) == trust.TrustHWM()
+
+
+def test_guided_requires_signature_and_original_device_key(
+    config_dir: Path, guided: _GuidedFixture
+) -> None:
+    authority, attempt, install = guided.authority, guided.attempt, guided.install
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(
+            seed=_OTHER_DEVICE_SEED,
+            raw_receipt=authority.sign_endpoint_receipt(
+                pk32=keys.public_key_from_seed(_OTHER_DEVICE_SEED)
+            ),
+        )
+    assert exc.value.code == "guided_seed_mismatch"
+
+    changed = authority.sign_endpoint_receipt(pk32=attempt.pk32)
+    changed["row_rev"] += 1  # The object shape and device still match; the signature doesn't.
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(raw_receipt=changed)
+    assert exc.value.code == "trust_invalid_signature"
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision
+    assert _stored_fingerprint(config_dir) is None
+
+
+def test_guided_refuses_receipt_older_than_observed_pause(
+    config_dir: Path, guided: _GuidedFixture
+) -> None:
+    authority, attempt, install = guided.authority, guided.attempt, guided.install
+    anchor = authority.anchor()
+    bootstrap = anchor.verify_bootstrap(authority.make_bootstrap(), now=NOW)
+    anchor.verify_endpoint_receipt(
+        authority.sign_endpoint_receipt(pk32=attempt.pk32, state="paused", row_rev=2),
+        bootstrap=bootstrap,
+        expected_pk32=attempt.pk32,
+        config_dir=config_dir,
+        now=NOW + 1,
+    )
+
+    with pytest.raises(enroll.EnrolError) as exc:
+        install()
+    assert exc.value.code == "trust_hwm_rollback"
+    assert trust.read_hwm(config_dir).endpoint_row_revs[EID_V2] == 2
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision
+    assert eligibility.read_enrollment(config_dir) is None
+    assert _stored_fingerprint(config_dir) is None
+
+
+@pytest.mark.parametrize("expires_during_write", [False, True], ids=["expired", "expired-staged"])
+def test_guided_attempt_must_still_be_fresh_at_publish(
+    config_dir: Path, guided: _GuidedFixture, expires_during_write: bool
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    ticks = iter((NOW + 1, attempt.expires_at) if expires_during_write else (attempt.expires_at,))
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(clock=lambda: next(ticks))
+    assert exc.value.code == "guided_attempt_stale"
+    consumed = int(expires_during_write)
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + consumed
+    assert eligibility.read_enrollment(config_dir) is None
+    assert _stored_fingerprint(config_dir) is None
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "enrolled",
+        "invalid-enrollment",
+        "dangling-enrollment",
+        "stop",
+        "invalid-stop",
+        "legacy-grant",
+        "invalid-grant",
+    ],
+)
+def test_guided_never_replaces_prior_device_stop_or_grant(
+    config_dir: Path, guided: _GuidedFixture, marker: str
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    directory = eligibility.vault_dir(config_dir)
+    fp = wire.key_fingerprint(attempt.pk32)
+    if marker == "enrolled":
+        path = directory / eligibility.ENROLLMENT_NAME
+        eligibility.write_enrollment(
+            config_dir, eligibility.Enrollment(EID_V2, TENANT_V2, 1, 1, 1, 2, fp, state="paused")
+        )
+    elif marker == "stop":
+        path = directory / eligibility.LOCAL_STOP_NAME
+        eligibility.set_local_stop(config_dir, True)
+    elif marker == "legacy-grant":
+        path = directory / eligibility.GRANT_NAME
+        eligibility.write_grant(
+            config_dir,
+            eligibility.Grant("vdl_legacy", "2999-01-01T00:00:00Z", TENANT, ENDPOINT, fp),
+        )
+    elif marker == "dangling-enrollment":
+        path = directory / eligibility.ENROLLMENT_NAME
+        path.symlink_to(directory / "missing")
+    else:
+        filename = {
+            "invalid-enrollment": eligibility.ENROLLMENT_NAME,
+            "invalid-stop": eligibility.LOCAL_STOP_NAME,
+            "invalid-grant": eligibility.GRANT_NAME,
+        }[marker]
+        path = directory / filename
+        malformed = '{"schema":1,"stopped":0}' if marker == "invalid-stop" else "{"
+        path.write_text(malformed, encoding="utf-8")
+    snapshot = path.readlink() if path.is_symlink() else path.read_bytes()
+    # Already present before this attempt took its revision, not a CAS race.
+    revision = eligibility.grant_cache_revision(config_dir)
+
+    with pytest.raises(enroll.EnrolError) as exc:
+        install(attempt=replace(attempt, access_revision=revision))
+    assert exc.value.code == "guided_local_state_exists"
+    assert (path.readlink() if path.is_symlink() else path.read_bytes()) == snapshot
+    assert eligibility.grant_cache_revision(config_dir) == revision
+    assert _stored_fingerprint(config_dir) is None
+
+
+@pytest.mark.parametrize("same_key", [False, True], ids=["different-key", "same-key"])
+def test_guided_creation_collision_keeps_existing_key(
+    config_dir: Path, guided: _GuidedFixture, same_key: bool
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    old_seed = guided.authority.dev_seed if same_key else _OTHER_DEVICE_SEED
+    keys.store_seed(EID_V2, old_seed, config_dir)
+
+    with pytest.raises(enroll.EnrolError) as exc:
+        install()
+    assert exc.value.code == "guided_seed_exists"
+    assert _stored_fingerprint(config_dir) == keys.fingerprint_for_seed(old_seed)
+    assert eligibility.read_enrollment(config_dir) is None
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + 1
+
+
+@pytest.mark.parametrize("replacement", [False, True], ids=["remove-owned", "preserve-new-owner"])
+def test_guided_failed_publish_rolls_back_only_owned_seed(
+    config_dir: Path, guided: _GuidedFixture, monkeypatch: pytest.MonkeyPatch, replacement: bool
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    path = eligibility.vault_dir(config_dir) / eligibility.ENROLLMENT_NAME
+    replace_file = os.replace
+    keys.store_seed(ENDPOINT, _OTHER_DEVICE_SEED, config_dir)
+
+    def fail_enrollment(src, dst):
+        if dst == path:
+            # Use the real store to prove rollback follows the insert's record
+            # identity, not whatever currently owns the endpoint name.
+            if replacement:
+                assert keys.delete_seed(EID_V2, config_dir)
+                keys.store_seed(EID_V2, _OTHER_DEVICE_SEED, config_dir)
+            raise OSError("synthetic enrollment publish failure")
+        return replace_file(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_enrollment)
+    with pytest.raises(OSError, match="synthetic enrollment publish failure"):
+        install()
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + 1
+    assert not path.exists()
+    assert not list(path.parent.glob(f".{path.name}.*.tmp"))
+    other_fp = keys.fingerprint_for_seed(_OTHER_DEVICE_SEED)
+    assert _stored_fingerprint(config_dir, ENDPOINT) == other_fp
+    assert _stored_fingerprint(config_dir) == (other_fp if replacement else None)
+    with pytest.raises(enroll.EnrolError) as exc:
+        install()
+    assert exc.value.code == "guided_local_state_changed"
+
+
+def test_guided_promotion_and_forget_share_the_access_lock(
+    config_dir: Path, guided: _GuidedFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, install = guided.attempt, guided.install
+    ready_to_create = threading.Event()
+    forget_entered_lock = threading.Event()
+    staged_seed = keys.staged_seed
+    grant_lock = eligibility._grant_lock
+
+    @contextmanager
+    def wait_for_forget(*args, **kwargs) -> Iterator[None]:
+        assert eligibility._read_grant_revision(config_dir) == attempt.access_revision + 1
+        ready_to_create.set()
+        assert forget_entered_lock.wait(5)
+        with staged_seed(*args, **kwargs):
+            yield
+
+    @contextmanager
+    def observe_lock(root: Path) -> Iterator[None]:
+        if threading.current_thread() is threading.main_thread():
+            forget_entered_lock.set()
+        with grant_lock(root):
+            yield
+
+    monkeypatch.setattr(keys, "staged_seed", wait_for_forget)
+    monkeypatch.setattr(eligibility, "_grant_lock", observe_lock)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        installed = worker.submit(install)
+        assert ready_to_create.wait(5)
+        assert cli.disconnect(config_dir, out=io.StringIO(), err=io.StringIO()) == cli.EXIT_OK
+        assert installed.result(timeout=5).eid == EID_V2
+
+    assert eligibility.grant_cache_revision(config_dir) == attempt.access_revision + 2
+    assert eligibility.read_enrollment(config_dir) is None
+    assert _stored_fingerprint(config_dir) is None
 
 
 def test_microsoft_tenant_pinning_forbids_common_organizations_consumers() -> None:

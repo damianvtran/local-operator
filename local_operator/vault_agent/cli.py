@@ -1038,13 +1038,12 @@ def disconnect(root: Path, *, out: Any = None, err: Any = None) -> int:
     truthfully, including zero.
     """
 
-    from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent import eligibility
 
     out = out or sys.stdout
     err = err or sys.stderr
     try:
-        removed = keys.delete_all_seeds(root)
-        eligibility.clear_device_access(root)
+        removed = eligibility.clear_device_access(root)
     except Exception:  # noqa: BLE001 - a store or broker failure: say so, no traceback
         print(_t(_v.store_error()), file=err)
         return EXIT_NOT_CONNECTED

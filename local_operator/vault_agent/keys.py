@@ -27,7 +27,9 @@ row's repair) sees ASCII.
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from local_operator.vault_agent import wire
@@ -152,6 +154,13 @@ def load_or_create_seed(endpoint_id: str, base: Path | None = None) -> tuple[byt
 
 def store_seed(endpoint_id: str, seed: bytes, base: Path | None = None) -> None:
     """Persist an exact 32-byte Ed25519 ``seed`` under ``endpoint_id`` (fail closed if exists)."""
+    with staged_seed(endpoint_id, seed, base):
+        pass
+
+
+@contextlib.contextmanager
+def staged_seed(endpoint_id: str, seed: bytes, base: Path | None = None) -> Iterator[None]:
+    """Create a seed, rolling back that exact row if the caller cannot publish it."""
 
     from local_operator.secrets.access import open_store
 
@@ -159,12 +168,19 @@ def store_seed(endpoint_id: str, seed: bytes, base: Path | None = None) -> None:
         raise ValueError("Ed25519 seed must be 32 bytes")
     store = open_store(base, create=True)
     try:
-        store.set(
+        record = store.set(
             delegation_secret_name(endpoint_id),
             seed.hex().encode("ascii"),
             description="Radient Vault agent delegation key (managed by `lop vault`).",
             role=_ROLE,
         )
+        try:
+            yield
+        except BaseException:
+            # The insert returned ownership of this record. A collision never
+            # gets here, and a same-name replacement is not ours to remove.
+            store.delete_record_id(record.record_id, role=_ROLE)
+            raise
     finally:
         close = getattr(store, "close", None)
         if callable(close):

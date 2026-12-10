@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.providers.oauth.pkce import create_pkce_pair
+from local_operator.secrets.errors import SecretExists
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import VaultClient
 
@@ -109,6 +110,164 @@ class EnrolResult:
     enrollment: eligibility.Enrollment
     intake_id: str
     receipt: trust.VerifiedEndpointReceipt
+
+
+@dataclass(frozen=True)
+class GuidedEnrollmentAttempt:
+    """Local binding for one future guided ceremony, not a wire format.
+
+    Freeze the exact selected tenant, access revision and freshly generated
+    device public key before the ceremony. The caller supplies the original
+    attempt's verified validity window, never one derived from the final receipt.
+    """
+
+    selected_tenant: str
+    access_revision: int
+    pk32: bytes
+    issued_at: int
+    expires_at: int
+
+
+def _enrollment_from_receipt(
+    receipt: trust.VerifiedEndpointReceipt, *, label: str, claimed_bridge_hint: str
+) -> eligibility.Enrollment:
+    return eligibility.Enrollment(
+        eid=receipt.eid,
+        tenant_id=receipt.tenant,
+        ae=receipt.ae,
+        row_rev=receipt.row_rev,
+        tm_inc=receipt.tm_inc,
+        generation=receipt.generation,
+        key_fingerprint=wire.key_fingerprint(receipt.pk32),
+        state=receipt.state,
+        label=label,
+        claimed_bridge_hint=claimed_bridge_hint,
+        authority_time=receipt.authority_time,
+        krl_epoch=receipt.krl_epoch,
+        floor_serial=receipt.floor_serial,
+    )
+
+
+def _require_empty_guided_target(config_dir: Path) -> None:
+    # A failed decode (including a dangling symlink) is not permission to
+    # replace an enrollment, discard a legacy grant, or clear a local stop.
+    directory = eligibility.vault_dir(config_dir)
+    for name in (eligibility.LOCAL_STOP_NAME, eligibility.ENROLLMENT_NAME, eligibility.GRANT_NAME):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise EnrolError("guided_local_state_exists", "Guided enrolment needs empty local state.")
+
+
+def install_guided_enrollment(
+    config_dir: Path,
+    *,
+    attempt: GuidedEnrollmentAttempt,
+    seed: bytes,
+    raw_receipt: Mapping[str, Any],
+    anchor: trust.TrustAnchor,
+    bootstrap: trust.VerifiedBootstrap,
+    label: str = "",
+    claimed_bridge_hint: str = "",
+    clock: Callable[[], float] = time.time,
+) -> eligibility.Enrollment:
+    """Conditionally install a verified active device; never grant Vault access.
+
+    The caller must bind the ceremony to the selected Team before Authority
+    activation; this guard can't undo a remote activation. Verify the bootstrap
+    without persisting its HWM so a refusal cannot pin an existing legacy device.
+    """
+    if (
+        not attempt.selected_tenant
+        or type(attempt.access_revision) is not int
+        or attempt.access_revision < 0
+        or type(attempt.issued_at) is not int
+        or type(attempt.expires_at) is not int
+        or not 0 <= attempt.issued_at < attempt.expires_at
+    ):
+        raise EnrolError("guided_attempt_invalid", "Invalid guided enrolment context.")
+    if not hmac.compare_digest(keys.public_key_from_seed(seed), attempt.pk32):
+        raise EnrolError("guided_seed_mismatch", "The device key does not match the attempt.")
+
+    def require_fresh_attempt(now: float) -> None:
+        if not attempt.issued_at <= now < attempt.expires_at:
+            raise EnrolError("guided_attempt_stale", "The guided enrolment attempt is not current.")
+
+    # Same grant -> HWM order as the native grant writer. No network or consent
+    # work here; stop, forget and another completion must see a single transition.
+    with eligibility._grant_lock(config_dir), trust._hwm_lock(config_dir):
+        revision = eligibility._read_grant_revision(config_dir)
+        if revision != attempt.access_revision:
+            raise EnrolError(
+                "guided_local_state_changed", "Local Vault access changed during enrolment."
+            )
+        _require_empty_guided_target(config_dir)
+        now = clock()
+        require_fresh_attempt(now)
+        try:
+            # Verify the signature without writing HWM before the attempt CAS.
+            receipt = anchor.verify_endpoint_receipt(
+                raw_receipt,
+                bootstrap=bootstrap,
+                expected_pk32=attempt.pk32,
+                expected_tenant=attempt.selected_tenant,
+                now=now,
+            )
+            if receipt.state != "active" or receipt.generation < 2:
+                raise EnrolError(
+                    "guided_endpoint_inactive", "Guided enrolment needs an active Gen 2 device."
+                )
+            if not attempt.issued_at <= receipt.authority_time < attempt.expires_at:
+                raise EnrolError(
+                    "guided_receipt_stale", "The receipt is outside the attempt window."
+                )
+            # A bootstrap verified without persistence has not raised the
+            # on-disk minima yet. Apply its signed KRL/Floor minima here too.
+            if (
+                receipt.krl_epoch < bootstrap.krl.krl_epoch
+                or receipt.floor_serial < bootstrap.floor.serial
+            ):
+                raise EnrolError(
+                    "trust_hwm_rollback", "The receipt predates the verified bootstrap."
+                )
+            hwm = trust._check_and_advance_hwm_unlocked(
+                config_dir,
+                krl_epoch=receipt.krl_epoch,
+                floor_serial=receipt.floor_serial,
+                generation=receipt.generation,
+                eid=receipt.eid,
+                row_rev=receipt.row_rev,
+                ae=receipt.ae,
+                persist=False,
+            )
+            cert = bootstrap.cert_for("endpoint-receipt", receipt.kid)
+
+            def require_current() -> None:
+                # Seed insertion and fsync can take time; check the same window
+                # at publication, without minting a deadline or extending it.
+                _require_empty_guided_target(config_dir)
+                checked_at = clock()
+                require_fresh_attempt(checked_at)
+                bootstrap.check_valid_at(checked_at, cert=cert)
+
+            enrollment = _enrollment_from_receipt(
+                receipt, label=label, claimed_bridge_hint=claimed_bridge_hint
+            )
+            eligibility._advance_grant_revision(config_dir, revision)
+            with keys.staged_seed(receipt.eid, seed, config_dir):
+                trust._write_hwm(config_dir, hwm)
+                eligibility._write_enrollment_unlocked(
+                    config_dir, enrollment, before_replace=require_current
+                )
+        except SecretExists:
+            raise EnrolError(
+                "guided_seed_exists", "The Vault endpoint key already exists."
+            ) from None
+        except trust.TrustError as exc:
+            raise EnrolError(exc.code, "Cannot verify the guided enrolment receipt.") from None
+        eligibility.clear_eligibility(config_dir)
+        return enrollment
 
 
 def build_google_profile(*, client_id: str = DEFAULT_GOOGLE_CLIENT_ID) -> ProviderProfile:
@@ -852,20 +1011,8 @@ def enroll_device(
                     )
                 keys.store_seed(ep_receipt.eid, seed, config_dir)
                 eligibility.set_local_stop(config_dir, False)
-                enrollment = eligibility.Enrollment(
-                    eid=ep_receipt.eid,
-                    tenant_id=ep_receipt.tenant,
-                    ae=ep_receipt.ae,
-                    row_rev=ep_receipt.row_rev,
-                    tm_inc=ep_receipt.tm_inc,
-                    generation=ep_receipt.generation,
-                    key_fingerprint=fingerprint,
-                    state=ep_receipt.state,
-                    label=clean_label,
-                    claimed_bridge_hint=claimed_hint,
-                    authority_time=ep_receipt.authority_time,
-                    krl_epoch=ep_receipt.krl_epoch,
-                    floor_serial=ep_receipt.floor_serial,
+                enrollment = _enrollment_from_receipt(
+                    ep_receipt, label=clean_label, claimed_bridge_hint=claimed_hint
                 )
                 eligibility.write_enrollment(config_dir, enrollment)
                 # Invalidate any pre-enrolment closed eligibility.json so the newly
