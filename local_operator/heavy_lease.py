@@ -1012,13 +1012,17 @@ RUN_BOUNDED_SCRIPT = "run_bounded.py"
 
 
 def run_bounded_invocation(tokens: Sequence[str]) -> tuple[str, list[str]] | None:
-    """``(script token, run_bounded's own argv)`` when ``tokens`` EXECS run_bounded.
+    """``(script token, run_bounded's own argv)`` when run_bounded is the program
+    ``tokens`` runs.
 
     Only two shapes count, both positional: the script itself as the program
     (``scripts/run_bounded.py …``), or a python interpreter whose FIRST argument
     is the script (``.venv/bin/python scripts/run_bounded.py …``). A mention
     anywhere else (``echo run_bounded.py``, a shell's ``$0``, ``python -c CODE
-    run_bounded.py``) is data, not the program. Interpreter options and
+    run_bounded.py``) is data, not the program; so is an interpreter option
+    whose attached value merely ends in the name (``python -X/x/run_bounded.py
+    evil.py``, ``-cCODE#/run_bounded.py``): a first argument starting with
+    ``-`` is an option, never the script. Interpreter options and
     wrappers (``python -u``, ``env A=1 python``, ``uv run python``) are NOT
     looked through: the classifier strips wrappers before calling this, and
     heavy_scope deliberately does not, so those forms lose the guard's
@@ -1032,6 +1036,7 @@ def run_bounded_invocation(tokens: Sequence[str]) -> tuple[str, list[str]] | Non
     if (
         _PYTHON.fullmatch(program)
         and len(tokens) > 1
+        and not tokens[1].startswith("-")
         and os.path.basename(tokens[1]) == RUN_BOUNDED_SCRIPT
     ):
         return tokens[1], list(tokens[2:])

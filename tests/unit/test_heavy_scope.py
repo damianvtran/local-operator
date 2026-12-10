@@ -469,6 +469,21 @@ _NOT_A_GUARD = [
     pytest.param(
         ["uv", "run", "python", RUN_BOUNDED, "--memory-mb", "300", "--", "x"], id="S-3-uv-run"
     ),
+    # S-7: an interpreter option whose attached value ends in the script's
+    # name is still an option, never the script (`-X<path>`, `-W<path>`, and
+    # `-c<code>` running arbitrary code that merely mentions the path).
+    pytest.param(
+        ["python3", f"-X{RUN_BOUNDED}", "evil.py", "--memory-mb", "300", "--", "x"],
+        id="S-7-X-attached",
+    ),
+    pytest.param(
+        ["python3", f"-W{RUN_BOUNDED}", "evil.py", "--memory-mb", "300", "--", "x"],
+        id="S-7-W-attached",
+    ),
+    pytest.param(
+        ["python3", f"-cimport os#{RUN_BOUNDED}", "--memory-mb", "300", "--", "x"],
+        id="S-7-c-attached",
+    ),
     # S-2 (row 9): read the way run_bounded's argparse reads them. Each
     # disables the guard (no env) or is refused by run_bounded (env).
     pytest.param(
@@ -514,12 +529,20 @@ def test_a_mention_of_run_bounded_is_not_its_guard(
 
 
 def _affected_tests_wrap() -> list[str]:
-    """affected_tests' real wrap, minus the heavy-run prefix (what the scope execs)."""
+    """What the scope runs for affected_tests' real `--run` launch: its argv
+    built by the real `launch_argv` + `bounded_command`, with PYTHONPATH set
+    as `record_env` always sets it, minus the heavy-run prefix (M2: the
+    payload's `env VAR=value` hop must not land in front of run_bounded)."""
     from scripts import affected_tests
 
-    return affected_tests.bounded_command(
-        [sys.executable, "-m", "pytest", "x.py"], sys.executable, 1800, memory_mb=300
-    )
+    prefix = ("lop", "services", "heavy", "run", "--")
+    plan = affected_tests.HeavyPlan(line="x", prefix=prefix)
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": "/wt"}
+    head, restore, _ = affected_tests.launch_argv(plan, env)
+    command = [sys.executable, "-m", "pytest", "x.py"]
+    argv = affected_tests.bounded_command(command, sys.executable, 1800, 300, head, restore)
+    assert argv[: len(prefix)] == list(prefix)
+    return argv[len(prefix) :]
 
 
 @pytest.mark.parametrize(
@@ -605,6 +628,27 @@ def test_the_checkout_pin_refuses_look_alikes(
         assert (limits.memory_max_mb, limits.memory_source) == (6000, "default"), argv
     accepted = heavy_scope.resolve_limits(["python", str(alias), *flag], {}, cwd=str(tmp_path))
     assert (accepted.memory_max_mb, accepted.memory_source) == (812, "run_bounded")
+
+
+@pytest.mark.parametrize(
+    ("option", "rest"),
+    [("-X", ["evil.py"]), ("-W", ["evil.py"]), ("-cimport os#", [])],
+    ids=["X", "W", "c"],
+)
+def test_an_option_that_resolves_to_the_real_script_is_still_an_option(
+    option: str, rest: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-7: ``python3 -X/scripts/run_bounded.py evil.py`` runs evil.py (``-c…``
+    runs its code). Even where that token also resolves, from the cwd, to a
+    real checkout's script (a directory literally named ``-X`` linking to
+    one), the checkout pin cannot tell; the positional rule must."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
+    (tmp_path / option).symlink_to(ROOT)
+    token = f"{option}/scripts/run_bounded.py"
+    assert (tmp_path / token).resolve() == Path(RUN_BOUNDED).resolve()
+    argv = ["python3", token, *rest, "--memory-mb", "300", "--", "x"]
+    limits = heavy_scope.resolve_limits(argv, {}, cwd=str(tmp_path))
+    assert (limits.memory_max_mb, limits.memory_source) == (6000, "default")
 
 
 @pytest.mark.parametrize(("total", "limit"), [(15704, 4908), (32768, 10240), (None, 6000)])
