@@ -421,7 +421,7 @@ async def test_settings_config_preferences_and_capabilities_run_offloop(
 async def test_sidebar_layout_stat_cache_hits_and_invalidates(
     offloop_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Warm sidebar-layout GET hits StatFileCache with 0 disk parses; external edits invalidate."""
+    """Warm GET reads no layout file; a legacy write and the invalidated GET each read once."""
     from local_operator.server import sidebar_layout
 
     client, _app, root = offloop_app
@@ -432,41 +432,50 @@ async def test_sidebar_layout_stat_cache_hits_and_invalidates(
     assert empty.status_code == 200
     assert not layout_path.exists()
 
-    # PUT writes the file.
+    # Put Plugins in a non-default position that a legacy writer must preserve.
+    initial_visible = ["browser", "aida", "plugins", "projects"]
     put = await client.put(
         "/v1/desktop/sidebar-layout",
-        json={"layout": {"visible": ["browser", "aida"], "more": ["mesh"]}},
+        json={"layout": {"visible": initial_visible, "more": ["mesh"]}},
     )
     assert put.status_code == 200
 
-    parses = 0
+    reads = 0
     real_read_text = Path.read_text
 
     def spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        nonlocal parses
+        nonlocal reads
         if self == layout_path:
-            parses += 1
+            reads += 1
         return real_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", spy_read_text)
 
     first = await client.get("/v1/desktop/sidebar-layout")
     assert first.status_code == 200
-    assert first.json()["result"]["layout"]["visible"] == ["browser", "aida"]
-    assert parses == 1
+    assert first.json()["result"]["layout"]["visible"] == initial_visible
+    assert reads == 1
 
-    # Second GET hits StatFileCache -> zero disk reads!
+    reads = 0
     second = await client.get("/v1/desktop/sidebar-layout")
     assert second.status_code == 200
-    assert second.json()["result"]["layout"]["visible"] == ["browser", "aida"]
-    assert parses == 1
+    assert second.json()["result"]["layout"]["visible"] == initial_visible
+    assert reads == 0
 
-    # External write changes file stat -> next GET immediately sees updated order.
-    sidebar_layout.write_layout(root, {"visible": ["projects"], "more": ["aida", "mesh"]})
+    # The legacy writer omits Plugins, so it must read the current layout under
+    # the write lock to keep Plugins ahead of its remaining neighbor, Projects.
+    reads = 0
+    written = sidebar_layout.write_layout(root, {"visible": ["projects"], "more": ["aida", "mesh"]})
+    assert reads == 1
+    assert written["visible"] == ["plugins", "projects"]
+
+    # The out-of-route write invalidates the stat cache. Count the GET's read
+    # independently of the writer's compatibility read.
+    reads = 0
     third = await client.get("/v1/desktop/sidebar-layout")
     assert third.status_code == 200
-    assert third.json()["result"]["layout"]["visible"] == ["projects"]
-    assert parses == 2
+    assert third.json()["result"]["layout"] == written
+    assert reads == 1
 
 
 # ---------------------------------------------------------------------------
