@@ -4914,10 +4914,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
     # -- Radient Vault agent grant cache --------------------------------------
-    # ``vault_agent/eligibility.py`` writes through the hub record's writer above
-    # (no replace of its own). Each unlink helper removes ONE fixed file under
-    # ``<config>/vault/`` (``vault_dir`` + a module constant): no caller-supplied
-    # path, so no session directory is reachable.
+    # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
+    # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``
+    # + a module constant), never a session ID or transcript. Unlink refuses a
+    # directory and does not follow a leaf symlink.
     (
         "local_operator/vault_agent/eligibility.py::clear_grant",
         "<path>.unlink",
@@ -4929,14 +4929,21 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/vault/enrollment.json record on disconnect/re-enrol",
     ),
     (
+        "local_operator/vault_agent/eligibility.py::clear_device_access",
+        "<path>.unlink",
+        "Removes only <config>/vault/agent_access.json and <config>/vault/enrollment.json "
+        "under one grant lock on disconnect",
+        2,
+    ),
+    (
         "local_operator/vault_agent/eligibility.py::clear_eligibility",
         "<path>.unlink",
         "Removes the fixed <config>/vault/eligibility.json cache after v2.1 enrolment",
     ),
     (
-        "local_operator/vault_agent/eligibility.py::set_local_stop",
+        "local_operator/vault_agent/eligibility.py::_set_local_stop_unlocked",
         "<path>.unlink",
-        "Removes the fixed <config>/vault/local_stop.json marker when resuming locally",
+        "Removes only <config>/vault/local_stop.json on local resume or disconnect",
     ),
     (
         "local_operator/hub_sync/skill_bundle.py::extract_archive",
