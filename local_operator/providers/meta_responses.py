@@ -55,6 +55,10 @@ from local_operator.harness.types import (
 )
 from local_operator.providers.clients import OpenAICompatClient
 from local_operator.providers.failover import ProviderError
+from local_operator.providers.failure_evidence import (
+    carry_failure_evidence,
+    stamp_transport,
+)
 from local_operator.providers.replay import visible_fingerprint
 
 if TYPE_CHECKING:
@@ -439,12 +443,18 @@ class MetaResponsesClient(OpenAICompatClient):
                 yield event
         except ProviderError as original:
             # Classify upstream before dropping possibly reflected token text.
-            raise self._wrap_provider_error(original, _ACTIVE_OBSERVATION.get() or {}) from None
+            # The typed evidence (status-line error, error.type/code, socket
+            # phase) survives the re-wording: ``agent_end.provider_failure``
+            # reads it, and our sentence is not evidence of anything.
+            wrapped = self._wrap_provider_error(original, _ACTIVE_OBSERVATION.get() or {})
+            raise carry_failure_evidence(original, wrapped) from None
         except httpx.HTTPError as exc:
             # The cause rides ``transport_cause`` (type and URL, never a body)
             # so a log can tell a refused connect from a client closed under
-            # an in-flight request; the traceback chain stays suppressed.
-            raise self._connection_error(exc) from None
+            # an in-flight request; the traceback chain stays suppressed. Its
+            # socket phase is typed evidence too (a refused connect proves the
+            # request was never sent).
+            raise stamp_transport(self._connection_error(exc), exc) from None
         finally:
             _ACTIVE_OBSERVATION.reset(token)
 

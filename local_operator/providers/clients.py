@@ -1538,7 +1538,30 @@ def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     # verdict past the message cap, and an HTML error page's scripts or a JSON
     # key elsewhere in the body must not stop a real outage at hop 0.
     error.content_verdict_seen = _names_content_verdict(payload)
+    # Typed failure evidence (``providers/failure_evidence.py``): this error IS
+    # the HTTP status line, so no response event can have streamed, and the
+    # provider's own ``error.type``/``error.code`` strings ride beside the
+    # message (raw here; allowlisted where they are published).
+    error.response_status_error = True
+    error.wire_error_type, error.wire_error_code = _wire_error_type_and_code(payload)
     raise error
+
+
+def _wire_error_type_and_code(payload: Any) -> tuple[str | None, str | None]:
+    """The nested ``error.type``/``error.code`` strings of an error body, raw.
+
+    Deliberately separate from :func:`_extract_error_code`, which folds the two
+    into one "most useful identifier" (``code`` else ``type``) for
+    classification; the evidence record needs each under its own name.
+    """
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if not isinstance(error, Mapping):
+        return None, None
+    kind, code = error.get("type"), error.get("code")
+    return (
+        kind.strip() if isinstance(kind, str) and kind.strip() else None,
+        code.strip() if isinstance(code, str) and code.strip() else None,
+    )
 
 
 #: Bound on each error field scanned for content-verdict wording.

@@ -78,6 +78,8 @@ class MetaModelApiClient(MetaResponsesClient):
                 kind="auth",
                 retryable=False,
                 provider=PROVIDER,
+                # Local and pre-dispatch: nothing reached Meta.
+                request_sent=False,
             )
         if is_subscription_key(key):
             # fail_closed: rotating to "another credential" or descending a
