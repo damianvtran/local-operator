@@ -36,8 +36,10 @@ MemoryMax=infinity``, a direct ``echo max > memory.max`` (the scope's
 or writing its pid into a sibling cgroup's ``cgroup.procs`` each lifts or
 leaves it (all measured). What the bash tool's watch can and cannot observe of
 that is listed at :class:`BashScopeWatch`. Its MemoryMax is
-:func:`scope_ceiling` of the stated budget: x1.25, at least +512 MiB, and never
-above half of physical RAM (that cap wins).
+:func:`scope_ceiling` of the stated budget, never above half of physical RAM
+(that cap wins): x1.25, at least +512 MiB, where a userspace guard owns the
+budget (run_bounded in the command, the bash tool's guard), and the budget
+itself where nothing does (a bare ``heavy run``; see :func:`resolve_limits`).
 
 Without a scope (macOS, CI runners and containers with no user bus,
 ``systemd-run`` missing or failing to start, ``LOCAL_OPERATOR_HEAVY_SCOPE=off``)
@@ -127,9 +129,9 @@ EXIT_TEARDOWN_UNPROVEN = 82
 
 #: The budget when the caller stated no ceiling at all. 6000 MiB is the ceiling
 #: node-2's cohort runs used (peaks 1.66-4.68 GB for <=235 files; 243 files
-#: hit oom-kill at 6000M, which is the point of a ceiling). Like every stated
-#: budget it reaches MemoryMax through :func:`scope_ceiling` (x1.25, capped at
-#: half of physical RAM).
+#: hit oom-kill at 6000M, which is the point of a ceiling). No guard owns it,
+#: so it IS the scope's MemoryMax (no headroom, still capped at half of
+#: physical RAM): see :func:`resolve_limits`.
 DEFAULT_MEMORY_MAX_MB = 6000
 
 #: RuntimeMaxSec when the caller states neither ``--runtime-max`` nor a
@@ -260,10 +262,16 @@ class Limits:
     memory_max_mb: int | None
     runtime_max_s: int
     memory_source: str
+    #: MiB; the stated budget ``memory_max_mb`` was derived from (equal to it
+    #: where no userspace guard owns the budget, see :func:`resolve_limits`).
+    #: None when unknown (a hand-built ``Limits``) or the guard is disabled.
+    memory_budget_mb: int | None = None
 
 
 #: The release owner's ceiling rule (PR #5026), in ONE place for ``heavy run``
-#: and the bash tool: the scope's MemoryMax is the BUDGET x 1.25, at least the
+#: and the bash tool: where a userspace guard owns the budget (run_bounded, the
+#: bash tool's; :func:`resolve_limits` says which routes) the scope's MemoryMax
+#: is the BUDGET x 1.25, at least the
 #: budget + 512 MiB, and NEVER above half of this host's physical RAM. The
 #: half-RAM cap wins over the headroom: a budget past it gets a scope BELOW the
 #: budget (the call is clamped and its result says so). The headroom exists
@@ -298,8 +306,14 @@ def _host_total_mb() -> int | None:
     return _total_memory_mb()
 
 
-def scope_ceiling(budget_mb: float, *, total_mb: int | None | bool = True) -> ScopeCeiling:
+def scope_ceiling(
+    budget_mb: float, *, total_mb: int | None | bool = True, headroom: bool = True
+) -> ScopeCeiling:
     """The scope MemoryMax for ``budget_mb``: see :data:`SCOPE_HEADROOM_FACTOR`.
+
+    ``headroom=False`` is for a budget no userspace guard owns (a bare ``heavy
+    run``, see :func:`resolve_limits`): the limit is then the budget itself,
+    still never above half of RAM.
 
     ``total_mb=True`` (the default) measures the host; an int is a measured
     total; None means unmeasurable, and the limit is then the headroom alone
@@ -315,10 +329,14 @@ def scope_ceiling(budget_mb: float, *, total_mb: int | None | bool = True) -> Sc
     if not math.isfinite(budget_mb) or budget_mb <= 0:
         raise ValueError(f"budget must be finite and positive, got {budget_mb!r}")
     budget = max(1, int(budget_mb))
-    headroom = max(math.ceil(budget * SCOPE_HEADROOM_FACTOR), budget + SCOPE_HEADROOM_MIN_MB)
+    widened = (
+        max(math.ceil(budget * SCOPE_HEADROOM_FACTOR), budget + SCOPE_HEADROOM_MIN_MB)
+        if headroom
+        else budget
+    )
     total = _host_total_mb() if total_mb is True else total_mb
     cap = int(total * SCOPE_RAM_FRACTION) if isinstance(total, int) and total > 0 else None
-    limit = headroom if cap is None else max(1, min(headroom, cap))
+    limit = widened if cap is None else max(1, min(widened, cap))
     return ScopeCeiling(budget_mb=budget, limit_mb=limit, cap_mb=cap)
 
 
@@ -385,8 +403,11 @@ def resolve_limits(
     neither is stated does :data:`DEFAULT_MEMORY_MAX_MB` apply. A runner nested
     in a shell string (``sh -c '…run_bounded…'``, a driver script) is not
     parsed: that caller gets the default. The figure found is the BUDGET; the
-    returned ``memory_max_mb`` is :func:`scope_ceiling` of it (headroom, never
-    above half of physical RAM); a deliberately disabled guard stays None.
+    returned ``memory_max_mb`` is :func:`scope_ceiling` of it, with headroom
+    only where run_bounded's guard owns that budget (``memory_source``
+    ``run_bounded*``) and the budget itself otherwise (``inherited``,
+    ``default``), never above half of physical RAM; a deliberately disabled
+    guard stays None.
 
     RuntimeMaxSec: an explicit caller bound always wins, in either direction.
     ``runtime_max`` (``heavy run --runtime-max``) first; else a run_bounded
@@ -407,6 +428,12 @@ def resolve_limits(
     if inherited:
         if explicit:
             memory, source = min(explicit, inherited), "run_bounded+inherited"
+        elif runner_args is not None and explicit is None:
+            # run_bounded with no --memory-mb guards the inherited ceiling
+            # itself (scripts/run_bounded.py `_memory_budget`), so its guard
+            # owns this budget. (`--memory-mb 0` under a positive inherited
+            # ceiling is refused by run_bounded and stays plain "inherited".)
+            memory, source = inherited, "run_bounded+inherited"
         else:
             memory, source = inherited, "inherited"
     elif explicit is not None:
@@ -415,11 +442,35 @@ def resolve_limits(
         memory, source = None, "inherited"
     else:
         memory, source = DEFAULT_MEMORY_MAX_MB, "default"
+    budget = memory
     if memory is not None:
-        # The stated figure is the run's BUDGET; the scope gets the shared
-        # ceiling rule (headroom, capped at half of RAM). The inner runner's
-        # own sampled guard still reads the budget it was given.
-        memory = scope_ceiling(memory).limit_mb
+        # The stated figure is the run's BUDGET. Headroom over it (the shared
+        # ceiling rule) is right ONLY where a userspace guard owns that budget
+        # and the kernel limit is its backstop for what the sampler cannot see
+        # (page cache, tmpfs/shm). Release owner's ruling (#5026 follow-up):
+        # where nothing owns the budget, the kernel limit IS the budget.
+        # Measured on 0.118.44 before this: a bare `heavy run` with a 300 MiB
+        # env budget let a 420 MiB allocation finish and OOM-killed a 900 MiB
+        # one only at 812 MiB; the 6000 MiB default became 7500 on a 16 GiB
+        # node with no swap, i.e. the caller's number was silently widened.
+        #
+        # Which routes are guarded, and how this function can tell:
+        # * run_bounded in argv (`run_bounded*` sources): its sampled guard IS
+        #   the payload heavy run execs inside the scope, so it wraps
+        #   everything the scope contains. Headroom.
+        # * The bash tool's guard: that route never comes through here; the
+        #   bash tool builds its own Limits from the Budget it enforces
+        #   (tools/builtin.py `_plan_bash_scope`, source "bash-budget").
+        #   Headroom there, unchanged.
+        # * LOCAL_OPERATOR_RESOLVED_MEMORY_MB alone ("inherited"): the bash
+        #   guard exports it, but every descendant inherits it, including a
+        #   detached `heavy run` the guard no longer samples, and any agent
+        #   can set it. It says how much, never who enforces it, so it must
+        #   not grant MORE than itself. No headroom. A heavy run the bash
+        #   guard does still wrap gets the stricter limit: the safe direction.
+        # * Nothing stated ("default"): no guard at all. No headroom.
+        guarded = source.startswith("run_bounded")
+        memory = scope_ceiling(memory, headroom=guarded).limit_mb
     runtime = DEFAULT_RUNTIME_MAX_S
     timeout = _nonnegative_float(_option(runner_args, "--timeout")) if runner_args else None
     if runtime_max is not None:
@@ -429,7 +480,12 @@ def resolve_limits(
         grace = _nonnegative_float(_option(runner_args or [], "--grace"))
         grace = RUN_BOUNDED_DEFAULT_GRACE_S if grace is None else grace
         runtime = int(timeout + grace + RUN_BOUNDED_MARGIN_S + 0.999)
-    return Limits(memory_max_mb=memory, runtime_max_s=runtime, memory_source=source)
+    return Limits(
+        memory_max_mb=memory,
+        runtime_max_s=runtime,
+        memory_source=source,
+        memory_budget_mb=budget,
+    )
 
 
 # -- probe ----------------------------------------------------------------------
@@ -1683,6 +1739,7 @@ def run(
     found = scope_probe if scope_probe is not None else probe()
     base: dict[str, Any] = {
         "memory_max_mb": limits.memory_max_mb,
+        "memory_budget_mb": limits.memory_budget_mb,
         "memory_source": limits.memory_source,
     }
     if received:

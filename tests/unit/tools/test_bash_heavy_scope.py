@@ -286,6 +286,32 @@ def test_heavy_memory_mb_zero_gets_the_budget_as_its_ceiling(fake: FakeSystemd) 
     assert (result.details or {})["heavy_scope_memory_budget_mb"] == mem
 
 
+def test_bash_guard_route_keeps_the_headroom_a_bare_heavy_run_no_longer_gets(
+    fake: FakeSystemd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5026 follow-up: the bash tool's sampled guard owns this call's budget, so
+    its scope keeps the shared headroom (300 -> 812 MiB) even where the runtime
+    itself inherited a 300 MiB env budget, which is what makes a BARE ``heavy
+    run``'s limit the budget itself (heavy_scope.resolve_limits)."""
+    from local_operator import memory_guard
+
+    monkeypatch.setenv(memory_guard.RESOLVED_MEMORY_MB_ENV, "300")
+    bare = heavy_scope.resolve_limits(["python3", "alloc.py"])
+    assert (bare.memory_max_mb, bare.memory_source) == (300, "inherited")
+    result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 300})
+    limit = heavy_scope.scope_ceiling(300, total_mb=_HOST_MB).limit_mb
+    assert limit == 812
+    (call,) = fake.calls()
+    assert f"MemoryMax={limit}M" in call["argv"]
+    details = result.details or {}
+    assert (details["heavy_scope_memory_max_mb"], details["heavy_scope_memory_budget_mb"]) == (
+        limit,
+        300,
+    )
+    (row,) = _releases()
+    assert (row["memory_max_mb"], row["memory_budget_mb"]) == (limit, 300)
+
+
 def test_memory_master_switch_off_means_no_scope(fake: FakeSystemd) -> None:
     _set("bash.memory.enabled", False)
     result = _run({"command": "echo ran" + HEAVY_TAIL, "memory_mb": 2048})

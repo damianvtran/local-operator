@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -311,58 +312,126 @@ def test_unlimited_memory_is_infinity_and_swap_is_still_zero() -> None:
     assert "MemoryMax=infinity" in argv and "MemorySwapMax=0" in argv
 
 
+# Each row: (budget, memory_source, headroom). Headroom only where run_bounded's
+# guard owns the budget (`run_bounded*`); a bare env budget ("inherited") and
+# the default have no guard, so the kernel limit IS the budget (#5026 follow-up).
 @pytest.mark.parametrize(
     ("argv", "inherited", "expected"),
     [
-        (["make", "test"], None, (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default")),
+        (["make", "test"], None, (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False)),
         (
             [".venv/bin/python", "scripts/run_bounded.py", "--memory-mb", "6800", "--", "pytest"],
             None,
-            (6800, "run_bounded"),
+            (6800, "run_bounded", True),
         ),
         (
             ["python", "/x/run_bounded.py", "--memory-mb=8000", "--", "pytest"],
             None,
-            (8000, "run_bounded"),
+            (8000, "run_bounded", True),
         ),
-        (["make", "test"], "3926", (3926, "inherited")),
+        (["make", "test"], "3926", (3926, "inherited", False)),
+        # run_bounded with no --memory-mb guards the inherited ceiling itself.
+        (["python", "run_bounded.py", "--", "x"], "3926", (3926, "run_bounded+inherited", True)),
         # An explicit flag may tighten, never widen or disable, an inherited ceiling.
         (
             ["python", "run_bounded.py", "--memory-mb", "2400", "--", "x"],
             "3926",
-            (2400, "run_bounded+inherited"),
+            (2400, "run_bounded+inherited", True),
         ),
         (
             ["python", "run_bounded.py", "--memory-mb", "9000", "--", "x"],
             "3926",
-            (3926, "run_bounded+inherited"),
+            (3926, "run_bounded+inherited", True),
         ),
-        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], "3926", (3926, "inherited")),
+        # run_bounded refuses `--memory-mb 0` under a positive inherited ceiling,
+        # so no guard runs: the inherited budget is the limit.
+        (
+            ["python", "run_bounded.py", "--memory-mb", "0", "--", "x"],
+            "3926",
+            (3926, "inherited", False),
+        ),
         # Deliberately disabled with no inherited ceiling: no MemoryMax.
-        (["python", "run_bounded.py", "--memory-mb", "0", "--", "x"], None, (None, "run_bounded")),
+        (
+            ["python", "run_bounded.py", "--memory-mb", "0", "--", "x"],
+            None,
+            (None, "run_bounded", True),
+        ),
         # The payload's own flags after run_bounded's `--` are not the runner's.
         (
             ["python", "run_bounded.py", "--", "tool", "--memory-mb", "1"],
             None,
-            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default"),
+            (heavy_scope.DEFAULT_MEMORY_MAX_MB, "default", False),
         ),
     ],
 )
 def test_memory_max_reuses_the_callers_ceiling(
     argv: list[str],
     inherited: str | None,
-    expected: tuple[int | None, str],
+    expected: tuple[int | None, str, bool],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The stated figure is the BUDGET; MemoryMax is the shared ceiling rule of it."""
+    """The stated figure is the BUDGET; MemoryMax gets headroom only where a guard owns it."""
     from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
 
     monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 32768)
     environ = {RESOLVED_MEMORY_MB_ENV: inherited} if inherited is not None else {}
     limits = heavy_scope.resolve_limits(argv, environ)
-    budget, source = expected
-    scope = None if budget is None else heavy_scope.scope_ceiling(budget, total_mb=32768).limit_mb
+    budget, source, headroom = expected
+    scope = (
+        None
+        if budget is None
+        else heavy_scope.scope_ceiling(budget, total_mb=32768, headroom=headroom).limit_mb
+    )
     assert (limits.memory_max_mb, limits.memory_source) == (scope, source)
+    assert limits.memory_budget_mb == budget
+
+
+def test_a_budget_no_guard_owns_is_the_kernel_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5026 follow-up: the 0.118.44 measurements, as unit cells on a 16 GiB host.
+
+    A bare ``heavy run`` with a 300 MiB env budget got an 812 MiB scope, and the
+    6000 MiB default got 7500: the caller's number, silently widened. Where
+    run_bounded's guard owns the same budget, the headroom stays.
+    """
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 16384)
+    bare = heavy_scope.resolve_limits(["python3", "alloc.py"], {RESOLVED_MEMORY_MB_ENV: "300"})
+    assert (bare.memory_max_mb, bare.memory_budget_mb, bare.memory_source) == (
+        300,
+        300,
+        "inherited",
+    )
+    default = heavy_scope.resolve_limits(["make", "test"], {})
+    assert (default.memory_max_mb, default.memory_budget_mb, default.memory_source) == (
+        6000,
+        6000,
+        "default",
+    )
+    guarded = heavy_scope.resolve_limits(
+        ["python", "scripts/run_bounded.py", "--memory-mb", "300", "--", "python3", "alloc.py"],
+        {RESOLVED_MEMORY_MB_ENV: "300"},
+    )
+    assert (guarded.memory_max_mb, guarded.memory_budget_mb, guarded.memory_source) == (
+        heavy_scope.scope_ceiling(300, total_mb=16384).limit_mb,
+        300,
+        "run_bounded+inherited",
+    )
+    assert guarded.memory_max_mb == 812
+
+
+def test_the_release_row_names_budget_limit_and_route() -> None:
+    """The row is honest: ``memory_max_mb`` the kernel limit, the budget beside it."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    limits = heavy_scope.resolve_limits(["true"], {RESOLVED_MEMORY_MB_ENV: "300"})
+    # Cancelled before spawn: the row's ceiling fields with no process at all
+    # (an uncontained run records none, since none was applied).
+    outcome, _, _ = _run(["true"], limits=limits, received=[signal.SIGTERM])
+    assert outcome.audit["result"] == "cancelled"
+    assert outcome.audit["memory_max_mb"] == 300
+    assert outcome.audit["memory_budget_mb"] == 300
+    assert outcome.audit["memory_source"] == "inherited"
 
 
 # -- the shared ceiling rule (PR #5026, release owner): x1.25, >= +512, <= RAM/2 ---
@@ -392,11 +461,27 @@ def test_scope_ceiling_refuses_what_must_never_reach_systemd_run(bad: Any) -> No
         heavy_scope.scope_ceiling(bad, total_mb=16384)
 
 
-def test_heavy_runs_default_uses_the_shared_rule(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``heavy run``'s DEFAULT_MEMORY_MAX_MB goes through the same rule (node2: 4907)."""
-    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: 9814)
+@pytest.mark.parametrize(("total", "limit"), [(9814, 4907), (16384, 6000), (32768, 6000)])
+def test_heavy_runs_default_is_its_limit_under_the_half_ram_cap(
+    total: int, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``heavy run``'s DEFAULT_MEMORY_MAX_MB has no guard, so no headroom (16 GiB:
+    6000, not 7500); the half-RAM cap still wins (node2: 4907)."""
+    monkeypatch.setattr(heavy_scope, "_host_total_mb", lambda: total)
     limits = heavy_scope.resolve_limits(["make", "test"], {})
-    assert limits.memory_max_mb == 4907 and limits.memory_source == "default"
+    assert limits.memory_max_mb == limit and limits.memory_source == "default"
+
+
+@pytest.mark.parametrize(
+    ("budget", "total", "limit"),
+    [(300, 16384, 300), (6000, 16384, 6000), (6000, 9814, 4907), (10_000_000, 16384, 8192)],
+)
+def test_scope_ceiling_without_headroom_is_the_budget_capped(
+    budget: int, total: int, limit: int
+) -> None:
+    ceiling = heavy_scope.scope_ceiling(budget, total_mb=total, headroom=False)
+    assert (ceiling.budget_mb, ceiling.limit_mb, ceiling.cap_mb) == (budget, limit, total // 2)
+    assert ceiling.clamped is (budget > total // 2)
 
 
 def test_system_binary_never_reads_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1345,6 +1430,125 @@ def test_real_scope_memory_ceiling_ends_in_oom_kill() -> None:
     if source == heavy_scope.PEAK_KERNEL:
         # memory.events was read with the final peak, after the kill.
         assert outcome.audit["oom_kills"] >= 1
+
+
+#: Touches ~420 MiB in 20 MiB steps and logs each completed step, so the kill
+#: point is visible; then holds the peak long enough for a sampled guard to see it.
+_STEP_ALLOCATOR = (
+    "import sys, time\n"
+    "log = open(sys.argv[1], 'a', buffering=1)\n"
+    "held = []\n"
+    "for step in range(1, 22):\n"
+    "    b = bytearray(20 * 1024 * 1024)\n"
+    "    for i in range(0, len(b), 4096): b[i] = 1\n"
+    "    held.append(b)\n"
+    "    log.write(f'{step * 20}\\n')\n"
+    "    time.sleep(0.1)\n"
+    "time.sleep(15)\n"
+    "log.write('done\\n')\n"
+)
+
+
+def _bare_lop_on_path(env: dict[str, str], tmp_path: Path) -> dict[str, str]:
+    """A scratch ``lop`` first on PATH that execs THIS tree's CLI.
+
+    The real entry an operator types (``lop services heavy run``), resolved from
+    PATH, but running the code under test (``PYTHONPATH`` is the tree), through
+    ``heavy_outer_scope`` so a suite already inside a ``lop-heavy-*`` scope does
+    not make the child decline to nest one.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "lop"
+    wrapper.write_text(
+        "#!/bin/sh\nexec " + shlex.join(heavy_outer_scope.lop_argv()[:-1]) + ' -- "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return {**env, "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}"}
+
+
+def _steps(log: Path) -> tuple[int, bool]:
+    lines = log.read_text().split() if log.exists() else []
+    return max((int(x) for x in lines if x.isdigit()), default=0), "done" in lines
+
+
+@needs_scope
+def test_real_bare_heavy_run_env_budget_is_the_kernel_limit(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """#5026 follow-up, real path: a bare ``lop services heavy run`` with only a
+    300 MiB env budget is OOM-killed by the kernel AT 300 MiB. On 0.118.44 its
+    scope was 812 MiB and the 420 MiB allocation completed."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    env = _bare_lop_on_path(env, tmp_path)
+    env[RESOLVED_MEMORY_MB_ENV] = "300"
+    log = tmp_path / "steps"
+    proc = subprocess.Popen(
+        ["lop", "services", "heavy", "run", "--", sys.executable, "-c", _STEP_ALLOCATOR, str(log)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=90)
+    finally:
+        _reap(proc)
+    reached, done = _steps(log)
+    assert proc.returncode == 128 + signal.SIGKILL, err
+    # Killed before its touched memory passed the budget (the interpreter's own
+    # few MiB count too, so the last whole step logged is below 300).
+    assert not done and 200 <= reached < 300, (reached, err)
+    row = _events("release")[-1]
+    assert row["contained"] == "scope" and row["result"] == "oom-kill", row
+    assert (row["memory_max_mb"], row["memory_budget_mb"], row["memory_source"]) == (
+        300,
+        300,
+        "inherited",
+    )
+    assert row["oom_kills"] == 1
+    if row.get("peak_source") == heavy_scope.PEAK_KERNEL:
+        assert row["memory_peak_bytes"] <= 300 * _MIB
+
+
+@needs_scope
+def test_real_heavy_run_through_run_bounded_keeps_the_headroom(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """The same 300 MiB budget owned by run_bounded's guard keeps the shared
+    ceiling (812 MiB on any host with >= 1624 MiB of RAM): the payload passes
+    300 MiB, and run_bounded's sampled guard, not the kernel, stops it."""
+    from local_operator.memory_guard import RESOLVED_MEMORY_MB_ENV
+
+    env = _bare_lop_on_path(env, tmp_path)
+    env[RESOLVED_MEMORY_MB_ENV] = "300"
+    log = tmp_path / "steps"
+    runner = [sys.executable, str(ROOT / "scripts" / "run_bounded.py"), "--memory-mb", "300"]
+    proc = subprocess.Popen(
+        ["lop", "services", "heavy", "run", "--", *runner, "--timeout", "120", "--"]
+        + [sys.executable, "-c", _STEP_ALLOCATOR, str(log)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=90)
+    finally:
+        _reap(proc)
+    reached, done = _steps(log)
+    assert proc.returncode == 128 + signal.SIGKILL, out + err
+    assert "cause=memory-policy" in out + err
+    assert not done and 300 <= reached < 420, (reached, out + err)
+    row = _events("release")[-1]
+    assert row["contained"] == "scope" and row["result"] != "oom-kill", row
+    assert row["memory_max_mb"] == heavy_scope.scope_ceiling(300).limit_mb
+    assert row["memory_budget_mb"] == 300
+    assert row["memory_source"] == "run_bounded+inherited"
+    assert not row.get("oom_kills")
 
 
 @needs_scope
