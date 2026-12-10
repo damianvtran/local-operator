@@ -102,6 +102,16 @@ _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
 #: #4147 the walker read it as a program name and kept the old value, so
 #: ``L=<pad>/x; L+=/../../..; rm -rf "$L"`` ranked the pad (LOW).
 _APPEND_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+=")
+#: ``NAME[SUBSCRIPT]=`` / ``+=``: an array element assignment on its own, but
+#: in front of a command bash rejects it and still runs the command.
+_SUBSCRIPT_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[[^\]]*\]\+?=")
+#: Bash reads ``NAME[`` to its ``]`` as ONE word, blanks and operators
+#: included (``a[1 + 1]=3``, ``a[1;2]=3``); this walker's word and segment
+#: splitting cuts it into an opening ``NAME[…`` and a closing ``…]=…`` piece.
+_SUBSCRIPT_OPEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*$")
+_SUBSCRIPT_TAIL_RE = re.compile(r"^[^\[\]=]*\]\+?=")
+#: How far ahead an opened subscript is looked for its closing word.
+_SUBSCRIPT_SPAN = 64
 #: Words that may open a segment without being its program.
 _PREFIX_WORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "("})
 _DECLARE_WORDS = frozenset({"export", "declare", "typeset", "local", "readonly"})
@@ -2355,6 +2365,71 @@ def _peel_subshell_keyword(text: str) -> str:
     if model is not None and peeled != text:
         model.engaged = True
     return peeled
+
+
+#: Words that open a compound command; after ``coproc`` (with or without a
+#: NAME) they make the coprocess a compound body rather than a simple command.
+_COMPOUND_OPENER = r"(?:\{\s|\(|(?:case|for|select|while|until|if|\[\[)(?:\s|$))"
+#: ``coproc`` in command position: after any reserved words or group openers
+#: that may lead the piece, plus its NAME when a compound command follows.
+_COPROC_RE = re.compile(
+    r"^((?:(?:then|do|else|elif|if|while|until|!|\{|time(?:\s+-p)?(?:\s+--)?)\s+|\(\s*)*)coproc\s+"
+    rf"(?:[A-Za-z_][A-Za-z0-9_]*\s+(?={_COMPOUND_OPENER}))?"
+)
+_COMPOUND_OPENER_RE = re.compile(_COMPOUND_OPENER)
+
+
+def _peel_coproc(text: str) -> tuple[str, bool] | None:
+    """``coproc [NAME] BODY`` -> ``(BODY, simple)``; ``None`` for no coproc.
+
+    Bash runs a coprocess's command in a child shell, asynchronously, like a
+    ``&`` job. Before this the walker read ``coproc`` as an unknown program and
+    its command as opaque arguments, so ``coproc <delete>`` ranked LOW. Peeling
+    the keyword (and NAME, which bash allows only before a compound command)
+    lets the body be walked like any other command. ``simple`` is True for a
+    one-piece simple command, which the caller isolates like a ``&`` job; a
+    compound body spans several pieces and is walked in place, so its cd may
+    reach later pieces — over-ranking only, and the BASE-model pass of
+    ``resolve_command`` (which skips this peel) is unioned in, so no target the
+    old reading ranked is lost.
+    """
+    model = _CWD_MODEL.get()
+    if model is not None and model.base:
+        return None
+    match = _COPROC_RE.match(text.lstrip())
+    if match is None:
+        return None
+    if model is not None:
+        model.engaged = True
+    body = text.lstrip()[match.end() :]
+    return match.group(1) + body, not _COMPOUND_OPENER_RE.match(body)
+
+
+def _subscript_assignment_words(words: Sequence[Expanded]) -> int:
+    """How many leading ``words`` form one ``NAME[SUBSCRIPT]=VALUE`` word; 0 if none.
+
+    No command is named like a subscripted assignment or a piece of one, so
+    reading such words as an (invalid) prefix assignment only ever moves the
+    program position onto the command bash really runs: a whole ``a[1]=3``; an
+    opening ``a[1`` with the word that closes it (``a[1 + 1]=3``), or alone
+    when a redirect swallowed the close (``a[1>2]=3``); a closing ``2]=3``
+    that starts a piece the segment splitter cut at ``;``/``&``/``|``.
+    """
+    first = words[0].text
+    if _SUBSCRIPT_ASSIGN_RE.match(first) or _SUBSCRIPT_TAIL_RE.match(first):
+        return 1
+    if not _SUBSCRIPT_OPEN_RE.match(first):
+        return 0
+    for at in range(1, min(len(words), _SUBSCRIPT_SPAN)):
+        if "]" in words[at].text:
+            return at + 1 if _SUBSCRIPT_TAIL_RE.match(words[at].text) else 1
+    return 1
+
+
+def _coproc_compound(text: str) -> str:
+    """``text`` with a leading ``coproc [NAME]`` peeled when its body is compound."""
+    peeled = _peel_coproc(text)
+    return peeled[0] if peeled is not None and not peeled[1] else text
 
 
 def _strip_grouping(text: str) -> str:
@@ -4623,6 +4698,10 @@ class _Walker:
             if self.case_argv and startup_code:
                 self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
+        # A compound coprocess body (``coproc NAME { …; }``, ``coproc case …``)
+        # is peeled here, before the case-arm passes below read its keywords;
+        # a simple one is peeled and isolated in ``_walk_pieces``.
+        pieces = [(_coproc_compound(text), flag, op) for text, flag, op in pieces]
         # R7-1/R8, structural: if the text ends inside a construct the ONE
         # shared scanner tracks (quote, ``$(``, ``${``, backtick, heredoc), its
         # segments are a guess. A delete word anywhere then fails toward
@@ -4655,6 +4734,16 @@ class _Walker:
         definitions: dict[int, _FunctionDef] = {}
         if self.functions is not None:
             pieces, owned_bodies, definitions = _collapse_definitions(pieces, owned_bodies)
+        # A ``coproc`` body is a command like any other (``_peel_coproc``);
+        # a simple one runs in a child shell, so it is isolated like ``&``.
+        coproc_jobs: set[int] = set()
+        pieces = list(pieces)
+        for at, (piece_text, piece_flag, piece_op) in enumerate(pieces):
+            peeled = _peel_coproc(piece_text) if at not in definitions else None
+            if peeled is not None:
+                pieces[at] = (peeled[0], piece_flag, piece_op)
+                if peeled[1]:
+                    coproc_jobs.add(at)
         # R3-1: what each pipeline stage writes to its stdout is the NEXT
         # stage's stdin. A heredoc/herestring bound to an upstream stage
         # (``cat <<EOF | bash``) is therefore the script a pipe-fed shell runs.
@@ -4758,7 +4847,7 @@ class _Walker:
             for _ in range(brace_opens):
                 group_bodies.append([])
             nxt_piped = index + 1 < len(pieces) and piped_in[index + 1]
-            isolated = piped or nxt_piped or op == "&"
+            isolated = piped or nxt_piped or op == "&" or index in coproc_jobs
             heredocs = owned_bodies[index]
             # The whole pipeline's text, so a pipe-fed shell can ask whether
             # anything upstream names a delete (S2-2).
@@ -5326,15 +5415,63 @@ class _Walker:
                     _masked_credential_text(expand(raw, st.env, st.home), st.credential_paths)
                 )
         # Leading prefix words and assignments.
-        while words and words[0].text in _PREFIX_WORDS and not words[0].opaque:
+        model = _CWD_MODEL.get()
+        # The two readings below are new; the BASE-model pass of
+        # ``resolve_command`` keeps the old one and is unioned in, so a
+        # directory change they now see can only add targets, never drop one.
+        new_model = model is None or not model.base
+        lead = 0  # words consumed so far; each keyword is one raw word
+        while words and not words[0].opaque:
+            if words[0].text in _PREFIX_WORDS:
+                words = words[1:]
+                lead += 1
+                continue
+            if not (
+                new_model
+                and words[0].text == "time"
+                and lead < len(raw_words)
+                and [(p.kind, p.text) for p in raw_words[lead].parts] == [("bare", "time")]
+            ):
+                break
+            # ``time [-p] [--] cd DIR``: ``time`` is a reserved word timing the
+            # pipeline after it (only when unquoted, in command position), so a
+            # lone ``cd`` under it still moves THIS shell. It used to be peeled
+            # only as a wrapper after the ``cd`` check below, so a later
+            # relative delete was ranked against the old directory.
+            if model is not None:
+                model.engaged = True
             words = words[1:]
+            lead += 1
+            for option in ("-p", "--"):
+                if words and words[0].text == option:
+                    words = words[1:]
+                    lead += 1
         raw_assigns: list[str] = []
         assign_words: list[Expanded] = []
-        while words and (_ASSIGN_RE.match(words[0].text) or _APPEND_RE.match(words[0].text)):
-            stored = self._stored_assignment(words[0])
-            raw_assigns.append(stored.text)
-            assign_words.append(stored)
-            words = words[1:]
+        subscripted: list[str] = []
+        while words:
+            if _ASSIGN_RE.match(words[0].text) or _APPEND_RE.match(words[0].text):
+                stored = self._stored_assignment(words[0])
+                raw_assigns.append(stored.text)
+                assign_words.append(stored)
+                words = words[1:]
+                continue
+            taken = _subscript_assignment_words(words) if new_model else 0
+            if not taken:
+                break
+            # ``a[1]=3 CMD``: a subscripted name is no valid prefix assignment,
+            # so bash reports "not a valid identifier" and still runs CMD (a
+            # bare ``a[1]=3`` sets an array element). The word used to read as
+            # the program, hiding CMD in its arguments. It binds nothing the
+            # walker models, so the array name just becomes unknowable.
+            if model is not None:
+                model.engaged = True
+            array = _NAME_RE.match(words[0].text)
+            if array is not None and words[0].text[array.end() :].startswith("["):
+                subscripted.append(array.group(0))
+            words = words[taken:]
+        for var in subscripted:
+            self._invalidate(var)
         if not words:
             # A bare assignment segment sets a shell variable for what follows.
             for w in assign_words:
