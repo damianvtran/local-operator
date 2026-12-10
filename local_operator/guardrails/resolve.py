@@ -5304,6 +5304,7 @@ class _Walker:
                 if body.strip() and body.strip() not in _EMPTY_BODIES:
                     self._isolated_walk(body, depth + 1)
         self._walk_heredoc_substitutions(redirects, heredocs or [], depth)
+        self._walk_redirect_process_substitutions(redirects, depth)
         herestrings: list[str] = []
         for op, raw in redirects:
             if op in (">", ">|", ">>", ">&", "<>"):
@@ -6158,6 +6159,38 @@ class _Walker:
                     for body in exp.substitutions:
                         if body.strip() and body.strip() not in _EMPTY_BODIES:
                             self._isolated_walk(body, depth + 1)
+
+    def _walk_redirect_process_substitutions(
+        self, redirects: list[tuple[str, _RawWord]], depth: int
+    ) -> None:
+        """Walk the commands a process substitution in a REDIRECT target runs.
+
+        ``> >(…)``, ``2> >(…)``, ``< <(…)``, ``<<< <(…)``: bash runs the body as
+        a command exactly as it does for an operand (``tee >(…)``), and the
+        target becomes a ``/dev/fd`` path. :func:`expand_one` records the body
+        in ``substitutions`` either way, but redirect words were only expanded
+        for their target path (skipped as ``/dev/…``), so the body was never
+        classified and ``printf x > >(rm -rf ~)`` ranked LOW. Each body is
+        walked here like an operand's, in a child shell, so it gets its own
+        tier. Heredoc delimiters (``<<``/``<<-``) are not expanded by bash and
+        are skipped. A body the scanner could not balance, or whose own text
+        ends inside a quote/substitution, is unknowable: it is still walked
+        (it may name a target) and also kept as an opaque reason, so it ranks
+        at least HIGH and never LOW.
+        """
+        for op, raw in redirects:
+            if op in ("<<", "<<-"):
+                continue
+            bodies = [part.text for part in raw.parts if part.kind == "proc"]
+            if not bodies:
+                continue
+            if raw.broken or any(lex(body).open for body in bodies):
+                self.result.opaque_reasons.append(
+                    "process substitution in a redirect target could not be parsed"
+                )
+            for body in bodies:
+                if body.strip() and body.strip() not in _EMPTY_BODIES:
+                    self._isolated_walk(body, depth + 1)
 
     def _walk_stdin_bodies(self, heredocs: list[str], herestrings: list[str], depth: int) -> None:
         for body in list(herestrings) + list(heredocs):
