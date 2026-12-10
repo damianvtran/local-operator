@@ -4457,6 +4457,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "(after it they would attach to the new file); never sessions/",
     ),
     (
+        "local_operator/library/metadata.py::drop_foreign_siblings",
+        "<path>.unlink",
+        "removes only the -wal/-shm siblings of <config>/library/library.sqlite3, and "
+        "only when the opened file is not in WAL mode, asked under its exclusive lock "
+        "(they then belong to a file that path used to name); never sessions/",
+    ),
+    (
         "local_operator/library/store.py::LibraryStore._clean_stale_rebuilds",
         "<path>.unlink",
         "removes another process's crashed database-rebuild temp file beside "

@@ -260,8 +260,9 @@ def drop_foreign_siblings(connection: sqlite3.Connection, path: Path) -> None:
 
     WHY. Both stores heal a database that was removed under a live process, and
     removing ``library.sqlite3`` leaves its ``-shm`` (and ``-wal``) behind for as
-    long as any handle on the OLD file is open: the idle keeper above, or a
-    worker thread mid-transaction. SQLite finds both siblings by NAME, so the
+    long as any handle on the OLD file is open (the idle keeper above, or a
+    worker thread mid-transaction) and, as observed in review, after the last
+    such handle has closed as well. SQLite finds both siblings by NAME, so the
     switch to WAL on the recreated file opened the old file's ``-shm`` as its own
     wal-index while those handles still had it mapped. The lock that keeps a
     wal-index consistent is tracked per inode inside one process, so it excluded
@@ -292,12 +293,20 @@ def drop_foreign_siblings(connection: sqlite3.Connection, path: Path) -> None:
     every other row of the file that was deleted, and an open item rather than
     something this guard fixes.
 
-    NOT COVERED, by construction: a handle opened on the old file that has not
-    yet run a statement finds its siblings by name on first use, and a path
-    replaced AGAIN between this handle's open and the unlink would aim the
-    unlink at a third file. Both windows are a few statements wide and need a
-    second removal inside them; closing them needs the file's identity, which
-    ``sqlite3`` does not expose.
+    NOT COVERED, by construction, and each a few statements wide:
+
+    * a handle opened on the old file that has not yet run a statement finds its
+      siblings by name on first use, so it can still attach to the new file's;
+    * ONE removal between this handle's open and the unlink is enough to aim the
+      unlink at another file: this handle has just created the file (not WAL)
+      and not bootstrapped it yet, the path is replaced, another connection
+      takes the replacement to WAL, and the unlink below then removes the
+      replacement's LIVE siblings. The lock does not help, because it is held on
+      the file this handle opened and the unlink goes by path. Before this guard
+      the same interleave was the adoption defect itself, so the window is not
+      new.
+
+    Closing either needs the file's identity, which ``sqlite3`` does not expose.
     """
     if _journal_mode(connection) == "wal":
         return

@@ -18,7 +18,9 @@ from typing import Any
 
 import pytest
 
-from local_operator.library import indexer, service
+from local_operator.library import indexer
+from local_operator.library import metadata as library_metadata
+from local_operator.library import service
 from local_operator.library.metadata import MetadataStore
 from local_operator.library.store import (
     STATE_LAST_RECONCILE,
@@ -1100,6 +1102,63 @@ def test_a_bootstrap_over_a_live_wal_database_keeps_its_uncheckpointed_rows(
         assert names(root) == {"first.txt"}
     finally:
         holder.close()
+
+
+def test_a_switch_that_lands_before_the_lock_keeps_its_wal(tmp_path, monkeypatch) -> None:
+    """The answer that licenses the unlink is the one read UNDER the exclusive lock.
+
+    Forced interleave, no thread and no sleep: the bootstrap's first, unlocked
+    look at a fresh file says "not WAL"; before it takes the lock, another
+    connection completes the switch and commits a row that lives only in the
+    ``-wal``. The siblings are now live and belong to THIS file. Mutant: unlink
+    on the first answer (no lock, no second look) -> the row is gone.
+    """
+    root = config_root(monkeypatch, tmp_path)
+    store = LibraryStore(root)
+    store.path.parent.mkdir(parents=True)
+    real_mode = library_metadata._journal_mode
+    peers: list[sqlite3.Connection] = []
+    seen: list[str] = []
+
+    def _mode_then_a_peer_switches(connection: sqlite3.Connection) -> str:
+        answer = real_mode(connection)
+        seen.append(answer)
+        if len(seen) == 1:
+            # Kept open so no close checkpoints the WAL away, and never
+            # auto-checkpointing: the row below exists in ``-wal`` alone.
+            peer = sqlite3.connect(store.path, timeout=5.0)
+            peers.append(peer)
+            peer.execute("PRAGMA journal_mode=WAL")
+            peer.execute("PRAGMA wal_autocheckpoint=0")
+            peer.execute("CREATE TABLE peer_only(value TEXT)")
+            peer.execute("INSERT INTO peer_only(value) VALUES('only_in_the_wal')")
+            peer.commit()
+        return answer
+
+    monkeypatch.setattr(library_metadata, "_journal_mode", _mode_then_a_peer_switches)
+    try:
+        assert MetadataStore(root).ensure_schema() is True
+        # The interleave happened as written: stale first answer, then the truth.
+        assert seen[:2] == ["delete", "wal"], seen
+        live = _siblings(root)
+        assert set(live) == {"-wal", "-shm"}
+        (peer,) = peers
+        # The peer's own handle would read its row from an unlinked WAL too, so
+        # the proof is a connection that finds the siblings by name, now.
+        fresh = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            assert fresh.execute("SELECT value FROM peer_only").fetchall() == [("only_in_the_wal",)]
+        finally:
+            fresh.close()
+        # ...and the peer still appends to the file every other connection reads.
+        peer.execute("INSERT INTO peer_only(value) VALUES('after')")
+        peer.commit()
+        assert _siblings(root) == live
+        with LibraryStore(root).read() as connection:
+            assert connection.execute("SELECT count(*) FROM peer_only").fetchone()[0] == 2
+    finally:
+        for peer in peers:
+            peer.close()
 
 
 def test_a_dropped_derived_table_is_migrated_rather_than_reported(
