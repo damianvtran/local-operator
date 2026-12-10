@@ -673,7 +673,7 @@ async def test_untrusted_or_unrequested_writes_leave_no_config(
         assert not (tmp_path / "config" / ".plugin-onboarding.lock").exists()
 
 
-def _script_factory(monkeypatch, script: Script) -> argparse.Namespace:
+def _script_factory(monkeypatch, script: Script, **session_kwargs: Any) -> argparse.Namespace:
     original = factory._prepare
 
     async def prepare(*args, **kwargs):
@@ -684,7 +684,7 @@ def _script_factory(monkeypatch, script: Script) -> argparse.Namespace:
             __call__ = staticmethod(script.stream)
             close = staticmethod(real_stream.close)
 
-        plan.session_kwargs["stream_fn"] = Stream()
+        plan.session_kwargs.update(session_kwargs, stream_fn=Stream())
         return plan
 
     monkeypatch.setattr(factory, "_prepare", prepare)
@@ -1221,3 +1221,105 @@ async def test_setup_guide_offline_and_not_for_reads_sends_or_reauth():
         )
         block = await factory._select_knowledge_block(hooks, query, task_id=f"query-{index}")
         assert ("guide://plugins" in block) == expected, query
+
+
+_GCLOUD_DRAFT = "Set up Google Cloud CLI for me"
+_GCLOUD_GUIDE = "guide://gcloud-setup"
+_GCLOUD_HINT = "- gcloud-setup: "
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (_GCLOUD_DRAFT, True),
+        ("Could you please set up the Google Cloud CLI?", True),
+        ("Set up gcloud CLI locally", True),
+        ("Install gcloud and sign me in", True),
+        ("Sign me into gcloud", True),
+        ("Install gcloud", False),
+        ("How do I set up gcloud?", False),
+        ("'Set up Google Cloud CLI for me'", False),
+        ("Don't set up gcloud", False),
+        ("Set up gcloud, but do not sign in yet", False),
+        ("Set up gcloud and update ADC", False),
+        ("Set up Gmail for me", False),
+        ("Set up my Google Workspace account", False),
+    ],
+)
+def test_gcloud_setup_recognizes_only_affirmative_cloud_cli_requests(text, expected):
+    from local_operator.classification.gcloud_setup import requested_gcloud_setup
+    from local_operator.classification.plugin_setup import requested_plugin_setup
+
+    assert requested_gcloud_setup(text) is expected
+    if expected:
+        assert requested_plugin_setup(text) == {}  # not native mail consent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin", ["desktop", "tui", "mobile", "remote", "relayed", "child", "job", "ssh", "workstream"]
+)
+async def test_gcloud_guide_pin_requires_current_local_operator(tmp_path, monkeypatch, origin):
+    from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, mark_session_origin
+    from local_operator.skills import api as skills_api
+
+    # A harness scratch tree can sit below the operator's real home. Restrict
+    # skill discovery's ancestor walk without making the Session a confined run.
+    skill_roots = skills_api.default_skill_roots
+    monkeypatch.setattr(
+        skills_api,
+        "default_skill_roots",
+        lambda cwd, *, boundary=None: skill_roots(cwd, boundary=boundary or tmp_path),
+    )
+    root = tmp_path / "config"
+    project = tmp_path / "project"
+    project.mkdir()
+    script = Script()
+    shape = {"child": {"parent_session_id": "f01d"}, "job": {"job_id": "scheduled-fixture"}}
+    args = _script_factory(monkeypatch, script, **shape.get(origin, {}))
+    session = await factory.create_session(
+        args,
+        ConfigManager(root),
+        AgentRegistry(root),
+        cwd=str(project),
+        owner_prompt_consent=True,
+        local_plugin_setup_host=True,
+    )
+    assert isinstance(session, Session)
+    session.subscribe(script.event)
+    try:
+        if origin == "ssh":
+            monkeypatch.setenv("SSH_TTY", "/dev/pts/99")
+        if origin == "workstream":
+            mark_session_origin(
+                session._transcript.directory,
+                ORIGIN_AGENT_WORKSTREAM,
+                opened_by={"session": "f01d"},
+            )
+        if origin == "desktop":
+            script.calls.append(("read", {"path": _GCLOUD_GUIDE}))
+        surface = origin if origin in {"desktop", "tui", "mobile", "remote"} else "desktop"
+        await session.prompt(_GCLOUD_DRAFT, input_surface=surface, owner_typed=origin != "relayed")
+        request = script.requests[0]
+        # The host may have already published the prefix during warmup. Live
+        # knowledge reaches the actual request either there or in a state delta.
+        wire_knowledge = "\n".join(
+            request.system_blocks[3:]
+            + [row.text for row in request.messages if row.text.startswith("[session-state]")]
+        )
+        assert (_GCLOUD_HINT in wire_knowledge) == (origin in {"desktop", "tui"})
+        assert "guide://plugins" not in wire_knowledge
+        assert session._knowledge_hooks is not None
+        assert _GCLOUD_HINT not in (session._knowledge_hooks.frozen_block or "")
+        assert not (root / "plugins.json").exists()
+        if origin == "desktop":
+            guide = script.result("read").text
+            assert "brew install --cask gcloud-cli" in guide
+            assert "gcloud auth login --brief --no-activate" in guide
+            assert "secret_ref" in guide and "guide://mcp" in guide
+            # Synthetic continuations can keep the same semantic task id. A
+            # frozen selection must never keep owner setup live in that run.
+            await session.prompt(_GCLOUD_DRAFT, input_surface="desktop", harness_injected=True)
+            assert _GCLOUD_HINT not in "\n".join(session._last_system_blocks or [])
+    finally:
+        await session.dispose()

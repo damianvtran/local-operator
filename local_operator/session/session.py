@@ -19363,6 +19363,7 @@ class Session:
             name for tool in self._tools if (name := str(getattr(tool, "name", "") or ""))
         )
         hooks.inline_ui_eligible = self._inline_ui_advertised
+        hooks.gcloud_setup_requested = self._gcloud_setup_requested
         # The code-requests recommendation's ledger probe rides the same attach
         # point (it is session-owned state the factory's construction-time object
         # cannot read): a CALLABLE because the answer moves — the first open
@@ -20897,6 +20898,42 @@ class Session:
         # Use the same durable lineage proof as the owner-turn witness.
         _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
         return "allowed" if operator_opened else "not_requested"
+
+    def _gcloud_setup_requested(self, task_id: str | None) -> bool:
+        """Recommend setup only on the current local owner row, never from history."""
+        if (
+            not self._local_plugin_setup_host
+            or not self._owner_prompt_consent
+            or self._run_input_surface not in {"desktop", "tui"}
+            or not self._profile_owner_consent()
+            or not self._has_local_foreground_approval_input()
+            or self._run_last_trigger != TRIGGER_TYPED
+            or self._run_owner_turn_admission is None
+            or self._run_owner_turn_admission != self._owner_turn_admission
+            or self._job_id is not None
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+            or not self._run_owner_texts
+            or not self._run_owner_entry_ids
+            or not task_id
+            or self._run_owner_entry_ids[-1] != task_id
+        ):
+            return False
+        from local_operator.classification.gcloud_setup import requested_gcloud_setup
+        from local_operator.guardrails.provenance import session_lineage
+
+        if not requested_gcloud_setup(self._run_owner_texts[-1]) or any(
+            os.environ.get(name) for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+        ):
+            return False
+        # A seemingly local typed row in an agent-opened workstream is not
+        # consent to start a sign-in. An unreadable lineage is not consent either.
+        try:
+            _, operator_opened = session_lineage(self._session_id, state_root=self._config_dir)
+        except Exception:  # noqa: BLE001 — fail closed without breaking an unrelated guide render
+            logger.debug("Cloud CLI setup: lineage unreadable", exc_info=True)
+            return False
+        return operator_opened
 
     def _native_plugin_mount(self, plugin_id: str, activate: bool) -> str:
         manager = self.mcp_manager
