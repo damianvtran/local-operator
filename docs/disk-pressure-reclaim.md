@@ -25,15 +25,19 @@ lop disk reclaim [--repo PATH]... [--go-build-cache] [--scratchpads]
   `"typed"`), including the intent, so the file alone says how the removal was
   approved even if the process died mid-sweep. `apply()` refuses a provenance it
   does not recognise rather than writing one that guesses.
-* Before mutating a build-output tree, apply must record that item as
-  `in-flight`. If that write fails, apply does not mutate that item. If the
-  process is killed, an `in-flight` checkpoint means the item's effects are
-  unknown; later items still marked `planned` have not started.
-  A handled interrupt during build-output removal records `interrupted` and
-  stops the batch. Terminal build-output receipts report
-  `evidence.entries_removed_observed` for attempted removals: only successful
-  `unlink` and `rmdir` returns, not bytes or inferred effects. Zero after an
-  interrupt does not mean untouched: a syscall may take effect without returning.
+* Apply must record a build-output item as `in-flight` before the fresh
+  eligibility checks. If that write fails, apply does not mutate that item.
+  An `in-flight` item may still be in checks; if the process is killed, its
+  effects are unknown and no terminal count is available. Later items still
+  marked `planned` have not started.
+  A handled interrupt during build-output work or a subsequent receipt write
+  stops the batch and finalises it as `interrupted`, preserving known item
+  outcomes (including `removed`). If the first interrupt occurs during the
+  final write, apply tries that write once more. Finalisation is best-effort:
+  hard kills, repeated interrupts, or power loss may leave a stale receipt.
+  `evidence.entries_removed_observed` counts only successful `unlink` and
+  `rmdir` returns, not bytes or inferred effects. Zero after an interrupt does
+  not mean untouched: a syscall may take effect without returning.
   A `partial` batch status means the batch did not fully succeed, not that any
   particular tree was partially removed.
 * Exit codes, in precedence order: `130` a handled build-output apply

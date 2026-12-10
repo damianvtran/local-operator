@@ -2799,7 +2799,6 @@ def remove_build_output(
     min_idle_minutes: int,
     config_root: Path | None = None,
     probes: BuildProbes | None = None,
-    before_remove: Callable[[Item], None] | None = None,
 ) -> str | None:
     """Remove ONE previewed build-output tree. ``None`` on success.
 
@@ -2817,9 +2816,7 @@ def remove_build_output(
        measurement is what the receipt carries for this item — the preview's
        figure and the removal's figure are different numbers, and the reader can
        see both;
-    4. :func:`_remove_tree` does not descend symlink entries;
-    5. ``before_remove``, if supplied, must succeed before :func:`_remove_tree`
-       can mutate the tree. This is a receipt boundary, not a path identity pin.
+    4. :func:`_remove_tree` does not descend symlink entries.
 
     The return value is a detail string: a prefix of ``no longer qualifies`` or
     ``refusing`` means the item was skipped (it stopped qualifying), anything else
@@ -2883,15 +2880,12 @@ def remove_build_output(
 
     try:
         with audited_removal(item.path, source="disk_reclaim", state_root=config_root):
-            if before_remove is not None:
-                before_remove(item)
             _remove_tree(item.path, record_removal)
     except OSError as exc:
         effects = "observed partial removal" if removed else "no observed removal effects"
         return f"removal failed ({exc.strerror or exc}); {effects}"
     finally:
-        # Keep it out of the in-flight checkpoint: lack of a terminal count
-        # after process death means unknown, not zero.
+        # Count only successful returns observed by this attempt.
         item.evidence["entries_removed_observed"] = removed
     if os.path.lexists(item.path):
         # A remover that cannot prove its own end state reports failure rather
@@ -3110,9 +3104,10 @@ def apply(
     the result is a refusal (exit 2), because an unrecorded removal is exactly
     what this command exists to avoid; (3) per item: re-validate, remove through
     the guarded remover, rewrite the receipt with the outcome; (4) take the
-    after reading and finalise. Build-output removal first requires an item
-    checkpoint marking the effects in flight. An unexpected exception fails an
-    item and the loop continues; a build-output interrupt stops the batch.
+    after reading and finalise. For build output the required in-flight
+    checkpoint precedes even revalidation. An unexpected exception fails an
+    item and the loop continues; an interrupt during build-output work or a
+    subsequent receipt write stops the batch and preserves known outcomes.
 
     Exit codes, in precedence order: 130 interrupted during build-output apply;
     else 2 a category was refused or the intent receipt could not be written;
@@ -3135,6 +3130,20 @@ def apply(
         payload["confirmed"] = True
         payload["confirmation"] = confirmation
         return payload
+
+    # A library caller can reuse a Plan. Its prior build attempt's terminal
+    # evidence must not leak into this attempt's intent or in-flight receipt.
+    for item in plan_.reclaimable:
+        if item.category == CATEGORY_BUILD_OUTPUT:
+            item.outcome = OUTCOME_PLANNED
+            item.detail = ""
+            for key in (
+                "allocated_bytes_at_removal",
+                "bytes_truncated_at_removal",
+                "entries_at_removal",
+                "entries_removed_observed",
+            ):
+                item.evidence.pop(key, None)
 
     path = config_root / RECEIPT_DIRNAME / f"{utc_stamp(started)}-{os.getpid()}.json"
     before = disk_readings(plan_.probe_paths)
@@ -3170,9 +3179,9 @@ def apply(
 
     receipt_warnings: list[str] = []
 
-    def checkpoint(*, required: bool = False) -> None:
-        # A stale post-item receipt warns without stopping bookkeeping. Before
-        # build removal, a failed write instead blocks mutation of that item.
+    def checkpoint() -> OSError | None:
+        # A stale post-item receipt warns without stopping bookkeeping. The
+        # build-output caller checks the error before starting any removal.
         try:
             write_receipt_atomic(
                 path,
@@ -3190,12 +3199,22 @@ def apply(
             )
         except OSError as exc:
             receipt_warnings.append(f"receipt checkpoint failed ({exc}); the file may be stale")
-            if required:
-                raise
+            return exc
+        return None
 
-    def start_build_removal(item: Item) -> None:
-        item.outcome = OUTCOME_IN_FLIGHT
-        checkpoint(required=True)
+    build_started = False
+    interrupted = False
+
+    def checkpoint_completed_items() -> None:
+        nonlocal interrupted
+        try:
+            checkpoint()
+        except KeyboardInterrupt:
+            if not build_started:
+                raise
+            # Mutation and its outcome are already known. Finalise the run
+            # without changing the completed items or starting another one.
+            interrupted = True
 
     # Worktrees, Go cache and build output are per-item; scratchpads are one
     # batched, confinement-by-name pass.
@@ -3203,7 +3222,6 @@ def apply(
     scratch_items = [
         i for i in plan_.items if i.category == CATEGORY_SCRATCHPAD and i.action == ACTION_RECLAIM
     ]
-    interrupted = False
     for item in plan_.items:
         if item.action != ACTION_RECLAIM or item.category == CATEGORY_SCRATCHPAD:
             continue
@@ -3225,20 +3243,26 @@ def apply(
                     item.outcome = OUTCOME_FAILED if error else OUTCOME_REMOVED
                 item.detail = error or ""
             elif item.category == CATEGORY_BUILD_OUTPUT:
-                # The one remover this module owns; see its docstring for the
-                # guards it re-applies rather than trusting the preview.
-                error = remove_build_output(
-                    item,
-                    min_idle_minutes=plan_.selection.min_idle_minutes,
-                    config_root=config_root,
-                    probes=build_probes,
-                    before_remove=start_build_removal,
-                )
+                build_started = True
+                item.outcome = OUTCOME_IN_FLIGHT
+                # Publish before fresh eligibility checks: receipt I/O must
+                # not widen the window between those checks and mutation.
+                checkpoint_error = checkpoint()
+                if checkpoint_error is not None:
+                    item.evidence["entries_removed_observed"] = 0
+                    error = f"removal not started: receipt checkpoint failed ({checkpoint_error})"
+                else:
+                    error = remove_build_output(
+                        item,
+                        min_idle_minutes=plan_.selection.min_idle_minutes,
+                        config_root=config_root,
+                        probes=build_probes,
+                    )
+                item.detail = error or ""
                 if error and error.startswith(("no longer qualifies", "refusing")):
                     item.outcome = OUTCOME_SKIPPED
                 else:
                     item.outcome = OUTCOME_FAILED if error else OUTCOME_REMOVED
-                item.detail = error or ""
             else:  # pragma: no cover — unknown category: keep
                 item.outcome = OUTCOME_SKIPPED
                 item.detail = "unknown category"
@@ -3246,24 +3270,26 @@ def apply(
             if item.category != CATEGORY_BUILD_OUTPUT:
                 raise
             interrupted = True
-            item.outcome = OUTCOME_INTERRUPTED
-            observed = item.evidence.setdefault("entries_removed_observed", 0)
-            effects = "removal effects observed" if observed else "no removal effects observed"
-            item.detail = f"removal interrupted; {effects}"
+            if item.outcome == OUTCOME_IN_FLIGHT:
+                item.outcome = OUTCOME_INTERRUPTED
+                observed = item.evidence.setdefault("entries_removed_observed", 0)
+                effects = "removal effects observed" if observed else "no removal effects observed"
+                item.detail = f"removal interrupted; {effects}"
         except Exception as exc:  # noqa: BLE001 — fail closed: keep and report
             item.outcome = OUTCOME_FAILED
             item.detail = f"unexpected {type(exc).__name__}: {exc}"
         if on_progress:
             on_progress(item)
+        if not interrupted:
+            checkpoint_completed_items()
         if interrupted:
             break  # Finalise the interrupted receipt without starting another item.
-        checkpoint()
     if scratch_items and not interrupted:
         apply_scratchpads(config_root, scratch_items, force=plan_.selection.force, now=plan_.now)
         for item in scratch_items:
             if on_progress:
                 on_progress(item)
-        checkpoint()
+        checkpoint_completed_items()
 
     failed = any(
         i.outcome in (OUTCOME_FAILED, OUTCOME_SKIPPED)
@@ -3289,7 +3315,17 @@ def apply(
         payload["receipt_warnings"] = receipt_warnings
         failed = True
     try:
-        write_receipt_atomic(path, payload)
+        try:
+            write_receipt_atomic(path, payload)
+        except KeyboardInterrupt:
+            if not build_started or interrupted:
+                raise
+            # The rename may or may not have happened. Try once to publish the
+            # interrupted status with the same completed outcomes; don't mask
+            # a second interrupt or claim recovery from hard process death.
+            interrupted = True
+            payload["status"] = "interrupted"
+            write_receipt_atomic(path, payload)
     except OSError as exc:
         payload["error"] = f"could not finalise the receipt ({exc})"
         failed = True
