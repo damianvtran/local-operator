@@ -19,6 +19,7 @@ real-file case changes such a module and a replica of its scan pins builtin.py.
 
 from __future__ import annotations
 
+import ast
 import sys
 import textwrap
 from pathlib import Path
@@ -486,6 +487,62 @@ def test_machine_roots_are_outside_the_product(
     assert affected_tests.tree_scan_audit(new, body, root) == []
 
 
+# --- N3 (review round 2 on #5042): filters the detector could not see --------
+#
+# Each walk's root is unresolved (an imported helper constant) and its `.py`
+# filter is spelled where f1e7b3544 did not look: a module constant, or a
+# same-file caller of the function that walks. Each was dropped (`None, []`).
+# A filter in an imported predicate or another file's caller is still unseen:
+# `test_the_unseen_walks_in_tests_unit_are_pinned` counts those walks.
+_PY_CONSTANT = 'from tests.unit.helpers import PRODUCT\nPY = ".py"\n'
+_CLASSIFIED_PY_FILTERS = {
+    "constant-suffix-eq": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            for p in PRODUCT.rglob("*"):
+                if p.suffix == PY:
+                    p.read_text()
+        """),
+    "constant-endswith": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert [p for p in PRODUCT.glob("**/*") if str(p).endswith(PY)]
+        """),
+    "constant-fstring-pattern": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert list(PRODUCT.rglob(f"*{PY}"))
+        """),
+    "constant-concat-pattern": _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            assert list(PRODUCT.rglob("*" + PY))
+        """),
+    "filter-in-the-caller": textwrap.dedent("""
+        from tests.unit.helpers import PRODUCT
+        def _files(root):
+            return list(root.rglob("*"))
+        def test_scan():
+            for p in _files(PRODUCT):
+                if p.suffix == ".py":
+                    p.read_text()
+        """),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_CLASSIFIED_PY_FILTERS))
+def test_a_py_filter_through_a_constant_or_a_caller_is_a_python_scan(
+    tmp_path: Path, shape: str
+) -> None:
+    body = _CLASSIFIED_PY_FILTERS[shape]
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: body})
+    for hit in ("local_operator/tools/builtin.py", "scripts/tool.py"):
+        sel = affected_tests.select(root, [hit])
+        assert sel.reasons.get(new) == f"tree-scan guard (scans {_ANY})", hit
+        assert sel.tree_scans == (new,)
+    # Classified as `*.py`, not merely failed closed as any file: a product
+    # markdown change is not one it reads.
+    assert new not in affected_tests.select(root, ["local_operator/tools/notes.md"]).targets
+    assert affected_tests.tree_scan_audit(new, body, root) == []
+
+
 # --- the ratchet over the real tree -------------------------------------------
 
 #: Python scans (`tree_scan_audit`: per CALL, on the detector's own scan list)
@@ -522,6 +579,30 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
     # Equality, so a reviewed entry that starts being placed (or is deleted)
     # is removed here rather than silently exempting its replacement.
     assert sorted(unplaced) == sorted(_REVIEWED_NON_PRODUCT)
+
+
+#: Walks (scan calls) the detector drops unseen: an unresolved root, no `.py`
+#: filter it can see, an open name pattern (`*`). A `.py` filter in an imported
+#: predicate or another file's caller would make one a product scanner (see
+#: the section comment in scripts/affected_tests.py). Counted 2026-12-10.
+_UNSEEN_WALKS = 415
+
+
+def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
+    root, unseen = REPO_ROOT.resolve(), 0
+    for rel in affected_tests._unit_test_files(root):
+        source = (root / rel).read_text(encoding="utf-8")
+        if affected_tests._TREE_SCAN_HINT.search(source):
+            for scan in affected_tests._TreeScans(rel, ast.parse(source), root).scans():
+                unseen += not scan.python and any(
+                    affected_tests._UNRESOLVED in places and glob.endswith("*")
+                    for places, glob in scan.entries
+                )
+    assert unseen == _UNSEEN_WALKS, (
+        f"{unseen} unresolved-root walks with no visible .py filter, pinned at "
+        f"{_UNSEEN_WALKS}: a new such walk needs someone to check whether it scans "
+        "product code (then select it or re-pin); a removed one just re-pins"
+    )
 
 
 @pytest.mark.parametrize(

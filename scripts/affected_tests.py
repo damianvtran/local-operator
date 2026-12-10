@@ -580,10 +580,22 @@ def _nearest_test_dir(root: Path, rel: str) -> str | None:
 # FAILS CLOSED: a PYTHON scan whose directory cannot be evaluated (a fixture
 # argument, a helper's constant) reads "every product root". A scan is a Python
 # scan when its pattern asks for `*.py`, when it is `pkgutil.walk_packages` /
-# `iter_modules`, or when its function spells a `.py` literal or imports what
-# it finds (`import_module`): `rglob("*")` + `p.suffix == ".py"` reads Python
-# whatever its pattern says, so its `*` counts as `*.py` there, and its other
-# patterns (`*.md` beside `*.py`) are kept too. A NON-Python scan
+# `iter_modules`, or when its function spells a `.py` literal (directly or
+# through a string constant in the same file: `PY = ".py"`, `f"*{PY}"`) or
+# imports what it finds (`import_module`), or when a caller of that function
+# in the SAME file does (`_files(root)` walks, the test filters `.py`):
+# `rglob("*")` + `p.suffix == ".py"` reads Python whatever its pattern says,
+# so its `*` counts as `*.py` there, and its other patterns (`*.md` beside
+# `*.py`) are kept too.
+#
+# STILL UNSEEN: a `.py` filter in an IMPORTED predicate (`keep(n)` from a
+# helper module) or in a caller in ANOTHER file. Such a walk of an unresolved
+# root with an open pattern (`rglob("*")`) is a non-Python scan to the
+# detector and is dropped below. Failing all of them closed would select 179
+# mostly tmp-tree walking files (415 walks, 2026-12-10) on every product diff,
+# so instead `test_the_unseen_walks_in_tests_unit_are_pinned` pins how many
+# such walks tests/unit holds: a new one fails it, and someone checks whether
+# it scans product code. A NON-Python scan
 # (`iterdir()`, `rglob("*.json")`) of an unresolved directory is dropped: most
 # of the ~480 unit test files that call a scan API walk pytest's tmp trees that
 # way, and selecting them all on every diff would be the whole-tree run this
@@ -1077,9 +1089,31 @@ class _TreeScans:
     def _filters_python(self, node: ast.AST) -> bool:
         """Whether the function around `node` reads Python from what it walks:
         it spells a `.py` literal (`p.suffix == ".py"`, `endswith(".py")`,
-        a `*.py` pattern beside a `*.md` one) or imports what it found
-        (`import_module`, `pkgutil.walk_packages`)."""
+        a `*.py` pattern beside a `*.md` one), names a string constant that is
+        one (`PY = ".py"` then `p.suffix == PY`), or imports what it found
+        (`import_module`, `pkgutil.walk_packages`); or a same-file CALLER of
+        that function does (`_files(root)` walks, the test filters `.py`)."""
         scope = self._scopes(node)[0]
+        seen: set[ast.AST] = set()
+        pending = [scope]
+        # Callers are followed `_SCAN_HOPS` deep, like the place evaluator.
+        for _hop in range(_SCAN_HOPS):
+            callers: list[ast.AST] = []
+            for current in pending:
+                if current in seen:
+                    continue
+                seen.add(current)
+                if self._scope_python(current):
+                    return True
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    callers += [self._scopes(c)[0] for c in self.calls.get(current.name, [])]
+            if not callers:
+                break
+            pending = callers
+        return False
+
+    def _scope_python(self, scope: ast.AST) -> bool:
+        """`_filters_python` for one scope, without its callers (cached)."""
         if scope not in self._python_scopes:
             # A function with its nested helpers; the module by its OWN
             # statements only (every `.py` literal in a big test module
@@ -1090,6 +1124,13 @@ class _TreeScans:
                     isinstance(n, ast.Constant)
                     and isinstance(n.value, str)
                     and n.value.endswith(".py")
+                )
+                or (
+                    # A `.py` filter spelled through a constant (N3): `PY =
+                    # ".py"` then `== PY`, `endswith(PY)`, `f"*{PY}"`, `"*" + PY`.
+                    isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Load)
+                    and any(s.endswith(".py") for s in self._strings(n) or ())
                 )
                 or (isinstance(n, ast.Call) and _call_name(n) in _IMPORTS_FOUND)
                 for n in nodes
@@ -1103,6 +1144,22 @@ class _TreeScans:
             return None
         if isinstance(expr, ast.Constant):
             return [expr.value] if isinstance(expr.value, str) else None
+        if isinstance(expr, ast.JoinedStr) or (
+            isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
+        ):
+            # `f"*{PY}"`, `"*" + PY`: every combination of the parts' values.
+            parts = (
+                [v.value if isinstance(v, ast.FormattedValue) else v for v in expr.values]
+                if isinstance(expr, ast.JoinedStr)
+                else [expr.left, expr.right]
+            )
+            combined = [""]
+            for part in parts:
+                strings = self._strings(part, hops - 1)
+                if strings is None:
+                    return None
+                combined = [a + b for a in combined for b in strings]
+            return combined
         values: list[ast.expr] = []
         if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
             values = list(expr.elts)
@@ -1273,7 +1330,8 @@ def _scan_places(scan: _Scan) -> set[tuple[str, str]]:
             if place == _UNRESOLVED:
                 # Fails closed only for a Python scan, and then for ALL its
                 # patterns (`("*.py", "*.md")` in one loop: guides/test_guides
-                # asserts over the `.md` files too).
+                # asserts over the `.md` files too). See the section comment
+                # for the `.py` filters this cannot see.
                 if scan.python:
                     out.add((_ANY_PRODUCT, name_glob))
             elif place == "." or place.split("/", 1)[0] in TREE_SCAN_ROOTS:
