@@ -2910,14 +2910,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "removes its own fold-on-open temp FILE (transcript.jsonl.fold), never a directory",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_publish_claim",
         "os.replace",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "synced .execution-lease.<generation>.tmp FILE -> .execution-lease FILE in the same "
+        "session directory, only under the recovery lock after rechecking the exact dead claim",
     ),
     (
-        "local_operator/session_lease.py::acquire_session_lease",
+        "local_operator/session_lease.py::_stage_claim",
         "<path>.unlink",
-        "stale lease FILE -> tombstone FILE inside the same session directory",
+        "unlinks only its O_EXCL-created .execution-lease.<generation>.tmp FILE, never the "
+        "session directory or the lease pathname; not called after rename consumes the stage",
     ),
     # -- in-memory .replace(), not the filesystem ---------------------------
     (
@@ -5774,7 +5776,9 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/transcript.py::Transcript._replace_file",  # tmp -> transcript
         # fold-on-open tmp FILE -> transcript.jsonl in the same session directory
         "local_operator/session/transcript.py::Transcript._rewrite_without_lines",
-        "local_operator/session_lease.py::acquire_session_lease",  # tmp -> lease FILE
+        # Same-directory .execution-lease.<generation>.tmp FILE -> .execution-lease FILE;
+        # destination must still contain the rechecked dead claim under the recovery lock.
+        "local_operator/session_lease.py::_publish_claim",
         # The handoff journal: a tmp FILE -> ``<config>/network/pending-move.json``.
         # Its receiver is that file, and the move's own reader turns a missing one
         # into "no handoff in flight".

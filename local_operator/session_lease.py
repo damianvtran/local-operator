@@ -399,30 +399,39 @@ def _birth_fields(owner_pid: int) -> dict[str, str]:
     return {"birth_scheme": scheme, "birth_token": token}
 
 
+@dataclass
+class _StagedClaim:
+    path: Path
+    renamed: bool = False
+
+
 @contextmanager
-def _stage_claim(path: Path, generation: str, payload: bytes) -> Iterator[Path]:
+def _stage_claim(path: Path, generation: str, payload: bytes) -> Iterator[_StagedClaim]:
     """Finish the candidate before it can become authority or displace a stale claim."""
-    # Same directory for hard-link publication. A crash may leave this .tmp
-    # sibling, but it is not a claim (and session sync excludes root .tmp files).
-    staged = path.with_name(f"{path.name}.{generation}.tmp")
-    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
+    # Same-directory staging supports both link and rename. A crash may leave
+    # a .tmp sibling, but it is not a claim (and session sync excludes it).
+    staged = _StagedClaim(path.with_name(f"{path.name}.{generation}.tmp"))
+    fd = os.open(staged.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
     try:
         try:
             remaining = memoryview(payload)
             while remaining:
                 written = os.write(fd, remaining)
                 if not written:
-                    raise OSError(errno.EIO, "execution lease write made no progress", staged)
+                    raise OSError(errno.EIO, "execution lease write made no progress", staged.path)
                 remaining = remaining[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
         yield staged
     finally:
-        try:
-            staged.unlink()
-        except OSError:
-            pass
+        # A successful rename consumed this entry. Anything now at the source
+        # name is not our stage, so do not attempt to unlink it.
+        if not staged.renamed:
+            try:
+                staged.path.unlink()
+            except OSError:
+                pass
 
 
 def _inspect_stale_claim(path: Path) -> Claim:
@@ -432,19 +441,17 @@ def _inspect_stale_claim(path: Path) -> Claim:
     return inspected
 
 
-def _publish_claim(path: Path, staged: Path, inspected: Claim | None) -> None:
-    # Like session creation metadata, a hard link publishes complete bytes
-    # only if the destination is absent. An unsupported filesystem must fail
-    # closed: replace could overwrite a competing writer (including an old build).
-    try:
-        os.link(staged, path)
-        return
-    except FileExistsError:
-        pass
+def _publish_claim(path: Path, staged: _StagedClaim, inspected: Claim | None) -> None:
+    if inspected is None:
+        # A fresh claim must never clobber a concurrent writer (including an
+        # old build using O_EXCL). No rename fallback if hard links fail.
+        try:
+            os.link(staged.path, path)
+            return
+        except FileExistsError:
+            inspected = _inspect_stale_claim(path)
 
     session_dir = path.parent
-    if inspected is None:
-        inspected = _inspect_stale_claim(path)
     with _stale_recovery_right(session_dir) as may_recover:
         if not may_recover:
             # A live recoverer is indistinguishable from ownership until
@@ -462,23 +469,14 @@ def _publish_claim(path: Path, staged: Path, inspected: Claim | None) -> None:
             # and re-used the pid), not a new number to steal, so the
             # refusal stands and this recoverer yields to it.
             raise SessionLeaseHeldError(session_dir, current.pid)
-        tombstone = session_dir / f"{LEASE_NAME}.stale.{secrets.token_hex(8)}"
-        try:
-            os.replace(path, tombstone)
-        except OSError:
-            # A rename denial (e.g. Windows) cannot grant ownership.
-            raise SessionLeaseHeldError(session_dir, current.pid) from None
-        try:
-            # A fresh contender may publish while the name is absent;
-            # recovery gets no right to overwrite that contender.
-            os.link(staged, path)
-        except FileExistsError:
-            raise SessionLeaseHeldError(session_dir, current.pid) from None
-        finally:
-            try:
-                tombstone.unlink()
-            except OSError:
-                pass
+        # Daemon reap and stale recovery by prior lease-aware builds take this
+        # same lock. Runtime leases name the releasing process itself, so a
+        # proven-dead writer cannot release. Keeping its pathname occupied
+        # fences fresh publication (link here, O_EXCL in prior builds). The lock
+        # serializes claim operations, not retirement of the whole directory.
+        # Replace in one step so failure leaves the old birth evidence intact.
+        os.replace(staged.path, path)
+        staged.renamed = True
 
 
 def _check_legacy_mirror(mirror: Path) -> None:
