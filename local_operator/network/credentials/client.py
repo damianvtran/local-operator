@@ -2120,6 +2120,14 @@ class MeshCredentialClient:
             return outcome
         if lapsed is not None:
             self._note_held_lapsed(key, lapsed, bound=lapsed_bound)
+            if (
+                outcome.code in _HOLDABLE_REFUSALS
+                and outcome.owner_device
+                and lapsed.credential_ref.owner_device == outcome.owner_device
+            ):
+                # Only this admitted slot proves lapse. An effective-access timestamp
+                # can also be written by provider rejection and cannot stand in for it.
+                outcome = dataclasses.replace(outcome, held_lapse=lapsed_bound)
         if outcome.code == "quota_blocked":
             # Not a publication: the login is still lent and the rest is this
             # device's own record (``_resting_refusal``), exactly as on the dial path.

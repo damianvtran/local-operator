@@ -4,16 +4,17 @@ streaming with fake clients/auth."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import random
 import re
 import ssl
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from http import HTTPStatus
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -30,7 +31,9 @@ from local_operator.harness.types import (
     StreamUsageEvent,
     Usage,
 )
-from local_operator.model.configure import build_model_spec
+from local_operator.model.configure import build_model_spec, create_stream_fn
+from local_operator.network.credentials.store import MeshAwareAuthStore
+from local_operator.network.credentials.types import BrokerError
 from local_operator.providers import failover as failover_module
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.clients import OpenAICompatClient
@@ -8329,6 +8332,169 @@ async def test_settle_reason_names_the_failure_kind_and_status(
     ], settles
 
 
+_OWNER_PIN = "anthropic/claude-fixture"
+_OWNER_SIBLING = "openrouter/anthropic/claude-sibling"
+_OWNER_FALLBACK = "zai/glm-5.3"
+
+
+class _OwnerBroker:
+    """The typed broker edge only: no link traffic or provider credentials."""
+
+    self_device = "fixture-holder"
+    grants = placement = None
+
+    def __init__(self) -> None:
+        self.code = "owner_offline"
+        self.lapsed = False
+        self.owner = "fixture-owner"
+        self.seen: dict[str, float] = {}
+        self.asks: list[str] = []
+        self.eligible = True
+        self.fenced = False
+        self.state = SimpleNamespace(held_policy_refusal=lambda _key, _owner: self.fenced)
+
+    def should_borrow(self, key: str) -> bool:
+        return self.eligible and key == "anthropic"
+
+    def self_membership_active(self) -> bool:
+        return True
+
+    def owner_of(self, key: str) -> str:
+        return self.owner if key == "anthropic" else ""
+
+    def owner_label(self, key: str) -> str:
+        return self.owner_of(key)
+
+    def owner_seen_at(self, owner: str) -> float | None:
+        return self.seen.get(owner)
+
+    async def grant_async(self, key: str, *, model_id: str = "", **_: Any) -> BrokerError:
+        self.asks.append(model_id)
+        # The broker's prose is deliberately indistinguishable across causes.
+        # The held slot can lapse only on the first (OAuth) lookup.
+        refusal = BrokerError(self.code, "fixture broker sentence", key, self.owner)
+        if self.code == "quota_blocked":
+            refusal.retry_after_ms = 180_000
+        if self.lapsed and len(self.asks) == 1:
+            setattr(refusal, "held_lapse", "hold")
+        return refusal
+
+
+@pytest.fixture
+def owner_route_auth(tmp_path) -> Any:
+    broker = _OwnerBroker()
+    local = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        local.upsert_credential("zai", {"key": "fixture", "source": "login"})
+        yield broker, local, MeshAwareAuthStore(local, mesh=cast(Any, broker), config_dir=tmp_path)
+    finally:
+        local.close()
+
+
+@pytest.mark.parametrize("decision", ["lapsed", "absent", "denied"])
+async def test_client_marks_only_the_admitted_lapsed_slot(tmp_path, decision: str) -> None:
+    from local_operator.network.credentials.client import MeshCredentialClient
+
+    # Exercise the actual held selector, without any Grant, token, link or
+    # live policy store. The doubles supply only the slot clock and verdict.
+    broker = _OwnerBroker()
+    key = "anthropic"
+    held = SimpleNamespace(
+        hold_end_ms=lambda _cap, _clock: 0,
+        credential_ref=SimpleNamespace(owner_device=broker.owner),
+    )
+    drops: list[tuple[str, ...]] = []
+    policy = SimpleNamespace(
+        transaction=lambda: contextlib.nullcontext({}), code=lambda *_: "", deny=lambda *_: None
+    )
+    client: Any = SimpleNamespace(
+        root=tmp_path,
+        grants=SimpleNamespace(
+            invalidate_policy=lambda *_, **_kw: False,
+            peek=lambda *_: None if decision == "absent" else held,
+            drop=lambda *slot: drops.append(slot),
+        ),
+        owner_of=broker.owner_of,
+        _self_membership_active=lambda: True,
+        _policy=lambda: policy,
+        _hold_admission=lambda *_: ("consent_withdrawn" if decision == "denied" else "", None),
+        _bridge_ancestor_hold=lambda *_: "",
+        _revoke_dropped_github=lambda _: None,
+        _retire_held=lambda *_: None,
+        _held_receipts={},
+        _policy_error=lambda k, code: BrokerError(code, key=k),
+        _lapse_bound=lambda *_: "cap",
+        _note_held_lapsed=lambda *_, **_kw: None,
+    )
+    refusal = BrokerError("owner_offline", key=key, owner_device=broker.owner)
+    out = MeshCredentialClient._held_or(client, refusal, key, "fixture-slot", force_refresh=False)
+    assert isinstance(out, BrokerError)
+    assert out.code == ("consent_withdrawn" if decision == "denied" else refusal.code)
+    assert getattr(out, "held_lapse", "") == ("cap" if decision == "lapsed" else "")
+    assert "held_lapse" not in out.to_detail()
+    assert drops == {"lapsed": [(key, "fixture-slot")], "absent": [], "denied": [(key,)]}[decision]
+
+
+@pytest.mark.parametrize(
+    ("code", "lapsed", "expected"),
+    [
+        pytest.param("owner_offline", True, "hold has ended", id="lapsed"),
+        pytest.param("owner_unreachable", False, "no usable held credential", id="no-hold"),
+        pytest.param("quota_blocked", False, "provider failure: quota", id="quota"),
+        pytest.param("not_a_holder", False, "provider failure: unknown", id="deny"),
+        pytest.param("local_missing", False, "no credential configured", id="local-missing"),
+    ],
+)
+async def test_pinned_no_dispatch_reason_comes_from_current_typed_resolve(
+    owner_route_auth,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    lapsed: bool,
+    expected: str,
+) -> None:
+    broker, _local, auth = owner_route_auth
+    broker.code, broker.lapsed = code, lapsed
+    broker.eligible = code != "local_missing"
+    if code == "owner_unreachable":
+        from local_operator.network.credentials import effective
+
+        # Provider rejection writes this same timestamp. It proves neither a
+        # lapsed hold nor that this resolve's session was ever served by one.
+        monkeypatch.setitem(
+            effective._receipts,
+            (str(tmp_path), "anthropic"),
+            effective.EffectiveAccess("held_offline", owner=broker.owner),
+        )
+        effective.note_held_dropped(tmp_path, "anthropic")
+    state = _pinned_state(_OWNER_PIN)
+    settled: list[str] = []
+    state.on_settle = lambda _target, reason: settled.append(reason)
+    primary = ScriptedClient(AssertionError("no credential must not dispatch"))
+    fallback = ScriptedClient([StreamEndEvent(stop_reason="stop")])
+    result = await _collect(
+        stream_with_failover(
+            _request("anthropic", "claude-fixture"),
+            auth,
+            {"retry": {"fallbackChains": {"default": [_OWNER_FALLBACK]}}},
+            lambda spec: primary if spec.provider == "anthropic" else fallback,
+            session_id="fixture-child",
+            route_state=state,
+        )
+    )
+    assert primary.calls == 0 and fallback.calls == 1
+    assert isinstance(result[-1], StreamEndEvent)
+    [reason] = settled
+    assert expected in reason
+    assert "fixture-owner" not in reason and "fixture broker sentence" not in reason
+    if code in {"owner_offline", "owner_unreachable"}:
+        assert "owner is unreachable" in reason
+        assert state.quota_pinned is False
+    else:
+        assert "unreachable" not in reason and "hold has ended" not in reason
+        assert state.quota_pinned is (code == "quota_blocked")
+
+
 async def test_opt_in_cross_vendor_descent_is_recorded_loudly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8952,6 +9118,135 @@ class TestAFailureIsAttributedToTheTargetThatProducedIt:
 
 class TestPrimaryProbeBeforeSettle:
     """Probe-before-settle semantics on ``FailoverRouteState`` and ``stream_with_failover``."""
+
+    @pytest.mark.parametrize("primary_result", ["served", "upstream-failure", "no-terminal"])
+    async def test_matching_owner_signal_probes_once_at_the_next_message(
+        self, owner_route_auth, monkeypatch: pytest.MonkeyPatch, primary_result: str
+    ) -> None:
+        broker, local, auth = owner_route_auth
+        broker.lapsed = True
+        local.upsert_credential("openrouter", {"key": "fixture", "source": "login"})
+        model = _request("anthropic", "claude-fixture").model
+        stream = create_stream_fn(
+            auth,
+            {
+                "retry": {
+                    "maxRetries": 0,
+                    "fallbackChains": {"default": [_OWNER_SIBLING, _OWNER_FALLBACK]},
+                }
+            },
+            session_id="fixture-child",
+            use_auto_effort=False,
+        )
+        stream.mark_launch_pin(_OWNER_PIN)
+        observed: list[tuple[str, str]] = []
+        stream.set_notice_handler(lambda text, _kind: observed.append(("notice", text)))
+        stream.set_route_handler(
+            lambda target, reason: observed.append((target.selector if target else "back", reason))
+        )
+        sibling_failure = False
+
+        class Client:
+            async def stream(self, req: ChatRequest, _key: str | None, **_: Any):
+                selector = f"{req.model.provider}/{req.model.model_id}"
+                observed.append(("dispatch", selector))
+                if selector == _OWNER_PIN:
+                    assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
+                    if primary_result == "upstream-failure":
+                        raise ProviderError(503, "fixture upstream failure", retryable=False)
+                    if primary_result == "no-terminal":
+                        return
+                if selector == _OWNER_SIBLING and sibling_failure:
+                    raise ProviderError(503, "fixture sibling failure", retryable=False)
+                yield StreamStartEvent()
+                yield StreamEndEvent(stop_reason="stop")
+
+        monkeypatch.setattr(stream, "_client_for", lambda _spec: Client())
+        request = ChatRequest(model=model, messages=[Message.user("fixture prompt")])
+
+        async def run(req: ChatRequest = request) -> None:
+            await _collect(stream(req, None))
+
+        try:
+            broker.seen[broker.owner] = time.time() - 30
+            stream.begin_message()
+            await run()
+            attempts = len(broker.asks)
+            assert attempts and ("dispatch", _OWNER_PIN) not in observed
+            assert stream._route_state.active == FallbackTarget(_OWNER_SIBLING)
+            sibling_failure = True
+            await run()  # same user message, but a later fallback now serves
+            assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
+            original_reason = next(text for kind, text in observed if kind == _OWNER_SIBLING)
+            crossing_reason = next(text for kind, text in observed if kind == _OWNER_FALLBACK)
+
+            # A different owner's return, or a persisted close with a frame
+            # newer than the baseline but older than the failure, is not proof.
+            broker.seen["fixture-other"] = time.time() + 30
+            broker.seen[broker.owner] += 1
+            stream.begin_message()
+            await run()
+            assert len(broker.asks) == attempts
+            # Observe return while a tool-follow-up stream is already in
+            # flight. It and any other stream from this message stay pinned.
+            followup = cast(AsyncGenerator[Any, None], stream(request, None))
+            async with contextlib.aclosing(followup) as in_flight:
+                assert isinstance(await anext(in_flight), StreamStartEvent)
+                broker.seen[broker.owner] = time.time() + 30
+                await _collect(in_flight)
+            await run()
+            stream.begin_message()
+            await stream.preflight_usage(model, consume_boundary=False)
+            await run(request.model_copy(update={"purpose": "aside"}))
+            assert len(broker.asks) == attempts
+            assert not stream._route_state.primary_probe_pending
+            assert not any("Retrying" in text for kind, text in observed if kind == "notice")
+
+            # The exact same authenticated signal cannot bypass a new fence.
+            broker.fenced = True
+            await run()
+            assert len(broker.asks) == attempts
+            broker.fenced = False
+            auth.set_binding_reader(lambda _key: SimpleNamespace(owner_device="fixture-other"))
+            stream.begin_message()
+            await run()
+            assert len(broker.asks) == attempts
+            auth.set_binding_reader(None)
+            local.upsert_credential("anthropic", {"key": "fixture", "source": "login"})
+            stream.begin_message()
+            observed.clear()
+            await run()
+            retry = [
+                i
+                for i, (kind, text) in enumerate(observed)
+                if kind == "notice" and "Retrying" in text
+            ]
+            assert len(retry) == 1, observed
+            primary = observed.index(("dispatch", _OWNER_PIN))
+            assert retry[0] < primary
+            assert "hold has ended" in original_reason and original_reason in crossing_reason
+            assert "HTTP 503" not in crossing_reason
+            if primary_result == "served":
+                assert stream._route_state.active is None
+                assert stream._route_state.pinned_owner_unavailable is None
+                assert next(i for i, (kind, _) in enumerate(observed) if kind == "back") > primary
+            else:
+                if primary_result == "upstream-failure":
+                    assert ("dispatch", _OWNER_FALLBACK) in observed
+                assert not any(kind == "back" for kind, _ in observed)
+                assert stream._route_state.active == FallbackTarget(_OWNER_FALLBACK)
+                assert stream._route_state.primary_retry_at_ms > int(time.time() * 1000)
+                broker.seen[broker.owner] += 1
+                stream.begin_message()
+                observed.clear()
+                await run()
+                assert observed == [("dispatch", _OWNER_FALLBACK)]
+                await stream.preflight_usage(
+                    ModelSpec(provider="zai", model_id="glm-5.3"), consume_boundary=False
+                )
+                assert stream._route_state.pinned_owner_unavailable is None
+        finally:
+            await stream.close()
 
     async def test_route_state_probe_lifecycle_and_rearm(self) -> None:
         state = FailoverRouteState()

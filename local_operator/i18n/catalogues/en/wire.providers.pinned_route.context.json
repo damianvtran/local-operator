@@ -1,0 +1,12 @@
+{
+  "wire.providers.pinned_route.no_dispatch": {
+    "role": "cause fragment in a pinned-model fallback notice",
+    "tone": "short, factual",
+    "note": "The original route never dispatched. The owner is another device, not the provider. Only hold_ended has proof that this borrower's offline hold ended; other makes no claim of expiry. local_missing is a distinct no-credential configuration case. Preserve ICU state identifiers. No terminal punctuation; the surrounding notice adds it."
+  },
+  "wire.providers.pinned_route.retrying": {
+    "role": "live informational notice",
+    "tone": "short, factual",
+    "note": "{selector} is the technical provider/model identifier. The owner device was observed active again, not necessarily able to lend. This is an attempt, not a claim that the model has recovered."
+  }
+}

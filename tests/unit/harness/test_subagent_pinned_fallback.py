@@ -50,7 +50,14 @@ from local_operator.harness.jobs import (
     model_fallback_badge,
 )
 from local_operator.harness.subagent import _make_relay
-from local_operator.harness.types import ModelChangeEvent, NoticeEvent
+from local_operator.harness.types import (
+    AgentEvent,
+    ChatRequest,
+    ModelChangeEvent,
+    ModelSpec,
+    NoticeEvent,
+    StreamEndEvent,
+)
 from local_operator.tui.widgets.subagent_panel import job_stats
 
 #: The incident's shape: a role-pinned review child (``effort:hi`` through
@@ -266,6 +273,129 @@ def test_one_notice_per_fallback_episode() -> None:
     notices = [e for e in emitted if isinstance(e, NoticeEvent)]
     assert len(notices) == 2, "a new episode after a recovery is news again"
     assert job.model_fallback is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_model", ["claude-test-sibling", "claude-sonnet-5-5"])
+async def test_the_first_vendor_crossing_is_live_after_a_family_notice(
+    tmp_path, first_model
+) -> None:
+    from local_operator.providers.failover import (
+        FailoverRouteState,
+        FallbackTarget,
+        ProviderError,
+        parse_selector,
+        stream_with_failover,
+    )
+    from tests.unit.providers.test_failover import FakeAuth
+    from tests.unit.session.test_pinned_subagent_model import make_session
+
+    parent = make_session(tmp_path)
+    job = _effort_pinned_job()
+    notices: list[NoticeEvent] = []
+    at_dispatch: list[tuple[str, int]] = []
+    route = FailoverRouteState(launch_pin=PIN)
+    family = f"openrouter/anthropic/{first_model}"
+    crossing = "openai/gpt-5.4"
+    later = "zai/glm-5.3"
+    request = ChatRequest(model=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5"))
+    auth = FakeAuth({p: ["fixture"] for p in ("openrouter", "openai", "zai")})
+
+    async def observe(event: AgentEvent) -> None:
+        if isinstance(event, NoticeEvent):
+            notices.append(event)
+
+    # Older relay builds have no dispatch hook. Still run the complete walk
+    # on that baseline, so red is the missing live notice, not a signature error.
+    kwargs: dict[str, Any] = {}
+    if hasattr(route, "on_fallback_dispatch"):
+        kwargs["bind_fallback_dispatch"] = lambda callback: setattr(
+            route, "on_fallback_dispatch", callback
+        )
+    unsubscribe = parent.subscribe(observe)
+    relay = _make_relay(
+        job.id,
+        job.label,
+        job,
+        parent.jobs,
+        parent._emit,
+        lambda _: None,
+        {"text": "", "error": None},
+        **kwargs,
+    )
+
+    async def settle(target: FallbackTarget | None, reason: str) -> None:
+        if target is None:
+            await relay(_recovery_event())
+        else:
+            provider, model_id = parse_selector(target.selector)
+            await relay(
+                ModelChangeEvent(
+                    provider=provider,
+                    model_id=model_id,
+                    effort=target.effort,
+                    reason=reason,
+                    is_fallback=True,
+                )
+            )
+
+    route.on_settle = settle
+
+    class Client:
+        async def stream(self, req: ChatRequest, _key: str | None, **_: Any):
+            selector = f"{req.model.provider}/{req.model.model_id}"
+            at_dispatch.append((selector, len(notices)))
+            if selector == family:
+                raise ProviderError(503, "fixture sibling offline", retryable=False)
+            assert selector in (crossing, later), "an uncredentialed route must not dispatch"
+            yield StreamEndEvent(stop_reason="stop")
+
+    async def walk(req: ChatRequest, chain: list[Any]) -> None:
+        async for _ in stream_with_failover(
+            req,
+            auth,
+            {"retry": {"maxRetries": 0, "fallbackChains": {"default": chain}}},
+            lambda _spec: Client(),
+            route_state=route,
+        ):
+            pass
+
+    cross_hop = {"provider": "openai", "model": "gpt-5.4", "effort": "medium"}
+    chain = [family, "google/gemini-3-pro", cross_hop, later]
+    try:
+        # An aggregator sibling or same-model alias is in the pin's family.
+        await route.activate(FallbackTarget(family), "ordinary first descent")
+        assert len(notices) == 1 and family in notices[0].headline
+
+        # The helper walks a credential miss and does dispatch cross-vendor,
+        # but cannot own the child's first *turn* notice.
+        await walk(request.model_copy(update={"purpose": "aside"}), chain)
+        assert at_dispatch[-1] == (crossing, 1)
+        assert len(notices) == 1
+
+        await walk(request, chain)
+        assert len(notices) == 2
+        assert at_dispatch[-1] == (crossing, 2)  # parent's fan-out before output or completion
+        assert crossing in notices[1].headline
+        assert "effort xhigh → medium" in notices[1].text
+        assert "HTTP 503" in notices[1].text
+
+        await walk(request, chain)
+        await route.activate(FallbackTarget(later), "not the first crossing")
+        await walk(request, chain)
+        await relay(_recovery_event().model_copy(update={"context_metadata": True}))
+        await walk(request, chain)
+        assert len(notices) == 2
+
+        await route.clear_settled("fixture primary served")
+        route.clear_target(FallbackTarget("google/gemini-3-pro"))
+        await walk(request, ["google/gemini-3-pro", cross_hop])
+        assert len(notices) == 3  # one direct crossing despite the first target's auth miss
+        assert crossing in notices[2].headline
+        assert at_dispatch[-1] == (crossing, 3)
+    finally:
+        unsubscribe()
+        await parent.dispose()
 
 
 def test_the_notice_builder_states_the_role_only_when_recorded() -> None:

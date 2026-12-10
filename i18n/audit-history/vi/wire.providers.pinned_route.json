@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.providers.pinned_route",
+  "history_sha256": "50ba21dbd90482fcc8eee371118ebe941cbe51532cbff0a8708d9e3540e89987",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.providers.pinned_route",
+      "source_sha256": "3e5f2066b8a363c39e6a8c1f02f5c92e6e7bc717960e663196d614a23575ab7d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "ac5a80956381"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "f2885e7167df",
+        "result": "failed",
+        "findings": 1
+      },
+      "status": "failed",
+      "note": "VI-01 in the original candidate. Retained before the audited correction.",
+      "candidate_map_sha256": "11b1502b67d7eb93291be5496ecace93fc93321c12f047e1a62c702c25283f0f"
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.providers.pinned_route",
+      "source_sha256": "3e5f2066b8a363c39e6a8c1f02f5c92e6e7bc717960e663196d614a23575ab7d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "7a79b983f2ab"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "ffff1fb538a8",
+        "result": "passed",
+        "findings": 0
+      },
+      "secondary_auditor": {
+        "agent": "i18n-auditor",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-10",
+        "session": "8a9923f911a6",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Exact corrected copy; VI-01 resolved and independently delta-audited.",
+      "candidate_map_sha256": "815fea262beafe5eda162dab6ca2bd6995c0ddab23a33b87acd2544157ec2143",
+      "catalogue_sha256": "27def533cfff169b46e45049eff50b799ade54fa67adab39fa9eb3ecf373c520"
+    }
+  ]
+}

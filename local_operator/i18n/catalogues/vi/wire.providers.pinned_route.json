@@ -1,0 +1,4 @@
+{
+  "wire.providers.pinned_route.no_dispatch": "lỗi nhà cung cấp: {state, select, hold_ended {không liên lạc được với thiết bị sở hữu thông tin xác thực; đã hết thời gian dùng ngoại tuyến} local_missing {chưa cấu hình thông tin xác thực cho tuyến đã ghim} other {không liên lạc được với thiết bị sở hữu thông tin xác thực; không có thông tin xác thực đã mượn nào dùng được}}",
+  "wire.providers.pinned_route.retrying": "Đang thử lại với {selector}: ghi nhận hoạt động mới từ thiết bị sở hữu thông tin xác thực."
+}

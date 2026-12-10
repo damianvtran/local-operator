@@ -42,8 +42,10 @@ import dataclasses
 import logging
 import time
 import weakref
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Collection, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Collection, Protocol
 
 from local_operator.network.credentials.client import MeshCredentialClient, key_for
 from local_operator.network.credentials.types import (
@@ -164,6 +166,16 @@ def build_auth_store(config_dir: Path | None = None, *, db_path: str | Path | No
     return MeshAwareAuthStore(local, mesh=client, config_dir=config_dir)
 
 
+if TYPE_CHECKING:
+    from local_operator.providers.failover import BorrowedOwnerUnavailable
+
+
+@dataclasses.dataclass
+class _OwnerRefusalRead:
+    provider: str
+    refusal: BorrowedOwnerUnavailable | None = None
+
+
 #: The refusal codes :meth:`MeshAwareAuthStore.borrowed_refresh_refusal` may restate:
 #: the held refusal's own two (``client._note_refresh_outcome``).
 _REFRESH_REFUSAL_CODES: frozenset[str] = frozenset({"refresh_failed", "grant_invalid"})
@@ -196,6 +208,9 @@ class MeshAwareAuthStore:
         #: The broker's last refusal per key, so a turn that ends with no bearer can
         #: say WHY in the broker's own sentence (see :meth:`no_credential_reason`).
         self._refusals: dict[str, BrokerError] = {}
+        self._owner_refusal_read: ContextVar[_OwnerRefusalRead | None] = ContextVar(
+            "owner_refusal_read", default=None
+        )
         #: Optional sink notified after each successful serve, installed by the
         #: session factory for the durable credential binding (see
         #: :meth:`set_serve_sink`). ``None`` — every other construction site —
@@ -650,9 +665,11 @@ class MeshAwareAuthStore:
 
         mesh = self._mesh
         if mesh is None:
+            self._note_owner_refusal(key, None)
             return None
         if key == provider:
             if not effective_access(provider, root=self.config_dir, mesh=mesh).eligible:
+                self._note_owner_refusal(key, None)
                 return None
         elif not mesh.should_borrow(key):
             return None
@@ -662,7 +679,9 @@ class MeshAwareAuthStore:
         slot_pair = (key, session_id, force_refresh)
         existing = self._grants.get(slot_pair)
         if existing is not None and not existing.done():
-            return await asyncio.shield(existing)
+            result = await asyncio.shield(existing)
+            self._note_owner_refusal(key, result)
+            return result
         loop = asyncio.get_running_loop()
         slot: asyncio.Future[Any] = loop.create_future()
         self._grants[slot_pair] = slot
@@ -708,6 +727,7 @@ class MeshAwareAuthStore:
         if key == provider and isinstance(grant, (Grant, BrokerError)):
             note_resolution(self.config_dir, provider, grant)
         slot.set_result(grant)
+        self._note_owner_refusal(key, grant)
         return grant
 
     def _credential_id(self, key: str, grant: Grant) -> int:
@@ -861,7 +881,79 @@ class MeshAwareAuthStore:
             poll_s=credentials_pkg.OWNER_WAIT_POLL_S,
         )
 
-    def no_credential_reason(self, provider: str) -> str | None:
+    @contextlib.contextmanager
+    def capture_owner_refusal(self, provider: str) -> Iterator[_OwnerRefusalRead]:
+        """Read only the broker result(s) of THIS resolve, not a sibling's last refusal."""
+        read = _OwnerRefusalRead(provider)
+        token = self._owner_refusal_read.set(read)
+        try:
+            yield read
+        finally:
+            self._owner_refusal_read.reset(token)
+
+    def _note_owner_refusal(self, key: str, result: Grant | BrokerError | None) -> None:
+        read = self._owner_refusal_read.get()
+        if read is None or read.provider != key:
+            return
+        from local_operator.network.credentials.client import _HOLDABLE_REFUSALS
+        from local_operator.network.credentials.github import is_github_key
+        from local_operator.providers.failover import BorrowedOwnerUnavailable
+
+        previous, read.refusal = read.refusal, None
+        mesh = self._mesh
+        if (
+            not isinstance(result, BrokerError)
+            or result.code not in _HOLDABLE_REFUSALS
+            or result.key != key
+            or not result.owner_device
+            or mesh is None
+            or is_mcp_key(key)
+            or is_github_key(key)
+            or is_device_bound_provider(key)
+        ):
+            return
+        heard_at = time.time()
+        try:
+            owner = result.owner_device
+            if mesh.owner_of(key) != owner:
+                return
+            seen_at = getattr(mesh, "owner_seen_at", None)
+            baseline = seen_at(owner) if callable(seen_at) else None
+        except Exception:  # noqa: BLE001 — diagnostic evidence cannot fail resolution
+            return
+        # An OAuth miss may be followed by an API-key lookup, after the first
+        # lookup removed its lapsed slot. Keep that positive fact only for the
+        # same owner/key and while both answers were still transport refusals.
+        lapse = result.held_lapse or (
+            previous.held_lapse if previous is not None and previous.owner == owner else ""
+        )
+        read.refusal = BorrowedOwnerUnavailable(key, owner, result.code, heard_at, baseline, lapse)
+
+    def borrowed_owner_returned(self, refusal: BorrowedOwnerUnavailable) -> bool:
+        """A newer authenticated frame on the same eligible binding; never a dial."""
+        mesh = self._mesh
+        if mesh is None:
+            return False
+        try:
+            key, owner = refusal.key, refusal.owner
+            if mesh.owner_of(key) != owner or not _still_borrowing(mesh, key, owner):
+                return False
+            binding = self._binding_for(key)
+            if binding is not None and binding.owner_device != owner:
+                return False
+            seen_at = getattr(mesh, "owner_seen_at", None)
+            seen = seen_at(owner) if callable(seen_at) else None
+            # As in _OwnerWait.poll, a close can flush an older frame after a
+            # refusal. The frame timestamp itself must beat BOTH observations.
+            return seen is not None and seen > max(
+                refusal.baseline_seen_at or 0.0, refusal.heard_at
+            )
+        except Exception:  # noqa: BLE001 — an unproven return never queues a probe
+            return False
+
+    def no_credential_reason(
+        self, provider: str, *, owner_unavailable: BorrowedOwnerUnavailable | None = None
+    ) -> str | None:
         """The broker's sentence for why ``provider`` has no bearer, or ``None``.
 
         READ BY THE FAILOVER DRIVER when a resolve came back empty (QA round 1, Q6).
@@ -875,6 +967,14 @@ class MeshAwareAuthStore:
         """
         refusal = self._refusals.get(key_for(provider=provider))
         if refusal is None or not refusal.message:
+            return None
+        if owner_unavailable is not None and (refusal.key, refusal.owner_device, refusal.code) != (
+            owner_unavailable.key,
+            owner_unavailable.owner,
+            owner_unavailable.code,
+        ):
+            # The legacy map is shared; don't attach a different borrow's quota
+            # or denial sentence to the scoped no-dispatch proof.
             return None
         return refusal.message
 

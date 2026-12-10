@@ -1,0 +1,4 @@
+{
+  "wire.providers.pinned_route.no_dispatch": "erreur fournisseur : {state, select, hold_ended {appareil propriétaire de l’identifiant injoignable ; délai d’utilisation hors ligne écoulé} local_missing {aucun identifiant configuré pour la route épinglée} other {appareil propriétaire de l’identifiant injoignable ; aucun identifiant emprunté utilisable}}",
+  "wire.providers.pinned_route.retrying": "Nouvelle tentative avec {selector} : activité à nouveau détectée sur l’appareil propriétaire de l’identifiant."
+}

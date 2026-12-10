@@ -1,0 +1,4 @@
+{
+  "wire.providers.pinned_route.no_dispatch": "fallo de proveedor: {state, select, hold_ended {no se puede contactar con el dispositivo propietario de la credencial; terminó el plazo de uso sin conexión} local_missing {no hay credenciales configuradas para la ruta fijada} other {no se puede contactar con el dispositivo propietario de la credencial; no hay ninguna credencial prestada utilizable}}",
+  "wire.providers.pinned_route.retrying": "Reintentando con {selector}: nueva actividad del dispositivo propietario de la credencial."
+}
