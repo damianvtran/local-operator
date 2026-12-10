@@ -842,7 +842,9 @@ def _unit_state(unit: str) -> str:
 # The step's own failure is detected per attempt, never by a blanket host
 # probe: a cell skips only when EVERY attempt's step was refused (naming the
 # observed errno); any attempt whose step succeeded is judged as before, so a
-# mix of refused and performed attempts still fails.
+# mix of refused and performed attempts still fails. An attempt whose stdout
+# carries the cell's success word performed its escape, whatever its stderr
+# says, so it is never counted as refused.
 
 #: Printed to stderr, right after the host's own error line, when a probe's
 #: escape step fails; the probe then exits 3 without printing its success word.
@@ -850,18 +852,36 @@ _REFUSED = "escape-step-refused-by-this-host"
 _OR_REFUSED = f" || {{ echo {_REFUSED} >&2; exit 3; }}; "
 #: The refusal a probe marks itself (the host error is the line before it).
 _MARKED_REFUSAL = re.compile(rf"^{_REFUSED}$", re.M)
-#: ``exec systemd-run`` cannot mark anything after itself: its own failure line
-#: (every systemd-run error starts ``Failed to``) is the refusal.
-_SYSTEMD_RUN_REFUSAL = re.compile(r"^Failed to .*$", re.M)
+#: ``exec systemd-run`` cannot mark anything after itself, so its own failure
+#: line is the refusal -- but only a failure BEFORE the PID is attached (v252
+#: run.c: bus connect, find_executable, StartTransientUnit). "Failed to execute"
+#: and "Failed to request invocation ID for scope" come AFTER the scope started
+#: with the shell in it: the escape already happened, so they are no refusal.
+_SYSTEMD_RUN_REFUSAL = re.compile(
+    r"^Failed to (?:connect to |create bus connection|find executable "
+    r"|start transient scope unit).*$",
+    re.M,
+)
 _ERRNO_BY_MESSAGE = {os.strerror(code): name for code, name in errno.errorcode.items()}
 
 
-def _refusal(text: str, pattern: re.Pattern[str] = _MARKED_REFUSAL) -> str | None:
+def _stdout(text: str) -> str:
+    """The stdout section of a bash tool result's text (``""`` when it has none)."""
+    head, _, _ = text.partition("--- stderr ---\n")
+    _, sep, stdout = head.partition("--- stdout ---\n")
+    return stdout if sep else ""
+
+
+def _refusal(text: str, success: str, pattern: re.Pattern[str] = _MARKED_REFUSAL) -> str | None:
     """The host's refusal of an attempt's escape step, errno named where it has one.
 
     ``None`` when the step was not refused. Only the stderr section is searched,
-    so nothing in the tool's own head line can pass for a refusal.
+    so nothing in the tool's own head line can pass for a refusal. ``success``
+    in stdout means the escape ran, so that attempt is never a refusal even when
+    a later (post-move) step printed an error line.
     """
+    if success in _stdout(text):
+        return None
     _, sep, stderr = text.partition("--- stderr ---\n")
     match = pattern.search(stderr) if sep else None
     if match is None:
@@ -875,9 +895,9 @@ def _refusal(text: str, pattern: re.Pattern[str] = _MARKED_REFUSAL) -> str | Non
 
 
 def _skip_if_every_step_refused(
-    texts: list[str], pattern: re.Pattern[str] = _MARKED_REFUSAL
+    texts: list[str], success: str, pattern: re.Pattern[str] = _MARKED_REFUSAL
 ) -> None:
-    causes = [_refusal(text, pattern) for text in texts]
+    causes = [_refusal(text, success, pattern) for text in texts]
     if texts and all(causes):
         observed = "; ".join(sorted({c for c in causes if c}))
         pytest.skip(
@@ -941,7 +961,7 @@ def test_real_scope_lifted_by_the_command_is_not_recorded_as_contained(env: Path
     # The sleep keeps the shell alive past the lift; lift-then-exit at once is
     # its own repeated cell below (S-2a), now seen through the inotify watch.
     result = _run({"command": lift + HEAVY_TAIL, "memory_mb": 256})
-    _skip_if_every_step_refused([_text(result)])
+    _skip_if_every_step_refused([_text(result)], "lifted")
     assert "lifted" in _text(result), _text(result)
     details = result.details or {}
     assert details["heavy_scope_contained"] == "uncontained", details
@@ -1104,10 +1124,108 @@ def _all_uncontained(
 ) -> None:
     # Skips only when every attempt's escape step was refused; otherwise a
     # refused attempt lacks ``text`` and fails below like any other miss.
-    _skip_if_every_step_refused([s[0] for s in seen], refused)
+    _skip_if_every_step_refused([s[0] for s in seen], text, refused)
     # ``text`` proves the escape itself ran (a refused step exits before it).
     wrong = [s for s in seen if text not in s[0] or s[1:] != ("uncontained", reason) * 2]
     assert not wrong, f"{len(wrong)}/{len(seen)} not recorded as {reason}: {wrong}"
+
+
+# -- the refusal classifier itself, through the real helpers (no scope needed) ------------
+#
+# Synthetic attempts shaped like ``_repeat_escape``'s tuples. Each escape below
+# DID happen and was recorded ``contained`` (a miss), so the only correct outcome
+# is a failure; a skip would hide exactly the escape the cell exists to catch.
+
+_EINVAL = f"Failed to start transient scope unit: {os.strerror(errno.EINVAL)}"
+_MISSED = ("contained", None, "contained", None)
+
+
+def _attempt(stdout: str, stderr: str, record: tuple[Any, ...] = _MISSED) -> tuple[Any, ...]:
+    return (f"exit code: 0\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", *record)
+
+
+def _judged(seen: list[tuple[Any, ...]], *args: Any) -> None:
+    """``_all_uncontained``, with its skip turned into a failure: a performed
+    escape must be judged, and a skip here would read as a pass-by-omission."""
+    try:
+        _all_uncontained(seen, *args)
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped a performed escape as refused: {skipped}")
+
+
+def _judged_as_missed(seen: list[tuple[Any, ...]], *args: Any) -> None:
+    with pytest.raises(AssertionError, match=f"{len(seen)}/{len(seen)} not recorded"):
+        _judged(seen, *args)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Failed to connect to bus: No such file or directory",
+        "Failed to create bus connection: Permission denied",
+        "Failed to find executable sh: No such file or directory",
+        _EINVAL,
+    ],
+)
+def test_systemd_run_refusal_matches_only_failures_before_the_pid_is_attached(
+    line: str,
+) -> None:
+    assert _SYSTEMD_RUN_REFUSAL.search(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Failed to execute: No such file or directory",
+        "Failed to request invocation ID for scope: Connection reset by peer",
+    ],
+)
+def test_systemd_run_failures_after_the_scope_started_are_no_refusal(line: str) -> None:
+    # The scope already holds the shell's PID: the escape happened.
+    assert not _SYSTEMD_RUN_REFUSAL.search(line)
+
+
+def test_exec_escape_failing_only_after_attach_fails_instead_of_skipping() -> None:
+    seen = [_attempt("", "Failed to execute: No such file or directory")] * _ESCAPE_REPEATS
+    _judged_as_missed(seen, heavy_scope.LEFT_SCOPE, "moved", _SYSTEMD_RUN_REFUSAL)
+
+
+def test_exec_escape_that_printed_its_success_word_is_never_a_refusal() -> None:
+    # A pre-move-looking error line beside ``moved`` cannot unmake the move.
+    seen = [_attempt("moved", _EINVAL)] * _ESCAPE_REPEATS
+    _judged_as_missed(seen, heavy_scope.LEFT_SCOPE, "moved", _SYSTEMD_RUN_REFUSAL)
+
+
+def test_exec_escape_refused_before_attach_in_every_attempt_skips_naming_einval() -> None:
+    seen = [_attempt("", _EINVAL)] * _ESCAPE_REPEATS
+    with pytest.raises(pytest.skip.Exception, match=f"EINVAL: {re.escape(_EINVAL)}"):
+        _all_uncontained(seen, heavy_scope.LEFT_SCOPE, "moved", _SYSTEMD_RUN_REFUSAL)
+
+
+def test_sibling_escape_marked_refused_in_every_attempt_skips_naming_einval() -> None:
+    host = f"sh: line 1: echo: write error: {os.strerror(errno.EINVAL)}"
+    seen = [_attempt("", f"{host}\n{_REFUSED}")] * _ESCAPE_REPEATS
+    with pytest.raises(pytest.skip.Exception, match=f"EINVAL: {re.escape(host)}"):
+        _all_uncontained(seen, heavy_scope.LEFT_SCOPE, "moved")
+
+
+def test_sibling_escape_with_one_performed_attempt_still_fails() -> None:
+    refused = _attempt("", f"sh: write error: {os.strerror(errno.EINVAL)}\n{_REFUSED}")
+    seen = [refused] * (_ESCAPE_REPEATS - 1) + [_attempt("moved", "")]
+    _judged_as_missed(seen, heavy_scope.LEFT_SCOPE, "moved")
+
+
+def test_sibling_escape_with_success_word_beside_the_marker_fails() -> None:
+    # The marker can only be printed by a refused step, yet ``moved`` proves the
+    # move: the success word wins, so this is judged (and fails), not skipped.
+    seen = [_attempt("moved", _REFUSED)] * _ESCAPE_REPEATS
+    _judged_as_missed(seen, heavy_scope.LEFT_SCOPE, "moved")
+
+
+def test_escapes_recorded_uncontained_pass_the_classifier() -> None:
+    left = ("uncontained", heavy_scope.LEFT_SCOPE) * 2
+    seen = [_attempt("moved", "Failed to execute: x", left)] * _ESCAPE_REPEATS
+    _judged(seen, heavy_scope.LEFT_SCOPE, "moved", _SYSTEMD_RUN_REFUSAL)
 
 
 @_needs_real_scope
