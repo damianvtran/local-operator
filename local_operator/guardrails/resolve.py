@@ -41,7 +41,7 @@ import re
 import shutil
 import stat
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -157,48 +157,33 @@ class _ScratchMktempValue(str):
     opaque overwrite of the cwd (``/home/ec2-user``), a path the command never
     wrote.
 
-    This binding keeps what the walker does know: the template's pinned parent
-    in the session's OWN scratchpad. The value's TEXT is exactly the plain
-    ``OPAQUE_MARK`` that main stored, so every reader that ignores this type
-    ranks exactly as before. That covers deletes, moves, links, copies, ``cd``
-    and other programs' operands. Only ``_Walker._own_scratch_write`` reads it,
-    and only for a ``>``, ``>>`` or ``tee`` write of a literal leaf inside the
-    directory:
-
-    * nothing unmodelled runs ANYWHERE in this command (``clean`` at the
-      mint, and ``_Walker.unmodelled_seen`` still False when the whole walk
-      ends, see ``_Walker.settle_scratch_writes``): the write gets the proven
-      fresh binding's shape (contained), so it ranks like PR #4116's proof.
-      Only shapes that rebind no variable and run no unmodelled code keep
-      this: pipelines of modelled stages, ``set +e``, plain ``export`` and
-      ``printf``, ``[[ ]]``, ``test``, each with no prefix assignment and no
-      wrapper.
-    * otherwise such a program runs somewhere in the command. It may re-link
-      the directory before the write (#4116's reviewed invariant) or, in a
-      later pipeline stage, a ``&`` job, a coproc or a process substitution,
-      WHILE the write runs (PR #5068 review F1), so the write stays
-      uncontained and HIGH, but it is named at ``<parent>`` (and, in the
-      reason, as ``<template>/<leaf>``), not at the cwd. Whole-command, not
-      per-pipeline: a brace or subshell group piped into a program, or a
-      ``&`` job escaping a ``$( … )``, makes the concurrent group impossible
-      to delimit reliably from the text.
+    This binding keeps what the walker does know, the mktemp template under a
+    pinned parent in the session's OWN scratchpad, as ATTRIBUTION ONLY. The
+    value's TEXT is exactly the plain ``OPAQUE_MARK`` that main stored, and the
+    write target keeps main's opaque word, so every target ranks exactly as on
+    main (PR #5068 round 2: no command may rank lower than on main). Only
+    ``_Walker._own_scratch_write`` reads it, for a ``>``, ``>>`` or ``tee``
+    write of a literal leaf inside the directory, and it only sets
+    ``Target.scratch_label``: the refusal and the judge then name
+    ``<template>/<leaf>`` instead of the cwd. Lowering the rank of such a write
+    (PR #4116's proof without its straight-line precondition) is deferred: four
+    review classes found ways to rebind the variable or re-link the directory
+    that the walker cannot see.
 
     Like :class:`_FreshDirValue` it is out-of-band: command text cannot forge a
     type, and any string operation returns a plain ``str``. Anything that can
     rebind a variable in this shell drops it to plain opaque
-    (``_forget_fresh_directories(scratch="drop")``).
+    (``_forget_fresh_directories(scratch="drop")``), so the label is never
+    shown for a variable that may no longer hold the directory.
     """
 
     # ``str`` subtypes cannot declare non-empty ``__slots__``.
     #: ``<parent>/<name>.XXXXXX``; ``parent`` is its pinned directory.
     template: str
-    #: Minted before anything unmodelled ran in this command.
-    clean: bool
 
-    def __new__(cls, template: str, clean: bool) -> _ScratchMktempValue:
+    def __new__(cls, template: str) -> _ScratchMktempValue:
         value = super().__new__(cls, OPAQUE_MARK)
         value.template = template
-        value.clean = clean
         return value
 
 
@@ -229,10 +214,9 @@ _ERREXIT_SAFE_BUILTINS = frozenset(
 #: Programs that can make a link (or move/extract one into place) at a path
 #: they are handed, so a later write through that path lands wherever the
 #: link points. Any of them given a word through a ``_ScratchMktempValue``
-#: voids re-anchoring for that binding (``_Walker.scratch_linked``),
-#: independently of whether the program also counts as unmodelled (PR #5068
-#: security review, condition 2: ``ln -s ~/.local-operator/config.yml
-#: "$r/k"; tee "$r/k"`` must never rest on ``ln`` being unmodelled).
+#: voids its attribution (``_Walker.scratch_linked``): after ``ln -s
+#: ~/.local-operator/config.yml "$r/k"; tee "$r/k"`` the file written is not
+#: ``<template>/k`` (PR #5068 security review, condition 2).
 _LINK_MAKERS = frozenset(
     {"ln", "gln", "link", "mv", "gmv", "cp", "gcp", "install", "ginstall", "rsync"}
     | {"tar", "gtar", "bsdtar", "unzip", "ditto", "cpio", "pax"}
@@ -726,13 +710,13 @@ class Expanded:
     #: One proven-successful mktemp directory; assignment copies preserve the
     #: symbolic component without claiming its random pathname already exists.
     fresh_dir: bool = False
-    #: ``(template, clean)`` of each ``_ScratchMktempValue`` this word expanded,
-    #: one entry per reference. Only ``_Walker._own_scratch_write`` reads it.
-    scratch_refs: list[tuple[str, bool]] = field(default_factory=list)
+    #: ``template`` of each ``_ScratchMktempValue`` this word expanded, one
+    #: entry per reference. Only ``_Walker._own_scratch_write`` reads it.
+    scratch_refs: list[str] = field(default_factory=list)
     #: On an assignment word: ``_Walker._scratch_mktemp_template`` proved this
     #: ``NAME=$(mktemp -d <own pad>/x.XXXXXX)``; the template path.
     scratch_mint: str | None = None
-    #: ``Target.scratch_label`` for a re-anchored uncontained write.
+    #: ``Target.scratch_label`` for a write through a ``_ScratchMktempValue``.
     scratch_label: str | None = None
     #: Where each ``$NAME``/``${NAME}`` value landed in ``text`` (and in
     #: ``pattern``): ``(name, text_start, text_end, pattern_start, pattern_end,
@@ -886,7 +870,7 @@ def _param(form: str, env: Mapping[str, str], home: str, out: Expanded, depth: i
             out.empty.append(f"${inner} expanded empty" + ("" if value == "" else " (unset)"))
             return ""
         if isinstance(value, _ScratchMktempValue):
-            out.scratch_refs.append((value.template, value.clean))
+            out.scratch_refs.append(value.template)
         if TEMP_MARK in value:
             out.temp = True
             value = value.replace(TEMP_MARK, OPAQUE_MARK)
@@ -1347,6 +1331,49 @@ def _printf_rebinds_nothing(raw_words: list[_RawWord], words: list[Expanded]) ->
     return "%" not in rest
 
 
+#: ``[[ ]]`` evaluates both operands of these as arithmetic, which can assign
+#: (``[[ 'r=0' -eq 0 ]]`` sets ``r``). ``test``/``[`` compare them as plain
+#: integers and never assign through them.
+_TEST_ARITHMETIC_OPS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
+
+
+#: ``NAME[`` at the start of a command word: bash reads ``NAME[sub]=value``
+#: (or ``+=``) as an assignment and evaluates ``sub`` as arithmetic.
+_SUBSCRIPT_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
+
+
+def _bare_subscript(raw_words: list[_RawWord]) -> bool:
+    """An unquoted ``[`` in any word: a possible ``[sub]=`` array element."""
+    return any(p.kind == "bare" and "[" in p.text for w in raw_words for p in w.parts)
+
+
+def _test_may_assign(name: str, words: list[Expanded]) -> bool:
+    """Whether a ``[[``/``test``/``[`` command could assign a shell variable.
+
+    PR #5068 round 2 (security S2-1, code R2-F6): bash evaluates the subscript
+    of ``-v 'a[…]'`` (all three forms) and ``[[ ]]``'s arithmetic operands,
+    so ``test -v 'a[r=8]'`` rebinds ``r`` and the mktemp attribution would
+    name the wrong file. ``-R`` is refused alongside ``-v``. In ``test``/``[``
+    an expanded word can become an operator, so an opaque word counts too,
+    unless it is a quoted mktemp directory reference (``test -d "$r"``): that
+    value is an absolute path, never an operator.
+    """
+    texts = [w.text for w in words[1:]]
+    if any(t in ("-v", "-R") for t in texts):
+        return True
+    if name == "[[":
+        return any(t in _TEST_ARITHMETIC_OPS for t in texts)
+    return any(
+        w.opaque
+        and not (
+            w.text.startswith(OPAQUE_MARK)
+            and w.text.count(OPAQUE_MARK) == len(w.scratch_refs)
+            and all(ref[5] for ref in w.refs)
+        )
+        for w in words[1:]
+    )
+
+
 def _is_mktemp(body: str) -> bool:
     # Only the default temp-root forms have this legacy anchor. Flags such as
     # -p/-t/-u change the parent or remove freshness entirely; a variable-bearing
@@ -1504,9 +1531,10 @@ class Target:
     #: ``ditto``, an archive, a checkout, ``--parents``/``--relative`` with an
     #: unknowable first component, or a destination that will BE the copy).
     bulk_names: tuple[str, ...] | None = None
-    #: Display only: ``<mktemp template>/<leaf>`` for an uncontained write
+    #: Display only, never ranked: ``<mktemp template>/<leaf>`` for a write
     #: through a ``_ScratchMktempValue``, so the refusal and the judge name
-    #: the file (``classify._rank``) instead of a bare opaque directory.
+    #: the file (``classify._rank``) instead of the cwd main's opaque word
+    #: resolves to. ``path`` and every other field stay exactly main's.
     scratch_label: str | None = None
 
 
@@ -4664,12 +4692,6 @@ class _Walker:
         #: piece by piece, at this depth-0 piece (``_walk_pieces``).
         self.weak_command = False
         self.weak_scope = False
-        #: An unmodelled program, a possible variable rebind or an uncontained
-        #: write has been walked in this command (``_ScratchMktempValue``);
-        #: read again after the whole walk (``settle_scratch_writes``), since a
-        #: later one may run concurrently. A sticky bool, not a count, so the shell
-        #: function call memo (``_call_memo_key``) still settles repeated calls.
-        self.unmodelled_seen = False
         #: ``_ScratchMktempValue.template``s a link-making program was handed
         #: (``_note_scratch_link``); ``scratch_linked_all``: possibly any.
         self.scratch_linked: set[str] = set()
@@ -4789,7 +4811,7 @@ class _Walker:
             # A child shell cannot change parent variables, but CAN replace
             # their filesystem targets. Do not restore stale freshness after
             # an unknown writer in a substitution/subshell/pipeline. The
-            # variable itself is unchanged, so the weaker binding stays.
+            # variable itself is unchanged, so its attribution stays.
             self._forget_fresh_directories(scratch="keep")
 
     def _isolated_walk(self, command: str, depth: int) -> None:
@@ -4861,10 +4883,10 @@ class _Walker:
                 # ``lastpipe`` would run ``… | read r`` in this shell, and the
                 # walker does not model that.
                 # Process substitution runs concurrently, and in a redirect
-                # position (``tee "$r/k" > >(node evil "$r")``) its body is
-                # not walked at all, so it could never set ``unmodelled_seen``
+                # position (``tee "$r/k" > >(ln -s … "$r/k")``) its body is
+                # not walked at all, so a link it makes is never recorded
                 # (PR #5068 review F1). Any ``<(``/``>(`` in the text, even
-                # quoted, keeps main's ranking.
+                # quoted, keeps main's text.
                 self.weak_command = (
                     not lexed.open
                     and not any(lexed.bodies)
@@ -5572,11 +5594,10 @@ class _Walker:
                     # A prior write may plant a PATH executable or shell input.
                     # Only writes already confined to a proved fresh directory
                     # preserve the proof; do not bless a later mktemp after it.
-                    # A file write rebinds no variable, but it may plant a later
-                    # program or shell input: scratch bindings keep only their
-                    # attribution.
+                    # A file write rebinds no variable: scratch bindings keep
+                    # their attribution.
                     if not target.opaque_contained:
-                        self._forget_fresh_directories(scratch="attribute")
+                        self._forget_fresh_directories(scratch="keep")
             elif op == "<<<":
                 # R3-1: the body is re-parsed by the consuming shell, which
                 # loses the refs span; mask a referenced credential value now.
@@ -5593,6 +5614,13 @@ class _Walker:
             raw_assigns.append(stored.text)
             assign_words.append(stored)
             words = words[1:]
+        if any(a.partition("=")[2].startswith("(") for a in raw_assigns) and _bare_subscript(
+            raw_words
+        ):
+            # ``p=([r=0]=1)``: an indexed array's ``[sub]=`` element evaluates
+            # its subscript as arithmetic, which can rebind ``$r``. The
+            # incident's ``p=("${PIPESTATUS[@]}")`` has none. Labels only.
+            self._drop_scratch_bindings()
         if not words:
             # A bare assignment segment sets a shell variable for what follows.
             for w in assign_words:
@@ -6085,46 +6113,46 @@ class _Walker:
     def _forget_fresh_directories(self, *, scratch: str = "drop") -> None:
         """Unmodelled effects end the proof, including for copied bindings.
 
-        ``scratch`` says what the effect can do to a ``_ScratchMktempValue``:
+        ``scratch`` says what the effect can do to a ``_ScratchMktempValue``
+        (attribution only, never a rank):
 
-        * ``"keep"``: nothing. It rebinds no variable and runs no unmodelled
-          code (``set ±e``, plain ``export``/``printf``, ``[[ ]]``, a modelled
-          child shell). A fresh binding that is exactly the mktemp directory
-          becomes a CONTAINED scratch binding.
-        * ``"attribute"``: it runs in a child process or writes a file. It may
-          re-link the directory (#4116's invariant), but it cannot rebind a
-          variable. Every scratch binding loses containment
-          (``unmodelled_seen``) and keeps its parent.
+        * ``"keep"``: it cannot rebind a variable in this shell (a child
+          process, a file write, ``set ±e``, plain ``export``, a ``printf`` of
+          known-safe conversions). Scratch bindings keep their label, and a
+          fresh binding that is exactly the mktemp directory becomes one. Its
+          text is the same ``OPAQUE_MARK`` main stores here, so ranks do not
+          move.
         * ``"drop"`` (the default, for anything that may rebind a variable):
           both kinds become plain opaque, as on main.
 
         ``fresh_scope`` ends in every case, exactly as before.
         """
         self.fresh_scope = False
-        if scratch != "keep":
-            # "drop" too: whatever may rebind a variable may also run code
-            # (``eval``, ``source``, a ``"$cmd"`` word), concurrently with an
-            # earlier pipeline stage's write (``tee "$r/k" | eval "$X"``).
-            self.unmodelled_seen = True
         for key, value in list(self.state.env.items()):
             # A plain value's \x03 is literal text (B1): opaquing it would turn
             # main's CRITICAL through a planted link into HIGH.
             if _is_fresh_binding(value):
                 whole = (
-                    scratch != "drop"
+                    scratch == "keep"
                     and value.endswith("/" + FRESH_DIR_MARK)
                     and value.count(FRESH_DIR_MARK) == 1
                     and OPAQUE_MARK not in value
                 )
-                # A fresh binding is only ever minted before the first unmodelled
-                # event, so ``unmodelled_seen`` means one ran since. That
-                # includes one inside a child shell (``X=$(node u "$R")``) whose
-                # env this ``_restore`` call just put back.
-                clean = scratch == "keep" and not self.unmodelled_seen
                 # The fresh value keeps only the parent; the name is mktemp's.
                 template = value[:-2] + "/<mktemp -d>"
-                self.state.env[key] = _ScratchMktempValue(template, clean) if whole else OPAQUE_MARK
+                self.state.env[key] = _ScratchMktempValue(template) if whole else OPAQUE_MARK
             elif scratch == "drop" and isinstance(value, _ScratchMktempValue):
+                self.state.env[key] = OPAQUE_MARK
+
+    def _drop_scratch_bindings(self) -> None:
+        """Withhold every ``_ScratchMktempValue`` label; ranks are untouched.
+
+        For a possible rebind outside ``_forget_fresh_directories``' callers.
+        The stored text stays the ``OPAQUE_MARK`` main stores, and the fresh
+        proof is left exactly as main leaves it.
+        """
+        for key, value in list(self.state.env.items()):
+            if isinstance(value, _ScratchMktempValue):
                 self.state.env[key] = OPAQUE_MARK
 
     def _scratch_level(
@@ -6132,35 +6160,26 @@ class _Walker:
     ) -> str:
         """``_forget_fresh_directories`` level for a program that ends the proof.
 
-        ``plain``: no prefix assignment and no wrapper was peeled off. Only a
-        plain command can ``"keep"`` (PR #5068 review F2/F3): ``PATH=$EVIL
-        tee``, ``env PATH=/tmp/evil tee``, ``command``/``exec``/``nice tee``
-        or ``LD_PRELOAD=… tee`` run a program the identity check never saw,
-        and an assignment before a special builtin may persist.
+        Attribution only: ``"keep"`` means the program cannot rebind a
+        variable in this shell, so ``$r`` still names the mktemp directory.
+        A child process (a program outside ``_SHELL_BUILTINS`` or named by a
+        path), wrapped or prefixed or not, can re-link files but never rebind
+        this shell's variables. A builtin keeps only in the forms below, and
+        only with no prefix assignment or wrapper (``plain``): an assignment
+        before a special builtin may persist (PR #5068 review F2/F3).
         """
-        if words[0].opaque:
+        if words[0].opaque or _SUBSCRIPT_ASSIGN_RE.match(words[0].text):
+            # ``a[r=0]=1`` is not a program but an assignment whose subscript
+            # bash evaluates as arithmetic (the walker never stores it).
             return "drop"
-        external = "/" in words[0].text or name not in _SHELL_BUILTINS
-        if not plain:
-            return "attribute" if external else "drop"
-        if external:
-            # ``tee`` only opens its operands for writing and plants no links.
-            # Only the root-owned system ``tee`` counts, under the inherited PATH.
-            if (
-                name == "tee"
-                and words[0].text == "tee"
-                and self.state.env.get("PATH") == self.inherited_path
-                and self._trusted_system_program("tee")
-            ):
-                return "keep"
-            return "attribute"
-        # Builtins that read and test but never assign: ``${x:=}`` and
-        # arithmetic in their words are dropped before this (``_segment``).
-        if name in ("[[", "test", "[", "true", "false", "exit"):
+        if "/" in words[0].text or name not in _SHELL_BUILTINS:
             return "keep"
-        # ``umask 077`` (the incident's first command) only sets the file
-        # mode mask. Since "drop" now also counts as unmodelled, it must stay
-        # a keep, or a mint after it could never be contained.
+        if not plain:
+            return "drop"
+        if name in ("true", "false", "exit"):
+            return "keep"
+        if name in ("[[", "test", "[") and not _test_may_assign(name, words):
+            return "keep"
         if name == "umask" and all(
             not w.opaque and re.fullmatch(r"[0-7]{1,4}|-S|-p", w.text) for w in words[1:]
         ):
@@ -6280,22 +6299,19 @@ class _Walker:
         return template
 
     def _own_scratch_write(self, exp: Expanded) -> Expanded | None:
-        """``"$R/<literal leaf>"`` re-anchored under R's pinned own-pad parent.
+        """``"$R/<literal leaf>"`` labelled with R's own-pad mktemp template.
 
         Only for a ``>``/``>|``/``>>``/``tee`` write, where ``R`` holds a
-        ``_ScratchMktempValue``. While nothing unmodelled has run (``clean``
-        and not ``unmodelled_seen``), the result has the shape PR #4116's
-        proven fresh binding gives (``<parent>/<opaque>/<leaf>``, contained),
-        so ``classify`` ranks
-        it the way it ranks a proven fresh write. That includes leaf names it
-        protects (``config.yml``). Otherwise it is the same path, NOT contained:
-        still HIGH, but named where it really is instead of at the cwd.
-        Anything else is ``None``, and the caller keeps main's opaque word: a
-        glob, an empty or loop-fanned part, a second unknown, ``.``/``..``, a
-        pad variable the command re-pointed, an UNQUOTED reference (IFS
-        splits it), a link this command made at or under the parent, or a
-        link-making program handed the directory (``scratch_linked``).
-        The containment is provisional until ``settle_scratch_writes``.
+        ``_ScratchMktempValue``. The result is ``exp`` unchanged except for
+        ``scratch_label`` (``<template>/<leaf>``): the target keeps main's
+        opaque word, so it ranks exactly as on main, and only the refusal and
+        the judge name the file instead of the cwd that word resolves to.
+        Anything else is ``None`` and keeps main's text too, because the label
+        would not be the file written: a glob, an empty or loop-fanned part, a
+        second unknown, ``.``/``..``, a pad variable the command re-pointed, an
+        UNQUOTED reference (IFS splits it), a link this command made at or
+        under the parent, or a link-making program handed the directory
+        (``scratch_linked``).
         """
         if (
             len(exp.scratch_refs) != 1
@@ -6314,7 +6330,7 @@ class _Walker:
             or any(ref[0] in self.for_lists for ref in exp.refs)
         ):
             return None
-        template, clean = exp.scratch_refs[0]
+        template = exp.scratch_refs[0]
         parent = os.path.dirname(template)
         scratch = self.scratch_parent
         if (
@@ -6333,36 +6349,9 @@ class _Walker:
             or template in self.scratch_linked
         ):
             return None
-        shift = len(parent) + 1
-        # Provisional: ``settle_scratch_writes`` voids it if anything
-        # unmodelled runs LATER in the command, possibly concurrently.
-        contained = clean and not self.unmodelled_seen
-        return dataclasses.replace(
-            exp,
-            text=parent + "/" + exp.text,
-            opaque=True,
-            opaque_contained=contained,
-            refs=[(n, ts + shift, te + shift, ps, pe, q) for n, ts, te, ps, pe, q in exp.refs],
-            scratch_refs=[],
-            scratch_label=template + exp.text[1:],
-        )
+        return dataclasses.replace(exp, scratch_refs=[], scratch_label=template + exp.text[1:])
 
-    def settle_scratch_writes(self, targets: Iterable[Target]) -> None:
-        """Void provisional containment once the whole command has been walked.
-
-        ``_own_scratch_write`` can only see what ran BEFORE a write. A later
-        pipeline stage (``tee "$r/k" | node evil "$r"``), a ``&`` job, a
-        coproc or a process substitution runs WHILE it, and can re-link the
-        directory first (PR #5068 review F1, reproduced against a real
-        ``config.yml``). So a write is contained only if nothing unmodelled
-        runs anywhere in the command.
-        """
-        if not self.unmodelled_seen:
-            return
-        for target in targets:
-            if target.scratch_label and target.opaque_contained:
-                target.opaque_contained = False
-
+    # -- program handlers ------------------------------------------------------
     def _invalidate(self, name: str) -> None:
         """Forget ``name``'s value: a builtin or construct the walker does not
         model set it. A credential value stays a credential (still unknowable)."""
@@ -6460,10 +6449,7 @@ class _Walker:
         elif scratch and value == OPAQUE_MARK:
             # Likewise the only place a ``_ScratchMktempValue`` is minted from
             # an assignment: ``scratch`` comes from ``_scratch_mktemp_template``.
-            # Contained only while nothing unmodelled has run in this command:
-            # an earlier program could have planted a ``mktemp`` or re-linked
-            # the parent (the fresh proof's "do not bless a later mktemp").
-            value = _ScratchMktempValue(scratch, not self.unmodelled_seen)
+            value = _ScratchMktempValue(scratch)
         self.state.env[name] = value
         if name in ("PATH", "SHELLOPTS", "BASH_ENV", "ENV"):
             self._forget_fresh_directories()
@@ -7837,7 +7823,7 @@ class _Walker:
             return
         if op in ("overwrite", "append") and program in (">", ">|", ">>", "tee"):
             # Writes only: a delete, move or link through the same binding
-            # keeps main's opaque word and rank (see ``_ScratchMktempValue``).
+            # keeps main's text as well as its rank (see ``_ScratchMktempValue``).
             exp = self._own_scratch_write(exp) or exp
         target = _target(exp, op, program, self.state)
         target.selected = selected
@@ -8013,10 +7999,10 @@ class _Walker:
     def _note_scratch_link(self, name: str, args: list[Expanded]) -> None:
         """Record which ``_ScratchMktempValue`` directories a link-maker may reach.
 
-        Explicit, so ``_own_scratch_write`` never re-anchors a write whose
-        leaf this command may have made a link (``ln``, hard or symbolic,
-        ``cp -l``/``-s``, ``mv`` of a link, an archive extract), whatever
-        ``unmodelled_seen`` says. Every argument counts, not just the
+        Explicit, so ``_own_scratch_write`` never labels a write whose leaf
+        this command may have made a link (``ln``, hard or symbolic, ``cp
+        -l``/``-s``, ``mv`` of a link, an archive extract): the file written
+        is wherever it points. Every argument counts, not just the
         destination: ``ln -st "$r" X``, ``cp -t``, a bare directory operand.
         An argument that could name the directory without a recorded
         reference (an opaque or glob word, or any word from a cwd the walker
@@ -8035,7 +8021,7 @@ class _Walker:
             return
         for word in args:
             if word.scratch_refs:
-                self.scratch_linked.update(template for template, _ in word.scratch_refs)
+                self.scratch_linked.update(word.scratch_refs)
                 # ``"$r/../$X"`` or a glob beside the binding may reach a sibling.
                 if (
                     word.pattern is not None
@@ -10508,11 +10494,6 @@ def _walk_once(
         walker.result.opaque_reasons.append(f"resolver error: {type(exc).__name__}")
     finally:
         _CWD_MODEL.reset(token)
-    # After the WHOLE walk: a later program may run concurrently with an
-    # earlier write (``_Walker.settle_scratch_writes``).
-    walker.settle_scratch_writes(
-        [*walker.result.targets, *walker.result.touched, *walker.case_argv_targets]
-    )
     return _Pass(walker.result, model.engaged, walker.case_argv_targets)
 
 

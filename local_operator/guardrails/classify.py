@@ -2688,6 +2688,15 @@ def _glob_reaches_git_dir(pattern: str) -> str | None:
     return None
 
 
+def _scratch_note(label: str) -> str:
+    """Why a write named by ``Target.scratch_label`` is still unverified."""
+    return (
+        f"a write to {label}, in a directory this command creates with mktemp in this "
+        "session's own scratchpad; the guard cannot prove nothing in the command "
+        "re-links it first"
+    )
+
+
 def _rank(
     target: Target,
     prot: _Protected,
@@ -2702,7 +2711,7 @@ def _rank(
     (:data:`_REMNANT_PROOFS`); the recursive landing readings share it."""
     token = _REMNANT_PROOFS.set({}) if _REMNANT_PROOFS.get() is None else None
     try:
-        return _rank_target(
+        ranked = _rank_target(
             target,
             prot,
             session_id,
@@ -2711,6 +2720,12 @@ def _rank(
             exact_cleanup=exact_cleanup,
             env=env if env is not None else os.environ,
         )
+        if target.scratch_label and not ranked.shown:
+            # Display only (``resolve._ScratchMktempValue``): the refusal names
+            # the file written, not the cwd the opaque word was ranked at. The
+            # risk above is exactly main's.
+            ranked.shown = target.scratch_label
+        return ranked
     finally:
         if token is not None:
             _REMNANT_PROOFS.reset(token)
@@ -2769,15 +2784,12 @@ def _rank_target(
     if target.climbs:
         # S2-5b: say where the ``..`` starts from, not that it is inside it.
         notes.append(f"climbs out of {target.path} by an unknown amount (unresolved)")
-    elif is_opaque and target.scratch_label and not target.opaque_contained:
+    elif is_opaque and target.scratch_label:
         # Display only (``resolve._ScratchMktempValue``): name the file and why
         # it is unverified, instead of a bare directory the judge cannot place.
-        # A contained one ranks like PR #4116's proof and needs no note.
-        notes.append(
-            f"a write to {target.scratch_label}, in a directory this command creates "
-            "with mktemp in this session's own scratchpad, while a program the guard "
-            "cannot model runs in the same command and could re-link it (opaque)"
-        )
+        # The rank is unchanged: the guard still cannot prove the directory is
+        # the fresh one mktemp made when the write runs.
+        notes.append(_scratch_note(target.scratch_label) + " (opaque)")
     elif is_opaque:
         notes.append("contains an unresolvable substitution or variable (opaque)")
     if target.unknown_cwd:
@@ -4677,6 +4689,16 @@ def classify_targets(
     evidence_hits = [
         h for h in evidence_hits if not (h.target.critical_only and h.risk is not Risk.CRITICAL)
     ]
+    for h in evidence_hits:
+        if h.target.scratch_label and not h.shown:
+            # Display only (``resolve._ScratchMktempValue``): main's protected
+            # cwd reading, and its tier, stay; the text names the file written
+            # and says which path the tier comes from.
+            h.shown = h.target.scratch_label
+            h.reason = (
+                f"{_scratch_note(h.target.scratch_label)}, so it is ranked as a write "
+                f"to the working directory {h.target.path}: {h.reason}"
+            )
     # An append that is not forging evidence is not a destructive target at all:
     # drop it so it adds no "destructive" annotation and no target text.
     ranked = [r for r in ranked if not (r.target.op == "append" and r.risk is Risk.LOW)]
