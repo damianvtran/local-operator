@@ -306,8 +306,11 @@ class _StoredRow:
 
 
 def _stored(monkeypatch: Any, rows: list[_StoredRow]) -> None:
+    # ``**_kwargs``: ``_stored_lines`` passes ``skipped=`` (the per-row skip
+    # collector); this double has no bad rows to report.
     monkeypatch.setattr(
-        "local_operator.resume.recent_session_rows", lambda directory, limit=None: rows
+        "local_operator.resume.recent_session_rows",
+        lambda directory, limit=None, **_kwargs: rows,
     )
 
 
@@ -589,7 +592,7 @@ def test_live_wins_over_a_stored_row_with_the_same_id(monkeypatch: Any, tmp_path
 def test_an_unreadable_store_yields_no_stored_rows_not_a_failure(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    def _boom(directory: Any, limit: Any = None) -> Any:
+    def _boom(directory: Any, limit: Any = None, **_kwargs: Any) -> Any:
         raise OSError("disk gone")
 
     monkeypatch.setattr("local_operator.resume.recent_session_rows", _boom)

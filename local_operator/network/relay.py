@@ -11264,7 +11264,6 @@ class RelayServer:
         live sessions a viewer can still reach.
         """
         from local_operator.session.catalog import CATALOG_SCAN_LIMIT, load_catalog
-        from local_operator.session.placement import local_placement, read_stamp
 
         rows: list[dict[str, Any]] = []
         try:
@@ -11277,64 +11276,75 @@ class RelayServer:
             session_id = str(getattr(entry.row, "id", "") or "")
             if not session_id:
                 continue
-            stamp = read_stamp(self.root, session_id)
-            rows.append(
-                {
-                    "session_id": session_id,
-                    "conversation_name": str(getattr(entry.row, "name", "") or ""),
-                    "cwd": "",
-                    "model_label": "",
-                    "busy": False,
-                    # NO NEEDS CLAIM (correction, 2026-10-07). ``pending``
-                    # answers "what is a person being waited on" in the live
-                    # half's own vocabulary (``types.NEEDS_APPROVAL``/
-                    # ``NEEDS_ASK``, ``SessionRecord.pending``), and a stored
-                    # session has no runtime and therefore no gate. An earlier
-                    # cut synthesised ``"ask"`` here from the owner's
-                    # ``unseen`` flag; the defect that removed it is that NO
-                    # surface could ever clear the claim: this row carries no
-                    # completion token, so no receipt can name the completion,
-                    # while every sidebar paints the row as "needs you" for as
-                    # long as the completion stays unread (measured: 20 dead
-                    # probe sessions on one peer = 20 permanent answer-needed
-                    # marks in every sidebar). The owner's unread fact stays
-                    # where it can be seen and cleared — its attention store,
-                    # read by that device's own surfaces and by any viewer that
-                    # opens the conversation (the receipt hop routes the clear
-                    # to the owner). ``peer_rows.park_edges`` already refused to
-                    # announce these as parks ("a turn that finished on the peer
-                    # hours ago ... needs nobody"); the field now agrees.
-                    # Rows from a producer that predates the correction are
-                    # dropped at the row level, not the value level
-                    # (``types.row_needs_claim``), so a mixed-version fleet
-                    # paints this row the same way.
-                    "pending": None,
-                    "detached": True,
-                    "started": float(getattr(entry.row, "mtime", 0.0) or 0.0),
-                    # Cold on disk, so never filed under Running remotely: no
-                    # scan is bought for it either — same rule and spelling as
-                    # the live half (``local_session_rows``), ``None`` = no
-                    # claim.
-                    "last_user_at": None,
-                    "pid": 0,
-                    "kind": "daemon",
-                    "capabilities": [],
-                    "state": "stored",
-                    "age_s": 0.0,
-                    "placement": (
-                        stamp.placement.to_json()
-                        if stamp is not None
-                        else local_placement().to_json()
-                    ),
-                    "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
-                    "archived": None,
-                    "binding": self._row_binding(session_id),
-                    **self._row_avatar(session_id),
-                    # Additive, and only while a runtime is being built.
-                    **self._boot_row_state(session_id),
-                }
-            )
+            # ONE BAD ROW COSTS ONLY ITSELF: a stored session whose own reads
+            # raise (its placement stamp, binding, avatar or boot probe) is left
+            # out and named in the log, never allowed to fail the whole listing
+            # (one crafted sidecar once took this answer to zero rows).
+            try:
+                rows.append(self._stored_row(entry, session_id))
+            except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
+                logger.warning(
+                    "relay listing: skipped unreadable session %s", session_id, exc_info=True
+                )
         return rows
+
+    def _stored_row(self, entry: Any, session_id: str) -> dict[str, Any]:
+        """One :meth:`_stored_rows` row from its catalogue entry: the per-row reads."""
+        from local_operator.session.placement import local_placement, read_stamp
+
+        stamp = read_stamp(self.root, session_id)
+        return {
+            "session_id": session_id,
+            "conversation_name": str(getattr(entry.row, "name", "") or ""),
+            "cwd": "",
+            "model_label": "",
+            "busy": False,
+            # NO NEEDS CLAIM (correction, 2026-10-07). ``pending``
+            # answers "what is a person being waited on" in the live
+            # half's own vocabulary (``types.NEEDS_APPROVAL``/
+            # ``NEEDS_ASK``, ``SessionRecord.pending``), and a stored
+            # session has no runtime and therefore no gate. An earlier
+            # cut synthesised ``"ask"`` here from the owner's
+            # ``unseen`` flag; the defect that removed it is that NO
+            # surface could ever clear the claim: this row carries no
+            # completion token, so no receipt can name the completion,
+            # while every sidebar paints the row as "needs you" for as
+            # long as the completion stays unread (measured: 20 dead
+            # probe sessions on one peer = 20 permanent answer-needed
+            # marks in every sidebar). The owner's unread fact stays
+            # where it can be seen and cleared — its attention store,
+            # read by that device's own surfaces and by any viewer that
+            # opens the conversation (the receipt hop routes the clear
+            # to the owner). ``peer_rows.park_edges`` already refused to
+            # announce these as parks ("a turn that finished on the peer
+            # hours ago ... needs nobody"); the field now agrees.
+            # Rows from a producer that predates the correction are
+            # dropped at the row level, not the value level
+            # (``types.row_needs_claim``), so a mixed-version fleet
+            # paints this row the same way.
+            "pending": None,
+            "detached": True,
+            "started": float(getattr(entry.row, "mtime", 0.0) or 0.0),
+            # Cold on disk, so never filed under Running remotely: no
+            # scan is bought for it either — same rule and spelling as
+            # the live half (``local_session_rows``), ``None`` = no
+            # claim.
+            "last_user_at": None,
+            "pid": 0,
+            "kind": "daemon",
+            "capabilities": [],
+            "state": "stored",
+            "age_s": 0.0,
+            "placement": (
+                stamp.placement.to_json() if stamp is not None else local_placement().to_json()
+            ),
+            "origin": (dict(stamp.origin) if stamp is not None and stamp.origin else None),
+            "archived": None,
+            "binding": self._row_binding(session_id),
+            **self._row_avatar(session_id),
+            # Additive, and only while a runtime is being built.
+            **self._boot_row_state(session_id),
+        }
 
     def _boot_row_state(self, session_id: str) -> dict[str, Any]:
         """``boot_state``/``boot_age_s`` for a cold row whose runtime is being built, else ``{}``.

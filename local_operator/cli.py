@@ -9178,6 +9178,7 @@ def sessions_command(args: argparse.Namespace) -> int:
         FAILED_OUTCOME_KINDS,
         PAUSED_OUTCOME_KINDS,
         session_rows,
+        skipped_sessions_note,
     )
 
     # ``--limit`` bounds the STORED rows only — the live fleet is always listed
@@ -9237,12 +9238,19 @@ def sessions_command(args: argparse.Namespace) -> int:
             print(message, file=sys.stderr)
         return 1
 
+    skipped: list[str] = []
     rows = session_rows(
         config_dir(),
         include_stored=args.all or bool(selected_kinds),
         stored_limit=args.limit,
         stored_kinds=selected_kinds or None,
+        skipped=skipped,
     )
+    # A STORED ROW THAT COULD NOT BE READ IS NAMED, never dropped in silence:
+    # one crafted sidecar once emptied this listing outright. On STDERR so the
+    # ``--json`` document and the table on stdout keep their exact shape.
+    if skipped:
+        print(skipped_sessions_note(skipped), file=sys.stderr)
 
     # THE FEDERATED LISTING (§9.1/§9.3). Both flags default off, so nothing below
     # runs and the local listing is byte-identical to what it was before the mesh

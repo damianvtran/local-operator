@@ -1,0 +1,387 @@
+"""One unreadable session costs its own row, never the whole listing.
+
+Code+QA review of #5072 (comment 7584080599), reproduced on the base: a single
+crafted, deeply nested JSON file (200,000 nested ``[``) in ONE session's
+``title.json`` or ``origin.json`` made ``json`` raise ``RecursionError`` —
+not the ``ValueError`` every sidecar reader caught. With 50 healthy sessions
+beside it:
+
+* ``sessions`` ``list`` said "no sessions to list" (``info.collect`` wrapped
+  the whole candidate build in ``except Exception: return []``);
+* ``RelayServer.local_session_rows()`` served zero rows;
+* ``list query=`` and ``info`` on the bad id raised ``RecursionError``; ``info``
+  on a HEALTHY id claimed it was "past the newest-first window".
+
+A nested transcript LINE crashed ``list query=`` the same way, through the
+search digest.
+
+Two layers are pinned here, on every surface (the ``sessions`` tool, the real
+``lop sessions --all`` entry and the relay): the shared tolerant parse
+(``resume.load_json_tolerant``) makes the crafted file unreadable-like-any-
+other, so the bad row LISTS under its fallback name; and a row whose own reads
+still raise (simulated by a ``session_name`` that raises) is SKIPPED and, where
+the surface has a note, NAMED, while every healthy row stays.
+
+ISOLATION: ``HOME`` and ``LOCAL_OPERATOR_CONFIG_DIR`` point into ``tmp_path``;
+every id is synthetic and no registry record exists, so every row is stored.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator import resume
+from local_operator.harness.types import ToolContext
+from local_operator.network import relay
+from local_operator.resume import (
+    ATTACHMENT_SIDECAR_NAME,
+    GOAL_SIDECAR_NAME,
+    ORIGIN_NAME,
+    TITLE_SIDECAR_NAME,
+    SessionAttachmentUnreadable,
+    load_json_tolerant,
+    read_goal_record,
+    read_session_attachment_evidence,
+    write_session_title,
+)
+from local_operator.tools.builtin import execute_sessions
+
+NESTED = "[" * 200_000
+HEALTHY = [f"5e55{i:08x}" for i in range(50)]
+BAD = "bad0bad0bad0"
+CALLER = "ca11e4000001"
+
+
+@pytest.fixture(autouse=True)
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(store))
+    for name in list(os.environ):
+        if name.startswith(("CMUX_", "LOP_")):
+            monkeypatch.delenv(name, raising=False)
+    # Every relay listing below must be built, not served from the 2 s cache.
+    monkeypatch.setattr(relay, "CATALOG_CACHE_S", 0)
+    return store
+
+
+def _session(root: Path, session_id: str, name: str) -> Path:
+    directory = root / "sessions" / session_id
+    directory.mkdir(parents=True)
+    (directory / "created_at.json").write_text("1700000000.0", encoding="utf-8")
+    (directory / "transcript.jsonl").write_text(
+        '{"id":"e1","ts":1,"type":"message","payload":{"kind":"message",'
+        '"role":"user","content":[{"text":"find the needle"}]}}\n',
+        encoding="utf-8",
+    )
+    write_session_title(directory, name, user_set=False, past_names=[])
+    return directory
+
+
+def _store(root: Path, bad: str | None) -> Path:
+    """50 healthy sessions plus ``BAD``, whose ``bad`` file is the nested document."""
+    for index, session_id in enumerate(HEALTHY):
+        _session(root, session_id, f"healthy {index}")
+    directory = _session(root, BAD, "bad one")
+    if bad == "transcript":
+        with (directory / "transcript.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(NESTED + "\n")
+    elif bad is not None:
+        (directory / bad).write_text(NESTED, encoding="utf-8")
+    return directory
+
+
+def _raise_for_bad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A per-row reader that still raises for ``BAD`` — the backstop's case."""
+    real = resume.session_name
+
+    def session_name(session_dir: Path, *args: Any, **kwargs: Any) -> str:
+        if Path(session_dir).name == BAD:
+            raise RecursionError("maximum recursion depth exceeded while decoding")
+        return real(session_dir, *args, **kwargs)
+
+    monkeypatch.setattr(resume, "session_name", session_name)
+
+
+def _context(root: Path) -> ToolContext:
+    return ToolContext(
+        cwd=str(root),
+        session_id=CALLER,
+        subagent_launcher=lambda *args, **kwargs: "job-x",
+        may_delegate=True,
+    )
+
+
+async def _tool(root: Path, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    result = await execute_sessions("t", params, None, None, _context(root))
+    assert not result.is_error, result.text
+    return result.text, result.details or {}
+
+
+async def _list(root: Path, **extra: Any) -> tuple[str, dict[str, Any]]:
+    params = {"op": "list", "include_stored": True, "scope": "local", "limit": 100, **extra}
+    return await _tool(root, params)
+
+
+def _listed_ids(text: str) -> set[str]:
+    return {
+        line.split("session ", 1)[1].split(",", 1)[0]
+        for line in text.splitlines()
+        if line.startswith("- [") and "session " in line
+    }
+
+
+def _cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    """The REAL ``lop`` entry point, in process, on the isolated store."""
+    from local_operator import cli
+
+    saved = sys.argv
+    sys.argv = ["lop", *argv]
+    try:
+        code = cli.main()
+    finally:
+        sys.argv = saved
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _relay_ids(root: Path) -> set[str]:
+    server = relay.RelayServer(
+        root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
+    )
+    return {str(row["session_id"]) for row in server.local_session_rows()}
+
+
+# -- the tolerant reader: the crafted row LISTS -------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+async def test_tool_list_keeps_every_row_beside_a_nested_sidecar(root: Path, bad: str) -> None:
+    _store(root, bad)
+    text, details = await _list(root)
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+    assert details["count"] == 51
+    assert "skipped" not in details and "unreadable" not in text
+
+
+@pytest.mark.asyncio
+async def test_tool_list_query_survives_a_nested_transcript_line(root: Path) -> None:
+    _store(root, "transcript")
+    text, details = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    assert set(HEALTHY) <= _listed_ids(text), text
+    assert BAD in _listed_ids(text), "the readable first line still matches"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+async def test_tool_list_query_survives_a_nested_sidecar(root: Path, bad: str) -> None:
+    _store(root, bad)
+    text, _ = await _tool(root, {"op": "list", "query": "needle", "limit": 100})
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+async def test_tool_info_answers_for_healthy_and_bad_ids(root: Path, bad: str) -> None:
+    _store(root, bad)
+    healthy, _ = await _tool(root, {"op": "info", "session": HEALTHY[1]})
+    # Listed, so the row-backed body: never the false "past the window".
+    assert healthy.startswith('"healthy 1" — stored, session ' + HEALTHY[1]), healthy
+    crafted, details = await _tool(root, {"op": "info", "session": BAD})
+    assert BAD in crafted and details.get("session_id") == BAD
+
+
+def test_cli_sessions_all_keeps_every_row_beside_a_nested_title(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _store(root, TITLE_SIDECAR_NAME)
+    code, out, err = _cli(["sessions", "--all", "--json", "--limit", "100"], capsys)
+    assert code == 0
+    assert {row["session_id"] for row in json.loads(out)} == {*HEALTHY, BAD}
+    assert "skipped" not in err
+
+
+@pytest.mark.parametrize("bad", [TITLE_SIDECAR_NAME, ORIGIN_NAME])
+def test_relay_keeps_every_row_beside_a_nested_sidecar(root: Path, bad: str) -> None:
+    _store(root, bad)
+    assert _relay_ids(root) == {*HEALTHY, BAD}
+
+
+# -- the backstop: a row whose own read still raises is SKIPPED and NAMED -----
+
+
+@pytest.mark.asyncio
+async def test_tool_list_skips_and_names_a_row_that_still_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    text, details = await _list(root)
+    assert _listed_ids(text) == set(HEALTHY), text
+    assert f"skipped 1 unreadable session: {BAD}" in text.splitlines(), text
+    assert details["skipped"] == [BAD]
+    assert f"skipped 1 unreadable session: {BAD}" in details["notes"]
+    assert details["count"] == 50
+
+
+@pytest.mark.asyncio
+async def test_a_live_session_is_not_reported_as_a_skipped_stored_row(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live row comes from the registry record, so the stored half's skip is moot."""
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import SessionRecord
+
+    _store(root, None)
+    registry.publish(
+        SessionRecord(
+            pid=os.getpid(),
+            kind="tui",
+            session_id=BAD,
+            conversation_name="bad one",
+            cwd=str(root),
+            model_label="test/mock",
+            control_port=1,
+            control_key="k" * 32,
+            started=True,
+        ),
+        root,
+    )
+    _raise_for_bad(monkeypatch)
+    text, details = await _list(root)
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+    assert "skipped" not in details and "unreadable" not in text
+
+
+@pytest.mark.asyncio
+async def test_tool_info_names_a_skipped_row_as_unreadable(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store(root, None)
+    # Raised only from the LISTING's row build, so the disk-only info body can
+    # still describe the session and must not call it "past the window".
+    real = resume._session_row
+
+    def session_row(session_id: str, *args: Any) -> Any:
+        if session_id == BAD:
+            raise RecursionError("maximum recursion depth exceeded while decoding")
+        return real(session_id, *args)
+
+    monkeypatch.setattr(resume, "_session_row", session_row)
+    text, details = await _tool(root, {"op": "info", "session": BAD})
+    assert details["listed"] is False
+    assert "skipped by the listing because one of its files could not be read" in text, text
+    assert "past the newest-first window" not in text
+
+
+def test_cli_sessions_all_skips_and_names_a_row_that_still_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    code, out, err = _cli(["sessions", "--all", "--json", "--limit", "100"], capsys)
+    assert code == 0
+    # stdout is still exactly the ``--json`` document; the note is on stderr.
+    assert {row["session_id"] for row in json.loads(out)} == set(HEALTHY)
+    assert f"skipped 1 unreadable session: {BAD}" in err.splitlines(), err
+
+
+def test_cli_table_skips_and_names_a_row_that_still_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    code, out, err = _cli(["sessions", "--all", "--limit", "100"], capsys)
+    assert code == 0
+    assert "no lop sessions" not in out
+    assert sum(1 for line in out.splitlines() if line.startswith("stored")) == 50, out
+    assert f"skipped 1 unreadable session: {BAD}" in err.splitlines(), err
+
+
+def test_relay_keeps_every_healthy_row_when_one_name_read_still_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalogue declines to hydrate the bad row instead of failing the store.
+
+    ``catalog._hydrate``'s standing contract is that a row it cannot hydrate
+    keeps the scan's own name rather than disappearing, so the relay lists the
+    bad row UNNAMED beside every healthy one (base: zero rows).
+    """
+    _store(root, None)
+    _raise_for_bad(monkeypatch)
+    server = relay.RelayServer(
+        root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
+    )
+    rows = {str(row["session_id"]): row for row in server.local_session_rows()}
+    assert set(rows) == {*HEALTHY, BAD}
+    assert rows[HEALTHY[7]]["conversation_name"] == "healthy 7"
+    assert rows[BAD]["conversation_name"] != "bad one"
+
+
+def test_relay_skips_a_row_whose_own_decoration_raises(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The relay's per-row reads (binding, avatar, stamp) are guarded per row too."""
+    _store(root, None)
+    real = relay.RelayServer._row_binding
+
+    def binding(self: relay.RelayServer, session_id: str) -> Any:
+        if session_id == BAD:
+            raise RecursionError("maximum recursion depth exceeded while decoding")
+        return real(self, session_id)
+
+    monkeypatch.setattr(relay.RelayServer, "_row_binding", binding)
+    assert _relay_ids(root) == set(HEALTHY)
+
+
+# -- the shared reader itself, and the readers converted to it ----------------
+
+
+def test_load_json_tolerant_treats_nesting_like_any_invalid_document() -> None:
+    assert load_json_tolerant(NESTED) is None
+    assert load_json_tolerant('{"a": [1') is None
+    assert load_json_tolerant('{"a": 1}') == {"a": 1}
+
+
+def test_strict_attachment_reader_still_refuses_with_the_cause_chained(root: Path) -> None:
+    directory = _session(root, BAD, "bad one")
+    (directory / ATTACHMENT_SIDECAR_NAME).write_text(NESTED, encoding="utf-8")
+    with pytest.raises(SessionAttachmentUnreadable) as caught:
+        read_session_attachment_evidence(directory)
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_nested_goal_and_origin_markers_are_no_record(root: Path) -> None:
+    directory = _session(root, BAD, "bad one")
+    (directory / GOAL_SIDECAR_NAME).write_text(NESTED, encoding="utf-8")
+    assert read_goal_record(directory) is None
+    (directory / ORIGIN_NAME).write_text(NESTED, encoding="utf-8")
+    assert resume.session_origin(directory) == ""
+    assert resume.workstream_opened_by(directory) is None
+    assert resume.wears_inherited_title(directory) is False
+
+
+def test_nested_title_row_in_a_transcript_is_skipped() -> None:
+    # The title-row scan's substring gate passes a crafted line that names the
+    # title type, so the parse itself must be tolerant.
+    line = NESTED + resume._TITLE_CUSTOM_TYPE
+    assert resume._titles_in_lines([line]) == []
+
+
+def test_nested_caches_cost_a_rebuild_not_the_listing(root: Path) -> None:
+    from local_operator.session import search_index
+
+    cache = root / "cache.json"
+    cache.write_text(NESTED, encoding="utf-8")
+    assert search_index._load(cache) == {}
+    assert resume._load_origin_cache_file(cache) is None

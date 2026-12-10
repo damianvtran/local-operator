@@ -88,7 +88,11 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.atomic_files import atomic_write_text
-from local_operator.resume import TITLE_SIDECAR_NAME, read_title_names
+from local_operator.resume import (
+    TITLE_SIDECAR_NAME,
+    load_json_tolerant,
+    read_title_names,
+)
 
 #: Characters of prose kept per session. Enough to hold the subject matter of a
 #: long conversation's opening stretch — the part that says what the session was
@@ -232,13 +236,12 @@ def _digest_text(head: str) -> str:
         line = line.strip()
         if not line:
             continue
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            # Normal, not exceptional: the last line of a running session's
-            # transcript is often half-written, and the window above can cut a
-            # line in the middle regardless.
-            continue
+        # Normal, not exceptional: the last line of a running session's
+        # transcript is often half-written, and the window above can cut a
+        # line in the middle regardless. A deeply nested line raises
+        # ``RecursionError``, not ``ValueError``, and used to crash every
+        # ``list query=`` over the store; the shared tolerant parse skips it.
+        entry = load_json_tolerant(line)
         if not isinstance(entry, dict) or entry.get("type") != "message":
             continue
         payload = entry.get("payload")
@@ -316,10 +319,9 @@ def _load(path: Path) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
-    try:
-        loaded = json.loads(raw)
-    except ValueError:
-        return {}
+    # Deep nesting included: a crafted index file costs a rebuild, never the
+    # search (``load_json_tolerant``).
+    loaded = load_json_tolerant(raw)
     if not isinstance(loaded, dict) or loaded.get("version") != INDEX_VERSION:
         return {}
     entries = loaded.get("entries")
