@@ -15,6 +15,8 @@ Everything is synthetic: credentials are written through the real
 never a real user store.
 """
 
+import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
+from local_operator.model import discovery
 from local_operator.server.routes import auth, desktop_catalogues
 
 TOKEN = "desktop-catalogue-scope-test-token"
@@ -209,3 +212,121 @@ async def test_an_unknown_scope_is_refused(catalogue):
     client, _ = catalogue
     response = await client.get("/v1/desktop/models?scope=usabl")
     assert response.status_code == 422, response.text
+
+
+def _plant_listing(tmp_path: Path, provider: str, ids: list[str]) -> None:
+    """Plant a cached listing document for ``provider`` carrying exactly ``ids``.
+
+    The initial catalogue reads ``<HOME>/.local-operator/cache/<provider>.listing.json``;
+    OpenRouter and Radient ship no static rows, so their auto-routers only
+    appear once a listing carries them. Written through the module's own
+    capture-version helper so a capture bump reads as unusable instead of
+    silently passing.
+    """
+    cache_dir = tmp_path / ".local-operator" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / f"{provider}.listing.json").write_text(
+        json.dumps(
+            {
+                "fetched_at": time.time(),
+                "payload": {
+                    "capture": discovery.listing_capture_version(provider),
+                    "models": [
+                        {"id": model_id, "context_window": 1_000_000} for model_id in ids
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _positions(models: list[dict[str, Any]]) -> dict[str, int]:
+    return {row["selector"]: index for index, row in enumerate(models)}
+
+
+@pytest.mark.asyncio
+async def test_radient_auto_precedes_openrouter_auto_across_scopes(catalogue, tmp_path: Path):
+    """Typing ``auto`` must offer ``radient/auto`` before ``openrouter/openrouter/auto``.
+
+    The registry lists OpenRouter (idx 18) before Radient (idx 19), so a route
+    that emits provider-grouped registry order leaves the OpenRouter
+    auto-router first and the desktop search preserves it — the accidental
+    selection the operator reported (OpenRouter Auto dispatches very
+    differently from Radient Auto). The route must emit the picker's
+    empty-query order (``ranking.rank_rows``): connected tier, then direct
+    over aggregated, then the preferred-router rung, then provider, then
+    version. Both scopes must agree on relative order (``split_by_access``
+    filters, it never reshuffles), and with only OpenRouter credentialed the
+    Radient row must be absent under ``scope=usable`` — the connected tier
+    still protects.
+    """
+    client, _ = catalogue
+    # Credentials FIRST, listings second: saving a key invalidates that
+    # provider's cached listing (``auth`` route -> ``_invalidate_cached_listing``),
+    # so a document planted before the PUT would be deleted before the read.
+    for provider in ("openrouter", "radient"):
+        put = await client.put(
+            f"/v1/auth/providers/{provider}/key", json={"value": "sk-test-not-real"}
+        )
+        assert put.status_code == 200, put.text
+    _plant_listing(tmp_path, "openrouter", ["openrouter/auto", "openrouter/auto-beta"])
+    _plant_listing(tmp_path, "radient", ["auto"])
+
+    everything = await _models(client)
+    default = await _models(client, "?scope=all")
+    usable = await _models(client, "?scope=usable")
+    for body, label in (
+        (everything, "default"),
+        (default, "scope=all"),
+        (usable, "scope=usable"),
+    ):
+        pos = _positions(body["models"])
+        assert "radient/auto" in pos, f"{label}: radient/auto missing"
+        assert "openrouter/openrouter/auto" in pos, f"{label}: openrouter/auto missing"
+        assert pos["radient/auto"] < pos["openrouter/openrouter/auto"], (
+            f"{label}: radient/auto must precede openrouter/openrouter/auto; "
+            f"got radient/auto@{pos['radient/auto']} "
+            f"openrouter/auto@{pos['openrouter/openrouter/auto']}"
+        )
+    # The two scopes agree on relative order of shared rows.
+    all_selectors = [row["selector"] for row in default["models"]]
+    usable_selectors = [row["selector"] for row in usable["models"]]
+    shared = set(usable_selectors)
+    assert [s for s in all_selectors if s in shared] == usable_selectors
+    assert default["models"] == everything["models"]
+
+
+@pytest.mark.asyncio
+async def test_only_openrouter_credentialed_hides_radient_auto_under_usable(
+    catalogue, tmp_path: Path
+):
+    """Only OpenRouter signed in: Radient Auto must not lead (or appear) usable.
+
+    The preferred-router rung sits BELOW the connected tier on purpose: a user
+    signed in only to OpenRouter leads with the OpenRouter row and never sees
+    a row they cannot run. Under ``scope=all`` the Radient row is present but
+    still ranked below the connected OpenRouter row.
+    """
+    client, _ = catalogue
+    # Credentials first, listings second — saving a key invalidates the
+    # provider's cached listing, which would delete a pre-planted document.
+    put = await client.put(
+        "/v1/auth/providers/openrouter/key", json={"value": "sk-test-not-real"}
+    )
+    assert put.status_code == 200, put.text
+    _plant_listing(tmp_path, "openrouter", ["openrouter/auto", "openrouter/auto-beta"])
+    _plant_listing(tmp_path, "radient", ["auto"])
+
+    usable = await _models(client, "?scope=usable")
+    usable_selectors = [row["selector"] for row in usable["models"]]
+    assert "radient/auto" not in usable_selectors
+    assert "openrouter/openrouter/auto" in usable_selectors
+
+    everything = await _models(client)
+    pos = _positions(everything["models"])
+    assert "radient/auto" in pos
+    assert "openrouter/openrouter/auto" in pos
+    assert pos["openrouter/openrouter/auto"] < pos["radient/auto"], (
+        "connected OpenRouter row must outrank the unconnected Radient row"
+    )
