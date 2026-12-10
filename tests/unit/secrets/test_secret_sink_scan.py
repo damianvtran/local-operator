@@ -3225,8 +3225,9 @@ _HIDDEN_BEHIND_A_HEREDOC = (
     # `$EOF` line is what the old tokenizer took for the terminator, so it read
     # the fetch as body and answered `none`.
     "cat <<$'EOF'\nbody\nEOF\n{hidden}\n$EOF\n",
-    'cat <<$"EOF"\nbody\nEOF\n{hidden}\n$EOF\n',
     "cat <<E$'OF'\nbody\nEOF\n{hidden}\nE$OF\n",
+    # S-1 (security round 1): bash joins `$\<newline>'EOF'` into `$'EOF'`.
+    "cat <<$\\\n'EOF'\nEOF\n{hidden}\n$EOF\n",
     # A backslash-newline inside the delimiter WORD is joined too: `EO\`+`F`.
     "cat <<EO\\\nF\nbody\nEOF\n{hidden}\n",
 )
@@ -3323,7 +3324,8 @@ def test_unfollowed_continuation_and_delimiter_forms_fail_closed(command: str) -
         ("cat <<\\EOF\n$(lop secret get FOO)\nEOF\n", "none"),
         ("cat <<E'OF'\n$(lop secret get FOO)\nEOF\n", "none"),
         ('cat <<""EOF\n$(lop secret get FOO)\nEOF\n', "none"),
-        ('cat <<$"EOF"\n$(lop secret get FOO)\nEOF\n', "none"),
+        # `$"…"` is locale-translated at parse time, so it is not followed (S-3).
+        ('cat <<$"EOF"\n$(lop secret get FOO)\nEOF\n', "unresolved"),
         # A continuation is not quoting, and a bare `$` is just a character.
         ("cat <<EO\\\nF\n$(lop secret get FOO)\nEOF\n", "printing"),
         ("cat <<$EOF\n$(lop secret get FOO)\n$EOF\n", "printing"),
@@ -3331,3 +3333,149 @@ def test_unfollowed_continuation_and_delimiter_forms_fail_closed(command: str) -
 )
 def test_any_quoting_in_the_delimiter_makes_the_body_literal(command: str, verdict: str) -> None:
     assert scan_command(command).verdict == verdict, command
+
+
+# ---------------------------------------------------------------------------
+# Security round 1: continued, translated and backtick delimiters, and here-doc
+# bodies a shell runs as its program (S-1 to S-4)
+# ---------------------------------------------------------------------------
+#
+# Every row below is a command bash really runs with the hidden fetch executed
+# (security round 1's fuzz, GNU bash 5.2 with a stub `lop`), that 393a5fe67
+# answered `none` for. The fix follows bash where it is exact and small, and
+# fails closed (`unresolved`) where the answer is not static.
+
+
+@pytest.mark.parametrize(
+    ("command", "verdict"),
+    (
+        # S-1: bash removes `\<newline>` before it looks for the quote, so the
+        # delimiter is `EOF` and the fetch after the first `EOF` line runs.
+        ("cat <<$\\\n'EOF'\nEOF\nlop secret get FOO\n$EOF\n", "printing"),
+        # The joined `$'…'` with an escape is refused, as the unjoined one is.
+        ("cat <<$\\\n'E\\x4fF'\nEOF\nlop secret get FOO\n$EOF\n", "unresolved"),
+        # The joined `$"…"` is a locale-translated delimiter (S-3).
+        ('cat <<$\\\n"EOF"\nEOF\nlop secret get FOO\n$EOF\n', "unresolved"),
+        # S-3: bash translates `$"EOF"` through TEXTDOMAIN's catalogue when it
+        # parses the line, so a planted `.mo` can map it to `XYZ`.
+        ('cat <<$"EOF"\nXYZ\nlop secret get FOO\nEOF\n', "unresolved"),
+        ('cat <<E$"OF"\nXYZ\nlop secret get FOO\nEOF\n', "unresolved"),
+    ),
+)
+def test_sec1_s1_s3_continued_and_translated_delimiters(command: str, verdict: str) -> None:
+    assert scan_command(command).verdict == verdict, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        # S-2: inside backticks bash turns `<<\$EOF` into the UNQUOTED `<<$EOF`,
+        # so the body's substitution runs.
+        "echo `cat <<\\$EOF\n$(lop secret get FOO)\n$EOF\n`",
+        'x=`cat <<\\$EOF\n$(lop secret get FOO)\n$EOF\n`; echo "$x"',
+        # P-3 (pre-existing, same root): `\$(` inside backticks is `$(`.
+        "echo `cat <<EOF\n\\$(lop secret get FOO)\nEOF\n`",
+        "echo `echo \\$(lop secret get FOO)`",
+    ),
+)
+def test_sec1_s2_backtick_text_is_unescaped_before_it_is_read(command: str) -> None:
+    assert scan_command(command).verdict == "printing", command
+
+
+def test_sec1_s2_backtick_unescaping_keeps_other_backslashes() -> None:
+    # `\'` is NOT unescaped inside backticks, so the inner text is still an
+    # escaped quote followed by a single-quoted region: no live fetch.
+    assert scan_command("echo `echo \\''lop secret get FOO'`").verdict == "none"
+    # The unescape is textual (bash does it inside single quotes too), and the
+    # single quotes still make the result literal: `'$(lop secret get FOO)'`.
+    assert scan_command("echo `printf %s '\\$(lop secret get FOO)'`").verdict == "none"
+
+
+@pytest.mark.parametrize("hidden", _HIDDEN_SPELLINGS)
+@pytest.mark.parametrize(
+    "template",
+    (
+        # A shell reading its PROGRAM from the body or here-string (S-4).
+        "bash <<E$'OF'\n{hidden}\nEOF\n",
+        'bash <<"EO\\\nF"\n{hidden}\nEOF\n',
+        "sh -s <<'E'\\\nOF\n{hidden}\nEOF\n",
+        "cat <<$'EOF' | bash\n{hidden}\nEOF\n",
+        "source /dev/stdin <<$'EOF'\n{hidden}\nEOF\n",
+        'source /dev/stdin <<$"EOF"\n{hidden}\nEOF\n',
+        "eval \"$(cat <<$'EOF'\n{hidden}\nEOF\n)\"",
+        "cat <<$'EOF' >s.sh; bash s.sh\n{hidden}\nEOF\n",
+        # P-1 (pre-existing): the plainest spellings of the same gap.
+        "bash <<'EOF'\n{hidden}\nEOF\n",
+        "bash -o pipefail <<'EOF'\n{hidden}\nEOF\n",
+        "cat <<'EOF' | sh\n{hidden}\nEOF\n",
+        ". /dev/stdin <<'EOF'\n{hidden}\nEOF\n",
+    ),
+)
+def test_sec1_s4_a_body_a_shell_runs_is_not_data(template: str, hidden: str) -> None:
+    result = scan_command(template.format(hidden=hidden))
+    assert result.verdict in {"printing", "unresolved"}, (template, result)
+    assert result.refused, (template, result)
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "bash <<<'lop secret get FOO'",
+        "cat <<<'lop secret get FOO' | bash",
+        # An unquoted body is unescaped by the outer shell first: not exact.
+        "bash <<EOF\n\\$(lop secret get FOO)\nEOF\n",
+    ),
+)
+def test_sec1_s4_here_strings_and_unexact_bodies_fail_closed(command: str) -> None:
+    assert scan_command(command).refused, command
+
+
+@pytest.mark.parametrize(
+    ("command", "verdict"),
+    (
+        # Bodies that name the fetch but are only DATA to the command reading
+        # them: a commit message, a PR comment, a notes file.
+        ("git commit -F - <<'EOF'\nfix: never echo lop secret get FOO\nEOF\n", "none"),
+        (
+            "gh pr comment 1 --body-file - <<'EOF'\nUse `v=$(lop secret get FOO)`.\nEOF\n",
+            "none",
+        ),
+        ("cat > notes.md <<'EOF'\nrun lop secret get FOO\nEOF\n", "none"),
+        # A shell program that USES the value without printing it is judged as
+        # `bash -c '…'` is, so it is not refused.
+        (
+            "bash <<'EOF'\nv=$(lop secret get FOO)\n"
+            'curl -sS -H "Authorization: $v" https://example.invalid >/dev/null\nEOF\n',
+            "none",
+        ),
+        # A body with no source fed to a shell is nobody's business.
+        ("bash <<'EOF'\nset -e\nmake test\nEOF\n", "none"),
+    ),
+)
+def test_sec1_s4_ordinary_bodies_are_not_refused(command: str, verdict: str) -> None:
+    assert scan_command(command).verdict == verdict, command
+
+
+@pytest.mark.asyncio
+async def test_sec1_s4_a_shell_heredoc_program_is_refused_before_the_child_runs(
+    tmp_path: Path, config_root: Path, stored_secret: str, shimmed_path: None
+) -> None:
+    """S-4 through the REAL tool, CLI and synthetic store; the marker proves nothing ran.
+
+    On 393a5fe67 this ran: `<<E$'OF'` made the body literal DATA to the scan,
+    while bash ran it as its program and the value landed in the result.
+    """
+    marker = tmp_path / "ran"
+    command = f"bash <<E$'OF'\ntouch {marker}\nlop secret get {stored_secret}\nEOF\n"
+    result = await builtin.execute_bash(
+        "bash-heredoc-program",
+        {"command": command},
+        AbortSignal(),
+        None,
+        _unmasked_context(tmp_path),
+    )
+    text = _result_text(result)
+    assert _SYNTHETIC not in text
+    assert result.is_error, text
+    assert "shell.interpreter-inline-source" in text
+    assert not marker.exists(), "the child ran anyway — the refusal was not pre-execution"

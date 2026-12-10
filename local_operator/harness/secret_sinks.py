@@ -1357,16 +1357,33 @@ def _read_substitution(text: str, start: int) -> tuple[str, int]:
     return _read_parens(text, start + 1)
 
 
-def _read_backtick(text: str, start: int) -> tuple[str, int]:
-    """Read ``\\` … \\``` at ``start``; return ``(inner, index after the close)``."""
+def _read_backtick(text: str, start: int, *, in_double_quotes: bool = False) -> tuple[str, int]:
+    """Read ``\\` … \\``` at ``start``; return ``(inner, index after the close)``.
+
+    ``inner`` is the command text bash actually runs, NOT the raw span: inside
+    backticks bash drops the backslash of `\\$`, `` \\` `` and `\\\\` (and of
+    `\\"` when the backticks sit inside double quotes) BEFORE it parses the
+    inner command, whatever quoting the inner text has. Analysing the raw text
+    read ``cat <<\\$EOF`` as a quoted delimiter where bash sees the unquoted
+    `<<$EOF` and expands the body (security round 1, S-2), and read `\\$(cmd)`
+    in a body as literal where bash runs `cmd`. Every other backslash is kept,
+    for the inner parse to read as usual. Checked against bash 5.2.
+    """
     i = start + 1
     n = len(text)
+    escapable = '$`\\"' if in_double_quotes else "$`\\"
+    inner: list[str] = []
     while i < n:
         if text[i] == "\\":
+            if i + 1 < n and text[i + 1] in escapable:
+                inner.append(text[i + 1])
+            else:
+                inner.append(text[i : i + 2])
             i += 2
             continue
         if text[i] == "`":
-            return text[start + 1 : i], i + 1
+            return "".join(inner), i + 1
+        inner.append(text[i])
         i += 1
     raise _LexFault("unbalanced backtick substitution", start)
 
@@ -1502,7 +1519,7 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
                     # The other command substitution, and just as live inside
                     # double quotes as `$(` is.
                     flush(quoted=True)
-                    inner, end = _read_backtick(text, i)
+                    inner, end = _read_backtick(text, i, in_double_quotes=True)
                     pieces.append(_Piece(inner, "subst", (i, end), quoted=True))
                     i = end
                     buf_start = i
@@ -1540,12 +1557,13 @@ def _heredoc_delimiter(raw: str, pos: int) -> tuple[str, bool]:
 
     Bash compares body lines against the word AFTER quote removal, and treats
     the body as quoted (no expansion, no line joining) when ANY part of the word
-    is quoted — a backslash, `'…'`, `"…"`, `$'…'` or `$"…"`. A ``$'EOF'``
+    is quoted — a backslash, `'…'`, `"…"` or `$'…'`. A ``$'EOF'``
     delimiter is therefore `EOF`, not `$EOF` (S-23); every spelling here was
     checked against real bash. ANSI-C escapes inside ``$'…'`` are decoded by
     bash (`$'E\\x4fF'` is `EOF`) and NOT here, so that form raises rather than
     guessing a terminator: a wrong terminator turns body into commands or
-    commands into body.
+    commands into body. ``$"…"`` raises for the same reason: bash translates
+    it through the locale catalogue at parse time.
     """
     out: list[str] = []
     quoted = False
@@ -1564,9 +1582,20 @@ def _heredoc_delimiter(raw: str, pos: int) -> tuple[str, bool]:
             quoted = True
             i += 2
             continue
-        if ch == "'" or raw.startswith("$'", i):
+        # Bash removes `\<newline>` before it looks for the quote, so
+        # `$\<newline>'EOF'` IS `$'EOF'` (delimiter `EOF`), not a literal `$`
+        # followed by `'EOF'` (delimiter `$EOF`): testing `$'` before skipping
+        # the continuation picked the wrong terminator (security round 1, S-1).
+        after_dollar = _skip_line_continuations(raw, i + 1) if ch == "$" else i
+        if ch == "$" and after_dollar < n and raw[after_dollar] == '"':
+            # `$"…"` is translated through the locale catalogue (TEXTDOMAIN /
+            # TEXTDOMAINDIR) when bash PARSES the line, so its delimiter is
+            # whatever a `.mo` file says — an earlier, harmless call can plant
+            # one that maps `EOF` to anything. Not resolvable statically (S-3).
+            raise _LexFault('locale-translated $"…" here-doc delimiter', pos + i)
+        if ch == "'" or (ch == "$" and after_dollar < n and raw[after_dollar] == "'"):
             ansi_c = ch == "$"
-            open_quote = i + 1 if ansi_c else i
+            open_quote = after_dollar if ansi_c else i
             end = raw.find("'", open_quote + 1)
             if end < 0:
                 raise _LexFault("unterminated quote in a here-doc delimiter", pos + i)
@@ -1577,8 +1606,8 @@ def _heredoc_delimiter(raw: str, pos: int) -> tuple[str, bool]:
             quoted = True
             i = end + 1
             continue
-        if ch == '"' or raw.startswith('$"', i):
-            j = i + 2 if ch == "$" else i + 1
+        if ch == '"':
+            j = i + 1
             while j < n and raw[j] != '"':
                 if raw[j] == "\\" and j + 1 < n and raw[j + 1] in '$`"\\\n':
                     if raw[j + 1] != "\n":
@@ -2144,6 +2173,10 @@ _LENGTH_ONLY = frozenset(
 
 #: Programs whose argument is another program.
 _INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+#: Paths through which a shell or `source` reads its own stdin as a program.
+_STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
+#: Shell options whose NEXT word is their argument, not a script operand.
+_SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 
 #: Programs whose argument is a Python program.
 _INLINE_PYTHON = frozenset({"python", "python3"})
@@ -2694,6 +2727,13 @@ class _ShellAnalyzer:
         #: The first `lop secret set|update|rm|delete|rotate|migrate-env` stage:
         #: a print in the same text reads a value nothing pre-registered (R5).
         self._store_write: tuple[tuple[int, int], str] | None = None
+        #: A here-doc / here-string body naming a source that no stage read as
+        #: its own program, and the first stage that runs SOME program text
+        #: (a shell, `source`, `eval`). Together they are refused after the walk
+        #: (S-4): `cat <<'EOF' | bash`, `eval "$(cat <<'EOF' …)"` and
+        #: `cat <<'EOF' >s.sh; bash s.sh` all run a body this scan read as data.
+        self._source_body: tuple[int, int] | None = None
+        self._runs_program: tuple[int, int] | None = None
 
     # -- findings -----------------------------------------------------------
 
@@ -4134,6 +4174,9 @@ class _ShellAnalyzer:
         # Before the assignment branch, because `PS4='+ '` IS an assignment and
         # would otherwise return early without ever being examined.
         self._note_conditions(command, stage, all_words)
+        # Also before any early return: a here-doc or here-string a shell runs
+        # as its PROGRAM is code, not data (security round 1, S-4).
+        self._note_program_bodies(stage, words, bodies, command, depth=depth)
 
         # -- a test that asks a question about a value (R3) -------------------
         # `[[` and `case` are reserved words (dropped from `words`), so the
@@ -4711,6 +4754,126 @@ class _ShellAnalyzer:
                 reason=f"the inline program is refused by `{first.rule}`",
             )
 
+    @classmethod
+    def _reads_program_from_stdin(cls, command: str, words: list[_Word]) -> bool:
+        """Does this stage run its STDIN as a shell program?
+
+        `bash`/`sh`/… with no `-c` and no script operand (or with `-s`, or the
+        script `-`//dev/stdin), and `source`/`.` of /dev/stdin. Option words
+        that take an argument (`-o pipefail`, `--rcfile f`) are stepped over so
+        their argument is not read as a script. Anything else answers False,
+        which is the fail-closed side: the body then falls to the whole-command
+        check in :meth:`_after_walk` rather than being judged clean here.
+        """
+        position = next(
+            (k for k, word in enumerate(words) if not cls._is_assignment(word)), len(words)
+        )
+        operands = [cls._word_text(word).strip() for word in words[position + 1 :]]
+        if command in ("source", "."):
+            return bool(operands) and operands[0] in _STDIN_PATHS
+        if command not in _INTERPRETERS:
+            return False
+        k = 0
+        while k < len(operands):
+            flag = operands[k]
+            if flag == "--":
+                k += 1
+                break
+            if flag in _SHELL_OPTIONS_WITH_ARGUMENT:
+                k += 2
+                continue
+            if flag.startswith("--"):
+                k += 1
+                continue
+            if len(flag) > 1 and flag[0] in "-+":
+                if "c" in flag[1:]:
+                    return False
+                if "s" in flag[1:]:
+                    return True
+                k += 1
+                continue
+            break
+        return k >= len(operands) or operands[k] == "-" or operands[k] in _STDIN_PATHS
+
+    def _note_program_bodies(
+        self,
+        stage: list[_Word | _Op | _Body],
+        words: list[_Word],
+        bodies: list[_Piece],
+        command: str,
+        *,
+        depth: int,
+    ) -> None:
+        """Judge a here-doc / here-string body a shell runs as its program (S-4).
+
+        A body was only ever read as DATA (:meth:`_heredoc_flow`), so
+        `bash <<'EOF'` + `lop secret get X` ran the fetch with the verdict
+        `none`. When this stage reads its program from that body, the body is
+        analysed as an inline program, exactly as `bash -c '…'` is in
+        :meth:`_interpreter`; when it cannot be read exactly (an unquoted body
+        with a backslash, which the outer shell unescapes first; a here-string
+        with an expansion) or does not lex, a body naming a source is refused
+        as unresolved. A body naming a source that this stage does NOT run is
+        recorded, and refused after the walk if any stage runs program text.
+        """
+        if command in _INTERPRETERS or command in ("source", ".", "eval"):
+            self._runs_program = self._runs_program or (stage[0].span if stage else (0, 0))
+        programs: list[tuple[str, tuple[int, int], bool]] = []
+        for piece in bodies:
+            if piece.kind == "literal":
+                programs.append((piece.text, piece.span, True))
+            else:
+                body = _join_line_continuations(piece.text)
+                programs.append((body, piece.span, "\\" not in body))
+        for index, item in enumerate(stage[:-1]):
+            following = stage[index + 1]
+            if isinstance(item, _Op) and item.text == "<<<" and isinstance(following, _Word):
+                text = "".join(p.text for p in following.pieces if p.kind != "subst")
+                exact = not any(p.kind == "expand" and "$" in p.text for p in following.pieces)
+                programs.append((text, following.span, exact))
+        if not programs:
+            return
+        direct = self._reads_program_from_stdin(command, words)
+        for text, span, exact in programs:
+            names_source = bool(_RAW_SOURCE_RE.search(text))
+            if not direct:
+                if names_source:
+                    self._source_body = self._source_body or span
+                continue
+            if not exact or depth >= _MAX_DEPTH:
+                if names_source:
+                    self._add(
+                        "shell.unresolved-source-region",
+                        span,
+                        "?",
+                        reason="a shell runs this here-doc as its program, and its text "
+                        "cannot be read exactly as the shell will see it",
+                    )
+                continue
+            inner = _ShellAnalyzer()
+            try:
+                inner._analyze(text, contained=False, depth=depth + 1)
+                inner._after_walk()
+            except _LexFault as fault:
+                if names_source:
+                    self._add(
+                        "shell.unresolved-source-region",
+                        span,
+                        "?",
+                        reason=f"a shell runs this here-doc as its program: {fault.message}",
+                    )
+                continue
+            self.saw_transformer = self.saw_transformer or inner.saw_transformer
+            if inner.findings:
+                first = inner.findings[0]
+                self._add(
+                    "shell.interpreter-inline-source",
+                    span,
+                    first.secret_name,
+                    reason=f"a shell runs this here-doc as its program, refused by "
+                    f"`{first.rule}`",
+                )
+
     def _note_depth(self, text: str) -> None:
         """Record a substitution nested deeper than this walk follows (R1-8)."""
         self._skipped_deep = self._skipped_deep or text
@@ -4741,6 +4904,20 @@ class _ShellAnalyzer:
                 reason=(
                     f"a substitution nested deeper than {_MAX_DEPTH} levels was not followed, "
                     "so whether it prints a value is unknown"
+                ),
+            )
+        if self._source_body is not None and self._runs_program is not None:
+            # S-4's coarse half, deliberately: following a body through a pipe
+            # (`cat <<'EOF' | bash`), a file (`>s.sh; bash s.sh`) or `eval` is
+            # data flow this walk does not model, so a body that names a source
+            # in a command that runs program text is refused rather than guessed.
+            self._add(
+                "shell.unresolved-source-region",
+                self._source_body,
+                self.sources[0] if self.sources else "?",
+                reason=(
+                    "a here-doc body names a source and this command runs program "
+                    "text (a shell, `source` or `eval`) that may be that body"
                 ),
             )
         if self._proc_read is not None and self._argv_taint is not None:
