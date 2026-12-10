@@ -4409,6 +4409,13 @@ class _Walker:
         # bindings not proven. Like env, this is restored across child scopes.
         self.case_argv_selected: bool | None = False
         self.case_argv_targets: list[Target] = []
+        #: Whether the text being walked ends inside a quote, substitution or
+        #: heredoc. The shared lexer splits an unquoted ``$(a | b)`` at the
+        #: pipe on purpose, so a redirect word in the piece ``cat < $(a`` is
+        #: "broken" even when the whole line is balanced; only an OPEN line
+        #: makes that word genuinely unparseable (see
+        #: :meth:`_walk_redirect_substitutions`).
+        self.text_open = False
 
         # S1: inherited credentials are unknown paths, never empty expansions.
         # This analysis-only copy must not alter the actual child's grants. An
@@ -4639,7 +4646,11 @@ class _Walker:
             complete = True
             if self.case_arms:
                 pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
-        self._walk_pieces(pieces, owned_bodies, depth)
+        outer_open, self.text_open = self.text_open, lexed.open
+        try:
+            self._walk_pieces(pieces, owned_bodies, depth)
+        finally:
+            self.text_open = outer_open
         if not complete:
             # A same-shell eval can leave bindings unknown for its caller.
             # Isolated shells restore the caller's proof state with its env.
@@ -5304,7 +5315,7 @@ class _Walker:
                 if body.strip() and body.strip() not in _EMPTY_BODIES:
                     self._isolated_walk(body, depth + 1)
         self._walk_heredoc_substitutions(redirects, heredocs or [], depth)
-        self._walk_redirect_process_substitutions(redirects, depth)
+        self._walk_redirect_substitutions(redirects, depth)
         herestrings: list[str] = []
         for op, raw in redirects:
             if op in (">", ">|", ">>", ">&", "<>"):
@@ -6160,33 +6171,52 @@ class _Walker:
                         if body.strip() and body.strip() not in _EMPTY_BODIES:
                             self._isolated_walk(body, depth + 1)
 
-    def _walk_redirect_process_substitutions(
+    def _walk_redirect_substitutions(
         self, redirects: list[tuple[str, _RawWord]], depth: int
     ) -> None:
-        """Walk the commands a process substitution in a REDIRECT target runs.
+        """Walk every command a REDIRECT word's substitutions run.
 
-        ``> >(…)``, ``2> >(…)``, ``< <(…)``, ``<<< <(…)``: bash runs the body as
-        a command exactly as it does for an operand (``tee >(…)``), and the
-        target becomes a ``/dev/fd`` path. :func:`expand_one` records the body
-        in ``substitutions`` either way, but redirect words were only expanded
-        for their target path (skipped as ``/dev/…``), so the body was never
-        classified and ``printf x > >(rm -rf ~)`` ranked LOW. Each body is
+        Bash expands a redirect target and a here-string word before the
+        command runs, so a body there RUNS exactly as an operand's does:
+        ``> >(…)``, ``< <(…)``, ``<<< <(…)`` (process substitution),
+        ``> $(…)``, ``< `…` ``, ``<<< "$(…)"`` (command substitution), and one
+        nested in a parameter default (``> ${x:-$(…)}``). Redirect words were
+        only expanded for their target path (an unresolvable write, or a
+        ``/dev/fd`` path skipped), and a here-string was re-parsed only when a
+        SHELL consumed it, so ``cat <<< "$(rm -rf ~)"`` ranked LOW and
+        ``ls > $(rm -rf ~)`` ranked HIGH for its target alone. Each body is
         walked here like an operand's, in a child shell, so it gets its own
-        tier. Heredoc delimiters (``<<``/``<<-``) are not expanded by bash and
-        are skipped. A body the scanner could not balance, or whose own text
-        ends inside a quote/substitution, is unknowable: it is still walked
-        (it may name a target) and also kept as an opaque reason, so it ranks
-        at least HIGH and never LOW.
+        tier; the target itself stays opaque where it depends on the output.
+        Heredoc delimiters (``<<``/``<<-``) are not expanded by bash and are
+        skipped (an unquoted heredoc's BODY is :meth:`_walk_heredoc_substitutions`).
+        A body whose own text ends inside a quote/substitution, or a word the
+        scanner could not balance on a line that itself ends open, is
+        unknowable: it is still walked (it may name a target) and also kept as
+        an opaque reason, so it ranks at least HIGH and never LOW. A word left
+        unbalanced only because the lexer split ``$(a | b)`` at its pipe on a
+        balanced line is not: each half is walked as its own piece. A word
+        holding a PROCESS substitution keeps the stricter rule it shipped with
+        (any unbalanced word adds the reason), so no verdict drops here.
         """
+        st = self.state
         for op, raw in redirects:
             if op in ("<<", "<<-"):
                 continue
-            bodies = [part.text for part in raw.parts if part.kind == "proc"]
+            if not any(part.kind in ("sub", "proc", "pbare", "pdq") for part in raw.parts):
+                continue
+            bodies: list[str] = []
+            for exp in expand_all(raw, st.env, st.home):
+                for body in exp.substitutions:
+                    if body not in bodies:
+                        bodies.append(body)
             if not bodies:
                 continue
-            if raw.broken or any(lex(body).open for body in bodies):
+            has_proc = any(part.kind == "proc" for part in raw.parts)
+            if (raw.broken and (self.text_open or has_proc)) or any(
+                lex(body).open for body in bodies
+            ):
                 self.result.opaque_reasons.append(
-                    "process substitution in a redirect target could not be parsed"
+                    "substitution in a redirect or here-string word could not be parsed"
                 )
             for body in bodies:
                 if body.strip() and body.strip() not in _EMPTY_BODIES:
