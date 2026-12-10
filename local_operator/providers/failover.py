@@ -4751,6 +4751,18 @@ class PinnedResolutionSource(Protocol):
     ) -> AbstractContextManager[PinnedCredentialResolution]: ...
 
 
+def _capture_pinned_owner_refusal(
+    auth: FailoverAuthStore,
+    provider: str,
+    session_id: str,
+    binding_reader: PinnedBindingReader | None,
+) -> AbstractContextManager[PinnedCredentialResolution]:
+    """Keep optional capability narrowing local to the fresh resolve's capture."""
+    if isinstance(auth, PinnedResolutionSource):
+        return auth.capture_owner_refusal(provider, session_id, binding_reader)
+    return nullcontext(PinnedCredentialResolution())
+
+
 @runtime_checkable
 class LocalCredentialInventory(Protocol):
     def current_credential_ids(
@@ -5128,7 +5140,9 @@ class _AttemptOutcome:
     """Terminal and response facts for one adapter invocation, never the whole walk."""
 
     owner_return_probe: bool
-    meaningful_response: bool = False
+    has_answer_text: bool = False
+    saw_tool_delta: bool = False
+    clean_final_stop: bool = False
     successful_terminal: bool = False
     failed_terminal: bool = False
     error_terminal: bool = False
@@ -5138,16 +5152,22 @@ class _AttemptOutcome:
             self.successful_terminal = (
                 event.stop_reason in ("stop", "length", "toolUse") and not event.error
             )
+            if self.owner_return_probe:
+                self.clean_final_stop = self.successful_terminal and event.stop_reason == "stop"
             if not self.successful_terminal:
                 self.failed_terminal = True
                 self.error_terminal |= event.stop_reason != "aborted"
-        elif self.owner_return_probe and not self.meaningful_response:
-            # An opener, accounting metadata, or a nameless tool frame is
-            # not a response, even if the adapter really saw a terminator.
-            if isinstance(event, (StreamTextDelta, StreamReasoningDelta)):
-                self.meaningful_response = bool(event.delta.strip())
+        elif self.owner_return_probe:
+            if isinstance(event, StreamTextDelta) and not self.has_answer_text:
+                self.has_answer_text = bool(event.delta.strip())
             elif isinstance(event, StreamToolCallDelta):
-                self.meaningful_response = bool(event.name and event.name.strip())
+                self.saw_tool_delta = True
+
+    @property
+    def final_answer(self) -> bool:
+        # Reasoning, length cutoffs, and tool rounds can show work without
+        # finishing the answer. Even a "stop" with pending tool output is ambiguous.
+        return self.clean_final_stop and self.has_answer_text and not self.saw_tool_delta
 
 
 def _raise_if_dispatch_aborted(signal: AbortSignal | None) -> None:
@@ -5170,12 +5190,7 @@ async def _settle_primary_attempt(
     aborted = signal is not None and signal.aborted
     if not outcome.failed_terminal and (
         not outcome.owner_return_probe
-        or (
-            native_completion
-            and outcome.meaningful_response
-            and outcome.successful_terminal
-            and not aborted
-        )
+        or (native_completion and outcome.final_answer and not aborted)
     ):
         # Keep ordinary settle semantics. Only the early owner-return edge
         # requires an affirmative adapter receipt as well as a usable reply.
@@ -5767,12 +5782,8 @@ async def _stream_with_failover_events(
                     and last_access is None
                     and route_state is not None
                 ):
-                    capture = (
-                        auth.capture_owner_refusal(
-                            provider, session_id or "", route_state.pinned_binding_reader
-                        )
-                        if isinstance(auth, PinnedResolutionSource)
-                        else nullcontext(PinnedCredentialResolution())
+                    capture = _capture_pinned_owner_refusal(
+                        auth, provider, session_id or "", route_state.pinned_binding_reader
                     )
                 with (
                     capture as refusal_read,
@@ -6042,10 +6053,11 @@ async def _stream_with_failover_events(
                 and fallback_reason is not None
                 and pin_selector is not None
                 and route_state.launch_pin == pin_selector
-                and (dispatch := route_state.on_fallback_dispatch) is not None
             ):
-                fallback_notice = (dispatch, fallback_reason)
-                _raise_if_dispatch_aborted(signal)
+                notice_callback = route_state.on_fallback_dispatch
+                if notice_callback is not None:
+                    fallback_notice = (notice_callback, fallback_reason)
+                    _raise_if_dispatch_aborted(signal)
             try:
                 turn_state = current_request._codex_turn_state
                 if turn_state is not None:
@@ -6058,9 +6070,11 @@ async def _stream_with_failover_events(
                     scope = scope_for(current_request, key, access) if callable(scope_for) else None
                     turn_state.observe_attempt(*(scope or ("", "")))
                 if fallback_notice is not None:
-                    dispatch, notice_reason = fallback_notice
+                    dispatch_notice, notice_reason = fallback_notice
                     _raise_if_dispatch_aborted(signal)
-                    await dispatch(current_request.model, notice_reason, request.purpose == "turn")
+                    await dispatch_notice(
+                        current_request.model, notice_reason, request.purpose == "turn"
+                    )
                     _raise_if_dispatch_aborted(signal)
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint

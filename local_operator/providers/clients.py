@@ -6270,6 +6270,9 @@ class OpenAICompatClient:
                             )
                         else:
                             terminal_stop = "toolUse" if tool_call_count else "stop"
+                            # Only the recognized non-refusal completion can
+                            # attest to the wire side of an owner-return probe.
+                            record_wire_completion()
                     else:
                         incomplete = response_obj.get("incomplete_details") or {}
                         reason = str(
