@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any, cast
 
+from local_operator.ansi import sanitize_prompt_line
 from local_operator.compaction.cutpoint import is_preserved_replay
 from local_operator.compaction.marker import (
     COMPACTION_MARKER_TYPE,
@@ -48,7 +49,11 @@ from local_operator.harness.hub_receipts import (
 # ``job_result`` is declared beside the job manager that writes it, not with the
 # harness markers above — imported from its own home so this fold cannot drift
 # from the type the writer stamps on the row.
-from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE, model_fallback_badge
+from local_operator.harness.jobs import (
+    JOB_RESULT_MESSAGE_TYPE,
+    JOB_RESULT_STATUSES,
+    model_fallback_badge,
+)
 from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE as ASK_RESPONSE_CUSTOM_TYPE,
 )
@@ -725,6 +730,28 @@ _NOTICE_CHARS = 400
 def _compact(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Project only the display facts the producer stamped, never parse the preview."""
+    details: dict[str, Any] = {}
+    status = source.get("job_status")
+    if isinstance(status, str) and status in JOB_RESULT_STATUSES:
+        details["job_status"] = status
+        label = source.get("label")
+        if isinstance(label, str):
+            safe_label = sanitize_prompt_line(label, limit=_NOTICE_CHARS)
+            if safe_label:
+                details["label"] = safe_label
+    if source.get("media_result") is True:
+        details["media_result"] = True
+    # Reserve room for the existing held marker before the preview cap.
+    held = held_delivery_notice(source, report_budget=_NOTICE_CHARS)
+    if held is not None:
+        text, details["severity"] = held
+        # The wire can cap text again; the warning suffix alone cannot mark a hold.
+        details["job_held"] = True
+    return text, details
 
 
 def _compact_multiline(text: str, limit: int) -> str:
@@ -1818,7 +1845,7 @@ def cap_projection_frame(
        it. Tiers 3-4 shrink TEXT, so none of them can touch the field that
        scales with roster WIDTH.
     3. Transcript rows lose their ``details`` expand payload (args/output/
-       diff). The collapsed row still renders; expanding an old row is the
+       diff), not the bounded job-result display facts. Expanding an old row is the
        one gesture that can re-fetch from /history. The derived-graph test is
        asked again here: after a spend, shedding the graph may now be enough on
        its own, and it is still cheaper than a whole row.
@@ -2038,9 +2065,18 @@ def cap_projection_frame(
         if fits():
             return data, True
 
-    # Tier 3: drop the expand payload of every transcript row.
+    # Tier 3: drop expand payloads. A job's bounded display facts still decide
+    # grouping and held styling, so losing them here could change the verdict.
     for entry in data.get("transcript") or []:
-        entry["details"] = {}
+        entry["details"] = (
+            {
+                key: value
+                for key, value in (entry.get("details") or {}).items()
+                if key in ("job_status", "label", "media_result", "job_held", "severity")
+            }
+            if entry.get("custom_type") == JOB_RESULT_MESSAGE_TYPE
+            else {}
+        )
     dirty.add("transcript")
     if fits():
         return data, True
@@ -2654,37 +2690,21 @@ def fold_messages_to_entries(
                 )
                 continue
             if message.custom_type == JOB_RESULT_MESSAGE_TYPE:
-                # A child's report that was HELD for a later turn, and the tier
-                # the shared decision gives it (review round 2 MINOR-B, D9, U8).
-                #
-                # This arm is why ``held_delivery_notice`` can honestly say the
-                # two surfaces agree: Round 1 added the TUI branch alone, and on
-                # the phone a held row and a delivered one painted as identical
-                # ``notice``s — the exact U6 defect, on the surface where by
-                # Round 1's own U2 reasoning this row is load-bearing rather than
-                # a duplicate of the assistant's answer.
-                #
-                # A DELIVERED row keeps the generic fallback below, which is the
-                # phone's existing behaviour and not this change's business; only
-                # the held row takes the shared decision.
-                # ``report_budget`` is this fold's own 400-character cap, handed
-                # to the shared decision so the MARKER keeps its room (design round
-                # 3, D15): capping the composed string instead cut the sentence
-                # away on any realistic report, and at 400+ characters the held row
-                # and its delivered twin folded byte-identical.
-                held = held_delivery_notice(message.details or {}, report_budget=_NOTICE_CHARS)
-                if held is not None:
-                    text, severity = held
+                # A result is journaled even for live delivery. This fold serves
+                # both the live history tail and replay, so both use the producer's
+                # verdict, never the notice preview (its cap can cut the verdict).
+                text, details = _job_result_notice(_message_text(message), message.details or {})
+                if text:
                     _emit(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
                             text=_compact(text, _NOTICE_CHARS),
-                            details={"severity": severity},
+                            details=details,
                             custom_type=message.custom_type,
                         )
                     )
-                    continue
+                continue
             text = _message_text(message)
             if message.custom_type == "team_bridge_message" and text:
                 # View projection only: the stored row keeps the model envelope
@@ -4211,6 +4231,9 @@ class ProjectionFold:
             # The card/envelope the model reads is not the row's human text; the
             # history fold builds the same line, so live and replay agree.
             text = _bridge_receipt_line(display_details)
+        elif custom_type == JOB_RESULT_MESSAGE_TYPE:
+            text, result_details = _job_result_notice(text, display_details or {})
+            details.update(result_details)
         if custom_type:
             details["custom_kind"] = _compact(custom_type, _NOTICE_CHARS)
         entry = TranscriptEntry(

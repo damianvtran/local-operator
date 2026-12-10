@@ -233,6 +233,9 @@ DeliverySink = Callable[[str, str, "AsyncJob | None"], Awaitable[None] | None]
 #: back into the conversation as a re-entering message (rendered as a user
 #: message). Lives here because the job manager owns the lifecycle.
 JOB_RESULT_MESSAGE_TYPE = "job_result"
+#: Wire outcomes for a settled result, not the full roster lifecycle. A paused
+#: child used cancellation as transport; an interrupted child is restore-only.
+JOB_RESULT_STATUSES = ("completed", "failed", "cancelled", "paused")
 #: A runner's progress report. A plain string is the common case and lands in
 #: ``latest_details["progress"]``; a MAPPING merges structured fields into
 #: ``latest_details`` alongside it, which is how a runner records something a
