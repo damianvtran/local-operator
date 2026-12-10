@@ -205,6 +205,37 @@ async def test_desktop_vault_proxy_happy_paths(desktop_app) -> None:
 
 
 @pytest.mark.asyncio
+async def test_vault_onboarding_rejects_ambiguous_query_before_reading(
+    desktop_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unexpected_read(*args: Any) -> None:
+        pytest.fail("Invalid query or desktop bearer reached the discovery reader")
+
+    monkeypatch.setattr(routes.vault_onboarding, "read_onboarding", unexpected_read)
+    app, vault_client, _conv = desktop_app
+    path = "/v1/desktop/vault/onboarding"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        for headers in ({}, {"Authorization": "Bearer wrong-desktop-proof"}):
+            denied = await http.get(path, params={"expected_account_id": "acc_1"}, headers=headers)
+            assert denied.status_code in (401, 403), denied.text
+        for query in (
+            "",
+            "expected_account_id=",
+            "expected_account_id=acc%2F1",
+            "expected_account_id=acc_1&expected_account_id=acc_2",
+            "expected_account_id=acc_1&expected_account_id=acc_1",
+            "expected_account_id=acc_1&tenant_id=bad",
+            "expected_account_id=acc_1&tenant_id=",
+            f"expected_account_id=acc_1&tenant_id={TENANT_UUID}&tenant_id={TENANT_UUID}",
+            "expected_account_id=acc_1&unknown=true",
+        ):
+            response = await http.get(f"{path}?{query}", headers=AUTH)
+            assert response.status_code == 422, (query, response.text)
+            assert response.headers["Cache-Control"] == "no-store"
+    assert vault_client.calls == []
+
+
+@pytest.mark.asyncio
 async def test_desktop_vault_proxy_enforces_require_desktop_auth(desktop_app) -> None:
     app, vault_client, _conv = desktop_app
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
@@ -293,6 +324,7 @@ def test_desktop_vault_proxy_never_exposes_reveal_or_write_routes() -> None:
     methods_by_path = {route.path: route.methods for route in vault_routes}
     assert methods_by_path == {
         "/v1/desktop/vault/status": {"GET"},
+        "/v1/desktop/vault/onboarding": {"GET"},
         "/v1/desktop/vault/items/{vault_id}/{item_id}/status": {"GET"},
         "/v1/desktop/vault/items/{vault_id}/{item_id}/freeze-card": {"POST"},
         "/v1/desktop/vault/vaults": {"GET"},
