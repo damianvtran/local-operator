@@ -18453,8 +18453,27 @@ class RelayServer:
                 ):
                     raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
                 fixed_link = self._link_for(peer, network_id=source.network_id)
-                if fixed_link is None or self._team_restore_link_source(fixed_link) != source:
-                    raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                if fixed_link is not None:
+                    link_source = self._team_restore_link_source(fixed_link)
+                    if link_source != source and (
+                        link_source is not None or not fixed_link.closing
+                    ):
+                        raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                if fixed_link is None or fixed_link.closing:
+                    # A link can disappear (even during source qualification)
+                    # after the catalogue proved the receipt. That is not a
+                    # refusal of VIEW, and must never enter the generic resolver.
+                    try:
+                        validate_read(frame)
+                    except MeshRefusal:
+                        # Only a well-formed read gets the transport classification.
+                        raise MeshRefusal(
+                            "not_authorised", "team restore receipt is unavailable"
+                        ) from None
+                    raise _PeerNotAsked(
+                        "peer_unreachable",
+                        f"{peer} cannot be reached from this device right now, so it was not asked",
+                    )
             validate_read(frame)
             link = fixed_link or self._ensure_link(self._resolve_peer(peer))
             if link is not None and "mobile-session-read-v1" not in link.capabilities:
