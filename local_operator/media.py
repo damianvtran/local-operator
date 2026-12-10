@@ -177,6 +177,7 @@ def png_structure_fault(data: bytes, *, verify_crc: bool) -> str | None:
         return "not a PNG signature"
     offset = len(_PNG_MAGIC)
     seen_idat = False
+    seen_idat_payload = False
     first = True
     while True:
         if offset + 12 > len(data):
@@ -197,8 +198,12 @@ def png_structure_fault(data: bytes, *, verify_crc: bool) -> str | None:
                 return f"chunk {kind.decode('ascii')} at byte {offset} has a bad CRC"
         if kind == b"IDAT":
             seen_idat = True
+            # Empty IDATs can split a valid stream, but cannot supply it alone.
+            seen_idat_payload = seen_idat_payload or length > 0
         elif kind == b"IEND":
-            return None if seen_idat else "no IDAT chunk before IEND"
+            if not seen_idat:
+                return "no IDAT chunk before IEND"
+            return None if seen_idat_payload else "no nonempty IDAT chunk before IEND"
         offset = end
 
 

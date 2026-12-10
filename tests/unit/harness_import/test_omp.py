@@ -5,16 +5,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import struct
+import zlib
 from io import BytesIO
 
 import pytest
 from PIL import Image
 
-from local_operator.harness.types import CustomMessage, ImageContent, Message
+from local_operator.harness.types import CustomMessage, ImageContent, Message, ModelSpec
 from local_operator.harness_import.manifest import read_manifest
 from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.service import HarnessImportService
 from local_operator.harness_import.types import IMAGE_BLOB_MISSING, ImportRequest
+from local_operator.media import png_structure_fault
+from local_operator.providers.clients import _messages_to_openai_responses
 from local_operator.resume import recent_sessions
 from local_operator.session.transcript import Transcript
 
@@ -267,6 +271,59 @@ def _journal(agent, entries):
 
 def _blob_ref(raw):
     return "blob:sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("layout", "fault"),
+    [
+        pytest.param(("data",), None, id="original"),
+        pytest.param(("empty", "data", "empty"), None, id="mixed"),
+        pytest.param((), "no IDAT chunk before IEND", id="absent"),
+        pytest.param(("empty",), "no nonempty IDAT chunk before IEND", id="empty"),
+        pytest.param(("empty", "empty"), "no nonempty IDAT chunk before IEND", id="all-empty"),
+    ],
+)
+async def test_omp_png_blob_requires_idat_payload(isolated, layout, fault):
+    home, config = isolated
+    agent = home / ".omp" / "agent"
+    png = base64.b64decode(_PNG)
+    # This fixture is IHDR, one IDAT, then IEND. Keep the positive controls'
+    # pixel data identical while removing or inserting correctly framed IDATs.
+    start, end = png.index(b"IDAT") - 4, png.index(b"IEND") - 4
+    chunks = {
+        "data": png[start:end],
+        "empty": struct.pack(">I4sI", 0, b"IDAT", zlib.crc32(b"IDAT")),
+    }
+    raw = png[:start] + b"".join(chunks[kind] for kind in layout) + png[end:]
+    digest = hashlib.sha256(raw).hexdigest()
+    blobs = agent / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / digest).write_bytes(raw)
+    image = {"type": "image", "mimeType": "image/png", "data": f"blob:sha256:{digest}"}
+    _journal(agent, [_user("u1", None, "synthetic PNG", image)])
+
+    result = await HarnessImportService(config).import_sessions(
+        ImportRequest(sources=[SOURCE], all=True, include_memory=False)
+    )
+    (row,) = result.sessions
+    assert row.outcome == "imported"
+    history = Transcript(config / "sessions" / row.target_session_id).build_llm_history()
+    messages = [message for message in history if isinstance(message, Message)]
+    expected = [base64.b64encode(raw).decode("ascii")] if fault is None else []
+    assert [b.data for m in messages for b in m.content if isinstance(b, ImageContent)] == expected
+    wire = _messages_to_openai_responses(
+        messages, ModelSpec(provider="openai", model_id="gpt-4.1", supports_images=True)
+    )
+    assert [
+        part["image_url"]
+        for item in wire
+        for part in item["content"]
+        if part["type"] == "input_image"
+    ] == [f"data:image/png;base64,{data}" for data in expected]
+    assert ("image_payload_structure_invalid" in row.warnings) == (fault is not None)
+    for verify_crc in (True, False):
+        assert png_structure_fault(raw, verify_crc=verify_crc) == fault
 
 
 @pytest.mark.asyncio
