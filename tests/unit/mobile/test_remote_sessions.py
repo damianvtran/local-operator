@@ -256,6 +256,8 @@ async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypat
     import json
     from types import SimpleNamespace
 
+    from starlette.types import Message as ASGIMessage
+
     from local_operator.mobile.auth import COOKIE_NAME, sign_cookie
     from local_operator.network import projection
 
@@ -287,8 +289,9 @@ async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypat
     path = f"/api/sessions/{row.id}/events"
     events = []
 
-    async def receive():
+    async def receive() -> ASGIMessage:
         await asyncio.Future()
+        return {"type": "http.disconnect"}
 
     async def send(frame):
         if frame["type"] == "http.response.start":

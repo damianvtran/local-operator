@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from local_operator.mobile.types import SessionProjection
     from local_operator.notification_claims import TeamRestoreSource
     from local_operator.resume import SessionRow
 
@@ -516,6 +517,33 @@ def _seed_cursor(row: Any) -> str | None:
     return cursor
 
 
+@dataclass(frozen=True)
+class _SeedAnchor:
+    before: str
+    limit: int
+    pinned: bool
+    # Ordered journal IDs, including the pin, prove the same raw window across
+    # a durable read and a live welcome. Runtime status/version is not that proof.
+    cursors: tuple[str | None, ...]
+
+
+def _legacy_seed_anchor(
+    rows: list[Any], visible: list[Any], *, head_pinned: Any
+) -> _SeedAnchor | None:
+    from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT
+
+    pinned = bool(head_pinned and rows and visible[:1] == rows[:1])
+    skip = int(pinned)
+    limit = min(len(rows) - len(visible), PROJECTION_TRANSCRIPT_LIMIT - len(visible))
+    if limit <= 0 or any(map(_seed_cursor, visible[skip:])):
+        return None
+    cursors = tuple(map(_seed_cursor, rows))
+    before = next(filter(None, cursors[skip:]), None)
+    if before is None:
+        return None
+    return _SeedAnchor(before, limit, pinned, cursors)
+
+
 async def _seed_history(
     root: Path, row: SessionRow, before: str, limit: int
 ) -> dict[str, Any] | None:
@@ -677,6 +705,12 @@ def _read_detail(
     return detail
 
 
+@dataclass
+class _PendingSeed:
+    anchor: _SeedAnchor
+    frame: dict[str, Any]
+
+
 class RemoteView:
     """One upstream mobile projection stream, shared by HTTP viewers only."""
 
@@ -686,13 +720,14 @@ class RemoteView:
         self.queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self.client: Any = None
         self.frame: dict[str, Any] | None = None
-        self._legacy_seed_digest: str | None = None
+        self._seed_page: tuple[_SeedAnchor, dict[str, Any] | None] | None = None
+        self._seed_task: asyncio.Task[None] | None = None
         self.lock = asyncio.Lock()
         self.readers = 0
 
     def publish(self, frame: dict[str, Any]) -> None:
         if not frame.get("remote"):
-            self._legacy_seed_digest = None
+            self._seed_page = None
             rows = frame.get("transcript")
             if isinstance(rows, list):
                 visible = _visible_mobile_rows(rows)
@@ -707,34 +742,38 @@ class RemoteView:
                 queue.get_nowait()
             queue.put_nowait(frame)
 
-    async def _publish_seed(self, frame: dict[str, Any], *, keepalive: bool) -> None:
-        from local_operator.mobile.daemon import _frame_digest
+    def _publish_recovered(
+        self, frame: dict[str, Any], anchor: _SeedAnchor, page: dict[str, Any] | None
+    ) -> None:
         from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT
 
+        # Refit the authorized history into THIS envelope: a live repaint may
+        # have a different byte budget, opener paint or transient status rows.
+        limit = min(anchor.limit, PROJECTION_TRANSCRIPT_LIMIT - len(frame["transcript"]))
+        if limit > 0:
+            frame = _splice_seed_history(frame, page, pinned=anchor.pinned, limit=limit)
+        if frame != self.frame:
+            self.publish(frame)
+        self._seed_page = (anchor, page)
+
+    async def _publish_seed(self, frame: dict[str, Any], *, keepalive: bool) -> None:
         rows = frame.get("transcript")
         if isinstance(rows, list) and frame.get("transcript_has_older"):
             visible = _visible_mobile_rows(rows)
-            pinned = bool(frame.get("transcript_head_pinned") and rows and visible[:1] == rows[:1])
-            skip = int(pinned)
-            limit = min(len(rows) - len(visible), PROJECTION_TRANSCRIPT_LIMIT - len(visible))
-            if limit > 0 and not any(map(_seed_cursor, visible[skip:])):
-                # Recover before publishing: the pinned opener isn't a tail
-                # cursor, and advertising the hidden warning as one would leak it.
-                before = next(filter(None, map(_seed_cursor, rows[skip:])), None)
-                if before is not None:
-                    digest = _frame_digest(frame)
-                    if keepalive and digest == self._legacy_seed_digest:
-                        # Existing readers already got this seed. Still recheck
-                        # projection VIEW/locate, but don't repeat its history walk.
-                        return
-                    page = await _seed_history(self.root, self.row, before, limit)
-                    self.publish(
-                        _splice_seed_history(
-                            {**frame, "transcript": visible}, page, pinned=pinned, limit=limit
-                        )
-                    )
-                    self._legacy_seed_digest = digest
-                    return
+            anchor = _legacy_seed_anchor(
+                rows, visible, head_pinned=frame.get("transcript_head_pinned")
+            )
+            if anchor is not None:
+                # A pin isn't a tail cursor. Recheck VIEW through projection on
+                # each acquire/keepalive, but don't rewalk the same raw window.
+                cached = self._seed_page
+                page = (
+                    cached[1]
+                    if keepalive and cached is not None and cached[0] == anchor
+                    else await _seed_history(self.root, self.row, anchor.before, anchor.limit)
+                )
+                self._publish_recovered({**frame, "transcript": visible}, anchor, page)
+                return
         self.publish(frame)
 
     async def connect(self, *, keepalive: bool = False) -> None:
@@ -775,19 +814,90 @@ class RemoteView:
             # locate never engages: keep the durable owner frame already read.
             return
 
-        def repaint(projection: Any) -> None:
+        from local_operator.mobile.projection import is_mcp_guidance_notice
+        from local_operator.network.relay import session_history_client_bound_s
+        from local_operator.network.types import MeshRefusal
+
+        pending: _PendingSeed | None = None
+        opening = True
+
+        async def recover_live() -> None:
+            nonlocal pending
+            try:
+                # One bounded walk at a time. A newer live paint can supersede
+                # it, but cannot pile up tasks or extend the startup budget.
+                async with asyncio.timeout(session_history_client_bound_s()):
+                    while pending is not None and self.client is client and client.connected:
+                        request = pending
+                        anchor = request.anchor
+                        try:
+                            page = await _seed_history(
+                                self.root, self.row, anchor.before, anchor.limit
+                            )
+                        except (RemoteSessionError, MeshRefusal, TimeoutError):
+                            if pending is request:
+                                raise
+                            continue
+                        if pending is request and self.client is client and client.connected:
+                            pending = None
+                            self._publish_recovered(request.frame, anchor, page)
+            except (RemoteSessionError, MeshRefusal, TimeoutError) as exc:
+                if pending is None or self.client is not client:
+                    return
+                pending = None
+                if opening:
+                    raise
+                self._seed_task = None
+                self.close()
+                self.publish(public_error(exc).payload())
+
+        def repaint(projection: SessionProjection) -> None:
+            nonlocal pending
             if self.client is not client:
                 return
             if projection.session_id != self.row.id:
                 self.close()
                 self.publish(RemoteSessionError("remote_session_missing", 404).payload())
                 return
+            # The normal serializer strips warnings. Recognize a starved raw
+            # cursor before that boundary, then publish only the live envelope
+            # and visible rows plus any proven retained history.
+            anchor = None
+            if projection.transcript_has_older and any(
+                is_mcp_guidance_notice(row.kind, row.custom_type, row.details)
+                for row in projection.transcript
+            ):
+                raw = [row.to_json() for row in projection.transcript]
+                anchor = _legacy_seed_anchor(
+                    raw, _visible_mobile_rows(raw), head_pinned=projection.transcript_head_pinned
+                )
             projection.pid = record.pid
-            self.publish(_projection_frame(projection))
+            frame = _projection_frame(projection)
+            if anchor is None:
+                pending = None
+                self.publish(frame)
+            elif self._seed_page is not None and self._seed_page[0] == anchor:
+                pending = None
+                self._publish_recovered(frame, anchor, self._seed_page[1])
+            elif pending is not None and pending.anchor == anchor:
+                pending.frame = frame
+            else:
+                # A different raw window cannot vouch for the cached EOF or
+                # tail. Don't hand it to newly joining readers during the walk.
+                self._seed_page = None
+                self.frame = None
+                pending = _PendingSeed(anchor, frame)
+                if self._seed_task is None or self._seed_task.done():
+                    self._seed_task = asyncio.create_task(recover_live())
 
         def disconnected(_reason: str) -> None:
+            nonlocal pending
             if self.client is not client:
                 return
+            pending = None
+            self._seed_page = None
+            if not opening and self._seed_task is not None:
+                self._seed_task.cancel()
             # The loaded frame remains with the phone. This is a typed event,
             # never an empty replacement projection or a login failure.
             self.publish(RemoteSessionError("remote_unreachable").payload())
@@ -796,13 +906,24 @@ class RemoteView:
         self.client = client
         try:
             await client.connect(record, self.row.id)
+            if self._seed_task is not None:
+                await self._seed_task
+            if self.client is not client or not client.connected:
+                raise RemoteSessionError("remote_unreachable")
+            opening = False
         except BaseException:
             self.close()
             raise
 
     def close(self) -> None:
+        task, self._seed_task = self._seed_task, None
+        if task is not None:
+            task.cancel()
         client, self.client = self.client, None
         if client is not None:
+            # Live recovery is scoped to this attachment; a successor must
+            # start from a new authenticated durable read, not this memo.
+            self._seed_page = None
             client.close()
 
 
