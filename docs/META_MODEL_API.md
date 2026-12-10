@@ -7,7 +7,11 @@ own Muse Code reads for a Model API key) and `MODEL_API_KEY` (the name Meta's
 Model API docs export), in that order. Because `MODEL_API_KEY` is a generic
 name, lop uses it only when the value is in Meta's key format (`LLM_…`), whether
 it is exported or stored with `lop credential`. Another vendor's key left under
-that name is never sent to Meta, and `lop login-status` does not list it.
+that name is never sent to Meta and does not make `meta` count as configured,
+so the desktop and phone model lists do not offer Meta models for it.
+`lop login-status` never lists it as a `meta` key: an exported one does not
+appear at all, and a stored one appears only by name, as the generic
+`secret store  MODEL_API_KEY=<set>` row every stored key gets.
 `META_API_KEY` is always used as given. Create a key on the
 [API keys](https://dev.meta.ai/api-keys) page.
 

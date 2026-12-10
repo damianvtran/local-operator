@@ -408,17 +408,20 @@ def _encrypted_provider_rows(config: Path, *, provider: str = "") -> list[Any]:
     from types import SimpleNamespace
 
     from local_operator.providers.registry import (
-        credential_file_names,
         credential_provider_id,
         known_provider_ids,
+        stored_env_key_configures,
         stored_provider_env_keys,
     )
 
     names = stored_provider_env_keys(config)
+    # Gated like every other presence probe: a foreign key under ``meta``'s
+    # generic ``MODEL_API_KEY`` is not a Meta credential this device can serve,
+    # so it must not be offered as one (#5036 m-4).
     providers = {
         credential_provider_id(candidate)
         for candidate in known_provider_ids()
-        if names.intersection(credential_file_names(candidate))
+        if stored_env_key_configures(candidate, names, base=config)
     }
     return [
         SimpleNamespace(provider=candidate, credential_type="api_key", data={})
