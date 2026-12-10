@@ -5177,7 +5177,11 @@ def recent_session_rows(
         except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
             if skipped is None:
                 raise
-            logger.warning(
+            # DEBUG, not WARNING: the id goes to the caller's ``skipped`` list,
+            # which REPORTS it (``lop sessions`` prints a keyed note). A WARNING
+            # here also reached the operator's terminal under the CLI's log
+            # handler, as an English line plus a full traceback per bad row.
+            logger.debug(
                 "session listing: skipped unreadable session %s", session_id, exc_info=True
             )
             skipped.append(session_id)

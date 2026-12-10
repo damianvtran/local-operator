@@ -154,6 +154,15 @@ def _cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str,
     return code, captured.out, captured.err
 
 
+def _cli_skip_note(ids: list[str]) -> str:
+    """The CLI's keyed stderr note, rendered in English (the isolated config's language)."""
+    from local_operator.i18n.keys import cli_sessions_list
+    from local_operator.i18n.messages import render
+
+    message = cli_sessions_list.skipped_unreadable(count=len(ids), ids=", ".join(ids))
+    return render(message.code, dict(message.params), locale="en")
+
+
 def _relay_ids(root: Path) -> set[str]:
     server = relay.RelayServer(
         root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
@@ -293,7 +302,7 @@ def test_cli_sessions_all_skips_and_names_a_row_that_still_raises(
     assert code == 0
     # stdout is still exactly the ``--json`` document; the note is on stderr.
     assert {row["session_id"] for row in json.loads(out)} == set(HEALTHY)
-    assert f"skipped 1 unreadable session: {BAD}" in err.splitlines(), err
+    assert _cli_skip_note([BAD]) in err.splitlines(), err
 
 
 def test_cli_table_skips_and_names_a_row_that_still_raises(
@@ -305,7 +314,7 @@ def test_cli_table_skips_and_names_a_row_that_still_raises(
     assert code == 0
     assert "no lop sessions" not in out
     assert sum(1 for line in out.splitlines() if line.startswith("stored")) == 50, out
-    assert f"skipped 1 unreadable session: {BAD}" in err.splitlines(), err
+    assert _cli_skip_note([BAD]) in err.splitlines(), err
 
 
 def test_relay_keeps_every_healthy_row_when_one_name_read_still_raises(
@@ -507,3 +516,11 @@ def test_a_nested_registry_record_costs_only_itself_in_the_relay(root: Path) -> 
 def _line_state(text: str, session_id: str) -> str:
     line = next(line for line in text.splitlines() if f"session {session_id}" in line)
     return line.split("[", 1)[1].split("]", 1)[0]
+
+
+def test_the_cli_note_is_keyed_with_english_plural_forms() -> None:
+    """One and many render through the catalogue's ICU plural arms, ids literal."""
+    assert _cli_skip_note([BAD]) == f"skipped 1 unreadable session: {BAD}"
+    assert (
+        _cli_skip_note([BAD, HEALTHY[0]]) == f"skipped 2 unreadable sessions: {BAD}, {HEALTHY[0]}"
+    )

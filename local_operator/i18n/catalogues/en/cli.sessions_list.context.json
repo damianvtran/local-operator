@@ -1,0 +1,7 @@
+{
+  "cli.sessions_list.skipped_unreadable": {
+    "role": "CLI note on stderr after `lop sessions` lists stored sessions",
+    "tone": "terse, factual",
+    "note": "Printed when one or more stored sessions could not be read (a damaged file inside the session's directory) and were left out of the listing; every other session is still listed. {count} is the number left out (1 or more). {ids} is a comma-separated list of session ids, literal identifiers the operator uses to find the directories: keep it exactly once, at the end, never translated or reordered. Preserve the ICU plural arms and # substitution; use locale CLDR plural forms. Lower-case start matches the other `lop sessions` notes."
+  }
+}

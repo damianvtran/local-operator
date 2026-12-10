@@ -785,7 +785,11 @@ def _stored_lines(
         try:
             line = _stored_line(root, session_id, name, mtime)
         except Exception:  # noqa: BLE001 — one row costs itself, never its neighbours
-            logger.warning(
+            # DEBUG, not WARNING: the id goes to the caller's ``skipped`` list,
+            # which REPORTS it (``lop sessions`` prints a keyed note). A WARNING
+            # here also reached the operator's terminal under the CLI's log
+            # handler, as an English line plus a full traceback per bad row.
+            logger.debug(
                 "sessions listing: skipped unreadable session %s", session_id, exc_info=True
             )
             bad.append(session_id)
@@ -851,10 +855,16 @@ def _stored_line(
 def skipped_sessions_note(session_ids: Sequence[str]) -> str:
     """The one sentence every ``sessions`` surface prints for rows it could not read.
 
-    Shared so the CLI and the ``sessions`` tool name a skipped row in the same
-    words, and NAMED by id so the operator can find the directory: a row left
-    out silently is the "no sessions to list" defect in a smaller form.
-    ``""`` when nothing was skipped.
+    NAMED by id so the reader can find the directory: a row left out silently
+    is the "no sessions to list" defect in a smaller form. ``""`` when nothing
+    was skipped.
+
+    DELIBERATELY ENGLISH, NOT A CATALOGUE KEY: this is the ``sessions`` tool's
+    text and ``details`` note, which a MODEL reads, and model-facing copy stays
+    English (AGENTS.md, "Internationalization is mandatory"). The operator-
+    facing ``lop sessions`` stderr line renders the keyed
+    ``cli.sessions_list.skipped_unreadable`` instead, with the same English
+    wording so the two surfaces read alike.
     """
     if not session_ids:
         return ""
