@@ -589,7 +589,11 @@ def _nearest_test_dir(root: Path, rel: str) -> str | None:
 # `*.py`) are kept too.
 #
 # STILL UNSEEN: a `.py` filter in an IMPORTED predicate (`keep(n)` from a
-# helper module) or in a caller in ANOTHER file. Such a walk of an unresolved
+# helper module), in an imported constant (`from helpers import PY`), in a
+# caller in ANOTHER file, in a same-file pytest FIXTURE consumer (the test
+# that takes `files` as an argument is no call of the fixture), in a METHOD
+# caller (`self._files(root)`: only bare-name calls are followed), or in a
+# caller more than `_SCAN_HOPS` calls up. Such a walk of an unresolved
 # root with an open pattern (`rglob("*")`) is a non-Python scan to the
 # detector and is dropped below. Failing all of them closed would select 179
 # mostly tmp-tree walking files (415 walks, 2026-12-10) on every product diff,
@@ -648,6 +652,12 @@ _PATH_METHODS = frozenset({"resolve", "absolute", "expanduser", "rglob", "glob",
 #: tests/unit on 2026-12-10: the detected places at 8 equal those at 16, and at
 #: 4 they already differ, so 8 is the smallest setting above the observed need.
 _SCAN_HOPS = 8
+#: Most strings one `f"..."` / `+` fold may stand for. Each part multiplies
+#: the alternatives (a name re-bound 6 times, doubled three times, is 6**8
+#: strings: past 1 GiB), so a larger product is unread: the scan's pattern
+#: falls back to `*`, which fails closed. Measured over tests/unit on
+#: 2026-12-10: the largest fold any scan pattern or `.py` check makes is 1.
+_FOLD_LIMIT = 64
 #: Places the evaluator returns besides a repo-relative path ("." is the root).
 _UNRESOLVED = "?"  # could not evaluate
 _OUTSIDE = "!"  # outside the repository: a tmp dir, an absolute literal
@@ -768,6 +778,9 @@ class _TreeScans:
         #: scope -> name -> bound values; built once per scope, because a big
         #: test module answers many lookups and each would rescan it.
         self._scope_bindings: dict[ast.AST, dict[str, list[ast.expr]]] = {}
+        #: The bound values that are a loop's iterable (`for x in VALUE`): the
+        #: name is an ELEMENT of it, not the value itself (`_sequence`).
+        self._loop_iters: set[ast.expr] = set()
         self._python_scopes: dict[ast.AST, bool] = {}
         stack: list[tuple[ast.AST, ast.AST]] = [(tree, tree)]
         while stack:
@@ -859,6 +872,7 @@ class _TreeScans:
                         bound = [(node.target, node.value)]
                 elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
                     bound = [(node.target, node.iter)]
+                    self._loop_iters.add(node.iter)
                 elif isinstance(node, ast.withitem) and node.optional_vars is not None:
                     bound = [(node.optional_vars, node.context_expr)]
                 for target, value in bound:
@@ -1148,15 +1162,18 @@ class _TreeScans:
             isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
         ):
             # `f"*{PY}"`, `"*" + PY`: every combination of the parts' values.
-            parts = (
-                [v.value if isinstance(v, ast.FormattedValue) else v for v in expr.values]
-                if isinstance(expr, ast.JoinedStr)
-                else [expr.left, expr.right]
-            )
+            if isinstance(expr, ast.JoinedStr):
+                parts = [v.value if isinstance(v, ast.FormattedValue) else v for v in expr.values]
+            elif self._sequence(expr.left, hops - 1) or self._sequence(expr.right, hops - 1):
+                # `("*.py",) + ("*.md",)` is a tuple, not the string "*.py*.md":
+                # unread, so the scan keeps `*` and fails closed (f1e7b3544).
+                return None
+            else:
+                parts = [expr.left, expr.right]
             combined = [""]
             for part in parts:
                 strings = self._strings(part, hops - 1)
-                if strings is None:
+                if strings is None or len(combined) * len(strings) > _FOLD_LIMIT:
                     return None
                 combined = [a + b for a in combined for b in strings]
             return combined
@@ -1175,6 +1192,31 @@ class _TreeScans:
                 return None
             out += strings
         return out or None
+
+    def _sequence(self, expr: ast.expr, hops: int, depth: int = 0) -> bool:
+        """Whether `expr`, `depth` loop levels in, may be a list, tuple or set
+        (`("*.py",)`, a name assigned one, `A + B` of one) rather than a string.
+
+        Only the shapes `_strings` reads are followed; anything else it would
+        not fold anyway. Out of hops counts as a sequence: unread, so closed.
+        """
+        if hops <= 0:
+            return True
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            # `for x in ("*.py", "*.md")` binds `x` to an element, a string.
+            return depth == 0 or any(self._sequence(e, hops - 1, depth - 1) for e in expr.elts)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self._sequence(expr.left, hops - 1, depth) or self._sequence(
+                expr.right, hops - 1, depth
+            )
+        if isinstance(expr, ast.Name):
+            for scope in self._scopes(expr):
+                values = self._bindings(scope, expr.id)
+                if values:
+                    return any(
+                        self._sequence(v, hops - 1, depth + (v in self._loop_iters)) for v in values
+                    )
+        return False
 
     def scans(self) -> list[_Scan]:
         """One `_Scan` per scan call in the file (a glob over several

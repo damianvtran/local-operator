@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -541,6 +542,80 @@ def test_a_py_filter_through_a_constant_or_a_caller_is_a_python_scan(
     # markdown change is not one it reads.
     assert new not in affected_tests.select(root, ["local_operator/tools/notes.md"]).targets
     assert affected_tests.tree_scan_audit(new, body, root) == []
+
+
+# --- what the `+` fold must not read (N3 delta check on 8e738746b) -----------
+#
+# A `+` of lists or tuples is no string: 8e738746b folded `("*.py",) +
+# ("*.md",)` into the one pattern "*.py*.md", which matches no file, so these
+# scans of local_operator/ (selected at f1e7b3544, the pattern unread as `*`)
+# stopped being selected.
+_SEQUENCE_JOINS = {
+    "tuple-join-constant": """
+        import local_operator
+        from pathlib import Path
+        PKG = Path(local_operator.__file__).parent
+        PATTERNS = ("*.py",) + ("*.md",)
+        def test_scan():
+            for pattern in PATTERNS:
+                for p in PKG.rglob(pattern):
+                    p.read_text()
+        """,
+    "list-join-loop": """
+        import local_operator
+        from pathlib import Path
+        PKG = Path(local_operator.__file__).parent
+        def test_scan():
+            for pattern in ["*.py"] + ["*.md"]:
+                for p in PKG.rglob(pattern):
+                    p.read_text()
+        """,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SEQUENCE_JOINS))
+def test_a_list_or_tuple_join_is_not_folded_into_one_pattern(tmp_path: Path, shape: str) -> None:
+    new = "tests/unit/fresh/test_new_scanner.py"
+    root = _tree(tmp_path, {new: textwrap.dedent(_SEQUENCE_JOINS[shape])})
+    sel = affected_tests.select(root, ["local_operator/tools/builtin.py"])
+    assert sel.reasons.get(new) == "tree-scan guard (scans local_operator/)"
+    assert sel.tree_scans == (new,)
+
+
+def test_a_string_loop_variable_still_folds(tmp_path: Path) -> None:
+    """The loop target is an ELEMENT of `(PY, ".md")`, a string: the guard
+    above must not read it as the tuple itself."""
+    body = _PY_CONSTANT + textwrap.dedent("""
+        def test_scan():
+            for ext in (PY, ".md"):
+                assert list(PRODUCT.rglob("*" + ext))
+        """)
+    rel = "tests/unit/fresh/test_new_scanner.py"
+    (scan,) = affected_tests._TreeScans(rel, ast.parse(body), tmp_path).scans()
+    assert sorted(glob for _places, glob in scan.entries) == ["*.md", "*.py"]
+
+
+def test_a_fold_past_its_limit_falls_back_fast(tmp_path: Path) -> None:
+    """8 values doubled three times is 8**8 strings (past 1 GiB at
+    8e738746b): past `_FOLD_LIMIT` the pattern is unread, so it keeps `*`."""
+    bindings = "".join(f'A = "{i}"\n' for i in range(8))
+    body = (
+        "from tests.unit.helpers import ROOT\n"
+        + bindings
+        + "B = A + A\nC = B + B\nD = C + C\n"
+        + "def test_scan():\n    assert list(ROOT.rglob(D))\n"
+    )
+    rel = "tests/unit/fresh/test_new_scanner.py"
+    started = time.monotonic()
+    scans = affected_tests._TreeScans(rel, ast.parse(body), tmp_path).scans()
+    assert time.monotonic() - started < 1.0
+    assert [scan.entries for scan in scans] == [((frozenset({affected_tests._UNRESOLVED}), "*"),)]
+    # At the limit (8 x 8 = 64) the fold is still read.
+    tree = ast.parse(bindings + "B = A + A\n")
+    last = tree.body[-1]
+    assert isinstance(last, ast.Assign)
+    folded = affected_tests._TreeScans(rel, tree, tmp_path)._strings(last.value)
+    assert folded is not None and len(folded) == affected_tests._FOLD_LIMIT
 
 
 # --- the ratchet over the real tree -------------------------------------------
