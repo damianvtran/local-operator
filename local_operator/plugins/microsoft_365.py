@@ -206,6 +206,11 @@ class Microsoft365VirtualServer:
         self._simple_upload_limit_bytes = simple_upload_limit_bytes
         self._upload_chunk_bytes = upload_chunk_bytes
 
+    @property
+    def config_root(self) -> Path | None:
+        """The profile whose settings and grants govern this instance."""
+        return self._config_root
+
     def status(self) -> VirtualServerStatus:
         """Compute synchronous status from ``auth.db`` without network I/O."""
         accounts = list_accounts(

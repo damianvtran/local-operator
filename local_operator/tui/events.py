@@ -452,9 +452,19 @@ class PeerMessageDelivered(SessionEvent):
 class NoticePosted(SessionEvent):
     """A notice to surface in the transcript."""
 
-    def __init__(self, text: str, kind: NoticeKind, headline: str = "") -> None:
+    def __init__(
+        self,
+        text: str,
+        kind: NoticeKind,
+        headline: str = "",
+        *,
+        code: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.text = text
+        self.code = code
+        self.params = params or {}
         # Annotated, not inferred: pyright WIDENS a literal to ``str`` when it
         # infers an attribute's type from an assignment, which silently undid the
         # typing at the one hop that carries a kind across a thread boundary.
@@ -1288,7 +1298,11 @@ class EventController:
             self._pending_tool_ends[event.tool_call_id] = event
 
     def _handle_notice(self, event: NoticeEvent) -> None:
-        self._post(NoticePosted(event.text, event.kind, getattr(event, "headline", "") or ""))
+        self._post(
+            NoticePosted(
+                event.text, event.kind, event.headline, code=event.code, params=event.params
+            )
+        )
 
     def _handle_wake_delivered(self, event: WakeDeliveredEvent) -> None:
         # No generation guard: a wake receipt is a state fact about the

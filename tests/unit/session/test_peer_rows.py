@@ -1193,3 +1193,34 @@ def test_the_owners_team_binding_reaches_the_session_row_through_the_real_parse(
     assert (rows["s_1"].team, rows["s_1"].agent) == ("lopdev", "")
     assert (rows["s_2"].team, rows["s_2"].agent) == ("", "")
     assert (rows["s_3"].team, rows["s_3"].agent) == ("", "")
+
+
+def test_the_owners_team_attachment_reaches_the_session_row_and_absence_is_no_claim() -> None:
+    """``binding.team_attached`` → ``PeerRow`` → ``SessionRow.team_attached``.
+
+    Operator decision, 2026-12-07: the head must show a remote session whose team
+    was dropped on its owner. The desktop's remote ``binding`` reads this field;
+    an older owner (no key) and a row double without the attribute are ``None``.
+    """
+    facts = [_Facts("d_aa", "radiant-m4", reachable=True)]
+    detached = PeerRow.from_json(
+        {"session_id": "s_1", "binding": {"team": "lopdev", "team_attached": False}},
+        device_id="d_aa",
+    )
+    attached = PeerRow.from_json(
+        {"session_id": "s_2", "binding": {"team": "lopdev", "team_attached": True}},
+        device_id="d_aa",
+    )
+    older = PeerRow.from_json(
+        {"session_id": "s_3", "binding": {"team": "lopdev"}}, device_id="d_aa"
+    )
+    rows = {
+        row.id: row
+        for row in peer_session_rows(
+            catalog=_Catalog(facts, [detached, attached, older, _Row("s_4", "d_aa")])
+        )
+    }
+    assert rows["s_1"].team_attached is False
+    assert rows["s_2"].team_attached is True
+    assert rows["s_3"].team_attached is None
+    assert rows["s_4"].team_attached is None

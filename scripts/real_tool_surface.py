@@ -147,6 +147,9 @@ def build_real_tool_context(cwd: str) -> ToolContext:
         # ``integrations`` tool's inventory line is part of the surface every
         # signed-in user pays. Presence only; never called by a measurement.
         integration_consent=object(),
+        # Render the deferred owner-tool doc without granting any actual write.
+        plugin_setup_authority=lambda *_: "not_requested",
+        native_plugin_mount=lambda *_: "unavailable",
         # The code-requests tool's createIf gate reads the session's own
         # DIRECTORY (its derived index lives beside the transcript) — context
         # DATA rather than a machine probe, so the stub simply carries one;

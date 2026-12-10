@@ -190,6 +190,7 @@ def remote_session_rows(
     """
     from local_operator.network.types import peer_number
     from local_operator.resume import peer_reason_words
+    from local_operator.server.utils.desktop_mesh import _team_attached_claim
     from local_operator.session.catalog import entry_for
     from local_operator.session.peer_rows import peer_session_rows
 
@@ -252,6 +253,29 @@ def remote_session_rows(
                     "placement": None,
                     "origin": None,
                     "last_synced_at": None,
+                    # THE OWNER'S TEAM, AND WHETHER IT IS IN FORCE THERE (operator
+                    # decision, 2026-12-07: a remote session that dropped its team
+                    # after the definition was edited on the head must say so, and
+                    # reattach on its own). The desktop publishes the same pair
+                    # (``desktop_mesh.remote_session_rows``) nested under
+                    # ``binding`` because its rows carry a ``binding`` block for
+                    # local sessions too; the phone's rows have no such block and
+                    # every other field here is flat, so the pair is FLAT — a lone
+                    # one-key-plus-qualifier object would be a second shape for
+                    # the phone client to learn. Wire only: nothing renders it yet.
+                    #
+                    # ``team`` follows this route's "always present, null when
+                    # unknown" rule (as ``last_user_at`` above): ``None`` for no
+                    # team or an owner too old to send one.
+                    "team": str(getattr(row, "team", "") or "") or None,
+                    # ``team_attached`` is the ONE exception to that rule, and it
+                    # is the desktop's: OMITTED — never ``null`` — when the owner
+                    # made no claim (an older build, no team, a non-bool). A
+                    # client merges rows with "an absent key is not a claim", so an
+                    # older owner's row must read exactly as it did before the key
+                    # existed. Same helper as the desktop, so the two cannot
+                    # disagree about what counts as a claim.
+                    **_team_attached_claim(row),
                 },
             )
         )

@@ -5140,6 +5140,168 @@ async def test_mesh_info_prints_the_peers_binding_claim(
         assert expected_fragment in result.text, result.text
 
 
+#: Three node2 rows as owners on each build would send them (remote team-follow
+#: lane, 2026-12-07): a worker whose restore was refused, one whose team is in
+#: force, and an owner whose build predates ``binding.team_attached``.
+_TEAM_STATE_PEER = {"device_id": "dev_node2", "name": "node2", "reachable": True}
+_TEAM_STATE_ROWS: list[dict[str, Any]] = [
+    {
+        "session_id": "d5188ee17401",
+        "conversation_name": "detached worker",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": False},
+    },
+    {
+        "session_id": "a77ac4ed0002",
+        "conversation_name": "attached worker",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": True},
+    },
+    {
+        "session_id": "01d0e4e40003",
+        "conversation_name": "older owner",
+        "state": "running",
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev"},
+    },
+]
+
+
+def _team_state_mesh(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {
+            "sessions": [dict(row) for row in _TEAM_STATE_ROWS],
+            "peers": {"dev_node2": dict(_TEAM_STATE_PEER)},
+        }
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+
+
+@pytest.mark.asyncio
+async def test_list_reports_the_owners_team_attachment_state(root: Path, monkeypatch) -> None:
+    """A detached remote worker reads detached; an older owner reads as today."""
+    _team_state_mesh(monkeypatch)
+    result = await execute_sessions(
+        "t", {"op": "list", "scope": "remote"}, None, None, _context(root)
+    )
+    assert not result.is_error, result.text
+    lines = {
+        sid: next(x for x in result.text.splitlines() if sid in x)
+        for sid in ("d5188ee17401", "a77ac4ed0002", "01d0e4e40003")
+    }
+    assert "team: lopdev (detached)" in lines["d5188ee17401"], result.text
+    assert "team: lopdev (attached)" in lines["a77ac4ed0002"], result.text
+    # The older owner made no claim: today's text, neither word.
+    older = lines["01d0e4e40003"]
+    assert "team: lopdev" in older and "attached" not in older, result.text
+    details = result.details or {}
+    assert details["team_attachment"] == {
+        "d5188ee17401": "detached",
+        "a77ac4ed0002": "attached",
+        "01d0e4e40003": "unreported",
+    }
+    # The published rows stay byte-for-byte what the owners sent.
+    assert [row["binding"] for row in details["rows"]] == [
+        row["binding"] for row in _TEAM_STATE_ROWS
+    ]
+
+
+@pytest.mark.parametrize(
+    ("session_id", "fragment", "state"),
+    [
+        ("d5188ee17401", "team: lopdev (detached)", "detached"),
+        ("a77ac4ed0002", "team: lopdev (attached)", "attached"),
+        (
+            "01d0e4e40003",
+            "team: lopdev (node2 did not report whether it is attached)",
+            "unreported",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mesh_info_reports_the_owners_team_attachment_state(
+    root: Path, monkeypatch, session_id: str, fragment: str, state: str
+) -> None:
+    """``info`` has room to SAY an older owner did not report its state."""
+    _team_state_mesh(monkeypatch)
+    result = await execute_sessions(
+        "t", {"op": "info", "peer": "node2", "session": session_id}, None, None, _context(root)
+    )
+    assert not result.is_error, result.text
+    assert fragment in result.text, result.text
+    assert (result.details or {})["team_attachment"] == state
+
+
+@pytest.mark.parametrize(
+    ("attached", "word"), [(True, "attached at last run"), (False, "detached at last run")]
+)
+@pytest.mark.asyncio
+async def test_a_stored_remote_rows_team_state_reads_as_the_last_run(
+    root: Path, monkeypatch, attached: bool, word: str
+) -> None:
+    """PR #5040 review R1 MINOR 1: a cold row's state is the LAST run's observation.
+
+    The owner re-verifies its team on the next resume, so ``(attached)`` on a
+    stored row read as a current fact it is not. Running rows keep the plain
+    words (the tests above); a stored one says ``at last run`` in list and info.
+    """
+    stored = {
+        "session_id": "5704ed000001",
+        "conversation_name": "stored worker",
+        "state": "stored",
+        "detached": True,
+        "locality": "remote",
+        "peer": _TEAM_STATE_PEER,
+        "binding": {"agent": None, "team": "lopdev", "team_attached": attached},
+    }
+
+    async def fake_mesh_op(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+        return None, {"sessions": [dict(stored)], "peers": {"dev_node2": dict(_TEAM_STATE_PEER)}}
+
+    monkeypatch.setattr(builtin, "_mesh_op", fake_mesh_op)
+    listed = await execute_sessions(
+        "t", {"op": "list", "scope": "remote"}, None, None, _context(root)
+    )
+    assert not listed.is_error, listed.text
+    line = next(x for x in listed.text.splitlines() if "5704ed000001" in x)
+    assert f"team: lopdev ({word})" in line, listed.text
+    info = await execute_sessions(
+        "t", {"op": "info", "peer": "node2", "session": "5704ed000001"}, None, None, _context(root)
+    )
+    assert not info.is_error, info.text
+    assert f"team: lopdev ({word})" in info.text, info.text
+    # The machine-readable half is unchanged: the row's own state carries liveness.
+    assert (info.details or {})["team_attachment"] == ("attached" if attached else "detached")
+
+
+@pytest.mark.asyncio
+async def test_a_local_rows_team_text_reports_its_own_team_state_record(root: Path) -> None:
+    """A local row reads its own runtime's record, as the relay does for a peer.
+
+    Until the local-row fix this pinned the opposite (local rows ignored the
+    record), which let a detached session list itself as plain ``team: lopdev``
+    while the Mac showed ``(detached)``. The full rule matrix lives in
+    ``test_sessions_local_team_attachment.py``.
+    """
+    from local_operator.resume import write_session_attachment, write_team_state
+
+    directory = _session(root, "aaaa33334444", "local detached")
+    write_session_attachment(directory, team="lopdev", agent="", goal="")
+    write_team_state(directory, "lopdev", attached=False)
+    listed = await execute_sessions(
+        "t", {"op": "list", "include_stored": True}, None, None, _context(root)
+    )
+    assert not listed.is_error, listed.text
+    line = next(line for line in listed.text.splitlines() if "aaaa33334444" in line)
+    assert "team: lopdev (detached at last run)" in line, listed.text
+    assert (listed.details or {})["team_attachment"] == {"aaaa33334444": "detached"}
+
+
 @pytest.mark.asyncio
 async def test_an_unreadable_sidecar_makes_no_team_claim_in_info_or_list(root: Path) -> None:
     """Q-2: a read that failed must not be printed as ``team: none``.

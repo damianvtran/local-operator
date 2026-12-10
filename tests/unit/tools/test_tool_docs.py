@@ -833,6 +833,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # inbox contract and badge-silent ``low`` semantics.
     "notify": 251,
     "patience": 330,
+    # Deferred native setup; measured by this test's printed table.
+    "plugins": 241,
     # RE-MEASURED 2026-10-20 (evidence-attachment discoverability): ``project``
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;

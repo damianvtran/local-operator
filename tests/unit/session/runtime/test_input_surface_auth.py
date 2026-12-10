@@ -139,6 +139,27 @@ async def test_a_local_attach_client_without_the_tag_stamps_tui() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_ssh_terminal_is_not_a_local_gui_operator(monkeypatch) -> None:
+    from local_operator.mobile.attach_client import AttachClient
+
+    # The resident runtime was already started by a local owner. Only the
+    # attaching terminal has the SSH environment when it dials.
+    handle = SurfaceHandle()
+    runtime = RuntimeServer(handle, kind="tui")
+    runtime.start()
+    client = AttachClient(lambda _p: None, lambda _r: None)
+    try:
+        record = await _wait_record()
+        monkeypatch.setenv("SSH_CLIENT", "192.0.2.1 12345 22")
+        await client.connect(record, record.session_id)
+        await client.prompt("Install Outlook")
+        assert handle.surfaces == [("prompt", "remote")]
+    finally:
+        client.close()
+        runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_the_mesh_relay_never_carries_a_mobile_claim() -> None:
     """``dial_owner`` copies only ``AUTH_FIELDS``, and ``origin`` is not one, so a
     peer that asks for ``origin: mobile`` lands as ``remote`` (ADR 0009 R2-2)."""

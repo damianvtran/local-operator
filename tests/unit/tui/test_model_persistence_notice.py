@@ -163,6 +163,43 @@ async def test_opened_notice_keeps_commands_on_one_rendered_row(monkeypatch, siz
             assert command in rendered, rendered
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["fr", "ur"])
+async def test_plugin_signin_notice_is_visible_in_the_localized_transcript(monkeypatch, locale):
+    from local_operator.i18n.keys import tui_notices
+    from local_operator.i18n.messages import render_record
+    from local_operator.session.session import _notice
+    from local_operator.tui.i18n_status import strip_display_controls
+
+    monkeypatch.setenv("LOP_LANG", locale)
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    msg = tui_notices.plugin_oauth_waiting_tui(provider="Outlook")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        assert active_locale() == locale
+        app._start_working_block()
+        await pilot.pause()
+        session.emit(_notice(msg, kind="info"))
+        await pilot.pause()
+        notice = next(
+            b
+            for b in app.query_one(TranscriptView).blocks()
+            if isinstance(b, NoticeBlock) and "Outlook" in b.text()
+        )
+        assert notice.visible and notice.size.height > 0 and notice.notice_kind == "note"
+        assert notice.text() == render_record(msg.code, msg.params, locale=locale).text
+        assert "Finish sign-in in your browser" not in notice.text()
+        rendered = notice.renderable
+        assert isinstance(rendered, Text)
+        assert "Ctrl+C" in rendered.plain and "Outlook" in rendered.plain
+        if locale == "ur":
+            assert "\u2066Outlook\u2069" in rendered.plain
+            assert "\u2066Ctrl+C\u2069" in rendered.plain
+            assert "\u2067" in rendered.plain
+        assert "Outlook" in strip_display_controls(rendered.plain)
+
+
 @pytest.mark.parametrize("width", [-1, 0, 1, 2, 8, 14, 30])
 @pytest.mark.parametrize("text", ["", "ordinary prose", "  a   b  ", "a\nb", "模型甲乙丙"])
 def test_default_atom_path_is_legacy(text, width):

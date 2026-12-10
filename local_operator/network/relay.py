@@ -10455,7 +10455,18 @@ class RelayServer:
         return (sessions_ns, registry_ns, archived_ns)
 
     def _single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
-        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs."""
+        """Build the catalogue row for ONE ``session_id`` without scanning sibling dirs.
+
+        A single-row read may pay its own (at most one) refusal-receipt read:
+        see :meth:`_apply_team_refusal_receipts`.
+        """
+        row = self._unstamped_single_local_session_row(session_id)
+        if row is not None:
+            self._apply_team_refusal_receipts([row])
+        return row
+
+    def _unstamped_single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
+        """:meth:`_single_local_session_row` before the per-listing receipt pass."""
         from local_operator import resume
         from local_operator.session import temporary
         from local_operator.session.archived import archived_ids
@@ -10792,6 +10803,8 @@ class RelayServer:
                         **self._boot_row_state(sid),
                     }
                 )
+        # ONE receipt read for the page, never one per hydrated row.
+        self._apply_team_refusal_receipts(page)
         return page, start, len(ordered_stubs)
 
     def _rows_for_viewer(
@@ -10982,6 +10995,9 @@ class RelayServer:
                 seen.add(session_id)
         for row in self._mesh_hosted_rows(seen):
             rows.append(row)
+        # ONE receipt read for the whole listing (node2: ~266 rows), stamped
+        # before caching so a cached copy carries the same binding.
+        self._apply_team_refusal_receipts(rows)
         if CATALOG_CACHE_S > 0:
             cache[uncapped] = (now, dir_stamp, rows, frozenset(queued_claims))
             return [dict(row) for row in rows]
@@ -11001,7 +11017,7 @@ class RelayServer:
 
         return session_row_fields(self.root, session_id)
 
-    def _row_binding(self, session_id: str) -> dict[str, str | None]:
+    def _row_binding(self, session_id: str) -> dict[str, str | bool | None]:
         """The agent/team this session is attached to, for its listing row.
 
         WHY THE PEER STAMPS IT (operator report, 2026-10-21). The desktop sidebar
@@ -11018,14 +11034,108 @@ class RelayServer:
         and an unreadable or absent sidecar is the honest ``None``/``None`` (no
         claim). A peer on a build that predates this key omits it entirely, which
         the origin reads the same way (``PeerRow.from_json``).
-        """
-        from local_operator.resume import read_session_attachment
 
-        stored = read_session_attachment(self.root / "sessions" / session_id)
-        return {
+        ``team_attached`` (remote team-follow lane, 2026-12-07): the NAME above
+        survives a refused restore as a recovery hint, so on its own it told a
+        coordinator on another device that a detached worker still ran under
+        its team. This device's runtime journals the restore's verdict
+        (``resume.write_team_state``) and it rides here as a bool — ONLY when
+        that record is about the very name being reported. No record, an
+        unreadable one, or one about another name OMITS the key: that is the
+        same "no claim" an owner on an older build sends, never a guess. A
+        stored row reports its runtime's last observation; the next resume
+        re-verifies and rewrites it. One more ``stat`` per teamed row, cached.
+
+        A row whose session has NO record about its team may still be stamped
+        ``team_attached: false`` afterwards from the owner's live refusal
+        receipt, once per listing, by :meth:`_apply_team_refusal_receipts`.
+        This helper stays receipt-free so a listing never pays a store read per
+        row; every row producer runs that pass over its rows.
+        """
+        from local_operator.resume import (
+            read_session_attachment,
+            recorded_team_attached,
+        )
+
+        session_dir = self.root / "sessions" / session_id
+        stored = read_session_attachment(session_dir)
+        team = (stored.team or None) if stored else None
+        binding: dict[str, str | bool | None] = {
             "agent": (stored.agent or None) if stored else None,
-            "team": (stored.team or None) if stored else None,
+            "team": team,
         }
+        if team:
+            # The shared rule 1 (``resume.recorded_team_attached``): the
+            # ``sessions`` tool reads local rows through the same function.
+            attached = recorded_team_attached(session_dir, team)
+            if attached is not None:
+                binding["team_attached"] = attached
+        return binding
+
+    def _apply_team_refusal_receipts(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Stamp ``team_attached: false`` from a live refusal receipt, where no record speaks.
+
+        WHY (operator, 2026-12-07: "This must be automatic ... should
+        automatically reattach"). ``team-state.json`` is written only by a
+        session PROCESS on a build that has :func:`resume.write_team_state`
+        (#5040). A session detached by a team edit BEFORE that release, and not
+        resumed since, has no record, so :meth:`_row_binding` listed it as a
+        plain ``team: lopdev`` — exactly the detached population a coordinator
+        must see. The owner already holds independent, current evidence: its
+        refusal receipt (``NotificationStore.record_team_restore_refusal``),
+        cleared only by a successful reattach
+        (``Session._write_team_restore_updates`` -> ``clear_team_restore_refusal``).
+        Reading, dismissing or pruning the inbox item never clears it, so an
+        operator action cannot fake an attach. The typed current claim (code +
+        team id in the receipt itself) exists only from 0.118.42 (#5017)
+        onward; a 0.118.38–0.118.41 (#5007) receipt names its team only through
+        its still-retained item, which ``current_team_restore_claims`` reads as
+        its pre-V2 fallback. A refusal older than that has no receipt and
+        stays no claim.
+
+        The rules (coordinator ruling, hold exactly):
+
+        * Only a row with a team and NO ``team_attached`` yet: any record
+          about that team (true or false) already decided it and always wins,
+          even over a stale receipt.
+        * Only a CURRENT, UNRESOLVED receipt whose team is the row's team. The
+          receipt carries a stable ``Team.id`` and the row a NAME; they are
+          joined exactly as the receipt's writer joined them
+          (``TeamRestoreRefusal.capture``): ``recorded_team_restore_id`` reads
+          the session's own recorded binding (``local-team-binding.json``) and
+          yields its id ONLY when that binding names this very team. A legacy
+          sidecar with no recorded binding resolves to ``""`` and never matches.
+        * NEVER ``true``: absence of a receipt is not evidence of attachment, so
+          the key stays omitted (no claim).
+
+        COST: one store read for the whole ``rows`` sequence, and none at all
+        when no row qualifies; the per-row id resolution runs only for the rare
+        row that holds a receipt. Never raises: an unreadable store or binding
+        is no claim, like an absent record.
+        """
+        candidates = {
+            str(row["session_id"]): row
+            for row in rows
+            if isinstance(row.get("binding"), dict)
+            and row["binding"].get("team")
+            and "team_attached" not in row["binding"]
+            and row.get("session_id")
+        }
+        if not candidates:
+            return
+        from local_operator.resume import refused_team_sessions
+
+        # The shared rule 2 (``resume.refused_team_sessions``), one store read
+        # for the whole page; the ``sessions`` tool's local rows use it too.
+        detached = refused_team_sessions(
+            self.root,
+            {session_id: str(row["binding"]["team"]) for session_id, row in candidates.items()},
+        )
+        for session_id in detached:
+            row = candidates[session_id]
+            # A fresh dict: a cached listing row's binding is shared with the
+            # cache's shallow copies, so never mutate it in place.
+            row["binding"] = {**row["binding"], "team_attached": False}
 
     def _mesh_hosted_rows(self, seen: set[str]) -> list[dict[str, Any]]:
         """Sessions this device hosts FOR the mesh that no other half lists yet.
@@ -18456,8 +18566,27 @@ class RelayServer:
                 ):
                     raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
                 fixed_link = self._link_for(peer, network_id=source.network_id)
-                if fixed_link is None or self._team_restore_link_source(fixed_link) != source:
-                    raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                if fixed_link is not None:
+                    link_source = self._team_restore_link_source(fixed_link)
+                    if link_source != source and (
+                        link_source is not None or not fixed_link.closing
+                    ):
+                        raise MeshRefusal("not_authorised", "team restore receipt is unavailable")
+                if fixed_link is None or fixed_link.closing:
+                    # A link can disappear (even during source qualification)
+                    # after the catalogue proved the receipt. That is not a
+                    # refusal of VIEW, and must never enter the generic resolver.
+                    try:
+                        validate_read(frame)
+                    except MeshRefusal:
+                        # Only a well-formed read gets the transport classification.
+                        raise MeshRefusal(
+                            "not_authorised", "team restore receipt is unavailable"
+                        ) from None
+                    raise _PeerNotAsked(
+                        "peer_unreachable",
+                        f"{peer} cannot be reached from this device right now, so it was not asked",
+                    )
             validate_read(frame)
             link = fixed_link or self._ensure_link(self._resolve_peer(peer))
             if link is not None and "mobile-session-read-v1" not in link.capabilities:

@@ -187,7 +187,7 @@
       "version": "1.0.0",
       "publisher": "Linear",
       "homepage": "https://linear.app",
-      "docs_url": null,
+      "docs_url": "https://linear.app/docs/mcp",
       "verified": "official",
       "category": "productivity",
       "featured": true,
@@ -1014,7 +1014,7 @@
       "version": "1.0.0",
       "publisher": "Slack",
       "homepage": "https://slack.com",
-      "docs_url": null,
+      "docs_url": "https://slack.com/help/articles/48855576908307-Guide-to-MCP-in-Slack",
       "verified": "official",
       "category": "communication",
       "featured": true,
@@ -1028,7 +1028,7 @@
       "icon": "slack",
       "accent": "#4A154B",
       "kind": "mcp",
-      "auth_mode": "mcp_oauth",
+      "auth_mode": "provider_setup",
       "builtin": null,
       "mcp": {
         "server_name": "slack",
@@ -1038,7 +1038,7 @@
         "args": [],
         "env": {},
         "headers": {},
-        "oauth": true,
+        "oauth": false,
         "config_fields": []
       },
       "mcp_servers": {},
@@ -1217,7 +1217,7 @@
       "version": "1.0.0",
       "publisher": "GitHub",
       "homepage": "https://github.com",
-      "docs_url": null,
+      "docs_url": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens",
       "verified": "official",
       "category": "developer",
       "featured": true,
@@ -1265,6 +1265,30 @@
         "github-mcp-server"
       ],
       "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "gitlab",
+      "name": "GitLab",
+      "description": "Work with GitLab.com projects, work items, and merge requests. Group owners control MCP access.",
+      "publisher": "GitLab",
+      "homepage": "https://gitlab.com",
+      "docs_url": "https://docs.gitlab.com/user/model_context_protocol/mcp_server/",
+      "verified": "official",
+      "category": "developer",
+      "featured": true,
+      "tags": ["git", "merge-requests", "work-items"],
+      "icon": "gitlab",
+      "accent": "#FC6D26",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "mcp": {
+        "server_name": "gitlab",
+        "transport": "http",
+        "url": "https://gitlab.com/api/v4/mcp",
+        "oauth": true
+      },
+      "match_exact_endpoint": true
     },
     {
       "schema_version": 1,
@@ -3197,7 +3221,7 @@
       "version": "1.0.0",
       "publisher": "HubSpot",
       "homepage": "https://www.hubspot.com",
-      "docs_url": null,
+      "docs_url": "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/create-a-custom-mcp-connector",
       "verified": "official",
       "category": "crm_commerce",
       "featured": true,
@@ -3211,7 +3235,7 @@
       "icon": "hubspot",
       "accent": "#FF7A59",
       "kind": "mcp",
-      "auth_mode": "mcp_oauth",
+      "auth_mode": "provider_setup",
       "builtin": null,
       "mcp": {
         "server_name": "hubspot",
@@ -3221,7 +3245,7 @@
         "args": [],
         "env": {},
         "headers": {},
-        "oauth": true,
+        "oauth": false,
         "config_fields": []
       },
       "mcp_servers": {},
@@ -3641,7 +3665,7 @@
       "version": "1.0.0",
       "publisher": "PostHog",
       "homepage": "https://posthog.com",
-      "docs_url": null,
+      "docs_url": "https://posthog.com/docs/model-context-protocol",
       "verified": "official",
       "category": "data_analytics",
       "featured": true,
@@ -3685,6 +3709,29 @@
       ],
       "match_packages": [],
       "source_format": "local-operator"
+    },
+    {
+      "schema_version": 1,
+      "id": "minerva",
+      "name": "Minerva",
+      "description": "Access Minerva risk and compliance tools with your account's permissions.",
+      "publisher": "Minerva",
+      "homepage": "https://gominerva.com",
+      "docs_url": "https://docs.gominerva.com/api-reference/minerva-mcp-guide",
+      "verified": "official",
+      "category": "research_legal",
+      "featured": true,
+      "tags": ["risk", "compliance", "screening"],
+      "icon": "minerva",
+      "kind": "mcp",
+      "auth_mode": "mcp_oauth",
+      "mcp": {
+        "server_name": "minerva",
+        "transport": "http",
+        "url": "https://mcp.gominerva.com/mcp",
+        "oauth": true
+      },
+      "match_hosts": ["mcp.gominerva.com"]
     },
     {
       "schema_version": 1,

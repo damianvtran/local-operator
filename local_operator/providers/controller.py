@@ -57,7 +57,6 @@ from local_operator.providers.registry import (
     AGGREGATOR_PROVIDERS,
     PROVIDER_REGISTRY,
     ProviderDefinition,
-    credential_file_names,
     credential_provider_id,
     get_provider_definition,
     is_decision_only,
@@ -65,6 +64,7 @@ from local_operator.providers.registry import (
     is_speech_only,
     list_login_providers,
     resolve_env_key,
+    stored_env_key_configures,
     stored_provider_env_keys,
 )
 from local_operator.providers.usage import (
@@ -970,8 +970,10 @@ class ProviderController:
             # listed 18 models for. It is alias-aware for the same reason
             # ``resolve_env_key`` is: a login flavour declares no key name of its
             # own, but the provider it stores under does, and that name is what
-            # the store holds.
-            if any(name in legacy for name in credential_file_names(definition.id)):
+            # the store holds. Through the per-name value gate, so a foreign key
+            # left under ``meta``'s generic ``MODEL_API_KEY`` does not admit
+            # Meta rows the cascade will then refuse to send (#5036 m-4).
+            if stored_env_key_configures(definition.id, legacy, base=self.config_dir):
                 persisted.add(definition.id)
         return persisted
 

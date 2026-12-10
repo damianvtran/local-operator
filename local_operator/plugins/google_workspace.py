@@ -348,6 +348,11 @@ class GoogleWorkspaceVirtualServer:
         self._resumable_threshold_bytes = resumable_threshold_bytes
         self._resumable_chunk_bytes = resumable_chunk_bytes
 
+    @property
+    def config_root(self) -> Path | None:
+        """The profile whose settings and grants govern this instance."""
+        return self._config_root
+
     def status(self) -> VirtualServerStatus:
         """Compute synchronous status from ``auth.db`` without network I/O."""
         accounts = list_accounts(
