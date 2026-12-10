@@ -289,6 +289,54 @@ def test_a_query_past_the_scan_budget_searches_the_newest_rows_and_names_the_spa
     assert f"before_id={39:032x}" in sentence
 
 
+def test_a_bounded_miss_reports_older_rows_and_the_unscanned_byte_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, F1: a miss inside the newest window said "N older bytes
+    not scanned" in prose but sent ``has_older: false`` — the field a caller
+    reads said "nothing older", the blindness the newest-end search removes.
+    A bounded miss carries ``has_older`` and the span through the owner's
+    wire, the CLI JSON and the sessions tool; a whole-transcript miss does not."""
+    from local_operator.network.cli import _peek_journal_receipt
+    from local_operator.session import peek
+    from local_operator.tools.builtin import _sessions_peek_mesh_journal
+
+    directory = _journal(tmp_path, rows=40)
+    path = directory / "transcript.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    size = path.stat().st_size
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", sum(map(len, lines[-3:])) + 5)
+    unscanned = size - sum(map(len, lines[-3:]))
+
+    answer = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    window = answer["window"]
+    assert window["miss"] and window["steps"] == [] and window["match_count"] == 0
+    assert window["has_older"] is True
+    assert 0 < window["scan_start"] == unscanned and window["scan_end"] == size
+    assert f"{unscanned:,} older bytes not scanned" in window["miss"]
+    # Each coordinator surface keeps the field, not only the sentence.
+    payload, rendered = _peek_journal_receipt(answer, SESSION, "b")
+    assert payload["window"]["has_older"] is True
+    assert payload["window"]["scan_start"] == unscanned
+    assert rendered == [window["miss"]]
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None
+    assert tool.details["has_older"] is True and tool.details["steps_shown"] == 0
+    assert (tool.details["scan_start"], tool.details["scan_end"]) == (unscanned, size)
+    assert f"{unscanned:,} older bytes not scanned" in tool.text
+
+    # The whole transcript searched: a miss there is a true "nothing older".
+    monkeypatch.setattr(peek, "_PEEK_SCAN_BYTES", size)
+    whole = net_peek.serve(tmp_path, {"session_id": SESSION, "query": "absent"}, own_label="b")
+    window = whole["window"]
+    assert window["miss"] and "whole transcript" in window["miss"]
+    assert window["has_older"] is False
+    assert (window["scan_start"], window["scan_end"]) == (0, size)
+    payload, _ = _peek_journal_receipt(whole, SESSION, "b")
+    tool = _sessions_peek_mesh_journal("peek", payload, SESSION, "b", None)
+    assert tool.details is not None and tool.details["has_older"] is False
+
+
 @pytest.mark.parametrize(("into_row", "count"), [(0, 1), (1, 0), (40, 0)])
 def test_the_row_straddling_the_scan_start_is_never_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, into_row: int, count: int

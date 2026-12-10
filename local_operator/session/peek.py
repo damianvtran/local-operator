@@ -854,6 +854,11 @@ def _peer_peek_search(
             )
         return _PeekWindow(
             steps=[],
+            # Review round 1, F1: the field, not only the sentence, must say
+            # older rows exist. A miss inside the newest span is no evidence
+            # about the ``start`` bytes before it (``scan_start`` counts them);
+            # only a whole-transcript miss may report nothing older.
+            has_older=not complete,
             scanned_bytes=scanned,
             match_count=count,
             match_count_complete=count_complete,
