@@ -30,6 +30,16 @@ _SETUP: dict[str, PluginSetupAction] = {
     "posthog": "oauth",
     "hubspot": "provider_setup",
     "minerva": "oauth",
+    "notion": "oauth",
+    "atlassian": "oauth",
+    "sentry": "oauth",
+    "stripe": "oauth",
+    # These providers require a project/scope choice, an approved OAuth client,
+    # or their own authentication setup. Do not install their generic manifests.
+    "supabase": "provider_setup",
+    "vercel": "provider_setup",
+    "figma": "provider_setup",
+    "google-developer-knowledge": "provider_setup",
 }
 
 
@@ -38,6 +48,7 @@ class DesktopPlugin(BaseModel):
     name: str
     kind: Literal["builtin", "mcp"]
     description: str
+    category: str | None = None
     installed: bool
     enabled: bool
     server_name: str | None
@@ -149,7 +160,7 @@ class _Shelf:
                 # An Integrations action must never target another workspace's
                 # same-named server, even if OUR definition is installed globally.
                 name = spec.server_name if enabled else None
-            # Provider-setup cards are docs only. Legacy configs remain managed
+            # Provider-setup entries are docs only. Legacy configs remain managed
             # directly in Integrations; no generic Connect action fits them.
             items.append(
                 DesktopPlugin(
@@ -157,6 +168,7 @@ class _Shelf:
                     name=manifest.name,
                     kind="builtin" if manifest.kind == "builtin" else "mcp",
                     description=manifest.description,
+                    category=manifest.category,
                     installed=installed,
                     enabled=enabled,
                     server_name=name,

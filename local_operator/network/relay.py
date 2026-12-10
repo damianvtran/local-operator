@@ -12382,8 +12382,29 @@ class RelayServer:
         if attachment_agent or identity.team_name:
             from local_operator.resume import bind_session_attachment
 
+            follow_offer = None
+            if identity.team_name and "team_follow" in frame:
+                # The switch is read BEFORE any follow import (review R10): with
+                # it off, a peer's ``team_follow`` key changes nothing, not even
+                # which modules this process has loaded.
+                from local_operator import teams as teams_switch
+
+                if teams_switch._TEAM_FOLLOW_PUBLICATION_ENABLED:
+                    # Team follow slice 1B (code switch off by default): the
+                    # HEAD-signed grant is verified and consumed inside the
+                    # checked bind. The link is recorded only as the requester;
+                    # the frame's origin label is never the receipt.
+                    follow_offer = {
+                        "offer": frame.get("team_follow"),
+                        "create_key": create_key,
+                        "requester": link.device_id,
+                    }
             if not bind_session_attachment(
-                session_dir, team=identity.team_name, agent=attachment_agent, root=self.root
+                session_dir,
+                team=identity.team_name,
+                agent=attachment_agent,
+                root=self.root,
+                follow_offer=follow_offer,
             ):
                 raise MeshRefusal(
                     "session_create_failed", "the selected session attachment could not be saved"

@@ -8,5 +8,10 @@
   "session.attachment.team_definition_changed_here": "Team {team} changed (updated here on {updated_at}) and isn’t active. Only the operator can re-attach it. Review the definition, then run /team {team}.",
   "session.attachment.team_definition_missing": "Team {team} isn’t available here yet — wait for definitions to sync, then try again.",
   "session.attachment.team_authority_missing": "Team {team} isn’t active here because its recorded authority couldn’t be verified. Only the operator can re-attach it with /team {team}.",
-  "session.attachment.team_restore_unverified": "This session’s team isn’t active here because its attachment couldn’t be verified. Only the operator can re-attach it with /team."
+  "session.attachment.team_restore_unverified": "This session’s team isn’t active here because its attachment couldn’t be verified. Only the operator can re-attach it with /team.",
+  "session.attachment.team_follow_pending": "Team {team} isn’t active here yet — waiting for a verified update.",
+  "session.attachment.team_follow_updated": "Team {team} updated automatically.",
+  "session.attachment.team_follow_reattached": "Team {team} updated and reattached automatically.",
+  "session.attachment.team_follow_refused": "Team {team} couldn’t be verified here — new work is blocked.",
+  "session.attachment.team_follow_execution_blocked": "Team {team} follows its owner’s edits, but new work under it is blocked on this device for now."
 }

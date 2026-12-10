@@ -58,6 +58,7 @@ from local_operator.library.metadata import SCHEMA_VERSION as _METADATA_SCHEMA_V
 from local_operator.library.metadata import (
     MetadataStore,
     _keep_open,
+    drop_foreign_siblings,
     release_keepers,
     schema_sql,
 )
@@ -1026,6 +1027,13 @@ class LibraryStore:
                 # Bootstrap only, and inside the guard: WAL mode needs no open
                 # transaction, and a dead connection must surface as the typed
                 # refusal, not as a bare ``ProgrammingError``.
+                #
+                # Before the switch, drop a ``-wal``/``-shm`` the file this path
+                # USED to name left behind: this bootstrap is also the heal for a
+                # database removed under a live process, and the switch would
+                # otherwise adopt the old file's wal-index while a handle on it
+                # is still open (``drop_foreign_siblings`` has the mechanism).
+                drop_foreign_siblings(connection, self.path)
                 connection.execute("PRAGMA journal_mode=WAL")
                 self._clean_stale_rebuilds()
                 # The metadata tables are AUTHORITATIVE and owned by
