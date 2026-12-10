@@ -89,6 +89,12 @@ field is typed harness state; absent means "not proven", never false. A
 successful or aborted turn, or a failure that was not a provider request's (a
 gate, a tool-progress stop), has no `provider_failure` key at all.
 
+An aborted turn is one stopped by its caller: a graceful stop requested through
+a control surface, or the abort signal of an in-process (SDK) run. **SIGINT to
+`lop exec --json` is different:** the process exits with status 130 and emits
+**no** `agent_end` frame at all, so a supervisor must treat "exited without
+`agent_end`" as "no evidence". It never means the request was safe to resend.
+
 ```json
 {"type": "agent_end", "error": "…", "failover_from": "",
  "provider_failure": {"provider": "meta", "model_id": "muse-ember-1.1",

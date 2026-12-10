@@ -62,6 +62,8 @@ async def _run(
     provider: str = "meta",
     model_id: str = MODEL_ID,
     key: str = KEY,
+    signal: AbortSignal | None = None,
+    graceful_cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[AgentEndEvent, list[Any]]:
     """One real turn (``meta/muse-ember-1.1`` by default); retries off unless ``retry`` says."""
     spec = build_model_spec(provider, model_id)
@@ -87,11 +89,12 @@ async def _run(
         model=spec,
         convert_to_llm=lambda messages: [m for m in messages if isinstance(m, Message)],
         stream_fn=stream_fn,
+        graceful_cancel_requested=graceful_cancel_requested,
     )
     events: list[Any] = []
     try:
         async for event in AgentLoop().run(
-            [Message.user("Reply OK.")], LoopContext(tools=[]), config, None
+            [Message.user("Reply OK.")], LoopContext(tools=[]), config, signal
         ):
             events.append(event)
     finally:
@@ -251,6 +254,59 @@ async def test_a_local_refusal_before_dispatch_was_never_sent_or_accepted():
     # The 401 on the error is the harness's own, not one Meta sent.
     assert "status" not in record
     assert record["transport_phase"] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_user_abort_mid_request_publishes_no_provider_failure(monkeypatch):
+    """Wave-1 review m-2: an abort is the user's stop, never provider evidence.
+
+    The signal fires while the request is streaming and the socket then dies,
+    so the loop sees a provider exception with the signal set. The record must
+    not be BUILT for it (``_model_turn`` gates on ``stop_reason == "error"``),
+    let alone published.
+    """
+    from local_operator.providers import failure_evidence
+
+    built: list[Any] = []
+    real = failure_evidence.provider_failure_record
+
+    def spy(error: Any) -> Any:
+        built.append(error)
+        return real(error)
+
+    monkeypatch.setattr(failure_evidence, "provider_failure_record", spy)
+    signal = AbortSignal()
+
+    async def body() -> AsyncIterator[bytes]:
+        yield _sse({"type": "response.created", "response": {"id": "resp-1"}})
+        signal.abort()
+        raise httpx.ReadError("cancelled under an in-flight request")
+
+    end, _ = await _run(
+        lambda _r: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body()
+        ),
+        signal=signal,
+    )
+    assert end.aborted
+    assert end.provider_failure is None and "provider_failure" not in _dumped(end)
+    assert built == []
+
+
+@pytest.mark.asyncio
+async def test_a_graceful_stop_after_a_provider_failure_publishes_no_provider_failure():
+    """The other abort path: a supervisor's graceful stop lands while the request
+    fails. The turn ends ``aborted`` (the caller asked), so the provider error
+    that ended it is not evidence a supervisor should act on either."""
+    stop = {"requested": False}
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        stop["requested"] = True
+        return _error_response(429, {"type": "rate_limit_error", "code": "rate_limit_exceeded"})
+
+    end, _ = await _run(handle, graceful_cancel_requested=lambda: stop["requested"])
+    assert stop["requested"] and end.aborted
+    assert end.provider_failure is None and "provider_failure" not in _dumped(end)
 
 
 def _closed_port() -> int:

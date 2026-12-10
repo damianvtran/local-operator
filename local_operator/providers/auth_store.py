@@ -7323,6 +7323,7 @@ class AuthStore:
             from local_operator.providers.registry import (
                 credential_provider_id,
                 env_key_names,
+                env_key_value_accepted,
                 get_provider_definition,
                 provider_secret_value,
             )
@@ -7336,7 +7337,9 @@ class AuthStore:
             )
             for name in names:
                 value = provider_secret_value(name, base=self._config_dir)
-                if value:
+                # The same per-name gate the environment leg applies
+                # (``ProviderDefinition.env_key_gates``).
+                if value and env_key_value_accepted(provider, name, value):
                     return value
             return None
         except Exception:  # noqa: BLE001 - a probe must never take its caller down

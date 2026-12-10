@@ -149,6 +149,81 @@ def test_env_key_resolves_primary_first(monkeypatch):
     assert resolve_env_key("meta-muse") is None
 
 
+def test_the_generic_model_api_key_counts_only_in_metas_grammar(monkeypatch, tmp_path):
+    """Wave-1 review m-3: ``MODEL_API_KEY`` is a generic name.
+
+    Any vendor's key exported under it would otherwise be sent as a Bearer to
+    api.meta.ai. It now authenticates ``meta`` only in Meta's ``LLM_`` grammar,
+    on every leg that reads the name (environment, store row, login-status);
+    ``META_API_KEY`` is Meta-specific and stays ungated.
+    """
+    from local_operator.providers import auth_cli
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.registry import (
+        env_key_in_use,
+        provider_env_key,
+        resolve_env_key,
+        store_provider_key,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "empty-config"))
+    monkeypatch.delenv("META_API_KEY", raising=False)
+
+    def env_lines() -> list[str]:
+        store = AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path / "status")
+        try:
+            lines = auth_cli.format_logins(store, None)
+        finally:
+            store.close()
+        return [line for line in lines if line.strip().startswith("meta ")]
+
+    # A foreign key under the generic name: refused everywhere, listed nowhere.
+    monkeypatch.setenv("MODEL_API_KEY", "sk-another-vendors-key")
+    assert resolve_env_key("meta") is None
+    assert env_key_in_use("meta") is None
+    assert env_lines() == []
+
+    # Meta's grammar: accepted, and login-status names the variable in use.
+    monkeypatch.setenv("MODEL_API_KEY", "LLM_2_documented_name")
+    assert resolve_env_key("meta") == "LLM_2_documented_name"
+    assert env_key_in_use("meta") == "MODEL_API_KEY"
+    lines = env_lines()
+    assert len(lines) == 1 and lines[0].split() == ["meta", "MODEL_API_KEY=<set>"], lines
+    assert "LLM_2_documented_name" not in "\n".join(lines)
+
+    # META_API_KEY is ungated and wins: a non-LLM_ value there still counts
+    # (Meta's own 401 judges it), and login-status names the primary.
+    monkeypatch.setenv("META_API_KEY", "not-in-llm-grammar")
+    assert resolve_env_key("meta") == "not-in-llm-grammar"
+    assert env_key_in_use("meta") == "META_API_KEY"
+    assert [line.split() for line in env_lines()] == [["meta", "META_API_KEY=<set>"]]
+
+    # The provider-class STORE row under the generic name is gated the same way.
+    monkeypatch.delenv("META_API_KEY")
+    monkeypatch.delenv("MODEL_API_KEY")
+    store_provider_key("MODEL_API_KEY", "sk-stored-foreign", base=tmp_path)
+    assert provider_env_key("meta", base=tmp_path) is None
+    store_provider_key("MODEL_API_KEY", "LLM_3_stored", base=tmp_path)
+    assert provider_env_key("meta", base=tmp_path) == "LLM_3_stored"
+
+
+@pytest.mark.asyncio
+async def test_the_persisted_probe_applies_the_same_gate(monkeypatch, tmp_path):
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.registry import store_provider_key
+
+    monkeypatch.delenv("META_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+    store = AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        store_provider_key("MODEL_API_KEY", "sk-stored-foreign", base=tmp_path)
+        assert await store.get_persisted_api_key("meta") is None
+        store_provider_key("MODEL_API_KEY", "LLM_4_stored", base=tmp_path)
+        assert await store.get_persisted_api_key("meta") == "LLM_4_stored"
+    finally:
+        store.close()
+
+
 def _login_callbacks(paste: str | None):
     from local_operator.providers.oauth.callback_server import LoginCallbacks
 
@@ -742,6 +817,49 @@ async def test_5xx_and_transport_faults_are_retryable_and_not_fail_closed():
 
     error = await _raised(httpx.MockTransport(refuse))
     assert error.retryable and error.transport and not error.fail_closed
+
+
+@pytest.mark.asyncio
+async def test_only_a_pre_send_failure_says_couldnt_connect():
+    """Wave-1 review m-1: a stream cut AFTER HTTP 200 read "Couldn't connect".
+
+    The sentence is chosen by the typed socket phase: dns/connect/tls (the
+    request never left) say "couldn't connect"; a read cut mid-stream, or any
+    later failure, says the response ended early.
+    """
+    from local_operator.i18n.keys import providers_meta_model_api as copy
+    from local_operator.i18n.messages import render_resolved
+
+    connect_failed = render_resolved(copy.inference_connection_failed())
+    stream_failed = render_resolved(copy.inference_stream_failed())
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    error = await _raised(httpx.MockTransport(refuse))
+    assert error.message == connect_failed
+    assert (error.transport_phase, error.request_sent) == ("connect", False)
+
+    async def cut_body():
+        yield _sse({"type": "response.created", "response": {"id": "resp-1"}}).encode()
+        raise httpx.ReadError("connection reset by peer")
+
+    error = await _raised(
+        httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=cut_body()
+            )
+        )
+    )
+    assert error.message == stream_failed
+    assert error.transport_phase == "read" and error.request_sent
+    assert error.retryable and error.transport and not error.fail_closed
+
+    def write_fails(request: httpx.Request) -> httpx.Response:
+        raise httpx.WriteError("broken pipe", request=request)
+
+    error = await _raised(httpx.MockTransport(write_fails))
+    assert error.message == stream_failed and error.transport_phase == "write"
 
 
 @pytest.mark.asyncio

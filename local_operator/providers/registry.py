@@ -245,6 +245,20 @@ class ProviderDefinition:
     #: it is never read from the process environment, never shown by a view and
     #: never consulted by the call-time cascade (``resolve_env_key`` ignores it).
     legacy_store_keys: tuple[str, ...] = ()
+    #: Per-NAME value gates for ``env_keys``: ``(name, accepts(value))`` pairs. A
+    #: name listed here authenticates this provider only when its value passes,
+    #: wherever that name is read -- the process environment
+    #: (:func:`resolve_env_key`), the provider-class store rows
+    #: (:func:`provider_env_key`, ``AuthStore``'s persisted probe) and the
+    #: ``login-status`` listing -- via :func:`env_key_value_accepted`. Names not
+    #: listed are ungated. A tuple, not a mapping, so the frozen row stays
+    #: hashable.
+    #:
+    #: Exists for ``meta``: ``MODEL_API_KEY`` is the name Meta's docs export, but
+    #: it is generic enough that an unrelated vendor's key left under it would
+    #: otherwise be sent as a Bearer to api.meta.ai, so it counts only in Meta's
+    #: documented ``LLM_<id>_<secret>`` grammar.
+    env_key_gates: tuple[tuple[str, Callable[[str], bool]], ...] = ()
     #: The clean title a surface shows for this provider: the name MINUS the
     #: trailing parenthetical that distinguishes login flavours (``"OpenAI"``
     #: for ``"OpenAI (ChatGPT Plus/Pro)"``).
@@ -524,6 +538,13 @@ def _anthropic_env_key() -> str | None:
     return os.environ.get("ANTHROPIC_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
 
 
+def _is_meta_payg_key_grammar(value: str) -> bool:
+    # Meta documents pay-as-you-go keys as ``LLM_<numeric id>_<secret>``
+    # (``meta_model_api_client``'s module note). Prefix only: the id/secret
+    # shape is Meta's to change, and a wrong key still gets Meta's own 401.
+    return value.strip().startswith("LLM_")
+
+
 def _reject_meta_subscription_key(key: str) -> str | None:
     # Lazy: the client module imports the wire stack, which the registry (on
     # every picker's path) must not pay for until someone actually logs in.
@@ -562,6 +583,10 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         name="Meta Model API",
         search_aliases=("ember", "meta-api", "meta-model-api", "meta-payg"),
         env_keys=("META_API_KEY", "MODEL_API_KEY"),
+        # ``MODEL_API_KEY`` is generic, so it counts only in Meta's PAYG grammar
+        # (``LLM_``); ``META_API_KEY`` is Meta-specific and ungated (a wrong
+        # value there gets Meta's own 401). See ``env_key_gates``.
+        env_key_gates=(("MODEL_API_KEY", _is_meta_payg_key_grammar),),
         login=create_api_key_login(
             "Meta Model API",
             # Meta's help centre names this page for creating a key
@@ -1636,8 +1661,45 @@ def resolve_env_key(provider_id: str) -> str | None:
     # or an old spelling left in a shell profile silently outranks it.
     for name in (keys,) if isinstance(keys, str) else keys:
         value = os.environ.get(name)
-        if value:
+        if value and _env_value_passes(definition, name, value):
             return value
+    return None
+
+
+def _env_value_passes(definition: "ProviderDefinition", name: str, value: str) -> bool:
+    """``definition``'s :attr:`ProviderDefinition.env_key_gates` verdict on ``value``."""
+    for gated, accepts in definition.env_key_gates:
+        if gated == name:
+            return bool(accepts(value))
+    return True
+
+
+def env_key_value_accepted(provider_id: str, name: str, value: str) -> bool:
+    """May ``value``, read under the key name ``name``, authenticate ``provider_id``?
+
+    The ONE reading of :attr:`ProviderDefinition.env_key_gates`, shared by every
+    reader of a provider's key names, so a gated name cannot be refused by the
+    environment leg and honoured by a store row (or listed by ``login-status``
+    while the cascade ignores it). Alias-aware like :func:`resolve_env_key`.
+    """
+    definition = get_provider_definition(provider_id)
+    if definition is None or definition.env_keys is None:
+        definition = get_provider_definition(credential_provider_id(provider_id))
+    return definition is None or _env_value_passes(definition, name, value)
+
+
+def env_key_in_use(provider_id: str) -> str | None:
+    """The env var NAME that authenticates ``provider_id`` right now, if any.
+
+    Its OWN names only (no alias fallback: a login flavour is listed under the
+    provider that declares the variable), in the cascade's order and through the
+    same gates, so ``login-status`` names the variable the cascade would actually
+    read -- including a secondary name -- and never one it would refuse.
+    """
+    for name in env_key_names(provider_id):
+        value = os.environ.get(name)
+        if value and env_key_value_accepted(provider_id, name, value):
+            return name
     return None
 
 
@@ -1735,11 +1797,20 @@ def provider_env_key(provider_id: str, *, base: Path | None = None) -> str | Non
     if definition is None or definition.env_keys is None:
         return None
     names = env_key_names(provider_id) or credential_file_names(provider_id)
-    return first_provider_key(names, resolve_env_key(provider_id), base=base)
+    return first_provider_key(
+        names,
+        resolve_env_key(provider_id),
+        base=base,
+        accepts=lambda name, value: env_key_value_accepted(provider_id, name, value),
+    )
 
 
 def first_provider_key(
-    names: Iterable[str], env_value: str | None = None, *, base: Path | None = None
+    names: Iterable[str],
+    env_value: str | None = None,
+    *,
+    base: Path | None = None,
+    accepts: Callable[[str, str], bool] | None = None,
 ) -> str | None:
     """First configured value across the store, then ``env_value``.
 
@@ -1760,7 +1831,10 @@ def first_provider_key(
     """
     for name in names:
         stored = provider_secret_value(name, base=base)
-        if stored:
+        # ``accepts`` is the caller's per-name value gate (see
+        # ``ProviderDefinition.env_key_gates``); a refused row is skipped, not
+        # returned, so the next name or the environment can still answer.
+        if stored and (accepts is None or accepts(name, stored)):
             return stored
     if env_value:
         return env_value

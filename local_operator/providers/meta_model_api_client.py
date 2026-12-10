@@ -34,6 +34,10 @@ import httpx
 from local_operator.i18n.keys import providers_meta_model_api as messages
 from local_operator.i18n.messages import render_resolved
 from local_operator.providers.failover import ProviderError
+from local_operator.providers.failure_evidence import (
+    PRE_SEND_PHASES,
+    transport_phase_of,
+)
 from local_operator.providers.meta_responses import MetaResponsesClient
 
 if TYPE_CHECKING:
@@ -60,6 +64,21 @@ def subscription_key_reason() -> str:
 def reject_subscription_key(key: str) -> str | None:
     """Login-time guard: the refusal for a subscription key, else ``None``."""
     return subscription_key_reason() if is_subscription_key(key) else None
+
+
+def _transport_message(phase: str) -> str:
+    """The sentence for a non-timeout transport failure, chosen by socket phase.
+
+    "Couldn't connect" is only true when the socket provably never got as far as
+    sending the request (dns/connect/tls, from the exception TYPE, see
+    ``failure_evidence.transport_phase_of``). Anything later -- a read cut after
+    HTTP 200, a failed write, a phase we cannot prove -- happened on a connection
+    that existed, so it is the stream that failed. Before this, a response cut
+    mid-stream (seen live on the naming side call) read "Couldn't connect".
+    """
+    if phase in PRE_SEND_PHASES:
+        return render_resolved(messages.inference_connection_failed())
+    return render_resolved(messages.inference_stream_failed())
 
 
 class MetaModelApiClient(MetaResponsesClient):
@@ -140,10 +159,13 @@ class MetaModelApiClient(MetaResponsesClient):
         elif original.kind == "auth":
             message = render_resolved(messages.inference_auth_failed(status=str(status or 401)))
         elif original.transport and original.kind != "timeout":
-            # The base client already turned a socket/TLS fault into a
-            # transport ProviderError; say "couldn't connect", not "HTTP None".
-            # A timeout is not a failed connection and keeps the generic line.
-            message = render_resolved(messages.inference_connection_failed())
+            # A transport ProviderError; never "HTTP None". A timeout is not a
+            # failed connection and keeps the generic line below.
+            message = _transport_message(
+                # ``transport_cause`` is stored as ``__cause__`` by ProviderError.
+                original.transport_phase
+                or transport_phase_of(original.__cause__)
+            )
         elif status == 429 or original.kind == "quota":
             message = render_resolved(messages.inference_rate_limited())
         elif original.kind == "request":
@@ -192,10 +214,10 @@ class MetaModelApiClient(MetaResponsesClient):
         timed_out = isinstance(cause, httpx.TimeoutException)
         return ProviderError(
             None,
-            render_resolved(
-                messages.inference_request_failed_unknown()
+            (
+                render_resolved(messages.inference_request_failed_unknown())
                 if timed_out
-                else messages.inference_connection_failed()
+                else _transport_message(transport_phase_of(cause))
             ),
             kind="timeout" if timed_out else "transient",
             retryable=True,

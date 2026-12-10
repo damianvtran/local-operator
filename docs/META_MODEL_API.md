@@ -4,7 +4,11 @@
 the official, pay-as-you-go API at `https://api.meta.ai/v1`, billed per token
 to your Meta Model API team. lop also reads `META_API_KEY` (the variable Meta's
 own Muse Code reads for a Model API key) and `MODEL_API_KEY` (the name Meta's
-Model API docs export), in that order. Create a key on the
+Model API docs export), in that order. Because `MODEL_API_KEY` is a generic
+name, lop uses it only when the value is in Meta's key format (`LLM_…`), whether
+it is exported or stored with `lop credential`. Another vendor's key left under
+that name is never sent to Meta, and `lop login-status` does not list it.
+`META_API_KEY` is always used as given. Create a key on the
 [API keys](https://dev.meta.ai/api-keys) page.
 
 Models offered (Standard mode): `muse-ember-1.1`, `muse-ember-1.0`,
@@ -20,7 +24,7 @@ and is priced from the models.dev catalogue; it is never given a borrowed price.
 | Product | Meta Model API, official | Muse Code subscription, unofficial |
 | Key | `LLM_<id>_<secret>` from the dashboard | `LLM|…`, minted by device sign-in |
 | Billing | per token, list price | flat subscription; per-request receipt required |
-| Env keys | `META_API_KEY`, `MODEL_API_KEY` | none |
+| Env keys | `META_API_KEY`, `MODEL_API_KEY` (only `LLM_…` values) | none |
 
 Both talk to the same host, so the separation is enforced in lop, in both
 directions:
