@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "cli.sessions_list",
+  "history_sha256": "fc8f38b58b0ce8ecf1ecf7040ed58632425c2791a69b6ac97d57b04dee37eed8",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.sessions_list",
+      "source_sha256": "43542dedd40c1bc8186746c81712c0633bf00c15657bf8bec1be4199aef5a4f4",
+      "context_sha256": "6b0e079e88a75e0ac8b6315dfee387efdc6c4711842656192571daf930967ace",
+      "target_sha256": "d06cce04a407999cbddebdcaf043a5773c0d58f6bd7217fb2ab9dcb734d4d7ff",
+      "translator": {
+        "agent": "i18n-translator (lopdev team), session a47bbfbbef23; did not author the English source (commit 02e83ae50)",
+        "session": "a47bbfbbef23",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5083 (fix/tolerant-sidecar-reader, head 02e83ae50d3): 1 new key skipped_unreadable in the new namespace cli.sessions_list. Read against en + .context.json, i18n/glossary.md and i18n/style-guides/zh-CN.md. {ids} exactly once per arm, at the end, untranslated; # kept in every arm. Choices: 已跳过 (skipped, as step_skipped), 无法读取, 会话 per glossary, classifier 个; other only; no space around # per zh-CN guide; full-width colon before {ids}. NFC; no bidi/control characters. zh-CN carries this namespace without a passed row, so generate.py un-ships the locale until an independent i18n-auditor appends a passed receipt against this source hash. No rendered, pseudo or native review claimed."
+    }
+  ]
+}
