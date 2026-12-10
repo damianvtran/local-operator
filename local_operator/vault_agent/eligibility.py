@@ -56,7 +56,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from local_operator.vault_agent import wire
 from local_operator.vault_agent.client import VAULT_ID_RE
@@ -174,12 +174,14 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def _write_json(
+    path: Path, payload: Mapping[str, Any], *, before_replace: Callable[[], None] | None = None
+) -> None:
     # The hub record's writer (0700 dir, 0600 temp file, fsync, os.replace), not a
     # second spelling of it.
     from local_operator.hub_org.eligibility import _atomic_write
 
-    _atomic_write(path, dict(payload, schema=SCHEMA))
+    _atomic_write(path, dict(payload, schema=SCHEMA), before_replace=before_replace)
 
 
 @contextlib.contextmanager

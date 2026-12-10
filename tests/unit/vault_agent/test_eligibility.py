@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -472,6 +473,9 @@ def test_native_cli_handoff_checks_authority_before_connected(
         "gate_changed",
         "hwm_changed",
         "expiry_at_commit",
+        "expiry_at_revision_fsync",
+        "expiry_at_grant_fsync",
+        "expiry_at_grant_replace",
         "newer_wins",
         "clear",
         "clear_aba",
@@ -480,8 +484,9 @@ def test_native_cli_handoff_checks_authority_before_connected(
 def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
     config_dir: Path, signed_gen2_person: Transport, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
-    from local_operator.vault_agent import native_grants
+    from local_operator.vault_agent import native_grants, resolve
 
+    from ._v21_harness import ITEM_V2
     from .test_agent_handoff import seal
 
     auth = FixtureAuthority()
@@ -531,6 +536,42 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
     eligibility.write_grant(config_dir, cached[0], grants=cached)
     cache = eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME
     expected_bytes = cache.read_bytes()
+    disk_cuts: list[Path] = []
+
+    def expire_proof() -> None:
+        monkeypatch.setattr(native_grants, "time", SimpleNamespace(time=lambda: now + 61))
+
+    if outcome in ("expiry_at_revision_fsync", "expiry_at_grant_fsync"):
+        target = (
+            cache.with_name(eligibility._GRANT_REVISION_NAME)
+            if outcome == "expiry_at_revision_fsync"
+            else cache
+        )
+        fsync = os.fsync
+
+        def fsync_with_expiry(fd: int) -> None:
+            # Match the descriptor to the real staged file, not the number of
+            # fsync calls (enrollment and HWM writers also use this primitive).
+            is_target = any(
+                os.path.samestat(os.fstat(fd), staged.stat())
+                for staged in target.parent.glob(f".{target.name}.*.tmp")
+            )
+            fsync(fd)
+            if is_target:
+                disk_cuts.append(target)
+                expire_proof()
+
+        monkeypatch.setattr(os, "fsync", fsync_with_expiry)
+    elif outcome == "expiry_at_grant_replace":
+        replace_file = os.replace
+
+        def replace_with_expiry(src: str | Path, dst: str | Path, **kwargs: Any) -> None:
+            if Path(dst) == cache:
+                disk_cuts.append(cache)
+                expire_proof()
+            replace_file(src, dst, **kwargs)
+
+        monkeypatch.setattr(os, "replace", replace_with_expiry)
 
     def admitted(vault: str, *, ae: int = 1, expires_in: int = 60):
         return 200, auth.sign_challenge(
@@ -595,7 +636,7 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
         elif outcome == "hwm_changed":
             trust.check_and_advance_hwm(config_dir, generation=3)
         elif outcome == "expiry_at_commit":
-            monkeypatch.setattr(native_grants, "time", SimpleNamespace(time=lambda: now + 61))
+            expire_proof()
         return commit(*args)
 
     monkeypatch.setattr(native_grants, "commit", before_commit)
@@ -637,8 +678,14 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
     probes = [call["json"] for call in transport.calls[3:]]
     assert paths[3:] == ["/vaults/agent/challenge"] * len(incoming_pairs)
     assert [(p["delegation"], p["vault"]) for p in probes] == incoming_pairs
+    if outcome == "expiry_at_revision_fsync":
+        assert disk_cuts == [cache.with_name(eligibility._GRANT_REVISION_NAME)]
+    elif outcome in ("expiry_at_grant_fsync", "expiry_at_grant_replace"):
+        assert disk_cuts == [cache]
+    assert not list(cache.parent.glob(f".{cache.name}.*.tmp"))
     if outcome.startswith("rotation_") or same_id:
         assert rc == cli.EXIT_OK, err.getvalue()
+        assert "Verified read access" in out.getvalue()
         gate = eligibility.gate(config_dir)
         assert gate is not None
         views = native_grants.read_views(config_dir, gate)
@@ -656,6 +703,34 @@ def test_native_sync_checks_only_incoming_and_preserves_failed_cache(
         assert "Verified read access" not in out.getvalue()
         if outcome == "clear":
             assert not cache.exists()
+        elif outcome == "expiry_at_grant_replace":
+            # Rename already happened: the rows are still only lookup hints.
+            assert cache.read_bytes() != expected_bytes
+            gate = eligibility.gate(config_dir)
+            assert gate is not None
+            assert native_grants.read_views(config_dir, gate).primary == incoming
+            # Re-serve the same signed admission after its deadline. The cache
+            # may select the candidate, but cannot authorize a resolve request.
+            transport.answers.extend(
+                [
+                    (200, auth.make_bootstrap(include_beacon=False, valid_until=now + 600)),
+                    answers[0],
+                ]
+            )
+            with pytest.raises(resolve.VaultAgentRefusal) as refused:
+                resolve.resolve_item(
+                    config_dir,
+                    vault_id=incoming_pairs[0][1],
+                    item_id=ITEM_V2,
+                    client_factory=lambda _: make_client(transport),
+                    clock=lambda: now + 61,
+                )
+            assert refused.value.code == "trust_expired"
+            assert [call["url"].removeprefix(BASE) for call in transport.calls[len(paths) :]] == [
+                "/vaults/agent/bootstrap",
+                "/vaults/agent/challenge",
+            ]
+            assert transport.calls[-1]["json"]["delegation"] == incoming_pairs[0][0]
         else:
             assert cache.read_bytes() == expected_bytes
         if outcome == "epoch_mismatch":

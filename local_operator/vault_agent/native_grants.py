@@ -346,7 +346,7 @@ def commit(
     candidates: list[Grant],
     proof: ReadEvidence,
 ) -> list[Grant]:
-    """Publish the current view and history together, or leave cache bytes alone."""
+    """Publish the view and history together; return only freshly verified rows."""
     if (
         not gate.is_gen2
         or not 1 <= len(candidates) <= _LIMIT
@@ -380,16 +380,31 @@ def commit(
             payload = access._grant_payload(primary[0], primary)
             payload[_HISTORY_KEY] = history.encode()
             access._advance_grant_revision(config_dir, revision)
-            # The revision fsync can block; don't report success for a proof
-            # that expired while waiting to publish.
-            publish_at = time.time()
-            if (
-                access.gate(config_dir) != gate
-                or proof.verified(verified, now=publish_at) != verified
-                or proof.verified(primary, now=publish_at) != primary
-            ):
-                return []
+
+            def proof_is_current() -> bool:
+                now = time.time()
+                return (
+                    proof.verified(verified, now=now) == verified
+                    and proof.verified(primary, now=now) == primary
+                )
+
+            def require_current() -> None:
+                # Both fsyncs can block. With grant/HWM ownership still held,
+                # check after staging and sample the clock after the reads.
+                if (
+                    access.gate(config_dir) != gate
+                    or access._read_grant_revision(config_dir) != revision + 1
+                    or not proof_is_current()
+                ):
+                    raise ValueError("Stale native grant publication")
+
+            access._write_json(
+                access.vault_dir(config_dir) / access.GRANT_NAME,
+                payload,
+                before_replace=require_current,
+            )
+            # A rename can itself cross the deadline. The published rows are
+            # only lookup hints, and an expired proof cannot yield success.
+            return primary if proof_is_current() else []
         except (ValueError, OverflowError, trust.TrustError):
             return []
-        access._write_json(access.vault_dir(config_dir) / access.GRANT_NAME, payload)
-        return primary
