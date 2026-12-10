@@ -90,14 +90,19 @@ class TeamHub:
         }
 
 
-def _get(tenant: str = T1) -> dict[str, Any]:
-    return {"operation": "org_team_subscription.get", "tenant_id": tenant}
+def _get(tenant: str = T1, *, account: str = "a") -> dict[str, Any]:
+    return {
+        "operation": "org_team_subscription.get",
+        "tenant_id": tenant,
+        "account_id": account,
+    }
 
 
-def _set(enabled: Any, tenant: str = T1) -> dict[str, Any]:
+def _set(enabled: Any, tenant: str = T1, *, account: str = "a") -> dict[str, Any]:
     return {
         "operation": "org_team_subscription.set",
         "tenant_id": tenant,
+        "account_id": account,
         "request_id": request_id(),
         "payload": {"enabled": enabled},
     }
@@ -263,9 +268,97 @@ async def test_desktop_first_sync_and_cached_absent_lookup(headless_tui_env, mon
             _login(store, "b")
             distinct = TeamSubscription(hub, "b", T1)
             distinct.set_enabled(root, True)
-            answer = await client.post(path, json=_get())
+            answer = await client.post(path, json=_get(account="b"))
+            assert answer.status_code == 200
             assert answer.json()["result"]["data"] == {"enabled": True}
             found = await execute_agent("discover", args, None, None, context)
             text = " ".join(block.text for block in found.content if hasattr(block, "text"))
             assert "Team member is required" in text and "private-new" not in text
             assert TeamSubscription(hub, "a", T1).enabled(root) is False
+
+
+async def test_desktop_subscription_refuses_stale_displayed_account(
+    headless_tui_env, monkeypatch
+) -> None:
+    root = headless_tui_env
+    token = secrets.token_hex(32)
+    stub = TeamHub()
+    wakes: list[TeamSubscription] = []
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("version: 0.0.0\nvalues: {hub: {org: {auto_enrol: false}}}\n")
+    path = "/v1/desktop/radient"
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        monkeypatch.setattr(desktop_radient, "base_url", lambda: hub)
+        async with (
+            serve(app) as desktop,
+            httpx.AsyncClient(
+                base_url=desktop, headers={"Authorization": "Bearer " + token}
+            ) as client,
+        ):
+            monkeypatch.setattr(app.state.hub_sync, "wake_org_teams", wakes.append)
+            await client.get("/v1/auth/status")
+            store = app.state.desktop_auth.store
+            a = _login(store, "a")
+            b = _login(store, "b")
+            # Control the real store's ordering, not its answer: both logins stay present
+            # and the upstream stub grants both exactly the same membership for T1.
+            store.deprioritize_credential("radient", b.id)
+            pref_a = TeamSubscription(hub, "a", T1)
+            pref_b = TeamSubscription(hub, "b", T1)
+            displayed = await client.post(path, json=_get())
+            assert displayed.status_code == 200
+            assert displayed.json()["result"]["data"] == {"enabled": False}
+            old_a = _set(False)
+            recorded = await client.post(path, json=old_a)
+            assert recorded.status_code == 200
+            journal = app.state.desktop_receipts
+            assert journal.recorded("radient:" + old_a["request_id"])
+
+            store.clear_deprioritized("radient", b.id)
+            store.deprioritize_credential("radient", a.id)
+            selected = await store.get_oauth_access("radient", read_only=True)
+            assert selected is not None and selected.account_id == "b"
+            before = list(stub.calls)
+            stale_click = _set(True)
+            assert not pref_a.enabled(root) and not pref_b.enabled(root)
+            for intent in (_get(), stale_click, old_a):
+                denied = await client.post(path, json=intent)
+                assert denied.status_code == 409, denied.text
+                # No selected account id is disclosed in the refusal envelope.
+                assert denied.json()["detail"] == {
+                    "code": "radient_credential_refused",
+                    "params": {"error": desktop_radient.REFUSAL_MESSAGE},
+                    "text": desktop_radient.REFUSAL_MESSAGE,
+                    "details": {},
+                }
+            assert stub.calls == before  # no membership, list, or document request
+            assert wakes == []
+            assert not pref_a.enabled(root) and not pref_b.enabled(root)
+            assert not journal.recorded("radient:" + stale_click["request_id"])
+
+            for intent in (_get(), _set(True)):
+                missing = {key: value for key, value in intent.items() if key != "account_id"}
+                for bad in (missing, {**intent, "account_id": "../b"}):
+                    assert (await client.post(path, json=bad)).status_code == 422
+            assert stub.calls == before
+            # After refreshing the displayed account, a matching GET and SET work.
+            # The mismatched click did not consume the UUID, but A's real receipt still
+            # cannot be used by B, even with the newly matching displayed account.
+            confirmed = await client.post(path, json=_get(account="b"))
+            assert confirmed.status_code == 200
+            assert confirmed.json()["result"]["data"] == {"enabled": False}
+            conflict = await client.post(path, json={**old_a, "account_id": "b"})
+            assert conflict.status_code == 409
+            assert conflict.json()["detail"] == "Request ID was already used with different input"
+            on_b = {**stale_click, "account_id": "b"}
+            changed = await client.post(path, json=on_b)
+            assert changed.status_code == 200
+            assert changed.json()["result"]["data"] == {"enabled": True}
+            replayed = await client.post(path, json=on_b)
+            assert replayed.status_code == 200
+            assert replayed.json()["result"]["data"] == {"enabled": True, "replayed": True}
+            assert not pref_a.enabled(root) and pref_b.enabled(root)
+            assert wakes == [pref_b]

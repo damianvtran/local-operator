@@ -590,6 +590,8 @@ def endpoint(body: RadientRequest) -> tuple[str, str]:
     if op in {"org_team_subscription.get", "org_team_subscription.set"}:
         if not body.tenant_id:
             raise ValueError("Choose an organization")
+        if not body.account_id:
+            raise ValueError("Choose an account")
         # Nominal path for the validator; dispatch below never proxies this preference.
         return ("POST" if op.endswith(".set") else "GET"), ""
     if op == "org_teams.list":
@@ -1483,6 +1485,11 @@ async def _org_team_subscription(
     access = await resolve_radient_oauth_access(root, hub, store=auth.store)
     if access is None or not access.account_id:
         raise _failure(409, "radient_no_credential", NO_CREDENTIAL_MESSAGE)
+    # The displayed person is a precondition, not a credential selector. Two
+    # eligible logins can share a tenant, so fail before any membership or receipt
+    # lookup (including a retry), without disclosing which person was resolved.
+    if body.account_id != access.account_id:
+        raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
     client = RadientClient(api_key=SecretStr(access.access_token), base_url=hub)
     try:
         memberships = await asyncio.to_thread(client.list_memberships)
