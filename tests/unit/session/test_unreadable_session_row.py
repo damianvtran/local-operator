@@ -385,3 +385,125 @@ def test_nested_caches_cost_a_rebuild_not_the_listing(root: Path) -> None:
     cache.write_text(NESTED, encoding="utf-8")
     assert search_index._load(cache) == {}
     assert resume._load_origin_cache_file(cache) is None
+
+
+# -- store-wide files: the archive index and the live registry ----------------
+
+
+def _nested_archive_index(root: Path) -> Path:
+    from local_operator.session.archived import ARCHIVED_FILE
+
+    path = root / ARCHIVED_FILE
+    path.write_text(NESTED, encoding="utf-8")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_tool_list_survives_a_nested_archive_index(root: Path) -> None:
+    """The index is read INSIDE the store-wide walk, so it once emptied the listing."""
+    _store(root, None)
+    _nested_archive_index(root)
+    text, details = await _list(root)
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+    assert details["count"] == 51
+
+
+def test_cli_sessions_all_survives_a_nested_archive_index(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _store(root, None)
+    _nested_archive_index(root)
+    code, out, _err = _cli(["sessions", "--all", "--json", "--limit", "100"], capsys)
+    assert code == 0
+    assert {row["session_id"] for row in json.loads(out)} == {*HEALTHY, BAD}
+
+
+def test_relay_survives_a_nested_archive_index(root: Path) -> None:
+    _store(root, None)
+    _nested_archive_index(root)
+    assert _relay_ids(root) == {*HEALTHY, BAD}
+
+
+def test_a_nested_archive_index_is_warned_about_once_per_file_state(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from local_operator.session.archived import read_archived
+
+    _session(root, BAD, "bad one")
+    path = _nested_archive_index(root)
+    with caplog.at_level("WARNING", logger="local_operator.session.archived"):
+        assert read_archived(root) == []
+        assert read_archived(root) == []
+    warned = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warned) == 1, warned
+    assert str(path) in warned[0].getMessage()
+
+
+def _publish(root: Path, session_id: str) -> None:
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import SessionRecord
+
+    registry.publish(
+        SessionRecord(
+            pid=os.getpid(),
+            kind="tui",
+            session_id=session_id,
+            conversation_name="live one",
+            cwd=str(root),
+            model_label="test/mock",
+            control_port=1,
+            control_key="k" * 32,
+            started=True,
+        ),
+        root,
+    )
+
+
+def _nested_registry_record(root: Path) -> Path:
+    """A crafted record file beside the real ones in the live registry namespace."""
+    from local_operator.session.runtime import registry
+
+    path = registry.run_dir(root) / "99999999.json"
+    path.write_text(NESTED, encoding="utf-8")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_a_nested_registry_record_costs_only_itself_in_the_tool(root: Path) -> None:
+    """``registry._scan_dir`` parses each record under its own ``except Exception``."""
+    _store(root, None)
+    _publish(root, BAD)
+    _nested_registry_record(root)
+    text, details = await _list(root)
+    assert _listed_ids(text) == {*HEALTHY, BAD}, text
+    assert _line_state(text, BAD) == "live"
+
+
+def test_a_nested_registry_record_costs_only_itself_in_the_cli(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _store(root, None)
+    _publish(root, BAD)
+    _nested_registry_record(root)
+    code, out, _err = _cli(["sessions", "--all", "--json", "--limit", "100"], capsys)
+    assert code == 0
+    rows = {row["session_id"]: row for row in json.loads(out)}
+    assert set(rows) == {*HEALTHY, BAD}
+    assert rows[BAD]["state"] == "live"
+
+
+def test_a_nested_registry_record_costs_only_itself_in_the_relay(root: Path) -> None:
+    _store(root, None)
+    _publish(root, BAD)
+    _nested_registry_record(root)
+    server = relay.RelayServer(
+        root=root, settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1")
+    )
+    rows = {str(row["session_id"]): row for row in server.local_session_rows()}
+    assert set(rows) == {*HEALTHY, BAD}
+    assert rows[BAD]["state"] == "live"
+
+
+def _line_state(text: str, session_id: str) -> str:
+    line = next(line for line in text.splitlines() if f"session {session_id}" in line)
+    return line.split("[", 1)[1].split("]", 1)[0]

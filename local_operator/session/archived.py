@@ -110,11 +110,23 @@ def read_archived(config_dir: Path) -> list[str]:
         # which is the same "nothing is archived" this function's contract wants.
         if not path.is_file():
             return []
-        raw = json.loads(path.read_text())
+        text = path.read_text()
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
         logger.debug("archived sessions unreadable; continuing without them", exc_info=True)
+        return []
+    # The shared tolerant parse (``resume.load_json_tolerant``), imported here
+    # because ``resume`` imports this module. A plain ``json.loads`` raised
+    # ``RecursionError`` (not a ``ValueError``) on a crafted, deeply nested
+    # index, and this runs inside the STORE-WIDE walk: one such file emptied
+    # every listing ("no sessions to list", zero relay rows). Unreadable is
+    # "nothing is archived", like every other failure here.
+    from local_operator.resume import load_json_tolerant
+
+    raw = load_json_tolerant(text)
+    if raw is None and text.strip() != "null":
+        _warn_unreadable_index(path)
         return []
     if not isinstance(raw, list):
         return []
@@ -141,6 +153,33 @@ def _is_session_id(value: str) -> bool:
     from local_operator.session.catalog import session_directory_name
 
     return session_directory_name(value)
+
+
+#: ``(path, mtime_ns, size)`` of unreadable index files already warned about.
+#: This read runs on every listing poll (the sidebar's is every 2 s), so one
+#: bad file would otherwise log a WARNING per poll; a file that CHANGES has a
+#: new key and is warned about again. Cleared past a small bound because only a
+#: rewritten bad file adds keys, and re-warning after a clear costs one line.
+_WARNED_UNREADABLE: set[tuple[str, int, int]] = set()
+_WARNED_UNREADABLE_MAX = 64
+
+
+def _warn_unreadable_index(path: Path) -> None:
+    """WARN once per file state that the archive index could not be parsed."""
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = (str(path), -1, -1)
+    if key in _WARNED_UNREADABLE:
+        return
+    if len(_WARNED_UNREADABLE) >= _WARNED_UNREADABLE_MAX:
+        _WARNED_UNREADABLE.clear()
+    _WARNED_UNREADABLE.add(key)
+    logger.warning(
+        "archived sessions index %s is not readable JSON; listing as if nothing is archived",
+        path,
+    )
 
 
 def archived_ids(config_dir: Path) -> frozenset[str]:
