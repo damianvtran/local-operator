@@ -18,6 +18,7 @@ and raises, so a test can tell it apart from every other failure.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import os
 import time
@@ -129,6 +130,51 @@ class _RevokingResource:
     async def get(self, provider: Any) -> int:
         async with create_mcp_http_client(auth=provider) as client:
             return (await client.get(self.url)).status_code
+
+
+def _early_wait_gives_up_only_after_rotation(
+    provider: Any, endpoint: FakeTokenEndpoint
+) -> list[str]:
+    """Make "the early wait ended with the POST already applied" an ordering fact.
+
+    WHY. The request under test is only sent once the provider's early-refresh
+    wait gives up (``_EARLY_REFRESH_WAIT_BUDGET_S``, 250 ms, wall clock). The
+    caller needs that to happen AFTER the issuer applied the rotation; but the
+    path to the POST starts with a hop to a worker thread for the refresh lock,
+    and when that plus the POST outlasts the budget the wait is cancelled with
+    nothing on the wire: no rotation, no 401, and the resource answers 200 to a
+    still-valid ``access-0`` (measured on an idle-ish host: at most 20 ms from
+    the start of the wait to the rotation over 20 runs, so a stall of about
+    230 ms on a loaded runner is all it takes). That is correct product
+    behaviour, and it is not the case under test.
+
+    The budget and its cancellation are left exactly as they are. The attempt
+    runs as its own task, and the budget's cancellation is passed on to it only
+    once the endpoint has applied the rotation, which is where the cancellation
+    lands on every run that has not been starved.
+
+    Returns a list that stays empty unless the rotation never came (bounded), so
+    a broken premise fails the test by name instead of as a wrong status.
+    """
+    real_attempt = provider._coordinate_refresh_attempt  # noqa: SLF001
+    broken: list[str] = []
+
+    async def _attempt(previous_access: str | None) -> None:
+        attempt = asyncio.ensure_future(real_attempt(previous_access))
+        try:
+            await asyncio.shield(attempt)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(endpoint.rotation_applied.wait(), 5)
+            except TimeoutError:
+                broken.append("the token endpoint never applied a rotation")
+            attempt.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await attempt
+            raise
+
+    provider._coordinate_refresh_attempt = _attempt  # noqa: SLF001
+    return broken
 
 
 async def _assert_lock_free() -> None:
@@ -266,20 +312,39 @@ async def test_never_confirmed_exchange_keeps_its_refusal(
     # grace runs out first) leaves the marker armed, and the 401 that waited for
     # it gets the existing unconfirmed refusal: no replay, no silent SDK
     # authorization, no guessed grant death.
+    #
+    # Both orderings this rests on are EVENTS, not margins. The endpoint used to
+    # answer after a fixed 2.0 s against the 0.8 s grace, and the request used to
+    # rely on the 250 ms early wait outlasting the path to the POST; full-suite
+    # run 48509505357 failed here with ``DID NOT RAISE``, which is what either
+    # margin losing looks like (the second is the one that reproduces when
+    # forced: an early wait of 0.1 ms gives status 200 and zero POSTs).
     monkeypatch.setattr(auth_mod, "REFRESH_LATE_RESPONSE_GRACE_S", 0.8)
-    async with FakeTokenEndpoint(response_delay_s=2.0) as endpoint:
-        provider, storage, _ = await _hour_grant(endpoint)
-        async with _RevokingResource(endpoint) as resource:
-            with pytest.raises(auth_mod.McpRefreshUnconfirmedError):
-                await resource.get(provider)
-        assert auth_mod.REFRESH_CONTENTION.pop(SERVER_URL) == auth_mod.REFRESH_REFUSAL_UNCONFIRMED
-        assert resource.bearers == ["access-0"]
-        assert auth_branch == []
-        assert len(endpoint.requests) == 1
-        assert endpoint.reuse_attempts == 0
-        assert storage.send_unconfirmed("refresh-0")
-        assert not storage.grant_is_dead()
-        await _assert_lock_free()
+    # Never set before the refusal has been observed: "the answer never arrives
+    # inside the grace" is then true by construction, however slow the host.
+    answer = asyncio.Event()
+    async with FakeTokenEndpoint(response_gate=answer) as endpoint:
+        try:
+            provider, storage, _ = await _hour_grant(endpoint)
+            premise_broken = _early_wait_gives_up_only_after_rotation(provider, endpoint)
+            async with _RevokingResource(endpoint) as resource:
+                with pytest.raises(auth_mod.McpRefreshUnconfirmedError):
+                    await resource.get(provider)
+            assert premise_broken == []
+            assert (
+                auth_mod.REFRESH_CONTENTION.pop(SERVER_URL) == auth_mod.REFRESH_REFUSAL_UNCONFIRMED
+            )
+            assert resource.bearers == ["access-0"]
+            assert auth_branch == []
+            assert len(endpoint.requests) == 1
+            assert endpoint.reuse_attempts == 0
+            assert storage.send_unconfirmed("refresh-0")
+            assert not storage.grant_is_dead()
+            await _assert_lock_free()
+        finally:
+            # The fixture's handler is parked on the gate, and the endpoint's
+            # exit waits for its handlers: release it whatever happened above.
+            answer.set()
 
 
 @pytest.mark.asyncio

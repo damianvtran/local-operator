@@ -925,6 +925,21 @@ def test_reconcile_over_a_replaced_index_heals_without_a_warning(
     indexer.rebuild_now(root)
     assert names(root) == {"first.txt"}
 
+    # ``names`` reads through ``service.list_assets``, which lazily STARTS this
+    # root's indexer: two daemon threads that open their own connections for
+    # their startup reconcile and sweeps. Left running they raced the unlink
+    # below (full-suite run 48509505357: one of them still held a handle on the
+    # old file while this thread re-created it, and the reconcile under test
+    # answered ``database disk image is malformed``). That race is a product
+    # defect with its own forced, single-threaded tests below; what THIS test
+    # pins is the reconcile over a replaced file, so the workers are stopped
+    # first. ``stop`` keeps the idle keeper connection, so the old file is still
+    # held open and its ``-wal``/``-shm`` still outlive the unlink: the state a
+    # live process meets, minus the scheduler.
+    assert indexer.ensure_started(root).stop(
+        timeout=30.0
+    ), "the lazily started workers outlived stop"
+
     # The file the process verified is gone: the config root was cleared under a
     # live process, which is what the failing shard's worker met.
     LibraryStore(root).path.unlink()
@@ -954,6 +969,137 @@ def test_reconcile_over_a_replaced_index_heals_without_a_warning(
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
     assert "idx_sessions" in tables and "idx_state" in tables
+
+
+def _siblings(root: Path) -> dict[str, int]:
+    """Inode per ``-wal``/``-shm`` beside the database (absent ones left out)."""
+    database = LibraryStore(root).path
+    found = {}
+    for suffix in ("-wal", "-shm"):
+        sibling = Path(f"{database}{suffix}")
+        if sibling.exists():
+            found[suffix] = sibling.stat().st_ino
+    return found
+
+
+@pytest.mark.parametrize("first_toucher", ["derived", "authoritative"])
+def test_a_replaced_index_does_not_inherit_the_old_files_wal_index(
+    tmp_path, monkeypatch, first_toucher
+) -> None:
+    """A handle still open on the removed file must not share the new file's WAL state.
+
+    The forced form of full-suite run 48509505357 (``database disk image is
+    malformed`` out of ``LibraryStore._ensure_schema``), with no thread and no
+    sleep: ``old`` stands in for the worker connection that was mid-flight when
+    the file was removed. RED before ``drop_foreign_siblings``: the old file's
+    ``-shm`` outlives the unlink because ``old`` holds it, the bootstrap of the
+    recreated file adopts it by name, and the commit through ``old`` rewrites the
+    wal-index the new file reads its own WAL with.
+
+    Both bootstraps switch the file to WAL, so both are driven as the first
+    connection to the recreated file: the derived index (the reconcile, which is
+    what the failing run was in) and the authoritative store.
+    """
+    root = config_root(monkeypatch, tmp_path)
+    first = written(root, "first.txt")
+    session(root, SESSION, write_rows("w1", 1.0, first))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    old = sqlite3.connect(store.path, timeout=5.0)
+    try:
+        # One completed read attaches ``old`` to the old file's ``-wal``/``-shm``.
+        assert old.execute("SELECT count(*) FROM idx_sessions").fetchone() == (1,)
+        before = _siblings(root)
+        assert set(before) == {"-wal", "-shm"}, "the old file must be in WAL mode with both open"
+
+        store.path.unlink()
+        assert _siblings(root) == before, "an open handle keeps both siblings past the unlink"
+
+        if first_toucher == "authoritative":
+            assert MetadataStore(root).ensure_schema() is True
+        indexer.LibraryIndexer(root).reconcile()
+
+        # The write the in-flight worker would have finished with. It belongs to
+        # the unlinked file and must stay there.
+        old.execute("BEGIN IMMEDIATE")
+        old.execute("INSERT INTO idx_state(key, value) VALUES('written_through_old', '1')")
+        old.commit()
+        # ...and the old handle still reads ITS file, not the empty new one.
+        assert old.execute("SELECT count(*) FROM idx_sessions").fetchone() == (1,)
+
+        with LibraryStore(root).read() as connection:
+            assert [tuple(row) for row in connection.execute("PRAGMA integrity_check")] == [("ok",)]
+            leaked = connection.execute(
+                "SELECT 1 FROM idx_state WHERE key = 'written_through_old'"
+            ).fetchone()
+            assert leaked is None, "a commit on the removed file reached the new one"
+            # A fresh derived index: the removed file's session is not in it.
+            assert connection.execute("SELECT count(*) FROM idx_sessions").fetchone()[0] == 0
+        # The next tick over the healed file is an ordinary one.
+        indexer.LibraryIndexer(root).reconcile()
+        after = _siblings(root)
+        assert after.get("-shm") != before["-shm"], "the new file adopted the old file's wal-index"
+    finally:
+        old.close()
+
+
+def test_a_bootstrap_over_a_live_wal_database_keeps_its_uncheckpointed_rows(
+    tmp_path, monkeypatch
+) -> None:
+    """The sibling guard must never unlink a WAL that still holds committed rows.
+
+    Negative control for ``drop_foreign_siblings``: a database that IS in WAL
+    mode, with a committed row that exists only in its ``-wal``, goes through
+    both bootstraps again (what a second process, or this one after its cached
+    verdict was discarded, does on its first connect). Mutant: unlink whenever
+    siblings exist -> the row is gone and both inodes change.
+    """
+    root = config_root(monkeypatch, tmp_path)
+    first = written(root, "first.txt")
+    session(root, SESSION, write_rows("w1", 1.0, first))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    # ``holder`` keeps the file open so no close checkpoints the WAL away, and
+    # the writer never auto-checkpoints: the row below lives in ``-wal`` alone.
+    holder = sqlite3.connect(store.path, timeout=5.0)
+    writer = sqlite3.connect(store.path, timeout=5.0)
+    try:
+        holder.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO idx_state(key, value) VALUES('only_in_the_wal', '1')")
+        writer.commit()
+        writer.close()
+        main_only = sqlite3.connect(f"file:{store.path}?immutable=1", uri=True)
+        try:
+            # ``immutable`` reads the main file and ignores the WAL: the proof
+            # that losing the WAL would lose the row.
+            assert (
+                main_only.execute(
+                    "SELECT 1 FROM idx_state WHERE key = 'only_in_the_wal'"
+                ).fetchone()
+                is None
+            ), "the row was checkpointed: this proves nothing"
+        finally:
+            main_only.close()
+        before = _siblings(root)
+        assert set(before) == {"-wal", "-shm"}
+
+        # Forget both verdicts, as a fresh process would start: the next connect
+        # runs each bootstrap, guard included, against the live WAL database.
+        LibraryStore._ready_paths.discard(store._key)
+        MetadataStore._ready_paths.discard(MetadataStore(root)._key)
+        assert MetadataStore(root).ensure_schema() is True
+        assert LibraryStore(root).ensure_schema() is True
+
+        assert _siblings(root) == before, "a live database's siblings were replaced"
+        with LibraryStore(root).read() as connection:
+            kept = connection.execute(
+                "SELECT value FROM idx_state WHERE key = 'only_in_the_wal'"
+            ).fetchone()
+        assert kept is not None and kept[0] == "1"
+        assert names(root) == {"first.txt"}
+    finally:
+        holder.close()
 
 
 def test_a_dropped_derived_table_is_migrated_rather_than_reported(

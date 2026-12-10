@@ -245,6 +245,87 @@ def release_keepers(path: Path | None = None) -> None:
                 _close_quietly(held[1])
 
 
+def _journal_mode(connection: sqlite3.Connection) -> str:
+    """The journal mode of the file ``connection`` has open, lower-cased."""
+    row = connection.execute("PRAGMA journal_mode").fetchone()
+    return str(row[0]).lower() if row else ""
+
+
+def drop_foreign_siblings(connection: sqlite3.Connection, path: Path) -> None:
+    """Unlink a ``-wal``/``-shm`` left at ``path`` by a file it used to name.
+
+    Called by both bootstraps (``MetadataStore`` here, ``LibraryStore`` in
+    ``store.py``) immediately before their ``PRAGMA journal_mode=WAL``, on the
+    handle that is about to run it.
+
+    WHY. Both stores heal a database that was removed under a live process, and
+    removing ``library.sqlite3`` leaves its ``-shm`` (and ``-wal``) behind for as
+    long as any handle on the OLD file is open: the idle keeper above, or a
+    worker thread mid-transaction. SQLite finds both siblings by NAME, so the
+    switch to WAL on the recreated file opened the old file's ``-shm`` as its own
+    wal-index while those handles still had it mapped. The lock that keeps a
+    wal-index consistent is tracked per inode inside one process, so it excluded
+    neither database from the other: one commit through the old handle rewrote
+    the frame map the new file reads its own WAL with. Full-suite run
+    48509505357 met that as ``database disk image is malformed`` out of the
+    derived bootstrap, and the authoritative tables live in the same file.
+
+    WHY UNDER THE EXCLUSIVE LOCK, AND ONLY WHEN NOT WAL. A database uses these
+    two files only once its header says WAL, and the header cannot change while
+    this handle holds the file's exclusive lock. "Not WAL, asked under that
+    lock" therefore proves that NO connection to this file, in this process or
+    another, has either sibling open, so what sits at those names belongs to a
+    file that is gone. A database already in WAL mode returns before the lock is
+    even taken: its ``-wal`` may hold committed frames that exist nowhere else,
+    and nothing here may ever unlink it. ``ROLLBACK``, not ``COMMIT``: the lock
+    is the whole point and there is nothing to write.
+
+    WHAT HAPPENS TO THE HANDLES ON THE OLD FILE. They keep their descriptors and
+    their mapping of the now-unlinked siblings, so they stay consistent among
+    themselves and can no longer touch the new database. Every store call opens
+    its own connection, so a worker's NEXT call lands on the new file, and the
+    keeper is re-attached there by ``_keep_open``'s inode check on the next
+    connect. What an in-flight transaction commits through an old handle goes
+    to a file nothing can open again: it succeeds, is not retried and is NOT
+    REPORTED. For derived rows the next reconcile rebuilds them; for an
+    authored write (a name, a tag) that is a silent loss, the same loss as
+    every other row of the file that was deleted, and an open item rather than
+    something this guard fixes.
+
+    NOT COVERED, by construction: a handle opened on the old file that has not
+    yet run a statement finds its siblings by name on first use, and a path
+    replaced AGAIN between this handle's open and the unlink would aim the
+    unlink at a third file. Both windows are a few statements wide and need a
+    second removal inside them; closing them needs the file's identity, which
+    ``sqlite3`` does not expose.
+    """
+    if _journal_mode(connection) == "wal":
+        return
+    connection.execute("BEGIN EXCLUSIVE")
+    try:
+        # Asked again under the lock: the first answer is this handle's view from
+        # before it, and another connection may have completed its own switch in
+        # between (the siblings are then live and belong to this file).
+        if _journal_mode(connection) != "wal":
+            for suffix in ("-wal", "-shm"):
+                try:
+                    # ``missing_ok``: the usual case is that there is nothing to
+                    # remove, and SQLite itself deletes a stale ``-wal`` beside an
+                    # empty database, possibly between any check and this call.
+                    Path(f"{path}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    # Not worse than before this guard existed: the bootstrap
+                    # proceeds, and the reason it may now misbehave is on record.
+                    logger.warning(
+                        "library: could not remove the stale %s beside %s",
+                        suffix,
+                        path,
+                        exc_info=True,
+                    )
+    finally:
+        connection.rollback()
+
+
 #: ``state`` key marking one-time compaction of pure derived stubs complete.
 COMPACT_STUBS_KEY: Final = "compacted_derived_stubs_v1"
 
@@ -377,6 +458,9 @@ class MetadataStore:
             try:
                 # Bootstrap only, outside any transaction: WAL is a database
                 # property, and a dead connection belongs in the typed refusal.
+                # First, though, a recreated file must not inherit the siblings
+                # of the one it replaced (see ``drop_foreign_siblings``).
+                drop_foreign_siblings(connection, self.path)
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.executescript(_SCHEMA)
                 connection.execute(
