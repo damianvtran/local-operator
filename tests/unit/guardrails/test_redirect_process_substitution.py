@@ -263,6 +263,46 @@ def test_unparseable_harmless_redirect_substitution_keeps_base_tier(
     assert _risk(home, command) is Risk.LOW
 
 
+#: Round 3 (R3-1/M1): earlier text that makes the whole-body reader give up
+#: before a later redirect body: an argument word spelled like the ``case``
+#: keyword, a ``case`` header with a newline before ``in``, and a heredoc whose
+#: delimiter is ``$'…'``-quoted. The later body is then cut cleanly by the lexer
+#: (at an unparenthesised ``case`` pattern's ``)``), neither broken nor open.
+_READER_STOPPERS = [
+    "grep -n case notes.txt\n",
+    "grep -n case notes.txt; ",
+    'case "$1"\nin start) :;; esac\n',
+    "cat <<$'EOF'\nx\nEOF\n",
+]
+_STOPPED_FORMS = ["ls > >({B})", "true < <({B})", "ls 2> >({B})", "cat <<< <({B})"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lead + form.format(B="case x in x) rm -rf ~/w;; esac")
+        for lead in _READER_STOPPERS
+        for form in _STOPPED_FORMS
+    ],
+)
+def test_body_after_reader_stops_keeps_delete_word_test(home: Path, command: str) -> None:
+    """A body the reader never read whole keeps the delete-word test (LOW on c3b8331b3)."""
+    assert _risk(home, command) >= Risk.HIGH
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lead + form.format(B="case x in x) touch marker;; esac")
+        for lead in _READER_STOPPERS
+        for form in _STOPPED_FORMS
+    ],
+)
+def test_harmless_body_after_reader_stops_stays_low(home: Path, command: str) -> None:
+    """The same shapes with no delete-capable program keep their base tier."""
+    assert _risk(home, command) is Risk.LOW
+
+
 def test_uncalled_function_redirect_substitution_is_still_walked(home: Path) -> None:
     """The safety net walks a hoisted body no segment walk reached."""
     assert _risk(home, "f(){ ls > >(rm -rf ~); }") >= Risk.HIGH

@@ -5090,9 +5090,26 @@ class _Walker:
         if "<(" not in command and ">(" not in command:
             return []
         try:
-            _end, _status, spans = _psub_scan(command, 0, closing=False)
+            _end, status, spans = _psub_scan(command, 0, closing=False)
         except RecursionError:
-            spans = [(command, 0, -1)]
+            status, spans = _PSUB_OK, [(command, 0, -1)]
+        if status != _PSUB_OK:
+            # Round 3 (R3-1/M1): the reader gave up (``unsure``/``open``) and
+            # reports no span for any redirect body past that point, so those
+            # bodies would get no check here at all. Every later redirect
+            # opener in this text counts as unreadable (coordinator's binding
+            # rule: an unreadable body keeps the delete-word test). "Later"
+            # means past the last body this level read in its own text.
+            read_to = max(
+                (end if end >= 0 else start for source, start, end in spans if source is command),
+                default=0,
+            )
+            seen = {start for source, start, _e in spans if source is command}
+            spans = spans + [
+                (command, m.end(), -1)
+                for m in _REDIRECT_PSUB_RE.finditer(command)
+                if m.end() >= read_to and m.end() not in seen
+            ]
         bodies: list[_WholeBody] = []
         flagged = False
         for source, start, end in spans:
@@ -6859,10 +6876,10 @@ class _Walker:
         Each body is first swapped for the WHOLE body read from this walk
         level's text (round 1 F2: the lexer's segments cut a body at ``|``,
         ``;``, ``&&``, newline or a ``case`` pattern's ``)``). A body with no
-        whole match, that the scanner could not balance or that ends inside a
-        quote or substitution, is unknowable: it is still walked (it may name
-        a target), and when it names a delete-capable program it is also kept
-        as an opaque reason, so it ranks at least HIGH and never LOW.
+        whole match is unknowable, however the lexer cut it: it is still
+        walked (it may name a target), and when the text from its opener
+        onward names a delete-capable program it is also kept as an opaque
+        reason, so it ranks at least HIGH and never LOW.
         """
         for op, raw in redirects:
             if op in ("<<", "<<-"):
@@ -6874,9 +6891,13 @@ class _Walker:
             unread = [body for body, full in zip(bodies, whole) if full is None]
             if (
                 unread
-                and (raw.broken or any(lex(body).open for body in unread))
-                # Round 2 (R2-1/S2-2): the cut body may stop before the delete
-                # word, so read from its opener onward in the whole command.
+                # Round 3 (R3-1/M1): ANY body with no whole match is
+                # unreadable, including one the lexer cut cleanly (at an
+                # unparenthesised ``case`` pattern's ``)``) after an earlier
+                # word stopped the reader; the round-1 rule, not only broken
+                # or open cuts. Round 2 (R2-1/S2-2): the cut body may stop
+                # before the delete word, so read from its opener onward in
+                # the whole command.
                 and any(_psub_names_delete(self._psub_tail(body)) for body in unread)
             ):
                 self.result.opaque_reasons.append(
