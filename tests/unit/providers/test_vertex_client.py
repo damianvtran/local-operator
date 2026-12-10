@@ -276,6 +276,9 @@ async def test_vertex_client_oauth_without_project_raises_clear_provider_error(
                 pass
         assert "GOOGLE_CLOUD_PROJECT" in str(exc_info.value)
         assert "/login google-vertex" in str(exc_info.value)
+        # Refused while building the URL: the 400 is lop's own and nothing was
+        # sent, which ``agent_end.provider_failure`` reports (PR #5041 O-1 audit).
+        assert exc_info.value.request_sent is False
     finally:
         await client.aclose()
 

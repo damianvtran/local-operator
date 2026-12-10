@@ -17,7 +17,7 @@ import importlib
 import inspect
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
@@ -1682,10 +1682,45 @@ def env_key_value_accepted(provider_id: str, name: str, value: str) -> bool:
     environment leg and honoured by a store row (or listed by ``login-status``
     while the cascade ignores it). Alias-aware like :func:`resolve_env_key`.
     """
+    definition = _gate_definition(provider_id)
+    return definition is None or _env_value_passes(definition, name, value)
+
+
+def _gate_definition(provider_id: str) -> "ProviderDefinition | None":
+    """The row whose ``env_key_gates`` judge ``provider_id``'s key names (alias-aware)."""
     definition = get_provider_definition(provider_id)
     if definition is None or definition.env_keys is None:
         definition = get_provider_definition(credential_provider_id(provider_id))
-    return definition is None or _env_value_passes(definition, name, value)
+    return definition
+
+
+def stored_env_key_configures(
+    provider_id: str, stored_names: Collection[str], *, base: Path | None = None
+) -> bool:
+    """Whether a provider-class store row among ``stored_names`` configures ``provider_id``.
+
+    The NAME rung of the presence probes -- ``ProviderController.persisted_providers``
+    and the desktop catalogue's "engaged" set -- which match the env-key names
+    :func:`stored_provider_env_keys` lists against :func:`credential_file_names`.
+    A name alone is not enough for a GATED name (``ProviderDefinition.env_key_gates``):
+    a foreign vendor's key stored under ``MODEL_API_KEY`` would otherwise mark
+    ``meta`` configured while every reader that resolves the value refuses it,
+    so the phone listed Meta models that then stopped before sending (PR #5036
+    review m-4). A gated name therefore counts only when its stored VALUE passes
+    :func:`env_key_value_accepted`; an ungated name still counts by presence, so
+    the store is read only for the (rare) gated names actually present.
+    """
+    definition = _gate_definition(provider_id)
+    gated = {name for name, _accepts in definition.env_key_gates} if definition else set()
+    for name in credential_file_names(provider_id):
+        if name not in stored_names:
+            continue
+        if name not in gated:
+            return True
+        value = provider_secret_value(name, base=base)
+        if value and env_key_value_accepted(provider_id, name, value):
+            return True
+    return False
 
 
 def env_key_in_use(provider_id: str) -> str | None:

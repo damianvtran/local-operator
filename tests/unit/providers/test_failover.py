@@ -2702,6 +2702,64 @@ class TestProviderErrorKinds:
         assert ProviderError(403, "Quota exceeded for model").kind == "quota"
         assert ProviderError(None, "Usage limit reached").kind == "quota"
 
+    @pytest.mark.parametrize("status", [400, 404, 409, 413, 422])
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Invalid JSON schema: enum ['supported', 'insufficient_evidence']: "
+            "None is not of type 'array'",
+            "Unknown parameter: quota",
+            "tool 'rate_limit_probe' is invalid",
+            "tools[0].name 'usage' is reserved",
+            "Rate limit reached for resource_exhausted_handler",
+        ],
+    )
+    def test_words_in_a_4xx_body_never_make_it_a_usage_limit(
+        self, status: int, message: str
+    ) -> None:
+        """Minerva benchmark on v0.118.43: a Meta 400 whose body ECHOED a tool enum
+        ``insufficient_evidence`` classified as quota and rendered as a rate limit.
+
+        A 4xx (other than 401/403) is the provider describing OUR request, and its
+        body routinely echoes that request, so no word in it is quota evidence:
+        the kind comes from the status, it is never retried, and it is not a
+        usage limit to ``rotate_sibling`` either (which would block the key)."""
+        for error in (
+            ProviderError(status, message),
+            ProviderError(status, message, error_code="invalid_request_error"),
+        ):
+            assert error.kind == "request", (status, message)
+            assert is_usage_limit_error(error) is False
+            assert is_transient_error(error) is False
+            assert "quota" not in str(error).split(":", 1)[0]
+
+    def test_the_structured_code_decides_before_the_text(self) -> None:
+        """The provider's typed ``error.code``/``error.type`` outranks its words,
+        in both directions, and real quota shapes keep their kind."""
+        # A typed request defect never reads as quota, even with no status
+        # (an in-band error frame) or on a 403 whose body echoes the request.
+        assert (
+            ProviderError(None, "enum insufficient_quota_bucket", error_code="invalid_value").kind
+            != "quota"
+        )
+        assert (
+            ProviderError(403, "quota field invalid", error_code="invalid_request_error").kind
+            == "auth"
+        )
+        # A typed usage verdict is quota whatever the prose says.
+        assert ProviderError(400, "Too many tokens", error_code="rate_limit_exceeded").kind == (
+            "quota"
+        )
+        assert ProviderError(None, "slow down", error_code="insufficient_quota").kind == "quota"
+        # Unchanged real quota shapes: status 429/402, a 403 that says so, and a
+        # status-less body that says so.
+        assert ProviderError(429, "invalid_request_error: bad schema", retryable=True).kind == (
+            "quota"
+        )
+        assert ProviderError(402, "Insufficient credits").kind == "quota"
+        assert ProviderError(403, "Quota exceeded for model").kind == "quota"
+        assert ProviderError(None, "Usage limit reached").kind == "quota"
+
     def test_a_403_about_permissions_is_auth_not_quota(self) -> None:
         """Google's real 403 PERMISSION_DENIED text is "Request had insufficient
         authentication scopes." — which the combined marker set read as a quota

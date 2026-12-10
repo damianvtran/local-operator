@@ -224,6 +224,72 @@ async def test_the_persisted_probe_applies_the_same_gate(monkeypatch, tmp_path):
         store.close()
 
 
+def test_the_presence_probes_apply_the_same_gate(monkeypatch, tmp_path):
+    """PR #5036 review m-4: a stored row's NAME alone no longer configures ``meta``.
+
+    ``persisted_providers()`` (which admits the phone's model rows), the desktop
+    catalogue's "engaged" set and the mesh credential offer each matched the
+    store's row names against ``meta``'s key names. A foreign key stored under
+    the generic ``MODEL_API_KEY`` therefore listed Meta models that then stopped
+    before sending, because every reader of the VALUE refuses it.
+    """
+    from local_operator.network.credentials.offers import _encrypted_provider_rows
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.controller import ProviderController
+    from local_operator.providers.registry import store_provider_key
+    from local_operator.server.routes.desktop_catalogues import (
+        _finish_live_catalogue_offloop,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("META_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+
+    def engaged() -> bool:
+        # Only an ENGAGED provider's failed listing is reported to the desktop.
+        _models, failures, _known, _hidden = _finish_live_catalogue_offloop(
+            entries=[],
+            statuses={"meta": "stale"},
+            config_dir=tmp_path,
+            usable=set(),
+            stored=set(),
+            oauth_providers=set(),
+            scope="all",
+            current=None,
+        )
+        return "meta" in failures
+
+    def offered() -> bool:
+        return any(row.provider == "meta" for row in _encrypted_provider_rows(tmp_path))
+
+    store = AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)
+    controller = ProviderController(store, config_dir=tmp_path)
+    try:
+        store_provider_key("MODEL_API_KEY", "sk-stored-foreign", base=tmp_path)
+        assert not controller.is_usable("meta")
+        assert "meta" not in (controller.persisted_providers() or set())
+        assert not engaged()
+        assert not offered()
+
+        # Meta's own grammar under the same name: configured on every probe.
+        store_provider_key("MODEL_API_KEY", "LLM_5_stored", base=tmp_path)
+        assert "meta" in (controller.persisted_providers() or set())
+        assert engaged()
+        assert offered()
+
+        # The ungated primary name still counts by presence alone (Meta's own
+        # 401 judges a wrong value there), even beside a refused generic row.
+        store_provider_key("MODEL_API_KEY", "sk-stored-foreign", base=tmp_path)
+        store_provider_key("META_API_KEY", "not-in-llm-grammar", base=tmp_path)
+        assert "meta" in (controller.persisted_providers() or set())
+        assert engaged()
+        assert offered()
+    finally:
+        controller.close()
+        store.close()
+
+
 def _login_callbacks(paste: str | None):
     from local_operator.providers.oauth.callback_server import LoginCallbacks
 
