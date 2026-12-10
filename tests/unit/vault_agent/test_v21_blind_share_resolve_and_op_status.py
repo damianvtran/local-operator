@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,25 @@ def _setup_gen2_device(
         hub,
         "eligible_orgs",
         lambda _root: [hub.OrgRef(tenant_id=TENANT_V2, tenant_name="Acme", role="member")],
+    )
+    # These crypto-only tests start after a successful person-authenticated
+    # status read. Native wire-to-cache refresh is exercised in test_eligibility.
+    eligibility._write_json(
+        eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME,
+        {
+            "base_url": eligibility._configured_base_url(config_dir),
+            "checked_at": time.time(),
+            "tenant_id": TENANT_V2,
+            "endpoint_id": EID_V2,
+            "enrollment_generation": 2,
+            "enrollment_ae": ae,
+            "enrollment_tm_inc": 1,
+            "enrollment_row_rev": row_rev,
+            "enrollment_fingerprint": fp,
+            "native_custody": True,
+            "eligible": True,
+            "tenant_state": "enabled",
+        },
     )
     eligibility.write_grant(
         config_dir,
@@ -616,6 +636,33 @@ def test_gen2_eligibility_drops_tenant_wide_binds_eid_ae_and_forbids_gen1_fallba
     with pytest.raises(resolve.VaultAgentRefusal) as exc_fallback:
         resolve.resolve_item(config_dir, vault_id=VAULT_V2, item_id=ITEM_V2)
     assert exc_fallback.value.code == "floor_unavailable"
+
+
+def test_native_runtime_without_candidates_never_requests_legacy_list(
+    config_dir, monkeypatch
+) -> None:
+    _setup_gen2_device(config_dir, monkeypatch, FixtureAuthority())
+    eligibility.clear_grant(config_dir)
+    calls: list[Path] = []
+
+    def client_factory(root: Path) -> None:
+        calls.append(root)
+
+    with pytest.raises(resolve.VaultAgentRefusal) as read:
+        resolve.resolve_item(
+            config_dir, vault_id=VAULT_V2, item_id=ITEM_V2, client_factory=client_factory
+        )
+    assert read.value.code == "not_connected"
+    with pytest.raises(resolve.VaultAgentRefusal) as write:
+        share.prepare_share(
+            config_dir,
+            vault_id=VAULT_V2,
+            name="Fixture",
+            source_secret="TOKEN",
+            client_factory=client_factory,
+        )
+    assert write.value.code == "not_connected"
+    assert calls == []
 
 
 def test_share_ambiguous_transport_checks_op_status_and_maps_closed_v21_errors(
