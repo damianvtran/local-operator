@@ -343,13 +343,15 @@ PRODUCER_GENERIC = "generic"
 ACTION_RECLAIM = "reclaim"
 ACTION_KEEP = "keep"
 
-# Item outcomes. ``planned`` -> ``removed`` | ``skipped`` | ``failed`` on apply;
-# ``kept`` never changes.
+# Build output checkpoints ``in-flight`` before removal can have effects.
+# Other removers transition directly from ``planned`` to a terminal outcome.
 OUTCOME_PLANNED = "planned"
 OUTCOME_KEPT = "kept"
 OUTCOME_REMOVED = "removed"
 OUTCOME_SKIPPED = "skipped"
 OUTCOME_FAILED = "failed"
+OUTCOME_IN_FLIGHT = "in-flight"
+OUTCOME_INTERRUPTED = "interrupted"
 
 #: Entries in a worktree's gitdir that mean a multi-step git operation is
 #: half-done (the state is NOT in the commit graph).
@@ -2752,7 +2754,7 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _remove_tree(root: str) -> None:
+def _remove_tree(root: str, on_removed: Callable[[], None]) -> None:
     """Delete one tree bottom-up, never following a symlink out of it.
 
     ``os.walk(topdown=False, followlinks=False)`` visits the deepest directory
@@ -2766,8 +2768,8 @@ def _remove_tree(root: str) -> None:
     unreadable subdirectory, which would turn "could not look" into "part of it
     was removed". An entry that vanished underneath us is fine
     (``FileNotFoundError`` is a no-op); every other ``OSError`` reaches the
-    caller, which reports a partial removal instead of a receipt claiming space
-    it never got back.
+    caller. Report each successful return, not an inferred change to the tree:
+    an interrupted syscall may have taken effect without returning.
     """
     for directory, dirnames, filenames in os.walk(
         root, topdown=False, followlinks=False, onerror=_raise_walk_error
@@ -2783,10 +2785,12 @@ def _remove_tree(root: str) -> None:
                     os.unlink(entry)
             except FileNotFoundError:
                 continue
+            on_removed()
     try:
         os.rmdir(root)
     except FileNotFoundError:
         return
+    on_removed()
 
 
 def remove_build_output(
@@ -2795,6 +2799,7 @@ def remove_build_output(
     min_idle_minutes: int,
     config_root: Path | None = None,
     probes: BuildProbes | None = None,
+    before_remove: Callable[[Item], None] | None = None,
 ) -> str | None:
     """Remove ONE previewed build-output tree. ``None`` on success.
 
@@ -2812,7 +2817,9 @@ def remove_build_output(
        measurement is what the receipt carries for this item — the preview's
        figure and the removal's figure are different numbers, and the reader can
        see both;
-    4. :func:`_remove_tree` never follows a symlink out of the tree.
+    4. :func:`_remove_tree` does not descend symlink entries;
+    5. ``before_remove``, if supplied, must succeed before :func:`_remove_tree`
+       can mutate the tree. This is a receipt boundary, not a path identity pin.
 
     The return value is a detail string: a prefix of ``no longer qualifies`` or
     ``refusing`` means the item was skipped (it stopped qualifying), anything else
@@ -2868,11 +2875,24 @@ def remove_build_output(
     item.evidence["entries_at_removal"] = walk.entries
     from local_operator.guardrails.removals import audited_removal
 
+    removed = 0
+
+    def record_removal() -> None:
+        nonlocal removed
+        removed += 1
+
     try:
         with audited_removal(item.path, source="disk_reclaim", state_root=config_root):
-            _remove_tree(item.path)
+            if before_remove is not None:
+                before_remove(item)
+            _remove_tree(item.path, record_removal)
     except OSError as exc:
-        return f"removal failed part-way ({exc.strerror or exc}); the tree is now partial"
+        effects = "observed partial removal" if removed else "no observed removal effects"
+        return f"removal failed ({exc.strerror or exc}); {effects}"
+    finally:
+        # Keep it out of the in-flight checkpoint: lack of a terminal count
+        # after process death means unknown, not zero.
+        item.evidence["entries_removed_observed"] = removed
     if os.path.lexists(item.path):
         # A remover that cannot prove its own end state reports failure rather
         # than a receipt claiming space it did not get back.
@@ -3090,12 +3110,13 @@ def apply(
     the result is a refusal (exit 2), because an unrecorded removal is exactly
     what this command exists to avoid; (3) per item: re-validate, remove through
     the guarded remover, rewrite the receipt with the outcome; (4) take the
-    after reading and finalise. An unexpected exception on an item keeps it
-    (``failed``) and the loop continues.
+    after reading and finalise. Build-output removal first requires an item
+    checkpoint marking the effects in flight. An unexpected exception fails an
+    item and the loop continues; a build-output interrupt stops the batch.
 
-    Exit codes, in precedence order: 2 a category was refused outright (reported,
-    nothing there touched) or the intent receipt could not be written; else 1 any
-    previewed item was skipped or failed, or a receipt update failed; else 0.
+    Exit codes, in precedence order: 130 interrupted during build-output apply;
+    else 2 a category was refused or the intent receipt could not be written;
+    else 1 an item was skipped or failed, or a receipt update failed; else 0.
     """
     # A caller may change Selection after preview. Reject before even writing
     # an intent, not only when a worktree happens to reach revalidation.
@@ -3149,11 +3170,9 @@ def apply(
 
     receipt_warnings: list[str] = []
 
-    def checkpoint(status: str = "in-progress") -> None:
-        # A failed mid-run receipt write must not stop removal bookkeeping, but it
-        # must not be silent either: the file on disk is now OLDER than reality,
-        # so the failure is recorded, surfaced by the CLI and turns the exit code
-        # into a failure.
+    def checkpoint(*, required: bool = False) -> None:
+        # A stale post-item receipt warns without stopping bookkeeping. Before
+        # build removal, a failed write instead blocks mutation of that item.
         try:
             write_receipt_atomic(
                 path,
@@ -3161,7 +3180,7 @@ def apply(
                     _receipt_payload(
                         plan_,
                         mode="apply",
-                        status=status,
+                        status="in-progress",
                         started_at=started,
                         before=before,
                         after=None,
@@ -3171,6 +3190,12 @@ def apply(
             )
         except OSError as exc:
             receipt_warnings.append(f"receipt checkpoint failed ({exc}); the file may be stale")
+            if required:
+                raise
+
+    def start_build_removal(item: Item) -> None:
+        item.outcome = OUTCOME_IN_FLIGHT
+        checkpoint(required=True)
 
     # Worktrees, Go cache and build output are per-item; scratchpads are one
     # batched, confinement-by-name pass.
@@ -3178,6 +3203,7 @@ def apply(
     scratch_items = [
         i for i in plan_.items if i.category == CATEGORY_SCRATCHPAD and i.action == ACTION_RECLAIM
     ]
+    interrupted = False
     for item in plan_.items:
         if item.action != ACTION_RECLAIM or item.category == CATEGORY_SCRATCHPAD:
             continue
@@ -3206,6 +3232,7 @@ def apply(
                     min_idle_minutes=plan_.selection.min_idle_minutes,
                     config_root=config_root,
                     probes=build_probes,
+                    before_remove=start_build_removal,
                 )
                 if error and error.startswith(("no longer qualifies", "refusing")):
                     item.outcome = OUTCOME_SKIPPED
@@ -3215,13 +3242,23 @@ def apply(
             else:  # pragma: no cover — unknown category: keep
                 item.outcome = OUTCOME_SKIPPED
                 item.detail = "unknown category"
+        except KeyboardInterrupt:
+            if item.category != CATEGORY_BUILD_OUTPUT:
+                raise
+            interrupted = True
+            item.outcome = OUTCOME_INTERRUPTED
+            observed = item.evidence.setdefault("entries_removed_observed", 0)
+            effects = "removal effects observed" if observed else "no removal effects observed"
+            item.detail = f"removal interrupted; {effects}"
         except Exception as exc:  # noqa: BLE001 — fail closed: keep and report
             item.outcome = OUTCOME_FAILED
             item.detail = f"unexpected {type(exc).__name__}: {exc}"
         if on_progress:
             on_progress(item)
+        if interrupted:
+            break  # Finalise the interrupted receipt without starting another item.
         checkpoint()
-    if scratch_items:
+    if scratch_items and not interrupted:
         apply_scratchpads(config_root, scratch_items, force=plan_.selection.force, now=plan_.now)
         for item in scratch_items:
             if on_progress:
@@ -3234,7 +3271,7 @@ def apply(
         if i.action == ACTION_RECLAIM
     )
     failed = failed or bool(receipt_warnings)
-    status = "partial" if failed else "complete"
+    status = "interrupted" if interrupted else ("partial" if failed else "complete")
     finished = time.time()
     payload = recorded(
         _receipt_payload(
@@ -3256,8 +3293,6 @@ def apply(
     except OSError as exc:
         payload["error"] = f"could not finalise the receipt ({exc})"
         failed = True
-    # PRECEDENCE: a refused category (2) outranks item failures (1), which
-    # outrank success (0). A script that sees 2 knows part of what it asked for
-    # was refused outright even when something else also went wrong.
-    code = 2 if plan_.refusals else (1 if failed else 0)
+    # An interruption takes precedence because the batch stopped early.
+    code = 130 if interrupted else (2 if plan_.refusals else (1 if failed else 0))
     return ApplyResult(payload, path, code)
