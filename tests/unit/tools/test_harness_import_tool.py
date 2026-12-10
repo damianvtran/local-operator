@@ -11,13 +11,25 @@ from typing import Any
 
 import pytest
 
-from local_operator.harness.types import ToolContext
+from local_operator.harness.loop import AgentLoop, LoopContext
+from local_operator.harness.types import (
+    CustomMessage,
+    Message,
+    StreamEndEvent,
+    ToolContext,
+)
 from local_operator.harness_import.jobs import JOBS
-from local_operator.harness_import.service import HarnessImportService
+from local_operator.harness_import.service import (
+    HarnessImportService,
+    target_session_id,
+)
+from local_operator.harness_import.sources.omp import encode_cwd
 from local_operator.harness_import.types import ImportResult
+from local_operator.memory import MemoryIdentity, MemoryStore
 from local_operator.session.transcript import Transcript
 from local_operator.tools.harness_import_tool import _PREVIEWS, execute_harness_import
 from local_operator.tools.registry import TOOL_BUILDERS
+from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_delta
 
 FIXTURES = Path(__file__).resolve().parents[1] / "harness_import" / "fixtures"
 SOURCE = "omp"
@@ -55,6 +67,50 @@ def _context() -> ToolContext:
 
 async def _call(args: dict[str, Any]):
     return await execute_harness_import("call-1", args, None, None, _context())
+
+
+async def _agent_call(context: ToolContext, args: dict[str, Any]):
+    # Stub only the provider. The registered tool, approval runner and service
+    # are the same ones used by an agent, including tool schema validation.
+    tool = TOOL_BUILDERS["harness_import"](context)
+    assert tool is not None
+    stream = ScriptedStream(
+        [
+            [
+                tool_call_delta(0, id="call-1", name=tool.name, args=json.dumps(args)),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    loop_context = LoopContext(tools=[tool], tool_context=context)
+    results = []
+    async for event in AgentLoop().run(
+        [Message.user("Import the requested conversations")],
+        loop_context,
+        make_config(stream),
+        None,
+    ):
+        if event.type == "tool_execution_end":
+            results.append(event.result)
+    assert len(results) == 1
+    return results[0]
+
+
+async def _wait_for_job(started) -> str:
+    assert not started.is_error, started.text
+    job_id = _details(started)["job_id"]
+    job = JOBS.get(job_id)
+    assert job is not None and job.task is not None
+    await job.task
+    return job_id
+
+
+def _two_sources(home: Path) -> tuple[Path, Path]:
+    shutil.copytree(FIXTURES / "claude", home / ".claude")
+    claude = home / ".claude" / "projects" / "encoded" / "sess-claude.jsonl"
+    omp = home / ".omp" / "agent" / "sessions" / "--tmp--" / "omp-synthetic.jsonl"
+    return claude, omp
 
 
 def _text(result) -> str:
@@ -157,6 +213,48 @@ async def test_import_requires_confirm_selection_and_preview(import_home):
     assert not (config / "sessions").exists()
 
 
+@pytest.mark.parametrize(
+    ("selector", "reason"),
+    [
+        ({"all": True}, "needs a source"),
+        ({"sources": [SOURCE]}, "no default-all"),
+        ({"all": True, "sources": []}, "non-empty list"),
+        ({"all": True, "sources": [SOURCE, SOURCE]}, "distinct sources"),
+        ({"all": True, "source": SOURCE, "sources": [SOURCE]}, "never both"),
+        ({"sources": [SOURCE], "session_ids": {SOURCE: [SESSION_ID]}}, "do not also pass"),
+        ({"source": SOURCE, "session_ids": {"claude": [SESSION_ID]}}, "only that source"),
+        ({"session_ids": {SOURCE: [SESSION_ID], "claude": []}}, "non-empty list"),
+        ({"all": True, "sources": [SOURCE, "unknown"]}, "unknown source"),
+        ({"session_ids": {SOURCE: [SESSION_ID], "unknown": [SESSION_ID]}}, "unknown source"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_ambiguous_empty_and_unknown_scopes_are_refused(import_home, selector, reason):
+    _, config = import_home
+    for op in ("preview", "import"):
+        result = await _call({"op": op, "confirm": True, **selector})
+        assert result.is_error and reason in result.text
+    assert not JOBS.jobs and not list(config.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_preview_expiration_refuses_admission(import_home, monkeypatch):
+    _, config = import_home
+    monkeypatch.setattr("local_operator.tools.harness_import_tool.PREVIEW_TTL_SECONDS", 0)
+    preview = await _call({"op": "preview", "source": SOURCE})
+    result = await _call(
+        {
+            "op": "import",
+            "source": SOURCE,
+            "all": True,
+            "confirm": True,
+            "preview_token": _details(preview)["preview_token"],
+        }
+    )
+    assert result.is_error and "preview first" in result.text
+    assert not JOBS.jobs and not list(config.iterdir())
+
+
 @pytest.mark.asyncio
 async def test_path_argument_is_refused(import_home):
     result = await _call({"op": "sessions", "source": SOURCE, "path": "/tmp/anything"})
@@ -226,6 +324,200 @@ async def test_explicit_import_replay_and_source_immutability(import_home):
     second_status = await _call({"op": "status", "job_id": _details(second)["job_id"]})
     assert _details(second_status)["result"]["sessions"][0]["outcome"] == "skipped_already_imported"
     assert _sha(source) == before_hash
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_one_approval_binds_two_source_batch(import_home):
+    home, config = import_home
+    claude, omp = _two_sources(home)
+    source_digests = {path: _sha(path) for path in (claude, omp)}
+    selector = {"sources": ["omp", "claude"], "all": True, "include_memory": False}
+    cards: list[tuple[str, str]] = []
+
+    async def deny(name: str, summary: str) -> bool:
+        cards.append((name, summary))
+        return False
+
+    owner = ToolContext(cwd=str(home), session_id="agent-import-test", request_approval=deny)
+    preview = await _agent_call(owner, {"op": "preview", **selector})
+    assert not preview.is_error, preview.text
+    assert _details(preview)["total_sessions"] == 2
+    assert not cards
+    request = {
+        "op": "import",
+        "confirm": True,
+        **selector,
+        "preview_token": _details(preview)["preview_token"],
+    }
+    denied = await _agent_call(owner, request)
+    assert denied.is_error and "User denied approval" in denied.text
+    assert len(cards) == 1 and cards[0][0] == "harness_import"
+    assert "claude, omp" in cards[0][1] and "2 sessions" in cards[0][1]
+    assert "include_memory=false" in cards[0][1] and "Synthetic" not in cards[0][1]
+    assert not JOBS.jobs and not list(config.iterdir())
+
+    async def approve_invalid(name: str, summary: str) -> bool:
+        # A copied token never reveals the owner's preview on the native card.
+        assert "claude, omp" not in summary and "2 sessions" not in summary
+        return True
+
+    outsider = owner.model_copy(
+        update={"session_id": "other-agent", "request_approval": approve_invalid}
+    )
+    stolen = await _agent_call(outsider, request)
+    assert stolen.is_error and "preview first" in stolen.text
+    owner.request_approval = approve_invalid
+    changed = await _agent_call(owner, {**request, "include_memory": True})
+    assert changed.is_error and "differ from the previewed request" in changed.text
+    assert not JOBS.jobs and not list(config.iterdir())
+
+    late = omp.with_name("late-arrival.jsonl")
+
+    async def approve(name: str, summary: str) -> bool:
+        # This new source ID arrives *inside* the approval window. Make sure
+        # it is really visible to the adapter before letting the worker run.
+        cards.append((name, summary))
+        late.write_bytes(omp.read_bytes().replace(b"omp-synthetic", b"late-arrival"))
+        source_digests[late] = _sha(late)
+        current = await HarnessImportService(config).list_sessions("omp")
+        assert {row.source_id for row in current} == {SESSION_ID, "late-arrival"}
+        return True
+
+    owner.request_approval = approve
+    job_id = await _wait_for_job(await _agent_call(owner, request))
+    status = await _agent_call(owner, {"op": "status", "job_id": job_id})
+    assert len(cards) == 2 and cards[1] == cards[0]  # One deny, one yes; reads never ask.
+    result = _details(status)["result"]
+    assert result["state"] == "done"
+    assert [(row["source"], row["source_id"], row["outcome"]) for row in result["sessions"]] == [
+        ("claude", "sess-claude", "imported"),
+        ("omp", SESSION_ID, "imported"),
+    ]
+    assert result["compactions"] == 3
+    target_digests = {}
+    for row, summary in zip(
+        result["sessions"], ("SUMMARY TWO: synthetic later work", "OMP SUMMARY"), strict=True
+    ):
+        directory = config / "sessions" / row["target_session_id"]
+        history = Transcript(directory).build_llm_history()
+        assert isinstance(history[0], CustomMessage) and history[0].details["summary"] == summary
+        assert any(isinstance(message, Message) and message.role == "user" for message in history)
+        target_digests[directory / "transcript.jsonl"] = _sha(directory / "transcript.jsonl")
+    assert not (config / "sessions" / target_session_id("omp", "late-arrival")).exists()
+    replay = await _call(request)
+    assert replay.is_error and "preview first" in replay.text
+
+    exact = {
+        "session_ids": {"claude": ["sess-claude"], "omp": [SESSION_ID]},
+        "include_memory": False,
+    }
+    fresh = await _call({"op": "preview", **exact})
+    replay_job = await _wait_for_job(
+        await _call(
+            {
+                "op": "import",
+                **exact,
+                "confirm": True,
+                "preview_token": _details(fresh)["preview_token"],
+            }
+        )
+    )
+    replay_status = await _call({"op": "status", "job_id": replay_job})
+    assert [row["outcome"] for row in _details(replay_status)["result"]["sessions"]] == [
+        "skipped_already_imported",
+        "skipped_already_imported",
+    ]
+    assert {path: _sha(path) for path in source_digests} == source_digests
+    assert {path: _sha(path) for path in target_digests} == target_digests
+
+
+@pytest.mark.asyncio
+async def test_missing_ids_are_reported_and_never_widen_selection(import_home):
+    home, config = import_home
+    _, omp = _two_sources(home)
+    selector = {"session_ids": {"claude": ["sess-claude"], "omp": [SESSION_ID, "old-id"]}}
+    preview = _details(await _call({"op": "preview", **selector}))
+    assert preview["total_sessions"] == 2
+    assert [
+        (row["source"], row["session_id"])
+        for row in preview["warnings"]
+        if row["code"] == "session_not_found"
+    ] == [("omp", "old-id")]
+
+    # Replace the one approved omp identity with a different one at the same
+    # path. The approved Claude identity must still be imported on its own.
+    omp.write_bytes(omp.read_bytes().replace(b"omp-synthetic", b"different-id"))
+    job_id = await _wait_for_job(
+        await _call(
+            {"op": "import", **selector, "confirm": True, "preview_token": preview["preview_token"]}
+        )
+    )
+    result = _details(await _call({"op": "status", "job_id": job_id}))["result"]
+    assert [row["source"] for row in result["sessions"]] == ["claude"]
+    assert [
+        (row["source"], row["session_id"])
+        for row in result["warnings"]
+        if row["code"] == "session_not_found"
+    ] == [("omp", SESSION_ID)]
+    assert [path.name for path in (config / "sessions").iterdir()] == [
+        target_session_id("claude", "sess-claude")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_two_sources_keep_colliding_memory_targets_and_artifacts_separate(import_home):
+    home, config = import_home
+    claude, omp = _two_sources(home)
+    project = home / "shared-project"
+    claude.write_text(claude.read_text().replace("/tmp/synthetic-project", str(project)))
+    omp.write_text(
+        omp.read_text()
+        .replace("/tmp/synthetic-omp", str(project))
+        .replace(SESSION_ID, "sess-claude")
+    )
+    fixture_files = {
+        project / ".claude" / "agent-memory" / "notes.md": "- Claude thread note\n",
+        home / ".claude" / "memory" / "notes.md": "- Claude untethered note\n",
+        home / ".claude" / "CLAUDE.md": "# Private review instructions\n",
+        home
+        / ".omp"
+        / "agent"
+        / "memories"
+        / encode_cwd(str(project))
+        / "learned.md": "- Omp cwd note\n",
+        home
+        / ".omp"
+        / "agent"
+        / "memories"
+        / "elsewhere"
+        / "learned.md": "- Omp untethered note\n",
+    }
+    for path, text in fixture_files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    selector = {"session_ids": {"claude": ["sess-claude"], "omp": ["sess-claude"]}}
+    preview = _details(await _call({"op": "preview", **selector, "include_instructions": False}))
+    assert not preview["instruction_review_paths"]
+    preview = _details(await _call({"op": "preview", **selector}))
+    job_id = await _wait_for_job(
+        await _call(
+            {"op": "import", **selector, "confirm": True, "preview_token": preview["preview_token"]}
+        )
+    )
+    result = _details(await _call({"op": "status", "job_id": job_id}))["result"]
+    assert result["memory_imported"] == 2
+    for source, note in (("claude", "Claude thread note"), ("omp", "Omp cwd note")):
+        target = target_session_id(source, "sess-claude")
+        store = MemoryStore(config, MemoryIdentity(session_id=target), config / "sessions" / target)
+        assert [row["body"] for row in store.search("note", scope="session")] == [note]
+        path = Path(result["memory_review_paths"][source])
+        assert path.parent == config / "imports"
+        assert f"{note.split()[0]} untethered note" in path.read_text()
+    assert set(result["memory_review_paths"]) == {"claude", "omp"}
+    instructions = result["instruction_review_paths"]["claude"]
+    assert instructions == result["instruction_review_path"]
+    assert "Private review instructions" in Path(instructions).read_text()
 
 
 @pytest.mark.asyncio

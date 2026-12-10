@@ -1,14 +1,14 @@
 ---
 name: harness-import
-description: "Bring conversations and memory from Claude Code, Codex or omp into Local Operator safely: list, preview, select explicitly, confirm, import; read-only on the source."
+description: "Bring conversations and memory from one or more supported harnesses into Local Operator: select, preview, and import in one bulk job; read-only on the source."
 ---
 
 # Importing another harness
 
 Use the `harness_import` tool. It is read-only on the other harness and only
 creates Local Operator sessions and memory records after an explicit preview and
-confirmation. No filesystem path is accepted; source names and source session
-ids are the whole addressing surface.
+admission through the normal tool approval policy. No filesystem path is
+accepted; source names and source session IDs are the whole addressing surface.
 
 ## Safe flow
 
@@ -16,20 +16,27 @@ ids are the whole addressing surface.
    sessions each lists.
 2. `op="sessions", source="omp"` — inspect titles, dates, message/compaction
    counts and availability. Source paths are never returned.
-3. `op="preview", source="omp"` — see the estimated session/message/compaction
-   counts and any warnings. This writes nothing. The result carries a
-   `preview_token`.
-4. Ask the operator which conversations to bring over. Always show the preview
-   before asking; never select silently on their behalf.
-5. `op="import", confirm=true, preview_token="…"` with either
-   `session_ids={"omp": ["…"]}` or `all=true`. There is no default-all, and
-   `all=true` cannot be combined with `session_ids` in preview or import.
-   The import must match the previewed selection and options exactly.
-6. Poll `op="status", job_id="…"` until done/cancelled/failed. Re-running the
-   same import is safe: an unchanged source is a no-op, a grown source resumes,
-   and a rewritten source creates a new target instead of splicing histories.
-7. Read the result's warnings, `instruction_review_path` and
-   `memory_review_path` (when present). Re-run is safe.
+3. Use the requested scope in one `op="preview"` call. For all conversations,
+   pass `all=true` and either `source="omp"` or `sources=["claude", "omp"]`.
+   For particular conversations, pass `session_ids={"claude": ["…"], "omp": ["…"]}`
+   with no `all` or `sources`. If the request does not say which conversations
+   or sources to import, resolve the scope rather than guessing `all=true`.
+   The preview writes no sessions or memory; it returns counts, any missing-ID
+   warnings, and a session-bound `preview_token`.
+4. Call `op="import", confirm=true, preview_token="…"` once with the same
+   selection and options. `confirm=true` is part of the protocol, not person
+   approval. In ask mode the normal WRITE approval covers the entire previewed
+   batch, not each conversation; do not ask the operator separately for a
+   scope they already specified. Auto/YOLO follows the configured approval
+   policy. There is no default-all import. A source-only preview is shorthand
+   for looking at one source; starting that import still requires `all=true`.
+5. Poll `op="status", job_id="…"` until done/cancelled/failed, and surface
+   warnings and any `instruction_review_paths` or `memory_review_paths` (each
+   maps source names to files). Only the IDs actually seen in the preview are
+   eligible: later arrivals are not picked up and missing IDs are reported.
+6. Re-run is safe with a fresh preview; each token admits at most one job. An
+   unchanged transcript is a no-op, a grown source can resume, and a rewritten
+   source creates a new target instead of splicing histories.
 
 ## What it does not do
 
@@ -37,7 +44,8 @@ ids are the whole addressing surface.
 - It never reads `auth.json`, credential stores, `.env`, settings, or plugin
   stores. Credential-shaped text in conversations is redacted before writing;
   counts are reported, values are not.
-- It does not import silently, auto-select every session, or accept a path.
+- It never auto-selects every session without an explicit import scope or
+  accepts arbitrary paths. `op="sources"` is the current adapter list.
 - It does not append a rewritten Claude branch or Codex rolled-back turn to an
   existing conversation; it creates a new target with a recorded predecessor.
 
